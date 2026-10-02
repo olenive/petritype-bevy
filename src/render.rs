@@ -5,13 +5,16 @@
 //! outline, transitions are boxes coloured by [`TransitionState`], tokens are
 //! small circles packed inside their place, and edges are gizmo arrows —
 //! straight for forward edges, curved for the back-edges the layout set
-//! aside. Every colour comes from the [`Theme`]'s palette.
+//! aside. Every colour comes from the [`Theme`]'s palette. The camera is
+//! framed, panned and zoomed by [`CameraPlugin`], and the inspector panel
+//! is [`InspectorPlugin`].
 
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
-use bevy::window::PrimaryWindow;
 
-use crate::controls::{self, BAR_HEIGHT};
+use crate::camera::CameraPlugin;
+use crate::controls;
+use crate::inspector::InspectorPlugin;
 use crate::layout::{Direction, Layout};
 use crate::mirror::{MirrorSystems, NetRes};
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
@@ -24,10 +27,6 @@ use crate::view::{
 const TIP_LENGTH: f32 = 10.0;
 /// How many straight segments a curved back-edge is drawn with.
 const CURVE_SEGMENTS: usize = 20;
-/// Room left of a top-down drawing for the place names.
-const LABEL_ROOM: f32 = 140.0;
-/// Room around the drawing when the camera frames it.
-const FRAME_MARGIN: f32 = 30.0;
 
 /// The meshes and materials every view entity shares. Recolouring one of
 /// these materials recolours every entity using it, which is what makes a
@@ -57,11 +56,13 @@ impl ViewAssets {
 struct PlaceCountText;
 
 /// Draws whatever [`MirrorPlugin`](crate::MirrorPlugin) has mirrored, and
-/// adds the control bar, the hover tooltip and the keyboard.
+/// adds the control bar, the hover tooltip, the inspector panel, the mouse
+/// and the keyboard.
 ///
 /// Needs `DefaultPlugins`. It provides its own `Camera2d` unless the app
-/// already has one, and frames the net in it whenever the layout or the
-/// window size changes. Includes [`ThemePlugin`].
+/// already has one, and frames the net in it whenever the layout, the
+/// window size or the inspector changes, until the user pans or zooms.
+/// Includes [`ThemePlugin`] and [`CameraPlugin`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderPlugin;
 
@@ -70,6 +71,10 @@ impl Plugin for RenderPlugin {
         if !app.is_plugin_added::<ThemePlugin>() {
             app.add_plugins(ThemePlugin);
         }
+        if !app.is_plugin_added::<CameraPlugin>() {
+            app.add_plugins(CameraPlugin);
+        }
+        app.add_plugins(InspectorPlugin);
         app.add_systems(Startup, setup_render).add_systems(
             Update,
             (
@@ -82,7 +87,6 @@ impl Plugin for RenderPlugin {
                 token_visibility,
                 update_place_counts,
                 draw_edges,
-                fit_camera,
             )
                 .after(MirrorSystems::Refresh),
         );
@@ -422,58 +426,5 @@ fn draw_edges(
                 .arrow_2d(last, end, colour)
                 .with_tip_length(TIP_LENGTH);
         }
-    }
-}
-
-/// Frames the layout in the window, below the control bar: scales the
-/// orthographic projection so the drawing (plus room for labels and curved
-/// edges) fits, and centres it. Redone whenever the layout or the window
-/// size changes, which covers `WindowResized`.
-fn fit_camera(
-    layout: Res<Layout>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    mut cameras: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
-    mut framed: Local<Option<(Rect, Vec2)>>,
-) {
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let Some(mut bounds) = layout.bounds() else {
-        return;
-    };
-    let curves = layout.back_edges().next().is_some();
-    match layout.direction {
-        Direction::TopDown => {
-            bounds.min.x -= LABEL_ROOM;
-            if curves {
-                bounds.max.x += 0.5 * layout.node_sep;
-            }
-        }
-        Direction::LeftRight => {
-            bounds.max.y += 30.0;
-            bounds.min.y -= 30.0;
-            if curves {
-                bounds.min.y -= 0.5 * layout.node_sep;
-            }
-        }
-    }
-    let bounds = bounds.inflate(FRAME_MARGIN);
-    let size = Vec2::new(window.width(), window.height());
-    if *framed == Some((bounds, size)) {
-        return;
-    }
-    *framed = Some((bounds, size));
-
-    let room = Vec2::new(size.x.max(1.0), (size.y - BAR_HEIGHT).max(1.0));
-    let scale = (bounds.width() / room.x).max(bounds.height() / room.y);
-    let centre = bounds.center();
-    for (mut transform, mut projection) in &mut cameras {
-        if let Projection::Orthographic(ortho) = &mut *projection {
-            ortho.scale = scale;
-        }
-        // The bar covers the top `BAR_HEIGHT` pixels, so the free area's
-        // centre is half a bar below the window's.
-        transform.translation.x = centre.x;
-        transform.translation.y = centre.y + BAR_HEIGHT * scale / 2.0;
     }
 }

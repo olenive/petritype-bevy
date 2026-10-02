@@ -24,9 +24,14 @@
 //!   net is declared `resettable` and a `NetFactory` is inserted.
 //! - **Light** / **Dark** (or `T`) switches the theme; it starts dark.
 //!
+//! - **Fit** (or `F`) frames the whole net again after panning or zooming.
+//! - **Inspector** (or `I`) shows or hides the panel on the right.
+//!
 //! Hover over a parcel to see it in full, or over a place or transition for
-//! its name, count or state. Both modes stop by themselves when nothing is
-//! fireable and nothing is in flight.
+//! its name, count or state. Click one to open it in the inspector (`Escape`
+//! clears the selection). Scroll or pinch to zoom about the pointer, drag to
+//! pan. Both modes stop by themselves when nothing is fireable and nothing
+//! is in flight.
 
 use bevy::prelude::*;
 use petritype::{BuildError, Net, NetBuilder, TakeAllEdge, TakeEdge};

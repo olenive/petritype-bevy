@@ -1,0 +1,243 @@
+//! What the user is looking at, and what has happened to each transition:
+//! the headless state behind the inspector.
+//!
+//! [`Selection`], [`Inspector`] and [`FiringStats`] are plain resources
+//! kept by [`MirrorPlugin`](crate::MirrorPlugin), so they run, and are
+//! tested, under `MinimalPlugins`. A click reaches them as a
+//! [`CanvasClick`] message carrying a world position; the camera sends one
+//! when a press and release on the canvas did not move far enough to be a
+//! drag, and a test can send one directly.
+
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+use petritype::{Event as NetEvent, NetId, PlaceId, TokenId, TransitionId};
+
+use crate::layout::Layout;
+use crate::mirror::{NetRes, PetritypeEvent};
+use crate::view::{PlaceView, TokenOverflow, TokenView, TransitionView};
+
+/// What the inspector is showing: nothing in particular, or one place,
+/// transition or token.
+///
+/// A click on a node sets it; a click on empty canvas, or `Escape`, clears
+/// it. It is cleared too when the net is replaced (a reset) or its topology
+/// changes, because ids from one net mean nothing in another. A selected
+/// token that is consumed stays selected, and the inspector says it is gone.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Selection {
+    /// Nothing is selected: the inspector shows the net as a whole.
+    #[default]
+    None,
+    /// A place.
+    Place(PlaceId),
+    /// A transition.
+    Transition(TransitionId),
+    /// One token, in the place it was in when it was selected. A token
+    /// never changes place: moving it means consuming it and producing a
+    /// new one.
+    Token {
+        /// The place holding it.
+        place: PlaceId,
+        /// The token.
+        token: TokenId,
+    },
+}
+
+/// Whether the inspector panel is showing.
+///
+/// Hidden at first. `I` and the Inspector button toggle it, and a click
+/// that selects a node opens it. The camera leaves room for it when it is
+/// open.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Inspector {
+    /// Whether the panel is on screen.
+    pub open: bool,
+}
+
+/// A click on the canvas, as opposed to a drag, at a point in world
+/// coordinates. Picks whatever is there into [`Selection`], or clears it.
+#[derive(Message, Debug, Clone, Copy, PartialEq)]
+pub struct CanvasClick {
+    /// Where the click landed, in world coordinates.
+    pub world: Vec2,
+}
+
+/// What has happened to one transition since the net was built.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransitionStats {
+    /// How many firings of it completed: one per `Fired` (a sequential
+    /// firing) or `Distributed` (a staged one, which is how this app fires).
+    pub fired: u64,
+    /// The error of its last firing, if that firing failed. A later
+    /// successful firing clears it.
+    pub last_failure: Option<String>,
+}
+
+/// Per-transition firing counts and last failures, kept from the
+/// [`PetritypeEvent`]s.
+///
+/// Starts empty for each net: when the net is replaced, by a reset or
+/// otherwise, everything recorded about the old one is forgotten.
+#[derive(Resource, Debug, Default)]
+pub struct FiringStats {
+    /// The net these numbers are about.
+    net: Option<NetId>,
+    per_transition: HashMap<TransitionId, TransitionStats>,
+}
+
+impl FiringStats {
+    /// Everything recorded about one transition: zero and no failure if
+    /// nothing has happened to it yet.
+    pub fn of(&self, transition: TransitionId) -> TransitionStats {
+        self.per_transition
+            .get(&transition)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many firings of `transition` have completed.
+    pub fn fired(&self, transition: TransitionId) -> u64 {
+        self.per_transition
+            .get(&transition)
+            .map_or(0, |stats| stats.fired)
+    }
+
+    /// The error of `transition`'s last firing, if it failed.
+    pub fn last_failure(&self, transition: TransitionId) -> Option<&str> {
+        self.per_transition
+            .get(&transition)
+            .and_then(|stats| stats.last_failure.as_deref())
+    }
+
+    /// The net these numbers are about, once any event has been seen.
+    pub fn net(&self) -> Option<NetId> {
+        self.net
+    }
+}
+
+/// Adds the selection, the inspector switch and the firing statistics to
+/// the mirror. Called from [`MirrorPlugin`](crate::MirrorPlugin).
+pub(crate) fn build(app: &mut App) {
+    app.init_resource::<Selection>()
+        .init_resource::<Inspector>()
+        .init_resource::<FiringStats>()
+        .add_message::<CanvasClick>();
+}
+
+/// Counts completed firings and keeps the last failure of each transition,
+/// starting afresh whenever the net is a different one.
+pub(crate) fn track_firings(
+    net: Res<NetRes>,
+    mut stats: ResMut<FiringStats>,
+    mut events: MessageReader<PetritypeEvent>,
+) {
+    let id = net.0.id();
+    if stats.net != Some(id) {
+        stats.net = Some(id);
+        stats.per_transition.clear();
+    }
+    for PetritypeEvent(event) in events.read() {
+        match event {
+            NetEvent::Fired { transition, .. } | NetEvent::Distributed { transition, .. } => {
+                let entry = stats.per_transition.entry(*transition).or_default();
+                entry.fired += 1;
+                entry.last_failure = None;
+            }
+            NetEvent::Failed {
+                transition, error, ..
+            } => {
+                let entry = stats.per_transition.entry(*transition).or_default();
+                entry.last_failure = Some(error.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Forgets the selection when the net it pointed into is gone: a reset
+/// replaces the net, and ids from the old one may name something else in
+/// the new one.
+pub(crate) fn forget_stale_selection(
+    net: Res<NetRes>,
+    mut selection: ResMut<Selection>,
+    mut seen: Local<Option<(NetId, u64)>>,
+) {
+    let key = (net.0.id(), net.0.topology_counter());
+    if seen.is_some_and(|old| old != key) {
+        selection.set_if_neq(Selection::None);
+    }
+    *seen = Some(key);
+}
+
+/// Turns each [`CanvasClick`] into a [`Selection`], and opens the
+/// inspector when the click picked something.
+#[allow(clippy::type_complexity)]
+pub(crate) fn select_at(
+    mut clicks: MessageReader<CanvasClick>,
+    layout: Res<Layout>,
+    mut selection: ResMut<Selection>,
+    mut inspector: ResMut<Inspector>,
+    tokens: Query<(&TokenView, &Transform), Without<TokenOverflow>>,
+    transitions: Query<(&TransitionView, &Transform)>,
+    places: Query<(&PlaceView, &Transform)>,
+) {
+    for click in clicks.read() {
+        let picked = pick(
+            &layout,
+            click.world,
+            tokens
+                .iter()
+                .map(|(view, at)| (view.place, view.id, at.translation.truncate())),
+            transitions
+                .iter()
+                .map(|(view, at)| (view.id, at.translation.truncate())),
+            places
+                .iter()
+                .map(|(view, at)| (view.id, at.translation.truncate())),
+        );
+        selection.set_if_neq(picked);
+        if picked != Selection::None && !inspector.open {
+            inspector.open = true;
+        }
+    }
+}
+
+/// What is at `world`: the nearest drawn token within reach, else a
+/// transition whose box contains it, else a place whose circle does.
+/// Tokens come first because they sit on top of their places.
+///
+/// The hover tooltip and the click share this, so what the tooltip
+/// describes is what a click selects.
+pub(crate) fn pick(
+    layout: &Layout,
+    world: Vec2,
+    tokens: impl IntoIterator<Item = (PlaceId, TokenId, Vec2)>,
+    transitions: impl IntoIterator<Item = (TransitionId, Vec2)>,
+    places: impl IntoIterator<Item = (PlaceId, Vec2)>,
+) -> Selection {
+    let reach = layout.token_radius + 1.0;
+    let token = tokens
+        .into_iter()
+        .map(|(place, token, at)| (place, token, at.distance(world)))
+        .filter(|(_, _, distance)| *distance <= reach)
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    if let Some((place, token, _)) = token {
+        return Selection::Token { place, token };
+    }
+
+    let half = layout.transition_size / 2.0;
+    for (transition, at) in transitions {
+        let offset = (world - at).abs();
+        if offset.x <= half.x && offset.y <= half.y {
+            return Selection::Transition(transition);
+        }
+    }
+
+    for (place, at) in places {
+        if at.distance(world) <= layout.place_radius {
+            return Selection::Place(place);
+        }
+    }
+    Selection::None
+}

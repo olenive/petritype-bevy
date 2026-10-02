@@ -82,6 +82,8 @@ pub struct Palette {
     pub button_text: Color,
     /// The hover tooltip's background.
     pub tooltip: Color,
+    /// The ring around the node or token the inspector is showing.
+    pub selection: Color,
 }
 
 impl Palette {
@@ -108,6 +110,7 @@ impl Palette {
         button_active: Color::srgb_u8(144, 205, 244),
         button_text: Color::srgb_u8(26, 32, 44),
         tooltip: Color::srgb_u8(255, 255, 255),
+        selection: Color::srgb_u8(184, 50, 128),
     };
 
     /// The dark palette.
@@ -133,6 +136,7 @@ impl Palette {
         button_active: Color::srgb_u8(49, 130, 206),
         button_text: Color::srgb_u8(247, 250, 252),
         tooltip: Color::srgb_u8(45, 55, 72),
+        selection: Color::srgb_u8(246, 135, 179),
     };
 
     /// The colour a [`Paint`] role stands for.
@@ -142,6 +146,7 @@ impl Palette {
             Paint::ButtonText => self.button_text,
             Paint::Bar => self.bar,
             Paint::Tooltip => self.tooltip,
+            Paint::Selection => self.selection,
         }
     }
 }
@@ -162,6 +167,10 @@ pub enum Paint {
     Bar,
     /// [`Palette::tooltip`].
     Tooltip,
+    /// [`Palette::selection`]. The selection ring is a gizmo, redrawn every
+    /// frame in `palette.of(Paint::Selection)`, so it follows the theme
+    /// without any entity carrying this role.
+    Selection,
 }
 
 /// The [`Theme`] resource, `ClearColor`, and the system that applies the

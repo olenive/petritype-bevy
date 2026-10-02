@@ -12,3 +12,8 @@ readme = "README.md"
 bevy = "0.19.1"
 # switch to a crates.io version once petritype is published
 petritype = { path = "../petritype-rs/petritype" }
+
+[features]
+# Show a selected token as JSON in the inspector, for places the net marked
+# `serializable`. Turns on petritype's own `serde` feature.
+serde = ["petritype/serde"]

@@ -14,6 +14,7 @@ use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId
 use crate::layout::{Layout, LayoutNode};
 use crate::reset::{self, ResetNet};
 use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, Stepper};
+use crate::selection;
 use crate::view::{
     Departing, EdgeView, EdgeViewKind, Flash, PlaceFlash, PlaceState, PlaceView, TokenOverflow,
     TokenView, TransitionState, TransitionView, Tween, ViewIndex,
@@ -90,8 +91,9 @@ pub enum MirrorSystems {
     Step,
     /// Drain the event log and apply it to the view.
     Mirror,
-    /// Refresh labels, move tokens, time out the flashes, and work out how
-    /// each transition is drawn.
+    /// Refresh labels, move tokens, time out the flashes, work out how each
+    /// transition is drawn, count firings for the inspector, and turn
+    /// canvas clicks into a [`Selection`](crate::Selection).
     Refresh,
 }
 
@@ -106,6 +108,7 @@ pub struct MirrorPlugin;
 
 impl Plugin for MirrorPlugin {
     fn build(&self, app: &mut App) {
+        selection::build(app);
         app.init_resource::<RunMode>()
             .init_resource::<Pace>()
             .init_resource::<Executor>()
@@ -135,6 +138,9 @@ impl Plugin for MirrorPlugin {
                         tick_flash,
                         tick_place_flash,
                         derive_transition_states,
+                        selection::track_firings,
+                        selection::forget_stale_selection,
+                        selection::select_at,
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),

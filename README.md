@@ -41,10 +41,39 @@ idle, so the seeded parcels are visible before anything moves.
 | **Activate** button | Toggle Activate mode. |
 | **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out, with a tooltip saying why, unless the net is resettable and a factory is present. |
 | **Light** / **Dark** button, or `T` | Switch the theme (dark by default). |
+| **Fit** button, or `F` | Frame the whole net again, and keep it framed until the next pan or zoom. Lit while the camera follows the net. |
+| **Inspector** button, or `I` | Show or hide the inspector panel. |
+| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. |
+| `Escape` | Clear the selection. |
+| Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. |
+| Left or middle drag | Pan. A press and release that moves less than 4 pixels is a click. |
 | Hover | A token's full label, a transition's name and state, or a place's name and count. |
 
-The status line shows `fired`, the net's `state` counter, the mode, and how
-many transitions are `in flight`.
+The status line shows `fired`, the net's `state` counter, the mode, how
+many transitions are `in flight`, and that `F` fits the view.
+
+## Camera and inspector
+
+Until you pan or zoom, the camera frames the whole net below the control bar
+(and left of the inspector, when it is open) and reframes when the window is
+resized or the inspector opens or closes. The first pan or zoom hands the
+camera to you; `F`, the Fit button or Reset hands it back. `ViewCamera`
+holds that switch.
+
+The inspector is read-only. With nothing selected it shows the net: counts
+of places, transitions and edges, the fired count, the tie-break, whether the
+net is resettable, the run mode and the executor. For a place: its name, its
+token type, its count, the tokens in it (oldest first, up to 50), and the
+transitions that read or take from it and fill it. For a transition: its
+state, current priority, whether it is enabled, in flight and detachable,
+how many times it has fired, its last failure, its inputs, outputs and
+parameters. For a token: its place and its full label, and, with this
+crate's `serde` feature, its JSON if the place is serializable. The selected
+node gets a ring in the theme's selection colour.
+
+`Selection`, `Inspector` and `FiringStats` are plain resources kept by
+`MirrorPlugin`, so they work, and are tested, without a window. A click
+reaches them as a `CanvasClick` message.
 
 ## The two modes
 
@@ -95,8 +124,7 @@ source; edges that close a cycle are set aside as back-edges and drawn as a
 curve bowing to the right. Within a rank, nodes are ordered to reduce
 crossings. To change it, insert a `Layout` before the app runs: set
 `direction`, `rank_sep` or `node_sep` on a `Layout::default()`, or use
-`Layout::default().with_direction(Direction::LeftRight)`. The camera frames the whole net below the control bar and
-reframes when the window is resized.
+`Layout::default().with_direction(Direction::LeftRight)`.
 
 Tokens are small circles packed inside their place: one in the centre, a ring
 of 6, then a ring of 12. A place holding more than 19 draws 19 and its count
@@ -113,18 +141,22 @@ says the rest.
   the `MirrorSystems` set, so your own systems can order against them. Each
   drained event is also re-emitted as a `PetritypeEvent` message.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
-  (as gizmos), the control bar and the tooltip, frames the camera, and reads
-  the keyboard. It includes **`ThemePlugin`** (`Theme::Light` or
-  `Theme::Dark`, each with a `Palette`; dark is the default).
+  (as gizmos), the control bar, the tooltip and the inspector panel, and
+  reads the mouse and the keyboard. It includes **`ThemePlugin`**
+  (`Theme::Light` or `Theme::Dark`, each with a `Palette`; dark is the
+  default) and **`CameraPlugin`** (framing, panning and zooming).
 
 Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
 `MinimalPlugins` + `MirrorPlugin` with time stepped by hand, bodies run inline
 (`Executor::Inline`) and zero-length moves (`Pace`), and checks after every
 frame that the set of token entities *is* the net's marking.
+`tests/inspect.rs` does the same for the selection, the firing statistics and
+the camera (with a window and a camera spawned by hand).
 
 ## Not here yet
 
-Clicking on nodes, an inspector panel, panning and zooming.
+A way for net authors to register their own controls in the bar: a
+drop-down or fold-out menu of net-specific options.
 
 ## Licence
 

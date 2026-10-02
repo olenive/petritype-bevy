@@ -1,0 +1,531 @@
+//! The inspector: a read-only panel down the right-hand side describing the
+//! net, or the place, transition or token in [`Selection`], and a ring
+//! around whatever is selected.
+//!
+//! Bevy UI, so this needs `DefaultPlugins`; it is added by
+//! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
+//! from a pool that only grows: a refresh rewrites the rows' text and hides
+//! the ones it does not need, and happens only when something it shows
+//! could have changed. It never writes to the net.
+
+use std::collections::HashMap;
+
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::prelude::*;
+use petritype::{EdgeInfo, Net, NetId, PlaceId, TokenId, TransitionId};
+
+use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
+use crate::controls::{BAR_HEIGHT, state_label, truncate};
+use crate::layout::Layout;
+use crate::mirror::{MirrorSystems, NetRes};
+use crate::run::{Executor, RunMode};
+use crate::selection::{FiringStats, Inspector, Selection};
+use crate::theme::{Paint, Theme};
+use crate::view::{TokenOverflow, TransitionState, TransitionView, ViewIndex};
+
+/// How many of a place's tokens the panel lists.
+const TOKEN_ROWS: usize = 50;
+/// The longest token label in the place listing.
+const ROW_LABEL_CHARS: usize = 120;
+/// The longest type name shown.
+const TYPE_CHARS: usize = 200;
+/// The longest label, or JSON rendering, shown for a selected token.
+const BLOCK_CHARS: usize = 2000;
+/// How far one line of the wheel scrolls the panel, in logical pixels.
+const SCROLL_LINE: f32 = 24.0;
+
+/// The panel, its scrolling, and the selection ring.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct InspectorPlugin;
+
+impl Plugin for InspectorPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, setup_panel).add_systems(
+            Update,
+            (
+                (show_panel, refresh_panel, scroll_panel).chain(),
+                draw_selection,
+            )
+                .after(MirrorSystems::Refresh),
+        );
+    }
+}
+
+/// One row of the panel: a text node from the pool, by position.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelRow(usize);
+
+/// How a row is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    /// What the panel is about.
+    Title,
+    /// A section heading.
+    Heading,
+    /// An ordinary line.
+    Body,
+    /// A long block: a label or JSON.
+    Block,
+}
+
+impl RowKind {
+    fn font_size(self) -> f32 {
+        match self {
+            RowKind::Title => 17.0,
+            RowKind::Heading => 14.0,
+            RowKind::Body => 13.0,
+            RowKind::Block => 12.0,
+        }
+    }
+
+    fn margin(self) -> UiRect {
+        match self {
+            RowKind::Title => UiRect::bottom(Val::Px(4.0)),
+            RowKind::Heading => UiRect::top(Val::Px(8.0)),
+            RowKind::Body => UiRect::DEFAULT,
+            RowKind::Block => UiRect::left(Val::Px(8.0)),
+        }
+    }
+}
+
+/// A row's content.
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    kind: RowKind,
+    text: String,
+}
+
+impl Row {
+    fn new(kind: RowKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+}
+
+/// Everything the panel's content depends on besides [`FiringStats`],
+/// compared each frame to decide whether to refresh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PanelKey {
+    selection: Selection,
+    net: NetId,
+    state: u64,
+    topology: u64,
+    fired: u64,
+    view_state: Option<TransitionState>,
+    mode: RunMode,
+    executor: Executor,
+}
+
+/// The panel's root: a scrolling column on the right, below the bar,
+/// hidden until opened.
+fn setup_panel(mut commands: Commands, theme: Res<Theme>) {
+    let palette = theme.palette();
+    commands.spawn((
+        InspectorRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(BAR_HEIGHT),
+            right: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            width: Val::Px(INSPECTOR_WIDTH),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(3.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            overflow: Overflow::scroll_y(),
+            ..default()
+        },
+        ScrollPosition::default(),
+        BackgroundColor(palette.bar),
+        Paint::Bar,
+        // So that the pointer over the panel is known to be over UI, and the
+        // wheel scrolls the panel instead of zooming.
+        Interaction::None,
+        Name::new("petritype inspector"),
+    ));
+}
+
+/// Shows or hides the panel to match [`Inspector::open`].
+fn show_panel(inspector: Res<Inspector>, mut panel: Query<&mut Node, With<InspectorRoot>>) {
+    if !inspector.is_changed() {
+        return;
+    }
+    let wanted = if inspector.open {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut panel {
+        if node.display != wanted {
+            node.display = wanted;
+        }
+    }
+}
+
+/// Rewrites the panel when something it shows may have changed, growing
+/// the row pool if it is too short and hiding the rows it does not use.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn refresh_panel(
+    mut commands: Commands,
+    net: Res<NetRes>,
+    selection: Res<Selection>,
+    inspector: Res<Inspector>,
+    stats: Res<FiringStats>,
+    mode: Res<RunMode>,
+    executor: Res<Executor>,
+    theme: Res<Theme>,
+    index: Res<ViewIndex>,
+    views: Query<&TransitionView>,
+    roots: Query<Entity, With<InspectorRoot>>,
+    mut rows: Query<(&PanelRow, &mut Text, &mut TextFont, &mut Node), Without<InspectorRoot>>,
+    mut shown: Local<Option<PanelKey>>,
+) {
+    if !inspector.open {
+        // Refresh from scratch when it opens again.
+        *shown = None;
+        return;
+    }
+    let Ok(root) = roots.single() else {
+        return;
+    };
+    let state_of = |t: TransitionId| {
+        index
+            .transitions
+            .get(&t)
+            .and_then(|&e| views.get(e).ok())
+            .map(|view| view.state)
+    };
+    let view_state = match *selection {
+        Selection::Transition(t) => state_of(t),
+        _ => None,
+    };
+    let key = PanelKey {
+        selection: *selection,
+        net: net.0.id(),
+        state: net.0.state_counter(),
+        topology: net.0.topology_counter(),
+        fired: net.0.fired_count(),
+        view_state,
+        mode: *mode,
+        executor: *executor,
+    };
+    if *shown == Some(key) && !stats.is_changed() {
+        return;
+    }
+    *shown = Some(key);
+
+    let content = panel_rows(&net.0, *selection, &stats, view_state, *mode, *executor);
+    let mut used = vec![false; content.len()];
+    for (row, mut text, mut font, mut node) in &mut rows {
+        match content.get(row.0) {
+            Some(wanted) => {
+                used[row.0] = true;
+                if text.0 != wanted.text {
+                    text.0.clone_from(&wanted.text);
+                }
+                let size = bevy::text::FontSize::Px(wanted.kind.font_size());
+                if font.font_size != size {
+                    font.font_size = size;
+                }
+                if node.display != Display::Flex {
+                    node.display = Display::Flex;
+                }
+                if node.margin != wanted.kind.margin() {
+                    node.margin = wanted.kind.margin();
+                }
+            }
+            None => {
+                if node.display != Display::None {
+                    node.display = Display::None;
+                }
+            }
+        }
+    }
+    for (k, wanted) in content.iter().enumerate() {
+        if used[k] {
+            continue;
+        }
+        commands.spawn((
+            PanelRow(k),
+            Text::new(wanted.text.clone()),
+            TextFont::from_font_size(wanted.kind.font_size()),
+            // Wrap at words, and inside a word too long for the panel (a
+            // type path, a JSON string), rather than overflow.
+            TextLayout::new(Justify::Left, LineBreak::WordOrCharacter),
+            TextColor(theme.palette().text),
+            Paint::Text,
+            Node {
+                width: Val::Percent(100.0),
+                flex_shrink: 0.0,
+                margin: wanted.kind.margin(),
+                ..default()
+            },
+            ChildOf(root),
+        ));
+    }
+}
+
+/// The wheel scrolls the panel while the pointer is over it.
+fn scroll_panel(
+    mut wheel: MessageReader<MouseWheel>,
+    pointer: Res<UiPointer>,
+    mut panel: Query<(&mut ScrollPosition, &ComputedNode), With<InspectorRoot>>,
+) {
+    let delta: f32 = wheel
+        .read()
+        .map(|e| match e.unit {
+            MouseScrollUnit::Line => e.y * SCROLL_LINE,
+            MouseScrollUnit::Pixel => e.y,
+        })
+        .sum();
+    if delta == 0.0 || !pointer.over_panel {
+        return;
+    }
+    for (mut scroll, computed) in &mut panel {
+        let visible = computed.size().y * computed.inverse_scale_factor();
+        let content = computed.content_size().y * computed.inverse_scale_factor();
+        let max = (content - visible).max(0.0);
+        scroll.y = (scroll.y - delta).clamp(0.0, max);
+    }
+}
+
+/// A ring around the selected place, transition or token, in the
+/// palette's selection colour.
+fn draw_selection(
+    mut gizmos: Gizmos,
+    selection: Res<Selection>,
+    index: Res<ViewIndex>,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    nodes: Query<(&GlobalTransform, Has<TokenOverflow>)>,
+) {
+    let colour = theme.palette().of(Paint::Selection);
+    let entity = match *selection {
+        Selection::None => None,
+        Selection::Place(p) => index.places.get(&p),
+        Selection::Transition(t) => index.transitions.get(&t),
+        Selection::Token { token, .. } => index.tokens.get(&token),
+    };
+    let Some((at, hidden)) = entity.and_then(|&e| nodes.get(e).ok()) else {
+        return;
+    };
+    if hidden {
+        return;
+    }
+    let centre = at.translation().truncate();
+    // Three lines a unit apart, for a ring that reads as thicker than an
+    // outline.
+    for k in 0..3 {
+        let k = k as f32;
+        match *selection {
+            Selection::Place(_) => {
+                gizmos
+                    .circle_2d(centre, layout.place_radius + 5.0 + k, colour)
+                    .resolution(64);
+            }
+            Selection::Transition(_) => {
+                gizmos.rect_2d(
+                    centre,
+                    layout.transition_size + Vec2::splat(10.0 + 2.0 * k),
+                    colour,
+                );
+            }
+            Selection::Token { .. } => {
+                gizmos
+                    .circle_2d(centre, layout.token_radius + 2.0 + k, colour)
+                    .resolution(32);
+            }
+            Selection::None => {}
+        }
+    }
+}
+
+/// `yes` or `no`.
+fn yes_no(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
+/// A token's number, as `#7`.
+fn token_number(token: TokenId) -> String {
+    format!("#{token}")
+}
+
+/// Everything the panel says, row by row.
+fn panel_rows(
+    net: &Net,
+    selection: Selection,
+    stats: &FiringStats,
+    view_state: Option<TransitionState>,
+    mode: RunMode,
+    executor: Executor,
+) -> Vec<Row> {
+    let place_names: HashMap<PlaceId, &str> =
+        net.places().map(|(id, info)| (id, info.name)).collect();
+    let transition_names: HashMap<TransitionId, &str> = net
+        .transitions()
+        .map(|(id, info)| (id, info.name))
+        .collect();
+    let place_name = |p: PlaceId| place_names.get(&p).copied().unwrap_or("<unknown>");
+    let transition_name =
+        |t: TransitionId| transition_names.get(&t).copied().unwrap_or("<unknown>");
+    let body = |text: String| Row::new(RowKind::Body, text);
+    let mut rows = Vec::new();
+
+    match selection {
+        Selection::None => {
+            rows.push(Row::new(RowKind::Title, "Net"));
+            rows.push(body(format!("places: {}", place_names.len())));
+            rows.push(body(format!("transitions: {}", transition_names.len())));
+            rows.push(body(format!("edges: {}", net.edges().count())));
+            rows.push(body(format!("fired: {}", net.fired_count())));
+            rows.push(body(format!("tie-break: {:?}", net.tie_break())));
+            rows.push(body(format!("resettable: {}", yes_no(net.is_resettable()))));
+            rows.push(body(format!("run mode: {}", mode.label())));
+            let executor = match executor {
+                Executor::Threads => "threads",
+                Executor::Inline => "inline",
+            };
+            rows.push(body(format!("executor: {executor}")));
+            rows.push(Row::new(RowKind::Heading, "Click a place or transition."));
+        }
+        Selection::Place(place) => {
+            let Some((_, info)) = net.places().find(|(id, _)| *id == place) else {
+                rows.push(Row::new(RowKind::Title, "Place"));
+                rows.push(body("This place is not in the net.".to_string()));
+                return rows;
+            };
+            rows.push(Row::new(RowKind::Title, format!("Place: {}", info.name)));
+            rows.push(body(format!(
+                "token type: {}",
+                truncate(info.type_name, TYPE_CHARS)
+            )));
+            rows.push(body(format!("count: {}", info.count)));
+            rows.push(body(
+                "order: FIFO, the oldest token is taken first".to_string(),
+            ));
+
+            rows.push(Row::new(RowKind::Heading, "Tokens"));
+            if info.count == 0 {
+                rows.push(body("none".to_string()));
+            }
+            for (token, _) in net.tokens(place).take(TOKEN_ROWS) {
+                let label = net.label(place, token).unwrap_or_default();
+                rows.push(body(format!(
+                    "{} {}",
+                    token_number(token),
+                    truncate(&label, ROW_LABEL_CHARS)
+                )));
+            }
+            if info.count > TOKEN_ROWS {
+                rows.push(body(format!("... and {} more", info.count - TOKEN_ROWS)));
+            }
+
+            let mut takers = Vec::new();
+            let mut fillers = Vec::new();
+            for edge in net.edges() {
+                match edge {
+                    EdgeInfo::Input {
+                        place: p,
+                        transition,
+                        kind,
+                    } if p == place => {
+                        takers.push(format!("{} ({kind:?})", transition_name(transition)));
+                    }
+                    EdgeInfo::Output {
+                        transition,
+                        place: p,
+                        slot,
+                    } if p == place => {
+                        fillers.push(format!("{} (output {slot})", transition_name(transition)));
+                    }
+                    _ => {}
+                }
+            }
+            rows.push(Row::new(RowKind::Heading, "Read or taken by"));
+            if takers.is_empty() {
+                rows.push(body("none".to_string()));
+            }
+            rows.extend(takers.into_iter().map(body));
+            rows.push(Row::new(RowKind::Heading, "Filled by"));
+            if fillers.is_empty() {
+                rows.push(body("none".to_string()));
+            }
+            rows.extend(fillers.into_iter().map(body));
+        }
+        Selection::Transition(transition) => {
+            let Some((_, info)) = net.transitions().find(|(id, _)| *id == transition) else {
+                rows.push(Row::new(RowKind::Title, "Transition"));
+                rows.push(body("This transition is not in the net.".to_string()));
+                return rows;
+            };
+            rows.push(Row::new(
+                RowKind::Title,
+                format!("Transition: {}", info.name),
+            ));
+            if let Some(state) = view_state {
+                rows.push(body(format!("state: {}", state_label(state))));
+            }
+            rows.push(body(format!("priority: {}", net.priority_of(transition))));
+            rows.push(body(format!("enabled: {}", yes_no(info.enabled))));
+            rows.push(body(format!("in flight: {}", yes_no(info.in_flight))));
+            rows.push(body(format!("detachable: {}", yes_no(info.detachable))));
+            let record = stats.of(transition);
+            rows.push(body(format!("times fired: {}", record.fired)));
+            rows.push(body(format!(
+                "last failure: {}",
+                record
+                    .last_failure
+                    .as_deref()
+                    .map_or_else(|| "none".to_string(), |e| truncate(e, BLOCK_CHARS))
+            )));
+
+            rows.push(Row::new(RowKind::Heading, "Inputs"));
+            if info.inputs.is_empty() {
+                rows.push(body("none".to_string()));
+            }
+            for &(place, kind) in info.inputs {
+                rows.push(body(format!("{} ({kind:?})", place_name(place))));
+            }
+            rows.push(Row::new(RowKind::Heading, "Outputs"));
+            if info.outputs.is_empty() {
+                rows.push(body("none".to_string()));
+            }
+            for &place in info.outputs {
+                rows.push(body(place_name(place).to_string()));
+            }
+            rows.push(Row::new(RowKind::Heading, "Params"));
+            if info.params.is_empty() {
+                rows.push(body("none".to_string()));
+            }
+            for param in info.params {
+                rows.push(body(truncate(param, TYPE_CHARS)));
+            }
+        }
+        Selection::Token { place, token } => {
+            rows.push(Row::new(
+                RowKind::Title,
+                format!("Token {}", token_number(token)),
+            ));
+            rows.push(body(format!("place: {}", place_name(place))));
+            let Some(label) = net.label(place, token) else {
+                rows.push(body(
+                    "This token is no longer in the net: a firing took it.".to_string(),
+                ));
+                return rows;
+            };
+            rows.push(Row::new(RowKind::Heading, "Label"));
+            rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
+            #[cfg(feature = "serde")]
+            if let Some(json) = net.json(place, token) {
+                rows.push(Row::new(RowKind::Heading, "JSON"));
+                rows.push(Row::new(
+                    RowKind::Block,
+                    truncate(&format!("{json:#}"), BLOCK_CHARS),
+                ));
+            }
+        }
+    }
+    rows
+}

@@ -36,8 +36,23 @@
 //!   [`TransitionView`], [`TokenView`] and [`EdgeView`] equal to the net.
 //!   It runs under `MinimalPlugins`, which is how it is tested.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
-//!   edges, a camera that frames the net, the control bar, the hover
-//!   tooltip, and the keyboard. It includes [`ThemePlugin`].
+//!   edges, the control bar, the hover tooltip, the inspector panel, the
+//!   mouse and the keyboard. It includes [`ThemePlugin`] and
+//!   [`CameraPlugin`].
+//! - [`CameraPlugin`] frames the net, and pans and zooms it: the wheel and
+//!   the trackpad pinch zoom about the pointer (clamped to [`ZOOM_RANGE`]
+//!   times the fitting scale either way), a left or middle drag pans, and a
+//!   press and release that moved less than [`CLICK_SLOP`] is a click,
+//!   sent as a [`CanvasClick`]. [`ViewCamera::auto_fit`] keeps the net
+//!   framed until the first pan or zoom; `F`, the Fit button and Reset turn
+//!   it back on. Neither the wheel nor a drag starts over the UI.
+//! - The inspector is a read-only panel on the right, [`INSPECTOR_WIDTH`]
+//!   wide: the net's overview, or the place, transition or token in the
+//!   [`Selection`]. [`Inspector`] says whether it is open; [`FiringStats`]
+//!   counts each transition's firings and keeps its last failure. All three
+//!   are headless state kept by [`MirrorPlugin`], so they are tested
+//!   without a window. With the `serde` feature, a token of a serializable
+//!   place is also shown as JSON.
 //! - [`NetFactory`] rebuilds the net for Reset ([`ResetNet`]); a
 //!   [`Generation`] keeps results of bodies from before a reset out of the
 //!   new net.
@@ -46,31 +61,48 @@
 //! - [`PetritypeEvent`] re-emits each drained [`petritype::Event`] as a Bevy
 //!   message.
 //!
+//! # Keys
+//!
+//! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
+//! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
+//! the inspector, and `Escape` clears the selection.
+//!
 //! # Not here yet
 //!
-//! Clicking, an inspector panel, panning and zooming. The view writes to the
-//! net only through `launch` and `distribute`, and only when a [`RunMode`]
-//! or [`Stepper::request_step`] asks it to.
+//! A way for net authors to register their own controls in the bar (a
+//! drop-down or fold-out menu of net-specific options). The view writes to
+//! the net only through `launch` and `distribute`, and only when a
+//! [`RunMode`] or [`Stepper::request_step`] asks it to; the inspector never
+//! writes to it.
 
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![forbid(unsafe_code)]
 
+mod camera;
 mod controls;
+mod inspector;
 mod layout;
 mod mirror;
 mod render;
 mod reset;
 mod run;
+mod selection;
 mod theme;
 mod view;
 
 use bevy::prelude::*;
 
+pub use camera::{
+    CLICK_SLOP, CameraPlugin, INSPECTOR_WIDTH, UiPointer, ViewCamera, ZOOM_RANGE, fit_room,
+    fit_view, screen_to_world, zoom_about,
+};
+pub use controls::BAR_HEIGHT;
 pub use layout::{Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use render::RenderPlugin;
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};
+pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
 pub use theme::{Paint, Palette, Theme, ThemePlugin};
 pub use view::{
     Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, PlaceFlash, PlaceState, PlaceView,

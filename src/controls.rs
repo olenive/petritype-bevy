@@ -2,21 +2,23 @@
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). Everything it does goes through
-//! [`RunMode`], [`Stepper::request_step`] and [`Theme`], which the tests can
-//! set directly.
+//! [`RunMode`], [`Stepper::request_step`], [`Theme`], [`ViewCamera`],
+//! [`Inspector`] and [`Selection`], which the tests can set directly.
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
+use crate::camera::{UiPointer, ViewCamera};
 use crate::layout::Layout;
 use crate::mirror::{MirrorSystems, NetRes};
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
 use crate::run::{RunMode, Stepper};
+use crate::selection::{Inspector, Selection, pick};
 use crate::theme::{Paint, Theme};
 use crate::view::{PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView};
 
 /// The height of the control bar, in logical pixels.
-pub(crate) const BAR_HEIGHT: f32 = 40.0;
+pub const BAR_HEIGHT: f32 = 40.0;
 /// The longest token label the tooltip shows before it is cut.
 const TOOLTIP_CHARS: usize = 120;
 
@@ -34,6 +36,10 @@ enum ControlButton {
     Reset,
     /// Toggles the [`Theme`].
     Theme,
+    /// Frames the whole net again: [`ViewCamera::fit`].
+    Fit,
+    /// Shows or hides the inspector panel.
+    Inspector,
 }
 
 /// The status line in the bar.
@@ -103,6 +109,8 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>) {
             },
             BackgroundColor(palette.bar),
             Paint::Bar,
+            // Only so that the pointer over the bar is known to be over UI.
+            Interaction::None,
             Name::new("petritype control bar"),
         ))
         .with_children(|bar| {
@@ -123,6 +131,13 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>) {
             bar.spawn(button(ControlButton::Theme)).with_children(|b| {
                 b.spawn((label("Light"), ThemeButtonLabel));
             });
+            bar.spawn(button(ControlButton::Fit)).with_children(|b| {
+                b.spawn(label("Fit"));
+            });
+            bar.spawn(button(ControlButton::Inspector))
+                .with_children(|b| {
+                    b.spawn(label("Inspector"));
+                });
             bar.spawn((
                 StatusText,
                 Text::new(String::new()),
@@ -172,11 +187,14 @@ fn toggle(mode: &mut RunMode, target: RunMode) {
 }
 
 /// Acts on a button press.
+#[allow(clippy::too_many_arguments)]
 fn press_buttons(
     buttons: Query<(&Interaction, &ControlButton), Changed<Interaction>>,
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
     mut theme: ResMut<Theme>,
+    mut view: ResMut<ViewCamera>,
+    mut inspector: ResMut<Inspector>,
     mut reset: MessageWriter<ResetNet>,
 ) {
     for (interaction, button) in &buttons {
@@ -195,17 +213,24 @@ fn press_buttons(
                 reset.write(ResetNet);
             }
             ControlButton::Theme => *theme = theme.toggled(),
+            ControlButton::Fit => view.fit(),
+            ControlButton::Inspector => inspector.open = !inspector.open,
         }
     }
 }
 
 /// `Space` toggles Repeat Step, `Right` takes one animated step while idle,
-/// `R` resets, and `T` toggles the theme.
+/// `R` resets, `T` toggles the theme, `I` shows or hides the inspector and
+/// `Escape` clears the selection. (`F`, which frames the net, is read by the
+/// camera.)
+#[allow(clippy::too_many_arguments)]
 fn keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
     mut theme: ResMut<Theme>,
+    mut inspector: ResMut<Inspector>,
+    mut selection: ResMut<Selection>,
     mut reset: MessageWriter<ResetNet>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
@@ -220,14 +245,23 @@ fn keyboard(
     if keys.just_pressed(KeyCode::KeyT) {
         *theme = theme.toggled();
     }
+    if keys.just_pressed(KeyCode::KeyI) {
+        inspector.open = !inspector.open;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        selection.set_if_neq(Selection::None);
+    }
 }
 
 /// Colours each button by whether its mode (or its step) is on and where the pointer is,
 /// and names the theme the theme button would switch to.
+#[allow(clippy::too_many_arguments)]
 fn style_buttons(
     mode: Res<RunMode>,
     stepper: Res<Stepper>,
     theme: Res<Theme>,
+    view: Res<ViewCamera>,
+    inspector: Res<Inspector>,
     net: Res<NetRes>,
     factory: Option<Res<NetFactory>>,
     mut buttons: Query<(&Interaction, &ControlButton, &mut BackgroundColor)>,
@@ -241,6 +275,9 @@ fn style_buttons(
             ControlButton::Step => *mode == RunMode::Idle && stepper.is_busy(),
             ControlButton::RepeatStep => *mode == RunMode::RepeatStep,
             ControlButton::Activate => *mode == RunMode::Activate,
+            // Lit while the camera follows the net by itself.
+            ControlButton::Fit => view.auto_fit,
+            ControlButton::Inspector => inspector.open,
             ControlButton::Reset | ControlButton::Theme => false,
         };
         let colour = match interaction {
@@ -268,14 +305,14 @@ fn style_buttons(
     }
 }
 
-/// `fired: N   state: M   mode: ...   in flight: k`.
+/// `fired: N   state: M   mode: ...   in flight: k   F: fit`.
 fn update_status(
     net: Res<NetRes>,
     mode: Res<RunMode>,
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
     let line = format!(
-        "fired: {}   state: {}   mode: {}   in flight: {}",
+        "fired: {}   state: {}   mode: {}   in flight: {}   F: fit",
         net.0.fired_count(),
         net.0.state_counter(),
         mode.label(),
@@ -290,17 +327,18 @@ fn update_status(
 
 /// Shows what is under the pointer: a token's full label, a transition's
 /// name and state, or a place's name and count — or, over a Reset button
-/// that is off, why it is off.
+/// that is off, why it is off. Nothing over the inspector panel.
 ///
 /// Hit-testing is done by hand — the cursor through the camera into the
-/// world, then the nearest token, transition or place whose shape contains
-/// it — because three shapes do not need the picking plugins.
+/// world, then [`pick`], the same test a click uses — because three shapes
+/// do not need the picking plugins.
 #[allow(clippy::too_many_arguments)]
 fn hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
     net: Res<NetRes>,
     layout: Res<Layout>,
+    pointer: Res<UiPointer>,
     tokens: Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
     transitions: Query<(&TransitionView, &GlobalTransform)>,
     places: Query<(&PlaceView, &GlobalTransform)>,
@@ -322,12 +360,26 @@ fn hover(
             let why = reset_blocker(factory.is_some(), &net.0).filter(|_| over_reset)?;
             return Some((cursor, why.to_string()));
         }
+        if pointer.over_ui {
+            return None;
+        }
         let (camera, camera_transform) = cameras.single().ok()?;
         let world = camera.viewport_to_world_2d(camera_transform, cursor).ok()?;
-        Some((
-            cursor,
-            describe(&net, &layout, world, &tokens, &transitions, &places)?,
-        ))
+        let at = |t: &GlobalTransform| t.translation().truncate();
+        let picked = pick(
+            &layout,
+            world,
+            tokens.iter().map(|(v, t)| (v.place, v.id, at(t))),
+            transitions.iter().map(|(v, t)| (v.id, at(t))),
+            places.iter().map(|(v, t)| (v.id, at(t))),
+        );
+        let state = |id| {
+            transitions
+                .iter()
+                .find(|(v, _)| v.id == id)
+                .map_or(TransitionState::Idle, |(v, _)| v.state)
+        };
+        Some((cursor, describe(&net, picked, &tokens, state)?))
     })();
 
     let Some((cursor, text)) = found else {
@@ -346,58 +398,44 @@ fn hover(
     }
 }
 
-/// What the tooltip says about whatever is at `world`, if anything:
-/// tokens first, because they sit on top of their places.
+/// What the tooltip says about whatever was picked, if anything.
 fn describe(
     net: &NetRes,
-    layout: &Layout,
-    world: Vec2,
+    picked: Selection,
     tokens: &Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
-    transitions: &Query<(&TransitionView, &GlobalTransform)>,
-    places: &Query<(&PlaceView, &GlobalTransform)>,
+    state_of: impl Fn(petritype::TransitionId) -> TransitionState,
 ) -> Option<String> {
-    let reach = layout.token_radius + 1.0;
-    let token = tokens
-        .iter()
-        .map(|(view, at)| (view, at.translation().truncate().distance(world)))
-        .filter(|(_, distance)| *distance <= reach)
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((view, _)) = token {
-        return Some(truncate(&view.label, TOOLTIP_CHARS));
-    }
-
-    let half = layout.transition_size / 2.0;
-    for (view, at) in transitions {
-        let offset = (world - at.translation().truncate()).abs();
-        if offset.x <= half.x && offset.y <= half.y {
+    match picked {
+        Selection::None => None,
+        Selection::Token { token, .. } => tokens
+            .iter()
+            .find(|(view, _)| view.id == token)
+            .map(|(view, _)| truncate(&view.label, TOOLTIP_CHARS)),
+        Selection::Transition(id) => {
             let name = net
                 .0
                 .transitions()
-                .find(|(id, _)| *id == view.id)
+                .find(|(t, _)| *t == id)
                 .map(|(_, info)| info.name.to_string())
                 .unwrap_or_default();
-            return Some(format!("{name}\n{}", state_label(view.state)));
+            Some(format!("{name}\n{}", state_label(state_of(id))))
         }
-    }
-
-    for (view, at) in places {
-        if at.translation().truncate().distance(world) <= layout.place_radius {
+        Selection::Place(id) => {
             let name = net
                 .0
                 .places()
-                .find(|(id, _)| *id == view.id)
+                .find(|(p, _)| *p == id)
                 .map(|(_, info)| info.name.to_string())
                 .unwrap_or_default();
-            let count = net.0.count(view.id);
+            let count = net.0.count(id);
             let noun = if count == 1 { "token" } else { "tokens" };
-            return Some(format!("{name}\n{count} {noun}"));
+            Some(format!("{name}\n{count} {noun}"))
         }
     }
-    None
 }
 
-/// A transition state as the tooltip names it.
-fn state_label(state: TransitionState) -> &'static str {
+/// A transition state as the tooltip and the inspector name it.
+pub(crate) fn state_label(state: TransitionState) -> &'static str {
     match state {
         TransitionState::Idle => "idle",
         TransitionState::Fireable => "fireable",
@@ -410,7 +448,7 @@ fn state_label(state: TransitionState) -> &'static str {
 
 /// The first `max` characters of a label, with `...` if it was cut. ASCII
 /// only, because Bevy's bundled font has no ellipsis glyph.
-fn truncate(label: &str, max: usize) -> String {
+pub(crate) fn truncate(label: &str, max: usize) -> String {
     if label.chars().count() <= max {
         label.to_string()
     } else {
