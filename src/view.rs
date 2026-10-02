@@ -1,0 +1,249 @@
+//! What the mirror spawns.
+//!
+//! The components here are the *view*: one entity per place, transition,
+//! edge and token, each carrying the net-side identifier it stands for, plus
+//! the highlight state and the tweens that animate tokens between places.
+//! They hold no rendering of their own, so the whole mirror runs under
+//! `MinimalPlugins` and the tests need no window.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use bevy::prelude::*;
+use petritype::{EdgeKind, PlaceId, TokenId, TransitionId};
+
+/// How long a [`Flash`] or a [`PlaceFlash`] lasts.
+pub const FLASH_DURATION: Duration = Duration::from_millis(400);
+
+/// The entity for one place of the net.
+///
+/// The name and the token count are *not* copied here: they are read from
+/// the net through [`NetRes`](crate::NetRes), which can never go stale.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaceView {
+    /// The place this entity stands for.
+    pub id: PlaceId,
+    /// How it is highlighted.
+    pub state: PlaceState,
+}
+
+/// How a place is highlighted.
+///
+/// Set by the event mirror when a firing takes tokens out of the place or
+/// puts tokens into it. Under Repeat Step the highlight lasts until the
+/// step's animation is over; otherwise a [`PlaceFlash`] clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PlaceState {
+    /// Nothing is happening here.
+    #[default]
+    Idle,
+    /// A firing just took its inputs from here.
+    InputSelected,
+    /// A firing just put its outputs here.
+    OutputSelected,
+}
+
+/// A countdown on a highlighted place, after which it goes back to
+/// [`PlaceState::Idle`]. It does not tick while a Repeat Step firing is
+/// under way, because that firing clears its own highlights when its
+/// animation ends.
+#[derive(Component, Debug)]
+pub struct PlaceFlash(
+    /// The countdown, ticked with `Time::delta`.
+    pub Timer,
+);
+
+impl Default for PlaceFlash {
+    fn default() -> Self {
+        Self(Timer::new(FLASH_DURATION, TimerMode::Once))
+    }
+}
+
+/// The entity for one transition of the net, with how it should be drawn.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionView {
+    /// The transition this entity stands for.
+    pub id: TransitionId,
+    /// How it is drawn right now.
+    pub state: TransitionState,
+}
+
+/// How a transition is drawn.
+///
+/// Derived every frame from the net and the run state, in this order of
+/// precedence: a failure [`Flash`] wins, then being the one Repeat Step
+/// chose, then being in flight, then the switch, then fireability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransitionState {
+    /// Switched on, but cannot fire right now.
+    #[default]
+    Idle,
+    /// Could fire right now.
+    Fireable,
+    /// Chosen by Repeat Step: its inputs are travelling to it, or its
+    /// outputs are travelling away from it.
+    Selected,
+    /// In flight: its body is running.
+    Running,
+    /// Its last firing failed, for the length of a [`Flash`].
+    Failed,
+    /// Switched off with `Net::disable`.
+    Disabled,
+}
+
+/// A countdown on a transition whose firing failed, during which it is
+/// drawn [`TransitionState::Failed`].
+#[derive(Component, Debug)]
+pub struct Flash(
+    /// The countdown, ticked with `Time::delta`.
+    pub Timer,
+);
+
+impl Default for Flash {
+    fn default() -> Self {
+        Self(Timer::new(FLASH_DURATION, TimerMode::Once))
+    }
+}
+
+/// The entity for one token, in the place that holds it.
+///
+/// A `TokenView` lives exactly as long as its token is in a place: it is
+/// added by the event that put the token there and taken off by the event
+/// that took it out, so the set of these components is the net's marking. A
+/// consumed token's entity is not despawned at once, though: it loses its
+/// `TokenView`, gains a [`Departing`], and travels to the transition that
+/// took it before it goes.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct TokenView {
+    /// The token this entity stands for.
+    pub id: TokenId,
+    /// The place holding it.
+    pub place: PlaceId,
+    /// The token rendered with `Net::label`, refreshed when it is mutated.
+    pub label: String,
+}
+
+/// A token entity whose token has been consumed, travelling to the
+/// transition that consumed it. It is despawned when its [`Tween`] ends:
+/// the transition "absorbs" it.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Departing {
+    /// The transition it is travelling to.
+    pub transition: TransitionId,
+    /// The token it stood for, which is no longer in its place.
+    pub token: TokenId,
+}
+
+/// A token past the [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)th in its place:
+/// it sits at the place's centre and is not drawn. The place's count says it
+/// is there.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenOverflow;
+
+/// A straight-line move of an entity's translation, eased in and out.
+///
+/// The mirror puts one on a token entity whenever its target changes, always
+/// starting from where the entity is *now*, so a token retargeted mid-flight
+/// turns from where it was rather than jumping.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Tween {
+    /// Where the move started.
+    pub from: Vec2,
+    /// Where it ends.
+    pub to: Vec2,
+    /// How far through it is.
+    pub elapsed: Duration,
+    /// How long it takes. Zero means "arrive on the next tick".
+    pub duration: Duration,
+}
+
+impl Tween {
+    /// A move that has not started yet.
+    pub fn new(from: Vec2, to: Vec2, duration: Duration) -> Self {
+        Self {
+            from,
+            to,
+            elapsed: Duration::ZERO,
+            duration,
+        }
+    }
+
+    /// How far along the path, from 0 to 1, after easing.
+    pub fn progress(&self) -> f32 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let t = (self.elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        // Smoothstep: slow away, fast through the middle, slow arriving.
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Where the entity is right now.
+    pub fn position(&self) -> Vec2 {
+        self.from.lerp(self.to, self.progress())
+    }
+
+    /// Whether the move is over.
+    pub fn is_finished(&self) -> bool {
+        self.elapsed >= self.duration
+    }
+}
+
+/// The entity for one edge, between the two entities it joins.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeView {
+    /// Where the arrow starts: the place for an input edge, the transition
+    /// for an output one.
+    pub from: Entity,
+    /// Where the arrow ends.
+    pub to: Entity,
+    /// Which direction this is, and what it carries.
+    pub kind: EdgeViewKind,
+    /// Whether the layout set this edge aside to break a cycle, in which
+    /// case it is drawn as a curve bowing out to one side.
+    pub back: bool,
+}
+
+/// The two directions an [`EdgeView`] can have, carrying what each one knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EdgeViewKind {
+    /// place → transition, with how the transition reads the place.
+    Input(EdgeKind),
+    /// transition → place, with the output slot it writes into.
+    Output {
+        /// The place's index among the transition's declared outputs.
+        slot: usize,
+    },
+}
+
+/// Which view entity stands for which part of the net.
+///
+/// Rebuilt from scratch whenever the net's `topology_counter` moves; the
+/// token map is kept exact by the event mirror, so after every frame its keys
+/// are precisely the tokens in the net.
+#[derive(Resource, Debug, Default)]
+pub struct ViewIndex {
+    /// One entity per place.
+    pub places: HashMap<PlaceId, Entity>,
+    /// One entity per transition.
+    pub transitions: HashMap<TransitionId, Entity>,
+    /// One entity per token currently in the net.
+    pub tokens: HashMap<TokenId, Entity>,
+    /// One entity per edge, in the order `Net::edges` reported them.
+    pub edges: Vec<Entity>,
+    /// The places in declaration order.
+    pub place_order: Vec<PlaceId>,
+    /// The transitions in declaration order.
+    pub transition_order: Vec<TransitionId>,
+    /// The `topology_counter` this view was built from, or `None` before the
+    /// first build.
+    pub(crate) topology_counter: Option<u64>,
+}
+
+impl ViewIndex {
+    /// The `topology_counter` this view was built from, or `None` if it has
+    /// not been built yet.
+    pub fn topology_counter(&self) -> Option<u64> {
+        self.topology_counter
+    }
+}

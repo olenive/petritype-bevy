@@ -1,0 +1,384 @@
+//! The two run modes, and the systems that launch, run and distribute
+//! firings for them.
+//!
+//! Both modes use the net's staged API — [`Net::launch`], [`Firing::run`],
+//! [`Net::distribute`] — and never [`Net::step`]: the body of a firing runs
+//! off the main thread (unless [`Executor::Inline`] says otherwise) and its
+//! [`Completed`] comes back over a channel that a system polls every frame,
+//! so a slow body never freezes the window.
+//!
+//! - **Repeat Step** ([`RunMode::RepeatStep`]) is for watching. One firing at
+//!   a time, chosen by the net's own selector (`Net::select`), and the net
+//!   waits for the animation: the [`Stepper`] launches,
+//!   waits for the consumed tokens to reach the transition, runs the body,
+//!   distributes, waits for the produced tokens to land, and only then
+//!   chooses again.
+//! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
+//!   launches everything fireable, as the concurrent driver does, and
+//!   distributes completions as they arrive. Animation is cosmetic and
+//!   nothing waits for it.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use bevy::prelude::*;
+use petritype::{Completed, Firing, TransitionId};
+
+use crate::mirror::NetRes;
+use crate::view::{Departing, PlaceFlash, PlaceState, PlaceView, Tween};
+
+/// What the app is doing with the net.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RunMode {
+    /// Nothing is launched. Firings already in flight are still distributed
+    /// when their bodies finish, and a single step can still be requested
+    /// with [`Stepper::request_step`].
+    #[default]
+    Idle,
+    /// One firing at a time, each waiting for its animation. Goes back to
+    /// [`Idle`](RunMode::Idle) by itself when nothing is fireable and
+    /// nothing is in flight.
+    RepeatStep,
+    /// Everything fireable, every frame, as fast as the net allows. Goes back
+    /// to [`Idle`](RunMode::Idle) by itself when nothing is fireable and
+    /// nothing is in flight.
+    Activate,
+}
+
+impl RunMode {
+    /// The mode as the status line names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            RunMode::Idle => "idle",
+            RunMode::RepeatStep => "repeat step",
+            RunMode::Activate => "activate",
+        }
+    }
+}
+
+/// How long a token takes to travel, in each mode.
+///
+/// Set both to [`Duration::ZERO`] and every move completes on the frame it
+/// starts, which is how the tests run a whole Repeat Step in a handful of
+/// updates.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// A move under Repeat Step, or while idle: slow enough to follow.
+    pub step_tween: Duration,
+    /// A move under Activate: quick, because nothing waits for it.
+    pub activate_tween: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            step_tween: Duration::from_millis(700),
+            activate_tween: Duration::from_millis(200),
+        }
+    }
+}
+
+impl Pace {
+    /// How long a move started now takes.
+    pub fn tween_for(&self, mode: RunMode) -> Duration {
+        match mode {
+            RunMode::Activate => self.activate_tween,
+            RunMode::Idle | RunMode::RepeatStep => self.step_tween,
+        }
+    }
+}
+
+/// Where a firing's body runs.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Executor {
+    /// On a thread of its own, so a slow body never stalls a frame. The
+    /// result arrives over a channel on some later frame.
+    #[default]
+    Threads,
+    /// Right there in the system that launched it. The result still goes
+    /// through the channel, and is distributed on the next frame, so the
+    /// frame-by-frame sequence is the same as with threads — only exactly
+    /// reproducible, which is what a test wants.
+    Inline,
+}
+
+/// Where the Repeat Step state machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StepPhase {
+    /// Waiting to choose the next transition.
+    #[default]
+    Ready,
+    /// The transition was launched; its consumed tokens are travelling to
+    /// it, and its body has not been run yet.
+    Absorbing(TransitionId),
+    /// The body is running.
+    Running(TransitionId),
+    /// The firing was distributed (or failed); its produced (or restored)
+    /// tokens are travelling to their places.
+    Settling(TransitionId),
+}
+
+impl StepPhase {
+    /// The transition the step is about, unless it is [`Ready`](StepPhase::Ready).
+    pub fn transition(self) -> Option<TransitionId> {
+        match self {
+            StepPhase::Ready => None,
+            StepPhase::Absorbing(t) | StepPhase::Running(t) | StepPhase::Settling(t) => Some(t),
+        }
+    }
+}
+
+/// The Repeat Step state machine: one firing at a time, paced by its
+/// animation.
+///
+/// It also does single steps: [`request_step`](Stepper::request_step) runs
+/// the same machine once and leaves the mode alone.
+#[derive(Resource, Debug, Default)]
+pub struct Stepper {
+    phase: StepPhase,
+    /// The launched firing, held here between launch and run so that its
+    /// body does not start until its inputs have arrived. A `Mutex` only
+    /// because a resource must be `Sync` and a `Firing` is merely `Send`;
+    /// nothing ever contends for it.
+    firing: Mutex<Option<Firing>>,
+    single: bool,
+}
+
+impl Stepper {
+    /// Where the machine is.
+    pub fn phase(&self) -> StepPhase {
+        self.phase
+    }
+
+    /// Whether a step is under way.
+    pub fn is_busy(&self) -> bool {
+        self.phase != StepPhase::Ready
+    }
+
+    /// Back to [`Ready`](StepPhase::Ready), dropping any launched firing it
+    /// was holding. Only for a reset, where the net that firing belongs to
+    /// is being thrown away with it.
+    pub(crate) fn reset(&mut self) {
+        self.phase = StepPhase::Ready;
+        self.single = false;
+        *self
+            .firing
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Asks for one animated step, as the Step button and the `Right` key
+    /// do. Ignored, not queued, while a step is under way: a second click
+    /// during an animation would otherwise fire a transition the user has
+    /// not seen chosen yet. Does nothing if nothing is fireable.
+    pub fn request_step(&mut self) {
+        if !self.is_busy() {
+            self.single = true;
+        }
+    }
+}
+
+/// Which net a firing was launched on, counted in resets.
+///
+/// A body running on a thread cannot be cancelled, so after a reset it still
+/// finishes and posts its result — for a net that no longer exists. Every
+/// launch is tagged with the generation current at the time, a reset bumps
+/// it, and a completion from an older generation is discarded instead of
+/// being handed to the new net.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Generation {
+    current: u64,
+    discarded: u64,
+}
+
+impl Generation {
+    /// The generation launches are tagged with now: how many resets there
+    /// have been.
+    pub fn current(&self) -> u64 {
+        self.current
+    }
+
+    /// How many completions from an earlier generation have been thrown
+    /// away.
+    pub fn discarded(&self) -> u64 {
+        self.discarded
+    }
+
+    /// Starts a new generation, orphaning everything still in flight.
+    pub(crate) fn bump(&mut self) {
+        self.current += 1;
+    }
+}
+
+/// The channel completed firings come home on, each tagged with the
+/// [`Generation`] it was launched in.
+#[derive(Resource, Debug)]
+pub(crate) struct Completions {
+    tx: Sender<(u64, Completed)>,
+    /// A `Mutex` only because a `Receiver` is not `Sync`.
+    rx: Mutex<Receiver<(u64, Completed)>>,
+}
+
+impl Default for Completions {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx: Mutex::new(rx),
+        }
+    }
+}
+
+/// Runs a launched firing's body where the [`Executor`] says, and posts the
+/// result to the channel.
+fn start(executor: Executor, completions: &Completions, generation: u64, firing: Firing) {
+    let tx = completions.tx.clone();
+    match executor {
+        // The receiver lives in the same resource as this sender, so a send
+        // can only fail while the app is being torn down, and then nothing
+        // is left to distribute to.
+        Executor::Inline => drop(tx.send((generation, firing.run()))),
+        Executor::Threads => {
+            std::thread::spawn(move || drop(tx.send((generation, firing.run()))));
+        }
+    }
+}
+
+/// Distributes every firing whose body has finished, whatever the mode:
+/// stopping a mode stops launches, never homecomings.
+pub(crate) fn collect_completions(
+    completions: Res<Completions>,
+    mut generation: ResMut<Generation>,
+    mut net: ResMut<NetRes>,
+) {
+    let rx = completions
+        .rx
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (launched_in, completed) in rx.try_iter() {
+        if launched_in != generation.current {
+            // Launched on a net a reset threw away. Dropping it strands that
+            // transition in flight, but the net it is stranded in is gone.
+            generation.discarded += 1;
+            debug!("discarded a completion from before a reset");
+            continue;
+        }
+        // A failure is already in the event log, where the mirror shows it.
+        if let Err(error) = net.0.distribute(completed) {
+            debug!("{error}");
+        }
+    }
+}
+
+/// Activate: launch everything fireable, start every body, and go idle at
+/// quiescence.
+///
+/// The selector is not consulted, exactly as in the core's concurrent
+/// driver: there is no choice to make when everything is launched.
+pub(crate) fn activate(
+    mut mode: ResMut<RunMode>,
+    executor: Res<Executor>,
+    completions: Res<Completions>,
+    generation: Res<Generation>,
+    mut net: ResMut<NetRes>,
+) {
+    if *mode != RunMode::Activate {
+        return;
+    }
+    let fireable = net.0.fireable();
+    if fireable.is_empty() {
+        if net.0.in_flight().is_empty() {
+            *mode = RunMode::Idle;
+        }
+        return;
+    }
+    for transition in fireable {
+        // An earlier launch in this sweep may have taken the tokens this one
+        // wanted: that is the conflict being resolved, not an error.
+        if let Ok(firing) = net.0.launch(transition) {
+            start(*executor, &completions, generation.current, firing);
+        }
+    }
+}
+
+/// Repeat Step, and single steps: one phase of the state machine per frame
+/// at most.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step(
+    mut commands: Commands,
+    mut mode: ResMut<RunMode>,
+    mut stepper: ResMut<Stepper>,
+    executor: Res<Executor>,
+    completions: Res<Completions>,
+    generation: Res<Generation>,
+    mut net: ResMut<NetRes>,
+    animating: Query<(), With<Tween>>,
+    departing: Query<&Departing>,
+    mut places: Query<(Entity, &mut PlaceView)>,
+) {
+    match stepper.phase {
+        StepPhase::Ready => {
+            if *mode != RunMode::RepeatStep && !stepper.single {
+                return;
+            }
+            // One firing at a time: wait out the animation, and anything
+            // Activate left in the air.
+            if !animating.is_empty() || !net.0.in_flight().is_empty() {
+                return;
+            }
+            stepper.single = false;
+            // The net's own choice — its installed selector, or the default
+            // rule — so a step here is the firing `Net::step` would make.
+            // `None` means nothing is fireable or the selector declined;
+            // either way, as for `step`, there is nothing to do.
+            let Some(transition) = net.0.select() else {
+                if *mode == RunMode::RepeatStep {
+                    *mode = RunMode::Idle;
+                }
+                return;
+            };
+            match net.0.launch(transition) {
+                Ok(firing) => {
+                    *stepper
+                        .firing
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(firing);
+                    stepper.phase = StepPhase::Absorbing(transition);
+                }
+                Err(error) => warn!("{error}"),
+            }
+        }
+        StepPhase::Absorbing(transition) => {
+            if departing.iter().any(|d| d.transition == transition) {
+                return;
+            }
+            let firing = stepper
+                .firing
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(firing) = firing {
+                start(*executor, &completions, generation.current, firing);
+            }
+            stepper.phase = StepPhase::Running(transition);
+        }
+        StepPhase::Running(transition) => {
+            if !net.0.is_in_flight(transition) {
+                stepper.phase = StepPhase::Settling(transition);
+            }
+        }
+        StepPhase::Settling(_) => {
+            if !animating.is_empty() {
+                return;
+            }
+            for (entity, mut place) in &mut places {
+                if place.state != PlaceState::Idle {
+                    place.state = PlaceState::Idle;
+                }
+                commands.entity(entity).remove::<PlaceFlash>();
+            }
+            stepper.phase = StepPhase::Ready;
+        }
+    }
+}

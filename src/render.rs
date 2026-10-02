@@ -1,0 +1,479 @@
+//! The drawing half: meshes, sprites, text and gizmos hung on the view
+//! entities the mirror spawned, and a camera that frames them.
+//!
+//! Everything here needs `DefaultPlugins`. Places are filled circles with an
+//! outline, transitions are boxes coloured by [`TransitionState`], tokens are
+//! small circles packed inside their place, and edges are gizmo arrows —
+//! straight for forward edges, curved for the back-edges the layout set
+//! aside. Every colour comes from the [`Theme`]'s palette.
+
+use bevy::prelude::*;
+use bevy::sprite::Anchor;
+use bevy::window::PrimaryWindow;
+
+use crate::controls::{self, BAR_HEIGHT};
+use crate::layout::{Direction, Layout};
+use crate::mirror::{MirrorSystems, NetRes};
+use crate::theme::{Paint, Palette, Theme, ThemePlugin};
+use crate::view::{
+    Departing, EdgeView, EdgeViewKind, PlaceState, PlaceView, TokenOverflow, TokenView,
+    TransitionState, TransitionView,
+};
+
+/// How long an arrowhead is.
+const TIP_LENGTH: f32 = 10.0;
+/// How many straight segments a curved back-edge is drawn with.
+const CURVE_SEGMENTS: usize = 20;
+/// Room left of a top-down drawing for the place names.
+const LABEL_ROOM: f32 = 140.0;
+/// Room around the drawing when the camera frames it.
+const FRAME_MARGIN: f32 = 30.0;
+
+/// The meshes and materials every view entity shares. Recolouring one of
+/// these materials recolours every entity using it, which is what makes a
+/// theme change cheap.
+#[derive(Resource, Debug)]
+struct ViewAssets {
+    place_mesh: Handle<Mesh>,
+    token_mesh: Handle<Mesh>,
+    place_idle: Handle<ColorMaterial>,
+    place_input: Handle<ColorMaterial>,
+    place_output: Handle<ColorMaterial>,
+    token: Handle<ColorMaterial>,
+}
+
+impl ViewAssets {
+    fn place_material(&self, state: PlaceState) -> Handle<ColorMaterial> {
+        match state {
+            PlaceState::Idle => self.place_idle.clone(),
+            PlaceState::InputSelected => self.place_input.clone(),
+            PlaceState::OutputSelected => self.place_output.clone(),
+        }
+    }
+}
+
+/// The text beside a place showing how many tokens it holds.
+#[derive(Component, Debug)]
+struct PlaceCountText;
+
+/// Draws whatever [`MirrorPlugin`](crate::MirrorPlugin) has mirrored, and
+/// adds the control bar, the hover tooltip and the keyboard.
+///
+/// Needs `DefaultPlugins`. It provides its own `Camera2d` unless the app
+/// already has one, and frames the net in it whenever the layout or the
+/// window size changes. Includes [`ThemePlugin`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RenderPlugin;
+
+impl Plugin for RenderPlugin {
+    fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<ThemePlugin>() {
+            app.add_plugins(ThemePlugin);
+        }
+        app.add_systems(Startup, setup_render).add_systems(
+            Update,
+            (
+                attach_place_visuals,
+                attach_transition_visuals,
+                attach_token_visuals,
+                restyle_places,
+                restyle_transitions,
+                recolour_materials,
+                token_visibility,
+                update_place_counts,
+                draw_edges,
+                fit_camera,
+            )
+                .after(MirrorSystems::Refresh),
+        );
+        controls::build(app);
+    }
+}
+
+/// Creates the shared assets, and the camera if nothing else has.
+fn setup_render(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    cameras: Query<(), With<Camera2d>>,
+) {
+    let palette = theme.palette();
+    commands.insert_resource(ViewAssets {
+        place_mesh: meshes.add(Circle::new(layout.place_radius)),
+        token_mesh: meshes.add(Circle::new(layout.token_radius)),
+        place_idle: materials.add(ColorMaterial::from_color(palette.place_fill)),
+        place_input: materials.add(ColorMaterial::from_color(palette.place_input)),
+        place_output: materials.add(ColorMaterial::from_color(palette.place_output)),
+        token: materials.add(ColorMaterial::from_color(palette.token)),
+    });
+    if cameras.is_empty() {
+        commands.spawn((Camera2d, Name::new("petritype camera")));
+    }
+}
+
+/// A filled circle, with the place's name and token count beside it: to
+/// the left in a top-down layout, where nothing else is, and above and
+/// below in a left-right one.
+fn attach_place_visuals(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    net: Res<NetRes>,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    places: Query<(Entity, &PlaceView), Added<PlaceView>>,
+) {
+    let text = theme.palette().text;
+    let r = layout.place_radius;
+    let (name_at, count_at, anchor) = match layout.direction {
+        Direction::TopDown => (
+            Vec2::new(-r - 10.0, 9.0),
+            Vec2::new(-r - 10.0, -9.0),
+            Anchor::CENTER_RIGHT,
+        ),
+        Direction::LeftRight => (
+            Vec2::new(0.0, r + 14.0),
+            Vec2::new(0.0, -r - 12.0),
+            Anchor::CENTER,
+        ),
+    };
+    for (entity, view) in &places {
+        let name = net
+            .0
+            .places()
+            .find(|(id, _)| *id == view.id)
+            .map(|(_, info)| info.name.to_string())
+            .unwrap_or_default();
+        commands.entity(entity).insert((
+            Mesh2d(assets.place_mesh.clone()),
+            MeshMaterial2d(assets.place_material(view.state)),
+        ));
+        commands.spawn((
+            Text2d::new(name),
+            TextFont::from_font_size(15.0),
+            TextColor(text),
+            Paint::Text,
+            anchor,
+            Transform::from_translation(name_at.extend(1.0)),
+            ChildOf(entity),
+            Name::new("place name"),
+        ));
+        commands.spawn((
+            PlaceCountText,
+            Text2d::new(count_text(net.0.count(view.id))),
+            TextFont::from_font_size(12.0),
+            TextColor(text),
+            Paint::Text,
+            anchor,
+            Transform::from_translation(count_at.extend(1.0)),
+            ChildOf(entity),
+            Name::new("place count"),
+        ));
+    }
+}
+
+/// A box with the transition's name on it.
+fn attach_transition_visuals(
+    mut commands: Commands,
+    net: Res<NetRes>,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    transitions: Query<(Entity, &TransitionView), Added<TransitionView>>,
+) {
+    let palette = theme.palette();
+    for (entity, view) in &transitions {
+        let name = net
+            .0
+            .transitions()
+            .find(|(id, _)| *id == view.id)
+            .map(|(_, info)| info.name.to_string())
+            .unwrap_or_default();
+        commands.entity(entity).insert(Sprite::from_color(
+            transition_colour(&palette, view.state),
+            layout.transition_size,
+        ));
+        commands.spawn((
+            Text2d::new(name),
+            TextFont::from_font_size(14.0),
+            TextColor(palette.text),
+            Paint::Text,
+            Transform::from_xyz(0.0, 0.0, 1.0),
+            ChildOf(entity),
+            Name::new("transition name"),
+        ));
+    }
+}
+
+/// A small circle, for every token entity that has none yet — including a
+/// token that was produced and consumed within one frame, which never had a
+/// `TokenView` long enough to be seen as added.
+#[allow(clippy::type_complexity)]
+fn attach_token_visuals(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    tokens: Query<Entity, (Or<(With<TokenView>, With<Departing>)>, Without<Mesh2d>)>,
+) {
+    for entity in &tokens {
+        commands.entity(entity).insert((
+            Mesh2d(assets.token_mesh.clone()),
+            MeshMaterial2d(assets.token.clone()),
+        ));
+    }
+}
+
+/// Swaps a place's material when its highlight changes.
+fn restyle_places(
+    assets: Res<ViewAssets>,
+    mut places: Query<(&PlaceView, &mut MeshMaterial2d<ColorMaterial>), Changed<PlaceView>>,
+) {
+    for (view, mut material) in &mut places {
+        let wanted = assets.place_material(view.state);
+        if material.0 != wanted {
+            material.0 = wanted;
+        }
+    }
+}
+
+/// Recolours a transition whose state changed, or every one when the theme
+/// did.
+fn restyle_transitions(
+    theme: Res<Theme>,
+    mut transitions: Query<(Ref<TransitionView>, &mut Sprite)>,
+) {
+    let palette = theme.palette();
+    for (view, mut sprite) in &mut transitions {
+        if !view.is_changed() && !theme.is_changed() {
+            continue;
+        }
+        let colour = transition_colour(&palette, view.state);
+        if sprite.color != colour {
+            sprite.color = colour;
+        }
+    }
+}
+
+/// The fill for each transition state.
+fn transition_colour(palette: &Palette, state: TransitionState) -> Color {
+    match state {
+        TransitionState::Idle => palette.transition_idle,
+        TransitionState::Fireable => palette.transition_fireable,
+        TransitionState::Selected => palette.transition_selected,
+        TransitionState::Running => palette.transition_running,
+        TransitionState::Failed => palette.transition_failed,
+        TransitionState::Disabled => palette.transition_disabled,
+    }
+}
+
+/// Repaints the shared materials when the theme changes.
+fn recolour_materials(
+    theme: Res<Theme>,
+    assets: Res<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    if !theme.is_changed() {
+        return;
+    }
+    let palette = theme.palette();
+    for (handle, colour) in [
+        (&assets.place_idle, palette.place_fill),
+        (&assets.place_input, palette.place_input),
+        (&assets.place_output, palette.place_output),
+        (&assets.token, palette.token),
+    ] {
+        if let Some(mut material) = materials.get_mut(handle) {
+            material.color = colour;
+        }
+    }
+}
+
+/// Hides the tokens a full place has no room to draw.
+#[allow(clippy::type_complexity)]
+fn token_visibility(
+    mut tokens: Query<
+        (&mut Visibility, Has<TokenOverflow>),
+        Or<(With<TokenView>, With<Departing>)>,
+    >,
+) {
+    for (mut visibility, overflow) in &mut tokens {
+        let wanted = if overflow {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
+}
+
+/// `3 tokens`, `1 token`.
+fn count_text(count: usize) -> String {
+    if count == 1 {
+        "1 token".to_string()
+    } else {
+        format!("{count} tokens")
+    }
+}
+
+/// Keeps the count beside each place equal to what the net holds.
+fn update_place_counts(
+    net: Res<NetRes>,
+    places: Query<&PlaceView>,
+    mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
+) {
+    for (parent, mut text) in &mut texts {
+        let Ok(view) = places.get(parent.parent()) else {
+            continue;
+        };
+        let count = count_text(net.0.count(view.id));
+        if text.0 != count {
+            text.0 = count;
+        }
+    }
+}
+
+/// Where a ray from a node's centre toward `toward` leaves the node's
+/// shape, so that an arrow starts and ends on the outline and its head is
+/// not hidden under the node.
+fn boundary(layout: &Layout, centre: Vec2, is_place: bool, toward: Vec2) -> Vec2 {
+    let direction = (toward - centre).normalize_or_zero();
+    if direction == Vec2::ZERO {
+        return centre;
+    }
+    let reach = if is_place {
+        layout.place_radius
+    } else {
+        let half = layout.transition_size / 2.0;
+        let along_x = if direction.x.abs() > f32::EPSILON {
+            half.x / direction.x.abs()
+        } else {
+            f32::INFINITY
+        };
+        let along_y = if direction.y.abs() > f32::EPSILON {
+            half.y / direction.y.abs()
+        } else {
+            f32::INFINITY
+        };
+        along_x.min(along_y)
+    };
+    centre + direction * (reach + 2.0)
+}
+
+/// Draws every edge, and the outline of every place, as gizmos: immediate
+/// mode, so a theme change is just a different colour next frame.
+fn draw_edges(
+    mut gizmos: Gizmos,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    edges: Query<&EdgeView>,
+    nodes: Query<(&GlobalTransform, Has<PlaceView>)>,
+    places: Query<&GlobalTransform, With<PlaceView>>,
+) {
+    let palette = theme.palette();
+    for place in &places {
+        gizmos
+            .circle_2d(
+                place.translation().truncate(),
+                layout.place_radius,
+                palette.place_outline,
+            )
+            .resolution(64);
+    }
+    for edge in &edges {
+        let (Ok((from, from_is_place)), Ok((to, to_is_place))) =
+            (nodes.get(edge.from), nodes.get(edge.to))
+        else {
+            continue;
+        };
+        let (a, b) = (from.translation().truncate(), to.translation().truncate());
+        let colour = match edge.kind {
+            EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
+            _ => palette.edge,
+        };
+        if !edge.back {
+            let start = boundary(&layout, a, from_is_place, b);
+            let end = boundary(&layout, b, to_is_place, a);
+            gizmos
+                .arrow_2d(start, end, colour)
+                .with_tip_length(TIP_LENGTH);
+            continue;
+        }
+        // A back-edge bows out to the side the ranks do not grow toward, as
+        // a quadratic curve through a control point off to that side.
+        let side = match layout.direction {
+            Direction::TopDown => Vec2::X,
+            Direction::LeftRight => Vec2::NEG_Y,
+        };
+        let bow = 0.8 * layout.node_sep + 0.2 * a.distance(b);
+        let control = (a + b) / 2.0 + side * bow;
+        let start = boundary(&layout, a, from_is_place, control);
+        let end = boundary(&layout, b, to_is_place, control);
+        let at = |t: f32| {
+            let u = 1.0 - t;
+            u * u * start + 2.0 * u * t * control + t * t * end
+        };
+        let points: Vec<Vec2> = (0..CURVE_SEGMENTS)
+            .map(|i| at(i as f32 / CURVE_SEGMENTS as f32))
+            .collect();
+        gizmos.linestrip_2d(points.iter().copied(), colour);
+        if let Some(&last) = points.last() {
+            gizmos
+                .arrow_2d(last, end, colour)
+                .with_tip_length(TIP_LENGTH);
+        }
+    }
+}
+
+/// Frames the layout in the window, below the control bar: scales the
+/// orthographic projection so the drawing (plus room for labels and curved
+/// edges) fits, and centres it. Redone whenever the layout or the window
+/// size changes, which covers `WindowResized`.
+fn fit_camera(
+    layout: Res<Layout>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut cameras: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
+    mut framed: Local<Option<(Rect, Vec2)>>,
+) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Some(mut bounds) = layout.bounds() else {
+        return;
+    };
+    let curves = layout.back_edges().next().is_some();
+    match layout.direction {
+        Direction::TopDown => {
+            bounds.min.x -= LABEL_ROOM;
+            if curves {
+                bounds.max.x += 0.5 * layout.node_sep;
+            }
+        }
+        Direction::LeftRight => {
+            bounds.max.y += 30.0;
+            bounds.min.y -= 30.0;
+            if curves {
+                bounds.min.y -= 0.5 * layout.node_sep;
+            }
+        }
+    }
+    let bounds = bounds.inflate(FRAME_MARGIN);
+    let size = Vec2::new(window.width(), window.height());
+    if *framed == Some((bounds, size)) {
+        return;
+    }
+    *framed = Some((bounds, size));
+
+    let room = Vec2::new(size.x.max(1.0), (size.y - BAR_HEIGHT).max(1.0));
+    let scale = (bounds.width() / room.x).max(bounds.height() / room.y);
+    let centre = bounds.center();
+    for (mut transform, mut projection) in &mut cameras {
+        if let Projection::Orthographic(ortho) = &mut *projection {
+            ortho.scale = scale;
+        }
+        // The bar covers the top `BAR_HEIGHT` pixels, so the free area's
+        // centre is half a bar below the window's.
+        transform.translation.x = centre.x;
+        transform.translation.y = centre.y + BAR_HEIGHT * scale / 2.0;
+    }
+}

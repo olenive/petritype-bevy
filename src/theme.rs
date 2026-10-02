@@ -1,0 +1,212 @@
+//! Light and dark: one [`Palette`] per [`Theme`], and the system that
+//! repaints everything tagged with a [`Paint`] role when the theme changes.
+//!
+//! The theme is data, not rendering, so [`ThemePlugin`] runs under
+//! `MinimalPlugins` too: it touches `ClearColor`, `TextColor` and
+//! `BackgroundColor`, which are plain components. The colours that live in
+//! render assets (place and token materials, transition sprites) are
+//! repainted by [`RenderPlugin`](crate::RenderPlugin).
+
+use bevy::prelude::*;
+
+/// Which palette the app is drawn with.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Theme {
+    /// Dark ink on a pale page.
+    Light,
+    /// Pale ink on a dark page — the default.
+    #[default]
+    Dark,
+}
+
+impl Theme {
+    /// The other one.
+    pub fn toggled(self) -> Self {
+        match self {
+            Theme::Light => Theme::Dark,
+            Theme::Dark => Theme::Light,
+        }
+    }
+
+    /// The colours this theme draws with.
+    pub fn palette(self) -> Palette {
+        match self {
+            Theme::Light => Palette::LIGHT,
+            Theme::Dark => Palette::DARK,
+        }
+    }
+}
+
+/// Every colour the app draws with, for one theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    /// The page behind everything: the `ClearColor`.
+    pub page: Color,
+    /// A place's fill.
+    pub place_fill: Color,
+    /// A place's outline.
+    pub place_outline: Color,
+    /// A place's fill while a firing takes its inputs from it.
+    pub place_input: Color,
+    /// A place's fill while a firing puts its outputs into it.
+    pub place_output: Color,
+    /// A transition that cannot fire.
+    pub transition_idle: Color,
+    /// A transition that could fire.
+    pub transition_fireable: Color,
+    /// The transition Repeat Step chose.
+    pub transition_selected: Color,
+    /// A transition whose body is running.
+    pub transition_running: Color,
+    /// A transition whose firing just failed.
+    pub transition_failed: Color,
+    /// A transition switched off.
+    pub transition_disabled: Color,
+    /// A token.
+    pub token: Color,
+    /// An edge that moves tokens.
+    pub edge: Color,
+    /// An edge that only reads its place.
+    pub edge_read: Color,
+    /// Text, on the page and in the bar.
+    pub text: Color,
+    /// The control bar.
+    pub bar: Color,
+    /// A button at rest.
+    pub button_idle: Color,
+    /// A button under the pointer.
+    pub button_hover: Color,
+    /// A button whose mode is on, or that is being pressed.
+    pub button_active: Color,
+    /// The text on a button.
+    pub button_text: Color,
+    /// The hover tooltip's background.
+    pub tooltip: Color,
+}
+
+impl Palette {
+    /// The light palette.
+    pub const LIGHT: Palette = Palette {
+        page: Color::srgb_u8(250, 250, 250),
+        place_fill: Color::srgb_u8(214, 236, 255),
+        place_outline: Color::srgb_u8(43, 108, 176),
+        place_input: Color::srgb_u8(255, 224, 150),
+        place_output: Color::srgb_u8(178, 236, 196),
+        transition_idle: Color::srgb_u8(226, 232, 240),
+        transition_fireable: Color::srgb_u8(154, 230, 180),
+        transition_selected: Color::srgb_u8(246, 173, 85),
+        transition_running: Color::srgb_u8(246, 224, 94),
+        transition_failed: Color::srgb_u8(252, 129, 129),
+        transition_disabled: Color::srgb_u8(203, 213, 224),
+        token: Color::srgb_u8(26, 54, 93),
+        edge: Color::srgb_u8(45, 55, 72),
+        edge_read: Color::srgb_u8(160, 174, 192),
+        text: Color::srgb_u8(26, 32, 44),
+        bar: Color::srgb_u8(237, 242, 247),
+        button_idle: Color::srgb_u8(226, 232, 240),
+        button_hover: Color::srgb_u8(203, 213, 224),
+        button_active: Color::srgb_u8(144, 205, 244),
+        button_text: Color::srgb_u8(26, 32, 44),
+        tooltip: Color::srgb_u8(255, 255, 255),
+    };
+
+    /// The dark palette.
+    pub const DARK: Palette = Palette {
+        page: Color::srgb_u8(26, 27, 31),
+        place_fill: Color::srgb_u8(30, 58, 86),
+        place_outline: Color::srgb_u8(99, 179, 237),
+        place_input: Color::srgb_u8(116, 66, 16),
+        place_output: Color::srgb_u8(34, 84, 61),
+        transition_idle: Color::srgb_u8(45, 55, 72),
+        transition_fireable: Color::srgb_u8(39, 103, 73),
+        transition_selected: Color::srgb_u8(192, 86, 33),
+        transition_running: Color::srgb_u8(183, 121, 31),
+        transition_failed: Color::srgb_u8(197, 48, 48),
+        transition_disabled: Color::srgb_u8(74, 85, 104),
+        token: Color::srgb_u8(247, 250, 252),
+        edge: Color::srgb_u8(160, 174, 192),
+        edge_read: Color::srgb_u8(74, 85, 104),
+        text: Color::srgb_u8(226, 232, 240),
+        bar: Color::srgb_u8(45, 55, 72),
+        button_idle: Color::srgb_u8(74, 85, 104),
+        button_hover: Color::srgb_u8(113, 128, 150),
+        button_active: Color::srgb_u8(49, 130, 206),
+        button_text: Color::srgb_u8(247, 250, 252),
+        tooltip: Color::srgb_u8(45, 55, 72),
+    };
+
+    /// The colour a [`Paint`] role stands for.
+    pub fn of(&self, paint: Paint) -> Color {
+        match paint {
+            Paint::Text => self.text,
+            Paint::ButtonText => self.button_text,
+            Paint::Bar => self.bar,
+            Paint::Tooltip => self.tooltip,
+        }
+    }
+}
+
+/// Which palette colour an entity is painted with.
+///
+/// Put one on an entity with a `TextColor` (which is then what is painted)
+/// or with only a `BackgroundColor`, and the theme system keeps that colour
+/// equal to the palette's, now and after every theme change. Colours that depend on state as well as theme (transitions,
+/// places, buttons) are painted by their own systems instead.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Paint {
+    /// [`Palette::text`].
+    Text,
+    /// [`Palette::button_text`].
+    ButtonText,
+    /// [`Palette::bar`].
+    Bar,
+    /// [`Palette::tooltip`].
+    Tooltip,
+}
+
+/// The [`Theme`] resource, `ClearColor`, and the system that applies the
+/// palette to every [`Paint`]ed entity. Part of
+/// [`RenderPlugin`](crate::RenderPlugin); add it alone to test themes
+/// headless.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ThemePlugin;
+
+impl Plugin for ThemePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Theme>()
+            .init_resource::<ClearColor>()
+            .add_systems(Update, apply_paint);
+    }
+}
+
+/// Repaints everything when the theme changes, and anything newly
+/// [`Paint`]ed whenever it appears.
+fn apply_paint(
+    theme: Res<Theme>,
+    mut clear: ResMut<ClearColor>,
+    mut painted: Query<(
+        Ref<Paint>,
+        Option<&mut TextColor>,
+        Option<&mut BackgroundColor>,
+    )>,
+) {
+    let palette = theme.palette();
+    let all = theme.is_changed();
+    if all {
+        clear.0 = palette.page;
+    }
+    for (paint, text, background) in &mut painted {
+        if !all && !paint.is_added() {
+            continue;
+        }
+        let colour = palette.of(*paint);
+        // A UI text node carries a `BackgroundColor` too (Bevy's `Node`
+        // requires one), so the role colours the text and leaves the
+        // background alone; only an entity without text is filled.
+        if let Some(mut text) = text {
+            text.0 = colour;
+        } else if let Some(mut background) = background {
+            background.0 = colour;
+        }
+    }
+}

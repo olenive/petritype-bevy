@@ -1,0 +1,14 @@
+[package]
+name = "petritype-bevy"
+version = "0.1.0"
+description = "A Bevy visualiser for petritype nets."
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+repository = "https://github.com/olenive/petritype-bevy"
+readme = "README.md"
+
+[dependencies]
+bevy = "0.19.1"
+# switch to a crates.io version once petritype is published
+petritype = { path = "../petritype-rs/petritype" }
