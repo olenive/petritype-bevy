@@ -12,13 +12,16 @@ use std::time::Duration;
 use bevy::prelude::*;
 use petritype::{EdgeKind, PlaceId, TokenId, TransitionId};
 
+use crate::reader::Epoch;
+
 /// How long a [`Flash`] or a [`PlaceFlash`] lasts.
 pub const FLASH_DURATION: Duration = Duration::from_millis(400);
 
 /// The entity for one place of the net.
 ///
 /// The name and the token count are *not* copied here: they are read from
-/// the net through [`NetRes`](crate::NetRes), which can never go stale.
+/// the net through [`NetReader`](crate::NetReader), which can never go
+/// stale.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaceView {
     /// The place this entity stands for.
@@ -218,9 +221,9 @@ pub enum EdgeViewKind {
 
 /// Which view entity stands for which part of the net.
 ///
-/// Rebuilt from scratch whenever the net's `topology_counter` moves; the
-/// token map is kept exact by the event mirror, so after every frame its keys
-/// are precisely the tokens in the net.
+/// Rebuilt from scratch whenever the net's [`Epoch`] moves; the token map
+/// is kept exact by the event mirror, so after every frame its keys are
+/// precisely the tokens in the net.
 #[derive(Resource, Debug, Default)]
 pub struct ViewIndex {
     /// One entity per place.
@@ -229,21 +232,21 @@ pub struct ViewIndex {
     pub transitions: HashMap<TransitionId, Entity>,
     /// One entity per token currently in the net.
     pub tokens: HashMap<TokenId, Entity>,
-    /// One entity per edge, in the order `Net::edges` reported them.
+    /// One entity per edge, in the order the source reported them.
     pub edges: Vec<Entity>,
     /// The places in declaration order.
     pub place_order: Vec<PlaceId>,
     /// The transitions in declaration order.
     pub transition_order: Vec<TransitionId>,
-    /// The `topology_counter` this view was built from, or `None` before the
-    /// first build.
-    pub(crate) topology_counter: Option<u64>,
+    /// The epoch this view was built from, or `None` before the first build
+    /// and after a reset.
+    pub(crate) epoch: Option<Epoch>,
 }
 
 impl ViewIndex {
-    /// The `topology_counter` this view was built from, or `None` if it has
-    /// not been built yet.
-    pub fn topology_counter(&self) -> Option<u64> {
-        self.topology_counter
+    /// The [`Epoch`] this view was built from, or `None` if it has not been
+    /// built yet.
+    pub fn epoch(&self) -> Option<Epoch> {
+        self.epoch
     }
 }

@@ -139,7 +139,10 @@ says the rest.
   the systems that keep `PlaceView`, `TransitionView`, `TokenView` and
   `EdgeView` equal to the net and move tokens with `Tween`s. They are named by
   the `MirrorSystems` set, so your own systems can order against them. Each
-  drained event is also re-emitted as a `PetritypeEvent` message.
+  drained event is also re-emitted as a `PetritypeEvent` message. Systems
+  read the net through `NetReader`, a `NetView` of whichever source is
+  present; `NetRes` is the in-process source, and a source in another
+  process is designed in `DESIGN.md`.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
   (as gizmos), the control bar, the tooltip and the inspector panel, and
   reads the mouse and the keyboard. It includes **`ThemePlugin`**

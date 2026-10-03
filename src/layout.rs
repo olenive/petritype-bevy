@@ -129,14 +129,34 @@ impl Layout {
     /// Lays out every place and transition of `net`, replacing whatever was
     /// computed before and keeping the configuration.
     pub fn compute(&mut self, net: &Net) {
-        let mut nodes: Vec<LayoutNode> =
-            net.places().map(|(id, _)| LayoutNode::Place(id)).collect();
-        nodes.extend(net.transitions().map(|(id, _)| LayoutNode::Transition(id)));
+        self.compute_from(
+            net.places().map(|(id, _)| id),
+            net.transitions().map(|(id, _)| id),
+            net.edges(),
+        );
+    }
+
+    /// Lays out the given places, transitions and edges, replacing whatever
+    /// was computed before and keeping the configuration.
+    ///
+    /// The nodes are taken in the order given, which should be declaration
+    /// order: ties in the layout keep it. An edge naming a node not given is
+    /// left out. [`compute`](Layout::compute) feeds this from a [`Net`];
+    /// the mirror feeds it from whichever source is present.
+    pub fn compute_from(
+        &mut self,
+        places: impl IntoIterator<Item = PlaceId>,
+        transitions: impl IntoIterator<Item = TransitionId>,
+        edges: impl IntoIterator<Item = EdgeInfo>,
+    ) {
+        let mut nodes: Vec<LayoutNode> = places.into_iter().map(LayoutNode::Place).collect();
+        nodes.extend(transitions.into_iter().map(LayoutNode::Transition));
         let index: HashMap<LayoutNode, usize> =
             nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
 
+        let given = edges;
         let mut edges = Vec::new();
-        for edge in net.edges() {
+        for edge in given {
             let (from, to) = match edge {
                 EdgeInfo::Input {
                     place, transition, ..

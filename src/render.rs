@@ -16,7 +16,8 @@ use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::inspector::InspectorPlugin;
 use crate::layout::{Direction, Layout};
-use crate::mirror::{MirrorSystems, NetRes};
+use crate::mirror::MirrorSystems;
+use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
     Departing, EdgeView, EdgeViewKind, PlaceState, PlaceView, TokenOverflow, TokenView,
@@ -123,11 +124,12 @@ fn setup_render(
 fn attach_place_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
-    net: Res<NetRes>,
+    net: NetReader,
     layout: Res<Layout>,
     theme: Res<Theme>,
     places: Query<(Entity, &PlaceView), Added<PlaceView>>,
 ) {
+    let net = net.view();
     let text = theme.palette().text;
     let r = layout.place_radius;
     let (name_at, count_at, anchor) = match layout.direction {
@@ -143,12 +145,7 @@ fn attach_place_visuals(
         ),
     };
     for (entity, view) in &places {
-        let name = net
-            .0
-            .places()
-            .find(|(id, _)| *id == view.id)
-            .map(|(_, info)| info.name.to_string())
-            .unwrap_or_default();
+        let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
         commands.entity(entity).insert((
             Mesh2d(assets.place_mesh.clone()),
             MeshMaterial2d(assets.place_material(view.state)),
@@ -165,7 +162,7 @@ fn attach_place_visuals(
         ));
         commands.spawn((
             PlaceCountText,
-            Text2d::new(count_text(net.0.count(view.id))),
+            Text2d::new(count_text(net.count(view.id))),
             TextFont::from_font_size(12.0),
             TextColor(text),
             Paint::Text,
@@ -180,18 +177,17 @@ fn attach_place_visuals(
 /// A box with the transition's name on it.
 fn attach_transition_visuals(
     mut commands: Commands,
-    net: Res<NetRes>,
+    net: NetReader,
     layout: Res<Layout>,
     theme: Res<Theme>,
     transitions: Query<(Entity, &TransitionView), Added<TransitionView>>,
 ) {
+    let net = net.view();
     let palette = theme.palette();
     for (entity, view) in &transitions {
         let name = net
-            .0
-            .transitions()
-            .find(|(id, _)| *id == view.id)
-            .map(|(_, info)| info.name.to_string())
+            .transition(view.id)
+            .map(|info| info.name)
             .unwrap_or_default();
         commands.entity(entity).insert(Sprite::from_color(
             transition_colour(&palette, view.state),
@@ -322,15 +318,16 @@ fn count_text(count: usize) -> String {
 
 /// Keeps the count beside each place equal to what the net holds.
 fn update_place_counts(
-    net: Res<NetRes>,
+    net: NetReader,
     places: Query<&PlaceView>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
 ) {
+    let net = net.view();
     for (parent, mut text) in &mut texts {
         let Ok(view) = places.get(parent.parent()) else {
             continue;
         };
-        let count = count_text(net.0.count(view.id));
+        let count = count_text(net.count(view.id));
         if text.0 != count {
             text.0 = count;
         }

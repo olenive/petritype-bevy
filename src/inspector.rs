@@ -12,12 +12,13 @@ use std::collections::HashMap;
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use petritype::{EdgeInfo, Net, NetId, PlaceId, TokenId, TransitionId};
+use petritype::{EdgeInfo, PlaceId, TokenId, TransitionId};
 
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
 use crate::layout::Layout;
-use crate::mirror::{MirrorSystems, NetRes};
+use crate::mirror::MirrorSystems;
+use crate::reader::{Epoch, NetReader, NetView};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -109,9 +110,8 @@ impl Row {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PanelKey {
     selection: Selection,
-    net: NetId,
-    state: u64,
-    topology: u64,
+    epoch: Epoch,
+    version: u64,
     fired: u64,
     view_state: Option<TransitionState>,
     mode: RunMode,
@@ -169,7 +169,7 @@ fn show_panel(inspector: Res<Inspector>, mut panel: Query<&mut Node, With<Inspec
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn refresh_panel(
     mut commands: Commands,
-    net: Res<NetRes>,
+    net: NetReader,
     selection: Res<Selection>,
     inspector: Res<Inspector>,
     stats: Res<FiringStats>,
@@ -190,6 +190,7 @@ fn refresh_panel(
     let Ok(root) = roots.single() else {
         return;
     };
+    let net = net.view();
     let state_of = |t: TransitionId| {
         index
             .transitions
@@ -203,10 +204,9 @@ fn refresh_panel(
     };
     let key = PanelKey {
         selection: *selection,
-        net: net.0.id(),
-        state: net.0.state_counter(),
-        topology: net.0.topology_counter(),
-        fired: net.0.fired_count(),
+        epoch: net.epoch(),
+        version: net.version(),
+        fired: net.fired_count(),
         view_state,
         mode: *mode,
         executor: *executor,
@@ -216,7 +216,7 @@ fn refresh_panel(
     }
     *shown = Some(key);
 
-    let content = panel_rows(&net.0, *selection, &stats, view_state, *mode, *executor);
+    let content = panel_rows(&net, *selection, &stats, view_state, *mode, *executor);
     let mut used = vec![false; content.len()];
     for (row, mut text, mut font, mut node) in &mut rows {
         match content.get(row.0) {
@@ -354,18 +354,22 @@ fn token_number(token: TokenId) -> String {
 
 /// Everything the panel says, row by row.
 fn panel_rows(
-    net: &Net,
+    net: &NetView,
     selection: Selection,
     stats: &FiringStats,
     view_state: Option<TransitionState>,
     mode: RunMode,
     executor: Executor,
 ) -> Vec<Row> {
-    let place_names: HashMap<PlaceId, &str> =
-        net.places().map(|(id, info)| (id, info.name)).collect();
-    let transition_names: HashMap<TransitionId, &str> = net
-        .transitions()
-        .map(|(id, info)| (id, info.name))
+    let places = net.places();
+    let transitions = net.transitions();
+    let place_names: HashMap<PlaceId, &str> = places
+        .iter()
+        .map(|info| (info.id, info.name.as_str()))
+        .collect();
+    let transition_names: HashMap<TransitionId, &str> = transitions
+        .iter()
+        .map(|info| (info.id, info.name.as_str()))
         .collect();
     let place_name = |p: PlaceId| place_names.get(&p).copied().unwrap_or("<unknown>");
     let transition_name =
@@ -376,22 +380,28 @@ fn panel_rows(
     match selection {
         Selection::None => {
             rows.push(Row::new(RowKind::Title, "Net"));
-            rows.push(body(format!("places: {}", place_names.len())));
-            rows.push(body(format!("transitions: {}", transition_names.len())));
-            rows.push(body(format!("edges: {}", net.edges().count())));
+            rows.push(body(format!("places: {}", places.len())));
+            rows.push(body(format!("transitions: {}", transitions.len())));
+            rows.push(body(format!("edges: {}", net.edges().len())));
             rows.push(body(format!("fired: {}", net.fired_count())));
-            rows.push(body(format!("tie-break: {:?}", net.tie_break())));
-            rows.push(body(format!("resettable: {}", yes_no(net.is_resettable()))));
+            // What only a net in process can say.
+            let local = net.local();
+            if let Some(local) = local {
+                rows.push(body(format!("tie-break: {:?}", local.tie_break())));
+                rows.push(body(format!("resettable: {}", yes_no(net.is_resettable()))));
+            }
             rows.push(body(format!("run mode: {}", mode.label())));
-            let executor = match executor {
-                Executor::Threads => "threads",
-                Executor::Inline => "inline",
-            };
-            rows.push(body(format!("executor: {executor}")));
+            if local.is_some() {
+                let executor = match executor {
+                    Executor::Threads => "threads",
+                    Executor::Inline => "inline",
+                };
+                rows.push(body(format!("executor: {executor}")));
+            }
             rows.push(Row::new(RowKind::Heading, "Click a place or transition."));
         }
         Selection::Place(place) => {
-            let Some((_, info)) = net.places().find(|(id, _)| *id == place) else {
+            let Some(info) = places.iter().find(|info| info.id == place) else {
                 rows.push(Row::new(RowKind::Title, "Place"));
                 rows.push(body("This place is not in the net.".to_string()));
                 return rows;
@@ -399,7 +409,7 @@ fn panel_rows(
             rows.push(Row::new(RowKind::Title, format!("Place: {}", info.name)));
             rows.push(body(format!(
                 "token type: {}",
-                truncate(info.type_name, TYPE_CHARS)
+                truncate(&info.type_name, TYPE_CHARS)
             )));
             rows.push(body(format!("count: {}", info.count)));
             rows.push(body(
@@ -410,7 +420,7 @@ fn panel_rows(
             if info.count == 0 {
                 rows.push(body("none".to_string()));
             }
-            for (token, _) in net.tokens(place).take(TOKEN_ROWS) {
+            for token in net.tokens(place).into_iter().take(TOKEN_ROWS) {
                 let label = net.label(place, token).unwrap_or_default();
                 rows.push(body(format!(
                     "{} {}",
@@ -455,7 +465,7 @@ fn panel_rows(
             rows.extend(fillers.into_iter().map(body));
         }
         Selection::Transition(transition) => {
-            let Some((_, info)) = net.transitions().find(|(id, _)| *id == transition) else {
+            let Some(info) = transitions.iter().find(|info| info.id == transition) else {
                 rows.push(Row::new(RowKind::Title, "Transition"));
                 rows.push(body("This transition is not in the net.".to_string()));
                 return rows;
@@ -467,10 +477,14 @@ fn panel_rows(
             if let Some(state) = view_state {
                 rows.push(body(format!("state: {}", state_label(state))));
             }
-            rows.push(body(format!("priority: {}", net.priority_of(transition))));
+            if let Some(priority) = net.priority_of(transition) {
+                rows.push(body(format!("priority: {priority}")));
+            }
             rows.push(body(format!("enabled: {}", yes_no(info.enabled))));
             rows.push(body(format!("in flight: {}", yes_no(info.in_flight))));
-            rows.push(body(format!("detachable: {}", yes_no(info.detachable))));
+            if let Some(detachable) = info.detachable {
+                rows.push(body(format!("detachable: {}", yes_no(detachable))));
+            }
             let record = stats.of(transition);
             rows.push(body(format!("times fired: {}", record.fired)));
             rows.push(body(format!(
@@ -485,22 +499,30 @@ fn panel_rows(
             if info.inputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            for &(place, kind) in info.inputs {
+            for &(place, kind) in &info.inputs {
                 rows.push(body(format!("{} ({kind:?})", place_name(place))));
             }
             rows.push(Row::new(RowKind::Heading, "Outputs"));
             if info.outputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            for &place in info.outputs {
+            for &place in &info.outputs {
                 rows.push(body(place_name(place).to_string()));
             }
-            rows.push(Row::new(RowKind::Heading, "Params"));
-            if info.params.is_empty() {
-                rows.push(body("none".to_string()));
+            if let Some(params) = &info.params {
+                rows.push(Row::new(RowKind::Heading, "Params"));
+                if params.is_empty() {
+                    rows.push(body("none".to_string()));
+                }
+                for param in params {
+                    rows.push(body(truncate(param, TYPE_CHARS)));
+                }
             }
-            for param in info.params {
-                rows.push(body(truncate(param, TYPE_CHARS)));
+            if !info.detail.is_empty() {
+                rows.push(Row::new(RowKind::Heading, "Detail"));
+                for (key, value) in &info.detail {
+                    rows.push(body(format!("{key}: {}", truncate(value, BLOCK_CHARS))));
+                }
             }
         }
         Selection::Token { place, token } => {
@@ -518,7 +540,7 @@ fn panel_rows(
             rows.push(Row::new(RowKind::Heading, "Label"));
             rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
             #[cfg(feature = "serde")]
-            if let Some(json) = net.json(place, token) {
+            if let Some(json) = net.local().and_then(|local| local.json(place, token)) {
                 rows.push(Row::new(RowKind::Heading, "JSON"));
                 rows.push(Row::new(
                     RowKind::Block,

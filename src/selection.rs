@@ -11,10 +11,11 @@
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use petritype::{Event as NetEvent, NetId, PlaceId, TokenId, TransitionId};
+use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
 
 use crate::layout::Layout;
-use crate::mirror::{NetRes, PetritypeEvent};
+use crate::mirror::PetritypeEvent;
+use crate::reader::{Epoch, NetReader};
 use crate::view::{PlaceView, TokenOverflow, TokenView, TransitionView};
 
 /// What the inspector is showing: nothing in particular, or one place,
@@ -82,7 +83,7 @@ pub struct TransitionStats {
 #[derive(Resource, Debug, Default)]
 pub struct FiringStats {
     /// The net these numbers are about.
-    net: Option<NetId>,
+    epoch: Option<Epoch>,
     per_transition: HashMap<TransitionId, TransitionStats>,
 }
 
@@ -110,9 +111,10 @@ impl FiringStats {
             .and_then(|stats| stats.last_failure.as_deref())
     }
 
-    /// The net these numbers are about, once any event has been seen.
-    pub fn net(&self) -> Option<NetId> {
-        self.net
+    /// The [`Epoch`] of the net these numbers are about, once the mirror
+    /// has run.
+    pub fn epoch(&self) -> Option<Epoch> {
+        self.epoch
     }
 }
 
@@ -128,13 +130,13 @@ pub(crate) fn build(app: &mut App) {
 /// Counts completed firings and keeps the last failure of each transition,
 /// starting afresh whenever the net is a different one.
 pub(crate) fn track_firings(
-    net: Res<NetRes>,
+    net: NetReader,
     mut stats: ResMut<FiringStats>,
     mut events: MessageReader<PetritypeEvent>,
 ) {
-    let id = net.0.id();
-    if stats.net != Some(id) {
-        stats.net = Some(id);
+    let epoch = net.view().epoch();
+    if stats.epoch != Some(epoch) {
+        stats.epoch = Some(epoch);
         stats.per_transition.clear();
     }
     for PetritypeEvent(event) in events.read() {
@@ -159,11 +161,11 @@ pub(crate) fn track_firings(
 /// replaces the net, and ids from the old one may name something else in
 /// the new one.
 pub(crate) fn forget_stale_selection(
-    net: Res<NetRes>,
+    net: NetReader,
     mut selection: ResMut<Selection>,
-    mut seen: Local<Option<(NetId, u64)>>,
+    mut seen: Local<Option<Epoch>>,
 ) {
-    let key = (net.0.id(), net.0.topology_counter());
+    let key = net.view().epoch();
     if seen.is_some_and(|old| old != key) {
         selection.set_if_neq(Selection::None);
     }

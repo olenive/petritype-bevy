@@ -1,12 +1,17 @@
 # petritype-bevy: design
 
-Status: **design proposal, 2026-10-03, not yet implemented.** This document
-covers one change: letting the visualiser show a net it does not own. The
-first cut of the crate is described in `../petritype-rs/DESIGN.md` §15, the
-interop decisions in §19 of the same file, and the protocol itself in
+Status: **design, 2026-10-03, revised the same day against protocol version
+1 as built. Slice 1 of §9 (the `NetReader` over the local source) landed
+the same day; slices 2 to 5 are not yet implemented.** This document
+covers one change: letting the visualiser show a net it does not own. The first cut of the crate is
+described in `../petritype-rs/DESIGN.md` §15, the interop decisions in §19
+of the same file, and the protocol itself in
 [`../petritype/PROTOCOL.md`](../petritype/PROTOCOL.md)
 (<https://github.com/olenive/petritype/blob/main/PROTOCOL.md>), which is the
-source of truth for every shape named here.
+source of truth for every shape named here; this file does not restate them.
+Both runners exist (`python -m petritype.runner` and `petritype-runner`)
+and replay the same transcripts, so the rules below were checked against
+what they send, not against the specification alone.
 
 ## 1. The goal
 
@@ -17,166 +22,383 @@ covers a Rust net compiled into the app and nothing else.
 
 **Decided 2026-10-03.** The mirror gains a **source**: either the net in
 process, as today, or a **remote** net reached through the shared protocol.
-A remote net may be Python (`python -m petritype.runner`) or Rust (a binary
-built with `petritype-runner`). The view, layout, animation, inspector and
-controls do not care which.
+A remote net may be Python (`python -m petritype.runner --module M`) or Rust
+(a binary built with `petritype-runner`). The view, layout, animation,
+inspector and controls do not care which.
 
 Why: the runtime is chosen per net and the viewer per session. A Python net
 should be watchable in Bevy without porting it, and a Rust net served by
 petritype-server should be watchable in Bevy as well as in the browser.
 
-## 2. The source abstraction
+## 2. One reader, two sources
 
-```rust
-pub enum NetSource {
-    Local,                 // NetRes(Net) is present, as today
-    Remote(RemoteNet),     // a protocol client and the mirror it keeps
-}
-```
+Which source is in use is decided by which resource the app inserts:
+`NetRes(Net)` for a local net, `RemoteNet` (§3) for a remote one. Exactly
+one; a startup check panics with a plain message otherwise. `NetRes` stays
+the public way to hand the plugin a net and the local path is unchanged.
 
-- **`Local`** is today's code path, kept as it is. `NetRes(Net)` stays the
-  public way to hand the plugin a net.
-- **`RemoteNet`** holds a transport (§3) and a mirrored copy of what the net
-  process last said: the topology, the per-transition state (`enabled`,
-  `fireable`, `in_flight`, `priority`), the capped marking with labels and
-  colours, the progress counters, `generation` and `marking_version`.
-  It is kept equal to the net process by applying protocol notifications, and
-  refetched with `get_state` on a version gap, a `reloaded` notification, or
-  a `stream_gap`.
-
-Every system that reads the net today goes through `Res<NetRes>` (nine
+Every system that reads the net today does so through `Res<NetRes>` (nine
 files: `mirror.rs`, `run.rs`, `render.rs`, `inspector.rs`, `selection.rs`,
 `controls.rs`, `reset.rs`, `view.rs`, `lib.rs`). They move to one
-`SystemParam`, `NetReader`, whose methods keep the read API's names (`places`,
-`transitions`, `edges`, `label`, `count`, `tokens`, `is_enabled`,
-`is_in_flight`, `fireable`, `priority_of`, `fired_count`, the counters) and
-dispatch to the local net or the remote mirror. Methods that only a local
-net can answer (`token::<T>`, `Net::id`) return `Option` or stay on the
-local path.
+`SystemParam`, **`NetReader`**, holding `Option<Res<NetRes>>` and
+`Option<Res<RemoteNet>>`, which answers the same questions from either:
+
+| question | local | remote |
+|---|---|---|
+| `epoch()`: which net these ids belong to | `(Net::id, topology_counter)` | `(generation, sync)`, where `sync` counts whole-state refetches (§4.2) |
+| `version()` | `state_counter` | `marking_version` |
+| `places()`, `transitions()`, `edges()`, `count`, `tokens`, `label` | the read API | the mirror |
+| `is_enabled`, `is_in_flight`, `fireable()`, `priority_of` | the read API | `transitions[name]` and the `fireable` notification |
+| `fired_count()`, `in_flight_count()` | `Net::fired_count`, `in_flight().len()` | `progress.step_count`, the `in_flight` flags |
+| `is_resettable()` | the builder's flag | always true: the net process rebuilds from its own factory |
+| `local()` | `Some(&Net)` | `None` |
+
+`places()` and `transitions()` return crate-owned summaries (`PlaceSummary`,
+`TransitionSummary`) rather than the core's `PlaceInfo` and
+`TransitionInfo`: those are `#[non_exhaustive]` structs, cannot be built
+outside the core, and the mirror has to build them. `TransitionSummary`
+carries `detachable` and `params` as options (a Rust net has them, a Python
+net does not) and `detail` as free key and value rows (a remote net has
+them, a local one does not).
+
+`local()` is the escape hatch: anything only an in-process net can answer
+(`token::<T>`, `json`, `tie_break`) goes through it and is shown only when
+it answers. A richer local token view, deferred until a use case needs it
+(`../petritype-rs/DESIGN.md` §19), would be added behind it without
+touching the remote path.
 
 **Identifiers.** The view is keyed by `PlaceId`, `TransitionId` and
 `TokenId`, and `PetritypeEvent` wraps `petritype::Event`. The remote source
-keeps those types rather than introducing a second set of keys: it numbers
-places and transitions in topology order and parses token ids (decimal
-strings) as `u64`, creating the ids through their public `serde` form,
-which is why the remote source needs this crate's `serde` feature. So
-`ViewIndex`, the view components, `FiringStats` and every
-`PetritypeEvent` reader keep their types. Explicit constructors in the core
-would be cleaner and are listed as a deferred question in
-`../petritype-rs/DESIGN.md` §17.
+keeps those types: places and transitions are numbered in `topology` order
+with `PlaceId::new` and `TransitionId::new`, and a token id, a decimal
+string on the wire (protocol §2), is parsed as a `u64` for `TokenId::new`.
+That is lossless for both runtimes and is the one place this viewer reads an
+id's digits rather than comparing it as a string; an id that is not a
+decimal integer is a gap (§4.3). The constructors landed in the core on
+2026-10-03, so the remote source does not need the `serde` feature after all
+(the earlier plan went through the ids' serde form).
 
-## 3. Transports
+**What the core lets us build.** `petritype::Event` and `EdgeInfo` are
+`#[non_exhaustive]` enums whose variants are constructible, so the mirror
+builds real events from notifications and the view's event path is shared
+with the local source. `petritype::Topology` is a `#[non_exhaustive]` struct
+and is not constructible, so `Layout::compute(&Net)` becomes a thin wrapper
+over `Layout::compute_from(places, transitions, edges)`, which both sources
+feed. `Event::ParamChanged` names a `&'static str` type, which a wire
+`param` name cannot become, so a remote `param_changed` is not re-emitted as
+a `PetritypeEvent` (the mirror ignores the variant anyway).
 
-### 3.1 First: spawn the net process and talk NDJSON
+## 3. The remote net
 
-**Decided 2026-10-03.** `RemoteNet::spawn(command, net, params)` starts the
-net process with piped stdin and stdout, reads `describe`, refuses a
-`protocol_version` it does not speak, sends `load`, then `get_state`.
+`RemoteNet` is a resource in a `remote` module (`remote/wire.rs`,
+`remote/transport.rs`, `remote/mirror.rs`, `remote/mod.rs`). It holds a
+transport, the connection phase, the requests awaiting answers, and the
+mirror. Everything it does happens in systems of `MirrorPlugin`, once per
+frame, so it is headless and tested under `MinimalPlugins` like the rest.
 
-- A reader thread parses stdout lines and sends them into a channel; a
-  system drains it each frame, as `collect_completions` drains body results
-  today. Requests carry ids and their responses are matched to them.
-- stderr is read on a second thread and shown as the net's log (a later
-  panel; first cut prints it).
-- Commands: `python -m petritype.runner --module <module>` for a Python net,
-  the binary's path for a Rust one. Which nets exist comes from `describe`.
-- Dropping the source sends `shutdown`, then kills the child if it has not
-  exited.
+### 3.1 Transport
 
-### 3.2 Later: HTTP and server-sent events through petritype-server
+```rust
+pub trait Transport: Send + Sync + 'static {
+    /// Writes one request line.
+    fn send(&mut self, line: &str) -> Result<(), TransportError>;
+    /// Every line that has arrived since the last call, without blocking.
+    fn receive(&mut self) -> Result<Vec<String>, TransportError>;
+    /// The net process's stderr since the last call, for the log.
+    fn stderr(&mut self) -> Vec<String> { Vec::new() }
+}
+```
+
+- **`ChildTransport`** spawns a `std::process::Command` with piped stdin,
+  stdout and stderr. A thread per output pipe reads lines into a channel
+  (lines may be long, protocol §3; `BufReader::read_line` has no cap).
+  `send` writes to stdin and flushes. Dropping it closes stdin, which is
+  the protocol's end-of-file exit, waits briefly, then kills.
+- **`ScriptedTransport`** records what was sent and hands back whatever a
+  test pushed. Public, because it is how a user tests their own app too.
+- Tests also drive the Rust runner's `Owner` in process, behind the same
+  trait, as a dev-dependency on `petritype-runner`: every request line goes
+  to `Owner::handle` and its lines come back. That gives real Rust-shaped
+  traffic with no child process; Python-shaped lines are written by hand
+  from the protocol's examples. HTTP and server-sent events are a third
+  implementation later (§3.4).
+
+### 3.2 Connecting
+
+```rust
+RemoteNet::spawn(command, net, params)  // ChildTransport
+RemoteNet::connect(transport, net, params)
+```
+
+`net` names the net to `load`, or `None` for the first net `describe`
+lists; `params` is its JSON object. Nothing blocks: the resource is
+inserted and the connection proceeds frame by frame through a `Phase`:
+
+```
+Describing  --describe answered, version 1-->  Loading
+Loading     --load answered-->                Syncing   (get_state sent)
+Syncing     --get_state answered-->           Live
+any         --error, EOF, wrong version-->    Closed(reason)
+```
+
+`describe` is checked for `protocol_version == 1` and for the named net;
+`load` and `describe` errors close the connection with the error's message.
+The status line and the inspector's overview show the phase, so a net that
+takes a while to load is seen loading rather than missing. A transport
+error at any point is `Closed`.
+
+Requests carry decimal ids from a counter. Each one is remembered until its
+response arrives, with what was asked (`GetState`, `Step`, `GetToken(id)`,
+`Load`, ...), so the response is read with the right shape; an error
+response is logged with its code and the request's kind, and for `step`,
+`start`, `stop` and `reset` also drops the mode to idle.
+
+### 3.3 The mirror
+
+What the net process last said, kept equal to it by applying notifications:
+
+- the name tables of this generation: `Vec<String>` per kind, index = id,
+  and the reverse maps;
+- per place: `type_name`, `serializable`, the true `count`, and the known
+  tokens oldest first (a prefix, §4.3);
+- per token: its place, `label`, `color?`;
+- per transition: `enabled`, `in_flight`, `priority?`, `detail` rows; and
+  the fireable set;
+- `edges` as `EdgeInfo` (an input `kind` this version does not know draws
+  as `Take`, the plain edge the protocol asks for);
+- `generation`, `marking_version`, `running`, `progress`, `runtime`,
+  `runtime_version`, the loaded net's name, the last `heartbeat`;
+- the queue of `petritype::Event` values the view has not drained yet,
+  which is what `NetReader` hands `mirror_events` in place of
+  `net.drain_events()`;
+- the `get_token` cache keyed by `(generation, id)`: an id is never reused
+  within a generation (protocol §2, §4), so nothing invalidates it but a
+  new generation.
+
+### 3.4 Later: HTTP and server-sent events through petritype-server
 
 A remote net already running on a worker, reached with a personal access
 token (`petri_pat_...`, scope `read` to watch, `operate` to drive). Requests
 become the server's HTTP routes and notifications arrive as server-sent
-events (`PROTOCOL.md` §9). Native only, behind a cargo feature so the
-default build gains no HTTP client. Not started until 3.1 works.
+events (protocol §9); `stream_gap` is a gap (§4.2). A third `Transport`
+behind a cargo feature so the default build gains no HTTP client. Not
+started until §3.1 works end to end.
 
-## 4. What changes in the mirror and in `run.rs`
+## 4. Applying the protocol
 
-### `MirrorPlugin`
+### 4.1 Order and the version rule
 
-- `build_view` reads the topology through `NetReader` and rebuilds when the
-  topology counter changes (local) or when the generation changes (remote).
-- `mirror_events` gets its events from the source: local drains
-  `net.drain_events()` as today; remote translates notifications into
-  `petritype::Event` values and feeds the same match. The mapping is direct
-  because the protocol's state notifications are `Event`'s variants by
-  name: `fired`, `launched`, `distributed`, `failed`, `added`, `removed`,
-  `mutated`, `toggled`. `fired` carries consumed and produced pairs, which
-  is exactly what `Apply::consumed` and `Apply::produced` take.
-- `refresh_labels` reads the remote label from the `mutated` notification
-  (or the next state fetch) instead of calling `net.label()`.
-- `derive_transition_states` reads `enabled`, `in_flight` and the fireable
-  set from the mirror; the `fireable` notification keeps the set fresh
-  without a fetch per frame.
-- `Layout::compute(&Net)` becomes `Layout::compute(&Topology)`, built from
-  `net.places()` locally and from the protocol's topology remotely. The
-  layout stays ours. Position hints in the topology are ignored at first; a
-  later option may pin hinted nodes.
+A net process writes every notification a request causes before that
+request's response (protocol §3), from one thread. Two rules follow:
 
-### `run.rs`
+- A state notification is applied when its `marking_version` is the
+  mirror's plus one, and the mirror moves to it. Anything else is a gap.
+- While a `get_state` is outstanding, state notifications are **not**
+  applied: every line read before the response is already reflected in it,
+  and every line after it carries a higher version. The response installs
+  its version and normal application resumes. Non-state notifications
+  (`reloaded`, `fireable`, `execution_stopped`, `idle`, `heartbeat`,
+  `load_progress`) are handled whenever they arrive.
 
-The run modes keep their meaning; the remote source asks the net process to
-do what the local source does itself.
+### 4.2 Resync
+
+A `reloaded` notification, a version gap, a `stream_gap` from a relay, or
+a `get_state` response whose `generation` differs from the mirror's each
+send a fresh `get_state`; only the response to the most recent one counts,
+earlier ones are discarded. The response **replaces the mirror wholesale and
+bumps the epoch**, so `build_view` rebuilds the view from scratch and every
+token snaps into its slot. Diffing the old marking against the new one to
+keep tokens animating across a gap is possible and not done: gaps are rare
+on a pipe (a reload, or a relay that fell behind) and a snap is honest about
+what happened.
+
+### 4.3 Gaps within a place: ids the mirror does not know
+
+`marking.places[name].tokens` is capped (200 by default, protocol §5.3), so
+a place holding more knows only its oldest tokens. Firings take from the
+front, where the mirror knows the ids, and produce at the back, where it
+learns them; the unknown ids are in between and surface the first time a
+notification names one in `consumed`, `removed` or `mutated`. The mirror
+then sends `get_place_tokens` for that place and, on the response, replaces
+the place's token list with the page, emitting `Removed` and `Added` for
+the difference so the view adjusts without a rebuild. The response's
+`marking_version` is at least the version at the time of the request and
+every line read before it is reflected in it, by the same argument as
+§4.1, so the page is simply installed. Until the response, notifications
+naming that place are applied to what the mirror knows and the count is
+taken from the page.
+
+### 4.4 Both firing shapes
+
+The Python runner reports a firing as one `fired`; the Rust runner as
+`launched` then `distributed` (protocol §6.3). The mirror translates each
+to the `petritype::Event` of the same name and the view's existing match
+does the rest: `fired` goes through `Apply::consumed` then
+`Apply::produced`, exactly like a local inline firing. `failed` becomes
+`Event::Failed` with `restored` and `consumed`, which the view already
+animates. The protocol's `duration_ms` is kept for the inspector only.
+
+Under Repeat Step the two shapes look different without help: a local or
+Rust firing shows the consumed tokens travelling in, then the body running,
+then the produced tokens travelling out, while a Python `fired` arrives
+after the fact with both halves at once. **Decided:** a `fired` applied
+while a step is under way (§5) delays the produced tokens' tween by the
+consumed tokens' travel time, so the playback reads as in, then out. The
+mechanism is a `delay` on `Tween`, counted before `elapsed` starts; zero
+everywhere else, so nothing changes for the local source or under Activate.
+
+## 5. Driving the net process
+
+The run modes keep their names and meaning; a remote source asks the net
+process to do what the local source does itself. The local systems in
+`run.rs` and `reset.rs` run only when `NetRes` exists, their remote
+counterparts only when `RemoteNet` does.
 
 | control | local (today) | remote |
 |---|---|---|
-| Step | `select`, `launch`, body on a thread, `distribute` | `step` request; animate from the notifications it causes |
-| Repeat Step | as Step, waiting for each animation | `step`, wait for its notifications and the animation, then the next `step` |
-| Activate | launch everything fireable every frame | `start`; Idle sends `stop` |
-| Reset | rebuild from `NetFactory` | `reset` request; rebuild the view on `reloaded` |
-| Executor, Generation | as today | not used: bodies run in the net process, and `generation` comes from the protocol |
+| Step | `select`, `launch`, body on a thread, `distribute` | one `step` request; animate from what it causes |
+| Repeat Step | as Step, waiting for each animation | `step`, wait for its response and the animation, then the next `step` |
+| Activate | launch everything fireable every frame | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
+| Reset | rebuild from `NetFactory` | one `reset` request; `reloaded` then `get_state` rebuild the view (§4.2) |
+| Executor, Generation | as today | not used: bodies run in the net process; `generation` comes from the protocol |
 
-Repeat Step locally shows the chosen transition before its body runs (the
-`Absorbing` phase). Remotely, a Python net reports the whole firing as one
-`fired`, so the two stages are played back from that one event: consumed
-tokens travel in, then produced tokens travel out. A Rust net process
-reports `launched` and `distributed` separately and the phases follow them
-as they arrive.
+**Step and Repeat Step.** `StepPhase` gains a variant, `Requested`: a
+`step` has been sent and the net process has not yet said which transition
+it chose. From there a `launched` (Rust) or a `fired` (Python) names the
+transition and moves to `Absorbing(t)`; a `distributed`, or the delayed
+half of a `fired`, moves to `Settling(t)`; `failed` moves to `Settling(t)`
+with the failure flash; a response saying `fired: false` goes back to
+`Ready` and, under Repeat Step, to idle, as `select()` returning `None`
+does locally. `derive_transition_states` already lights `Absorbing` and
+`Settling` as `Selected`, so the chosen transition is shown as it is today.
+A Python net cannot show the transition while its body runs (the whole
+firing is one notification afterwards), only the Rust runner and the local
+source can; the heartbeat's `executing_transition` is shown in the inspector
+and not used to drive the view, at thirty seconds it is too coarse.
 
-### Inspector
+**Activate.** Both runners fire one transition at a time under `start`, so
+Activate on a remote net is sequential where the local Activate launches
+everything fireable every frame; what it looks like is the net process's
+pace. A `"24/7"` net emits `idle` and keeps running until the user leaves
+the mode, which sends `stop`. Leaving a mode while a body is airborne lets
+it land and be shown, as locally.
 
-- Transition: state from the mirror; `detail` shown as plain key and value
-  rows when present (Python's signature and docstring, Rust's parameter
-  types); fired count from `FiringStats`, which is built from events and
-  works for both sources.
-- Token: `get_token`, answered asynchronously and cached by
-  `(generation, id)`: an id is never reused within a generation, so the
-  cache never needs invalidating otherwise.
-- The inspector stays read-only. Enable and disable buttons become possible
-  for both sources (`enable`, `disable` requests or `Command`s) and are a
-  separate change.
+**Reset.** On a remote net, Reset is on whenever the connection is live:
+the protocol's `reset` rebuilds from the net process's own factory and the
+same parameters, and the protocol has no "resettable" flag to consult. The
+local rule (declared resettable, and a `NetFactory` present) is unchanged.
+Reset drops the mode to idle and the stepper to `Ready`, as today.
 
-## 5. What stays
+## 6. Inspector, status line, tooltip
+
+- **Overview.** Counts of places, transitions and edges, `fired`, the mode,
+  for both sources. Local only: tie-break, resettable, executor. Remote
+  only: the runtime and its version, the net's name, generation, version,
+  the connection phase, the last heartbeat's `executing_transition`.
+- **Place.** Name, type name, count, the tokens oldest first (up to 50, of
+  the mirror's known prefix), readers and fillers from `edges()`. Same for
+  both.
+- **Transition.** State, enabled, in flight, times fired (`FiringStats`,
+  built from `PetritypeEvent`, which both sources emit), last failure,
+  inputs, outputs; `priority` when known; `detachable` and `params` when
+  the source has them; the `detail` rows (Python's `function_name`,
+  `signature`, `docstring`; Rust's `params`, `detachable`) as plain key
+  and value rows, which the viewer shows and never depends on (protocol
+  §5.1).
+- **Token.** Place and label for both. Then: locally, the JSON through
+  `local()` with the crate's `serde` feature, as today; remotely,
+  `get_token`, requested when the selection lands on a token not yet in the
+  cache and shown when its response arrives, `kind: "json"` pretty-printed
+  or `kind: "text"` as it is.
+- **Status line.** `fired`, `state` (the version), the mode, `in flight`
+  for both; a remote source that is not live shows its phase instead
+  (`loading parcel-distribution`, `closed: load_failed: ...`).
+- **Tooltip.** Unchanged: names, counts and states come from `NetReader`.
+- The inspector stays read-only. Enable and disable, `inject` and
+  `set_param` are the same two requests or `Command`s on either source and
+  are a separate change.
+
+## 7. What stays
 
 - `NetRes(Net)` and the local path, unchanged for a Rust net compiled into
-  the app. The parcel demo keeps running that way.
-- The layered layout, the camera, the theme, the token animation and
-  `PetritypeEvent`.
-- `MirrorPlugin` stays headless. A remote source is tested under
-  `MinimalPlugins` against a scripted transport that replays recorded
-  protocol lines, so the tests need no child process.
+  the app; the parcel demo keeps running that way and its tests keep
+  passing through slice 1 (§9) without edits beyond helper signatures.
+- The layered layout, the camera, the theme, the token animation,
+  `PetritypeEvent`, `FiringStats`, `Selection`.
+- `MirrorPlugin` stays headless. The remote source is tested under
+  `MinimalPlugins` against `ScriptedTransport` and the in-process `Owner`,
+  so the tests need no child process; the process tests (§9, slice 4) are
+  opt-in.
 
-## 6. What the remote state must carry, and does
+## 8. What the remote state must carry, and does
 
 Bevy shows things the server's version 0 contract never sent. Version 1
-carries each of them:
+carries each of them; the last two rows are what it does not.
 
 | shown in Bevy | protocol field |
 |---|---|
-| disabled transition (grey, dashed) | `transitions[name].enabled` |
+| disabled transition (grey, dashed) | `transitions[name].enabled`, `toggled` |
 | fireable transition | `transitions[name].fireable`, the `fireable` notification |
-| in-flight transition (gold) | `transitions[name].in_flight`, `launched` / `distributed`, `heartbeat.executing_transition` |
-| current priority (inspector) | `transitions[name].priority` (optional) |
+| in-flight transition (gold) | `transitions[name].in_flight`, `launched` / `distributed` (Rust); a Python body is reported only when it has landed |
+| current priority (inspector) | `transitions[name].priority?` |
 | failed firing (red flash, tokens travelling back) | `failed {restored, consumed}` |
-| token identity across frames | stable token ids |
-| tie-break, resettable, detachable (inspector overview) | local only; remote shows them only if a runtime puts them in `detail` |
+| token identity across frames | stable token ids within a generation |
+| token labels | `label` on `marking`, `fired`, `distributed`, `added`, `mutated` |
+| token colour | `color?`: kept in the mirror, not drawn yet (nothing local has one) |
+| tie-break, resettable, executor (overview) | local only |
+| the chosen transition before its body runs | local and Rust only (§5) |
 
-## 7. Order of work
+## 9. Order of work
 
-1. `NetReader` and `Layout::compute(&Topology)` over the local source
-   alone, with no change in behaviour (the existing tests must pass).
-2. `RemoteNet` over a scripted transport, headless tests.
-3. The NDJSON child-process transport; a demo that spawns a Python net.
-4. The same with a Rust runner binary once `petritype-runner` exists.
-5. HTTP and server-sent events through petritype-server.
+Slices, each with tests, each approved before it starts:
+
+1. **`NetReader` over the local source alone.** `Epoch`, `PlaceSummary`,
+   `TransitionSummary`, `Layout::compute_from`, `ViewIndex::epoch()` in
+   place of `topology_counter()`, the local systems gated on `NetRes`. No
+   change in behaviour: the existing tests pass. `serde` and `serde_json`
+   come with slice 2, which is the first to use them. Done 2026-10-03.
+2. **The remote mirror.** `remote/wire.rs` (the client's lenient reading of
+   the protocol: `detail` as a free value, `produced` entries of three or
+   four elements, optional `color` and `type_name`, unknown fields
+   ignored), `Transport`, `ScriptedTransport`, `RemoteNet` with the phases
+   of §3.2 and the rules of §4, `NetReader` answering from it, the view
+   built and kept from a remote net. Headless tests over the scripted
+   transport and over the in-process `Owner`: connect, build, both firing
+   shapes, failed, added, removed, mutated, toggled, the version gap, the
+   reload, the capped place, a wrong protocol version, a failed load.
+3. **Driving.** Step, Repeat Step, Activate and Reset over the protocol
+   (§5), `StepPhase::Requested`, the `Tween` delay, `get_token` and the
+   inspector and status line rows of §6. Headless tests for each mode's
+   request sequence and phase sequence.
+4. **The child process.** `ChildTransport`, `RemoteNet::spawn`, an
+   `examples/remote.rs` that takes `--net NAME`, `--param k=v` and the
+   command after `--`, and README sections for spawning the Python runner
+   (`uv run --directory ../petritype python -m petritype.runner --module
+   tests.protocol_nets.parcel_distribution`) and the Rust example binary
+   (`../petritype-rs/target/debug/examples/parcel_runner`). Process tests
+   run only when `PETRITYPE_RUNNER_BIN` or `PETRITYPE_PYTHON_RUNNER` is set,
+   and skip with a message otherwise. This is the first watchable
+   mix-and-match result.
+5. **HTTP and server-sent events** through petritype-server (§3.4), once
+   the server speaks version 1.
+
+## 10. Decisions of this pass
+
+- **Own wire types, not `petritype_runner::protocol`.** The runner's types
+  are the server's and strict where a client must be lenient: they would
+  refuse a Python `detail` object and a four-element `produced` entry.
+  Reading the spec twice is the cost; replaying the Rust runner through the
+  in-process `Owner` in the tests keeps the two readings honest.
+- **The remote source is always compiled**, no cargo feature: `serde_json`
+  is small and one build is one thing to test. The `serde` feature keeps
+  its meaning, JSON for a local token through `petritype/serde`.
+- **Nothing blocks at construction.** `describe`, `load` and the first
+  `get_state` happen in systems, frame by frame, so a slow load is visible
+  and a scripted test drives the whole sequence.
+- **Resync is a rebuild** (§4.2); **a capped place is paged** (§4.3).
+- **Remote Reset needs no factory and no flag** (§5).
+- **A Python firing is played back in two halves** with a delayed tween
+  (§4.4).
+- **Not in these slices:** drawing token colours; enable and disable from
+  the inspector; `inject`; position hints (the layout stays ours, protocol
+  §5.1); the richer local token view (`local()` is where it would go).

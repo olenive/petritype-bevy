@@ -35,6 +35,15 @@
 //!   [`Stepper`]), and the systems that keep [`ViewIndex`], [`PlaceView`],
 //!   [`TransitionView`], [`TokenView`] and [`EdgeView`] equal to the net.
 //!   It runs under `MinimalPlugins`, which is how it is tested.
+//! - Every system reads the net through a [`NetReader`], which hands out a
+//!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
+//!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
+//!   [`Epoch`] saying which net the ids belong to. The mirror drains the
+//!   event log through [`NetEvents`], the one write it makes. [`NetRes`] is
+//!   the in-process source; a source in another process, reached through
+//!   the shared protocol, follows, and the systems will not notice which
+//!   one is present. Anything only a net in process can answer goes through
+//!   [`NetView::local`].
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -83,6 +92,7 @@ mod controls;
 mod inspector;
 mod layout;
 mod mirror;
+mod reader;
 mod render;
 mod reset;
 mod run;
@@ -99,6 +109,7 @@ pub use camera::{
 pub use controls::BAR_HEIGHT;
 pub use layout::{Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
+pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
 pub use render::RenderPlugin;
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};

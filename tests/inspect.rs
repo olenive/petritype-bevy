@@ -20,9 +20,9 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
 use petritype_bevy::{
-    BAR_HEIGHT, CameraPlugin, CanvasClick, Executor, FiringStats, INSPECTOR_WIDTH, Inspector,
-    Layout, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet, RunMode, Selection, TokenView,
-    ViewCamera, ZOOM_RANGE, fit_room, fit_view, screen_to_world, zoom_about,
+    BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, INSPECTOR_WIDTH,
+    Inspector, Layout, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet, RunMode, Selection,
+    TokenView, ViewCamera, ZOOM_RANGE, fit_room, fit_view, screen_to_world, zoom_about,
 };
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -327,7 +327,14 @@ fn a_failure_is_kept_until_the_next_success_and_a_reset_forgets_everything() {
     app.update();
     let stats = app.world().resource::<FiringStats>();
     assert_eq!(stats.fired(mv), 0, "reset starts the counts again");
-    assert_eq!(stats.net(), Some(app.world().resource::<NetRes>().0.id()));
+    let net = &app.world().resource::<NetRes>().0;
+    assert_eq!(
+        stats.epoch(),
+        Some(Epoch::Local {
+            net: net.id(),
+            topology: net.topology_counter()
+        })
+    );
 }
 
 // ----- camera maths -------------------------------------------------------

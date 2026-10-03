@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
 
 use crate::layout::{Layout, LayoutNode};
+use crate::reader::{Epoch, NetEvents, NetReader, NetView};
 use crate::reset::{self, ResetNet};
 use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, Stepper};
 use crate::selection;
@@ -28,7 +29,7 @@ pub(crate) const TOKEN_Z: f32 = 2.0;
 /// The z an edge entity sits at: behind everything else.
 pub(crate) const EDGE_Z: f32 = -1.0;
 
-/// The net itself, as a Bevy resource.
+/// The net itself, as a Bevy resource: the in-process source.
 ///
 /// A newtype because [`Net`] lives in another crate and `Resource` in a
 /// third; insert one before the app runs and the mirror does the rest:
@@ -44,9 +45,11 @@ pub(crate) const EDGE_Z: f32 = -1.0;
 ///     .run();
 /// ```
 ///
-/// The view never writes to the net except through the net's own API, and
-/// holding `ResMut<NetRes>` is what makes a system the single writer for that
-/// frame.
+/// Systems that only look at the net read it through
+/// [`NetReader`](crate::NetReader), which answers from whichever source is
+/// present. The view never writes to the net except through the net's own
+/// API, and holding `ResMut<NetRes>` is what makes a system the single
+/// writer for that frame.
 #[derive(Resource, Debug)]
 pub struct NetRes(
     /// The net being mirrored.
@@ -124,11 +127,15 @@ impl Plugin for MirrorPlugin {
             .add_systems(
                 Update,
                 (
-                    (reset::reset_net, build_view)
+                    (
+                        reset::reset_net.run_if(resource_exists::<NetRes>),
+                        build_view,
+                    )
                         .chain()
                         .in_set(MirrorSystems::Build),
                     (run::collect_completions, run::activate, run::step)
                         .chain()
+                        .run_if(resource_exists::<NetRes>)
                         .in_set(MirrorSystems::Step),
                     mirror_events.in_set(MirrorSystems::Mirror),
                     (
@@ -153,19 +160,21 @@ impl Plugin for MirrorPlugin {
 /// Lays the net out, spawns one entity per place, transition, edge and
 /// token, and records them in [`ViewIndex`].
 ///
-/// A no-op unless the net's `topology_counter` differs from the one the view
-/// was built from, which is how it can sit in both `Startup` and `Update`.
+/// A no-op unless the net's [`Epoch`] differs from the one the view was
+/// built from, which is how it can sit in both `Startup` and `Update`.
 /// A rebuild despawns everything first and then discards the pending events,
 /// because the fresh view was read from the state those events led to.
 fn build_view(
     mut commands: Commands,
-    mut net: ResMut<NetRes>,
+    mut net: NetEvents,
     mut index: ResMut<ViewIndex>,
     mut layout: ResMut<Layout>,
     mut dirty: ResMut<DirtyPlaces>,
     departing: Query<Entity, With<Departing>>,
 ) {
-    if index.topology_counter == Some(net.0.topology_counter()) {
+    let view = net.view();
+    let epoch = view.epoch();
+    if index.epoch == Some(epoch) {
         return;
     }
 
@@ -182,18 +191,22 @@ fn build_view(
     }
     *index = ViewIndex::default();
     dirty.0.clear();
-    layout.compute(&net.0);
-
-    let places: Vec<(PlaceId, String)> = net
-        .0
+    let places: Vec<(PlaceId, String)> = view
         .places()
-        .map(|(id, info)| (id, info.name.to_string()))
+        .into_iter()
+        .map(|info| (info.id, info.name))
         .collect();
-    let transitions: Vec<(TransitionId, String)> = net
-        .0
+    let transitions: Vec<(TransitionId, String)> = view
         .transitions()
-        .map(|(id, info)| (id, info.name.to_string()))
+        .into_iter()
+        .map(|info| (info.id, info.name))
         .collect();
+    let edges = view.edges();
+    layout.compute_from(
+        places.iter().map(|(id, _)| *id),
+        transitions.iter().map(|(id, _)| *id),
+        edges.iter().copied(),
+    );
 
     for (place, name) in &places {
         let centre = layout.position_of_place(*place).unwrap_or_default();
@@ -210,9 +223,8 @@ fn build_view(
         index.places.insert(*place, entity);
         index.place_order.push(*place);
 
-        let tokens: Vec<TokenId> = net.0.tokens(*place).map(|(token, _)| token).collect();
-        for (k, token) in tokens.into_iter().enumerate() {
-            let label = net.0.label(*place, token).unwrap_or_default();
+        for (k, token) in view.tokens(*place).into_iter().enumerate() {
+            let label = view.label(*place, token).unwrap_or_default();
             let slot = layout.position_of_token(*place, k);
             let mut entity = commands.spawn((
                 TokenView {
@@ -248,7 +260,6 @@ fn build_view(
         index.transition_order.push(*transition);
     }
 
-    let edges: Vec<EdgeInfo> = net.0.edges().collect();
     for edge in edges {
         let (from, to, kind) = match edge {
             EdgeInfo::Input {
@@ -295,10 +306,10 @@ fn build_view(
         index.edges.push(entity);
     }
 
-    index.topology_counter = Some(net.0.topology_counter());
+    index.epoch = Some(epoch);
     // The view was read from the state these events produced, so replaying
     // them would double-count.
-    net.0.drain_events();
+    net.drain();
 }
 
 /// Everything one pass of [`mirror_events`] writes through, gathered so
@@ -308,7 +319,7 @@ struct Apply<'a> {
     index: &'a mut ViewIndex,
     dirty: &'a mut DirtyPlaces,
     layout: &'a Layout,
-    net: &'a Net,
+    view: &'a NetView<'a>,
     transforms: &'a Query<'a, 'a, &'static Transform>,
     /// The places to light up, applied once the pass is over.
     highlights: Vec<(PlaceId, PlaceState)>,
@@ -329,7 +340,7 @@ impl Apply<'_> {
         if self.index.tokens.contains_key(&token) {
             return;
         }
-        let label = self.net.label(place, token).unwrap_or_default();
+        let label = self.view.label(place, token).unwrap_or_default();
         let start = origin
             .or_else(|| self.layout.position_of_place(place))
             .unwrap_or_default();
@@ -412,13 +423,13 @@ impl Apply<'_> {
     }
 }
 
-/// Drains the net's event log and applies every change to the view.
+/// Drains the source's event log and applies every change to the view.
 ///
 /// This is the whole update channel: O(changes) per frame, never O(state).
 #[allow(clippy::too_many_arguments)]
 fn mirror_events(
     commands: Commands,
-    mut net: ResMut<NetRes>,
+    mut net: NetEvents,
     mut index: ResMut<ViewIndex>,
     mut dirty: ResMut<DirtyPlaces>,
     layout: Res<Layout>,
@@ -428,16 +439,17 @@ fn mirror_events(
     mut places: Query<&mut PlaceView>,
     mut out: MessageWriter<PetritypeEvent>,
 ) {
-    let events: Vec<NetEvent> = net.0.drain_events().collect();
+    let events = net.drain();
     if events.is_empty() {
         return;
     }
+    let view = net.view();
     let mut apply = Apply {
         commands,
         index: &mut index,
         dirty: &mut dirty,
         layout: &layout,
-        net: &net.0,
+        view: &view,
         transforms: &transforms,
         highlights: Vec::new(),
         spawned: HashMap::new(),
@@ -520,11 +532,12 @@ fn mirror_events(
 /// Re-reads the label of every token the net mutated under us.
 fn refresh_labels(
     mut commands: Commands,
-    net: Res<NetRes>,
+    net: NetReader,
     mut tokens: Query<(Entity, &mut TokenView), With<StaleLabel>>,
 ) {
+    let net = net.view();
     for (entity, mut view) in &mut tokens {
-        if let Some(label) = net.0.label(view.place, view.id)
+        if let Some(label) = net.label(view.place, view.id)
             && view.label != label
         {
             view.label = label;
@@ -539,7 +552,7 @@ fn refresh_labels(
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn layout_tokens(
     mut commands: Commands,
-    net: Res<NetRes>,
+    net: NetReader,
     layout: Res<Layout>,
     index: Res<ViewIndex>,
     mode: Res<RunMode>,
@@ -555,12 +568,12 @@ fn layout_tokens(
         With<TokenView>,
     >,
 ) {
+    let net = net.view();
     let duration = pace.tween_for(*mode);
     let places: Vec<PlaceId> = dirty.0.drain().collect();
     for place in places {
         let centre = layout.position_of_place(place).unwrap_or_default();
-        let tokens_here: Vec<TokenId> = net.0.tokens(place).map(|(token, _)| token).collect();
-        for (k, token) in tokens_here.into_iter().enumerate() {
+        for (k, token) in net.tokens(place).into_iter().enumerate() {
             let Some(&entity) = index.tokens.get(&token) else {
                 continue;
             };
@@ -646,11 +659,11 @@ fn tick_place_flash(
 }
 
 /// The fireable transitions, recomputed only when the net's state has moved:
-/// fireability runs the guards, and the state counter bumps on every event
-/// that could change their answer.
+/// fireability runs the guards, and the version moves on every event that
+/// could change their answer.
 #[derive(Debug, Default)]
 struct FireableCache {
-    key: Option<(petritype::NetId, u64, u64)>,
+    key: Option<(Epoch, u64)>,
     fireable: HashSet<TransitionId>,
 }
 
@@ -659,15 +672,15 @@ struct FireableCache {
 /// See [`TransitionState`] for the order of precedence. Writes only what
 /// changed, so `Changed<TransitionView>` means a restyle is due.
 fn derive_transition_states(
-    net: Res<NetRes>,
+    net: NetReader,
     stepper: Res<Stepper>,
     mut cache: Local<FireableCache>,
     mut transitions: Query<(&mut TransitionView, Has<Flash>)>,
 ) {
-    let net = &net.0;
-    // The net's id too: after a reset, a fresh net starts its counters at
-    // zero again.
-    let key = (net.id(), net.topology_counter(), net.state_counter());
+    let net = net.view();
+    // The epoch too: after a reset, a fresh net starts its counters at zero
+    // again.
+    let key = (net.epoch(), net.version());
     if cache.key != Some(key) {
         cache.fireable = net.fireable().into_iter().collect();
         cache.key = Some(key);

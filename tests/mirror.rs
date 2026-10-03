@@ -21,7 +21,7 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use petritype::{Net, NetBuilder, PlaceId, PlaceRef, TakeAllEdge, TakeEdge, TokenId, TransitionId};
 use petritype_bevy::{
-    Departing, Direction, EdgeView, Executor, Generation, Layout, LayoutNode, MirrorPlugin,
+    Departing, Direction, EdgeView, Epoch, Executor, Generation, Layout, LayoutNode, MirrorPlugin,
     NetFactory, NetRes, Pace, Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, StepPhase,
     Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, TokenOverflow, TokenView, TransitionState,
     TransitionView, Tween, ViewIndex,
@@ -323,8 +323,11 @@ fn building_the_view_spawns_one_entity_per_node_edge_and_token() {
     assert_eq!(index.tokens.len(), 3);
     assert_eq!(index.edges.len(), 4);
     assert_eq!(
-        index.topology_counter(),
-        Some(0),
+        index.epoch(),
+        Some(Epoch::Local {
+            net: net(&app).id(),
+            topology: 0
+        }),
         "built once, from the net"
     );
 

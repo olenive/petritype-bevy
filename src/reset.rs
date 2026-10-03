@@ -13,6 +13,7 @@ use bevy::prelude::*;
 use petritype::{BuildError, Net};
 
 use crate::mirror::NetRes;
+use crate::reader::NetView;
 use crate::run::{Generation, RunMode, Stepper};
 use crate::view::ViewIndex;
 
@@ -68,7 +69,7 @@ pub struct ResetNet;
 
 /// Why Reset is off right now, as the Reset button's tooltip says it, or
 /// `None` if it is on.
-pub(crate) fn reset_blocker(has_factory: bool, net: &Net) -> Option<&'static str> {
+pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static str> {
     if !net.is_resettable() {
         Some(
             "Reset is off. A deterministic reset may not be possible for an arbitrary \
@@ -87,7 +88,7 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &Net) -> Option<&'static str
 /// Everything tied to the old net goes with it: the mode drops to idle, the
 /// stepper drops any firing it held, and the [`Generation`] moves on so that
 /// bodies still running for the old net are discarded when they finish.
-/// Clearing the view's topology stamp makes `build_view`, which runs next,
+/// Clearing the view's epoch makes `build_view`, which runs next,
 /// despawn every view entity — tweens, departing tokens, highlights and
 /// flashes included — and lay the new net out from scratch. The layout is a
 /// pure function of the topology, so an identical net lands in identical
@@ -111,7 +112,7 @@ pub(crate) fn reset_net(
     let Some(factory) = factory else {
         return;
     };
-    if reset_blocker(true, &net.0).is_some() {
+    if reset_blocker(true, &NetView::of_local(&net.0)).is_some() {
         return;
     }
     *mode = RunMode::Idle;
@@ -125,5 +126,5 @@ pub(crate) fn reset_net(
     stepper.reset();
     generation.bump();
     net.0 = fresh;
-    index.topology_counter = None;
+    index.epoch = None;
 }

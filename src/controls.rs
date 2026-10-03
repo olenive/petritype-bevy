@@ -10,7 +10,8 @@ use bevy::window::PrimaryWindow;
 
 use crate::camera::{UiPointer, ViewCamera};
 use crate::layout::Layout;
-use crate::mirror::{MirrorSystems, NetRes};
+use crate::mirror::MirrorSystems;
+use crate::reader::{NetReader, NetView};
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
 use crate::run::{RunMode, Stepper};
 use crate::selection::{Inspector, Selection, pick};
@@ -262,13 +263,13 @@ fn style_buttons(
     theme: Res<Theme>,
     view: Res<ViewCamera>,
     inspector: Res<Inspector>,
-    net: Res<NetRes>,
+    net: NetReader,
     factory: Option<Res<NetFactory>>,
     mut buttons: Query<(&Interaction, &ControlButton, &mut BackgroundColor)>,
     mut theme_label: Query<&mut Text, With<ThemeButtonLabel>>,
 ) {
     let palette = theme.palette();
-    let reset_off = reset_blocker(factory.is_some(), &net.0).is_some();
+    let reset_off = reset_blocker(factory.is_some(), &net.view()).is_some();
     for (interaction, button, mut background) in &mut buttons {
         let on = match button {
             // Lit while a single step is under way.
@@ -307,16 +308,17 @@ fn style_buttons(
 
 /// `fired: N   state: M   mode: ...   in flight: k   F: fit`.
 fn update_status(
-    net: Res<NetRes>,
+    net: NetReader,
     mode: Res<RunMode>,
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
+    let net = net.view();
     let line = format!(
         "fired: {}   state: {}   mode: {}   in flight: {}   F: fit",
-        net.0.fired_count(),
-        net.0.state_counter(),
+        net.fired_count(),
+        net.version(),
         mode.label(),
-        net.0.in_flight().len(),
+        net.in_flight_count(),
     );
     for mut text in &mut status {
         if text.0 != line {
@@ -336,7 +338,7 @@ fn update_status(
 fn hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
-    net: Res<NetRes>,
+    net: NetReader,
     layout: Res<Layout>,
     pointer: Res<UiPointer>,
     tokens: Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
@@ -350,6 +352,7 @@ fn hover(
     let Ok(mut node) = tooltip.single_mut() else {
         return;
     };
+    let net = net.view();
     let found = (|| {
         let window = windows.single().ok()?;
         let cursor = window.cursor_position()?;
@@ -357,7 +360,7 @@ fn hover(
             let over_reset = buttons.iter().any(|(interaction, button)| {
                 *button == ControlButton::Reset && *interaction != Interaction::None
             });
-            let why = reset_blocker(factory.is_some(), &net.0).filter(|_| over_reset)?;
+            let why = reset_blocker(factory.is_some(), &net).filter(|_| over_reset)?;
             return Some((cursor, why.to_string()));
         }
         if pointer.over_ui {
@@ -400,7 +403,7 @@ fn hover(
 
 /// What the tooltip says about whatever was picked, if anything.
 fn describe(
-    net: &NetRes,
+    net: &NetView,
     picked: Selection,
     tokens: &Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
     state_of: impl Fn(petritype::TransitionId) -> TransitionState,
@@ -412,22 +415,12 @@ fn describe(
             .find(|(view, _)| view.id == token)
             .map(|(view, _)| truncate(&view.label, TOOLTIP_CHARS)),
         Selection::Transition(id) => {
-            let name = net
-                .0
-                .transitions()
-                .find(|(t, _)| *t == id)
-                .map(|(_, info)| info.name.to_string())
-                .unwrap_or_default();
+            let name = net.transition(id).map(|info| info.name).unwrap_or_default();
             Some(format!("{name}\n{}", state_label(state_of(id))))
         }
         Selection::Place(id) => {
-            let name = net
-                .0
-                .places()
-                .find(|(p, _)| *p == id)
-                .map(|(_, info)| info.name.to_string())
-                .unwrap_or_default();
-            let count = net.0.count(id);
+            let name = net.place(id).map(|info| info.name).unwrap_or_default();
+            let count = net.count(id);
             let noun = if count == 1 { "token" } else { "tokens" };
             Some(format!("{name}\n{count} {noun}"))
         }
