@@ -149,11 +149,11 @@ for_each_runner!(
 /// Python only: the Rust runner has no `slow-body` net, and its side of
 /// the comparison is in `tests/remote_drive.rs`.
 #[test]
-fn python_slow_body_in_flight_shows_only_as_heartbeats() {
+fn python_slow_body_is_in_flight_at_once() {
     run(
         python_runner_for(SLOW_MODULE),
-        "slow_body_in_flight_shows_only_as_heartbeats",
-        slow_body_in_flight_shows_only_as_heartbeats,
+        "slow_body_is_in_flight_at_once",
+        slow_body_is_in_flight_at_once,
     );
 }
 
@@ -349,7 +349,7 @@ fn single_steps(runner: &Runner) {
     assert_eq!(mode(&app), RunMode::Idle);
 }
 
-/// One frame of [`slow_body_in_flight_shows_only_as_heartbeats`].
+/// One frame of [`slow_body_is_in_flight_at_once`].
 #[derive(Debug)]
 struct Sample {
     at: Duration,
@@ -357,8 +357,6 @@ struct Sample {
     in_flight: usize,
     /// Tokens in `In` and in `Out`.
     counts: (usize, usize),
-    /// The last heartbeat's `executing_transition`, if a heartbeat came.
-    executing: Option<Option<String>>,
 }
 
 /// Tokens in `In` and in `Out` of the `slow-body` net, found by name.
@@ -376,14 +374,13 @@ fn in_and_out(app: &mut App) -> (usize, usize) {
     })
 }
 
-/// A characterisation test of the gap, not a wish: the Python runner never
-/// sends `launched`, so while its body sleeps the viewer is told nothing
-/// but heartbeats naming `Work`. No transition is in flight, the consumed
-/// token still sits in `In`, and the stepper stays `Requested` until
-/// `fired` lands. Under the Rust runner `launched` arrives as soon as the
-/// inputs are taken, and the in-process tests in `tests/remote_drive.rs`
-/// cover that side. Rewrite this when the Python runner learns `launched`.
-fn slow_body_in_flight_shows_only_as_heartbeats(runner: &Runner) {
+/// The Python runner reports a firing in two pieces (since 2026-10-04):
+/// `launched` goes out as soon as the step is taken, so within a few frames,
+/// long before the body's second is up, the view shows `Work` in flight,
+/// the consumed token gone from `In`, nothing yet in `Out`, and the stepper
+/// past `Requested`; `distributed` lands when the body returns. The Rust
+/// side of the same shape is covered in process by `tests/remote_drive.rs`.
+fn slow_body_is_in_flight_at_once(runner: &Runner) {
     let mut app = spawn_net(
         runner,
         "slow-body",
@@ -403,9 +400,6 @@ fn slow_body_in_flight_shows_only_as_heartbeats(runner: &Runner) {
             phase: step_phase(&app),
             in_flight: read(&mut app, |view| view.in_flight_count()),
             counts: in_and_out(&mut app),
-            executing: remote(&app)
-                .heartbeat()
-                .map(|(_, executing)| executing.map(str::to_string)),
         });
         if read(&mut app, |view| view.fired_count()) == 1 {
             break at;
@@ -419,21 +413,26 @@ fn slow_body_in_flight_shows_only_as_heartbeats(runner: &Runner) {
         std::thread::sleep(NAP);
     };
 
-    let blind: Vec<&Sample> = samples
-        .iter()
-        .filter(|sample| sample.executing == Some(Some("Work".to_string())))
-        .collect();
-    let first_work = blind.first().map(|sample| sample.at);
+    let in_flight = samples.iter().find(|sample| {
+        sample.in_flight == 1
+            && sample.counts == (1, 0)
+            && matches!(
+                sample.phase,
+                StepPhase::Absorbing(_) | StepPhase::Running(_)
+            )
+    });
     eprintln!(
-        "slow-body: {} samples, {} with a heartbeat naming Work (first at {first_work:?}), landed at {landed:?}",
+        "slow-body: {} samples, first in flight at {:?}, landed at {landed:?}",
         samples.len(),
-        blind.len(),
+        in_flight.map(|sample| sample.at),
     );
+    let in_flight = in_flight.unwrap_or_else(|| {
+        panic!("no frame showed Work in flight with its token taken: {samples:?}")
+    });
     assert!(
-        blind.iter().any(|sample| sample.in_flight == 0
-            && sample.counts == (2, 0)
-            && sample.phase == StepPhase::Requested),
-        "no frame showed Work executing while the view still showed nothing taken: {blind:?}",
+        in_flight.at < Duration::from_millis(300),
+        "Work was first shown in flight after {:?}",
+        in_flight.at
     );
     assert!(
         landed >= SLOW_DELAY.mul_f64(0.8),

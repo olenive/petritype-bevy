@@ -150,10 +150,11 @@ shows the runtime, the net, the generation and the connection.
 
 The controls drive a remote net as they drive one in process. Step and
 Repeat Step send `step`, and the animation follows what the process reports.
-A Python net reports a firing in one piece, after its body has run, so its
-consumed tokens travel in and then its produced tokens travel out; a Rust
-net reports it in two pieces, and the transition is shown running between
-them. Activate sends `start`, leaving it sends `stop`, and the mode goes
+Both runners report a firing in two pieces, as its body starts and when it
+has run, and the transition is shown running between them. A runtime that
+reports a firing in one piece, after its body has run (legal, though
+neither runner has since 2026-10-04), still has its consumed tokens travel
+in and then its produced tokens travel out. Activate sends `start`, leaving it sends `stop`, and the mode goes
 back to idle when the process stops on its own. Reset sends `reset`, and
 the view is rebuilt from the fresh state. Selecting a token fetches its full
 value with `get_token`, shown in the inspector as JSON or as the runtime's

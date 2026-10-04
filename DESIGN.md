@@ -265,8 +265,10 @@ will cover it.
 
 ### 4.4 Both firing shapes
 
-The Python runner reports a firing as one `fired`; the Rust runner as
-`launched` then `distributed` (protocol §6.3). The mirror translates each
+Both runners report a firing as `launched` then `distributed` (the Python
+one since 2026-10-04); one `fired` is a one-piece runtime's shape, legal in
+protocol version 1 and sent by neither runner, and still decoded
+(protocol §6.3). The mirror translates each
 to the `petritype::Event` of the same name and the view's existing match
 does the rest: `fired` goes through `Apply::consumed` then
 `Apply::produced`, exactly like a local inline firing. `failed` becomes
@@ -275,7 +277,7 @@ animates. The protocol's `duration_ms` is kept for the inspector only.
 
 Under Repeat Step the two shapes look different without help: a local or
 Rust firing shows the consumed tokens travelling in, then the body running,
-then the produced tokens travelling out, while a Python `fired` arrives
+then the produced tokens travelling out, while a one-piece `fired` arrives
 after the fact with both halves at once. **Decided:** a `fired` applied
 while a step is under way (§5) delays the produced tokens' tween by the
 consumed tokens' travel time, so the playback reads as in, then out. The
@@ -308,7 +310,7 @@ counterparts only when `RemoteNet` does.
 
 **Step and Repeat Step.** `StepPhase` gains a variant, `Requested`: a
 `step` has been sent and the net process has not yet said which transition
-it chose. From there a `launched` (Rust) or a `fired` (Python) names the
+it chose. From there a `launched` (either runner) or a one-piece `fired` names the
 transition and moves to `Absorbing(t)`; a `distributed`, or the delayed
 half of a `fired`, moves to `Settling(t)`; `failed` moves to `Settling(t)`
 with the failure flash; a response saying `fired: false` goes back to
@@ -334,12 +336,13 @@ giving up in the answer's own frame would abandon every step whose body
 took longer than a frame. A connection that closes while a step is asked
 goes back to `Ready` too. A `step` before the connection is live sends nothing and
 drops the mode to idle.
-A Python net cannot show the transition while its body runs (the whole
-firing is one notification afterwards), only the Rust runner and the local
-source can; the heartbeat's `executing_transition` is shown in the inspector
-and not used to drive the view, at thirty seconds it is too coarse.
-`python_slow_body_in_flight_shows_only_as_heartbeats` in
-`tests/remote_process.rs` pins this gap against the real Python runner.
+Both runners show the transition while its body runs, as the local source
+does: each sends `launched` as the body starts (the Python one since
+2026-10-04; before that a Python firing was one notification afterwards).
+The heartbeat's `executing_transition` is shown in the inspector and not
+used to drive the view, at thirty seconds it is too coarse.
+`python_slow_body_is_in_flight_at_once` in `tests/remote_process.rs` pins
+this against the real Python runner.
 
 **Activate.** Both runners fire one transition at a time under `start`, so
 Activate on a remote net is sequential where the local Activate launches
@@ -414,7 +417,7 @@ carries each of them; the last two rows are what it does not.
 |---|---|
 | disabled transition (grey, dashed) | `transitions[name].enabled`, `toggled` |
 | fireable transition | `transitions[name].fireable`, the `fireable` notification |
-| in-flight transition (gold) | `transitions[name].in_flight`, `launched` / `distributed` (Rust); a Python body is reported only when it has landed |
+| in-flight transition (gold) | `transitions[name].in_flight`, `launched` / `distributed` (both runners) |
 | current priority (inspector) | `transitions[name].priority?` |
 | failed firing (red flash, tokens travelling back) | `failed {restored, consumed}` |
 | token identity across frames | stable token ids within a generation |
@@ -505,8 +508,9 @@ Slices, each with tests, each approved before it starts:
   and a scripted test drives the whole sequence.
 - **Resync is a rebuild** (§4.2); **a capped place is paged** (§4.3).
 - **Remote Reset needs no factory and no flag** (§5).
-- **A Python firing is played back in two halves** with a delayed tween
-  (§4.4).
+- **A one-piece `fired` is played back in two halves** with a delayed
+  tween (§4.4). Neither runner sends one since 2026-10-04; it is still
+  decoded and played back so.
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
   §5.1); the richer local token view (`local()` is where it would go).

@@ -1,6 +1,7 @@
 //! A remote net driven from the controls, headless: Step, Repeat Step,
 //! Activate and Reset over the protocol, the two-halves playback of a
-//! Python firing, and `get_token` for the selected token.
+//! one-piece `fired` (the Python runner's shape until 2026-10-04), and
+//! `get_token` for the selected token.
 //!
 //! The scripted tests play the net process by hand and assert every request
 //! the viewer sends and every phase the stepper goes through, which follow

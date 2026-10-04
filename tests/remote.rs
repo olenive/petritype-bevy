@@ -210,7 +210,7 @@ fn a_restored_failure_puts_the_tokens_back_at_the_front() {
         Some("boom")
     );
 
-    // A Python failure is one piece: the tokens never left.
+    // A one-piece failure (no `launched` before it): the tokens never left.
     notify(
         &handle,
         "failed",

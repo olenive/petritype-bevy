@@ -464,9 +464,9 @@ impl Apply<'_> {
 /// stepper is [`Requested`](StepPhase::Requested) or
 /// [`Absorbing`](StepPhase::Absorbing)), the tokens a firing sends out of
 /// its transition wait for the inputs' travel time before they move. A
-/// Python net reports a firing in one piece, and a fast Rust body can land
-/// in the same frame it launched; either way the playback reads as in, then
-/// out (DESIGN §4.4).
+/// one-piece runtime reports a firing as one `fired`, and a fast body can
+/// land in the same frame it launched; either way the playback reads as in,
+/// then out (DESIGN §4.4).
 #[allow(clippy::too_many_arguments)]
 fn mirror_events(
     commands: Commands,

@@ -341,7 +341,9 @@ pub fn live_python() -> (App, ScriptedHandle) {
     (app, handle)
 }
 
-/// A Python `fired` of Sort taking `taken` and making `made`.
+/// A one-piece `fired` of Sort taking `taken` and making `made`: a
+/// one-piece runtime's shape, which the Python runner sent until
+/// 2026-10-04 and neither runner sends now.
 pub fn sort_fired(version: u64, taken: u64, made: u64) -> Value {
     json!({
         "transition": "Sort",

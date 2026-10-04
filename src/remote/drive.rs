@@ -105,9 +105,9 @@ pub(crate) struct StepRequest {
 /// `Ready` sends `step` once the animation is over and goes to
 /// `Requested`. What the step causes arrives as notifications, which the
 /// mirror turns into [`PetritypeEvent`]s in the frame they arrive; this
-/// system reads them the frame after. A `launched` (a Rust net) names the
+/// system reads them the frame after. A `launched` (either runner) names the
 /// transition and goes to `Absorbing`, then `Running` once the inputs have
-/// arrived, then `Settling` on the `distributed`; a `fired` (a Python net)
+/// arrived, then `Settling` on the `distributed`; a one-piece `fired`
 /// goes to `Absorbing` already landed, so straight on to `Settling` once
 /// the inputs have arrived; a `failed` goes to `Settling`. An answer
 /// saying nothing fired is quiescence, as `select()` returning `None` is
