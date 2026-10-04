@@ -9,7 +9,12 @@
 //! applies at the next version and anything else is a gap, a gap or a
 //! reload fetches the whole state again and rebuilds the view, and a token
 //! the mirror does not know pages its place.
+//!
+//! The controls drive it through the systems in `drive`: Step and Repeat
+//! Step send `step`, Activate sends `start` and `stop`, Reset sends `reset`,
+//! and a selected token is fetched with `get_token` (DESIGN §5, §6).
 
+pub(crate) mod drive;
 mod mirror;
 mod transport;
 mod wire;
@@ -54,6 +59,49 @@ pub enum Phase {
     Closed(String),
 }
 
+impl Phase {
+    /// The phase as the status line and the inspector name it:
+    /// `describing`, `loading`, `syncing`, `live`, or `closed: ` and the
+    /// reason.
+    pub fn label(&self) -> String {
+        match self {
+            Phase::Describing => "describing".to_string(),
+            Phase::Loading => "loading".to_string(),
+            Phase::Syncing => "syncing".to_string(),
+            Phase::Live => "live".to_string(),
+            Phase::Closed(reason) => format!("closed: {reason}"),
+        }
+    }
+}
+
+/// A token's full value, as `get_token` answered it (protocol §6.5).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenValue {
+    /// The token of a serializable place, as JSON.
+    Json(Value),
+    /// The runtime's full rendering of any other token: Python's `repr`,
+    /// Rust's `Debug`.
+    Text(String),
+}
+
+/// What a control request came to, for the systems that drive the net
+/// (`drive`): filled as answers and notifications arrive, drained by
+/// those systems.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// `step` answered: whether a transition fired, and whether its body
+    /// failed.
+    Step { fired: bool, failed: bool },
+    /// `step` answered with an error.
+    StepError(String),
+    /// `start` answered with an error.
+    StartError(String),
+    /// `reset` answered with an error.
+    ResetError(String),
+    /// The net process stopped running on its own.
+    ExecutionStopped { reason: String },
+}
+
 /// What a request in the air was for, so that its answer is read with the
 /// right shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +114,16 @@ pub(crate) enum Pending {
     GetState,
     /// `get_place_tokens` for one place.
     GetPlaceTokens(PlaceId),
-    /// `get_token` for one token.
-    GetToken(TokenId),
+    /// `get_token` for one token, in the generation it was asked in.
+    GetToken(TokenId, u64),
+    /// `step`.
+    Step,
+    /// `start`.
+    Start,
+    /// `stop`.
+    Stop,
+    /// `reset`.
+    Reset,
     /// Anything else, by method.
     Other(String),
 }
@@ -91,9 +147,14 @@ pub(crate) enum Pending {
 /// Nothing happens at construction. On the first frame `describe` is sent;
 /// the view is empty until the state arrives, a few frames later, and is
 /// then built like any other. [`phase`](RemoteNet::phase) says how far it
-/// has got. Driving the net (Step, Activate, Reset) and spawning its
-/// process are the next slices; [`request`](RemoteNet::request) sends any
-/// request by hand meanwhile.
+/// has got.
+///
+/// Once it is live the controls drive it as they drive a net in process:
+/// Step and Repeat Step send `step`, Activate sends `start` and leaving it
+/// `stop`, and Reset sends `reset`. A selected token's full value is
+/// fetched with `get_token` ([`token_value`](RemoteNet::token_value)).
+/// [`request`](RemoteNet::request) sends any other request by hand.
+/// Spawning the net process is the next slice.
 #[derive(Resource)]
 pub struct RemoteNet {
     transport: Box<dyn Transport>,
@@ -113,6 +174,17 @@ pub struct RemoteNet {
     started: bool,
     runtime: Option<String>,
     runtime_version: Option<String>,
+    /// What the control requests came to, for the driving systems.
+    outcomes: Vec<Outcome>,
+    /// Moves when something shown changes that the version does not say.
+    revision: u64,
+    /// The `get_token` answers of this generation.
+    token_values: HashMap<TokenId, TokenValue>,
+    /// The tokens with a `get_token` in the air.
+    fetching: HashSet<TokenId>,
+    /// The tokens whose `get_token` failed in this generation, which are
+    /// not asked again: the selection would otherwise ask every frame.
+    unfetchable: HashSet<TokenId>,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -125,6 +197,7 @@ impl fmt::Debug for RemoteNet {
             .field("generation", &self.mirror.generation)
             .field("marking_version", &self.mirror.marking_version)
             .field("sync", &self.sync)
+            .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
 }
@@ -151,6 +224,11 @@ impl RemoteNet {
             started: false,
             runtime: None,
             runtime_version: None,
+            outcomes: Vec::new(),
+            revision: 0,
+            token_values: HashMap::new(),
+            fetching: HashSet::new(),
+            unfetchable: HashSet::new(),
         }
     }
 
@@ -210,13 +288,47 @@ impl RemoteNet {
         self.log.iter().map(String::as_str)
     }
 
+    /// A number that moves whenever something the inspector or the status
+    /// line shows changes and the marking version does not: the phase, a
+    /// heartbeat, whether the process is running, a token's value arriving.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// A token's full value, once `get_token` has answered for it in this
+    /// generation.
+    pub fn token_value(&self, token: TokenId) -> Option<&TokenValue> {
+        self.token_values.get(&token)
+    }
+
+    /// Asks for a token's full value with `get_token`, unless it is known
+    /// already, already asked for, already refused in this generation, or
+    /// the connection is not live. The answer is read by
+    /// [`token_value`](RemoteNet::token_value).
+    pub fn fetch_token(&mut self, token: TokenId) {
+        if !self.is_live()
+            || self.token_values.contains_key(&token)
+            || self.fetching.contains(&token)
+            || self.unfetchable.contains(&token)
+        {
+            return;
+        }
+        let pending = Pending::GetToken(token, self.mirror.generation);
+        let params = json!({ "id": token.get().to_string() });
+        if self.send_quietly("get_token", params, pending).is_some() {
+            self.fetching.insert(token);
+        }
+    }
+
     /// Sends one request and returns its id.
     ///
     /// The mirror follows what it causes: notifications are applied as
     /// they come, whoever asked. The answer to `get_state`,
     /// `get_place_tokens` (for a place of the net) and `get_token` is read
-    /// as the mirror's own; any other answer is logged at debug level, and
-    /// an error at warning level.
+    /// as the mirror's own, and the answer to `step`, `start`, `stop` and
+    /// `reset` as the controls' own, exactly as if they had sent it; any
+    /// other answer is logged at debug level, and an error at warning
+    /// level.
     ///
     /// # Errors
     ///
@@ -229,17 +341,41 @@ impl RemoteNet {
                 _ => Pending::Other(method.to_string()),
             },
             "get_token" => match params["id"].as_str().map(str::parse::<u64>) {
-                Some(Ok(id)) => Pending::GetToken(TokenId::new(id)),
+                Some(Ok(id)) => Pending::GetToken(TokenId::new(id), self.mirror.generation),
                 _ => Pending::Other(method.to_string()),
             },
+            "step" => Pending::Step,
+            "start" => Pending::Start,
+            "stop" => Pending::Stop,
+            "reset" => Pending::Reset,
             other => Pending::Other(other.to_string()),
         };
         let is_state = pending == Pending::GetState;
+        let fetching = match pending {
+            Pending::GetToken(token, _) => Some(token),
+            _ => None,
+        };
         let id = self.send(method, params, pending)?;
         if is_state {
             self.awaiting_state = Some(id.clone());
         }
+        if let Some(token) = fetching {
+            self.fetching.insert(token);
+        }
         Ok(id)
+    }
+
+    /// Whether `get_token` failed for this token in this generation.
+    pub(crate) fn token_unfetchable(&self, token: TokenId) -> bool {
+        self.unfetchable.contains(&token)
+    }
+
+    /// Takes the control outcomes `wanted` picks, oldest first, leaving
+    /// the rest for the system they belong to.
+    pub(crate) fn take_outcomes(&mut self, wanted: impl Fn(&Outcome) -> bool) -> Vec<Outcome> {
+        self.outcomes
+            .extract_if(.., |outcome| wanted(outcome))
+            .collect()
     }
 
     /// The mirror, for [`NetView`](crate::NetView).
@@ -296,7 +432,23 @@ impl RemoteNet {
             return;
         }
         warn!("the connection to the net process closed: {reason}");
-        self.phase = Phase::Closed(reason);
+        self.set_phase(Phase::Closed(reason));
+    }
+
+    /// Moves the connection to `phase`, which the status line shows.
+    fn set_phase(&mut self, phase: Phase) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.revision += 1;
+        }
+    }
+
+    /// Records whether the net process said it is running.
+    fn note_running(&mut self, running: bool) {
+        if self.mirror.running != running {
+            self.mirror.set_running(running);
+            self.revision += 1;
+        }
     }
 
     fn is_closed(&self) -> bool {
@@ -308,7 +460,7 @@ impl RemoteNet {
     fn pump(&mut self) {
         if !self.started && !self.is_closed() {
             self.started = true;
-            self.phase = Phase::Describing;
+            self.set_phase(Phase::Describing);
             self.send_quietly("describe", json!({}), Pending::Describe);
         }
         if !self.is_closed() {
@@ -352,14 +504,37 @@ impl RemoteNet {
             (Pending::Load, Err(error)) => self.close(format!("load failed: {error}")),
             (Pending::GetState, outcome) => self.on_state(&id, outcome),
             (Pending::GetPlaceTokens(place), outcome) => self.on_page(place, outcome),
-            (Pending::GetToken(token), Ok(result)) => {
-                match wire::decode::<wire::TokenValue>("get_token", result) {
-                    Ok(value) => debug!("token {token}: {value:?}"),
-                    Err(error) => warn!("{error}"),
+            (Pending::GetToken(token, generation), outcome) => {
+                self.on_token(token, generation, outcome);
+            }
+            (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
+                Ok(step) => {
+                    self.note_running(step.running);
+                    self.outcomes.push(Outcome::Step {
+                        fired: step.fired,
+                        failed: step.failed,
+                    });
+                }
+                // Nothing can be learnt from it, and a stepper waiting on it
+                // must not wait for ever.
+                Err(error) => self.outcomes.push(Outcome::StepError(error)),
+            },
+            (Pending::Step, Err(error)) => {
+                self.outcomes.push(Outcome::StepError(error.to_string()))
+            }
+            (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
+                debug!("the net process answered: {result}");
+                if let Some(running) = result.get("running").and_then(Value::as_bool) {
+                    self.note_running(running);
                 }
             }
-            (Pending::GetToken(token), Err(error)) => {
-                warn!("get_token for {token} failed: {error}");
+            (Pending::Start, Err(error)) => {
+                self.outcomes.push(Outcome::StartError(error.to_string()));
+            }
+            (Pending::Stop, Err(error)) => warn!("`stop` failed: {error}"),
+            (Pending::Reset, Ok(result)) => debug!("`reset` answered: {result}"),
+            (Pending::Reset, Err(error)) => {
+                self.outcomes.push(Outcome::ResetError(error.to_string()));
             }
             (Pending::Other(method), Ok(result)) => debug!("`{method}` answered: {result}"),
             (Pending::Other(method), Err(error)) => warn!("`{method}` failed: {error}"),
@@ -402,7 +577,7 @@ impl RemoteNet {
         };
         let params = json!({ "net": net, "params": self.params });
         if self.send_quietly("load", params, Pending::Load).is_some() {
-            self.phase = Phase::Loading;
+            self.set_phase(Phase::Loading);
         }
     }
 
@@ -412,7 +587,7 @@ impl RemoteNet {
         if let Err(error) = wire::decode::<wire::LoadResult>("load", result) {
             warn!("{error}");
         }
-        self.phase = Phase::Syncing;
+        self.set_phase(Phase::Syncing);
         if self.awaiting_state.is_none() {
             self.fetch_state();
         }
@@ -439,14 +614,71 @@ impl RemoteNet {
             Err(error) => return self.close(error),
         };
         mirror.last_heartbeat = self.mirror.last_heartbeat.take();
-        self.sync = if mirror.generation == self.mirror.generation && self.sync > 0 {
+        let same_generation = mirror.generation == self.mirror.generation;
+        self.sync = if same_generation && self.sync > 0 {
             self.sync + 1
         } else {
             1
         };
+        if !same_generation {
+            // A token id is never reused within a generation, and may be in
+            // the next one (protocol §2, §4).
+            self.token_values.clear();
+            self.fetching.clear();
+            self.unfetchable.clear();
+        }
+        if self.mirror.running != mirror.running {
+            self.revision += 1;
+        }
         self.mirror = mirror;
         self.paging.clear();
-        self.phase = Phase::Live;
+        self.set_phase(Phase::Live);
+    }
+
+    /// `get_token` answered: keep the value, if it is for this generation.
+    fn on_token(
+        &mut self,
+        token: TokenId,
+        generation: u64,
+        outcome: Result<Value, wire::ErrorBody>,
+    ) {
+        if generation != self.mirror.generation {
+            debug!("discarded the value of token {token} from an earlier generation");
+            return;
+        }
+        self.fetching.remove(&token);
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                warn!("get_token for {token} failed: {error}");
+                self.unfetchable.insert(token);
+                self.revision += 1;
+                return;
+            }
+        };
+        let value = match wire::decode::<wire::TokenValue>("get_token", result.clone()) {
+            Ok(wire::TokenValue {
+                kind,
+                value: Some(value),
+                ..
+            }) if kind == "json" => TokenValue::Json(value),
+            Ok(wire::TokenValue {
+                kind,
+                text: Some(text),
+                ..
+            }) if kind == "text" => TokenValue::Text(text),
+            // A kind this version does not know, or one missing its field:
+            // show what came.
+            Ok(_) => TokenValue::Text(result.to_string()),
+            Err(error) => {
+                warn!("{error}");
+                self.unfetchable.insert(token);
+                self.revision += 1;
+                return;
+            }
+        };
+        self.token_values.insert(token, value);
+        self.revision += 1;
     }
 
     /// `get_place_tokens` answered: install the page, unless a whole state
@@ -475,13 +707,14 @@ impl RemoteNet {
     /// they come, the state ones by the version rule.
     fn on_notification(&mut self, notification: Notification) {
         let running = notification.running();
+        let was_running = self.mirror.running;
         match notification {
             Notification::Reloaded {
                 generation, reason, ..
             } => {
                 debug!("the net process reloaded (generation {generation}, {reason})");
                 if self.phase == Phase::Live {
-                    self.phase = Phase::Syncing;
+                    self.set_phase(Phase::Syncing);
                 }
                 self.fetch_state();
             }
@@ -491,23 +724,32 @@ impl RemoteNet {
             }
             Notification::ExecutionStopped {
                 reason, message, ..
-            } => match message {
-                Some(message) => info!("the net process stopped running: {reason}: {message}"),
-                None => info!("the net process stopped running: {reason}"),
-            },
+            } => {
+                let reason = match message {
+                    Some(message) => format!("{reason}: {message}"),
+                    None => reason,
+                };
+                debug!("the net process stopped running: {reason}");
+                self.outcomes.push(Outcome::ExecutionStopped { reason });
+            }
             Notification::Heartbeat {
                 step_started_at,
                 executing_transition,
                 ..
-            } => self
-                .mirror
-                .set_heartbeat(step_started_at, executing_transition),
+            } => {
+                self.mirror
+                    .set_heartbeat(step_started_at, executing_transition);
+                self.revision += 1;
+            }
             Notification::LoadProgress { step, message, .. } => {
                 debug!("loading: {step:?} {message:?}");
             }
             state => self.on_state_notification(state),
         }
         self.mirror.set_running(running);
+        if self.mirror.running != was_running {
+            self.revision += 1;
+        }
     }
 
     /// A state notification: applied at the next version while live and no
@@ -526,7 +768,7 @@ impl RemoteNet {
             }
             Err(gap) => {
                 debug!("fetching the whole state again: {gap}");
-                self.phase = Phase::Syncing;
+                self.set_phase(Phase::Syncing);
                 self.fetch_state();
             }
         }

@@ -49,9 +49,13 @@
 //!   [`RemoteNet::connect`] takes a [`Transport`] and the net to load; the
 //!   first frames send `describe`, `load` and `get_state`, the view is built
 //!   from the state when it arrives, and the process's notifications keep
-//!   it, while [`Phase`] says how far the connection has got.
-//!   [`ScriptedTransport`] plays the process in a test. Driving a remote net
-//!   from the controls, and spawning its process, are the next slices.
+//!   it, while [`Phase`] says how far the connection has got. The controls
+//!   drive it as they drive a net in process: Step and Repeat Step send
+//!   `step` and the [`Stepper`] follows what the process reports, Activate
+//!   sends `start` and `stop`, and Reset sends `reset`. A selected token's
+//!   full value is fetched with `get_token` and read as a [`TokenValue`].
+//!   [`ScriptedTransport`] plays the process in a test. Spawning the
+//!   process is the next slice.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -72,7 +76,7 @@
 //!   place is also shown as JSON.
 //! - [`NetFactory`] rebuilds the net for Reset ([`ResetNet`]); a
 //!   [`Generation`] keeps results of bodies from before a reset out of the
-//!   new net.
+//!   new net. A remote net needs no factory: Reset asks its process.
 //! - [`MirrorSystems`] names the mirror's four stages, for ordering your own
 //!   systems against them.
 //! - [`PetritypeEvent`] re-emits each drained [`petritype::Event`] as a Bevy
@@ -119,7 +123,9 @@ pub use controls::BAR_HEIGHT;
 pub use layout::{Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
-pub use remote::{Phase, RemoteNet, ScriptedHandle, ScriptedTransport, Transport, TransportError};
+pub use remote::{
+    Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport, TransportError,
+};
 pub use render::RenderPlugin;
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};

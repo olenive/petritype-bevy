@@ -112,7 +112,6 @@ pub(crate) fn decode<T: for<'de> Deserialize<'de>>(
 
 /// The answer to `describe` (protocol §6.1).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct Describe {
     /// The protocol version the net process speaks.
     #[serde(default)]
@@ -350,15 +349,17 @@ pub(crate) struct PlaceTokens {
 
 /// The answer to `get_token` (protocol §6.5).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct TokenValue {
     /// The id asked for.
+    #[allow(dead_code)]
     pub(crate) id: String,
     /// The place holding it.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(crate) place: String,
     /// Its type, as the runtime spells it.
     #[serde(default)]
+    #[allow(dead_code)]
     pub(crate) type_name: Option<String>,
     /// `"json"` or `"text"`.
     #[serde(default)]
@@ -369,6 +370,28 @@ pub(crate) struct TokenValue {
     /// The full rendering, for `kind: "text"`.
     #[serde(default)]
     pub(crate) text: Option<String>,
+}
+
+/// The answer to `step` (protocol §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct StepResult {
+    /// Whether a transition was chosen and its firing landed.
+    #[serde(default)]
+    pub(crate) fired: bool,
+    /// The transition chosen, when one was.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) transition: Option<String>,
+    /// Whether its body failed.
+    #[serde(default)]
+    pub(crate) failed: bool,
+    /// The version after it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) marking_version: u64,
+    /// Whether the net process is running.
+    #[serde(default)]
+    pub(crate) running: bool,
 }
 
 // ----- notifications ---------------------------------------------------------

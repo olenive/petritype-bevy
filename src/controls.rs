@@ -32,8 +32,9 @@ enum ControlButton {
     RepeatStep,
     /// Toggles [`RunMode::Activate`].
     Activate,
-    /// Rebuilds the net: [`ResetNet`]. Disabled without a [`NetFactory`],
-    /// or for a net not declared resettable.
+    /// Rebuilds the net: [`ResetNet`]. For a net in process, disabled
+    /// without a [`NetFactory`] or for a net not declared resettable; for a
+    /// remote net, disabled until the connection is live.
     Reset,
     /// Toggles the [`Theme`].
     Theme,
@@ -306,24 +307,37 @@ fn style_buttons(
     }
 }
 
-/// `fired: N   state: M   mode: ...   in flight: k   F: fit`.
+/// `fired: N   state: M   mode: ...   in flight: k   F: fit`, or for a
+/// remote net that is not live, its connection's phase in place of the
+/// counts: `loading   mode: idle   F: fit`.
 fn update_status(
     net: NetReader,
     mode: Res<RunMode>,
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
-    let net = net.view();
-    let line = format!(
-        "fired: {}   state: {}   mode: {}   in flight: {}   F: fit",
-        net.fired_count(),
-        net.version(),
-        mode.label(),
-        net.in_flight_count(),
-    );
+    let line = status_line(&net.view(), *mode);
     for mut text in &mut status {
         if text.0 != line {
             text.0.clone_from(&line);
         }
+    }
+}
+
+/// What the status line says.
+fn status_line(net: &NetView, mode: RunMode) -> String {
+    match net.remote().filter(|remote| !remote.is_live()) {
+        Some(remote) => format!(
+            "{}   mode: {}   F: fit",
+            remote.phase().label(),
+            mode.label()
+        ),
+        None => format!(
+            "fired: {}   state: {}   mode: {}   in flight: {}   F: fit",
+            net.fired_count(),
+            net.version(),
+            mode.label(),
+            net.in_flight_count(),
+        ),
     }
 }
 
@@ -448,5 +462,27 @@ pub(crate) fn truncate(label: &str, max: usize) -> String {
         let mut out: String = label.chars().take(max).collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{RemoteNet, ScriptedTransport};
+    use crate::reset::reset_blocker;
+
+    #[test]
+    fn a_remote_net_that_is_not_live_shows_its_phase_and_reset_waits() {
+        let (transport, _handle) = ScriptedTransport::new();
+        let remote = RemoteNet::connect(transport, None, serde_json::json!({}));
+        let view = NetView::of_remote(&remote);
+        assert_eq!(
+            status_line(&view, RunMode::Idle),
+            "describing   mode: idle   F: fit"
+        );
+        assert_eq!(
+            reset_blocker(false, &view),
+            Some("Reset waits for the connection to the net process to be live.")
+        );
     }
 }

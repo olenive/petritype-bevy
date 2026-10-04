@@ -17,6 +17,11 @@
 //!   launches everything fireable, as the concurrent driver does, and
 //!   distributes completions as they arrive. Animation is cosmetic and
 //!   nothing waits for it.
+//!
+//! The systems here drive a net in process. A remote net is driven by
+//! their counterparts in `remote::drive`, which ask the net process to do
+//! the same through the protocol and move the same [`Stepper`] through the
+//! same phases from what it reports.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
@@ -109,6 +114,9 @@ pub enum StepPhase {
     /// Waiting to choose the next transition.
     #[default]
     Ready,
+    /// A remote net only: a `step` has been asked of the net process and
+    /// it has not yet said which transition it chose.
+    Requested,
     /// The transition was launched; its consumed tokens are travelling to
     /// it, and its body has not been run yet.
     Absorbing(TransitionId),
@@ -120,10 +128,12 @@ pub enum StepPhase {
 }
 
 impl StepPhase {
-    /// The transition the step is about, unless it is [`Ready`](StepPhase::Ready).
+    /// The transition the step is about, unless it is
+    /// [`Ready`](StepPhase::Ready) or no transition has been chosen yet
+    /// ([`Requested`](StepPhase::Requested)).
     pub fn transition(self) -> Option<TransitionId> {
         match self {
-            StepPhase::Ready => None,
+            StepPhase::Ready | StepPhase::Requested => None,
             StepPhase::Absorbing(t) | StepPhase::Running(t) | StepPhase::Settling(t) => Some(t),
         }
     }
@@ -143,6 +153,11 @@ pub struct Stepper {
     /// nothing ever contends for it.
     firing: Mutex<Option<Firing>>,
     single: bool,
+    /// A remote step only: the firing has already been reported complete,
+    /// as a one-piece `fired`, or a `distributed` or `failed` that came
+    /// while its inputs were still travelling. Cleared whenever the phase
+    /// returns to [`Ready`](StepPhase::Ready).
+    landed: bool,
 }
 
 impl Stepper {
@@ -162,6 +177,7 @@ impl Stepper {
     pub(crate) fn reset(&mut self) {
         self.phase = StepPhase::Ready;
         self.single = false;
+        self.landed = false;
         *self
             .firing
             .get_mut()
@@ -176,6 +192,35 @@ impl Stepper {
         if !self.is_busy() {
             self.single = true;
         }
+    }
+
+    /// Moves the machine to `phase`; back at [`Ready`](StepPhase::Ready),
+    /// it forgets that the last firing had landed.
+    pub(crate) fn set_phase(&mut self, phase: StepPhase) {
+        if phase == StepPhase::Ready {
+            self.landed = false;
+        }
+        self.phase = phase;
+    }
+
+    /// Whether a single step has been asked for and not yet taken.
+    pub(crate) fn wants_step(&self) -> bool {
+        self.single
+    }
+
+    /// Takes the single step asked for, if any.
+    pub(crate) fn take_single(&mut self) -> bool {
+        std::mem::take(&mut self.single)
+    }
+
+    /// Whether the current remote firing has been reported complete.
+    pub(crate) fn landed(&self) -> bool {
+        self.landed
+    }
+
+    /// Records that the current remote firing has been reported complete.
+    pub(crate) fn set_landed(&mut self) {
+        self.landed = true;
     }
 }
 
@@ -327,7 +372,7 @@ pub(crate) fn step(
             if !animating.is_empty() || !net.0.in_flight().is_empty() {
                 return;
             }
-            stepper.single = false;
+            stepper.take_single();
             // The net's own choice — its installed selector, or the default
             // rule — so a step here is the firing `Net::step` would make.
             // `None` means nothing is fireable or the selector declined;
@@ -344,11 +389,14 @@ pub(crate) fn step(
                         .firing
                         .get_mut()
                         .unwrap_or_else(PoisonError::into_inner) = Some(firing);
-                    stepper.phase = StepPhase::Absorbing(transition);
+                    stepper.set_phase(StepPhase::Absorbing(transition));
                 }
                 Err(error) => warn!("{error}"),
             }
         }
+        // Only the remote step asks a net process and waits to hear which
+        // transition it chose; a net in process chooses on the spot.
+        StepPhase::Requested => {}
         StepPhase::Absorbing(transition) => {
             if departing.iter().any(|d| d.transition == transition) {
                 return;
@@ -361,24 +409,34 @@ pub(crate) fn step(
             if let Some(firing) = firing {
                 start(*executor, &completions, generation.current, firing);
             }
-            stepper.phase = StepPhase::Running(transition);
+            stepper.set_phase(StepPhase::Running(transition));
         }
         StepPhase::Running(transition) => {
             if !net.0.is_in_flight(transition) {
-                stepper.phase = StepPhase::Settling(transition);
+                stepper.set_phase(StepPhase::Settling(transition));
             }
         }
         StepPhase::Settling(_) => {
             if !animating.is_empty() {
                 return;
             }
-            for (entity, mut place) in &mut places {
-                if place.state != PlaceState::Idle {
-                    place.state = PlaceState::Idle;
-                }
-                commands.entity(entity).remove::<PlaceFlash>();
-            }
-            stepper.phase = StepPhase::Ready;
+            clear_highlights(&mut commands, &mut places);
+            stepper.set_phase(StepPhase::Ready);
         }
+    }
+}
+
+/// Puts every place back to [`PlaceState::Idle`] and drops its
+/// [`PlaceFlash`]: what a Repeat Step firing does when its animation is
+/// over, for either source.
+pub(crate) fn clear_highlights(
+    commands: &mut Commands,
+    places: &mut Query<(Entity, &mut PlaceView)>,
+) {
+    for (entity, mut place) in places.iter_mut() {
+        if place.state != PlaceState::Idle {
+            place.state = PlaceState::Idle;
+        }
+        commands.entity(entity).remove::<PlaceFlash>();
     }
 }

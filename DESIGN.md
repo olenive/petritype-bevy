@@ -2,8 +2,9 @@
 
 Status: **design, 2026-10-03, revised the same day against protocol version
 1 as built. Slice 1 of §9 (the `NetReader` over the local source) landed
-the same day and slice 2 (the remote mirror) on 2026-10-04; slices 3 to 5
-are not yet implemented.** This document
+the same day, slice 2 (the remote mirror) on 2026-10-04 and slice 3
+(driving a remote net from the controls) the same day; slices 4 and 5 are
+not yet implemented.** This document
 covers one change: letting the visualiser show a net it does not own. The first cut of the crate is
 described in `../petritype-rs/DESIGN.md` §15, the interop decisions in §19
 of the same file, and the protocol itself in
@@ -152,8 +153,9 @@ error at any point is `Closed`.
 Requests carry decimal ids from a counter. Each one is remembered until its
 response arrives, with what was asked (`GetState`, `Step`, `GetToken(id)`,
 `Load`, ...), so the response is read with the right shape; an error
-response is logged with its code and the request's kind, and for `step`,
-`start`, `stop` and `reset` also drops the mode to idle.
+response is logged with its code and the request's kind. An error answering
+`step` or `start` also drops the mode to idle; `reset` already did, and an
+error answering `stop` leaves it idle.
 
 ### 3.3 The mirror
 
@@ -180,9 +182,12 @@ What the net process last said, kept equal to it by applying notifications:
 - the queue of `petritype::Event` values the view has not drained yet,
   which is what `NetReader` hands `mirror_events` in place of
   `net.drain_events()`;
-- the `get_token` cache keyed by `(generation, id)`: an id is never reused
-  within a generation (protocol §2, §4), so nothing invalidates it but a
-  new generation.
+- the `get_token` cache, by id, emptied when a state of a new generation
+  arrives: an id is never reused within a generation (protocol §2, §4), so
+  nothing else invalidates it. An answer to a `get_token` asked in an
+  earlier generation is dropped, and an id whose `get_token` failed is not
+  asked again in the generation, since the selection would otherwise ask
+  every frame.
 
 ### 3.4 Later: HTTP and server-sent events through petritype-server
 
@@ -260,8 +265,14 @@ then the produced tokens travelling out, while a Python `fired` arrives
 after the fact with both halves at once. **Decided:** a `fired` applied
 while a step is under way (§5) delays the produced tokens' tween by the
 consumed tokens' travel time, so the playback reads as in, then out. The
-mechanism is a `delay` on `Tween`, counted before `elapsed` starts; zero
+mechanism is a `delay` on `Tween`, counted within `elapsed`; zero
 everywhere else, so nothing changes for the local source or under Activate.
+**Settled in slice 3:** the delay applies to every token a remote firing
+sends out of its transition while the stepper is `Requested` or
+`Absorbing` (§5), not to a `fired` alone. A Rust body that returns at once
+has its `launched` and `distributed` (or `failed`) read in the same frame,
+the step's answer follows them on the same pipe, and without the delay its
+outputs would leave while its inputs were still arriving.
 
 ## 5. Driving the net process
 
@@ -287,6 +298,25 @@ with the failure flash; a response saying `fired: false` goes back to
 `Ready` and, under Repeat Step, to idle, as `select()` returning `None`
 does locally. `derive_transition_states` already lights `Absorbing` and
 `Settling` as `Selected`, so the chosen transition is shown as it is today.
+
+As built (slice 3): the stepper learns the transition from the
+`PetritypeEvent` messages the mirror emits, read by the remote step system
+in the frame after they were applied, never from the `step` answer, which
+only says whether anything fired. The messages read in the frame after the
+request went out were emitted before the process could have answered it and
+are ignored. A one-piece `fired`, or a `distributed` or `failed` read while
+the inputs are still travelling, marks the step landed, and `Absorbing`
+then goes straight to `Settling` without `Running`; otherwise `Running(t)`
+ends on the `distributed` or `failed`, or on the mirror's in-flight flag
+clearing, so a missed message cannot wedge it. An answer saying a
+transition fired whose events never arrive (a resync rebuilt the view and
+dropped them) goes back to `Ready`, but only once the frame after the
+answer has been read: a runner writes a firing's notifications and the
+answer together, and the events they became are read one frame later, so
+giving up in the answer's own frame would abandon every step whose body
+took longer than a frame. A connection that closes while a step is asked
+goes back to `Ready` too. A `step` before the connection is live sends nothing and
+drops the mode to idle.
 A Python net cannot show the transition while its body runs (the whole
 firing is one notification afterwards), only the Rust runner and the local
 source can; the heartbeat's `executing_transition` is shown in the inspector
@@ -297,20 +327,28 @@ Activate on a remote net is sequential where the local Activate launches
 everything fireable every frame; what it looks like is the net process's
 pace. A `"24/7"` net emits `idle` and keeps running until the user leaves
 the mode, which sends `stop`. Leaving a mode while a body is airborne lets
-it land and be shown, as locally.
+it land and be shown, as locally. When the mode drops to idle because the
+process stopped on its own (`execution_stopped`) or refused to start, no
+`stop` is sent; entering Activate before the connection is live goes
+straight back to idle.
 
 **Reset.** On a remote net, Reset is on whenever the connection is live:
 the protocol's `reset` rebuilds from the net process's own factory and the
 same parameters, and the protocol has no "resettable" flag to consult. The
 local rule (declared resettable, and a `NetFactory` present) is unchanged.
-Reset drops the mode to idle and the stepper to `Ready`, as today.
+Reset drops the mode to idle and the stepper to `Ready`, as today. Under
+Activate the `stop` that leaving the mode sends follows the `reset`, which
+has already stopped the old net; it is harmless and not worth ordering.
 
 ## 6. Inspector, status line, tooltip
 
 - **Overview.** Counts of places, transitions and edges, `fired`, the mode,
   for both sources. Local only: tie-break, resettable, executor. Remote
-  only: the runtime and its version, the net's name, generation, version,
-  the connection phase, the last heartbeat's `executing_transition`.
+  only: `source: remote`, the runtime and its version, the net's name,
+  generation, version, the connection phase, the last heartbeat's
+  `executing_transition` and when its body started. The panel refreshes
+  on `RemoteNet::revision`, which moves with what the version does not
+  say: the phase, a heartbeat, `running`, a token's value.
 - **Place.** Name, type name, count, the tokens oldest first (up to 50, of
   the mirror's known prefix), readers and fillers from `edges()`. Same for
   both.
@@ -325,10 +363,12 @@ Reset drops the mode to idle and the stepper to `Ready`, as today.
   `local()` with the crate's `serde` feature, as today; remotely,
   `get_token`, requested when the selection lands on a token not yet in the
   cache and shown when its response arrives, `kind: "json"` pretty-printed
-  or `kind: "text"` as it is.
+  under `JSON` or `kind: "text"` as it is under `Value`; `fetching the full
+  value...` until then.
 - **Status line.** `fired`, `state` (the version), the mode, `in flight`
-  for both; a remote source that is not live shows its phase instead
-  (`loading parcel-distribution`, `closed: load_failed: ...`).
+  for both; a remote source that is not live shows its phase instead, then
+  the mode (`loading   mode: idle   F: fit`, `closed: load failed: ...`).
+  The phase is named without the net, which the overview shows.
 - **Tooltip.** Unchanged: names, counts and states come from `NetReader`.
 - The inspector stays read-only. Enable and disable, `inject` and
   `set_param` are the same two requests or `Command`s on either source and
@@ -393,7 +433,13 @@ Slices, each with tests, each approved before it starts:
 3. **Driving.** Step, Repeat Step, Activate and Reset over the protocol
    (§5), `StepPhase::Requested`, the `Tween` delay, `get_token` and the
    inspector and status line rows of §6. Headless tests for each mode's
-   request sequence and phase sequence.
+   request sequence and phase sequence. Done 2026-10-04. Settled on the
+   way: the stepper learns the transition from the mirror's events rather
+   than the `step` answer (§5); the `Tween` delay covers every token a
+   remote firing sends out while its inputs may still be travelling, so a
+   fast Rust body is played in two halves too (§4.4); no `stop` follows a
+   process that stopped by itself; and a failed `get_token` is not asked
+   again in its generation (§3.3).
 4. **The child process.** `ChildTransport`, `RemoteNet::spawn`, an
    `examples/remote.rs` that takes `--net NAME`, `--param k=v` and the
    command after `--`, and README sections for spawning the Python runner

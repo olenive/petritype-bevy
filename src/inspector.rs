@@ -19,6 +19,7 @@ use crate::controls::{BAR_HEIGHT, state_label, truncate};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::reader::{Epoch, NetReader, NetView};
+use crate::remote::{RemoteNet, TokenValue};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -116,6 +117,9 @@ struct PanelKey {
     view_state: Option<TransitionState>,
     mode: RunMode,
     executor: Executor,
+    /// A remote net's [`RemoteNet::revision`]: its phase, heartbeat and
+    /// token values.
+    remote: Option<u64>,
 }
 
 /// The panel's root: a scrolling column on the right, below the bar,
@@ -210,6 +214,7 @@ fn refresh_panel(
         view_state,
         mode: *mode,
         executor: *executor,
+        remote: net.remote().map(RemoteNet::revision),
     };
     if *shown == Some(key) && !stats.is_changed() {
         return;
@@ -398,6 +403,10 @@ fn panel_rows(
                 };
                 rows.push(body(format!("executor: {executor}")));
             }
+            // What only a remote net can say.
+            if let Some(remote) = net.remote() {
+                rows.extend(remote_rows(remote).into_iter().map(body));
+            }
             rows.push(Row::new(RowKind::Heading, "Click a place or transition."));
         }
         Selection::Place(place) => {
@@ -547,7 +556,96 @@ fn panel_rows(
                     truncate(&format!("{json:#}"), BLOCK_CHARS),
                 ));
             }
+            // A remote token's full value, fetched with `get_token` when it
+            // was selected.
+            if let Some(remote) = net.remote() {
+                match remote.token_value(token) {
+                    Some(TokenValue::Json(value)) => {
+                        let pretty = serde_json::to_string_pretty(value)
+                            .unwrap_or_else(|_| value.to_string());
+                        rows.push(Row::new(RowKind::Heading, "JSON"));
+                        rows.push(Row::new(RowKind::Block, truncate(&pretty, BLOCK_CHARS)));
+                    }
+                    Some(TokenValue::Text(text)) => {
+                        rows.push(Row::new(RowKind::Heading, "Value"));
+                        rows.push(Row::new(RowKind::Block, truncate(text, BLOCK_CHARS)));
+                    }
+                    None if remote.token_unfetchable(token) => {
+                        rows.push(body("the full value could not be fetched".to_string()));
+                    }
+                    None => rows.push(body("fetching the full value...".to_string())),
+                }
+            }
         }
     }
     rows
+}
+
+/// The overview's rows for a remote net: where it comes from and how the
+/// connection is.
+fn remote_rows(remote: &RemoteNet) -> Vec<String> {
+    let mut rows = vec!["source: remote".to_string()];
+    if let Some(runtime) = remote.runtime() {
+        rows.push(match remote.runtime_version() {
+            Some(version) => format!("runtime: {runtime} {version}"),
+            None => format!("runtime: {runtime}"),
+        });
+    }
+    if let Some(name) = remote.net_name() {
+        rows.push(format!("net: {name}"));
+    }
+    rows.push(format!("generation: {}", remote.generation()));
+    rows.push(format!("version: {}", remote.marking_version()));
+    rows.push(format!("connection: {}", remote.phase().label()));
+    if let Some((started, Some(transition))) = remote.heartbeat() {
+        rows.push(match started {
+            Some(started) => format!("executing: {transition} since {started}"),
+            None => format!("executing: {transition}"),
+        });
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{Phase, ScriptedTransport};
+
+    #[test]
+    fn the_overview_of_a_remote_net_shows_the_connection() {
+        let (transport, _handle) = ScriptedTransport::new();
+        let remote = RemoteNet::connect(transport, None, serde_json::json!({}));
+        assert_eq!(
+            remote_rows(&remote),
+            [
+                "source: remote",
+                "generation: 0",
+                "version: 0",
+                "connection: describing"
+            ]
+        );
+        let rows = panel_rows(
+            &NetView::of_remote(&remote),
+            Selection::None,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+        );
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert!(texts.contains(&"connection: describing"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.starts_with("executor")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_phase_is_labelled_for_the_status_line() {
+        assert_eq!(Phase::Loading.label(), "loading");
+        assert_eq!(
+            Phase::Closed("load failed: boom".into()).label(),
+            "closed: load failed: boom"
+        );
+    }
 }

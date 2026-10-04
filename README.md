@@ -39,7 +39,7 @@ idle, so the seeded parcels are visible before anything moves.
 | **Step** button, or `Right` | One animated step, while idle. Ignored while a step is under way. |
 | **Repeat Step** button, or `Space` | Toggle Repeat Step mode. |
 | **Activate** button | Toggle Activate mode. |
-| **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out, with a tooltip saying why, unless the net is resettable and a factory is present. |
+| **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out, with a tooltip saying why, unless the net is resettable and a factory is present. For a remote net, sends `reset` to its process, and is on whenever the connection is live. |
 | **Light** / **Dark** button, or `T` | Switch the theme (dark by default). |
 | **Fit** button, or `F` | Frame the whole net again, and keep it framed until the next pan or zoom. Lit while the camera follows the net. |
 | **Inspector** button, or `I` | Show or hide the inspector panel. |
@@ -117,6 +117,10 @@ rebuilds the whole view (an identical net lays out identically). Bodies still
 running on threads cannot be stopped; when they finish, their results are
 recognised as belonging to the old net and thrown away.
 
+A remote net needs neither the flag nor a factory: Reset asks its process,
+which rebuilds the net from its own factory with the same parameters
+([below](#a-net-in-another-process)).
+
 ## A net in another process
 
 A net whose bodies are Python, or a Rust net built into a runner binary, can
@@ -136,13 +140,27 @@ and kept from then on by the process's notifications, the same way a local
 net's event log keeps it. A notification that skips a version, or a reload,
 fetches the whole state again and rebuilds the view; a place holding more
 tokens than the state listed is paged when a notification names one of the
-rest. The protocol is `../petritype/PROTOCOL.md`.
+rest. The protocol is `../petritype/PROTOCOL.md`. Until the connection is
+live the status line shows how far it has got (`loading`, `syncing`, or
+`closed:` and why) in place of the counts, and the inspector's overview
+shows the runtime, the net, the generation and the connection.
+
+The controls drive a remote net as they drive one in process. Step and
+Repeat Step send `step`, and the animation follows what the process reports.
+A Python net reports a firing in one piece, after its body has run, so its
+consumed tokens travel in and then its produced tokens travel out; a Rust
+net reports it in two pieces, and the transition is shown running between
+them. Activate sends `start`, leaving it sends `stop`, and the mode goes
+back to idle when the process stops on its own. Reset sends `reset`, and
+the view is rebuilt from the fresh state. Selecting a token fetches its full
+value with `get_token`, shown in the inspector as JSON or as the runtime's
+own rendering of it.
 
 `ScriptedTransport` records what the app sends and hands back whatever a
-test pushes through its `ScriptedHandle`, which is how `tests/remote.rs`
-plays both runtimes; it drives the Rust runner's own state machine in
-process too. Driving a remote net from the controls, and spawning a runner
-with `RemoteNet::spawn`, come next.
+test pushes through its `ScriptedHandle`, which is how `tests/remote.rs` and
+`tests/remote_drive.rs` play both runtimes; they drive the Rust runner's own
+state machine in process too. Spawning a runner with `RemoteNet::spawn`
+comes next.
 
 ## Layout
 

@@ -143,40 +143,61 @@ pub struct Departing {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenOverflow;
 
-/// A straight-line move of an entity's translation, eased in and out.
+/// A straight-line move of an entity's translation, eased in and out, after
+/// an optional wait.
 ///
 /// The mirror puts one on a token entity whenever its target changes, always
 /// starting from where the entity is *now*, so a token retargeted mid-flight
 /// turns from where it was rather than jumping.
+///
+/// The wait, [`delay`](Tween::delay), is zero everywhere but one place: a
+/// remote firing reported in one piece under a step, whose produced tokens
+/// wait at the transition until its consumed tokens have arrived, so that
+/// the firing plays as in, then out (DESIGN §4.4). `elapsed` counts the
+/// wait too; the entity stays at `from` until it is over.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct Tween {
-    /// Where the move started.
+    /// Where the move starts.
     pub from: Vec2,
     /// Where it ends.
     pub to: Vec2,
-    /// How far through it is.
+    /// How long since the tween was made, the wait included.
     pub elapsed: Duration,
-    /// How long it takes. Zero means "arrive on the next tick".
+    /// How long it takes once it moves. Zero means "arrive on the first
+    /// tick after the wait".
     pub duration: Duration,
+    /// How long it waits at `from` before it moves.
+    pub delay: Duration,
 }
 
 impl Tween {
-    /// A move that has not started yet.
+    /// A move that has not started yet and starts without waiting.
     pub fn new(from: Vec2, to: Vec2, duration: Duration) -> Self {
         Self {
             from,
             to,
             elapsed: Duration::ZERO,
             duration,
+            delay: Duration::ZERO,
         }
     }
 
-    /// How far along the path, from 0 to 1, after easing.
+    /// The same move, waiting `delay` at `from` before it starts.
+    pub fn delayed(self, delay: Duration) -> Self {
+        Self { delay, ..self }
+    }
+
+    /// How far along the path, from 0 to 1, after easing: 0 throughout the
+    /// wait.
     pub fn progress(&self) -> f32 {
+        if self.elapsed < self.delay {
+            return 0.0;
+        }
         if self.duration.is_zero() {
             return 1.0;
         }
-        let t = (self.elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let moving = self.elapsed - self.delay;
+        let t = (moving.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
         // Smoothstep: slow away, fast through the middle, slow arriving.
         t * t * (3.0 - 2.0 * t)
     }
@@ -186,9 +207,9 @@ impl Tween {
         self.from.lerp(self.to, self.progress())
     }
 
-    /// Whether the move is over.
+    /// Whether the move is over, the wait included.
     pub fn is_finished(&self) -> bool {
-        self.elapsed >= self.duration
+        self.elapsed >= self.delay + self.duration
     }
 }
 

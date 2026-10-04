@@ -8,6 +8,10 @@
 //! a service or draw random numbers — Reset also needs the net to have been
 //! declared resettable with `NetBuilder::resettable`. Without both, Reset
 //! does nothing and its button says why.
+//!
+//! A remote net needs neither: Reset sends the protocol's `reset`, and the
+//! net process rebuilds from its own factory with the same parameters
+//! (`remote::drive::reset`). It is on whenever the connection is live.
 
 use bevy::prelude::*;
 use petritype::{BuildError, Net};
@@ -64,13 +68,23 @@ impl std::fmt::Debug for NetFactory {
 /// Ask for the net to be rebuilt from its [`NetFactory`]: what the Reset
 /// button and the `R` key send. Ignored unless there is a factory and the
 /// net is resettable.
+///
+/// For a [`RemoteNet`](crate::RemoteNet), sends `reset` to the net
+/// process instead, and is ignored unless the connection is live.
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResetNet;
 
 /// Why Reset is off right now, as the Reset button's tooltip says it, or
-/// `None` if it is on.
+/// `None` if it is on. A remote net is resettable whenever its connection
+/// is live, and needs no factory.
 pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static str> {
-    if !net.is_resettable() {
+    if net.remote().is_some() {
+        if net.is_resettable() {
+            None
+        } else {
+            Some("Reset waits for the connection to the net process to be live.")
+        }
+    } else if !net.is_resettable() {
         Some(
             "Reset is off. A deterministic reset may not be possible for an arbitrary \
              process. Mark the net resettable in its definition (NetBuilder::resettable) \

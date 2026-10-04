@@ -15,7 +15,7 @@ use crate::layout::{Layout, LayoutNode};
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
-use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, Stepper};
+use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper};
 use crate::selection;
 use crate::view::{
     Departing, EdgeView, EdgeViewKind, Flash, PlaceFlash, PlaceState, PlaceView, TokenOverflow,
@@ -71,6 +71,12 @@ struct StaleLabel;
 #[derive(Component, Debug)]
 struct Unplaced;
 
+/// A token entity produced by a remote firing whose inputs are still
+/// travelling to it: its first move waits this long, so that the firing
+/// plays as in, then out (DESIGN §4.4).
+#[derive(Component, Debug)]
+struct Held(Duration);
+
 /// One drained [`petritype::Event`], re-emitted so that other systems can
 /// react to the same change the mirror did.
 ///
@@ -87,12 +93,14 @@ pub struct PetritypeEvent(
 /// order themselves against them.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MirrorSystems {
-    /// Exchange lines with a remote net, rebuild a net in process if a
-    /// [`ResetNet`] asks, then spawn the view entities and lay them out, if
-    /// the net is not the one the view was built from.
+    /// Exchange lines with a remote net, reset the net if a [`ResetNet`]
+    /// asks (rebuild a net in process, or send `reset` to a remote one),
+    /// then spawn the view entities and lay them out, if the net is not the
+    /// one the view was built from.
     Build,
-    /// Distribute finished bodies, then launch whatever the [`RunMode`]
-    /// says.
+    /// For a net in process, distribute finished bodies, then launch
+    /// whatever the [`RunMode`] says; for a remote net, send `start`,
+    /// `stop` or `step` as the mode says and follow the step's phases.
     Step,
     /// Drain the event log and apply it to the view.
     Mirror,
@@ -140,13 +148,19 @@ impl Plugin for MirrorPlugin {
                     (
                         remote::pump.run_if(resource_exists::<RemoteNet>),
                         reset::reset_net.run_if(resource_exists::<NetRes>),
+                        remote::drive::reset.run_if(resource_exists::<RemoteNet>),
                         build_view,
                     )
                         .chain()
                         .in_set(MirrorSystems::Build),
-                    (run::collect_completions, run::activate, run::step)
-                        .chain()
-                        .run_if(resource_exists::<NetRes>)
+                    (
+                        (run::collect_completions, run::activate, run::step)
+                            .chain()
+                            .run_if(resource_exists::<NetRes>),
+                        (remote::drive::activate, remote::drive::step)
+                            .chain()
+                            .run_if(resource_exists::<RemoteNet>),
+                    )
                         .in_set(MirrorSystems::Step),
                     mirror_events.in_set(MirrorSystems::Mirror),
                     (
@@ -159,6 +173,7 @@ impl Plugin for MirrorPlugin {
                         selection::track_firings,
                         selection::forget_stale_selection,
                         selection::select_at,
+                        remote::drive::fetch_selected_token.run_if(resource_exists::<RemoteNet>),
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),
@@ -340,12 +355,17 @@ struct Apply<'a> {
     spawned: HashMap<Entity, Vec2>,
     /// How long a move started now takes.
     tween: Duration,
+    /// How long a token arriving from a transition waits before it moves:
+    /// zero, except for a remote net while a step's inputs may still be
+    /// travelling (DESIGN §4.4).
+    hold: Duration,
 }
 
 impl Apply<'_> {
     /// Spawns the entity for a token that is now in `place`, unless it
     /// already has one. It starts at `origin` and travels to its slot, or —
-    /// with no origin — snaps into its slot.
+    /// with no origin — snaps into its slot. One that travels waits
+    /// [`hold`](Apply::hold) before it moves.
     fn arrive(&mut self, place: PlaceId, token: TokenId, origin: Option<Vec2>) {
         self.dirty.0.insert(place);
         if self.index.tokens.contains_key(&token) {
@@ -366,6 +386,8 @@ impl Apply<'_> {
         ));
         if origin.is_none() {
             entity.insert(Unplaced);
+        } else if !self.hold.is_zero() {
+            entity.insert(Held(self.hold));
         }
         let entity = entity.id();
         self.spawned.insert(entity, start);
@@ -437,6 +459,14 @@ impl Apply<'_> {
 /// Drains the source's event log and applies every change to the view.
 ///
 /// This is the whole update channel: O(changes) per frame, never O(state).
+///
+/// For a remote net under a step whose inputs may still be travelling (the
+/// stepper is [`Requested`](StepPhase::Requested) or
+/// [`Absorbing`](StepPhase::Absorbing)), the tokens a firing sends out of
+/// its transition wait for the inputs' travel time before they move. A
+/// Python net reports a firing in one piece, and a fast Rust body can land
+/// in the same frame it launched; either way the playback reads as in, then
+/// out (DESIGN §4.4).
 #[allow(clippy::too_many_arguments)]
 fn mirror_events(
     commands: Commands,
@@ -446,6 +476,7 @@ fn mirror_events(
     layout: Res<Layout>,
     mode: Res<RunMode>,
     pace: Res<Pace>,
+    stepper: Res<Stepper>,
     transforms: Query<&'static Transform>,
     mut places: Query<&mut PlaceView>,
     mut out: MessageWriter<PetritypeEvent>,
@@ -455,6 +486,16 @@ fn mirror_events(
         return;
     }
     let view = net.view();
+    let tween = pace.tween_for(*mode);
+    let inputs_travelling = matches!(
+        stepper.phase(),
+        StepPhase::Requested | StepPhase::Absorbing(_)
+    );
+    let hold = if view.remote().is_some() && inputs_travelling {
+        tween
+    } else {
+        Duration::ZERO
+    };
     let mut apply = Apply {
         commands,
         index: &mut index,
@@ -464,7 +505,8 @@ fn mirror_events(
         transforms: &transforms,
         highlights: Vec::new(),
         spawned: HashMap::new(),
-        tween: pace.tween_for(*mode),
+        tween,
+        hold,
     };
 
     for event in events {
@@ -573,6 +615,7 @@ fn layout_tokens(
         (
             &mut Transform,
             Option<&Tween>,
+            Option<&Held>,
             Has<Unplaced>,
             Has<TokenOverflow>,
         ),
@@ -588,10 +631,14 @@ fn layout_tokens(
             let Some(&entity) = index.tokens.get(&token) else {
                 continue;
             };
-            let Ok((mut transform, tween, unplaced, overflow)) = tokens.get_mut(entity) else {
+            let Ok((mut transform, tween, held, unplaced, overflow)) = tokens.get_mut(entity)
+            else {
                 continue;
             };
             let mut entity = commands.entity(entity);
+            if held.is_some() {
+                entity.remove::<Held>();
+            }
             let Some(slot) = layout.position_of_token(place, k) else {
                 // Not drawn: park it at the centre, out of everyone's way.
                 transform.translation = centre.extend(TOKEN_Z);
@@ -612,7 +659,8 @@ fn layout_tokens(
             let here = transform.translation.truncate();
             let heading = tween.map_or(here, |t| t.to);
             if heading.distance(slot) > 0.01 {
-                entity.insert(Tween::new(here, slot, duration));
+                let delay = held.map_or(Duration::ZERO, |Held(delay)| *delay);
+                entity.insert(Tween::new(here, slot, duration).delayed(delay));
             }
         }
     }
