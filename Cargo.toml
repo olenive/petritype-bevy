@@ -12,6 +12,13 @@ readme = "README.md"
 bevy = "0.19.1"
 # switch to a crates.io version once petritype is published
 petritype = { path = "../petritype-rs/petritype" }
+# The protocol of a net in another process: the client's own lenient reading.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# The Rust runner's state machine, driven in process by tests/remote.rs.
+petritype-runner = { path = "../petritype-rs/petritype-runner" }
 
 [features]
 # Show a selected token as JSON in the inspector, for places the net marked

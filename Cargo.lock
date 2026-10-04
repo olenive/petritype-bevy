@@ -4141,6 +4141,9 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "petritype",
+ "petritype-runner",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4150,6 +4153,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "petritype-runner"
+version = "0.1.0"
+dependencies = [
+ "petritype",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,847 @@
+//! What the net process last said, kept equal to it by applying its
+//! notifications, and translated into the core's ids and events so that the
+//! view cannot tell it from a net in process.
+//!
+//! Places and transitions are numbered in `topology` order, and a token's
+//! decimal id is parsed into a [`TokenId`] (DESIGN §2). A place holding more
+//! tokens than the state listed knows only its oldest ones; the rest
+//! surface when a notification names one, which is a gap the caller pages
+//! (DESIGN §4.3).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+
+use bevy::log::warn;
+use petritype::{EdgeInfo, EdgeKind, Event, PlaceId, TokenId, TransitionId};
+use serde_json::Value;
+
+use super::wire::{self, Notification, PlaceTokens, State};
+use crate::reader::{PlaceSummary, TransitionSummary};
+
+/// One place as the mirror knows it.
+#[derive(Debug, Clone)]
+pub(crate) struct RemotePlace {
+    pub(crate) name: String,
+    pub(crate) type_name: Option<String>,
+    pub(crate) serializable: bool,
+    /// The true number of tokens, which may exceed `tokens.len()`.
+    pub(crate) count: usize,
+    /// The tokens the mirror knows, oldest first.
+    pub(crate) tokens: VecDeque<TokenId>,
+}
+
+/// One transition as the mirror knows it.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteTransition {
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) priority: Option<f64>,
+    /// The runtime's `detail`, flattened into rows.
+    pub(crate) detail: Vec<(String, String)>,
+}
+
+/// One known token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteToken {
+    pub(crate) place: PlaceId,
+    pub(crate) label: String,
+    /// Kept, not drawn yet.
+    #[allow(dead_code)]
+    pub(crate) color: Option<String>,
+}
+
+/// What applying a notification did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Applied {
+    /// How many events it queued for the view.
+    pub(crate) queued: usize,
+}
+
+/// Why a notification could not be applied in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gap {
+    /// It was not the next version. Nothing was applied.
+    Version { expected: u64, got: u64 },
+    /// It named tokens the mirror does not know, in the places given. The
+    /// rest of it was applied and the version moved; the places need paging.
+    UnknownTokens(Vec<(PlaceId, String)>),
+    /// It named a place or transition this generation does not have.
+    /// Nothing was applied.
+    UnknownName(String),
+    /// It carried a token id that is not a decimal integer. Nothing was
+    /// applied.
+    BadId(String),
+}
+
+impl fmt::Display for Gap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Gap::Version { expected, got } => {
+                write!(f, "expected marking version {expected}, got {got}")
+            }
+            Gap::UnknownTokens(tokens) => {
+                let ids: Vec<&str> = tokens.iter().map(|(_, id)| id.as_str()).collect();
+                write!(f, "unknown token ids {}", ids.join(", "))
+            }
+            Gap::UnknownName(name) => write!(f, "no place or transition named {name:?}"),
+            Gap::BadId(id) => write!(f, "token id {id:?} is not a decimal integer"),
+        }
+    }
+}
+
+/// The mirrored net.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Mirror {
+    pub(crate) places: Vec<RemotePlace>,
+    place_ids: HashMap<String, PlaceId>,
+    pub(crate) transitions: Vec<RemoteTransition>,
+    transition_ids: HashMap<String, TransitionId>,
+    pub(crate) tokens: HashMap<TokenId, RemoteToken>,
+    /// The tokens a launched firing took, by transition, so that a failure
+    /// that restores them can put them back with their labels.
+    airborne: HashMap<TransitionId, Vec<(TokenId, RemoteToken)>>,
+    fireable: HashSet<TransitionId>,
+    /// Moves whenever the fireable set does, which the version alone does
+    /// not say: a `fireable` notification leaves the version where it is.
+    pub(crate) fireable_stamp: u64,
+    pub(crate) edges: Vec<EdgeInfo>,
+    pub(crate) generation: u64,
+    pub(crate) marking_version: u64,
+    pub(crate) running: bool,
+    pub(crate) progress: wire::Progress,
+    pub(crate) runtime: Option<String>,
+    pub(crate) net_name: Option<String>,
+    /// `(step_started_at, executing_transition)` of the last heartbeat.
+    pub(crate) last_heartbeat: Option<(Option<String>, Option<String>)>,
+    /// What the view has not drained yet.
+    pub(crate) events: Vec<Event>,
+}
+
+/// Reads a wire token id.
+fn token_id(id: &str) -> Result<TokenId, Gap> {
+    id.parse::<u64>()
+        .map(TokenId::new)
+        .map_err(|_| Gap::BadId(id.to_string()))
+}
+
+/// An input edge's kind; anything this version does not know is a plain
+/// edge (protocol §5.1).
+fn edge_kind(kind: Option<&str>) -> EdgeKind {
+    match kind {
+        Some("take_all") => EdgeKind::TakeAll,
+        Some("snapshot") => EdgeKind::Snapshot,
+        Some("mutate") => EdgeKind::Mutate,
+        _ => EdgeKind::Take,
+    }
+}
+
+/// A `detail` value as key and value rows: one level of an object, scalars
+/// printed plainly and anything nested as compact JSON. Anything that is
+/// not an object is one row under `detail`.
+pub(crate) fn detail_rows(detail: Option<&Value>) -> Vec<(String, String)> {
+    match detail {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), plain(value)))
+            .collect(),
+        Some(other) => vec![("detail".to_string(), plain(other))],
+    }
+}
+
+/// A JSON value as text: a string without its quotes, anything else as
+/// compact JSON.
+fn plain(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+impl Mirror {
+    /// The mirror before the first state: nothing in it, generation 0.
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    /// A mirror of a whole state, or why it cannot be one (a reason to
+    /// close the connection).
+    pub(crate) fn from_state(state: State) -> Result<Mirror, String> {
+        let mut mirror = Mirror {
+            generation: state.generation,
+            marking_version: state.marking_version,
+            running: state.running,
+            progress: state.progress,
+            runtime: Some(state.runtime),
+            net_name: Some(state.net),
+            ..Mirror::default()
+        };
+        for (i, place) in state.topology.places.into_iter().enumerate() {
+            let id = PlaceId::new(index(i)?);
+            if mirror.place_ids.insert(place.name.clone(), id).is_some() {
+                return Err(format!("the state names two places {:?}", place.name));
+            }
+            mirror.places.push(RemotePlace {
+                name: place.name,
+                type_name: place.type_name,
+                serializable: place.serializable,
+                count: 0,
+                tokens: VecDeque::new(),
+            });
+        }
+        for (i, transition) in state.topology.transitions.into_iter().enumerate() {
+            let id = TransitionId::new(index(i)?);
+            if mirror
+                .transition_ids
+                .insert(transition.name.clone(), id)
+                .is_some()
+            {
+                return Err(format!(
+                    "the state names two transitions {:?}",
+                    transition.name
+                ));
+            }
+            let live = state.transitions.get(&transition.name);
+            if live.is_some_and(|t| t.fireable) {
+                mirror.fireable.insert(id);
+            }
+            mirror.transitions.push(RemoteTransition {
+                detail: detail_rows(transition.detail.as_ref()),
+                name: transition.name,
+                enabled: live.is_none_or(|t| t.enabled),
+                in_flight: live.is_some_and(|t| t.in_flight),
+                priority: live.and_then(|t| t.priority),
+            });
+        }
+        for edge in &state.topology.edges {
+            match mirror.edge(edge) {
+                Some(edge) => mirror.edges.push(edge),
+                None => warn!(
+                    "skipped an edge between {:?} and {:?} that the net does not have",
+                    edge.place, edge.transition
+                ),
+            }
+        }
+        for (name, marking) in state.marking.places {
+            let Some(&place) = mirror.place_ids.get(&name) else {
+                warn!("skipped the marking of {name:?}, which is not a place of the net");
+                continue;
+            };
+            for token in marking.tokens {
+                let Ok(id) = token_id(&token.id) else {
+                    warn!(
+                        "skipped token {:?} in {name:?}: its id is not a decimal integer",
+                        token.id
+                    );
+                    continue;
+                };
+                mirror.put_back(place, id, token.label, token.color);
+            }
+            // The true count, which the listed tokens may fall short of.
+            if let Some(record) = mirror.place_mut(place) {
+                record.count = marking.count;
+            }
+        }
+        Ok(mirror)
+    }
+
+    /// An edge of the topology as the core's, or `None` if it names a node
+    /// the net does not have or a direction this version does not know.
+    fn edge(&self, edge: &wire::Edge) -> Option<EdgeInfo> {
+        let place = *self.place_ids.get(&edge.place)?;
+        let transition = *self.transition_ids.get(&edge.transition)?;
+        match edge.direction.as_str() {
+            "in" => Some(EdgeInfo::Input {
+                place,
+                transition,
+                kind: edge_kind(edge.kind.as_deref()),
+            }),
+            "out" => Some(EdgeInfo::Output {
+                transition,
+                place,
+                slot: edge.slot.unwrap_or(0),
+            }),
+            _ => None,
+        }
+    }
+
+    /// A place by name.
+    pub(crate) fn place_id(&self, name: &str) -> Result<PlaceId, Gap> {
+        self.place_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| Gap::UnknownName(name.to_string()))
+    }
+
+    /// A transition by name.
+    fn transition_id(&self, name: &str) -> Result<TransitionId, Gap> {
+        self.transition_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| Gap::UnknownName(name.to_string()))
+    }
+
+    /// A place's record.
+    pub(crate) fn place(&self, place: PlaceId) -> Option<&RemotePlace> {
+        self.places.get(place.index() as usize)
+    }
+
+    fn place_mut(&mut self, place: PlaceId) -> Option<&mut RemotePlace> {
+        self.places.get_mut(place.index() as usize)
+    }
+
+    /// A transition's record.
+    pub(crate) fn transition(&self, transition: TransitionId) -> Option<&RemoteTransition> {
+        self.transitions.get(transition.index() as usize)
+    }
+
+    fn transition_mut(&mut self, transition: TransitionId) -> Option<&mut RemoteTransition> {
+        self.transitions.get_mut(transition.index() as usize)
+    }
+
+    /// `[place, id]` entries in the core's ids.
+    fn resolve(&self, entries: &[wire::Consumed]) -> Result<Vec<(PlaceId, TokenId)>, Gap> {
+        entries
+            .iter()
+            .map(|entry| Ok((self.place_id(&entry.place)?, token_id(&entry.id)?)))
+            .collect()
+    }
+
+    /// Produced entries in the core's ids, with their labels and colours.
+    fn resolve_produced(&self, entries: &[wire::Produced]) -> Result<Vec<Arrival>, Gap> {
+        entries
+            .iter()
+            .map(|entry| {
+                Ok(Arrival {
+                    place: self.place_id(&entry.place)?,
+                    token: token_id(&entry.id)?,
+                    label: entry.label.clone(),
+                    color: entry.color.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the mirror knows `token` to be in `place`.
+    fn holds(&self, place: PlaceId, token: TokenId) -> bool {
+        self.tokens.get(&token).is_some_and(|t| t.place == place)
+    }
+
+    /// Appends a token to the back of its place.
+    fn put_back(&mut self, place: PlaceId, token: TokenId, label: String, color: Option<String>) {
+        if self.holds(place, token) {
+            if let Some(known) = self.tokens.get_mut(&token) {
+                known.label = label;
+                known.color = color;
+            }
+            return;
+        }
+        let Some(record) = self.place_mut(place) else {
+            return;
+        };
+        record.tokens.push_back(token);
+        record.count += 1;
+        self.tokens.insert(
+            token,
+            RemoteToken {
+                place,
+                label,
+                color,
+            },
+        );
+    }
+
+    /// Takes a token out of its place, returning what was known of it, or
+    /// `None` if the mirror did not know it. The count drops either way:
+    /// the net process says it left.
+    fn take(&mut self, place: PlaceId, token: TokenId) -> Option<RemoteToken> {
+        let known = self.holds(place, token);
+        let record = self.place_mut(place)?;
+        record.count = record.count.saturating_sub(1);
+        if !known {
+            return None;
+        }
+        if let Some(at) = record.tokens.iter().position(|t| *t == token) {
+            record.tokens.remove(at);
+        }
+        self.tokens.remove(&token)
+    }
+
+    /// Puts a token back at the front of its place.
+    fn put_front(&mut self, token: TokenId, known: RemoteToken) {
+        let place = known.place;
+        let Some(record) = self.place_mut(place) else {
+            return;
+        };
+        record.tokens.push_front(token);
+        record.count += 1;
+        self.tokens.insert(token, known);
+    }
+
+    /// Records the fireable set a `fireable` notification sent.
+    pub(crate) fn set_fireable(&mut self, names: &[String]) {
+        self.fireable = names
+            .iter()
+            .filter_map(|name| self.transition_ids.get(name).copied())
+            .collect();
+        self.fireable_stamp += 1;
+    }
+
+    /// Records whether the net process is running.
+    pub(crate) fn set_running(&mut self, running: bool) {
+        self.running = running;
+    }
+
+    /// Records the last heartbeat.
+    pub(crate) fn set_heartbeat(&mut self, started: Option<String>, transition: Option<String>) {
+        self.last_heartbeat = Some((started, transition));
+    }
+
+    /// Counts a completed firing, as the runner's progress does.
+    fn count_firing(&mut self, transition: &str) {
+        self.progress.step_count += 1;
+        self.progress.last_fired = Some(transition.to_string());
+        *self
+            .progress
+            .fired_counts
+            .entry(transition.to_string())
+            .or_default() += 1;
+    }
+
+    /// Applies one state notification at the next version, queueing the
+    /// events it means for the view. A non-state notification is ignored
+    /// here.
+    ///
+    /// A version other than the next, or a name or id that cannot be read,
+    /// applies nothing. Tokens the mirror does not know are applied as far
+    /// as they can be (the count still moves, the known tokens still move,
+    /// the version still advances) and then reported, so the caller can
+    /// page their places.
+    pub(crate) fn apply(&mut self, notification: Notification) -> Result<Applied, Gap> {
+        let Some(version) = notification.state_version() else {
+            return Ok(Applied { queued: 0 });
+        };
+        let expected = self.marking_version + 1;
+        if version != expected {
+            return Err(Gap::Version {
+                expected,
+                got: version,
+            });
+        }
+        let before = self.events.len();
+        let running = notification.running();
+        let unknown = self.translate(notification)?;
+        self.marking_version = version;
+        self.running = running;
+        if unknown.is_empty() {
+            Ok(Applied {
+                queued: self.events.len() - before,
+            })
+        } else {
+            Err(Gap::UnknownTokens(unknown))
+        }
+    }
+
+    /// The body of [`apply`](Mirror::apply): resolves every name and id
+    /// first, so that an error leaves the mirror as it was, then makes the
+    /// change. Returns the tokens it did not know.
+    fn translate(&mut self, notification: Notification) -> Result<Vec<(PlaceId, String)>, Gap> {
+        let mut unknown = Vec::new();
+        match notification {
+            Notification::Fired {
+                transition,
+                consumed,
+                produced,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                let taken = self.resolve(&consumed)?;
+                let made = self.resolve_produced(&produced)?;
+                self.take_all(&taken, &consumed, &mut unknown);
+                let produced = self.put_all(made);
+                self.count_firing(&transition);
+                self.events.push(Event::Fired {
+                    transition: t,
+                    consumed: taken,
+                    produced,
+                });
+            }
+            Notification::Launched {
+                transition,
+                consumed,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                let taken = self.resolve(&consumed)?;
+                let flying = self.take_all(&taken, &consumed, &mut unknown);
+                self.airborne.insert(t, flying);
+                if let Some(record) = self.transition_mut(t) {
+                    record.in_flight = true;
+                }
+                self.events.push(Event::Launched {
+                    transition: t,
+                    consumed: taken,
+                });
+            }
+            Notification::Distributed {
+                transition,
+                produced,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                let made = self.resolve_produced(&produced)?;
+                let produced = self.put_all(made);
+                self.airborne.remove(&t);
+                if let Some(record) = self.transition_mut(t) {
+                    record.in_flight = false;
+                }
+                self.count_firing(&transition);
+                self.events.push(Event::Distributed {
+                    transition: t,
+                    produced,
+                });
+            }
+            Notification::Failed {
+                transition,
+                error,
+                restored,
+                consumed,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                let taken = self.resolve(&consumed)?;
+                let flying = self.airborne.remove(&t).unwrap_or_default();
+                if restored {
+                    self.restore(&taken, &consumed, flying, &mut unknown);
+                } else {
+                    self.discard(&taken, &consumed, &flying, &mut unknown);
+                }
+                if let Some(record) = self.transition_mut(t) {
+                    record.in_flight = false;
+                }
+                self.events.push(Event::Failed {
+                    transition: t,
+                    consumed: taken,
+                    restored,
+                    error,
+                });
+            }
+            Notification::Added {
+                place,
+                id,
+                label,
+                color,
+                ..
+            } => {
+                let p = self.place_id(&place)?;
+                let token = token_id(&id)?;
+                self.put_back(p, token, label, color);
+                self.events.push(Event::Added { place: p, token });
+            }
+            Notification::Removed { place, id, .. } => {
+                let p = self.place_id(&place)?;
+                let token = token_id(&id)?;
+                if self.take(p, token).is_none() {
+                    unknown.push((p, id));
+                }
+                self.events.push(Event::Removed { place: p, token });
+            }
+            Notification::Mutated {
+                place, id, label, ..
+            } => {
+                let p = self.place_id(&place)?;
+                let token = token_id(&id)?;
+                if !self.holds(p, token) {
+                    unknown.push((p, id));
+                } else if let (Some(label), Some(known)) = (label, self.tokens.get_mut(&token)) {
+                    known.label = label;
+                }
+                self.events.push(Event::Mutated { place: p, token });
+            }
+            Notification::Toggled {
+                transition,
+                enabled,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                if let Some(record) = self.transition_mut(t) {
+                    record.enabled = enabled;
+                }
+                self.events.push(Event::Toggled {
+                    transition: t,
+                    enabled,
+                });
+            }
+            // A wire parameter name cannot become the `&'static str` type
+            // name `Event::ParamChanged` holds, and the view ignores it.
+            // Every other notification moves no version and never gets here.
+            _ => {}
+        }
+        Ok(unknown)
+    }
+
+    /// Takes every consumed token out, returning what was known of each
+    /// one and noting the ones the mirror did not know.
+    fn take_all(
+        &mut self,
+        taken: &[(PlaceId, TokenId)],
+        wire: &[wire::Consumed],
+        unknown: &mut Vec<(PlaceId, String)>,
+    ) -> Vec<(TokenId, RemoteToken)> {
+        let mut known = Vec::new();
+        for (&(place, token), entry) in taken.iter().zip(wire) {
+            match self.take(place, token) {
+                Some(record) => known.push((token, record)),
+                None => unknown.push((place, entry.id.clone())),
+            }
+        }
+        known
+    }
+
+    /// Appends every produced token, returning them as the core's pairs.
+    fn put_all(&mut self, made: Vec<Arrival>) -> Vec<(PlaceId, TokenId)> {
+        made.into_iter()
+            .map(|arrival| {
+                let pair = (arrival.place, arrival.token);
+                self.put_back(arrival.place, arrival.token, arrival.label, arrival.color);
+                pair
+            })
+            .collect()
+    }
+
+    /// A failure that restored its tokens: each one is at the front of its
+    /// place, in the order it was taken. A token still there (a firing
+    /// reported in one piece never moved it) is left alone; one a launch
+    /// took comes back with its label.
+    fn restore(
+        &mut self,
+        taken: &[(PlaceId, TokenId)],
+        wire: &[wire::Consumed],
+        mut flying: Vec<(TokenId, RemoteToken)>,
+        unknown: &mut Vec<(PlaceId, String)>,
+    ) {
+        // Back to front, so that pushing each to the front leaves them in
+        // the order they were taken.
+        for (&(place, token), entry) in taken.iter().zip(wire).rev() {
+            if self.holds(place, token) {
+                continue;
+            }
+            match flying.iter().position(|(t, _)| *t == token) {
+                Some(at) => {
+                    let (_, record) = flying.swap_remove(at);
+                    self.put_front(token, record);
+                }
+                None => unknown.push((place, entry.id.clone())),
+            }
+        }
+    }
+
+    /// A failure that did not restore its tokens: each one is gone. A
+    /// launch already took the ones it carried; the rest (a firing reported
+    /// in one piece) go now.
+    fn discard(
+        &mut self,
+        taken: &[(PlaceId, TokenId)],
+        wire: &[wire::Consumed],
+        flying: &[(TokenId, RemoteToken)],
+        unknown: &mut Vec<(PlaceId, String)>,
+    ) {
+        for (&(place, token), entry) in taken.iter().zip(wire) {
+            if flying.iter().any(|(t, _)| *t == token) {
+                continue;
+            }
+            if self.take(place, token).is_none() {
+                unknown.push((place, entry.id.clone()));
+            }
+        }
+    }
+
+    /// Replaces a place's known tokens with a page read from its front,
+    /// queueing `Removed` for each known token the page lacks, `Added` for
+    /// each page token not known, and `Mutated` for each whose label moved
+    /// (DESIGN §4.3). The count is the page's.
+    pub(crate) fn install_page(&mut self, place: PlaceId, page: PlaceTokens) -> Applied {
+        let before = self.events.len();
+        let Some(record) = self.place(place) else {
+            return Applied { queued: 0 };
+        };
+        let old: Vec<TokenId> = record.tokens.iter().copied().collect();
+        let mut fresh = Vec::new();
+        for token in page.tokens {
+            match token_id(&token.id) {
+                Ok(id) => fresh.push((id, token.label, token.color)),
+                Err(_) => warn!(
+                    "skipped token {:?} in a page of {:?}: its id is not a decimal integer",
+                    token.id, page.place
+                ),
+            }
+        }
+        let keep: HashSet<TokenId> = fresh.iter().map(|(id, _, _)| *id).collect();
+        for token in old.iter().filter(|t| !keep.contains(t)) {
+            self.tokens.remove(token);
+            self.events.push(Event::Removed {
+                place,
+                token: *token,
+            });
+        }
+        let mut order = VecDeque::with_capacity(fresh.len());
+        for (token, label, color) in fresh {
+            order.push_back(token);
+            match self.tokens.get_mut(&token) {
+                Some(known) if known.place == place => {
+                    if known.label != label {
+                        known.label = label;
+                        self.events.push(Event::Mutated { place, token });
+                    }
+                    known.color = color;
+                }
+                _ => {
+                    self.tokens.insert(
+                        token,
+                        RemoteToken {
+                            place,
+                            label,
+                            color,
+                        },
+                    );
+                    self.events.push(Event::Added { place, token });
+                }
+            }
+        }
+        if let Some(record) = self.place_mut(place) {
+            record.tokens = order;
+            record.count = page.count;
+        }
+        Applied {
+            queued: self.events.len() - before,
+        }
+    }
+
+    /// The transitions that could fire now, in declaration order.
+    pub(crate) fn fireable(&self) -> Vec<TransitionId> {
+        (0..self.transitions.len())
+            .filter_map(|i| u32::try_from(i).ok().map(TransitionId::new))
+            .filter(|t| self.fireable.contains(t))
+            .collect()
+    }
+
+    /// How many transitions have a body running.
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.transitions.iter().filter(|t| t.in_flight).count()
+    }
+
+    /// The known tokens of a place, oldest first.
+    pub(crate) fn tokens_of(&self, place: PlaceId) -> Vec<TokenId> {
+        self.place(place)
+            .map(|record| record.tokens.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// A known token's label, if it is in `place`.
+    pub(crate) fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
+        self.tokens
+            .get(&token)
+            .filter(|known| known.place == place)
+            .map(|known| known.label.clone())
+    }
+
+    /// Every place as a summary, in topology order.
+    pub(crate) fn place_summaries(&self) -> Vec<PlaceSummary> {
+        (0..self.places.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .filter_map(|i| self.place_summary(PlaceId::new(i)))
+            .collect()
+    }
+
+    /// One place as a summary.
+    pub(crate) fn place_summary(&self, id: PlaceId) -> Option<PlaceSummary> {
+        let record = self.place(id)?;
+        Some(PlaceSummary {
+            id,
+            name: record.name.clone(),
+            type_name: record.type_name.clone().unwrap_or_default(),
+            count: record.count,
+            serializable: record.serializable,
+        })
+    }
+
+    /// Every transition as a summary, in topology order.
+    pub(crate) fn transition_summaries(&self) -> Vec<TransitionSummary> {
+        (0..self.transitions.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .filter_map(|i| self.transition_summary(TransitionId::new(i)))
+            .collect()
+    }
+
+    /// One transition as a summary: its inputs in edge order, its outputs
+    /// by slot. A remote net does not say `detachable` or `params` outside
+    /// its `detail`, which is shown as rows.
+    pub(crate) fn transition_summary(&self, id: TransitionId) -> Option<TransitionSummary> {
+        let record = self.transition(id)?;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for edge in &self.edges {
+            match *edge {
+                EdgeInfo::Input {
+                    place,
+                    transition,
+                    kind,
+                } if transition == id => inputs.push((place, kind)),
+                EdgeInfo::Output {
+                    transition,
+                    place,
+                    slot,
+                } if transition == id => outputs.push((slot, place)),
+                _ => {}
+            }
+        }
+        outputs.sort_by_key(|(slot, _)| *slot);
+        Some(TransitionSummary {
+            id,
+            name: record.name.clone(),
+            enabled: record.enabled,
+            in_flight: record.in_flight,
+            detachable: None,
+            inputs,
+            outputs: outputs.into_iter().map(|(_, place)| place).collect(),
+            params: None,
+            detail: record.detail.clone(),
+        })
+    }
+}
+
+/// A produced token, resolved.
+#[derive(Debug)]
+struct Arrival {
+    place: PlaceId,
+    token: TokenId,
+    label: String,
+    color: Option<String>,
+}
+
+/// A topology position as an id's index.
+fn index(i: usize) -> Result<u32, String> {
+    u32::try_from(i).map_err(|_| "the net has more nodes than ids can number".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_detail_object_flattens_one_level() {
+        let rows = detail_rows(Some(&json!({
+            "signature": "(p: Parcel) -> Parcel",
+            "detachable": true,
+            "params": ["u32"],
+            "docstring": null,
+        })));
+        assert!(rows.contains(&("signature".into(), "(p: Parcel) -> Parcel".into())));
+        assert!(rows.contains(&("detachable".into(), "true".into())));
+        assert!(rows.contains(&("params".into(), r#"["u32"]"#.into())));
+        assert!(rows.contains(&("docstring".into(), "null".into())));
+        assert!(detail_rows(None).is_empty());
+    }
+}

@@ -40,10 +40,18 @@
 //!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
 //!   [`Epoch`] saying which net the ids belong to. The mirror drains the
 //!   event log through [`NetEvents`], the one write it makes. [`NetRes`] is
-//!   the in-process source; a source in another process, reached through
-//!   the shared protocol, follows, and the systems will not notice which
-//!   one is present. Anything only a net in process can answer goes through
-//!   [`NetView::local`].
+//!   the in-process source and [`RemoteNet`] the other; the systems do not
+//!   notice which one is present. Anything only a net in process can answer
+//!   goes through [`NetView::local`], and anything only a remote one can
+//!   through [`NetView::remote`].
+//! - [`RemoteNet`] is a net in another process, reached through the shared
+//!   protocol, and is inserted instead of [`NetRes`].
+//!   [`RemoteNet::connect`] takes a [`Transport`] and the net to load; the
+//!   first frames send `describe`, `load` and `get_state`, the view is built
+//!   from the state when it arrives, and the process's notifications keep
+//!   it, while [`Phase`] says how far the connection has got.
+//!   [`ScriptedTransport`] plays the process in a test. Driving a remote net
+//!   from the controls, and spawning its process, are the next slices.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -93,6 +101,7 @@ mod inspector;
 mod layout;
 mod mirror;
 mod reader;
+mod remote;
 mod render;
 mod reset;
 mod run;
@@ -110,6 +119,7 @@ pub use controls::BAR_HEIGHT;
 pub use layout::{Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
+pub use remote::{Phase, RemoteNet, ScriptedHandle, ScriptedTransport, Transport, TransportError};
 pub use render::RenderPlugin;
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};
@@ -122,8 +132,8 @@ pub use view::{
 
 /// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.
 ///
-/// Add this after `DefaultPlugins`, and insert a [`NetRes`] before the app
-/// runs.
+/// Add this after `DefaultPlugins`, and insert a [`NetRes`] or a
+/// [`RemoteNet`] before the app runs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PetritypePlugin;
 

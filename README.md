@@ -117,6 +117,33 @@ rebuilds the whole view (an identical net lays out identically). Bodies still
 running on threads cannot be stopped; when they finish, their results are
 recognised as belonging to the old net and thrown away.
 
+## A net in another process
+
+A net whose bodies are Python, or a Rust net built into a runner binary, can
+be watched without being compiled into the app. Insert a `RemoteNet` instead
+of a `NetRes`:
+
+```rust
+.insert_resource(RemoteNet::connect(transport, Some("parcel-distribution"), json!({})))
+```
+
+`connect` takes a `Transport` (a line-by-line connection to the net
+process), the net to load (or `None` for the first one the process
+describes) and its load parameters. Nothing blocks: on the first frames the
+app sends `describe`, `load` and `get_state` in turn, and `RemoteNet::phase`
+says how far it has got. The view is built from the state when it arrives
+and kept from then on by the process's notifications, the same way a local
+net's event log keeps it. A notification that skips a version, or a reload,
+fetches the whole state again and rebuilds the view; a place holding more
+tokens than the state listed is paged when a notification names one of the
+rest. The protocol is `../petritype/PROTOCOL.md`.
+
+`ScriptedTransport` records what the app sends and hands back whatever a
+test pushes through its `ScriptedHandle`, which is how `tests/remote.rs`
+plays both runtimes; it drives the Rust runner's own state machine in
+process too. Driving a remote net from the controls, and spawning a runner
+with `RemoteNet::spawn`, come next.
+
 ## Layout
 
 Places and transitions are ranked top to bottom by their longest path from a
@@ -141,8 +168,8 @@ says the rest.
   the `MirrorSystems` set, so your own systems can order against them. Each
   drained event is also re-emitted as a `PetritypeEvent` message. Systems
   read the net through `NetReader`, a `NetView` of whichever source is
-  present; `NetRes` is the in-process source, and a source in another
-  process is designed in `DESIGN.md`.
+  present: `NetRes` for a net in process, `RemoteNet` for one in another
+  process.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
   (as gizmos), the control bar, the tooltip and the inspector panel, and
   reads the mouse and the keyboard. It includes **`ThemePlugin`**
@@ -154,7 +181,8 @@ Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
 (`Executor::Inline`) and zero-length moves (`Pace`), and checks after every
 frame that the set of token entities *is* the net's marking.
 `tests/inspect.rs` does the same for the selection, the firing statistics and
-the camera (with a window and a camera spawned by hand).
+the camera (with a window and a camera spawned by hand), and
+`tests/remote.rs` for a remote net.
 
 ## Not here yet
 

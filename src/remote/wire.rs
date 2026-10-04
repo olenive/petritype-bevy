@@ -1,0 +1,886 @@
+//! The client's reading of the protocol: lines in, typed values out.
+//!
+//! These are the protocol's shapes as a viewer needs them, and they are
+//! lenient where the runner's own types are strict. Every optional field
+//! defaults, unknown fields are ignored, a transition's `detail` is a free
+//! value, and a produced entry may have three elements or four. A line this
+//! version cannot read is skipped with a warning and never closes the
+//! connection; an unknown notification is skipped quietly, as protocol §2
+//! asks.
+//!
+//! Not every field read here is shown yet: the whole shape is kept so that
+//! the next slices, and a reader of this file, see the protocol as it is.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use bevy::log::{debug, warn};
+use serde::Deserialize;
+use serde::de::{self, Deserializer};
+use serde_json::Value;
+
+/// One line from the net process, read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Line {
+    /// The answer to one of our requests.
+    Response {
+        /// The request's id.
+        id: String,
+        /// Its result, or why it failed.
+        outcome: Result<Value, ErrorBody>,
+    },
+    /// Something the net process says of its own accord.
+    Notification(Notification),
+}
+
+/// `{"message", "code"}` of an error response.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub(crate) struct ErrorBody {
+    /// Free text for a human.
+    #[serde(default)]
+    pub(crate) message: String,
+    /// One of the protocol's closed set of codes.
+    #[serde(default)]
+    pub(crate) code: String,
+}
+
+impl fmt::Display for ErrorBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Reads one line, or says why not and skips it.
+///
+/// An object with a string `id` is a response; an object with a `method`
+/// and no `id` is a notification; anything else is not the protocol and is
+/// skipped with a warning. A notification whose method this version does
+/// not know is skipped too, without one.
+pub(crate) fn parse_line(line: &str) -> Option<Line> {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("skipped a line from the net process that is not JSON ({error}): {line}");
+            return None;
+        }
+    };
+    let Value::Object(mut object) = value else {
+        warn!("skipped a line from the net process that is not an object: {line}");
+        return None;
+    };
+    if let Some(Value::String(id)) = object.remove("id") {
+        let outcome = match object.remove("error") {
+            Some(error) => Err(serde_json::from_value(error).unwrap_or_else(|_| ErrorBody {
+                message: "the error could not be read".into(),
+                code: "internal".into(),
+            })),
+            None => Ok(object.remove("result").unwrap_or(Value::Null)),
+        };
+        return Some(Line::Response { id, outcome });
+    }
+    let Some(Value::String(method)) = object.remove("method") else {
+        warn!(
+            "skipped a line from the net process that is neither a response nor a notification: {line}"
+        );
+        return None;
+    };
+    let params = object.remove("params").unwrap_or(Value::Null);
+    if !Notification::METHODS.contains(&method.as_str()) {
+        debug!("skipped a notification this viewer does not know: {method}");
+        return None;
+    }
+    let tagged = serde_json::json!({ "method": method, "params": params });
+    match serde_json::from_value(tagged) {
+        Ok(notification) => Some(Line::Notification(notification)),
+        Err(error) => {
+            warn!("skipped a `{method}` notification that could not be read ({error}): {line}");
+            None
+        }
+    }
+}
+
+/// Reads a result into its shape, saying which method's result failed.
+pub(crate) fn decode<T: for<'de> Deserialize<'de>>(
+    method: &str,
+    value: Value,
+) -> Result<T, String> {
+    serde_json::from_value(value)
+        .map_err(|error| format!("the answer to `{method}` could not be read: {error}"))
+}
+
+// ----- results ---------------------------------------------------------------
+
+/// The answer to `describe` (protocol §6.1).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct Describe {
+    /// The protocol version the net process speaks.
+    #[serde(default)]
+    pub(crate) protocol_version: u64,
+    /// `"python"`, `"rust"`, ...
+    #[serde(default)]
+    pub(crate) runtime: String,
+    /// The runtime's own version.
+    #[serde(default)]
+    pub(crate) runtime_version: Option<String>,
+    /// The nets it carries.
+    #[serde(default)]
+    pub(crate) nets: Vec<NetDescription>,
+}
+
+/// One net in [`Describe`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct NetDescription {
+    /// What `load` names it by.
+    pub(crate) name: String,
+    /// What it is for.
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    /// A hosting hint, which a viewer ignores.
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+}
+
+/// The answer to `load`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct LoadResult {
+    /// The generation now loaded.
+    #[serde(default)]
+    pub(crate) generation: u64,
+    /// The version at the time.
+    #[serde(default)]
+    pub(crate) marking_version: u64,
+}
+
+/// The answer to `get_state` (protocol §5).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct State {
+    /// The protocol version.
+    #[serde(default)]
+    pub(crate) protocol_version: u64,
+    /// The runtime.
+    #[serde(default)]
+    pub(crate) runtime: String,
+    /// The loaded net's name.
+    #[serde(default)]
+    pub(crate) net: String,
+    /// Loads and resets so far.
+    #[serde(default)]
+    pub(crate) generation: u64,
+    /// The version this state reflects.
+    #[serde(default)]
+    pub(crate) marking_version: u64,
+    /// Whether the net process is running on its own.
+    #[serde(default)]
+    pub(crate) running: bool,
+    /// The net's shape.
+    #[serde(default)]
+    pub(crate) topology: Topology,
+    /// Each transition's state, by name.
+    #[serde(default)]
+    pub(crate) transitions: BTreeMap<String, TransitionState>,
+    /// The tokens.
+    #[serde(default)]
+    pub(crate) marking: Marking,
+    /// The runner's firing statistics.
+    #[serde(default)]
+    pub(crate) progress: Progress,
+}
+
+/// The net's shape, by names (protocol §5.1). `hints` is not read: the
+/// layout is the viewer's.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub(crate) struct Topology {
+    /// Every place.
+    #[serde(default)]
+    pub(crate) places: Vec<Place>,
+    /// Every transition.
+    #[serde(default)]
+    pub(crate) transitions: Vec<Transition>,
+    /// Every edge.
+    #[serde(default)]
+    pub(crate) edges: Vec<Edge>,
+}
+
+/// A place in [`Topology`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct Place {
+    /// Unique within the net.
+    pub(crate) name: String,
+    /// The runtime's spelling of its token type.
+    #[serde(default)]
+    pub(crate) type_name: Option<String>,
+    /// Whether its tokens have a JSON form.
+    #[serde(default)]
+    pub(crate) serializable: bool,
+}
+
+/// A transition in [`Topology`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct Transition {
+    /// Unique within the net.
+    pub(crate) name: String,
+    /// The runtime's free introspection object.
+    #[serde(default)]
+    pub(crate) detail: Option<Value>,
+}
+
+/// An edge in [`Topology`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Edge {
+    /// The place end.
+    pub(crate) place: String,
+    /// The transition end.
+    pub(crate) transition: String,
+    /// `"in"` or `"out"`.
+    pub(crate) direction: String,
+    /// How an input edge reads its place.
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    /// The output slot.
+    #[serde(default)]
+    pub(crate) slot: Option<usize>,
+}
+
+/// One transition's state (protocol §5.2).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct TransitionState {
+    /// The switch.
+    #[serde(default = "yes")]
+    pub(crate) enabled: bool,
+    /// Whether it could fire now.
+    #[serde(default)]
+    pub(crate) fireable: bool,
+    /// Whether its body is running.
+    #[serde(default)]
+    pub(crate) in_flight: bool,
+    /// The default selector's score, when the runtime has one.
+    #[serde(default)]
+    pub(crate) priority: Option<f64>,
+}
+
+/// A switch the protocol leaves out is on.
+fn yes() -> bool {
+    true
+}
+
+/// The tokens of every place (protocol §5.3).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub(crate) struct Marking {
+    /// By place name.
+    #[serde(default)]
+    pub(crate) places: BTreeMap<String, PlaceMarking>,
+}
+
+/// One place's tokens: the true count and the oldest ones.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub(crate) struct PlaceMarking {
+    /// How many tokens the place holds.
+    #[serde(default)]
+    pub(crate) count: usize,
+    /// The oldest, capped.
+    #[serde(default)]
+    pub(crate) tokens: Vec<Token>,
+}
+
+/// A token on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct Token {
+    /// A decimal id.
+    pub(crate) id: String,
+    /// Short display text.
+    #[serde(default)]
+    pub(crate) label: String,
+    /// A CSS hex colour.
+    #[serde(default)]
+    pub(crate) color: Option<String>,
+    /// Only when it differs from the place's.
+    #[serde(default)]
+    pub(crate) type_name: Option<String>,
+}
+
+/// The runner's firing statistics (protocol §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct Progress {
+    /// Completed firings since load or reset.
+    #[serde(default)]
+    pub(crate) step_count: u64,
+    /// The last transition to complete a firing.
+    #[serde(default)]
+    pub(crate) last_fired: Option<String>,
+    /// Completed firings per transition.
+    #[serde(default)]
+    pub(crate) fired_counts: BTreeMap<String, u64>,
+    /// When the last firing completed.
+    #[serde(default)]
+    pub(crate) last_progress_at: Option<String>,
+}
+
+/// The answer to `get_place_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct PlaceTokens {
+    /// The place asked for.
+    #[serde(default)]
+    pub(crate) place: String,
+    /// The version the page reflects.
+    #[serde(default)]
+    pub(crate) marking_version: u64,
+    /// The true count.
+    #[serde(default)]
+    pub(crate) count: usize,
+    /// Where the page starts.
+    #[serde(default)]
+    pub(crate) offset: usize,
+    /// The page size used.
+    #[serde(default)]
+    pub(crate) limit: usize,
+    /// The page.
+    #[serde(default)]
+    pub(crate) tokens: Vec<Token>,
+    /// Whether tokens follow it.
+    #[serde(default)]
+    pub(crate) has_more: bool,
+}
+
+/// The answer to `get_token` (protocol §6.5).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct TokenValue {
+    /// The id asked for.
+    pub(crate) id: String,
+    /// The place holding it.
+    #[serde(default)]
+    pub(crate) place: String,
+    /// Its type, as the runtime spells it.
+    #[serde(default)]
+    pub(crate) type_name: Option<String>,
+    /// `"json"` or `"text"`.
+    #[serde(default)]
+    pub(crate) kind: String,
+    /// The value, for `kind: "json"`.
+    #[serde(default)]
+    pub(crate) value: Option<Value>,
+    /// The full rendering, for `kind: "text"`.
+    #[serde(default)]
+    pub(crate) text: Option<String>,
+}
+
+// ----- notifications ---------------------------------------------------------
+
+/// `[place, id]` of a consumed or removed token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Consumed {
+    /// The place it was in.
+    pub(crate) place: String,
+    /// Its id.
+    pub(crate) id: String,
+}
+
+impl<'de> Deserialize<'de> for Consumed {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = Vec::<Value>::deserialize(deserializer)?;
+        let [place, id] = strings(&items, 2).map_err(de::Error::custom)?[..] else {
+            return Err(de::Error::custom("a consumed entry needs two strings"));
+        };
+        Ok(Consumed {
+            place: place.to_string(),
+            id: id.to_string(),
+        })
+    }
+}
+
+/// `[place, id, label, color?]` of a produced token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Produced {
+    /// The place it went to.
+    pub(crate) place: String,
+    /// Its id.
+    pub(crate) id: String,
+    /// Its label.
+    pub(crate) label: String,
+    /// Its colour, the fourth element when present.
+    pub(crate) color: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Produced {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = Vec::<Value>::deserialize(deserializer)?;
+        let [place, id, label] = strings(&items, 3).map_err(de::Error::custom)?[..] else {
+            return Err(de::Error::custom("a produced entry needs three strings"));
+        };
+        Ok(Produced {
+            place: place.to_string(),
+            id: id.to_string(),
+            label: label.to_string(),
+            color: items.get(3).and_then(Value::as_str).map(str::to_string),
+        })
+    }
+}
+
+/// The first `n` elements of an entry, which must be strings; anything
+/// after them is ignored.
+fn strings(items: &[Value], n: usize) -> Result<Vec<&str>, String> {
+    if items.len() < n {
+        return Err(format!(
+            "an entry needs at least {n} elements, this one has {}",
+            items.len()
+        ));
+    }
+    items[..n]
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .ok_or_else(|| format!("an entry's element is not a string: {item}"))
+        })
+        .collect()
+}
+
+/// A notification (protocol §7), each carrying the version after it and
+/// whether the net process is running.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+#[allow(dead_code)]
+pub(crate) enum Notification {
+    /// A firing reported in one piece.
+    Fired {
+        /// The transition that fired.
+        transition: String,
+        /// The tokens it took.
+        #[serde(default)]
+        consumed: Vec<Consumed>,
+        /// The tokens it made.
+        #[serde(default)]
+        produced: Vec<Produced>,
+        /// How long the body ran.
+        #[serde(default)]
+        duration_ms: Option<f64>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// The first piece of a firing in two: inputs taken, body started.
+    Launched {
+        /// The transition launched.
+        transition: String,
+        /// The tokens it took.
+        #[serde(default)]
+        consumed: Vec<Consumed>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// The second piece: body returned, outputs placed.
+    Distributed {
+        /// The transition that landed.
+        transition: String,
+        /// The tokens it made.
+        #[serde(default)]
+        produced: Vec<Produced>,
+        /// How long the body was airborne.
+        #[serde(default)]
+        duration_ms: Option<f64>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// A body failed.
+    Failed {
+        /// The transition whose body failed.
+        transition: String,
+        /// The error's text.
+        #[serde(default)]
+        error: String,
+        /// Whether the consumed tokens went back.
+        #[serde(default)]
+        restored: bool,
+        /// The tokens the firing took.
+        #[serde(default)]
+        consumed: Vec<Consumed>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// A token arrived from outside.
+    Added {
+        /// Where.
+        place: String,
+        /// Its id.
+        id: String,
+        /// Its label.
+        #[serde(default)]
+        label: String,
+        /// Its colour.
+        #[serde(default)]
+        color: Option<String>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// A token was removed from outside.
+    Removed {
+        /// Where from.
+        place: String,
+        /// Its id.
+        id: String,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// A token changed in place.
+    Mutated {
+        /// Where.
+        place: String,
+        /// Its id.
+        id: String,
+        /// Its new label.
+        #[serde(default)]
+        label: Option<String>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// A switch changed.
+    Toggled {
+        /// The transition.
+        transition: String,
+        /// Its switch now.
+        enabled: bool,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// `set_param` took effect.
+    ParamChanged {
+        /// The parameter's name.
+        #[serde(default)]
+        param: String,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// The marking was replaced wholesale: refetch.
+    Reloaded {
+        /// The generation now.
+        #[serde(default)]
+        generation: u64,
+        /// `"load"`, `"reset"` or `"resync"`.
+        #[serde(default)]
+        reason: String,
+        /// The version now.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// The fireable set, when it changed.
+    Fireable {
+        /// Names.
+        #[serde(default)]
+        transitions: Vec<String>,
+        /// The version now.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// A `"24/7"` net found nothing fireable.
+    Idle {
+        /// When the spell began.
+        #[serde(default)]
+        idle_since: Option<String>,
+        /// The version now.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// The net stopped running on its own.
+    ExecutionStopped {
+        /// Why.
+        #[serde(default)]
+        reason: String,
+        /// `"panic"` or `"error"`, for a failure.
+        #[serde(default)]
+        error_type: Option<String>,
+        /// The failure's text.
+        #[serde(default)]
+        message: Option<String>,
+        /// The version now.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// Periodic while loaded.
+    Heartbeat {
+        /// When the running body started.
+        #[serde(default)]
+        step_started_at: Option<String>,
+        /// The transition whose body is running.
+        #[serde(default)]
+        executing_transition: Option<String>,
+        /// The version now.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// Progress of a `load`.
+    LoadProgress {
+        /// The stage.
+        #[serde(default)]
+        step: Option<String>,
+        /// Free text.
+        #[serde(default)]
+        message: Option<String>,
+        /// The version now.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+}
+
+impl Notification {
+    /// Every method this version reads; any other is skipped.
+    pub(crate) const METHODS: [&'static str; 15] = [
+        "fired",
+        "launched",
+        "distributed",
+        "failed",
+        "added",
+        "removed",
+        "mutated",
+        "toggled",
+        "param_changed",
+        "reloaded",
+        "fireable",
+        "idle",
+        "execution_stopped",
+        "heartbeat",
+        "load_progress",
+    ];
+
+    /// The version a state notification moves the marking to, or `None`
+    /// for one that does not move it (protocol §7.2).
+    pub(crate) fn state_version(&self) -> Option<u64> {
+        match self {
+            Notification::Fired {
+                marking_version, ..
+            }
+            | Notification::Launched {
+                marking_version, ..
+            }
+            | Notification::Distributed {
+                marking_version, ..
+            }
+            | Notification::Failed {
+                marking_version, ..
+            }
+            | Notification::Added {
+                marking_version, ..
+            }
+            | Notification::Removed {
+                marking_version, ..
+            }
+            | Notification::Mutated {
+                marking_version, ..
+            }
+            | Notification::Toggled {
+                marking_version, ..
+            }
+            | Notification::ParamChanged {
+                marking_version, ..
+            } => Some(*marking_version),
+            _ => None,
+        }
+    }
+
+    /// Whether the net process said it is running.
+    pub(crate) fn running(&self) -> bool {
+        match self {
+            Notification::Fired { running, .. }
+            | Notification::Launched { running, .. }
+            | Notification::Distributed { running, .. }
+            | Notification::Failed { running, .. }
+            | Notification::Added { running, .. }
+            | Notification::Removed { running, .. }
+            | Notification::Mutated { running, .. }
+            | Notification::Toggled { running, .. }
+            | Notification::ParamChanged { running, .. }
+            | Notification::Reloaded { running, .. }
+            | Notification::Fireable { running, .. }
+            | Notification::Idle { running, .. }
+            | Notification::ExecutionStopped { running, .. }
+            | Notification::Heartbeat { running, .. }
+            | Notification::LoadProgress { running, .. } => *running,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn notification(line: &str) -> Notification {
+        match parse_line(line) {
+            Some(Line::Notification(n)) => n,
+            other => panic!("not a notification: {other:?}"),
+        }
+    }
+
+    fn result(line: &str) -> Value {
+        match parse_line(line) {
+            Some(Line::Response {
+                outcome: Ok(value), ..
+            }) => value,
+            other => panic!("not a result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_python_fired_with_four_element_produced_entries_is_read() {
+        let n = notification(
+            r##"{"method":"fired","params":{"transition":"Sort",
+                "consumed":[["Receiving","1"]],
+                "produced":[["Sorting","9","Parcel(id=1)","#d94f4f"],["Sorting","10","Parcel(id=2)"]],
+                "duration_ms":3.5,"marking_version":7,"running":false}}"##,
+        );
+        let Notification::Fired {
+            transition,
+            consumed,
+            produced,
+            duration_ms,
+            marking_version,
+            ..
+        } = n
+        else {
+            panic!("not fired");
+        };
+        assert_eq!(transition, "Sort");
+        assert_eq!(
+            consumed,
+            [Consumed {
+                place: "Receiving".into(),
+                id: "1".into()
+            }]
+        );
+        assert_eq!(produced[0].color.as_deref(), Some("#d94f4f"));
+        assert_eq!(produced[0].label, "Parcel(id=1)");
+        assert_eq!(produced[1].color, None);
+        assert_eq!((duration_ms, marking_version), (Some(3.5), 7));
+    }
+
+    #[test]
+    fn a_short_produced_entry_is_refused() {
+        let line = r#"{"method":"fired","params":{"transition":"Sort","produced":[["Sorting","9"]],"marking_version":1}}"#;
+        assert_eq!(parse_line(line), None);
+    }
+
+    #[test]
+    fn a_python_state_with_a_free_detail_hints_and_colours_is_read() {
+        let value = result(
+            r##"{"id":"3","result":{"protocol_version":1,"runtime":"python","net":"n",
+                "generation":1,"marking_version":0,"running":false,"extra":{"a":1},
+                "topology":{"places":[{"name":"A","type_name":"Parcel","serializable":true,"shiny":true}],
+                  "transitions":[{"name":"T","detail":{"function_name":"t","signature":"(p: Parcel) -> Parcel","docstring":null}}],
+                  "edges":[{"place":"A","transition":"T","direction":"in","kind":"take"}],
+                  "hints":{"positions":{"A":{"x":0,"y":0}}}},
+                "transitions":{"T":{"enabled":true,"fireable":true,"in_flight":false}},
+                "marking":{"places":{"A":{"count":1,"tokens":[{"id":"1","label":"P","color":"#00ff00"}]}}},
+                "progress":{"step_count":0,"last_fired":null,"fired_counts":{},"last_progress_at":null}}}"##,
+        );
+        let state: State = decode("get_state", value).expect("the state reads");
+        assert_eq!(state.runtime, "python");
+        assert_eq!(
+            state.topology.places[0].type_name.as_deref(),
+            Some("Parcel")
+        );
+        let detail = state.topology.transitions[0]
+            .detail
+            .as_ref()
+            .expect("a detail");
+        assert_eq!(detail["function_name"], json!("t"));
+        let token = &state.marking.places["A"].tokens[0];
+        assert_eq!(token.color.as_deref(), Some("#00ff00"));
+        assert_eq!(state.transitions["T"].priority, None);
+    }
+
+    #[test]
+    fn a_rust_detail_is_read_as_a_free_value() {
+        let value = json!({"name": "Sort", "detail": {"params": ["u32"], "detachable": true}});
+        let transition: Transition = serde_json::from_value(value).expect("it reads");
+        let detail = transition.detail.expect("a detail");
+        assert_eq!(detail["detachable"], json!(true));
+        assert_eq!(detail["params"], json!(["u32"]));
+    }
+
+    #[test]
+    fn an_unknown_notification_is_skipped() {
+        assert_eq!(
+            parse_line(r#"{"method":"teleported","params":{"marking_version":3}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_object_is_skipped() {
+        assert_eq!(parse_line("[1, 2]"), None);
+        assert_eq!(parse_line("not json at all"), None);
+        assert_eq!(parse_line(r#"{"neither": true}"#), None);
+    }
+
+    #[test]
+    fn an_error_response_keeps_its_code_and_message() {
+        let line = r#"{"id":"2","error":{"message":"no such net","code":"unknown_net"}}"#;
+        let Some(Line::Response {
+            id,
+            outcome: Err(error),
+        }) = parse_line(line)
+        else {
+            panic!("not an error");
+        };
+        assert_eq!(id, "2");
+        assert_eq!(error.to_string(), "unknown_net: no such net");
+    }
+}

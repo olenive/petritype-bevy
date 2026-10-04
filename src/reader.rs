@@ -1,13 +1,14 @@
 //! How every system reads the net: [`NetReader`], the [`NetView`] it hands
 //! out, and [`NetEvents`], the one write the mirror needs.
 //!
-//! The net a view shows is its *source*. Today the only source is a net in
-//! process, inserted as [`NetRes`]; a net in another process, reached
-//! through the shared protocol, is designed in `DESIGN.md` and comes next.
+//! The net a view shows is its *source*: a net in process, inserted as
+//! [`NetRes`], or a net in another process reached through the shared
+//! protocol, inserted as [`RemoteNet`]. Exactly one of them must be present.
 //! Systems ask their questions of a [`NetView`] and never of the source
 //! itself, so they do not care which one is present. Anything only a net in
 //! process can answer (a typed token, its JSON, the tie-break) goes through
-//! [`NetView::local`], and is shown only when that answers.
+//! [`NetView::local`], and is shown only when that answers; what only a
+//! remote net can say goes through [`NetView::remote`].
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -16,10 +17,15 @@ use petritype::{
 };
 
 use crate::mirror::NetRes;
+use crate::remote::RemoteNet;
 
 /// What a system that needs the net but finds no source says.
-const NO_SOURCE: &str =
-    "petritype-bevy has no net to show: insert a NetRes resource before the app runs";
+const NO_SOURCE: &str = "petritype-bevy has no net to show: insert a NetRes or a RemoteNet \
+     resource before the app runs";
+
+/// What a system that finds both sources says.
+const BOTH_SOURCES: &str = "petritype-bevy has two nets to show: insert a NetRes or a RemoteNet \
+     resource, not both";
 
 /// Which net a set of ids belongs to.
 ///
@@ -95,6 +101,8 @@ pub struct TransitionSummary {
 enum Source<'a> {
     /// A net in process.
     Local(&'a Net),
+    /// A net in another process, through its mirror.
+    Remote(&'a RemoteNet),
 }
 
 /// A borrowed, read-only view of whichever source is present.
@@ -114,6 +122,13 @@ impl<'a> NetView<'a> {
         }
     }
 
+    /// A view of a net in another process.
+    pub(crate) fn of_remote(remote: &'a RemoteNet) -> Self {
+        Self {
+            source: Source::Remote(remote),
+        }
+    }
+
     /// Which net the ids this view hands out belong to.
     pub fn epoch(&self) -> Epoch {
         match self.source {
@@ -121,14 +136,34 @@ impl<'a> NetView<'a> {
                 net: net.id(),
                 topology: net.topology_counter(),
             },
+            Source::Remote(remote) => Epoch::Remote {
+                generation: remote.mirror().generation,
+                sync: remote.sync(),
+            },
         }
     }
 
     /// A number that moves whenever the marking or a switch does: the
-    /// net's `state_counter` for a net in process.
+    /// net's `state_counter` for a net in process, the protocol's
+    /// `marking_version` for a remote one.
     pub fn version(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.state_counter(),
+            Source::Remote(remote) => remote.mirror().marking_version,
+        }
+    }
+
+    /// A number that moves whenever the fireable set may have: the version
+    /// for a net in process, which recomputes the set from its guards, and
+    /// the version together with the `fireable` notifications for a remote
+    /// one, which is told the set.
+    pub(crate) fn fireable_key(&self) -> (u64, u64) {
+        match self.source {
+            Source::Local(net) => (net.state_counter(), 0),
+            Source::Remote(remote) => (
+                remote.mirror().marking_version,
+                remote.mirror().fireable_stamp,
+            ),
         }
     }
 
@@ -136,6 +171,7 @@ impl<'a> NetView<'a> {
     pub fn fired_count(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.fired_count(),
+            Source::Remote(remote) => remote.mirror().progress.step_count,
         }
     }
 
@@ -143,6 +179,7 @@ impl<'a> NetView<'a> {
     pub fn in_flight_count(&self) -> usize {
         match self.source {
             Source::Local(net) => net.in_flight().len(),
+            Source::Remote(remote) => remote.mirror().in_flight_count(),
         }
     }
 
@@ -153,6 +190,7 @@ impl<'a> NetView<'a> {
                 .places()
                 .map(|(id, info)| place_summary(id, info))
                 .collect(),
+            Source::Remote(remote) => remote.mirror().place_summaries(),
         }
     }
 
@@ -163,6 +201,7 @@ impl<'a> NetView<'a> {
                 .places()
                 .find(|(p, _)| *p == id)
                 .map(|(id, info)| place_summary(id, info)),
+            Source::Remote(remote) => remote.mirror().place_summary(id),
         }
     }
 
@@ -173,6 +212,7 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .map(|(id, info)| transition_summary(id, info))
                 .collect(),
+            Source::Remote(remote) => remote.mirror().transition_summaries(),
         }
     }
 
@@ -183,14 +223,17 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .find(|(t, _)| *t == id)
                 .map(|(id, info)| transition_summary(id, info)),
+            Source::Remote(remote) => remote.mirror().transition_summary(id),
         }
     }
 
-    /// Every edge, transition by transition in declaration order, each
-    /// one's inputs and then its outputs.
+    /// Every edge: for a net in process, transition by transition in
+    /// declaration order, each one's inputs and then its outputs; for a
+    /// remote net, in the order the state listed them.
     pub fn edges(&self) -> Vec<EdgeInfo> {
         match self.source {
             Source::Local(net) => net.edges().collect(),
+            Source::Remote(remote) => remote.mirror().edges.clone(),
         }
     }
 
@@ -198,13 +241,17 @@ impl<'a> NetView<'a> {
     pub fn count(&self, place: PlaceId) -> usize {
         match self.source {
             Source::Local(net) => net.count(place),
+            Source::Remote(remote) => remote.mirror().place(place).map_or(0, |p| p.count),
         }
     }
 
-    /// The tokens in `place`, oldest first.
+    /// The tokens in `place`, oldest first. For a remote net, the ones the
+    /// mirror knows: a place holding more than the state listed knows only
+    /// its oldest, and [`count`](NetView::count) says how many there are.
     pub fn tokens(&self, place: PlaceId) -> Vec<TokenId> {
         match self.source {
             Source::Local(net) => net.tokens(place).map(|(token, _)| token).collect(),
+            Source::Remote(remote) => remote.mirror().tokens_of(place),
         }
     }
 
@@ -212,6 +259,7 @@ impl<'a> NetView<'a> {
     pub fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
         match self.source {
             Source::Local(net) => net.label(place, token),
+            Source::Remote(remote) => remote.mirror().label(place, token),
         }
     }
 
@@ -219,6 +267,10 @@ impl<'a> NetView<'a> {
     pub fn is_enabled(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_enabled(transition),
+            Source::Remote(remote) => remote
+                .mirror()
+                .transition(transition)
+                .is_some_and(|t| t.enabled),
         }
     }
 
@@ -226,13 +278,18 @@ impl<'a> NetView<'a> {
     pub fn is_in_flight(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_in_flight(transition),
+            Source::Remote(remote) => remote
+                .mirror()
+                .transition(transition)
+                .is_some_and(|t| t.in_flight),
         }
     }
 
-    /// The transitions that could fire right now.
+    /// The transitions that could fire right now, in declaration order.
     pub fn fireable(&self) -> Vec<TransitionId> {
         match self.source {
             Source::Local(net) => net.fireable(),
+            Source::Remote(remote) => remote.mirror().fireable(),
         }
     }
 
@@ -244,14 +301,20 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .any(|(t, _)| t == transition)
                 .then(|| net.priority_of(transition)),
+            Source::Remote(remote) => remote
+                .mirror()
+                .transition(transition)
+                .and_then(|t| t.priority),
         }
     }
 
     /// Whether Reset may rebuild the net: for a net in process, whether it
-    /// was declared resettable.
+    /// was declared resettable; for a remote net, whether the connection is
+    /// live, because the net process rebuilds from its own factory.
     pub fn is_resettable(&self) -> bool {
         match self.source {
             Source::Local(net) => net.is_resettable(),
+            Source::Remote(remote) => remote.is_live(),
         }
     }
 
@@ -260,7 +323,41 @@ impl<'a> NetView<'a> {
     pub fn local(&self) -> Option<&'a Net> {
         match self.source {
             Source::Local(net) => Some(net),
+            Source::Remote(_) => None,
         }
+    }
+
+    /// The remote net, if the source is one. What only a remote net can
+    /// say (its runtime, its phase, the last heartbeat) goes through here.
+    pub fn remote(&self) -> Option<&'a RemoteNet> {
+        match self.source {
+            Source::Local(_) => None,
+            Source::Remote(remote) => Some(remote),
+        }
+    }
+}
+
+/// A view of whichever source is present.
+///
+/// # Panics
+///
+/// If neither or both are.
+fn pick<'a>(local: Option<&'a NetRes>, remote: Option<&'a RemoteNet>) -> NetView<'a> {
+    match (local, remote) {
+        (Some(local), None) => NetView::of_local(&local.0),
+        (None, Some(remote)) => NetView::of_remote(remote),
+        (None, None) => panic!("{NO_SOURCE}"),
+        (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
+    }
+}
+
+/// Checks at startup that exactly one source is present, so that a missing
+/// or doubled resource is reported plainly before anything else runs.
+pub(crate) fn check_source(local: Option<Res<NetRes>>, remote: Option<Res<RemoteNet>>) {
+    match (local.is_some(), remote.is_some()) {
+        (false, false) => panic!("{NO_SOURCE}"),
+        (true, true) => panic!("{BOTH_SOURCES}"),
+        _ => {}
     }
 }
 
@@ -301,6 +398,7 @@ fn transition_summary(id: TransitionId, info: TransitionInfo<'_>) -> TransitionS
 #[derive(SystemParam, Debug)]
 pub struct NetReader<'w> {
     local: Option<Res<'w, NetRes>>,
+    remote: Option<Res<'w, RemoteNet>>,
 }
 
 impl NetReader<'_> {
@@ -308,10 +406,10 @@ impl NetReader<'_> {
     ///
     /// # Panics
     ///
-    /// If there is no source: no [`NetRes`] has been inserted.
+    /// If there is no source, or two: neither or both of [`NetRes`] and
+    /// [`RemoteNet`] have been inserted.
     pub fn view(&self) -> NetView<'_> {
-        let net = self.local.as_ref().expect(NO_SOURCE);
-        NetView::of_local(&net.0)
+        pick(self.local.as_deref(), self.remote.as_deref())
     }
 }
 
@@ -325,27 +423,32 @@ impl NetReader<'_> {
 #[derive(SystemParam, Debug)]
 pub struct NetEvents<'w> {
     local: Option<ResMut<'w, NetRes>>,
+    remote: Option<ResMut<'w, RemoteNet>>,
 }
 
 impl NetEvents<'_> {
     /// Every event the source has logged since the last drain, oldest
-    /// first.
+    /// first: the net's own log for a net in process, the events the
+    /// mirror translated from notifications for a remote one.
     ///
     /// # Panics
     ///
-    /// If there is no source: no [`NetRes`] has been inserted.
+    /// If there is no source, or two.
     pub fn drain(&mut self) -> Vec<Event> {
-        let net = self.local.as_mut().expect(NO_SOURCE);
-        net.0.drain_events().collect()
+        match (self.local.as_mut(), self.remote.as_mut()) {
+            (Some(local), None) => local.0.drain_events().collect(),
+            (None, Some(remote)) => remote.drain_events(),
+            (None, None) => panic!("{NO_SOURCE}"),
+            (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
+        }
     }
 
     /// A view of the source.
     ///
     /// # Panics
     ///
-    /// If there is no source: no [`NetRes`] has been inserted.
+    /// If there is no source, or two.
     pub fn view(&self) -> NetView<'_> {
-        let net = self.local.as_ref().expect(NO_SOURCE);
-        NetView::of_local(&net.0)
+        pick(self.local.as_deref(), self.remote.as_deref())
     }
 }

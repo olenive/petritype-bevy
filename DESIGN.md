@@ -2,7 +2,8 @@
 
 Status: **design, 2026-10-03, revised the same day against protocol version
 1 as built. Slice 1 of §9 (the `NetReader` over the local source) landed
-the same day; slices 2 to 5 are not yet implemented.** This document
+the same day and slice 2 (the remote mirror) on 2026-10-04; slices 3 to 5
+are not yet implemented.** This document
 covers one change: letting the visualiser show a net it does not own. The first cut of the crate is
 described in `../petritype-rs/DESIGN.md` §15, the interop decisions in §19
 of the same file, and the protocol itself in
@@ -45,7 +46,7 @@ files: `mirror.rs`, `run.rs`, `render.rs`, `inspector.rs`, `selection.rs`,
 
 | question | local | remote |
 |---|---|---|
-| `epoch()`: which net these ids belong to | `(Net::id, topology_counter)` | `(generation, sync)`, where `sync` counts whole-state refetches (§4.2) |
+| `epoch()`: which net these ids belong to | `(Net::id, topology_counter)` | `(generation, sync)`, where `sync` counts whole-state fetches within the generation, from 1 (§4.2) |
 | `version()` | `state_counter` | `marking_version` |
 | `places()`, `transitions()`, `edges()`, `count`, `tokens`, `label` | the read API | the mirror |
 | `is_enabled`, `is_in_flight`, `fireable()`, `priority_of` | the read API | `transitions[name]` and the `fireable` notification |
@@ -138,6 +139,7 @@ inserted and the connection proceeds frame by frame through a `Phase`:
 Describing  --describe answered, version 1-->  Loading
 Loading     --load answered-->                Syncing   (get_state sent)
 Syncing     --get_state answered-->           Live
+Live        --reloaded, or a gap-->           Syncing   (get_state sent)
 any         --error, EOF, wrong version-->    Closed(reason)
 ```
 
@@ -163,11 +165,18 @@ What the net process last said, kept equal to it by applying notifications:
   tokens oldest first (a prefix, §4.3);
 - per token: its place, `label`, `color?`;
 - per transition: `enabled`, `in_flight`, `priority?`, `detail` rows; and
-  the fireable set;
+  the fireable set, with a counter moved by each `fireable` notification,
+  because that notification leaves `marking_version` alone and the view's
+  fireable cache would otherwise not notice it;
+- the tokens a `launched` took, by transition, so that a `failed
+  {restored: true}` can put them back at the front with their labels;
 - `edges` as `EdgeInfo` (an input `kind` this version does not know draws
   as `Take`, the plain edge the protocol asks for);
-- `generation`, `marking_version`, `running`, `progress`, `runtime`,
-  `runtime_version`, the loaded net's name, the last `heartbeat`;
+- `generation`, `marking_version`, `running`, `progress` (its
+  `step_count` and `fired_counts` counted on from each `fired` and
+  `distributed`, since no notification carries them), `runtime`, the loaded
+  net's name, the last `heartbeat` (`runtime_version` comes from `describe`
+  and is kept beside the mirror);
 - the queue of `petritype::Event` values the view has not drained yet,
   which is what `NetReader` hands `mirror_events` in place of
   `net.drain_events()`;
@@ -202,10 +211,14 @@ request's response (protocol §3), from one thread. Two rules follow:
 
 ### 4.2 Resync
 
-A `reloaded` notification, a version gap, a `stream_gap` from a relay, or
-a `get_state` response whose `generation` differs from the mirror's each
-send a fresh `get_state`; only the response to the most recent one counts,
-earlier ones are discarded. The response **replaces the mirror wholesale and
+A `reloaded` notification, a version gap, or a `stream_gap` from a relay
+each send a fresh `get_state`, and the phase goes back to `Syncing` until it
+is answered; only the response to the most recent one counts, earlier ones
+are discarded. (An earlier draft also refetched when a response's
+`generation` differed from the mirror's; on a pipe that cannot happen
+without a `reloaded` following, which refetches anyway, so it is not done.)
+A state, a version or a name the mirror cannot read applies nothing and is
+a gap too. The response **replaces the mirror wholesale and
 bumps the epoch**, so `build_view` rebuilds the view from scratch and every
 token snaps into its slot. Diffing the old marking against the new one to
 keep tokens animating across a gap is possible and not done: gaps are rare
@@ -224,9 +237,12 @@ the place's token list with the page, emitting `Removed` and `Added` for
 the difference so the view adjusts without a rebuild. The response's
 `marking_version` is at least the version at the time of the request and
 every line read before it is reflected in it, by the same argument as
-§4.1, so the page is simply installed. Until the response, notifications
-naming that place are applied to what the mirror knows and the count is
-taken from the page.
+§4.1, so the page is simply installed (a label that moved also emits
+`Mutated`). Until the response, notifications naming that place are applied
+to what the mirror knows, the count moving with each one, and the count is
+then taken from the page. One page is asked per place at a time, and a page
+that arrives while a `get_state` is outstanding is dropped, since the state
+will cover it.
 
 ### 4.4 Both firing shapes
 
@@ -366,6 +382,14 @@ Slices, each with tests, each approved before it starts:
    transport and over the in-process `Owner`: connect, build, both firing
    shapes, failed, added, removed, mutated, toggled, the version gap, the
    reload, the capped place, a wrong protocol version, a failed load.
+   Done 2026-10-04. Settled on the way: the startup check is a `Startup`
+   system, `check_source`, ahead of the first pump and `build_view`; the
+   `load` answer sends `get_state` only if the `reloaded` before it has not
+   already; an error answering `get_state` closes the connection, since
+   nothing can be mirrored without it; and `RemoteNet::request` sends any
+   request by hand, reading the answers to `get_state`,
+   `get_place_tokens` and `get_token` as the mirror's own, which is how the
+   tests drive `step`, `reset` and `inject` before slice 3.
 3. **Driving.** Step, Repeat Step, Activate and Reset over the protocol
    (§5), `StepPhase::Requested`, the `Tween` delay, `get_token` and the
    inspector and status line rows of §6. Headless tests for each mode's

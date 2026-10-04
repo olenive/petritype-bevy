@@ -12,7 +12,8 @@ use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
 
 use crate::layout::{Layout, LayoutNode};
-use crate::reader::{Epoch, NetEvents, NetReader, NetView};
+use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
+use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
 use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, Stepper};
 use crate::selection;
@@ -86,8 +87,9 @@ pub struct PetritypeEvent(
 /// order themselves against them.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MirrorSystems {
-    /// Rebuild the net if a [`ResetNet`] asks, then spawn the view entities
-    /// and lay them out, if the net is not the one the view was built from.
+    /// Exchange lines with a remote net, rebuild a net in process if a
+    /// [`ResetNet`] asks, then spawn the view entities and lay them out, if
+    /// the net is not the one the view was built from.
     Build,
     /// Distribute finished bodies, then launch whatever the [`RunMode`]
     /// says.
@@ -123,11 +125,20 @@ impl Plugin for MirrorPlugin {
             .init_resource::<DirtyPlaces>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
-            .add_systems(Startup, build_view)
+            .add_systems(
+                Startup,
+                (
+                    reader::check_source,
+                    remote::pump.run_if(resource_exists::<RemoteNet>),
+                    build_view,
+                )
+                    .chain(),
+            )
             .add_systems(
                 Update,
                 (
                     (
+                        remote::pump.run_if(resource_exists::<RemoteNet>),
                         reset::reset_net.run_if(resource_exists::<NetRes>),
                         build_view,
                     )
@@ -660,10 +671,11 @@ fn tick_place_flash(
 
 /// The fireable transitions, recomputed only when the net's state has moved:
 /// fireability runs the guards, and the version moves on every event that
-/// could change their answer.
+/// could change their answer. A remote net's set moves with its `fireable`
+/// notifications as well.
 #[derive(Debug, Default)]
 struct FireableCache {
-    key: Option<(Epoch, u64)>,
+    key: Option<(Epoch, (u64, u64))>,
     fireable: HashSet<TransitionId>,
 }
 
@@ -679,8 +691,9 @@ fn derive_transition_states(
 ) {
     let net = net.view();
     // The epoch too: after a reset, a fresh net starts its counters at zero
-    // again.
-    let key = (net.epoch(), net.version());
+    // again. A remote net is told its fireable set apart from the version,
+    // so its key carries both.
+    let key = (net.epoch(), net.fireable_key());
     if cache.key != Some(key) {
         cache.fireable = net.fireable().into_iter().collect();
         cache.key = Some(key);
