@@ -2,9 +2,10 @@
 //! process and its handshake, the Python-shaped lines, and the Rust
 //! runner's state machine in process behind the transport trait.
 //!
-//! Each test binary uses a part of it, so the rest is dead code there.
+//! Each test binary uses a part of it, so the rest is dead code, and some
+//! of the re-exports unused, there.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 pub use std::collections::{HashSet, VecDeque};
 pub use std::sync::{Arc, Mutex};

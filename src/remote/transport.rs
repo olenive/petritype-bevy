@@ -1,9 +1,15 @@
 //! How lines reach a net process and come back: the [`Transport`] trait,
-//! and [`ScriptedTransport`], the one a test drives by hand.
+//! [`ChildTransport`], a net process on pipes, and [`ScriptedTransport`],
+//! the one a test drives by hand.
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -12,8 +18,8 @@ use serde_json::Value;
 /// [`RemoteNet`](crate::RemoteNet) owns one and calls it once per frame from
 /// a system, so nothing here may block: [`receive`](Transport::receive)
 /// hands back whatever has arrived and returns at once. A child process on
-/// pipes is one implementation (the next slice); [`ScriptedTransport`] is
-/// another, for tests.
+/// pipes is one implementation ([`ChildTransport`]); [`ScriptedTransport`]
+/// is another, for tests.
 pub trait Transport: Send + Sync + 'static {
     /// Writes one request line. The line comes without a trailing newline;
     /// the transport adds it.
@@ -53,6 +59,213 @@ impl fmt::Display for TransportError {
 }
 
 impl std::error::Error for TransportError {}
+
+/// How long dropping a [`ChildTransport`] waits for the net process to exit
+/// on its own before killing it.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How often that wait looks.
+const EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// A net process on pipes: requests go to its stdin, its stdout is read
+/// line by line as the protocol's lines, and its stderr is kept for the
+/// log (protocol §3).
+///
+/// [`spawn`](ChildTransport::spawn) starts the process and one thread per
+/// output pipe, each reading lines as they come (with no cap on a line's
+/// length) into a channel, so [`receive`](Transport::receive) and
+/// [`stderr`](Transport::stderr) only drain what has arrived and never
+/// block. Once stdout has ended and every line written before the end has
+/// been handed over, `receive` fails, saying how the process exited if it
+/// has.
+///
+/// Dropping it closes the process's stdin, which is how the protocol tells
+/// a net process to exit, waits up to two seconds for it to do so, and
+/// kills it if it has not. [`RemoteNet::spawn`](crate::RemoteNet::spawn)
+/// makes one and connects to it:
+///
+/// ```no_run
+/// use std::process::Command;
+/// use petritype_bevy::RemoteNet;
+///
+/// let command = Command::new("../petritype-rs/target/debug/examples/parcel_runner");
+/// let remote = RemoteNet::spawn(command, Some("parcel-distribution"), serde_json::json!({}))
+///     .expect("the runner starts");
+/// # drop(remote);
+/// ```
+pub struct ChildTransport {
+    child: Child,
+    /// `None` once dropped, which is the end of file the process exits on.
+    stdin: Option<ChildStdin>,
+    /// A `Mutex` only because a `Receiver` is not `Sync`.
+    stdout: Mutex<Receiver<String>>,
+    /// The same, for stderr.
+    stderr: Mutex<Receiver<String>>,
+    /// Set by the first failure to write; every later `send` repeats it.
+    send_error: Option<TransportError>,
+    /// Set once stdout has ended and every line has been handed over;
+    /// every later `receive` repeats it.
+    receive_error: Option<TransportError>,
+}
+
+impl ChildTransport {
+    /// Spawns `command` with stdin, stdout and stderr piped and reads its
+    /// output on threads.
+    ///
+    /// # Errors
+    ///
+    /// When the process cannot be started (no such program, no permission)
+    /// or a reading thread cannot be.
+    pub fn spawn(mut command: Command) -> io::Result<ChildTransport> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        match Self::read_output(&mut child) {
+            Ok((stdout, stderr)) => Ok(ChildTransport {
+                stdin: child.stdin.take(),
+                child,
+                stdout: Mutex::new(stdout),
+                stderr: Mutex::new(stderr),
+                send_error: None,
+                receive_error: None,
+            }),
+            Err(error) => {
+                // Nothing will ever read it: stop it rather than leave it.
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
+    /// Starts a thread per output pipe of `child`, and returns the channels
+    /// they read into.
+    fn read_output(child: &mut Child) -> io::Result<(Receiver<String>, Receiver<String>)> {
+        let missing = |pipe: &str| io::Error::other(format!("the net process has no {pipe} pipe"));
+        let stdout = child.stdout.take().ok_or_else(|| missing("stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| missing("stderr"))?;
+        Ok((
+            read_lines("petritype net stdout", stdout)?,
+            read_lines("petritype net stderr", stderr)?,
+        ))
+    }
+
+    /// Why stdout ended, as far as can be told without waiting.
+    fn ended(&mut self) -> TransportError {
+        match self.child.try_wait() {
+            Ok(Some(status)) => TransportError(format!("the net process exited with {status}")),
+            _ => TransportError("the net process closed its output".into()),
+        }
+    }
+}
+
+/// Starts a thread reading `pipe` line by line into a channel, without the
+/// line endings and without empty lines. It ends, closing the channel, when
+/// the pipe reaches end of file or fails. Bytes that are not UTF-8 are
+/// replaced rather than ending the pipe: a net process's stderr is free text.
+fn read_lines(name: &str, pipe: impl Read + Send + 'static) -> io::Result<Receiver<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().name(name.into()).spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            while buffer.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                buffer.pop();
+            }
+            if buffer.is_empty() {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buffer).into_owned();
+            if tx.send(line).is_err() {
+                // The transport is gone; nobody is listening.
+                break;
+            }
+        }
+    })?;
+    Ok(rx)
+}
+
+/// Every line in `channel` now, and whether its thread has finished.
+fn drain(channel: &mut Mutex<Receiver<String>>) -> (Vec<String>, bool) {
+    let channel = channel.get_mut().unwrap_or_else(PoisonError::into_inner);
+    let mut lines = Vec::new();
+    loop {
+        match channel.try_recv() {
+            Ok(line) => lines.push(line),
+            Err(TryRecvError::Empty) => return (lines, false),
+            Err(TryRecvError::Disconnected) => return (lines, true),
+        }
+    }
+}
+
+impl Transport for ChildTransport {
+    fn send(&mut self, line: &str) -> Result<(), TransportError> {
+        if let Some(error) = &self.send_error {
+            return Err(error.clone());
+        }
+        let written = match self.stdin.as_mut() {
+            Some(stdin) => stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .and_then(|()| stdin.flush()),
+            None => Err(io::Error::other("its stdin is closed")),
+        };
+        written.map_err(|error| {
+            let error = TransportError(format!("could not write to the net process: {error}"));
+            self.send_error = Some(error.clone());
+            error
+        })
+    }
+
+    fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+        if let Some(error) = &self.receive_error {
+            return Err(error.clone());
+        }
+        let (lines, ended) = drain(&mut self.stdout);
+        if ended && lines.is_empty() {
+            // Every line written before the end has been handed over.
+            let error = self.ended();
+            self.receive_error = Some(error.clone());
+            return Err(error);
+        }
+        Ok(lines)
+    }
+
+    fn stderr(&mut self) -> Vec<String> {
+        drain(&mut self.stderr).0
+    }
+}
+
+impl Drop for ChildTransport {
+    fn drop(&mut self) {
+        // End of file on stdin is the protocol's way to say "exit".
+        drop(self.stdin.take());
+        let deadline = Instant::now() + EXIT_GRACE;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(EXIT_POLL),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl fmt::Debug for ChildTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChildTransport")
+            .field("pid", &self.child.id())
+            .finish_non_exhaustive()
+    }
+}
 
 /// What a [`ScriptedTransport`] and its [`ScriptedHandle`] share.
 #[derive(Debug, Default)]

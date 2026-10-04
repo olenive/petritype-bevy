@@ -21,13 +21,15 @@ mod wire;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io;
+use std::process::Command;
 
 use bevy::prelude::*;
 use petritype::{PlaceId, TokenId};
 use serde_json::{Value, json};
 
 pub(crate) use mirror::Mirror;
-pub use transport::{ScriptedHandle, ScriptedTransport, Transport, TransportError};
+pub use transport::{ChildTransport, ScriptedHandle, ScriptedTransport, Transport, TransportError};
 use wire::{Line, Notification};
 
 /// The protocol version this viewer speaks.
@@ -154,7 +156,10 @@ pub(crate) enum Pending {
 /// `stop`, and Reset sends `reset`. A selected token's full value is
 /// fetched with `get_token` ([`token_value`](RemoteNet::token_value)).
 /// [`request`](RemoteNet::request) sends any other request by hand.
-/// Spawning the net process is the next slice.
+///
+/// [`spawn`](RemoteNet::spawn) starts the net process itself and connects
+/// to it over its pipes; dropping the resource closes the process's stdin,
+/// which is how the protocol tells it to exit.
 #[derive(Resource)]
 pub struct RemoteNet {
     transport: Box<dyn Transport>,
@@ -230,6 +235,30 @@ impl RemoteNet {
             fetching: HashSet::new(),
             unfetchable: HashSet::new(),
         }
+    }
+
+    /// Spawns the net process with [`ChildTransport::spawn`] and connects
+    /// to it; see [`connect`](RemoteNet::connect).
+    ///
+    /// ```no_run
+    /// use std::process::Command;
+    /// use petritype_bevy::RemoteNet;
+    ///
+    /// let mut command = Command::new("uv");
+    /// command.args(["run", "--directory", "../petritype", "python", "-m", "petritype.runner"]);
+    /// command.args(["--module", "tests.protocol_nets.parcel_distribution"]);
+    /// let remote = RemoteNet::spawn(command, Some("parcel-distribution"), serde_json::json!({}))
+    ///     .expect("the runner starts");
+    /// # drop(remote);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the process cannot be started. Anything that goes wrong once it
+    /// has started, a net it does not carry or an early exit, closes the
+    /// connection instead: [`phase`](RemoteNet::phase) says why.
+    pub fn spawn(command: Command, net: Option<&str>, params: Value) -> io::Result<Self> {
+        Ok(Self::connect(ChildTransport::spawn(command)?, net, params))
     }
 
     /// Where the connection is.

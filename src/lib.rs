@@ -54,8 +54,10 @@
 //!   `step` and the [`Stepper`] follows what the process reports, Activate
 //!   sends `start` and `stop`, and Reset sends `reset`. A selected token's
 //!   full value is fetched with `get_token` and read as a [`TokenValue`].
-//!   [`ScriptedTransport`] plays the process in a test. Spawning the
-//!   process is the next slice.
+//!   [`RemoteNet::spawn`] starts the process itself over a
+//!   [`ChildTransport`], its stdin and stdout, and keeps its stderr in
+//!   [`RemoteNet::log`]; the `remote` example spawns either runner from the
+//!   command line. [`ScriptedTransport`] plays the process in a test.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -91,7 +93,9 @@
 //! # Not here yet
 //!
 //! A way for net authors to register their own controls in the bar (a
-//! drop-down or fold-out menu of net-specific options). The view writes to
+//! drop-down or fold-out menu of net-specific options). A remote net
+//! reached over HTTP through petritype-server, the one transport still to
+//! come beside [`ChildTransport`]. The view writes to
 //! the net only through `launch` and `distribute`, and only when a
 //! [`RunMode`] or [`Stepper::request_step`] asks it to; the inspector never
 //! writes to it.
@@ -124,7 +128,8 @@ pub use layout::{Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
 pub use remote::{
-    Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport, TransportError,
+    ChildTransport, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
+    TransportError,
 };
 pub use render::RenderPlugin;
 pub use reset::{NetFactory, ResetNet};

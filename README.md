@@ -32,6 +32,9 @@ truck loads the whole platform at once, and every fourth parcel misses its
 first truck, which is the edge curving back up to Staging Area. It starts
 idle, so the seeded parcels are visible before anything moves.
 
+`cargo run --example remote` shows the same net running in another process,
+under the Python or the Rust runner ([Try it](#try-it)).
+
 ## Controls
 
 | Control | What it does |
@@ -156,11 +159,45 @@ the view is rebuilt from the fresh state. Selecting a token fetches its full
 value with `get_token`, shown in the inspector as JSON or as the runtime's
 own rendering of it.
 
+To start the net process yourself and connect to it over its stdin and
+stdout, hand `RemoteNet::spawn` the command that runs it:
+
+```rust
+.insert_resource(RemoteNet::spawn(command, Some("parcel-distribution"), json!({}))?)
+```
+
+`command` is a `std::process::Command`; an error means it could not be
+started at all, and anything that goes wrong after that (a net it does not
+carry, an early exit) closes the connection and shows why. The process's
+stderr is logged at `info` level and the last thousand lines are kept in
+`RemoteNet::log`. Dropping the `RemoteNet`, which closing the window does,
+closes the process's stdin, which is how the protocol tells it to exit; one
+that has not exited two seconds later is killed. `ChildTransport` is the
+transport underneath, for use with `connect`.
+
+### Try it
+
+The conformance net under the Python runner, then under the Rust runner's
+example binary (built first), then the Rust runner's fleet net with three
+trucks:
+
+```
+cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
+cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
+cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
+```
+
+Everything after `--` is the command; `--net` picks the net (the first one
+the process describes by default) and each `--param KEY=VALUE` is one load
+parameter, read as JSON when it is JSON (`trucks=3` is a number) and as a
+string otherwise. The same net runs under either runtime, and the viewer
+does not care which.
+
 `ScriptedTransport` records what the app sends and hands back whatever a
 test pushes through its `ScriptedHandle`, which is how `tests/remote.rs` and
 `tests/remote_drive.rs` play both runtimes; they drive the Rust runner's own
-state machine in process too. Spawning a runner with `RemoteNet::spawn`
-comes next.
+state machine in process too.
 
 ## Layout
 
@@ -200,12 +237,20 @@ Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
 frame that the set of token entities *is* the net's marking.
 `tests/inspect.rs` does the same for the selection, the firing statistics and
 the camera (with a window and a camera spawned by hand), and
-`tests/remote.rs` for a remote net.
+`tests/remote.rs` and `tests/remote_drive.rs` for a remote net.
+`tests/remote_process.rs` spawns the real runners and drives them in real
+time: the Rust runner from `PETRITYPE_RUNNER_BIN`, or from
+`../petritype-rs/target/debug/examples/parcel_runner` once that is built,
+and the Python runner from `PETRITYPE_PYTHON_RUNNER`, a whole command line
+such as `uv run --directory ../petritype python -m petritype.runner
+--module tests.protocol_nets.parcel_distribution`. A test whose runner is
+not there says what to set and passes.
 
 ## Not here yet
 
 A way for net authors to register their own controls in the bar: a
-drop-down or fold-out menu of net-specific options.
+drop-down or fold-out menu of net-specific options. A remote net reached
+over HTTP through petritype-server, the one transport still to come.
 
 ## Licence
 

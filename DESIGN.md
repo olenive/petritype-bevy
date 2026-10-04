@@ -3,8 +3,9 @@
 Status: **design, 2026-10-03, revised the same day against protocol version
 1 as built. Slice 1 of §9 (the `NetReader` over the local source) landed
 the same day, slice 2 (the remote mirror) on 2026-10-04 and slice 3
-(driving a remote net from the controls) the same day; slices 4 and 5 are
-not yet implemented.** This document
+(driving a remote net from the controls) the same day, and slice 4 (the
+child process) on 2026-10-04 too; slice 5 is not yet implemented.** This
+document
 covers one change: letting the visualiser show a net it does not own. The first cut of the crate is
 described in `../petritype-rs/DESIGN.md` §15, the interop decisions in §19
 of the same file, and the protocol itself in
@@ -113,9 +114,20 @@ pub trait Transport: Send + Sync + 'static {
 
 - **`ChildTransport`** spawns a `std::process::Command` with piped stdin,
   stdout and stderr. A thread per output pipe reads lines into a channel
-  (lines may be long, protocol §3; `BufReader::read_line` has no cap).
-  `send` writes to stdin and flushes. Dropping it closes stdin, which is
-  the protocol's end-of-file exit, waits briefly, then kills.
+  (lines may be long, protocol §3; `BufRead::read_until` has no cap), drops
+  the line ending and empty lines, replaces bytes that are not UTF-8 rather
+  than ending the pipe, and closes its channel at end of file or on a read
+  error. `send` writes the line and a newline to stdin and flushes; the
+  first failure is kept and every later `send` repeats it. `receive`
+  drains the stdout channel without blocking; once the channel is closed
+  **and** empty it fails, with `the net process exited with <status>` if
+  `try_wait` already sees the exit and `the net process closed its output`
+  otherwise, and keeps failing. So the lines written before an exit are all
+  handed over first. `stderr` drains the other channel. Dropping it closes
+  stdin, which is the protocol's end-of-file exit, polls `try_wait` for up
+  to two seconds, then kills and reaps it: a drop never blocks for longer.
+  If a reading thread cannot be started, `spawn` kills the child it has
+  just started and returns the error. As built (slice 4).
 - **`ScriptedTransport`** records what was sent and hands back whatever a
   test pushed. Public, because it is how a user tests their own app too.
 - Tests also drive the Rust runner's `Owner` in process, behind the same
@@ -383,8 +395,8 @@ has already stopped the old net; it is harmless and not worth ordering.
   `PetritypeEvent`, `FiringStats`, `Selection`.
 - `MirrorPlugin` stays headless. The remote source is tested under
   `MinimalPlugins` against `ScriptedTransport` and the in-process `Owner`,
-  so the tests need no child process; the process tests (§9, slice 4) are
-  opt-in.
+  so the tests need no child process; the process tests (§9, slice 4) run
+  only when a runner is there, and pass with a message otherwise.
 
 ## 8. What the remote state must carry, and does
 
@@ -448,7 +460,26 @@ Slices, each with tests, each approved before it starts:
    (`../petritype-rs/target/debug/examples/parcel_runner`). Process tests
    run only when `PETRITYPE_RUNNER_BIN` or `PETRITYPE_PYTHON_RUNNER` is set,
    and skip with a message otherwise. This is the first watchable
-   mix-and-match result.
+   mix-and-match result. Done 2026-10-04. Settled on the way: the Rust
+   runner's tests also run, without the variable, when
+   `../petritype-rs/target/debug/examples/parcel_runner` has been built,
+   so a plain `cargo test` in a checkout beside petritype-rs exercises a
+   real child; the Python runner stays behind `PETRITYPE_PYTHON_RUNNER`,
+   since `uv` and the Python checkout are not assumed. The process tests
+   run the app in real time (`TimeUpdateStrategy::Automatic`, five
+   milliseconds between updates, a minute's patience) and share one body
+   per test between the runners: going live, Repeat Step and Activate to
+   the end of the conformance net, Reset, and two single steps; the
+   transport itself is tested against `cat` and `sh`, which need no
+   runner. A process that exits at once usually closes the connection on
+   the first `send` (a broken pipe) rather than on `receive`; either way
+   the phase is `Closed` with the reason. Once in testing a `send` to a
+   process that had exited succeeded: the likely cause is that on macOS
+   the standard library makes a pipe close-on-exec only after making it, so
+   a child spawned at that moment by another thread inherits the other's
+   pipe ends. The process tests, which spawn in parallel, therefore assert
+   nothing that depends on a pipe closing exactly when its process exits. The example's `--param` reads a
+   value as JSON when it parses and as a string otherwise.
 5. **HTTP and server-sent events** through petritype-server (§3.4), once
    the server speaks version 1.
 
