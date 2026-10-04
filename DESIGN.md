@@ -338,6 +338,8 @@ A Python net cannot show the transition while its body runs (the whole
 firing is one notification afterwards), only the Rust runner and the local
 source can; the heartbeat's `executing_transition` is shown in the inspector
 and not used to drive the view, at thirty seconds it is too coarse.
+`python_slow_body_in_flight_shows_only_as_heartbeats` in
+`tests/remote_process.rs` pins this gap against the real Python runner.
 
 **Activate.** Both runners fire one transition at a time under `start`, so
 Activate on a remote net is sequential where the local Activate launches

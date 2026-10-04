@@ -9,6 +9,9 @@
 //! built; the Python runner only from `PETRITYPE_PYTHON_RUNNER`, a whole
 //! command line, for example
 //! `uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution`.
+//! One test runs only under the Python runner, on the `slow-body` net:
+//! its command line is `PETRITYPE_PYTHON_RUNNER` with the module after
+//! `--module` swapped for `tests.protocol_nets.slow_body`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -28,6 +31,9 @@ const NAP: Duration = Duration::from_millis(5);
 const RUST_RUNNER: &str = "../petritype-rs/target/debug/examples/parcel_runner";
 /// The net both runners carry.
 const NET: &str = "parcel-distribution";
+/// The Python module carrying the `slow-body` net, and its body's sleep.
+const SLOW_MODULE: &str = "tests.protocol_nets.slow_body";
+const SLOW_DELAY: Duration = Duration::from_secs(1);
 
 // ----- the runners -----------------------------------------------------------------
 
@@ -36,12 +42,15 @@ const NET: &str = "parcel-distribution";
 struct Runner {
     runtime: &'static str,
     argv: Vec<String>,
+    /// Extra environment for the process.
+    env: Vec<(&'static str, String)>,
 }
 
 impl Runner {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.argv[0]);
         command.args(&self.argv[1..]);
+        command.envs(self.env.iter().map(|(key, value)| (key, value)));
         command
     }
 }
@@ -62,6 +71,7 @@ fn rust_runner() -> Result<Runner, &'static str> {
     Ok(Runner {
         runtime: "rust",
         argv: vec![program],
+        env: Vec::new(),
     })
 }
 
@@ -79,7 +89,31 @@ fn python_runner() -> Result<Runner, &'static str> {
     Ok(Runner {
         runtime: "python",
         argv,
+        env: Vec::new(),
     })
+}
+
+/// The Python runner on another module: `PETRITYPE_PYTHON_RUNNER` with the
+/// value after `--module` replaced, beating every 100 ms. Panics when that
+/// command line has no `--module`.
+fn python_runner_for(module: &str) -> Result<Runner, &'static str> {
+    let mut runner = python_runner()?;
+    let at = runner
+        .argv
+        .iter()
+        .position(|arg| arg == "--module")
+        .filter(|at| at + 1 < runner.argv.len())
+        .unwrap_or_else(|| {
+            panic!(
+                "PETRITYPE_PYTHON_RUNNER has no `--module <module>` to replace with {module}: {:?}",
+                runner.argv
+            )
+        });
+    runner.argv[at + 1] = module.to_string();
+    runner
+        .env
+        .push(("PETRITYPE_RUNNER_HEARTBEAT_MS", "100".to_string()));
+    Ok(runner)
 }
 
 /// One `#[test]` per runner for each body: `rust::NAME` and `python::NAME`.
@@ -112,6 +146,17 @@ for_each_runner!(
     single_steps,
 );
 
+/// Python only: the Rust runner has no `slow-body` net, and its side of
+/// the comparison is in `tests/remote_drive.rs`.
+#[test]
+fn python_slow_body_in_flight_shows_only_as_heartbeats() {
+    run(
+        python_runner_for(SLOW_MODULE),
+        "slow_body_in_flight_shows_only_as_heartbeats",
+        slow_body_in_flight_shows_only_as_heartbeats,
+    );
+}
+
 /// Runs `body` against `runner` and says how long it took, or skips.
 fn run(runner: Result<Runner, &'static str>, name: &str, body: fn(&Runner)) {
     match runner {
@@ -128,7 +173,12 @@ fn run(runner: Result<Runner, &'static str>, name: &str, body: fn(&Runner)) {
 
 /// An app with the mirror and a freshly spawned net process, in real time.
 fn spawn(runner: &Runner) -> App {
-    let remote = RemoteNet::spawn(runner.command(), Some(NET), json!({}))
+    spawn_net(runner, NET, json!({}))
+}
+
+/// An app with the mirror and a freshly spawned process loading `net`.
+fn spawn_net(runner: &Runner, net: &str, params: Value) -> App {
+    let remote = RemoteNet::spawn(runner.command(), Some(net), params)
         .unwrap_or_else(|error| panic!("could not start {:?}: {error}", runner.argv));
     let mut app = headless(remote);
     // Real time, not the stepped frames of the other remote tests: the
@@ -297,6 +347,104 @@ fn single_steps(runner: &Runner) {
     }
     assert_eq!(read(&mut app, |view| view.fired_count()), 2);
     assert_eq!(mode(&app), RunMode::Idle);
+}
+
+/// One frame of [`slow_body_in_flight_shows_only_as_heartbeats`].
+#[derive(Debug)]
+struct Sample {
+    at: Duration,
+    phase: StepPhase,
+    in_flight: usize,
+    /// Tokens in `In` and in `Out`.
+    counts: (usize, usize),
+    /// The last heartbeat's `executing_transition`, if a heartbeat came.
+    executing: Option<Option<String>>,
+}
+
+/// Tokens in `In` and in `Out` of the `slow-body` net, found by name.
+fn in_and_out(app: &mut App) -> (usize, usize) {
+    read(app, |view| {
+        let places = view.places();
+        let count = |name: &str| {
+            places
+                .iter()
+                .find(|place| place.name == name)
+                .unwrap_or_else(|| panic!("no place {name}"))
+                .count
+        };
+        (count("In"), count("Out"))
+    })
+}
+
+/// A characterisation test of the gap, not a wish: the Python runner never
+/// sends `launched`, so while its body sleeps the viewer is told nothing
+/// but heartbeats naming `Work`. No transition is in flight, the consumed
+/// token still sits in `In`, and the stepper stays `Requested` until
+/// `fired` lands. Under the Rust runner `launched` arrives as soon as the
+/// inputs are taken, and the in-process tests in `tests/remote_drive.rs`
+/// cover that side. Rewrite this when the Python runner learns `launched`.
+fn slow_body_in_flight_shows_only_as_heartbeats(runner: &Runner) {
+    let mut app = spawn_net(
+        runner,
+        "slow-body",
+        json!({"delay_s": SLOW_DELAY.as_secs_f64()}),
+    );
+    wait_live(&mut app);
+    assert_eq!(in_and_out(&mut app), (2, 0));
+
+    let asked = Instant::now();
+    app.world_mut().resource_mut::<Stepper>().request_step();
+    let mut samples = Vec::new();
+    let landed = loop {
+        update(&mut app);
+        let at = asked.elapsed();
+        samples.push(Sample {
+            at,
+            phase: step_phase(&app),
+            in_flight: read(&mut app, |view| view.in_flight_count()),
+            counts: in_and_out(&mut app),
+            executing: remote(&app)
+                .heartbeat()
+                .map(|(_, executing)| executing.map(str::to_string)),
+        });
+        if read(&mut app, |view| view.fired_count()) == 1 {
+            break at;
+        }
+        assert!(
+            at < PATIENCE && !matches!(phase(&app), Phase::Closed(_)),
+            "no firing landed: phase {:?}; the last samples: {:?}",
+            phase(&app),
+            &samples[samples.len().saturating_sub(5)..],
+        );
+        std::thread::sleep(NAP);
+    };
+
+    let blind: Vec<&Sample> = samples
+        .iter()
+        .filter(|sample| sample.executing == Some(Some("Work".to_string())))
+        .collect();
+    let first_work = blind.first().map(|sample| sample.at);
+    eprintln!(
+        "slow-body: {} samples, {} with a heartbeat naming Work (first at {first_work:?}), landed at {landed:?}",
+        samples.len(),
+        blind.len(),
+    );
+    assert!(
+        blind.iter().any(|sample| sample.in_flight == 0
+            && sample.counts == (2, 0)
+            && sample.phase == StepPhase::Requested),
+        "no frame showed Work executing while the view still showed nothing taken: {blind:?}",
+    );
+    assert!(
+        landed >= SLOW_DELAY.mul_f64(0.8),
+        "the firing landed after {landed:?}, before the body's {SLOW_DELAY:?} were up"
+    );
+
+    wait_for(&mut app, "the stepper to be ready", |app| {
+        step_phase(app) == StepPhase::Ready
+    });
+    assert_eq!(in_and_out(&mut app), (1, 1));
+    assert_eq!(read(&mut app, |view| view.fired_count()), 1);
 }
 
 // ----- no runner needed ----------------------------------------------------------------

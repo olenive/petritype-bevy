@@ -243,7 +243,9 @@ time: the Rust runner from `PETRITYPE_RUNNER_BIN`, or from
 `../petritype-rs/target/debug/examples/parcel_runner` once that is built,
 and the Python runner from `PETRITYPE_PYTHON_RUNNER`, a whole command line
 such as `uv run --directory ../petritype python -m petritype.runner
---module tests.protocol_nets.parcel_distribution`. A test whose runner is
+--module tests.protocol_nets.parcel_distribution`. The slow-body test
+derives its module from the same variable, swapping the value after
+`--module` for `tests.protocol_nets.slow_body`. A test whose runner is
 not there says what to set and passes.
 
 ## Not here yet
