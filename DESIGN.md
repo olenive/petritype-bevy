@@ -4,7 +4,9 @@ Status: **design, 2026-10-03, revised the same day against protocol version
 1 as built. Slice 1 of §9 (the `NetReader` over the local source) landed
 the same day, slice 2 (the remote mirror) on 2026-10-04 and slice 3
 (driving a remote net from the controls) the same day, and slice 4 (the
-child process) on 2026-10-04 too; slice 5 is not yet implemented.** This
+child process) on 2026-10-04 too, with slice 4a (hiding a token while
+its tween waits, found on the first run on screen) the same day; slice 5
+is not yet implemented.** This
 document
 covers one change: letting the visualiser show a net it does not own. The first cut of the crate is
 described in `../petritype-rs/DESIGN.md` §15, the interop decisions in §19
@@ -284,7 +286,10 @@ sends out of its transition while the stepper is `Requested` or
 `Absorbing` (§5), not to a `fired` alone. A Rust body that returns at once
 has its `launched` and `distributed` (or `failed`) read in the same frame,
 the step's answer follows them on the same pipe, and without the delay its
-outputs would leave while its inputs were still arriving.
+outputs would leave while its inputs were still arriving. **Settled after
+the first run on screen (slice 4a):** a token is not drawn while its tween
+waits. Drawn, it sat on the transition's label with its inputs still on
+the way in, which read as the output appearing before the input.
 
 ## 5. Driving the net process
 

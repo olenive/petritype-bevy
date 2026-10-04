@@ -207,6 +207,13 @@ impl Tween {
         self.from.lerp(self.to, self.progress())
     }
 
+    /// Whether the move is still waiting at `from`. A token that waits is
+    /// not drawn: it would sit on its transition before the tokens it came
+    /// from had arrived.
+    pub fn is_waiting(&self) -> bool {
+        self.elapsed < self.delay
+    }
+
     /// Whether the move is over, the wait included.
     pub fn is_finished(&self) -> bool {
         self.elapsed >= self.delay + self.duration
@@ -269,5 +276,36 @@ impl ViewIndex {
     /// built yet.
     pub fn epoch(&self) -> Option<Epoch> {
         self.epoch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delayed_tween_waits_then_moves_then_finishes() {
+        let mut tween =
+            Tween::new(Vec2::ZERO, Vec2::X, Duration::from_secs(1)).delayed(Duration::from_secs(1));
+        assert!(tween.is_waiting());
+        assert!(!tween.is_finished());
+        assert_eq!(tween.position(), Vec2::ZERO);
+
+        tween.elapsed = Duration::from_millis(1500);
+        assert!(!tween.is_waiting());
+        assert!(!tween.is_finished());
+        assert_eq!(tween.position(), Vec2::X * 0.5);
+
+        tween.elapsed = Duration::from_secs(2);
+        assert!(!tween.is_waiting());
+        assert!(tween.is_finished());
+        assert_eq!(tween.position(), Vec2::X);
+    }
+
+    #[test]
+    fn a_tween_without_a_delay_never_waits() {
+        let tween = Tween::new(Vec2::ZERO, Vec2::X, Duration::from_secs(1));
+        assert!(!tween.is_waiting());
+        assert_eq!(tween.position(), Vec2::ZERO);
     }
 }

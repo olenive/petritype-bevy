@@ -21,7 +21,7 @@ use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
     Departing, EdgeView, EdgeViewKind, PlaceState, PlaceView, TokenOverflow, TokenView,
-    TransitionState, TransitionView,
+    TransitionState, TransitionView, Tween,
 };
 
 /// How long an arrowhead is.
@@ -85,7 +85,9 @@ impl Plugin for RenderPlugin {
                 restyle_places,
                 restyle_transitions,
                 recolour_materials,
-                token_visibility,
+                // After the mesh, whose `Visibility` comes with it, so a
+                // token is judged in the frame it is first drawn.
+                token_visibility.after(attach_token_visuals),
                 update_place_counts,
                 draw_edges,
             )
@@ -287,16 +289,19 @@ fn recolour_materials(
     }
 }
 
-/// Hides the tokens a full place has no room to draw.
+/// Hides the tokens a full place has no room to draw, and a token whose
+/// tween is still waiting: drawn, it would sit on its transition before
+/// the tokens it came from had arrived (DESIGN §4.4).
 #[allow(clippy::type_complexity)]
 fn token_visibility(
     mut tokens: Query<
-        (&mut Visibility, Has<TokenOverflow>),
+        (&mut Visibility, Has<TokenOverflow>, Option<&Tween>),
         Or<(With<TokenView>, With<Departing>)>,
     >,
 ) {
-    for (mut visibility, overflow) in &mut tokens {
-        let wanted = if overflow {
+    for (mut visibility, overflow, tween) in &mut tokens {
+        let hidden = overflow || tween.is_some_and(Tween::is_waiting);
+        let wanted = if hidden {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -423,5 +428,65 @@ fn draw_edges(
                 .arrow_2d(last, end, colour)
                 .with_tip_length(TIP_LENGTH);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::ecs::system::RunSystemOnce;
+    use petritype::{PlaceId, TokenId};
+
+    use super::*;
+
+    fn token(world: &mut World, tween: Option<Tween>, overflow: bool) -> Entity {
+        let mut entity = world.spawn((
+            TokenView {
+                id: TokenId::new(0),
+                place: PlaceId::new(0),
+                label: String::new(),
+            },
+            Visibility::Inherited,
+        ));
+        if let Some(tween) = tween {
+            entity.insert(tween);
+        }
+        if overflow {
+            entity.insert(TokenOverflow);
+        }
+        entity.id()
+    }
+
+    fn visibility(world: &World, entity: Entity) -> Visibility {
+        *world.get::<Visibility>(entity).unwrap()
+    }
+
+    #[test]
+    fn a_waiting_token_is_hidden_until_it_moves() {
+        let mut world = World::new();
+        let second = Duration::from_secs(1);
+        let waiting = token(
+            &mut world,
+            Some(Tween::new(Vec2::ZERO, Vec2::X, second).delayed(second)),
+            false,
+        );
+        let moving = token(
+            &mut world,
+            Some(Tween::new(Vec2::ZERO, Vec2::X, second)),
+            false,
+        );
+        let resting = token(&mut world, None, false);
+        let overflow = token(&mut world, None, true);
+
+        world.run_system_once(token_visibility).unwrap();
+        assert_eq!(visibility(&world, waiting), Visibility::Hidden);
+        assert_eq!(visibility(&world, moving), Visibility::Inherited);
+        assert_eq!(visibility(&world, resting), Visibility::Inherited);
+        assert_eq!(visibility(&world, overflow), Visibility::Hidden);
+
+        world.get_mut::<Tween>(waiting).unwrap().elapsed = second;
+        world.run_system_once(token_visibility).unwrap();
+        assert_eq!(visibility(&world, waiting), Visibility::Inherited);
     }
 }
