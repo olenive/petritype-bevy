@@ -264,8 +264,8 @@ pub struct ClusterView {
 /// The entity for one edge, between the two entities it joins.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeView {
-    /// Where the arrow starts: the place for an input edge, the transition
-    /// for an output one.
+    /// Where the arrow starts: the place (or its ghost, if the place is
+    /// ghosted) for an input edge, the transition for an output one.
     pub from: Entity,
     /// Where the arrow ends.
     pub to: Entity,
@@ -274,6 +274,10 @@ pub struct EdgeView {
     /// Whether the layout set this edge aside to break a cycle, in which
     /// case it is drawn as a curve bowing out to one side.
     pub back: bool,
+    /// Whether it joins a place and a transition of different clusters of a
+    /// clustered layout, so it crosses between frames: drawn fainter, since
+    /// it took no part in the layout. Never true for an edge to a ghost.
+    pub cross_cluster: bool,
 }
 
 /// The two directions an [`EdgeView`] can have, carrying what each one knows.

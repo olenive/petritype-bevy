@@ -382,6 +382,9 @@ fn build_view(
             // does not know about is simply not drawn.
             _ => continue,
         };
+        let ghosted_edge = [from, to]
+            .iter()
+            .any(|n| matches!(n, LayoutNode::Place(p) if layout.is_ghosted(*p)));
         // A ghosted place is joined through its ghost beside the transition.
         let entity_of = |node: LayoutNode| match node {
             LayoutNode::Place(p) => match (from, to) {
@@ -405,6 +408,10 @@ fn build_view(
                     to: to_entity,
                     kind,
                     back: layout.is_back_edge(from, to),
+                    cross_cluster: !ghosted_edge
+                        && layout
+                            .cluster_of(from)
+                            .is_some_and(|a| layout.cluster_of(to).is_some_and(|b| a != b)),
                 },
                 Name::new("edge"),
                 Transform::from_xyz(0.0, 0.0, EDGE_Z),

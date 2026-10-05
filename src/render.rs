@@ -38,6 +38,8 @@ use crate::view::{
 const TIP_LENGTH: f32 = 10.0;
 /// How much of a place's fill alpha its ghosts keep.
 const GHOST_FILL: f32 = 0.45;
+/// How much of an edge's alpha an edge between clusters keeps.
+const CROSS_CLUSTER_ALPHA: f32 = 0.45;
 /// How many dashes a ghost's outline is drawn with.
 const GHOST_DASHES: usize = 10;
 /// How many straight segments a curved back-edge is drawn with.
@@ -656,6 +658,11 @@ fn draw_edges(
         let colour = match edge.kind {
             EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
             _ => palette.edge,
+        };
+        let colour = if edge.cross_cluster {
+            colour.with_alpha(colour.alpha() * CROSS_CLUSTER_ALPHA)
+        } else {
+            colour
         };
         if !edge.back {
             let start = boundary(&layout, a, from_shape, b);
