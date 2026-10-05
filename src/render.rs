@@ -5,10 +5,20 @@
 //! outline, transitions are boxes coloured by [`TransitionState`], tokens are
 //! small circles packed inside their place, and edges are gizmo arrows —
 //! straight for forward edges, curved for the back-edges the layout set
-//! aside. Every colour comes from the [`Theme`]'s palette. The camera is
+//! aside. Every colour comes from the [`Theme`]'s palette.
+//!
+//! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
+//! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
+//! their own render layer, [`EDGE_LAYER`], seen only by an [`EdgeCamera`]:
+//! a child of the view's camera that renders just before it, with the same
+//! projection. The view's camera then draws on top without clearing, and
+//! the node fills and labels are slightly see-through, so an edge passing
+//! under a node still shows faintly. The camera is
 //! framed, panned and zoomed by [`CameraPlugin`], and the inspector panel
 //! is [`InspectorPlugin`].
 
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget};
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
@@ -28,6 +38,28 @@ use crate::view::{
 const TIP_LENGTH: f32 = 10.0;
 /// How many straight segments a curved back-edge is drawn with.
 const CURVE_SEGMENTS: usize = 20;
+
+/// The render layer the edges are drawn on. Keep it free of anything else:
+/// only an [`EdgeCamera`] sees it.
+pub const EDGE_LAYER: usize = 31;
+
+/// The gizmos the edges are drawn with, on [`EDGE_LAYER`].
+#[derive(Debug, Default, Reflect, GizmoConfigGroup)]
+pub struct EdgeGizmos;
+
+/// The camera that draws the edges: a child of a `Camera2d` that draws the
+/// rest of the net, rendering just before it with the same projection.
+/// Filter it out (`Without<EdgeCamera>`) of a query that moves or reads
+/// "the" 2D camera; it follows its parent by itself.
+#[derive(Component, Debug)]
+pub struct EdgeCamera;
+
+/// The view's own 2D camera, never its [`EdgeCamera`].
+pub(crate) type ViewCameraFilter = (With<Camera2d>, Without<EdgeCamera>);
+
+/// On a `Camera2d` that has its [`EdgeCamera`].
+#[derive(Component, Debug)]
+struct HasEdgeCamera;
 
 /// The meshes and materials every view entity shares. Recolouring one of
 /// these materials recolours every entity using it, which is what makes a
@@ -76,23 +108,31 @@ impl Plugin for RenderPlugin {
             app.add_plugins(CameraPlugin);
         }
         app.add_plugins(InspectorPlugin);
-        app.add_systems(Startup, setup_render).add_systems(
-            Update,
-            (
-                attach_place_visuals,
-                attach_transition_visuals,
-                attach_token_visuals,
-                restyle_places,
-                restyle_transitions,
-                recolour_materials,
-                // After the mesh, whose `Visibility` comes with it, so a
-                // token is judged in the frame it is first drawn.
-                token_visibility.after(attach_token_visuals),
-                update_place_counts,
-                draw_edges,
+        app.init_gizmo_group::<EdgeGizmos>();
+        app.add_systems(Startup, setup_render)
+            .add_systems(
+                PostUpdate,
+                (attach_edge_cameras, follow_edge_cameras)
+                    .chain()
+                    .before(CameraUpdateSystems),
             )
-                .after(MirrorSystems::Refresh),
-        );
+            .add_systems(
+                Update,
+                (
+                    attach_place_visuals,
+                    attach_transition_visuals,
+                    attach_token_visuals,
+                    restyle_places,
+                    restyle_transitions,
+                    recolour_materials,
+                    // After the mesh, whose `Visibility` comes with it, so a
+                    // token is judged in the frame it is first drawn.
+                    token_visibility.after(attach_token_visuals),
+                    update_place_counts,
+                    draw_edges,
+                )
+                    .after(MirrorSystems::Refresh),
+            );
         controls::build(app);
     }
 }
@@ -105,7 +145,10 @@ fn setup_render(
     layout: Res<Layout>,
     theme: Res<Theme>,
     cameras: Query<(), With<Camera2d>>,
+    mut gizmo_store: ResMut<GizmoConfigStore>,
 ) {
+    let (edge_gizmos, _) = gizmo_store.config_mut::<EdgeGizmos>();
+    edge_gizmos.render_layers = RenderLayers::layer(EDGE_LAYER);
     let palette = theme.palette();
     commands.insert_resource(ViewAssets {
         place_mesh: meshes.add(Circle::new(layout.place_radius)),
@@ -117,6 +160,60 @@ fn setup_render(
     });
     if cameras.is_empty() {
         commands.spawn((Camera2d, Name::new("petritype camera")));
+    }
+}
+
+/// Gives every `Camera2d` an [`EdgeCamera`] child that renders the edges
+/// just before it, and stops the camera clearing what that child drew.
+#[allow(clippy::type_complexity)]
+fn attach_edge_cameras(
+    mut commands: Commands,
+    mut cameras: Query<
+        (Entity, &mut Camera, Option<&RenderTarget>),
+        (With<Camera2d>, Without<EdgeCamera>, Without<HasEdgeCamera>),
+    >,
+) {
+    for (entity, mut camera, target) in &mut cameras {
+        let edge_camera = Camera {
+            order: camera.order - 1,
+            clear_color: camera.clear_color,
+            ..default()
+        };
+        camera.clear_color = ClearColorConfig::None;
+        let mut child = commands.spawn((
+            Camera2d,
+            edge_camera,
+            RenderLayers::layer(EDGE_LAYER),
+            EdgeCamera,
+            Transform::IDENTITY,
+            ChildOf(entity),
+            Name::new("petritype edge camera"),
+        ));
+        if let Some(target) = target {
+            child.insert(target.clone());
+        }
+        commands.entity(entity).insert(HasEdgeCamera);
+    }
+}
+
+/// Keeps each [`EdgeCamera`]'s projection, viewport and activity equal to
+/// its parent's; the transform follows by itself, as a child's does.
+#[allow(clippy::type_complexity)]
+fn follow_edge_cameras(
+    parents: Query<(Ref<Camera>, Ref<Projection>), Without<EdgeCamera>>,
+    mut edge_cameras: Query<(&ChildOf, Ref<EdgeCamera>, &mut Camera, &mut Projection)>,
+) {
+    for (parent, marker, mut camera, mut projection) in &mut edge_cameras {
+        let Ok((parent_camera, parent_projection)) = parents.get(parent.parent()) else {
+            continue;
+        };
+        if marker.is_added() || parent_projection.is_changed() {
+            *projection = (*parent_projection).clone();
+        }
+        if marker.is_added() || parent_camera.is_changed() {
+            camera.viewport = parent_camera.viewport.clone();
+            camera.is_active = parent_camera.is_active;
+        }
     }
 }
 
@@ -132,7 +229,7 @@ fn attach_place_visuals(
     places: Query<(Entity, &PlaceView), Added<PlaceView>>,
 ) {
     let net = net.view();
-    let text = theme.palette().text;
+    let label = theme.palette().label;
     let r = layout.place_radius;
     let (name_at, count_at, anchor) = match layout.direction {
         Direction::TopDown => (
@@ -155,8 +252,8 @@ fn attach_place_visuals(
         commands.spawn((
             Text2d::new(name),
             TextFont::from_font_size(15.0),
-            TextColor(text),
-            Paint::Text,
+            TextColor(label),
+            Paint::Label,
             anchor,
             Transform::from_translation(name_at.extend(1.0)),
             ChildOf(entity),
@@ -166,8 +263,8 @@ fn attach_place_visuals(
             PlaceCountText,
             Text2d::new(count_text(net.count(view.id))),
             TextFont::from_font_size(12.0),
-            TextColor(text),
-            Paint::Text,
+            TextColor(label),
+            Paint::Label,
             anchor,
             Transform::from_translation(count_at.extend(1.0)),
             ChildOf(entity),
@@ -198,8 +295,8 @@ fn attach_transition_visuals(
         commands.spawn((
             Text2d::new(name),
             TextFont::from_font_size(14.0),
-            TextColor(palette.text),
-            Paint::Text,
+            TextColor(palette.label),
+            Paint::Label,
             Transform::from_xyz(0.0, 0.0, 1.0),
             ChildOf(entity),
             Name::new("transition name"),
@@ -367,9 +464,12 @@ fn boundary(layout: &Layout, centre: Vec2, is_place: bool, toward: Vec2) -> Vec2
 }
 
 /// Draws every edge, and the outline of every place, as gizmos: immediate
-/// mode, so a theme change is just a different colour next frame.
+/// mode, so a theme change is just a different colour next frame. The
+/// edges go to the [`EdgeCamera`], under the nodes; the outlines stay on
+/// top of the fills.
 fn draw_edges(
     mut gizmos: Gizmos,
+    mut edge_gizmos: Gizmos<EdgeGizmos>,
     layout: Res<Layout>,
     theme: Res<Theme>,
     edges: Query<&EdgeView>,
@@ -400,7 +500,7 @@ fn draw_edges(
         if !edge.back {
             let start = boundary(&layout, a, from_is_place, b);
             let end = boundary(&layout, b, to_is_place, a);
-            gizmos
+            edge_gizmos
                 .arrow_2d(start, end, colour)
                 .with_tip_length(TIP_LENGTH);
             continue;
@@ -422,9 +522,9 @@ fn draw_edges(
         let points: Vec<Vec2> = (0..CURVE_SEGMENTS)
             .map(|i| at(i as f32 / CURVE_SEGMENTS as f32))
             .collect();
-        gizmos.linestrip_2d(points.iter().copied(), colour);
+        edge_gizmos.linestrip_2d(points.iter().copied(), colour);
         if let Some(&last) = points.last() {
-            gizmos
+            edge_gizmos
                 .arrow_2d(last, end, colour)
                 .with_tip_length(TIP_LENGTH);
         }

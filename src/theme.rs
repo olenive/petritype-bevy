@@ -37,12 +37,17 @@ impl Theme {
     }
 }
 
+/// How opaque node fills and labels are, out of 255: enough to read, and
+/// little enough that an edge drawn under them still shows faintly.
+pub const NODE_ALPHA: u8 = 217;
+
 /// Every colour the app draws with, for one theme.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     /// The page behind everything: the `ClearColor`.
     pub page: Color,
-    /// A place's fill.
+    /// A place's fill. Node fills are slightly see-through, so an edge
+    /// that passes under a node still shows faintly.
     pub place_fill: Color,
     /// A place's outline.
     pub place_outline: Color,
@@ -70,6 +75,9 @@ pub struct Palette {
     pub edge_read: Color,
     /// Text, on the page and in the bar.
     pub text: Color,
+    /// A place's or transition's name and count: [`text`](Self::text),
+    /// slightly see-through like the node fills.
+    pub label: Color,
     /// The control bar.
     pub bar: Color,
     /// A button at rest.
@@ -90,20 +98,21 @@ impl Palette {
     /// The light palette.
     pub const LIGHT: Palette = Palette {
         page: Color::srgb_u8(250, 250, 250),
-        place_fill: Color::srgb_u8(214, 236, 255),
+        place_fill: Color::srgba_u8(214, 236, 255, NODE_ALPHA),
         place_outline: Color::srgb_u8(43, 108, 176),
-        place_input: Color::srgb_u8(255, 224, 150),
-        place_output: Color::srgb_u8(178, 236, 196),
-        transition_idle: Color::srgb_u8(226, 232, 240),
-        transition_fireable: Color::srgb_u8(154, 230, 180),
-        transition_selected: Color::srgb_u8(246, 173, 85),
-        transition_running: Color::srgb_u8(246, 224, 94),
-        transition_failed: Color::srgb_u8(252, 129, 129),
-        transition_disabled: Color::srgb_u8(203, 213, 224),
+        place_input: Color::srgba_u8(255, 224, 150, NODE_ALPHA),
+        place_output: Color::srgba_u8(178, 236, 196, NODE_ALPHA),
+        transition_idle: Color::srgba_u8(226, 232, 240, NODE_ALPHA),
+        transition_fireable: Color::srgba_u8(154, 230, 180, NODE_ALPHA),
+        transition_selected: Color::srgba_u8(246, 173, 85, NODE_ALPHA),
+        transition_running: Color::srgba_u8(246, 224, 94, NODE_ALPHA),
+        transition_failed: Color::srgba_u8(252, 129, 129, NODE_ALPHA),
+        transition_disabled: Color::srgba_u8(203, 213, 224, NODE_ALPHA),
         token: Color::srgb_u8(26, 54, 93),
         edge: Color::srgb_u8(45, 55, 72),
         edge_read: Color::srgb_u8(160, 174, 192),
         text: Color::srgb_u8(26, 32, 44),
+        label: Color::srgba_u8(26, 32, 44, NODE_ALPHA),
         bar: Color::srgb_u8(237, 242, 247),
         button_idle: Color::srgb_u8(226, 232, 240),
         button_hover: Color::srgb_u8(203, 213, 224),
@@ -116,20 +125,21 @@ impl Palette {
     /// The dark palette.
     pub const DARK: Palette = Palette {
         page: Color::srgb_u8(26, 27, 31),
-        place_fill: Color::srgb_u8(30, 58, 86),
+        place_fill: Color::srgba_u8(30, 58, 86, NODE_ALPHA),
         place_outline: Color::srgb_u8(99, 179, 237),
-        place_input: Color::srgb_u8(116, 66, 16),
-        place_output: Color::srgb_u8(34, 84, 61),
-        transition_idle: Color::srgb_u8(45, 55, 72),
-        transition_fireable: Color::srgb_u8(39, 103, 73),
-        transition_selected: Color::srgb_u8(192, 86, 33),
-        transition_running: Color::srgb_u8(183, 121, 31),
-        transition_failed: Color::srgb_u8(197, 48, 48),
-        transition_disabled: Color::srgb_u8(74, 85, 104),
+        place_input: Color::srgba_u8(116, 66, 16, NODE_ALPHA),
+        place_output: Color::srgba_u8(34, 84, 61, NODE_ALPHA),
+        transition_idle: Color::srgba_u8(45, 55, 72, NODE_ALPHA),
+        transition_fireable: Color::srgba_u8(39, 103, 73, NODE_ALPHA),
+        transition_selected: Color::srgba_u8(192, 86, 33, NODE_ALPHA),
+        transition_running: Color::srgba_u8(183, 121, 31, NODE_ALPHA),
+        transition_failed: Color::srgba_u8(197, 48, 48, NODE_ALPHA),
+        transition_disabled: Color::srgba_u8(74, 85, 104, NODE_ALPHA),
         token: Color::srgb_u8(247, 250, 252),
         edge: Color::srgb_u8(160, 174, 192),
         edge_read: Color::srgb_u8(74, 85, 104),
         text: Color::srgb_u8(226, 232, 240),
+        label: Color::srgba_u8(226, 232, 240, NODE_ALPHA),
         bar: Color::srgb_u8(45, 55, 72),
         button_idle: Color::srgb_u8(74, 85, 104),
         button_hover: Color::srgb_u8(113, 128, 150),
@@ -143,6 +153,7 @@ impl Palette {
     pub fn of(&self, paint: Paint) -> Color {
         match paint {
             Paint::Text => self.text,
+            Paint::Label => self.label,
             Paint::ButtonText => self.button_text,
             Paint::Bar => self.bar,
             Paint::Tooltip => self.tooltip,
@@ -161,6 +172,8 @@ impl Palette {
 pub enum Paint {
     /// [`Palette::text`].
     Text,
+    /// [`Palette::label`]: the names and counts drawn beside nodes.
+    Label,
     /// [`Palette::button_text`].
     ButtonText,
     /// [`Palette::bar`].

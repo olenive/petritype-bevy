@@ -260,7 +260,10 @@ says the rest.
   process.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
   (as gizmos), the control bar, the tooltip and the inspector panel, and
-  reads the mouse and the keyboard. It includes **`ThemePlugin`**
+  reads the mouse and the keyboard. The edges are drawn under the nodes, by
+  an `EdgeCamera` it adds as a child of each `Camera2d` (filter it out of
+  your own camera queries with `Without<EdgeCamera>`); node fills and labels
+  are slightly see-through (`NODE_ALPHA`) so an edge under a node still shows. It includes **`ThemePlugin`**
   (`Theme::Light` or `Theme::Dark`, each with a `Palette`; dark is the
   default) and **`CameraPlugin`** (framing, panning and zooming).
 

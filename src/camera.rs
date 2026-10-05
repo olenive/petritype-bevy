@@ -22,6 +22,7 @@ use bevy::window::PrimaryWindow;
 use crate::controls::BAR_HEIGHT;
 use crate::layout::{Direction, Layout};
 use crate::mirror::MirrorSystems;
+use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
 use crate::selection::{CanvasClick, Inspector};
 
@@ -266,7 +267,7 @@ fn zoom(
     pointer: Res<UiPointer>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
-    mut cameras: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
+    mut cameras: Query<(&mut Transform, &mut Projection), ViewCameraFilter>,
 ) {
     let mut factor: f32 = wheel.read().map(|e| wheel_factor(e.unit, e.y)).product();
     // A pinch outward is positive and means closer.
@@ -303,7 +304,7 @@ fn drag(
     pointer: Res<UiPointer>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
-    mut cameras: Query<(&mut Transform, &Projection), With<Camera2d>>,
+    mut cameras: Query<(&mut Transform, &Projection), ViewCameraFilter>,
     mut clicks: MessageWriter<CanvasClick>,
     mut press: Local<Option<Press>>,
 ) {
@@ -402,7 +403,7 @@ fn fit_camera(
     inspector: Res<Inspector>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
-    mut cameras: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
+    mut cameras: Query<(&mut Transform, &mut Projection), ViewCameraFilter>,
     mut framed: Local<Option<(Rect, Vec2, bool)>>,
 ) {
     let Ok(window) = windows.single() else {

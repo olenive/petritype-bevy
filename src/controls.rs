@@ -12,6 +12,7 @@ use crate::camera::{UiPointer, ViewCamera};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::reader::{NetReader, NetView};
+use crate::render::ViewCameraFilter;
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
 use crate::run::{RunMode, Stepper};
 use crate::selection::{Inspector, Selection, pick};
@@ -351,7 +352,7 @@ fn status_line(net: &NetView, mode: RunMode) -> String {
 #[allow(clippy::too_many_arguments)]
 fn hover(
     windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera2d>>,
+    cameras: Query<(&Camera, &GlobalTransform), ViewCameraFilter>,
     net: NetReader,
     layout: Res<Layout>,
     pointer: Res<UiPointer>,

@@ -135,11 +135,11 @@ pub use remote::{
     ChildTransport, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
     TransportError,
 };
-pub use render::RenderPlugin;
+pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};
 pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
-pub use theme::{Paint, Palette, Theme, ThemePlugin};
+pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{
     Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, PlaceFlash, PlaceState, PlaceView,
     TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
