@@ -25,6 +25,7 @@ use crate::mirror::MirrorSystems;
 use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
 use crate::selection::{CanvasClick, Inspector};
+use crate::view::ViewFilter;
 
 /// The width of the inspector panel, in logical pixels.
 pub const INSPECTOR_WIDTH: f32 = 300.0;
@@ -143,7 +144,7 @@ impl Plugin for CameraPlugin {
             .add_systems(
                 Update,
                 (
-                    (track_ui_pointer, fit_requests, zoom, drag)
+                    (track_ui_pointer, fit_requests, refit_on_filter, zoom, drag)
                         .chain()
                         .before(MirrorSystems::Refresh),
                     fit_camera.after(MirrorSystems::Refresh),
@@ -399,6 +400,14 @@ fn framed_bounds(layout: &Layout) -> Option<Rect> {
         }
     }
     Some(bounds.inflate(FRAME_MARGIN))
+}
+
+/// Frames the net again when the [`ViewFilter`] changes: what is shown is
+/// a different drawing.
+fn refit_on_filter(filter: Option<Res<ViewFilter>>, mut view: ResMut<ViewCamera>) {
+    if filter.is_some_and(|filter| filter.is_changed()) {
+        view.fit();
+    }
 }
 
 /// Frames the layout in the free part of the window whenever the layout,

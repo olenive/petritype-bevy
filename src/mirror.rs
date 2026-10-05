@@ -11,7 +11,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
 
-use crate::layout::{GhostSide, Layout, LayoutNode};
+use crate::layout::{Clustering, GhostSide, Layout, LayoutNode};
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
@@ -20,7 +20,7 @@ use crate::selection;
 use crate::view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, Flash, GhostView, PlaceFlash, PlaceState,
     PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
-    ViewIndex,
+    ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -133,6 +133,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Generation>()
             .init_resource::<ViewIndex>()
             .init_resource::<Layout>()
+            .init_resource::<ViewFilter>()
             .init_resource::<DirtyPlaces>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
@@ -176,6 +177,7 @@ impl Plugin for MirrorPlugin {
                         derive_transition_states,
                         selection::track_firings,
                         selection::forget_stale_selection,
+                        selection::forget_hidden_selection,
                         selection::select_at,
                         remote::drive::fetch_selected_token.run_if(resource_exists::<RemoteNet>),
                     )
@@ -190,10 +192,11 @@ impl Plugin for MirrorPlugin {
 /// Lays the net out, spawns one entity per place, transition, edge and
 /// token, and records them in [`ViewIndex`].
 ///
-/// A no-op unless the net's [`Epoch`] differs from the one the view was
-/// built from, which is how it can sit in both `Startup` and `Update`.
+/// A no-op unless the net's [`Epoch`], or the [`ViewFilter`], differs from
+/// the one the view was built from, which is how it can sit in both `Startup` and `Update`.
 /// A rebuild despawns everything first and then discards the pending events,
 /// because the fresh view was read from the state those events led to.
+#[allow(clippy::too_many_arguments)]
 fn build_view(
     mut commands: Commands,
     mut net: NetEvents,
@@ -201,10 +204,13 @@ fn build_view(
     mut layout: ResMut<Layout>,
     mut dirty: ResMut<DirtyPlaces>,
     departing: Query<Entity, With<Departing>>,
+    filter: Res<ViewFilter>,
+    mut out: MessageWriter<PetritypeEvent>,
 ) {
     let view = net.view();
     let epoch = view.epoch();
-    if index.epoch == Some(epoch) {
+    let same_net = index.epoch == Some(epoch);
+    if same_net && index.filter == *filter {
         return;
     }
 
@@ -233,12 +239,27 @@ fn build_view(
         .into_iter()
         .map(|info| (info.id, info.name))
         .collect();
-    let edges = view.edges();
-    layout.compute_named(
-        places.iter().cloned(),
-        transitions.iter().cloned(),
-        edges.iter().copied(),
-    );
+    let all_edges = view.edges();
+    let (places, transitions, edges) =
+        match shown(&filter, &layout, &places, &transitions, &all_edges) {
+            Some(part) => {
+                layout.compute_subgraph(
+                    part.0.iter().cloned(),
+                    part.1.iter().cloned(),
+                    part.2.iter().copied(),
+                    all_edges.iter().copied(),
+                );
+                part
+            }
+            None => {
+                layout.compute_named(
+                    places.iter().cloned(),
+                    transitions.iter().cloned(),
+                    all_edges.iter().copied(),
+                );
+                (places, transitions, all_edges)
+            }
+        };
 
     for name in layout
         .cluster_names()
@@ -393,9 +414,80 @@ fn build_view(
     }
 
     index.epoch = Some(epoch);
+    index.filter = filter.clone();
     // The view was read from the state these events produced, so replaying
-    // them would double-count.
-    net.drain();
+    // them would double-count. For the same net they are still news to
+    // whoever counts firings, so they are passed on without being applied.
+    let events = net.drain();
+    if same_net {
+        for event in events {
+            out.write(PetritypeEvent(event));
+        }
+    }
+}
+
+/// The places, transitions and edges a filter shows.
+type Part = (
+    Vec<(PlaceId, String)>,
+    Vec<(TransitionId, String)>,
+    Vec<EdgeInfo>,
+);
+
+/// What a [`ViewFilter`] shows, as places, transitions and edges in
+/// declaration order, or `None` for the whole net.
+fn shown(
+    filter: &ViewFilter,
+    layout: &Layout,
+    places: &[(PlaceId, String)],
+    transitions: &[(TransitionId, String)],
+    edges: &[EdgeInfo],
+) -> Option<Part> {
+    let wanted = filter.cluster_name()?;
+    if layout.clustering == Clustering::None {
+        return None;
+    }
+    let in_cluster = |name: &str| layout.clustering.cluster_of(name).unwrap_or("") == wanted;
+    let own: HashSet<TransitionId> = transitions
+        .iter()
+        .filter(|(_, name)| in_cluster(name))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut keep: HashSet<PlaceId> = places
+        .iter()
+        .filter(|(_, name)| in_cluster(name))
+        .map(|(id, _)| *id)
+        .collect();
+    if own.is_empty() && keep.is_empty() {
+        return None;
+    }
+    let mine: Vec<EdgeInfo> = edges
+        .iter()
+        .copied()
+        .filter(|edge| match edge {
+            EdgeInfo::Input { transition, .. } | EdgeInfo::Output { transition, .. } => {
+                own.contains(transition)
+            }
+            _ => false,
+        })
+        .collect();
+    for edge in &mine {
+        if let EdgeInfo::Input { place, .. } | EdgeInfo::Output { place, .. } = edge {
+            keep.insert(*place);
+        }
+    }
+    Some((
+        places
+            .iter()
+            .filter(|(id, _)| keep.contains(id))
+            .cloned()
+            .collect(),
+        transitions
+            .iter()
+            .filter(|(id, _)| own.contains(id))
+            .cloned()
+            .collect(),
+        mine,
+    ))
 }
 
 /// Everything one pass of [`mirror_events`] writes through, gathered so

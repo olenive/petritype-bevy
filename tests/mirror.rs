@@ -21,10 +21,11 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use petritype::{Net, NetBuilder, PlaceId, PlaceRef, TakeAllEdge, TakeEdge, TokenId, TransitionId};
 use petritype_bevy::{
-    Departing, Direction, EdgeView, Epoch, Executor, Generation, GhostSide, GhostView, Ghosting,
-    Layout, LayoutNode, MirrorPlugin, NetFactory, NetRes, Pace, Paint, Palette, PlaceState,
-    PlaceView, ResetNet, RunMode, StepPhase, Stepper, TOKEN_CAPACITY, Theme, ThemePlugin,
-    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewIndex,
+    Clustering, Departing, Direction, EdgeView, Epoch, Executor, FiringStats, Generation,
+    GhostSide, GhostView, Ghosting, Layout, LayoutNode, MirrorPlugin, NetFactory, NetRes, Pace,
+    Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase, Stepper,
+    TOKEN_CAPACITY, Theme, ThemePlugin, TokenOverflow, TokenView, TransitionState, TransitionView,
+    Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// How much time one `app.update()` takes, as far as the app is concerned.
@@ -1365,4 +1366,148 @@ fn a_token_put_through_a_ghost_flies_to_it_then_snaps_into_its_place() {
         layout(&app).position_of_token(hub.id(), 0).unwrap()
     );
     assert!(tween_start(&mut app, token).is_none());
+}
+
+// ----- filtered views -----------------------------------------------------
+
+/// `A/In -> A/Go -> A/Out -> B/Go -> B/Out`, one token in `A/In` and one in
+/// `A/Out`.
+struct Split {
+    net: Net,
+    a_out: PlaceRef<u32>,
+    b_out: PlaceRef<u32>,
+    a_go: TransitionId,
+    b_go: TransitionId,
+}
+
+fn split() -> Split {
+    let mut b = NetBuilder::new();
+    let a_in = b.place::<u32>("A/In");
+    let a_out = b.place::<u32>("A/Out");
+    let b_out = b.place::<u32>("B/Out");
+    b.seed(a_in, [1]);
+    b.seed(a_out, [2]);
+    let a_go = b
+        .transition("A/Go", (TakeEdge(a_in),), (a_out,), |n: u32| (n,))
+        .id();
+    let b_go = b
+        .transition("B/Go", (TakeEdge(a_out),), (b_out,), |n: u32| (n,))
+        .id();
+    Split {
+        net: b.build().expect("the net builds"),
+        a_out,
+        b_out,
+        a_go,
+        b_go,
+    }
+}
+
+fn split_app(filter: ViewFilter, tween: Duration) -> (App, Split) {
+    let mut sp = split();
+    let net = std::mem::replace(&mut sp.net, NetBuilder::new().build().unwrap());
+    let mut app = headless(net);
+    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
+        .insert_resource(filter)
+        .insert_resource(Pace {
+            step_tween: tween,
+            activate_tween: tween,
+        });
+    app.update();
+    (app, sp)
+}
+
+fn set_filter(app: &mut App, filter: ViewFilter) {
+    *app.world_mut().resource_mut::<ViewFilter>() = filter;
+}
+
+#[test]
+fn a_cluster_filter_shows_its_transitions_and_the_places_they_touch() {
+    let (mut app, sp) = split_app(ViewFilter::cluster("B"), Duration::ZERO);
+    let index = app.world().resource::<ViewIndex>();
+    let mut places: Vec<_> = index.places.keys().copied().collect();
+    places.sort_by_key(|p| p.index());
+    assert_eq!(places, [sp.a_out.id(), sp.b_out.id()]);
+    assert_eq!(
+        index.transitions.keys().copied().collect::<Vec<_>>(),
+        [sp.b_go]
+    );
+    assert_eq!(index.edges.len(), 2);
+    assert_eq!(
+        index.tokens.len(),
+        1,
+        "only A/Out's token is in a shown place"
+    );
+    // Laid out on its own: no clusters, no frames.
+    assert_eq!(layout(&app).cluster_names().count(), 0);
+    assert!(index.clusters.is_empty());
+
+    // Everything again, clustered.
+    set_filter(&mut app, ViewFilter::All);
+    update(&mut app);
+    assert_eq!(layout(&app).cluster_names().count(), 2);
+    assert_eq!(app.world().resource::<ViewIndex>().places.len(), 3);
+}
+
+#[test]
+fn a_filter_naming_no_cluster_shows_everything() {
+    let (app, _) = split_app(ViewFilter::cluster("Nope"), Duration::ZERO);
+    assert_eq!(app.world().resource::<ViewIndex>().places.len(), 3);
+    let (app, _) = split_app(ViewFilter::All, Duration::ZERO);
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 2);
+}
+
+#[test]
+fn a_hidden_transitions_firing_just_changes_the_shown_tokens() {
+    let (mut app, sp) = split_app(ViewFilter::cluster("B"), FRAME * 10);
+    // A/Go is hidden: it takes A/In's token (hidden) and puts one into A/Out
+    // (shown).
+    fire(&mut app, sp.a_go);
+    app.update();
+    assert_eq!(
+        count_of::<Departing>(&mut app),
+        0,
+        "no flight into a hidden node"
+    );
+    assert_eq!(count_of::<Tween>(&mut app), 0, "and none out of it");
+    assert_eq!(
+        count_of::<TokenView>(&mut app),
+        2,
+        "the new token just appears"
+    );
+
+    // B/Go is shown: its input flies to it as usual.
+    fire(&mut app, sp.b_go);
+    app.update();
+    assert_eq!(count_of::<Departing>(&mut app), 1);
+    assert!(app.world().resource::<NetRes>().0.count(sp.b_out.id()) > 0);
+}
+
+#[test]
+fn a_shown_token_taken_by_a_hidden_transition_just_vanishes() {
+    // Filter A: A/Go is shown, B/Out is hidden. B/Go (hidden) takes from A/Out
+    // (shown): the token vanishes without travelling.
+    let (mut app, sp) = split_app(ViewFilter::cluster("A"), FRAME * 10);
+    fire(&mut app, sp.b_go);
+    app.update();
+    assert_eq!(count_of::<Departing>(&mut app), 0);
+    assert_eq!(count_of::<TokenView>(&mut app), 1);
+    assert!(
+        !app.world()
+            .resource::<ViewIndex>()
+            .places
+            .contains_key(&sp.b_out.id())
+    );
+}
+
+#[test]
+fn changing_the_filter_clears_a_selection_it_hides_and_keeps_the_stats() {
+    let (mut app, sp) = split_app(ViewFilter::All, Duration::ZERO);
+    update(&mut app);
+    *app.world_mut().resource_mut::<Selection>() = Selection::Transition(sp.a_go);
+    fire(&mut app, sp.a_go);
+    // Same frame: the filter changes before the mirror sees the firing.
+    set_filter(&mut app, ViewFilter::cluster("B"));
+    app.update();
+    assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+    assert_eq!(app.world().resource::<FiringStats>().fired(sp.a_go), 1);
 }

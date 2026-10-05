@@ -60,6 +60,10 @@
 //! [`Layout::is_ghosted`], [`Layout::ghosts`] and [`Layout::ghost_position`]
 //! say what was ghosted and where.
 //!
+//! A part of a net (what a [`ViewFilter`](crate::ViewFilter) shows) is laid
+//! out on its own with [`Layout::compute_subgraph`]: one drawing, never
+//! clustered.
+//!
 //! The mirror only ever asks [`Layout`] for a [`Vec2`]: the algorithm can be
 //! replaced without it noticing.
 
@@ -130,7 +134,7 @@ pub struct Placement {
 
 /// How a layout groups its nodes into clusters.
 ///
-/// See the [module docs](self#clusters).
+/// Each cluster is laid out on its own and the clusters are packed in rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Clustering {
     /// One drawing, no clusters: the default.
@@ -346,6 +350,31 @@ impl Layout {
                 .map(|id| (id, String::new()))
                 .collect(),
             edges.into_iter().collect(),
+            None,
+            false,
+        );
+    }
+
+    /// Lays out a part of a net on its own, as one drawing: never in
+    /// [clusters](Clustering), whatever [`clustering`](Layout::clustering)
+    /// says, so there is no packing of what was left out.
+    ///
+    /// `edges` are the edges of the part. `whole` are the edges of the net it
+    /// was taken from, and decide which places [`Ghosting::min_degree`]
+    /// ghosts, so a hub is a hub in every part of the net and not only where
+    /// all its edges happen to be shown.
+    pub fn compute_subgraph(
+        &mut self,
+        places: impl IntoIterator<Item = (PlaceId, String)>,
+        transitions: impl IntoIterator<Item = (TransitionId, String)>,
+        edges: impl IntoIterator<Item = EdgeInfo>,
+        whole: impl IntoIterator<Item = EdgeInfo>,
+    ) {
+        self.run(
+            places.into_iter().collect(),
+            transitions.into_iter().collect(),
+            edges.into_iter().collect(),
+            Some(whole.into_iter().collect()),
             false,
         );
     }
@@ -364,17 +393,22 @@ impl Layout {
             places.into_iter().collect(),
             transitions.into_iter().collect(),
             edges.into_iter().collect(),
+            None,
             true,
         );
     }
 
-    /// The whole computation. `named` says whether the names mean anything.
+    /// The whole computation. `clustered` says whether the names are to be
+    /// clustered by (when [`clustering`](Layout::clustering) is on), and
+    /// `whole` the edges the ghosting degrees are counted over, if not the
+    /// given ones.
     fn run(
         &mut self,
         places: Vec<(PlaceId, String)>,
         transitions: Vec<(TransitionId, String)>,
         given: Vec<EdgeInfo>,
-        named: bool,
+        whole: Option<Vec<EdgeInfo>>,
+        clustered: bool,
     ) {
         let mut nodes: Vec<LayoutNode> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -430,8 +464,19 @@ impl Layout {
         // Ghosted places: their edges leave the graph the layout works on
         // and become ghosts beside the transitions.
         let mut degree: HashMap<PlaceId, usize> = HashMap::new();
-        for edge in &edges {
-            *degree.entry(edge.place).or_default() += 1;
+        match &whole {
+            Some(whole) => {
+                for edge in whole {
+                    if let EdgeInfo::Input { place, .. } | EdgeInfo::Output { place, .. } = edge {
+                        *degree.entry(*place).or_default() += 1;
+                    }
+                }
+            }
+            None => {
+                for edge in &edges {
+                    *degree.entry(edge.place).or_default() += 1;
+                }
+            }
         }
         for (i, node) in nodes.iter().enumerate() {
             if let LayoutNode::Place(id) = *node
@@ -466,7 +511,7 @@ impl Layout {
 
         // Which cluster each node is in, in order of first appearance. With
         // no clustering there is one group and no cluster.
-        let clustered = named && self.clustering != Clustering::None;
+        let clustered = clustered && self.clustering != Clustering::None;
         let mut cluster_names: Vec<String> = Vec::new();
         let mut group_of = vec![0_usize; nodes.len()];
         if clustered {
@@ -1441,5 +1486,47 @@ mod tests {
         for (p, t, s) in layout.ghosts() {
             assert!(bounds.contains(layout.ghost_position(p, t, s).unwrap()));
         }
+    }
+
+    #[test]
+    fn a_subgraph_is_one_drawing_and_counts_degrees_over_the_whole() {
+        let net = net();
+        let a_out = id_of(&net, "A/Out");
+        let b_go = transition_of(&net, "B/Go");
+        let b_out = id_of(&net, "B/Out");
+        let names = |places: &[PlaceId]| -> Vec<(PlaceId, String)> {
+            places
+                .iter()
+                .map(|&p| {
+                    (
+                        p,
+                        net.places()
+                            .find(|(id, _)| *id == p)
+                            .unwrap()
+                            .1
+                            .name
+                            .to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let edges: Vec<EdgeInfo> = net
+            .edges()
+            .filter(|e| matches!(e, EdgeInfo::Input { transition, .. } | EdgeInfo::Output { transition, .. } if *transition == b_go))
+            .collect();
+        // A/Out has two edges in the whole net (written by A/Go, read by
+        // B/Go) but only one in the part.
+        let mut layout = Layout::default()
+            .with_clustering(Clustering::NamePrefix('/'))
+            .with_ghosting(Ghosting::default().with_min_degree(2));
+        layout.compute_subgraph(
+            names(&[a_out, b_out]),
+            [(b_go, "B/Go".to_owned())],
+            edges,
+            net.edges(),
+        );
+        assert_eq!(layout.cluster_names().count(), 0);
+        assert!(layout.is_ghosted(a_out));
+        assert!(!layout.is_ghosted(b_out));
     }
 }

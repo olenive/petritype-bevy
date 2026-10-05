@@ -38,7 +38,8 @@
 //! - [`Layout`] positions the nodes in ranks; with [`Clustering`] it groups
 //!   them into framed clusters by name prefix, each laid out on its own, and
 //!   with [`Ghosting`] it draws hub places as small ghosts beside each
-//!   transition that uses them ([`GhostView`]).
+//!   transition that uses them ([`GhostView`]). The [`ViewFilter`] resource
+//!   narrows the view to one cluster, laid out on its own.
 //! - Every system reads the net through a [`NetReader`], which hands out a
 //!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
 //!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
@@ -149,7 +150,7 @@ pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, GhostView, PlaceFlash,
     PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
-    ViaGhost, ViewIndex,
+    ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.

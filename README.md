@@ -287,6 +287,29 @@ from the transition to the ghost and then snaps into its slot, so nothing
 crosses the screen. `Layout::is_ghosted`, `ghosts` and `ghost_position`
 expose the result, and each ghost is a `GhostView` entity.
 
+### Filtered views
+
+The `ViewFilter` resource says which part of the net the view shows. The
+default is everything; `ViewFilter::cluster("Def")` shows one cluster's
+transitions, the places of that cluster, and the places those transitions
+touch (other clusters' places are drawn like any other, and ghost rules still
+apply). That part is laid out on its own, with no other clusters packed
+around it, and the camera frames it again. Set it from any system:
+
+```rust
+fn show_def(mut filter: ResMut<ViewFilter>) {
+    *filter = ViewFilter::cluster("Def");
+}
+```
+
+The view is rebuilt when the filter changes, as for a new net, so a hidden
+node has no entity: it cannot be drawn, hovered or picked, and nothing else
+had to learn about the filter. A firing of a hidden transition does not
+animate across the view: the tokens it adds to or removes from a shown place
+just appear or vanish. Tokens in flight at the moment of a switch are
+dropped, and a selection the filter hides is cleared. A cluster name the
+layout does not have, or a layout without `Clustering`, shows everything.
+
 Tokens are small circles packed inside their place: one in the centre, a ring
 of 6, then a ring of 12. A place holding more than 19 draws 19 and its count
 says the rest.

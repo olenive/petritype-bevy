@@ -1,0 +1,166 @@
+//! A [Bevy](https://bevy.org) visualiser for [`petritype`] nets.
+//!
+//! A [`Net`](petritype::Net) goes in as a resource and comes out as entities:
+//! one per place, transition, edge and token, laid out in ranks the way
+//! Graphviz `dot` would. Systems launch firings when a [`RunMode`] asks for
+//! them, run their bodies off the main thread, drain the event log and apply
+//! the changes to those entities, and animate tokens travelling from place
+//! to transition to place. The event log is what makes this cheap: a frame
+//! costs O(changes), never O(state).
+//!
+//! ```no_run
+//! use bevy::prelude::*;
+//! use petritype::{NetBuilder, TakeEdge};
+//! use petritype_bevy::{NetRes, PetritypePlugin};
+//!
+//! let mut b = NetBuilder::new();
+//! let inbox = b.place::<u32>("Inbox");
+//! let out = b.place::<u32>("Out");
+//! b.seed(inbox, [1, 2, 3]);
+//! b.transition("Double", (TakeEdge(inbox),), (out,), |n: u32| (n * 2,));
+//! let net = b.build().expect("the net builds");
+//!
+//! App::new()
+//!     .add_plugins((DefaultPlugins, PetritypePlugin))
+//!     .insert_resource(NetRes(net))
+//!     .run();
+//! ```
+//!
+//! # Where things are
+//!
+//! - [`PetritypePlugin`] is the one to add. It is [`MirrorPlugin`] plus
+//!   [`RenderPlugin`].
+//! - [`MirrorPlugin`] is the half that needs no window: [`NetRes`], the
+//!   [`Layout`], the run modes ([`RunMode`], [`Pace`], [`Executor`],
+//!   [`Stepper`]), and the systems that keep [`ViewIndex`], [`PlaceView`],
+//!   [`TransitionView`], [`TokenView`] and [`EdgeView`] equal to the net.
+//!   It runs under `MinimalPlugins`, which is how it is tested.
+//! - [`Layout`] positions the nodes in ranks; with [`Clustering`] it groups
+//!   them into framed clusters by name prefix, each laid out on its own, and
+//!   with [`Ghosting`] it draws hub places as small ghosts beside each
+//!   transition that uses them ([`GhostView`]).
+//! - Every system reads the net through a [`NetReader`], which hands out a
+//!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
+//!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
+//!   [`Epoch`] saying which net the ids belong to. The mirror drains the
+//!   event log through [`NetEvents`], the one write it makes. [`NetRes`] is
+//!   the in-process source and [`RemoteNet`] the other; the systems do not
+//!   notice which one is present. Anything only a net in process can answer
+//!   goes through [`NetView::local`], and anything only a remote one can
+//!   through [`NetView::remote`].
+//! - [`RemoteNet`] is a net in another process, reached through the shared
+//!   protocol, and is inserted instead of [`NetRes`].
+//!   [`RemoteNet::connect`] takes a [`Transport`] and the net to load; the
+//!   first frames send `describe`, `load` and `get_state`, the view is built
+//!   from the state when it arrives, and the process's notifications keep
+//!   it, while [`Phase`] says how far the connection has got. The controls
+//!   drive it as they drive a net in process: Step and Repeat Step send
+//!   `step` and the [`Stepper`] follows what the process reports, Activate
+//!   sends `start` and `stop`, and Reset sends `reset`. A selected token's
+//!   full value is fetched with `get_token` and read as a [`TokenValue`].
+//!   [`RemoteNet::spawn`] starts the process itself over a
+//!   [`ChildTransport`], its stdin and stdout, and keeps its stderr in
+//!   [`RemoteNet::log`]; the `remote` example spawns either runner from the
+//!   command line. [`ScriptedTransport`] plays the process in a test. With
+//!   the `http` feature, `RemoteNet::connect_http` reaches a net already
+//!   loaded on a petritype-server worker over `HttpTransport`: requests
+//!   become the server's HTTP routes, notifications arrive as server-sent
+//!   events, and there is no `describe` or `load`.
+//! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
+//!   edges, the control bar, the hover tooltip, the inspector panel, the
+//!   mouse and the keyboard. It includes [`ThemePlugin`] and
+//!   [`CameraPlugin`].
+//! - [`CameraPlugin`] frames the net, and pans and zooms it: the wheel and
+//!   the trackpad pinch zoom about the pointer (clamped to [`ZOOM_RANGE`]
+//!   times the fitting scale either way), a left or middle drag pans, and a
+//!   press and release that moved less than [`CLICK_SLOP`] is a click,
+//!   sent as a [`CanvasClick`]. [`ViewCamera::auto_fit`] keeps the net
+//!   framed until the first pan or zoom; `F`, the Fit button and Reset turn
+//!   it back on. Neither the wheel nor a drag starts over the UI.
+//! - The inspector is a read-only panel on the right, [`INSPECTOR_WIDTH`]
+//!   wide: the net's overview, or the place, transition or token in the
+//!   [`Selection`]. [`Inspector`] says whether it is open; [`FiringStats`]
+//!   counts each transition's firings and keeps its last failure. All three
+//!   are headless state kept by [`MirrorPlugin`], so they are tested
+//!   without a window. With the `serde` feature, a token of a serializable
+//!   place is also shown as JSON.
+//! - [`NetFactory`] rebuilds the net for Reset ([`ResetNet`]); a
+//!   [`Generation`] keeps results of bodies from before a reset out of the
+//!   new net. A remote net needs no factory: Reset asks its process.
+//! - [`MirrorSystems`] names the mirror's four stages, for ordering your own
+//!   systems against them.
+//! - [`PetritypeEvent`] re-emits each drained [`petritype::Event`] as a Bevy
+//!   message.
+//!
+//! # Keys
+//!
+//! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
+//! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
+//! the inspector, and `Escape` clears the selection.
+//!
+//! # Not here yet
+//!
+//! A way for net authors to register their own controls in the bar (a
+//! drop-down or fold-out menu of net-specific options). The view writes to
+//! the net only through `launch` and `distribute`, and only when a
+//! [`RunMode`] or [`Stepper::request_step`] asks it to; the inspector never
+//! writes to it.
+
+#![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
+#![forbid(unsafe_code)]
+
+mod camera;
+mod controls;
+mod inspector;
+mod layout;
+mod mirror;
+mod reader;
+mod remote;
+mod render;
+mod reset;
+mod run;
+mod selection;
+mod theme;
+mod view;
+
+use bevy::prelude::*;
+
+pub use camera::{
+    CLICK_SLOP, CameraPlugin, INSPECTOR_WIDTH, UiPointer, ViewCamera, ZOOM_RANGE, fit_room,
+    fit_view, screen_to_world, zoom_about,
+};
+pub use controls::BAR_HEIGHT;
+pub use layout::{
+    Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, TOKEN_CAPACITY,
+};
+pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
+pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
+#[cfg(feature = "http")]
+pub use remote::HttpTransport;
+pub use remote::{
+    ChildTransport, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
+    TransportError,
+};
+pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
+pub use reset::{NetFactory, ResetNet};
+pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};
+pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
+pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
+pub use view::{
+    ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, GhostView, PlaceFlash,
+    PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ViaGhost, ViewIndex,
+};
+
+/// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.
+///
+/// Add this after `DefaultPlugins`, and insert a [`NetRes`] or a
+/// [`RemoteNet`] before the app runs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PetritypePlugin;
+
+impl Plugin for PetritypePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((MirrorPlugin, RenderPlugin));
+    }
+}

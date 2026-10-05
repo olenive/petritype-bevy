@@ -288,11 +288,68 @@ pub enum EdgeViewKind {
     },
 }
 
+/// Which part of the net the view shows.
+///
+/// The default shows everything. [`Cluster`](ViewFilter::Cluster) shows one
+/// subsystem: the transitions of that [cluster](crate::Clustering), the places
+/// of that cluster, and the places those transitions touch, which may belong to
+/// other clusters and are drawn like any other place (a [ghosted](crate::Ghosting)
+/// one still as a home node with ghosts at the transitions). The edges drawn
+/// are those of the shown transitions. The shown part is laid out on its own
+/// by [`Layout::compute_subgraph`](crate::Layout::compute_subgraph): no
+/// clusters, no packing of the others, and the camera frames it again when
+/// the filter changes.
+///
+/// A cluster the layout does not have (or any filter while
+/// [`Layout::clustering`](crate::Layout::clustering) is off) shows
+/// everything, so a typo does not blank the view.
+///
+/// # How hidden nodes stay hidden
+///
+/// Changing the filter makes the mirror rebuild the view, the way it does
+/// for a new net: every view entity is despawned and the shown ones are
+/// spawned again from the net's present state. A hidden node therefore has no
+/// entity at all, so it cannot be drawn, hovered, picked or selected, and
+/// nothing in the render or input systems needs to know about the filter.
+/// The mirror skips the rest: a firing of a hidden transition has no
+/// position to fly from or to, so the tokens it adds to or removes from a
+/// shown place appear or vanish there instead of travelling, and tokens of
+/// hidden places are not tracked. The events pending at the rebuild are
+/// still re-emitted as [`PetritypeEvent`](crate::PetritypeEvent)s, so firing
+/// statistics keep counting. A rebuild costs one pass over the net, which is
+/// fine for a switch the user flips by hand and would not be for one flipped
+/// every frame; tokens in flight at that moment are dropped. A selection of
+/// something that is no longer shown is cleared.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum ViewFilter {
+    /// Everything.
+    #[default]
+    All,
+    /// One cluster, by name: `""` is the unnamed one.
+    Cluster(String),
+}
+
+impl ViewFilter {
+    /// A filter showing the cluster called `name`.
+    pub fn cluster(name: impl Into<String>) -> Self {
+        Self::Cluster(name.into())
+    }
+
+    /// The cluster this filter shows, or `None` for everything.
+    pub fn cluster_name(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Cluster(name) => Some(name),
+        }
+    }
+}
+
 /// Which view entity stands for which part of the net.
 ///
-/// Rebuilt from scratch whenever the net's [`Epoch`] moves; the token map
+/// Rebuilt from scratch whenever the net's [`Epoch`] moves or the
+/// [`ViewFilter`] changes, and holding only what the filter shows; the token map
 /// is kept exact by the event mirror, so after every frame its keys are
-/// precisely the tokens in the net.
+/// precisely the tokens of the shown places.
 #[derive(Resource, Debug, Default)]
 pub struct ViewIndex {
     /// One entity per place.
@@ -315,6 +372,8 @@ pub struct ViewIndex {
     /// The epoch this view was built from, or `None` before the first build
     /// and after a reset.
     pub(crate) epoch: Option<Epoch>,
+    /// The filter this view was built with.
+    pub(crate) filter: ViewFilter,
 }
 
 impl ViewIndex {

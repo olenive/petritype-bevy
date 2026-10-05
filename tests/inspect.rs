@@ -22,7 +22,7 @@ use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
 use petritype_bevy::{
     BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, INSPECTOR_WIDTH,
     Inspector, Layout, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet, RunMode, Selection,
-    TokenView, ViewCamera, ZOOM_RANGE, fit_room, fit_view, screen_to_world, zoom_about,
+    TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room, fit_view, screen_to_world, zoom_about,
 };
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -492,4 +492,32 @@ fn the_camera_reframes_when_the_inspector_opens_while_fitting() {
     let open = camera(&mut app);
     assert_ne!(open, closed, "the drawing moves out from under the panel");
     assert!(open.1 >= closed.1, "a narrower room never zooms in");
+}
+
+#[test]
+fn changing_the_view_filter_frames_the_net_again() {
+    let mut b = NetBuilder::new();
+    let a = b.place::<u32>("A/In");
+    let out = b.place::<u32>("B/Out");
+    b.seed(a, [1]);
+    b.transition("A/Go", (TakeEdge(a),), (out,), |n: u32| (n,));
+    let mut app = with_camera(b.build().unwrap());
+    app.insert_resource(
+        Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
+    );
+    app.update();
+    app.update();
+    let whole = camera(&mut app);
+
+    // Panning turns auto-fit off; a filter change turns it back on and
+    // frames what is now shown.
+    set_cursor(&mut app, Vec2::new(600.0, 300.0));
+    wheel(&mut app, MouseScrollUnit::Line, 3.0);
+    app.update();
+    assert!(!view(&app).auto_fit);
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+    app.update();
+    app.update();
+    assert!(view(&app).auto_fit);
+    assert_ne!(camera(&mut app), whole, "a different drawing, framed anew");
 }

@@ -16,7 +16,7 @@ use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
 use crate::layout::Layout;
 use crate::mirror::PetritypeEvent;
 use crate::reader::{Epoch, NetReader};
-use crate::view::{GhostView, PlaceView, TokenOverflow, TokenView, TransitionView};
+use crate::view::{GhostView, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex};
 
 /// What the inspector is showing: nothing in particular, or one place,
 /// transition or token.
@@ -170,6 +170,23 @@ pub(crate) fn forget_stale_selection(
         selection.set_if_neq(Selection::None);
     }
     *seen = Some(key);
+}
+
+/// Clears a selection of something the view no longer shows, which is what
+/// a [`ViewFilter`](crate::ViewFilter) change does to the nodes it hides.
+pub(crate) fn forget_hidden_selection(index: Res<ViewIndex>, mut selection: ResMut<Selection>) {
+    if index.epoch().is_none() {
+        return;
+    }
+    let shown = match *selection {
+        Selection::None => true,
+        Selection::Place(place) => index.places.contains_key(&place),
+        Selection::Transition(transition) => index.transitions.contains_key(&transition),
+        Selection::Token { place, .. } => index.places.contains_key(&place),
+    };
+    if !shown {
+        *selection = Selection::None;
+    }
 }
 
 /// Turns each [`CanvasClick`] into a [`Selection`], and opens the
