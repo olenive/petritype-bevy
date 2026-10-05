@@ -60,6 +60,12 @@
 //! [`Layout::is_ghosted`], [`Layout::ghosts`] and [`Layout::ghost_position`]
 //! say what was ghosted and where.
 //!
+//! In a clustered layout a node is drawn under its name minus its own
+//! cluster's prefix ([`Layout::display_name`]), and
+//! [`Layout::fit_labels`] can make the gaps within a rank wide enough for
+//! the names. In a part of a net taken for one cluster, the ghosted places of
+//! other clusters have no home node: their ghosts stand for them.
+//!
 //! A part of a net (what a [`ViewFilter`](crate::ViewFilter) shows) is laid
 //! out on its own with [`Layout::compute_subgraph`]: one drawing, never
 //! clustered.
@@ -97,6 +103,9 @@ const GHOST_GAP: f32 = 24.0;
 const GHOST_LABEL: f32 = 16.0;
 /// The room left between a transition's ghosts and the next rank.
 const GHOST_CLEARANCE: f32 = 16.0;
+/// The space left between one node's label and the next node, when
+/// [`Layout::fit_labels`] spaces them to fit.
+const LABEL_GAP: f32 = 14.0;
 /// How wide the token count under a place's name is.
 const COUNT_WIDTH: f32 = 70.0;
 
@@ -148,9 +157,11 @@ pub enum Clustering {
 }
 
 impl Clustering {
-    /// The named cluster `name` belongs to, or `None` if it belongs to the
-    /// unnamed one (or this is [`Clustering::None`]).
-    pub fn cluster_of<'a>(&self, name: &'a str) -> Option<&'a str> {
+    /// The prefix of `name` that names its cluster, or `None` if it has none
+    /// and so belongs to the unnamed cluster (or this is
+    /// [`Clustering::None`]). [`Layout::cluster_of`] answers for a laid-out
+    /// node, and gives `Some("")` for the unnamed cluster.
+    pub fn prefix_of<'a>(&self, name: &'a str) -> Option<&'a str> {
         match *self {
             Clustering::None => None,
             Clustering::NamePrefix(separator) => name
@@ -249,6 +260,11 @@ pub struct Layout {
     /// Which places are drawn as ghosts beside their transitions. Nothing
     /// by default.
     pub ghosting: Ghosting,
+    /// Whether to space the nodes of a rank so that the name drawn beside
+    /// each fits between it and its neighbour: the width of a name is
+    /// estimated from its length. Off by default, which spaces nodes
+    /// [`node_sep`](Layout::node_sep) apart whatever their names.
+    pub fit_labels: bool,
     /// The radius of a ghost: smaller than a place's.
     pub ghost_radius: f32,
     /// The distance between neighbouring ghosts on one side of a
@@ -266,6 +282,9 @@ pub struct Layout {
     cluster_index: HashMap<LayoutNode, usize>,
     /// The ghosted places of the last computation.
     ghosted: HashSet<PlaceId>,
+    /// How many bytes of its name the node's own cluster prefix takes up,
+    /// for the nodes drawn with a short name.
+    stripped: HashMap<LayoutNode, usize>,
     /// Every ghost, in declaration order of the edges, and where it is.
     ghosts: Vec<((PlaceId, TransitionId, GhostSide), Vec2)>,
 }
@@ -282,6 +301,7 @@ impl Default for Layout {
             clustering: Clustering::None,
             cluster_gap: 80.0,
             ghosting: Ghosting::default(),
+            fit_labels: false,
             ghost_radius: 14.0,
             ghost_sep: 80.0,
             nodes: HashMap::new(),
@@ -290,6 +310,7 @@ impl Default for Layout {
             clusters: Vec::new(),
             cluster_index: HashMap::new(),
             ghosted: HashSet::new(),
+            stripped: HashMap::new(),
             ghosts: Vec::new(),
         }
     }
@@ -334,9 +355,10 @@ impl Layout {
     ///
     /// The nodes are taken in the order given, which should be declaration
     /// order: ties in the layout keep it. An edge naming a node not given is
-    /// left out. Without names there is nothing to cluster by, so this
-    /// ignores [`clustering`](Layout::clustering): use
-    /// [`compute_named`](Layout::compute_named) for that.
+    /// left out. Without names there is nothing to cluster by or to ghost by
+    /// name, so this ignores [`clustering`](Layout::clustering) and
+    /// [`Ghosting::names`] (only [`Ghosting::min_degree`] applies): use
+    /// [`compute_named`](Layout::compute_named) for those.
     pub fn compute_from(
         &mut self,
         places: impl IntoIterator<Item = PlaceId>,
@@ -352,6 +374,7 @@ impl Layout {
             edges.into_iter().collect(),
             None,
             false,
+            None,
         );
     }
 
@@ -363,12 +386,19 @@ impl Layout {
     /// was taken from, and decide which places [`Ghosting::min_degree`]
     /// ghosts, so a hub is a hub in every part of the net and not only where
     /// all its edges happen to be shown.
+    ///
+    /// `focus` is the cluster the part was taken for, if any. With
+    /// [`clustering`](Layout::clustering) on, the nodes of that cluster are
+    /// drawn with their short names (see [`display_name`](Layout::display_name)),
+    /// and a ghosted place of another cluster keeps its ghosts but gets no
+    /// home node of its own: the ghosts stand for it.
     pub fn compute_subgraph(
         &mut self,
         places: impl IntoIterator<Item = (PlaceId, String)>,
         transitions: impl IntoIterator<Item = (TransitionId, String)>,
         edges: impl IntoIterator<Item = EdgeInfo>,
         whole: impl IntoIterator<Item = EdgeInfo>,
+        focus: Option<&str>,
     ) {
         self.run(
             places.into_iter().collect(),
@@ -376,6 +406,7 @@ impl Layout {
             edges.into_iter().collect(),
             Some(whole.into_iter().collect()),
             false,
+            focus,
         );
     }
 
@@ -395,6 +426,7 @@ impl Layout {
             edges.into_iter().collect(),
             None,
             true,
+            None,
         );
     }
 
@@ -409,6 +441,7 @@ impl Layout {
         given: Vec<EdgeInfo>,
         whole: Option<Vec<EdgeInfo>>,
         clustered: bool,
+        focus: Option<&str>,
     ) {
         let mut nodes: Vec<LayoutNode> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -458,6 +491,7 @@ impl Layout {
         self.clusters.clear();
         self.cluster_index.clear();
         self.ghosted.clear();
+        self.stripped.clear();
         self.ghosts.clear();
         self.ranks = 0;
 
@@ -511,13 +545,14 @@ impl Layout {
 
         // Which cluster each node is in, in order of first appearance. With
         // no clustering there is one group and no cluster.
-        let clustered = clustered && self.clustering != Clustering::None;
+        // With nothing to lay out there is nothing to cluster.
+        let clustered = clustered && self.clustering != Clustering::None && !nodes.is_empty();
         let mut cluster_names: Vec<String> = Vec::new();
         let mut group_of = vec![0_usize; nodes.len()];
         if clustered {
             let mut seen: HashMap<&str, usize> = HashMap::new();
             for (i, name) in names.iter().enumerate() {
-                let key = self.clustering.cluster_of(name).unwrap_or("");
+                let key = self.clustering.prefix_of(name).unwrap_or("");
                 group_of[i] = *seen.entry(key).or_insert_with(|| {
                     cluster_names.push(key.to_owned());
                     cluster_names.len() - 1
@@ -525,9 +560,44 @@ impl Layout {
             }
         }
         let groups = cluster_names.len().max(1);
+
+        // A node is drawn with its name minus the prefix of its own cluster:
+        // in every cluster of a clustered layout, and in the focused one of
+        // a part. A ghosted place of another cluster is left out of a part
+        // as a node, its ghosts standing for it.
+        let separator = match self.clustering {
+            Clustering::NamePrefix(separator) => Some(separator),
+            Clustering::None => None,
+        };
+        let mut labels: Vec<String> = names.clone();
+        let mut homeless = vec![false; nodes.len()];
+        if let Some(separator) = separator {
+            for (i, name) in names.iter().enumerate() {
+                let prefix = self.clustering.prefix_of(name);
+                let own = match (clustered, focus) {
+                    (true, _) => prefix,
+                    (false, Some(focus)) => prefix.filter(|p| *p == focus),
+                    (false, None) => None,
+                };
+                if let Some(prefix) = own {
+                    let cut = prefix.len() + separator.len_utf8();
+                    labels[i] = name[cut..].to_owned();
+                    self.stripped.insert(nodes[i], cut);
+                }
+                if let (Some(focus), LayoutNode::Place(id)) = (focus, nodes[i])
+                    && !clustered
+                    && self.ghosted.contains(&id)
+                    && prefix.unwrap_or("") != focus
+                {
+                    homeless[i] = true;
+                }
+            }
+        }
         let mut members: Vec<Vec<usize>> = vec![Vec::new(); groups];
         for (i, &g) in group_of.iter().enumerate() {
-            members[g].push(i);
+            if !homeless[i] {
+                members[g].push(i);
+            }
         }
 
         // Each group on its own, from its own edges.
@@ -549,7 +619,7 @@ impl Layout {
             }
             let input = Group {
                 members: group,
-                names: &names,
+                names: &labels,
                 nodes: &nodes,
                 slots: &slots,
                 inside: &inside,
@@ -647,6 +717,19 @@ impl Layout {
             self.node_sep.max(count as f32 * self.ghost_sep)
         };
         let has_ghosts = |layer: &[usize]| layer.iter().any(|&l| slot_of(l).is_some());
+        // How far a node and its label reach to either side across the rank,
+        // from its centre.
+        let room = |local: usize| {
+            let global = group.members[local];
+            let rect = self.reach(group.nodes[global], &group.names[global], Vec2::ZERO);
+            match self.direction {
+                Direction::TopDown => (-rect.min.x, rect.max.x),
+                // Across the rank is down the screen.
+                Direction::LeftRight => (rect.max.y, -rect.min.y),
+            }
+        };
+        let before_room = |local: usize| room(local).0;
+        let after_room = |local: usize| room(local).1;
 
         let mut placed = Vec::with_capacity(group.members.len());
         let mut frame: Option<Rect> = None;
@@ -665,11 +748,18 @@ impl Layout {
             }
             // Each node's slot is as wide as it needs; the centres are the
             // slots' centres, and the rank is centred on its middle centre.
+            // With `fit_labels` a gap is also at least what the name beside
+            // the node needs to its neighbour.
             let mut centres = Vec::with_capacity(layer.len());
             let mut x = 0.0_f32;
             for (order, &local) in layer.iter().enumerate() {
                 if order > 0 {
-                    x += (width(layer[order - 1]) + width(local)) / 2.0;
+                    let before = layer[order - 1];
+                    let mut gap = (width(before) + width(local)) / 2.0;
+                    if self.fit_labels {
+                        gap = gap.max(after_room(before) + before_room(local) + LABEL_GAP);
+                    }
+                    x += gap;
                 }
                 centres.push(x);
             }
@@ -882,6 +972,19 @@ impl Layout {
         self.back_edges.iter().copied()
     }
 
+    /// The name to draw beside a node, given its full name: without the
+    /// prefix of its own cluster where there is one, in a clustered layout
+    /// and for the focused cluster of a
+    /// [part](Layout::compute_subgraph). Ghosts and the places of other
+    /// clusters keep their full names. The tooltip and the inspector always
+    /// show the full name.
+    pub fn display_name<'a>(&self, node: LayoutNode, name: &'a str) -> &'a str {
+        match self.stripped.get(&node) {
+            Some(&cut) => name.get(cut..).unwrap_or(name),
+            None => name,
+        }
+    }
+
     /// Whether the last computation drew `place` as ghosts: its edges run
     /// to the ghosts beside its transitions and not to the place itself.
     pub fn is_ghosted(&self, place: PlaceId) -> bool {
@@ -926,8 +1029,10 @@ impl Layout {
             .map(|c| c.bounds)
     }
 
-    /// The cluster a node is in, or `None` without [`Clustering`] or for a
-    /// node the last computation did not see.
+    /// The cluster a node is in: its name, `Some("")` for the unnamed
+    /// cluster, or `None` without [`Clustering`] or for a node the last
+    /// computation did not see. ([`Clustering::prefix_of`] is the other way
+    /// round: `None` for the unnamed cluster.)
     pub fn cluster_of(&self, node: LayoutNode) -> Option<&str> {
         let &index = self.cluster_index.get(&node)?;
         Some(self.clusters[index].name.as_str())
@@ -1259,11 +1364,11 @@ mod tests {
     #[test]
     fn a_prefix_names_its_cluster_and_the_rest_share_an_unnamed_one() {
         let c = Clustering::NamePrefix('/');
-        assert_eq!(c.cluster_of("Def/Board"), Some("Def"));
-        assert_eq!(c.cluster_of("Def/Sub/Board"), Some("Def"));
-        assert_eq!(c.cluster_of("Board"), None);
-        assert_eq!(c.cluster_of("/Board"), None);
-        assert_eq!(Clustering::None.cluster_of("Def/Board"), None);
+        assert_eq!(c.prefix_of("Def/Board"), Some("Def"));
+        assert_eq!(c.prefix_of("Def/Sub/Board"), Some("Def"));
+        assert_eq!(c.prefix_of("Board"), None);
+        assert_eq!(c.prefix_of("/Board"), None);
+        assert_eq!(Clustering::None.prefix_of("Def/Board"), None);
     }
 
     #[test]
@@ -1524,9 +1629,118 @@ mod tests {
             [(b_go, "B/Go".to_owned())],
             edges,
             net.edges(),
+            None,
         );
         assert_eq!(layout.cluster_names().count(), 0);
         assert!(layout.is_ghosted(a_out));
         assert!(!layout.is_ghosted(b_out));
+    }
+
+    #[test]
+    fn an_empty_net_lays_out_even_when_clustered() {
+        let net = NetBuilder::new().build().expect("an empty net builds");
+        let mut layout = Layout::default().with_clustering(Clustering::NamePrefix('/'));
+        layout.compute(&net);
+        assert_eq!(layout.cluster_names().count(), 0);
+        assert!(layout.bounds().is_none());
+        layout.compute_named([], [], []);
+        layout.compute_subgraph([], [], [], [], Some("A"));
+    }
+
+    #[test]
+    fn nodes_are_drawn_without_the_prefix_of_their_own_cluster() {
+        let net = net();
+        let layout = clustered(&net);
+        let a_in = LayoutNode::Place(id_of(&net, "A/In"));
+        assert_eq!(layout.display_name(a_in, "A/In"), "In");
+        let lone = LayoutNode::Place(id_of(&net, "Lone"));
+        assert_eq!(layout.display_name(lone, "Lone"), "Lone");
+        // Without clustering, nothing is shortened.
+        let mut plain = Layout::default();
+        plain.compute(&net);
+        assert_eq!(plain.display_name(a_in, "A/In"), "A/In");
+    }
+
+    /// `A/Go` reads `A/In` and the hub `B/Hub`, and writes `A/Out`.
+    fn foreign_hub() -> Net {
+        let mut b = NetBuilder::new();
+        let a_in = b.place::<u32>("A/In");
+        let hub = b.place::<u32>("B/Hub");
+        let a_out = b.place::<u32>("A/Out");
+        b.transition(
+            "A/Go",
+            (TakeEdge(a_in), TakeEdge(hub)),
+            (a_out,),
+            |n: u32, _: u32| (n,),
+        );
+        b.build().expect("the net builds")
+    }
+
+    #[test]
+    fn a_focused_part_shortens_its_own_names_and_drops_foreign_hub_homes() {
+        let net = foreign_hub();
+        let mut layout = Layout::default()
+            .with_clustering(Clustering::NamePrefix('/'))
+            .with_ghosting(Ghosting::named(["B/Hub"]));
+        let names = |net: &Net| -> Vec<(PlaceId, String)> {
+            net.places()
+                .map(|(id, info)| (id, info.name.to_owned()))
+                .collect()
+        };
+        layout.compute_subgraph(
+            names(&net),
+            net.transitions().map(|(id, i)| (id, i.name.to_owned())),
+            net.edges(),
+            net.edges(),
+            Some("A"),
+        );
+        let (a_in, hub) = (id_of(&net, "A/In"), id_of(&net, "B/Hub"));
+        let go = transition_of(&net, "A/Go");
+        // The hub belongs to another cluster: no home node, but its ghost.
+        assert!(layout.position_of_place(hub).is_none());
+        assert!(layout.ghost_position(hub, go, GhostSide::Input).is_some());
+        assert!(layout.position_of_place(a_in).is_some());
+        assert_eq!(layout.display_name(LayoutNode::Place(a_in), "A/In"), "In");
+        assert_eq!(
+            layout.display_name(LayoutNode::Place(hub), "B/Hub"),
+            "B/Hub"
+        );
+        // A hub of the focused cluster keeps its home.
+        layout.compute_subgraph(
+            names(&net),
+            net.transitions().map(|(id, i)| (id, i.name.to_owned())),
+            net.edges(),
+            net.edges(),
+            Some("B"),
+        );
+        assert!(layout.position_of_place(hub).is_some());
+    }
+
+    #[test]
+    fn fitting_labels_spaces_a_rank_by_the_names_beside_its_nodes() {
+        let mut b = NetBuilder::new();
+        let long = "A very long place name indeed";
+        let p1 = b.place::<u32>(long);
+        let p2 = b.place::<u32>(long.to_owned() + "!");
+        let out = b.place::<u32>("Out");
+        b.transition(
+            "T",
+            (TakeEdge(p1), TakeEdge(p2)),
+            (out,),
+            |a: u32, _: u32| (a,),
+        );
+        let net = b.build().expect("the net builds");
+        let gap = |layout: &mut Layout| {
+            layout.compute(&net);
+            let a = layout.position_of_place(p1.id()).unwrap();
+            let b = layout.position_of_place(p2.id()).unwrap();
+            (a.x - b.x).abs()
+        };
+        let mut layout = Layout::default();
+        assert_eq!(gap(&mut layout), layout.node_sep);
+        layout.fit_labels = true;
+        // The left node's label sits left of the right node: room for it.
+        let needed = long.len() as f32 * PLACE_CHAR_WIDTH;
+        assert!(gap(&mut layout) > needed, "{}", gap(&mut layout));
     }
 }

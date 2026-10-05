@@ -180,7 +180,10 @@ pub(crate) fn forget_hidden_selection(index: Res<ViewIndex>, mut selection: ResM
     }
     let shown = match *selection {
         Selection::None => true,
-        Selection::Place(place) => index.places.contains_key(&place),
+        // A place with no home node is still shown by its ghosts.
+        Selection::Place(place) => {
+            index.places.contains_key(&place) || index.ghosts.keys().any(|k| k.0 == place)
+        }
         Selection::Transition(transition) => index.transitions.contains_key(&transition),
         Selection::Token { place, .. } => index.places.contains_key(&place),
     };

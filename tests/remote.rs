@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use petritype_bevy::{FiringStats, NetRes};
+use petritype_bevy::{Clustering, FiringStats, Layout, NetRes};
 
 // ----- the handshake -------------------------------------------------------------
 
@@ -614,4 +614,23 @@ fn the_rust_runner_in_process_steps_resets_and_takes_an_injection() {
         .expect("the injected token")
         .label;
     assert!(label.contains("id: 9"), "{label}");
+}
+
+#[test]
+fn a_clustered_layout_survives_a_remote_net_whose_view_starts_empty() {
+    let (mut app, handle) = scripted(Some("parcel-distribution"));
+    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')));
+    // The first frames build a view from the empty state.
+    update(&mut app);
+    connect(
+        &mut app,
+        &handle,
+        python_describe(),
+        python_load(1),
+        python_state(1),
+    );
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(index.places.len(), 4);
+    // None of the parcel net's names has a prefix: one unnamed cluster.
+    assert_eq!(index.clusters.len(), 1);
 }

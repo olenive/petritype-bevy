@@ -404,9 +404,25 @@ fn framed_bounds(layout: &Layout) -> Option<Rect> {
 
 /// Frames the net again when the [`ViewFilter`] changes: what is shown is
 /// a different drawing.
-fn refit_on_filter(filter: Option<Res<ViewFilter>>, mut view: ResMut<ViewCamera>) {
-    if filter.is_some_and(|filter| filter.is_changed()) {
-        view.fit();
+///
+/// Compares values, not change ticks: writing an equal filter every frame
+/// leaves the camera alone, and the filter the app starts with is not a
+/// change.
+fn refit_on_filter(
+    filter: Option<Res<ViewFilter>>,
+    mut view: ResMut<ViewCamera>,
+    mut seen: Local<Option<ViewFilter>>,
+) {
+    let Some(filter) = filter else {
+        return;
+    };
+    match &*seen {
+        None => *seen = Some(filter.clone()),
+        Some(old) if *old != *filter => {
+            *seen = Some(filter.clone());
+            view.fit();
+        }
+        Some(_) => {}
     }
 }
 

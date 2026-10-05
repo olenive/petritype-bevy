@@ -521,3 +521,48 @@ fn changing_the_view_filter_frames_the_net_again() {
     assert!(view(&app).auto_fit);
     assert_ne!(camera(&mut app), whole, "a different drawing, framed anew");
 }
+
+/// A camera app with a clustered two-subsystem net and a hand-set auto-fit.
+fn filter_app() -> App {
+    let mut b = NetBuilder::new();
+    let a = b.place::<u32>("A/In");
+    let out = b.place::<u32>("B/Out");
+    b.seed(a, [1]);
+    b.transition("A/Go", (TakeEdge(a),), (out,), |n: u32| (n,));
+    let mut app = with_camera(b.build().unwrap());
+    app.insert_resource(
+        Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
+    );
+    app
+}
+
+#[test]
+fn the_filter_the_app_starts_with_does_not_turn_auto_fit_back_on() {
+    let mut app = filter_app();
+    app.world_mut().resource_mut::<ViewCamera>().auto_fit = false;
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(!view(&app).auto_fit);
+}
+
+#[test]
+fn writing_an_equal_filter_every_frame_leaves_the_camera_alone() {
+    let mut app = filter_app();
+    app.update();
+    app.update();
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+    app.update();
+    app.update();
+
+    set_cursor(&mut app, Vec2::new(600.0, 300.0));
+    wheel(&mut app, MouseScrollUnit::Line, 3.0);
+    app.update();
+    assert!(!view(&app).auto_fit);
+    for _ in 0..3 {
+        // The same value, through `ResMut`: flagged as changed, not different.
+        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+        app.update();
+    }
+    assert!(!view(&app).auto_fit, "an equal write is not a new filter");
+}

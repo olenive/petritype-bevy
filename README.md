@@ -253,6 +253,11 @@ are packed in rows, in order of first declaration, into the shape that fills a
 landscape window best, `Layout::cluster_gap` apart. Edges between clusters are
 drawn straight and play no part in ranking. The renderer draws a faint
 rounded frame and a title around each cluster, under the nodes.
+In a clustered layout a node is drawn with its name minus its own cluster's
+prefix (`Board`, not `Def/Board`), which `Layout::display_name` gives; the
+tooltip and the inspector keep the full name. Setting `Layout::fit_labels`
+also spaces the nodes of a rank so that the name beside each (estimated from
+its length) fits between it and its neighbour, which the default does not.
 `Layout::cluster_names`, `cluster_bounds` and `cluster_of` expose the result
 (the bounds include room for labels and a title strip), and each cluster is a
 `ClusterView` entity. It is off by default:
@@ -298,7 +303,8 @@ around it, and the camera frames it again. Set it from any system:
 
 ```rust
 fn show_def(mut filter: ResMut<ViewFilter>) {
-    *filter = ViewFilter::cluster("Def");
+    // Writing an equal filter is harmless, but `set_if_neq` says so.
+    filter.set_if_neq(ViewFilter::cluster("Def"));
 }
 ```
 
@@ -307,7 +313,10 @@ node has no entity: it cannot be drawn, hovered or picked, and nothing else
 had to learn about the filter. A firing of a hidden transition does not
 animate across the view: the tokens it adds to or removes from a shown place
 just appear or vanish. Tokens in flight at the moment of a switch are
-dropped, and a selection the filter hides is cleared. A cluster name the
+dropped, and a selection the filter hides is cleared. In a filtered view a
+ghosted place that belongs to another cluster has no home node of its own:
+its ghosts stand for it. The filtered cluster's own nodes get short names,
+and other clusters' places and all ghosts keep their full names. A cluster name the
 layout does not have, or a layout without `Clustering`, shows everything.
 
 Tokens are small circles packed inside their place: one in the centre, a ring

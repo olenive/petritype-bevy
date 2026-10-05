@@ -25,7 +25,7 @@ use bevy::sprite::Anchor;
 use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::inspector::InspectorPlugin;
-use crate::layout::{Direction, Layout};
+use crate::layout::{Direction, Layout, LayoutNode};
 use crate::mirror::MirrorSystems;
 use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
@@ -277,6 +277,9 @@ fn attach_place_visuals(
     };
     for (entity, view) in &places {
         let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
+        let name = layout
+            .display_name(LayoutNode::Place(view.id), &name)
+            .to_owned();
         commands.entity(entity).insert((
             Mesh2d(assets.place_mesh.clone()),
             MeshMaterial2d(assets.place_material(view.state)),
@@ -398,6 +401,9 @@ fn attach_transition_visuals(
             .transition(view.id)
             .map(|info| info.name)
             .unwrap_or_default();
+        let name = layout
+            .display_name(LayoutNode::Transition(view.id), &name)
+            .to_owned();
         commands.entity(entity).insert(Sprite::from_color(
             transition_colour(&palette, view.state),
             layout.transition_size,
@@ -628,12 +634,10 @@ fn draw_edges(
         let step = std::f32::consts::TAU / GHOST_DASHES as f32;
         for k in 0..GHOST_DASHES {
             let from = k as f32 * step;
-            let points: Vec<Vec2> = (0..=3)
-                .map(|i| {
-                    let angle = from + step * 0.6 * i as f32 / 3.0;
-                    centre + Vec2::from_angle(angle) * layout.ghost_radius
-                })
-                .collect();
+            let points = (0..=3).map(|i| {
+                let angle = from + step * 0.6 * i as f32 / 3.0;
+                centre + Vec2::from_angle(angle) * layout.ghost_radius
+            });
             gizmos.linestrip_2d(points, outline);
         }
     }

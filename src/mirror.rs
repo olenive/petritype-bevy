@@ -86,6 +86,12 @@ struct Held(Duration);
 /// Read it with `MessageReader<PetritypeEvent>` in a system ordered after
 /// [`MirrorSystems::Mirror`]. (Bevy 0.19 calls a buffered event a *message*;
 /// `Event` is the observer-side trait.)
+///
+/// Under a [`ViewFilter`], an event may name a place, a transition or a token
+/// the view does not show, and so [`ViewIndex`] has no entry for it: look
+/// ids up with `get`, never by indexing or unwrapping. The same goes for the
+/// events re-emitted when the view is rebuilt for a new filter: they were
+/// not applied to the new view, and the tokens they name may be gone.
 #[derive(Message, Debug, Clone)]
 pub struct PetritypeEvent(
     /// The event, exactly as the net logged it.
@@ -194,8 +200,10 @@ impl Plugin for MirrorPlugin {
 ///
 /// A no-op unless the net's [`Epoch`], or the [`ViewFilter`], differs from
 /// the one the view was built from, which is how it can sit in both `Startup` and `Update`.
-/// A rebuild despawns everything first and then discards the pending events,
-/// because the fresh view was read from the state those events led to.
+/// A rebuild despawns everything first. The fresh view was read from the
+/// state the pending events led to, so they are not applied: when the net is
+/// a new one they are discarded, and when only the filter changed they are
+/// re-emitted as [`PetritypeEvent`]s for whoever counts them.
 #[allow(clippy::too_many_arguments)]
 fn build_view(
     mut commands: Commands,
@@ -248,6 +256,7 @@ fn build_view(
                     part.1.iter().cloned(),
                     part.2.iter().copied(),
                     all_edges.iter().copied(),
+                    filter.cluster_name(),
                 );
                 part
             }
@@ -282,7 +291,11 @@ fn build_view(
     }
 
     for (place, name) in &places {
-        let centre = layout.position_of_place(*place).unwrap_or_default();
+        // A ghosted place of another cluster has no home node in a filtered
+        // view: its ghosts stand for it.
+        let Some(centre) = layout.position_of_place(*place) else {
+            continue;
+        };
         let entity = commands
             .spawn((
                 PlaceView {
@@ -453,7 +466,7 @@ fn shown(
     if layout.clustering == Clustering::None {
         return None;
     }
-    let in_cluster = |name: &str| layout.clustering.cluster_of(name).unwrap_or("") == wanted;
+    let in_cluster = |name: &str| layout.clustering.prefix_of(name).unwrap_or("") == wanted;
     let own: HashSet<TransitionId> = transitions
         .iter()
         .filter(|(_, name)| in_cluster(name))

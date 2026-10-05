@@ -1511,3 +1511,54 @@ fn changing_the_filter_clears_a_selection_it_hides_and_keeps_the_stats() {
     assert_eq!(*app.world().resource::<Selection>(), Selection::None);
     assert_eq!(app.world().resource::<FiringStats>().fired(sp.a_go), 1);
 }
+
+#[test]
+fn an_empty_net_builds_a_clustered_view_without_panicking() {
+    let net = NetBuilder::new().build().expect("an empty net builds");
+    let mut app = headless(net);
+    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')));
+    update(&mut app);
+    update(&mut app);
+    assert!(app.world().resource::<ViewIndex>().clusters.is_empty());
+}
+
+#[test]
+fn a_filtered_view_has_no_home_node_for_a_foreign_hub_but_keeps_its_ghosts() {
+    let mut b = NetBuilder::new();
+    let a_in = b.place::<u32>("A/In");
+    let hub = b.place::<u32>("B/Hub");
+    let a_out = b.place::<u32>("A/Out");
+    b.seed(a_in, [1]);
+    b.seed(hub, [2]);
+    let go = b
+        .transition(
+            "A/Go",
+            (TakeEdge(a_in), TakeEdge(hub)),
+            (a_out,),
+            |n: u32, _: u32| (n,),
+        )
+        .id();
+    let mut app = headless(b.build().unwrap());
+    app.insert_resource(
+        Layout::default()
+            .with_clustering(Clustering::NamePrefix('/'))
+            .with_ghosting(Ghosting::named(["B/Hub"])),
+    )
+    .insert_resource(ViewFilter::cluster("A"));
+    app.update();
+    let index = app.world().resource::<ViewIndex>();
+    assert!(
+        !index.places.contains_key(&hub.id()),
+        "the ghost stands for it"
+    );
+    assert!(index.ghosts.contains_key(&(hub.id(), go, GhostSide::Input)));
+    assert_eq!(index.places.len(), 2);
+
+    // Picking the ghost selects the hub, and the view keeps that selection.
+    *app.world_mut().resource_mut::<Selection>() = Selection::Place(hub.id());
+    app.update();
+    assert_eq!(
+        *app.world().resource::<Selection>(),
+        Selection::Place(hub.id())
+    );
+}
