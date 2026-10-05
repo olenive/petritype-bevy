@@ -12,6 +12,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use petritype::{EdgeKind, PlaceId, TokenId, TransitionId};
 
+use crate::layout::GhostSide;
 use crate::reader::Epoch;
 
 /// How long a [`Flash`] or a [`PlaceFlash`] lasts.
@@ -220,6 +221,33 @@ impl Tween {
     }
 }
 
+/// The entity for one ghost of a ghosted place: a small copy of it beside one
+/// transition, which the edge between the two runs to instead of the place.
+///
+/// A ghost holds no tokens. It mirrors the highlight of the place it
+/// belongs to, and hovering or selecting it is hovering or selecting that
+/// place. See [`Ghosting`](crate::Ghosting).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GhostView {
+    /// The place this is a ghost of.
+    pub place: PlaceId,
+    /// The transition it sits beside.
+    pub transition: TransitionId,
+    /// Which side of the transition: the ghost of an input or of an output.
+    pub side: GhostSide,
+    /// The home place's highlight, copied every frame.
+    pub state: PlaceState,
+}
+
+/// A token on its way through a ghosted edge into its place: it travels to
+/// the ghost at this position, and when it gets there it snaps to its slot in
+/// the place instead of crossing the drawing.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct ViaGhost(
+    /// Where the ghost is.
+    pub Vec2,
+);
+
 /// The entity for one cluster of a clustered [`Layout`](crate::Layout): the
 /// frame the renderer draws around a subsystem, and its title.
 ///
@@ -275,6 +303,8 @@ pub struct ViewIndex {
     pub tokens: HashMap<TokenId, Entity>,
     /// One entity per edge, in the order the source reported them.
     pub edges: Vec<Entity>,
+    /// One entity per ghost, by the place, the transition and the side.
+    pub ghosts: HashMap<(PlaceId, TransitionId, GhostSide), Entity>,
     /// One entity per cluster, in the layout's packing order. Empty unless
     /// the layout is clustered.
     pub clusters: Vec<Entity>,

@@ -30,12 +30,16 @@ use crate::mirror::MirrorSystems;
 use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, PlaceState, PlaceView, TokenOverflow,
-    TokenView, TransitionState, TransitionView, Tween,
+    ClusterView, Departing, EdgeView, EdgeViewKind, GhostView, PlaceState, PlaceView,
+    TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
 };
 
 /// How long an arrowhead is.
 const TIP_LENGTH: f32 = 10.0;
+/// How much of a place's fill alpha its ghosts keep.
+const GHOST_FILL: f32 = 0.45;
+/// How many dashes a ghost's outline is drawn with.
+const GHOST_DASHES: usize = 10;
 /// How many straight segments a curved back-edge is drawn with.
 const CURVE_SEGMENTS: usize = 20;
 
@@ -68,6 +72,10 @@ struct HasEdgeCamera;
 struct ViewAssets {
     place_mesh: Handle<Mesh>,
     token_mesh: Handle<Mesh>,
+    ghost_mesh: Handle<Mesh>,
+    ghost_idle: Handle<ColorMaterial>,
+    ghost_input: Handle<ColorMaterial>,
+    ghost_output: Handle<ColorMaterial>,
     place_idle: Handle<ColorMaterial>,
     place_input: Handle<ColorMaterial>,
     place_output: Handle<ColorMaterial>,
@@ -82,6 +90,21 @@ impl ViewAssets {
             PlaceState::OutputSelected => self.place_output.clone(),
         }
     }
+}
+
+impl ViewAssets {
+    fn ghost_material(&self, state: PlaceState) -> Handle<ColorMaterial> {
+        match state {
+            PlaceState::Idle => self.ghost_idle.clone(),
+            PlaceState::InputSelected => self.ghost_input.clone(),
+            PlaceState::OutputSelected => self.ghost_output.clone(),
+        }
+    }
+}
+
+/// A place's fill, fainter, for its ghosts.
+fn ghost_fill(colour: Color) -> Color {
+    colour.with_alpha(colour.alpha() * GHOST_FILL)
 }
 
 /// The text beside a place showing how many tokens it holds.
@@ -123,7 +146,9 @@ impl Plugin for RenderPlugin {
                     attach_transition_visuals,
                     attach_token_visuals,
                     attach_cluster_visuals,
+                    attach_ghost_visuals,
                     restyle_places,
+                    restyle_ghosts,
                     restyle_transitions,
                     recolour_materials,
                     // After the mesh, whose `Visibility` comes with it, so a
@@ -154,6 +179,10 @@ fn setup_render(
     commands.insert_resource(ViewAssets {
         place_mesh: meshes.add(Circle::new(layout.place_radius)),
         token_mesh: meshes.add(Circle::new(layout.token_radius)),
+        ghost_mesh: meshes.add(Circle::new(layout.ghost_radius)),
+        ghost_idle: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_fill))),
+        ghost_input: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_input))),
+        ghost_output: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_output))),
         place_idle: materials.add(ColorMaterial::from_color(palette.place_fill)),
         place_input: materials.add(ColorMaterial::from_color(palette.place_input)),
         place_output: materials.add(ColorMaterial::from_color(palette.place_output)),
@@ -271,6 +300,61 @@ fn attach_place_visuals(
             ChildOf(entity),
             Name::new("place count"),
         ));
+    }
+}
+
+/// A small faint circle with the place's name, for every ghost.
+fn attach_ghost_visuals(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    net: NetReader,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    ghosts: Query<(Entity, &GhostView), Added<GhostView>>,
+) {
+    let net = net.view();
+    let label = theme.palette().label;
+    for (entity, view) in &ghosts {
+        let name = net.place(view.place).map(|p| p.name).unwrap_or_default();
+        // The name goes beyond the ghost, away from its transition; beside
+        // a left-right layout's stacked ghosts, above.
+        let (offset, anchor) = match (layout.direction, view.side) {
+            (Direction::TopDown, crate::GhostSide::Output) => (
+                Vec2::new(0.0, -layout.ghost_radius - 2.0),
+                Anchor::TOP_CENTER,
+            ),
+            _ => (
+                Vec2::new(0.0, layout.ghost_radius + 2.0),
+                Anchor::BOTTOM_CENTER,
+            ),
+        };
+        commands.entity(entity).insert((
+            Mesh2d(assets.ghost_mesh.clone()),
+            MeshMaterial2d(assets.ghost_material(view.state)),
+        ));
+        commands.spawn((
+            Text2d::new(name),
+            TextFont::from_font_size(10.0),
+            TextColor(label),
+            Paint::Label,
+            anchor,
+            Transform::from_translation(offset.extend(1.0)),
+            ChildOf(entity),
+            Name::new("ghost name"),
+        ));
+    }
+}
+
+/// Swaps a ghost's material when the highlight it mirrors changes.
+fn restyle_ghosts(
+    assets: Res<ViewAssets>,
+    mut ghosts: Query<(&GhostView, &mut MeshMaterial2d<ColorMaterial>), Changed<GhostView>>,
+) {
+    for (view, mut material) in &mut ghosts {
+        let wanted = assets.ghost_material(view.state);
+        if material.0 != wanted {
+            material.0 = wanted;
+        }
     }
 }
 
@@ -399,6 +483,9 @@ fn recolour_materials(
     }
     let palette = theme.palette();
     for (handle, colour) in [
+        (&assets.ghost_idle, ghost_fill(palette.place_fill)),
+        (&assets.ghost_input, ghost_fill(palette.place_input)),
+        (&assets.ghost_output, ghost_fill(palette.place_output)),
         (&assets.place_idle, palette.place_fill),
         (&assets.place_input, palette.place_input),
         (&assets.place_output, palette.place_output),
@@ -460,16 +547,25 @@ fn update_place_counts(
     }
 }
 
+/// The outline of a node, as far as an arrow is concerned.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    /// A place or a ghost.
+    Circle(f32),
+    /// A transition.
+    Box,
+}
+
 /// Where a ray from a node's centre toward `toward` leaves the node's
 /// shape, so that an arrow starts and ends on the outline and its head is
 /// not hidden under the node.
-fn boundary(layout: &Layout, centre: Vec2, is_place: bool, toward: Vec2) -> Vec2 {
+fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2) -> Vec2 {
     let direction = (toward - centre).normalize_or_zero();
     if direction == Vec2::ZERO {
         return centre;
     }
-    let reach = if is_place {
-        layout.place_radius
+    let reach = if let Shape::Circle(radius) = shape {
+        radius
     } else {
         let half = layout.transition_size / 2.0;
         let along_x = if direction.x.abs() > f32::EPSILON {
@@ -491,14 +587,16 @@ fn boundary(layout: &Layout, centre: Vec2, is_place: bool, toward: Vec2) -> Vec2
 /// mode, so a theme change is just a different colour next frame. The
 /// edges go to the [`EdgeCamera`], under the nodes; the outlines stay on
 /// top of the fills.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw_edges(
     mut gizmos: Gizmos,
     mut edge_gizmos: Gizmos<EdgeGizmos>,
     layout: Res<Layout>,
     theme: Res<Theme>,
     edges: Query<&EdgeView>,
-    nodes: Query<(&GlobalTransform, Has<PlaceView>)>,
+    nodes: Query<(&GlobalTransform, Has<PlaceView>, Has<GhostView>)>,
     places: Query<&GlobalTransform, With<PlaceView>>,
+    ghosts: Query<&GlobalTransform, With<GhostView>>,
 ) {
     let palette = theme.palette();
     for name in layout.cluster_names() {
@@ -521,20 +619,47 @@ fn draw_edges(
             )
             .resolution(64);
     }
+    // A ghost's outline is dashed, and thinner than a place's.
+    let outline = palette.place_outline.with_alpha(0.7);
+    for ghost in &ghosts {
+        let centre = ghost.translation().truncate();
+        let step = std::f32::consts::TAU / GHOST_DASHES as f32;
+        for k in 0..GHOST_DASHES {
+            let from = k as f32 * step;
+            let points: Vec<Vec2> = (0..=3)
+                .map(|i| {
+                    let angle = from + step * 0.6 * i as f32 / 3.0;
+                    centre + Vec2::from_angle(angle) * layout.ghost_radius
+                })
+                .collect();
+            gizmos.linestrip_2d(points, outline);
+        }
+    }
+    let shape_of = |is_place: bool, is_ghost: bool| {
+        if is_ghost {
+            Shape::Circle(layout.ghost_radius)
+        } else if is_place {
+            Shape::Circle(layout.place_radius)
+        } else {
+            Shape::Box
+        }
+    };
     for edge in &edges {
-        let (Ok((from, from_is_place)), Ok((to, to_is_place))) =
+        let (Ok((from, from_place, from_ghost)), Ok((to, to_place, to_ghost))) =
             (nodes.get(edge.from), nodes.get(edge.to))
         else {
             continue;
         };
+        let from_shape = shape_of(from_place, from_ghost);
+        let to_shape = shape_of(to_place, to_ghost);
         let (a, b) = (from.translation().truncate(), to.translation().truncate());
         let colour = match edge.kind {
             EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
             _ => palette.edge,
         };
         if !edge.back {
-            let start = boundary(&layout, a, from_is_place, b);
-            let end = boundary(&layout, b, to_is_place, a);
+            let start = boundary(&layout, a, from_shape, b);
+            let end = boundary(&layout, b, to_shape, a);
             edge_gizmos
                 .arrow_2d(start, end, colour)
                 .with_tip_length(TIP_LENGTH);
@@ -543,8 +668,8 @@ fn draw_edges(
         // A back-edge bows out to the side the ranks do not grow toward, as
         // a quadratic curve through a control point off to that side.
         let control = (a + b) / 2.0 + layout.bow_side() * layout.bow(a, b);
-        let start = boundary(&layout, a, from_is_place, control);
-        let end = boundary(&layout, b, to_is_place, control);
+        let start = boundary(&layout, a, from_shape, control);
+        let end = boundary(&layout, b, to_shape, control);
         let at = |t: f32| {
             let u = 1.0 - t;
             u * u * start + 2.0 * u * t * control + t * t * end

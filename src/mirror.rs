@@ -11,15 +11,16 @@ use std::time::Duration;
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
 
-use crate::layout::{Layout, LayoutNode};
+use crate::layout::{GhostSide, Layout, LayoutNode};
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
 use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper};
 use crate::selection;
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, Flash, PlaceFlash, PlaceState, PlaceView,
-    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, Flash, GhostView, PlaceFlash, PlaceState,
+    PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
+    ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -171,6 +172,7 @@ impl Plugin for MirrorPlugin {
                         tick_tweens,
                         tick_flash,
                         tick_place_flash,
+                        mirror_ghost_states,
                         derive_transition_states,
                         selection::track_firings,
                         selection::forget_stale_selection,
@@ -213,6 +215,7 @@ fn build_view(
         .chain(index.tokens.values())
         .chain(index.edges.iter())
         .chain(index.clusters.iter())
+        .chain(index.ghosts.values())
         .copied()
         .chain(departing.iter())
     {
@@ -309,6 +312,31 @@ fn build_view(
         index.transition_order.push(*transition);
     }
 
+    let ghosts: Vec<_> = layout
+        .ghosts()
+        .filter_map(|key| Some((key, layout.ghost_position(key.0, key.1, key.2)?)))
+        .collect();
+    for (key, at) in ghosts {
+        let name = places
+            .iter()
+            .find(|(id, _)| *id == key.0)
+            .map(|(_, name)| name.as_str())
+            .unwrap_or_default();
+        let entity = commands
+            .spawn((
+                GhostView {
+                    place: key.0,
+                    transition: key.1,
+                    side: key.2,
+                    state: PlaceState::Idle,
+                },
+                Name::new(format!("ghost {name}")),
+                Transform::from_translation(at.extend(NODE_Z)),
+            ))
+            .id();
+        index.ghosts.insert(key, entity);
+    }
+
     for edge in edges {
         let (from, to, kind) = match edge {
             EdgeInfo::Input {
@@ -333,8 +361,17 @@ fn build_view(
             // does not know about is simply not drawn.
             _ => continue,
         };
+        // A ghosted place is joined through its ghost beside the transition.
         let entity_of = |node: LayoutNode| match node {
-            LayoutNode::Place(p) => index.places.get(&p).copied(),
+            LayoutNode::Place(p) => match (from, to) {
+                (LayoutNode::Transition(t), _) if layout.is_ghosted(p) => {
+                    index.ghosts.get(&(p, t, GhostSide::Output)).copied()
+                }
+                (_, LayoutNode::Transition(t)) if layout.is_ghosted(p) => {
+                    index.ghosts.get(&(p, t, GhostSide::Input)).copied()
+                }
+                _ => index.places.get(&p).copied(),
+            },
             LayoutNode::Transition(t) => index.transitions.get(&t).copied(),
         };
         let (Some(from_entity), Some(to_entity)) = (entity_of(from), entity_of(to)) else {
@@ -389,7 +426,14 @@ impl Apply<'_> {
     /// already has one. It starts at `origin` and travels to its slot, or —
     /// with no origin — snaps into its slot. One that travels waits
     /// [`hold`](Apply::hold) before it moves.
-    fn arrive(&mut self, place: PlaceId, token: TokenId, origin: Option<Vec2>) {
+    ///
+    /// With `via`, the token comes in through a ghost of the place: it
+    /// travels from `origin` to the ghost, and only then belongs to its slot.
+    fn arrive(&mut self, place: PlaceId, token: TokenId, origin: Option<Vec2>, via: Option<Vec2>) {
+        // A place the view does not show has no tokens to draw.
+        if !self.index.places.contains_key(&place) {
+            return;
+        }
         self.dirty.0.insert(place);
         if self.index.tokens.contains_key(&token) {
             return;
@@ -409,8 +453,13 @@ impl Apply<'_> {
         ));
         if origin.is_none() {
             entity.insert(Unplaced);
-        } else if !self.hold.is_zero() {
-            entity.insert(Held(self.hold));
+        } else {
+            if !self.hold.is_zero() {
+                entity.insert(Held(self.hold));
+            }
+            if let Some(ghost) = via {
+                entity.insert(ViaGhost(ghost));
+            }
         }
         let entity = entity.id();
         self.spawned.insert(entity, start);
@@ -419,29 +468,48 @@ impl Apply<'_> {
 
     /// Turns the entity for a consumed token into a [`Departing`] one,
     /// travelling from wherever it is now to the transition that took it.
+    ///
+    /// Through a ghost of the place it starts at the ghost, not at its slot,
+    /// and a transition the view does not show (it is filtered out) takes
+    /// the token without a journey.
     fn depart(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
         self.dirty.0.insert(place);
         let Some(entity) = self.index.tokens.remove(&token) else {
             return;
         };
-        let from = self
-            .transforms
-            .get(entity)
-            .map(|t| t.translation.truncate())
-            .ok()
+        let Some(to) = self.layout.position_of_transition(transition) else {
+            self.commands.entity(entity).despawn();
+            return;
+        };
+        let ghost = self
+            .layout
+            .ghost_position(place, transition, GhostSide::Input);
+        let from = ghost
+            .or_else(|| {
+                self.transforms
+                    .get(entity)
+                    .map(|t| t.translation.truncate())
+                    .ok()
+            })
             .or_else(|| self.spawned.get(&entity).copied())
             .unwrap_or_default();
-        let to = self
-            .layout
-            .position_of_transition(transition)
-            .unwrap_or(from);
-        self.commands
-            .entity(entity)
-            .remove::<(TokenView, TokenOverflow, Unplaced, StaleLabel)>()
+        let mut entity = self.commands.entity(entity);
+        entity
+            .remove::<(
+                TokenView,
+                TokenOverflow,
+                Unplaced,
+                StaleLabel,
+                ViaGhost,
+                Held,
+            )>()
             .insert((
                 Departing { transition, token },
                 Tween::new(from, to, self.tween),
             ));
+        if ghost.is_some() {
+            entity.insert(Transform::from_translation(from.extend(TOKEN_Z)));
+        }
     }
 
     /// Despawns the entity for a token taken out from outside the net.
@@ -473,7 +541,10 @@ impl Apply<'_> {
     fn produced(&mut self, transition: TransitionId, produced: &[(PlaceId, TokenId)]) {
         let origin = self.centre_of(transition);
         for &(place, token) in produced {
-            self.arrive(place, token, origin);
+            let via = self
+                .layout
+                .ghost_position(place, transition, GhostSide::Output);
+            self.arrive(place, token, origin, via);
             self.highlight(place, PlaceState::OutputSelected);
         }
     }
@@ -562,7 +633,10 @@ fn mirror_events(
                         // they had: travel back from the transition, or stay
                         // put if a sequential `step` never moved them.
                         let origin = apply.centre_of(*transition);
-                        apply.arrive(place, token, origin);
+                        let via = apply
+                            .layout
+                            .ghost_position(place, *transition, GhostSide::Input);
+                        apply.arrive(place, token, origin, via);
                     } else {
                         apply.depart(place, token, *transition);
                     }
@@ -571,7 +645,7 @@ fn mirror_events(
                     apply.commands.entity(entity).insert(Flash::default());
                 }
             }
-            NetEvent::Added { place, token } => apply.arrive(*place, *token, None),
+            NetEvent::Added { place, token } => apply.arrive(*place, *token, None, None),
             NetEvent::Removed { place, token } => apply.vanish(*place, *token),
             NetEvent::Mutated { token, .. } => {
                 if let Some(&entity) = apply.index.tokens.get(token) {
@@ -641,6 +715,7 @@ fn layout_tokens(
             Option<&Held>,
             Has<Unplaced>,
             Has<TokenOverflow>,
+            Option<&ViaGhost>,
         ),
         With<TokenView>,
     >,
@@ -654,13 +729,23 @@ fn layout_tokens(
             let Some(&entity) = index.tokens.get(&token) else {
                 continue;
             };
-            let Ok((mut transform, tween, held, unplaced, overflow)) = tokens.get_mut(entity)
+            let Ok((mut transform, tween, held, unplaced, overflow, via)) = tokens.get_mut(entity)
             else {
                 continue;
             };
             let mut entity = commands.entity(entity);
             if held.is_some() {
                 entity.remove::<Held>();
+            }
+            if let Some(&ViaGhost(ghost)) = via {
+                // On its way through a ghost: leave it to travel there. It
+                // goes to its slot once it arrives (see `tick_tweens`).
+                if tween.is_none() {
+                    let delay = held.map_or(Duration::ZERO, |Held(delay)| *delay);
+                    let here = transform.translation.truncate();
+                    entity.insert(Tween::new(here, ghost, duration).delayed(delay));
+                }
+                continue;
             }
             let Some(slot) = layout.position_of_token(place, k) else {
                 // Not drawn: park it at the centre, out of everyone's way.
@@ -691,21 +776,56 @@ fn layout_tokens(
 
 /// Moves every tweening entity along its path, and despawns a departing
 /// token when it reaches its transition.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn tick_tweens(
     mut commands: Commands,
     time: Res<Time>,
-    mut tweens: Query<(Entity, &mut Tween, &mut Transform, Has<Departing>)>,
+    mut dirty: ResMut<DirtyPlaces>,
+    mut tweens: Query<(
+        Entity,
+        &mut Tween,
+        &mut Transform,
+        Has<Departing>,
+        Option<&ViaGhost>,
+        Option<&TokenView>,
+    )>,
 ) {
-    for (entity, mut tween, mut transform, departing) in &mut tweens {
+    for (entity, mut tween, mut transform, departing, via, token) in &mut tweens {
         tween.elapsed += time.delta();
         let z = transform.translation.z;
         transform.translation = tween.position().extend(z);
         if tween.is_finished() {
             if departing {
                 commands.entity(entity).despawn();
+            } else if let (Some(_), Some(token)) = (via, token) {
+                // Arrived at the ghost: it belongs to its place now, and
+                // the next layout pass snaps it to its slot.
+                commands
+                    .entity(entity)
+                    .remove::<(Tween, ViaGhost)>()
+                    .insert(Unplaced);
+                dirty.0.insert(token.place);
             } else {
                 commands.entity(entity).remove::<Tween>();
             }
+        }
+    }
+}
+
+/// Copies each place's highlight onto its ghosts.
+fn mirror_ghost_states(
+    index: Res<ViewIndex>,
+    places: Query<&PlaceView>,
+    mut ghosts: Query<&mut GhostView>,
+) {
+    for mut ghost in &mut ghosts {
+        let Some(&entity) = index.places.get(&ghost.place) else {
+            continue;
+        };
+        if let Ok(place) = places.get(entity)
+            && ghost.state != place.state
+        {
+            ghost.state = place.state;
         }
     }
 }

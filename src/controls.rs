@@ -17,7 +17,9 @@ use crate::reset::{NetFactory, ResetNet, reset_blocker};
 use crate::run::{RunMode, Stepper};
 use crate::selection::{Inspector, Selection, pick};
 use crate::theme::{Paint, Theme};
-use crate::view::{PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView};
+use crate::view::{
+    GhostView, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
+};
 
 /// The height of the control bar, in logical pixels.
 pub const BAR_HEIGHT: f32 = 40.0;
@@ -359,6 +361,7 @@ fn hover(
     tokens: Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
     transitions: Query<(&TransitionView, &GlobalTransform)>,
     places: Query<(&PlaceView, &GlobalTransform)>,
+    ghosts: Query<(&GhostView, &GlobalTransform)>,
     buttons: Query<(&Interaction, &ControlButton)>,
     factory: Option<Res<NetFactory>>,
     mut tooltip: Query<&mut Node, With<Tooltip>>,
@@ -390,6 +393,7 @@ fn hover(
             tokens.iter().map(|(v, t)| (v.place, v.id, at(t))),
             transitions.iter().map(|(v, t)| (v.id, at(t))),
             places.iter().map(|(v, t)| (v.id, at(t))),
+            ghosts.iter().map(|(v, t)| (v.place, at(t))),
         );
         let state = |id| {
             transitions

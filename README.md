@@ -261,6 +261,32 @@ rounded frame and a title around each cluster, under the nodes.
 .insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
 ```
 
+### Ghosts
+
+A hub place that dozens of transitions read or write puts a long edge across
+the drawing for each one. Name it in `Layout::ghosting` (or ghost every place
+with at least some number of edges) and those edges are not drawn to it.
+The place keeps one home node, in its cluster, holding its tokens and count;
+each transition it is joined to gets a small, faint, dashed-outline ghost of
+it instead, above the transition for an input edge and below for an output
+one (left and right in a left-right layout), and the edge runs between the
+two. Ghosts and their edges are left out of ranking and ordering, so a hub no
+longer distorts the layout, and the layout leaves room for them.
+
+```rust
+Layout::default()
+    .with_clustering(Clustering::NamePrefix('/'))
+    .with_ghosting(Ghosting::named(["Out/Events", "Core/Dice"]))
+```
+
+A ghost shows its home place's highlight, and hovering or selecting it is
+hovering or selecting that place (the ghosts of a selected place are ringed
+too). Tokens stay in the home place: one taken through a ghosted edge flies
+from the ghost to the transition, and one put through a ghosted edge flies
+from the transition to the ghost and then snaps into its slot, so nothing
+crosses the screen. `Layout::is_ghosted`, `ghosts` and `ghost_position`
+expose the result, and each ghost is a `GhostView` entity.
+
 Tokens are small circles packed inside their place: one in the centre, a ring
 of 6, then a ring of 12. A place holding more than 19 draws 19 and its count
 says the rest.

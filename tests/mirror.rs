@@ -21,10 +21,10 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use petritype::{Net, NetBuilder, PlaceId, PlaceRef, TakeAllEdge, TakeEdge, TokenId, TransitionId};
 use petritype_bevy::{
-    Departing, Direction, EdgeView, Epoch, Executor, Generation, Layout, LayoutNode, MirrorPlugin,
-    NetFactory, NetRes, Pace, Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, StepPhase,
-    Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, TokenOverflow, TokenView, TransitionState,
-    TransitionView, Tween, ViewIndex,
+    Departing, Direction, EdgeView, Epoch, Executor, Generation, GhostSide, GhostView, Ghosting,
+    Layout, LayoutNode, MirrorPlugin, NetFactory, NetRes, Pace, Paint, Palette, PlaceState,
+    PlaceView, ResetNet, RunMode, StepPhase, Stepper, TOKEN_CAPACITY, Theme, ThemePlugin,
+    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewIndex,
 };
 
 /// How much time one `app.update()` takes, as far as the app is concerned.
@@ -1230,4 +1230,139 @@ fn a_clustered_layout_spawns_one_cluster_entity_per_cluster() {
         .get::<petritype_bevy::ClusterView>(index.clusters[0])
         .unwrap();
     assert_eq!(view.name, "");
+}
+
+// ----- ghosts -------------------------------------------------------------
+
+/// `Hub -> Use -> (Out, Hub)`, with one token in the hub.
+fn hub_net() -> (Net, PlaceRef<u32>, PlaceRef<u32>, TransitionId) {
+    let mut b = NetBuilder::new();
+    let hub = b.place::<u32>("Hub");
+    let out = b.place::<u32>("Out");
+    b.seed(hub, [1]);
+    let t = b
+        .transition("Use", (TakeEdge(hub),), (out, hub), |n: u32| (n, n + 1))
+        .id();
+    (b.build().expect("the net builds"), hub, out, t)
+}
+
+fn ghosting_app(tween: Duration) -> (App, PlaceRef<u32>, PlaceRef<u32>, TransitionId) {
+    let (net, hub, out, t) = hub_net();
+    let mut app = headless(net);
+    app.insert_resource(Layout::default().with_ghosting(Ghosting::named(["Hub"])));
+    app.insert_resource(Pace {
+        step_tween: tween,
+        activate_tween: tween,
+    });
+    update(&mut app);
+    (app, hub, out, t)
+}
+
+fn fire(app: &mut App, t: TransitionId) {
+    let mut net = app.world_mut().resource_mut::<NetRes>();
+    let completed = net.0.launch(t).unwrap().run();
+    net.0.distribute(completed).unwrap();
+}
+
+#[test]
+fn a_ghosted_place_has_a_ghost_per_transition_and_side_and_its_edges_run_to_them() {
+    let (mut app, hub, _, t) = ghosting_app(Duration::ZERO);
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(index.ghosts.len(), 2);
+    let input = index.ghosts[&(hub.id(), t, GhostSide::Input)];
+    let output = index.ghosts[&(hub.id(), t, GhostSide::Output)];
+    let home = index.places[&hub.id()];
+    let transition = index.transitions[&t];
+    let edges: Vec<EdgeView> = index
+        .edges
+        .iter()
+        .map(|&e| *app.world().get::<EdgeView>(e).unwrap())
+        .collect();
+    assert_eq!(edges.len(), 3);
+    assert!(edges.iter().all(|e| e.from != home && e.to != home));
+    assert!(edges.iter().any(|e| e.from == input && e.to == transition));
+    assert!(edges.iter().any(|e| e.from == transition && e.to == output));
+    // The home node still holds the token.
+    assert_eq!(count_of::<TokenView>(&mut app), 1);
+}
+
+#[test]
+fn a_ghost_mirrors_the_highlight_of_its_place() {
+    let (mut app, hub, _, t) = ghosting_app(Duration::ZERO);
+    fire(&mut app, t);
+    update(&mut app);
+    let index = app.world().resource::<ViewIndex>();
+    let ghost = app
+        .world()
+        .get::<GhostView>(index.ghosts[&(hub.id(), t, GhostSide::Input)])
+        .unwrap();
+    let place = app
+        .world()
+        .get::<PlaceView>(index.places[&hub.id()])
+        .unwrap();
+    assert_eq!(ghost.state, place.state);
+    assert_ne!(ghost.state, PlaceState::Idle);
+}
+
+#[test]
+fn a_token_taken_through_a_ghost_flies_from_the_ghost_to_the_transition() {
+    let (mut app, hub, _, t) = ghosting_app(FRAME * 10);
+    let token = *tokens_in_net(&app).iter().next().unwrap();
+    let launched = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(t)
+        .unwrap();
+    update(&mut app);
+    let ghost = layout(&app)
+        .ghost_position(hub.id(), t, GhostSide::Input)
+        .unwrap();
+    let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+    let (_, tween) = departing
+        .iter(app.world())
+        .find(|(d, _)| d.token == token)
+        .map(|(d, t)| (*d, *t))
+        .expect("the token departs");
+    assert_eq!(tween.from, ghost);
+    assert_eq!(tween.to, layout(&app).position_of_transition(t).unwrap());
+    let completed = launched.run();
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .distribute(completed)
+        .unwrap();
+    update(&mut app);
+}
+
+#[test]
+fn a_token_put_through_a_ghost_flies_to_it_then_snaps_into_its_place() {
+    let (mut app, hub, _, t) = ghosting_app(FRAME * 4);
+    fire(&mut app, t);
+    update(&mut app);
+    let ghost = layout(&app)
+        .ghost_position(hub.id(), t, GhostSide::Output)
+        .unwrap();
+    let centre = layout(&app).position_of_transition(t).unwrap();
+    let mut query = app.world_mut().query::<(&TokenView, &ViaGhost, &Tween)>();
+    let (view, via, tween) = query
+        .iter(app.world())
+        .map(|(v, via, t)| (v.clone(), *via, *t))
+        .next()
+        .expect("the token for the hub flies through the ghost");
+    assert_eq!(view.place, hub.id());
+    assert_eq!(via.0, ghost);
+    assert_eq!((tween.from, tween.to), (centre, ghost));
+
+    // Once there it belongs to the hub's slot, with no flight across.
+    for _ in 0..12 {
+        update(&mut app);
+    }
+    assert_eq!(count_of::<ViaGhost>(&mut app), 0);
+    let token = view.id;
+    assert_eq!(
+        token_position(&mut app, token),
+        layout(&app).position_of_token(hub.id(), 0).unwrap()
+    );
+    assert!(tween_start(&mut app, token).is_none());
 }

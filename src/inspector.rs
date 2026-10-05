@@ -23,7 +23,7 @@ use crate::remote::{RemoteNet, TokenValue};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
-use crate::view::{TokenOverflow, TransitionState, TransitionView, ViewIndex};
+use crate::view::{GhostView, TokenOverflow, TransitionState, TransitionView, ViewIndex};
 
 /// How many of a place's tokens the panel lists.
 const TOKEN_ROWS: usize = 50;
@@ -305,8 +305,23 @@ fn draw_selection(
     layout: Res<Layout>,
     theme: Res<Theme>,
     nodes: Query<(&GlobalTransform, Has<TokenOverflow>)>,
+    ghosts: Query<(&GhostView, &GlobalTransform)>,
 ) {
     let colour = theme.palette().of(Paint::Selection);
+    // The ghosts of a selected place are ringed too: they are it.
+    if let Selection::Place(place) = *selection {
+        for (ghost, at) in &ghosts {
+            if ghost.place == place {
+                for k in 0..2 {
+                    gizmos.circle_2d(
+                        at.translation().truncate(),
+                        layout.ghost_radius + 3.0 + k as f32,
+                        colour,
+                    );
+                }
+            }
+        }
+    }
     let entity = match *selection {
         Selection::None => None,
         Selection::Place(p) => index.places.get(&p),

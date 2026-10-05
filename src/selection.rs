@@ -16,7 +16,7 @@ use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
 use crate::layout::Layout;
 use crate::mirror::PetritypeEvent;
 use crate::reader::{Epoch, NetReader};
-use crate::view::{PlaceView, TokenOverflow, TokenView, TransitionView};
+use crate::view::{GhostView, PlaceView, TokenOverflow, TokenView, TransitionView};
 
 /// What the inspector is showing: nothing in particular, or one place,
 /// transition or token.
@@ -174,7 +174,7 @@ pub(crate) fn forget_stale_selection(
 
 /// Turns each [`CanvasClick`] into a [`Selection`], and opens the
 /// inspector when the click picked something.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
     layout: Res<Layout>,
@@ -183,6 +183,7 @@ pub(crate) fn select_at(
     tokens: Query<(&TokenView, &Transform), Without<TokenOverflow>>,
     transitions: Query<(&TransitionView, &Transform)>,
     places: Query<(&PlaceView, &Transform)>,
+    ghosts: Query<(&GhostView, &Transform)>,
 ) {
     for click in clicks.read() {
         let picked = pick(
@@ -197,6 +198,9 @@ pub(crate) fn select_at(
             places
                 .iter()
                 .map(|(view, at)| (view.id, at.translation.truncate())),
+            ghosts
+                .iter()
+                .map(|(view, at)| (view.place, at.translation.truncate())),
         );
         selection.set_if_neq(picked);
         if picked != Selection::None && !inspector.open {
@@ -206,8 +210,9 @@ pub(crate) fn select_at(
 }
 
 /// What is at `world`: the nearest drawn token within reach, else a
-/// transition whose box contains it, else a place whose circle does.
-/// Tokens come first because they sit on top of their places.
+/// transition whose box contains it, else a place whose circle does, else
+/// the place a ghost whose circle does is a ghost of. Tokens come first
+/// because they sit on top of their places.
 ///
 /// The hover tooltip and the click share this, so what the tooltip
 /// describes is what a click selects.
@@ -217,6 +222,7 @@ pub(crate) fn pick(
     tokens: impl IntoIterator<Item = (PlaceId, TokenId, Vec2)>,
     transitions: impl IntoIterator<Item = (TransitionId, Vec2)>,
     places: impl IntoIterator<Item = (PlaceId, Vec2)>,
+    ghosts: impl IntoIterator<Item = (PlaceId, Vec2)>,
 ) -> Selection {
     let reach = layout.token_radius + 1.0;
     let token = tokens
@@ -241,5 +247,41 @@ pub(crate) fn pick(
             return Selection::Place(place);
         }
     }
+    for (place, at) in ghosts {
+        if at.distance(world) <= layout.ghost_radius {
+            return Selection::Place(place);
+        }
+    }
     Selection::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ghost_picks_the_place_it_is_a_ghost_of() {
+        let layout = Layout::default();
+        let place = PlaceId::new(3);
+        let at = Vec2::new(100.0, 50.0);
+        let none = || std::iter::empty::<(PlaceId, Vec2)>();
+        let picked = pick(
+            &layout,
+            at + Vec2::new(layout.ghost_radius - 1.0, 0.0),
+            std::iter::empty(),
+            std::iter::empty(),
+            none(),
+            [(place, at)],
+        );
+        assert_eq!(picked, Selection::Place(place));
+        let missed = pick(
+            &layout,
+            at + Vec2::new(layout.ghost_radius + 1.0, 0.0),
+            std::iter::empty(),
+            std::iter::empty(),
+            none(),
+            [(place, at)],
+        );
+        assert_eq!(missed, Selection::None);
+    }
 }

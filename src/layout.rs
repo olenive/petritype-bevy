@@ -44,6 +44,22 @@
 //! [`Layout::cluster_of`] say where each cluster is; the renderer draws a
 //! frame and a title from them.
 //!
+//! # Ghosts
+//!
+//! A hub place, read or written by dozens of transitions, drags every one
+//! of its edges across the drawing and pulls the layout out of shape. List
+//! it in [`Layout::ghosting`] (by name, or by a minimum number of edges) and
+//! its edges leave the graph the four passes work on. The place stays, with
+//! its tokens and its count, but each transition it was joined to gets a
+//! small *ghost* of it instead: on the side the ranks come from for an input
+//! edge and the other side for an output edge, spread along the transition
+//! when there are several, and the edge runs between the two. The layout
+//! makes room for them: a transition with many ghosts takes a wider slot in
+//! its rank, and the gap to the next rank grows to hold them. An isolated
+//! home node lands in the first rank of its cluster.
+//! [`Layout::is_ghosted`], [`Layout::ghosts`] and [`Layout::ghost_position`]
+//! say what was ghosted and where.
+//!
 //! The mirror only ever asks [`Layout`] for a [`Vec2`]: the algorithm can be
 //! replaced without it noticing.
 
@@ -70,6 +86,13 @@ const TITLE_ROOM: f32 = 26.0;
 const PLACE_CHAR_WIDTH: f32 = 8.0;
 /// The same for a transition's name, drawn in 14-point text.
 const TRANSITION_CHAR_WIDTH: f32 = 7.5;
+/// The distance between a transition's box and its ghosts: long enough for
+/// an arrow.
+const GHOST_GAP: f32 = 24.0;
+/// The height of a ghost's name, beyond the ghost.
+const GHOST_LABEL: f32 = 16.0;
+/// The room left between a transition's ghosts and the next rank.
+const GHOST_CLEARANCE: f32 = 16.0;
 /// How wide the token count under a place's name is.
 const COUNT_WIDTH: f32 = 70.0;
 
@@ -134,6 +157,56 @@ impl Clustering {
     }
 }
 
+/// Which places a layout ghosts: draws their edges to a small copy of the
+/// place beside each transition instead of across the drawing.
+///
+/// A ghosted place keeps one home node, which holds its tokens and shows its
+/// count, but no edge is drawn to it. Each transition it is joined to gets a
+/// ghost of it instead, an input ghost on the side the ranks come from for an
+/// input edge and an output ghost on the other side for an output edge, and
+/// the edge runs between the ghost and the transition. Ghosts and their edges
+/// play no part in ranking and ordering, so a hub joined to half the net no
+/// longer pulls it out of shape. Nothing is ghosted by default.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Ghosting {
+    /// The names of the places to ghost.
+    pub names: Vec<String>,
+    /// Ghost every place with at least this many edges, counting inputs and
+    /// outputs, whatever its name. `None` ghosts by name only.
+    pub min_degree: Option<usize>,
+}
+
+impl Ghosting {
+    /// Ghosts the places with these names.
+    pub fn named<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            names: names.into_iter().map(Into::into).collect(),
+            min_degree: None,
+        }
+    }
+
+    /// The same, and every place with at least `degree` edges too.
+    pub fn with_min_degree(mut self, degree: usize) -> Self {
+        self.min_degree = Some(degree);
+        self
+    }
+
+    /// Whether a place called `name` with `degree` edges is ghosted.
+    pub fn applies(&self, name: &str, degree: usize) -> bool {
+        self.names.iter().any(|n| n == name) || self.min_degree.is_some_and(|min| degree >= min)
+    }
+}
+
+/// Which side of its transition a ghost sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GhostSide {
+    /// The side the ranks come from: the ghost of a place the transition
+    /// reads.
+    Input,
+    /// The side the ranks go to: the ghost of a place the transition writes.
+    Output,
+}
+
 /// One cluster the last computation made.
 #[derive(Debug, Clone, PartialEq)]
 struct Cluster {
@@ -169,6 +242,14 @@ pub struct Layout {
     /// The distance between neighbouring clusters' frames, both across and
     /// down the rows they are packed in.
     pub cluster_gap: f32,
+    /// Which places are drawn as ghosts beside their transitions. Nothing
+    /// by default.
+    pub ghosting: Ghosting,
+    /// The radius of a ghost: smaller than a place's.
+    pub ghost_radius: f32,
+    /// The distance between neighbouring ghosts on one side of a
+    /// transition. A transition with many ghosts gets more room in its rank.
+    pub ghost_sep: f32,
     /// Every node the last [`compute`](Layout::compute) placed.
     nodes: HashMap<LayoutNode, Placement>,
     /// The edges the cycle-breaking pass set aside, as `(from, to)`.
@@ -179,6 +260,10 @@ pub struct Layout {
     clusters: Vec<Cluster>,
     /// Which of `clusters` each node is in.
     cluster_index: HashMap<LayoutNode, usize>,
+    /// The ghosted places of the last computation.
+    ghosted: HashSet<PlaceId>,
+    /// Every ghost, in declaration order of the edges, and where it is.
+    ghosts: Vec<((PlaceId, TransitionId, GhostSide), Vec2)>,
 }
 
 impl Default for Layout {
@@ -192,11 +277,16 @@ impl Default for Layout {
             transition_size: Vec2::new(120.0, 50.0),
             clustering: Clustering::None,
             cluster_gap: 80.0,
+            ghosting: Ghosting::default(),
+            ghost_radius: 14.0,
+            ghost_sep: 80.0,
             nodes: HashMap::new(),
             back_edges: HashSet::new(),
             ranks: 0,
             clusters: Vec::new(),
             cluster_index: HashMap::new(),
+            ghosted: HashSet::new(),
+            ghosts: Vec::new(),
         }
     }
 }
@@ -215,6 +305,12 @@ impl Layout {
     /// The default layout, grouping nodes by [`Clustering`] instead.
     pub fn with_clustering(mut self, clustering: Clustering) -> Self {
         self.clustering = clustering;
+        self
+    }
+
+    /// The default layout, ghosting places by [`Ghosting`] instead.
+    pub fn with_ghosting(mut self, ghosting: Ghosting) -> Self {
+        self.ghosting = ghosting;
         self
     }
 
@@ -293,21 +389,33 @@ impl Layout {
         let index: HashMap<LayoutNode, usize> =
             nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
 
-        let mut edges = Vec::new();
+        let mut edges: Vec<Edge> = Vec::new();
         for edge in given {
-            let (from, to) = match edge {
+            let (place, transition, side) = match edge {
                 EdgeInfo::Input {
                     place, transition, ..
-                } => (LayoutNode::Place(place), LayoutNode::Transition(transition)),
+                } => (place, transition, GhostSide::Input),
                 EdgeInfo::Output {
                     transition, place, ..
-                } => (LayoutNode::Transition(transition), LayoutNode::Place(place)),
+                } => (place, transition, GhostSide::Output),
                 // `EdgeInfo` is `#[non_exhaustive]`: an unknown direction
                 // does not shape the layout.
                 _ => continue,
             };
-            if let (Some(&a), Some(&b)) = (index.get(&from), index.get(&to)) {
-                edges.push((a, b));
+            let (p, t) = (LayoutNode::Place(place), LayoutNode::Transition(transition));
+            if let (Some(&p), Some(&t)) = (index.get(&p), index.get(&t)) {
+                let (a, b) = match side {
+                    GhostSide::Input => (p, t),
+                    GhostSide::Output => (t, p),
+                };
+                edges.push(Edge {
+                    a,
+                    b,
+                    place,
+                    transition,
+                    side,
+                    ghosted: false,
+                });
             }
         }
 
@@ -315,7 +423,46 @@ impl Layout {
         self.back_edges.clear();
         self.clusters.clear();
         self.cluster_index.clear();
+        self.ghosted.clear();
+        self.ghosts.clear();
         self.ranks = 0;
+
+        // Ghosted places: their edges leave the graph the layout works on
+        // and become ghosts beside the transitions.
+        let mut degree: HashMap<PlaceId, usize> = HashMap::new();
+        for edge in &edges {
+            *degree.entry(edge.place).or_default() += 1;
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if let LayoutNode::Place(id) = *node
+                && self
+                    .ghosting
+                    .applies(&names[i], degree.get(&id).copied().unwrap_or(0))
+            {
+                self.ghosted.insert(id);
+            }
+        }
+        // The ghosts of each transition, by node index: inputs, outputs.
+        let mut slots: HashMap<usize, Slots> = HashMap::new();
+        for edge in &mut edges {
+            edge.ghosted = self.ghosted.contains(&edge.place);
+            if !edge.ghosted {
+                continue;
+            }
+            let key = (edge.place, edge.transition, edge.side);
+            if !self.ghosts.iter().any(|(k, _)| *k == key) {
+                self.ghosts.push((key, Vec2::ZERO));
+                let transition = match edge.side {
+                    GhostSide::Input => edge.b,
+                    GhostSide::Output => edge.a,
+                };
+                let slot = slots.entry(transition).or_default();
+                match edge.side {
+                    GhostSide::Input => slot.inputs.push(edge.place),
+                    GhostSide::Output => slot.outputs.push(edge.place),
+                }
+            }
+        }
 
         // Which cluster each node is in, in order of first appearance. With
         // no clustering there is one group and no cluster.
@@ -345,8 +492,8 @@ impl Layout {
                 group.iter().enumerate().map(|(l, &i)| (i, l)).collect();
             let inside: Vec<(usize, usize)> = edges
                 .iter()
-                .filter(|&&(a, b)| group_of[a] == g && group_of[b] == g)
-                .map(|&(a, b)| (local[&a], local[&b]))
+                .filter(|e| !e.ghosted && group_of[e.a] == g && group_of[e.b] == g)
+                .map(|e| (local[&e.a], local[&e.b]))
                 .collect();
             let layers = layer(group.len(), &inside);
             self.ranks = self.ranks.max(layers.layers.len());
@@ -355,7 +502,14 @@ impl Layout {
                     self.back_edges.insert((nodes[group[a]], nodes[group[b]]));
                 }
             }
-            arranged.push(self.arrange(group, &layers, &names, &nodes, &inside));
+            let input = Group {
+                members: group,
+                names: &names,
+                nodes: &nodes,
+                slots: &slots,
+                inside: &inside,
+            };
+            arranged.push(self.arrange(&input, &layers));
         }
 
         if !clustered {
@@ -367,58 +521,133 @@ impl Layout {
                 placement.position -= centre;
                 self.nodes.insert(nodes[i], placement);
             }
-            return;
+        } else {
+            // Pack the clusters, then centre the whole on the origin.
+            let sizes: Vec<Vec2> = arranged.iter().map(|a| a.bounds.size()).collect();
+            let corners = pack(&sizes, self.cluster_gap);
+            let mut whole: Option<Rect> = None;
+            let mut shifted: Vec<Rect> = Vec::with_capacity(groups);
+            for (a, corner) in arranged.iter().zip(&corners) {
+                let shift = *corner - Vec2::new(a.bounds.min.x, a.bounds.max.y);
+                let rect = Rect::from_corners(a.bounds.min + shift, a.bounds.max + shift);
+                whole = Some(whole.map_or(rect, |w| w.union(rect)));
+                shifted.push(rect);
+            }
+            let centre = whole.map_or(Vec2::ZERO, |w| w.center());
+            for (g, a) in arranged.into_iter().enumerate() {
+                let shift = corners[g] - Vec2::new(a.bounds.min.x, a.bounds.max.y) - centre;
+                for (i, mut placement) in a.placed {
+                    placement.position += shift;
+                    self.cluster_index.insert(nodes[i], g);
+                    self.nodes.insert(nodes[i], placement);
+                }
+                self.clusters.push(Cluster {
+                    name: cluster_names[g].clone(),
+                    bounds: Rect::from_corners(shifted[g].min - centre, shifted[g].max - centre),
+                });
+            }
         }
 
-        // Pack the clusters, then centre the whole on the origin.
-        let sizes: Vec<Vec2> = arranged.iter().map(|a| a.bounds.size()).collect();
-        let corners = pack(&sizes, self.cluster_gap);
-        let mut whole: Option<Rect> = None;
-        let mut shifted: Vec<Rect> = Vec::with_capacity(groups);
-        for (a, corner) in arranged.iter().zip(&corners) {
-            let shift = *corner - Vec2::new(a.bounds.min.x, a.bounds.max.y);
-            let rect = Rect::from_corners(a.bounds.min + shift, a.bounds.max + shift);
-            whole = Some(whole.map_or(rect, |w| w.union(rect)));
-            shifted.push(rect);
-        }
-        let centre = whole.map_or(Vec2::ZERO, |w| w.center());
-        for (g, a) in arranged.into_iter().enumerate() {
-            let shift = corners[g] - Vec2::new(a.bounds.min.x, a.bounds.max.y) - centre;
-            for (i, mut placement) in a.placed {
-                placement.position += shift;
-                self.cluster_index.insert(nodes[i], g);
-                self.nodes.insert(nodes[i], placement);
+        // Ghosts go beside their transitions, wherever those ended up.
+        for (&transition, slot) in &slots {
+            let LayoutNode::Transition(id) = nodes[transition] else {
+                continue;
+            };
+            let Some(at) = self.position_of(nodes[transition]) else {
+                continue;
+            };
+            for (side, list) in [
+                (GhostSide::Input, &slot.inputs),
+                (GhostSide::Output, &slot.outputs),
+            ] {
+                for (k, &place) in list.iter().enumerate() {
+                    let offset = self.ghost_offset(side, k, list.len());
+                    if let Some((_, position)) = self
+                        .ghosts
+                        .iter_mut()
+                        .find(|(key, _)| *key == (place, id, side))
+                    {
+                        *position = at + offset;
+                    }
+                }
             }
-            self.clusters.push(Cluster {
-                name: cluster_names[g].clone(),
-                bounds: Rect::from_corners(shifted[g].min - centre, shifted[g].max - centre),
-            });
         }
     }
 
     /// Turns one group's layers into coordinates, in a frame of its own,
     /// and works out the box around it.
-    fn arrange(
-        &self,
-        group: &[usize],
-        layers: &Layers,
-        names: &[String],
-        nodes: &[LayoutNode],
-        inside: &[(usize, usize)],
-    ) -> Arranged {
-        let mut placed = Vec::with_capacity(group.len());
+    fn arrange(&self, group: &Group, layers: &Layers) -> Arranged {
+        // How far a node reaches before and after its centre along the main
+        // axis, ghosts included, and how wide its slot in a rank is.
+        let main_half = |node: LayoutNode| match (node, self.direction) {
+            (LayoutNode::Place(_), _) => self.place_radius,
+            (LayoutNode::Transition(_), Direction::TopDown) => self.transition_size.y / 2.0,
+            (LayoutNode::Transition(_), Direction::LeftRight) => self.transition_size.x / 2.0,
+        };
+        let slot_of = |local: usize| group.slots.get(&group.members[local]);
+        let before = |local: usize| match slot_of(local) {
+            Some(s) if !s.inputs.is_empty() => {
+                main_half(group.nodes[group.members[local]]) + self.ghost_depth()
+            }
+            _ => main_half(group.nodes[group.members[local]]),
+        };
+        let after = |local: usize| match slot_of(local) {
+            Some(s) if !s.outputs.is_empty() => {
+                main_half(group.nodes[group.members[local]]) + self.ghost_depth()
+            }
+            _ => main_half(group.nodes[group.members[local]]),
+        };
+        let width = |local: usize| {
+            let count = slot_of(local).map_or(0, |s| s.inputs.len().max(s.outputs.len()));
+            self.node_sep.max(count as f32 * self.ghost_sep)
+        };
+        let has_ghosts = |layer: &[usize]| layer.iter().any(|&l| slot_of(l).is_some());
+
+        let mut placed = Vec::with_capacity(group.members.len());
         let mut frame: Option<Rect> = None;
+        let mut main = 0.0_f32;
         for (rank, layer) in layers.layers.iter().enumerate() {
-            let last = layer.len().saturating_sub(1) as f32;
+            if rank > 0 {
+                let above = &layers.layers[rank - 1];
+                let mut gap = self.rank_sep;
+                if has_ghosts(above) || has_ghosts(layer) {
+                    let need = above.iter().map(|&l| after(l)).fold(0.0, f32::max)
+                        + layer.iter().map(|&l| before(l)).fold(0.0, f32::max)
+                        + GHOST_CLEARANCE;
+                    gap = gap.max(need);
+                }
+                main += gap;
+            }
+            // Each node's slot is as wide as it needs; the centres are the
+            // slots' centres, and the rank is centred on its middle centre.
+            let mut centres = Vec::with_capacity(layer.len());
+            let mut x = 0.0_f32;
             for (order, &local) in layer.iter().enumerate() {
-                let main = rank as f32 * self.rank_sep;
-                let cross = (order as f32 - last / 2.0) * self.node_sep;
+                if order > 0 {
+                    x += (width(layer[order - 1]) + width(local)) / 2.0;
+                }
+                centres.push(x);
+            }
+            let middle = centres.last().copied().unwrap_or(0.0) / 2.0;
+            for (order, &local) in layer.iter().enumerate() {
+                let cross = centres[order] - middle;
                 let position = match self.direction {
                     Direction::TopDown => Vec2::new(cross, -main),
                     Direction::LeftRight => Vec2::new(main, -cross),
                 };
-                let global = group[local];
-                let reach = self.reach(nodes[global], &names[global], position);
+                let global = group.members[local];
+                let mut reach = self.reach(group.nodes[global], &group.names[global], position);
+                if let Some(slot) = slot_of(local) {
+                    for (side, list) in [
+                        (GhostSide::Input, &slot.inputs),
+                        (GhostSide::Output, &slot.outputs),
+                    ] {
+                        for k in 0..list.len() {
+                            let at = position + self.ghost_offset(side, k, list.len());
+                            reach = reach.union(self.ghost_reach(side, at));
+                        }
+                    }
+                }
                 frame = Some(frame.map_or(reach, |f| f.union(reach)));
                 placed.push((
                     global,
@@ -436,10 +665,10 @@ impl Layout {
         let position_of = |local: usize| {
             placed
                 .iter()
-                .find(|(i, _)| *i == group[local])
+                .find(|(i, _)| *i == group.members[local])
                 .map_or(Vec2::ZERO, |(_, p)| p.position)
         };
-        for (e, &(a, b)) in inside.iter().enumerate() {
+        for (e, &(a, b)) in group.inside.iter().enumerate() {
             if layers.back[e] {
                 let (a, b) = (position_of(a), position_of(b));
                 bounds = bounds.union_point((a + b) / 2.0 + side * 0.5 * self.bow(a, b));
@@ -450,6 +679,58 @@ impl Layout {
             bounds: bounds.inflate(CLUSTER_PAD),
         }
         .with_title_room()
+    }
+
+    /// How far the middle of a ghost is from the edge of its transition's
+    /// box, along the main axis: a gap long enough for an arrow, and the
+    /// ghost's own radius.
+    fn ghost_depth(&self) -> f32 {
+        GHOST_GAP + self.ghost_radius * 2.0 + GHOST_LABEL
+    }
+
+    /// Where the `k`th of `count` ghosts on a side of a transition sits,
+    /// relative to the transition's centre: spread across the transition,
+    /// at a distance along the main axis that leaves room for an arrow.
+    fn ghost_offset(&self, side: GhostSide, k: usize, count: usize) -> Vec2 {
+        let half = match self.direction {
+            Direction::TopDown => self.transition_size.y / 2.0,
+            Direction::LeftRight => self.transition_size.x / 2.0,
+        };
+        let distance = half + GHOST_GAP + self.ghost_radius;
+        let main = match side {
+            GhostSide::Input => -distance,
+            GhostSide::Output => distance,
+        };
+        let cross = (k as f32 - (count.saturating_sub(1)) as f32 / 2.0) * self.ghost_sep;
+        match self.direction {
+            Direction::TopDown => Vec2::new(cross, -main),
+            Direction::LeftRight => Vec2::new(main, -cross),
+        }
+    }
+
+    /// The box around a ghost centred at `at` and its name.
+    fn ghost_reach(&self, side: GhostSide, at: Vec2) -> Rect {
+        let r = self.ghost_radius;
+        let shape = Rect::from_center_half_size(at, Vec2::splat(r));
+        let sep = self.ghost_sep / 2.0;
+        match self.direction {
+            // The name goes beyond the ghost, away from its transition.
+            Direction::TopDown => {
+                let out = match side {
+                    GhostSide::Input => Vec2::Y,
+                    GhostSide::Output => Vec2::NEG_Y,
+                };
+                shape.union(Rect::from_center_half_size(
+                    at + out * (r + GHOST_LABEL / 2.0),
+                    Vec2::new(sep, GHOST_LABEL / 2.0),
+                ))
+            }
+            // Ghosts stack vertically and the name goes above.
+            Direction::LeftRight => shape.union(Rect::from_center_half_size(
+                at + Vec2::Y * (r + GHOST_LABEL / 2.0),
+                Vec2::new(sep, GHOST_LABEL / 2.0),
+            )),
+        }
     }
 
     /// The box a node needs around `at`: its shape, and the labels the
@@ -556,6 +837,32 @@ impl Layout {
         self.back_edges.iter().copied()
     }
 
+    /// Whether the last computation drew `place` as ghosts: its edges run
+    /// to the ghosts beside its transitions and not to the place itself.
+    pub fn is_ghosted(&self, place: PlaceId) -> bool {
+        self.ghosted.contains(&place)
+    }
+
+    /// Every ghost of the last computation as `(place, transition, side)`,
+    /// in the order the edges were declared.
+    pub fn ghosts(&self) -> impl Iterator<Item = (PlaceId, TransitionId, GhostSide)> + '_ {
+        self.ghosts.iter().map(|(key, _)| *key)
+    }
+
+    /// The centre of the ghost of `place` on the `side` of `transition`,
+    /// or `None` if there is no such ghost.
+    pub fn ghost_position(
+        &self,
+        place: PlaceId,
+        transition: TransitionId,
+        side: GhostSide,
+    ) -> Option<Vec2> {
+        self.ghosts
+            .iter()
+            .find(|(key, _)| *key == (place, transition, side))
+            .map(|(_, at)| *at)
+    }
+
     /// The names of the clusters the last computation made, in the order
     /// they were packed: that of the first node declared in each. Empty
     /// without [`Clustering`]; `""` is the unnamed cluster of the names that
@@ -595,9 +902,10 @@ impl Layout {
         }
     }
 
-    /// The box around every node's shape, or `None` before anything was
-    /// laid out. Labels and curved edges are outside it; whoever frames the
-    /// drawing adds a margin for them.
+    /// The box around every node's shape and every ghost, or `None` before
+    /// anything was laid out. Labels and curved edges are outside it;
+    /// whoever frames the drawing adds a margin for them (a clustered layout
+    /// has the frames of its clusters for that).
     pub fn bounds(&self) -> Option<Rect> {
         let mut out: Option<Rect> = None;
         for (&node, placement) in &self.nodes {
@@ -607,6 +915,10 @@ impl Layout {
                 Some(r) => r.union(rect),
                 None => rect,
             });
+        }
+        for (_, at) in &self.ghosts {
+            let rect = Rect::from_center_half_size(*at, Vec2::splat(self.ghost_radius));
+            out = Some(out.map_or(rect, |r| r.union(rect)));
         }
         out
     }
@@ -620,6 +932,38 @@ fn bounding(points: &[Vec2]) -> Option<Rect> {
             .iter()
             .fold(Rect::from_corners(first, first), |r, &p| r.union_point(p)),
     )
+}
+
+/// An edge of the graph being laid out.
+struct Edge {
+    /// Where it starts and ends, by node index.
+    a: usize,
+    b: usize,
+    /// The place it touches, the transition it touches, and which side of
+    /// the transition the place is on.
+    place: PlaceId,
+    transition: TransitionId,
+    side: GhostSide,
+    /// Whether its place is ghosted, which takes it out of the graph.
+    ghosted: bool,
+}
+
+/// The ghosts of one transition: the places, in edge order.
+#[derive(Default)]
+struct Slots {
+    inputs: Vec<PlaceId>,
+    outputs: Vec<PlaceId>,
+}
+
+/// What [`Layout::arrange`] needs to know about one cluster.
+struct Group<'a> {
+    /// Its nodes, by index among all nodes.
+    members: &'a [usize],
+    names: &'a [String],
+    nodes: &'a [LayoutNode],
+    slots: &'a HashMap<usize, Slots>,
+    /// The edges inside it, by index among `members`.
+    inside: &'a [(usize, usize)],
 }
 
 /// One group of nodes, laid out in a frame of its own.
@@ -962,5 +1306,140 @@ mod tests {
         );
         assert_eq!(nameless.cluster_names().count(), 0);
         assert_eq!(nameless.position_of_place(id), plain.position_of_place(id));
+    }
+
+    /// Two transitions each read the hub `H` and one private place; `Wide`
+    /// reads three more hubs.
+    fn hubs() -> Net {
+        let mut b = NetBuilder::new();
+        let h = b.place::<u32>("H");
+        let h2 = b.place::<u32>("H2");
+        let h3 = b.place::<u32>("H3");
+        let x = b.place::<u32>("X");
+        let y = b.place::<u32>("Y");
+        let out = b.place::<u32>("Out");
+        b.transition(
+            "T1",
+            (TakeEdge(h), TakeEdge(x)),
+            (out,),
+            |a: u32, _: u32| (a,),
+        );
+        b.transition(
+            "T2",
+            (TakeEdge(h), TakeEdge(y)),
+            (out,),
+            |a: u32, _: u32| (a,),
+        );
+        b.transition(
+            "Wide",
+            (TakeEdge(h), TakeEdge(h2), TakeEdge(h3)),
+            (out,),
+            |a: u32, _: u32, _: u32| (a,),
+        );
+        b.build().expect("the net builds")
+    }
+
+    fn id_of(net: &Net, name: &str) -> PlaceId {
+        net.places().find(|(_, info)| info.name == name).unwrap().0
+    }
+
+    fn transition_of(net: &Net, name: &str) -> TransitionId {
+        net.transitions()
+            .find(|(_, info)| info.name == name)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn ghosting_applies_by_name_or_by_degree() {
+        let by_name = Ghosting::named(["H"]);
+        assert!(by_name.applies("H", 1));
+        assert!(!by_name.applies("X", 99));
+        let by_degree = Ghosting::default().with_min_degree(3);
+        assert!(by_degree.applies("X", 3));
+        assert!(!by_degree.applies("X", 2));
+        assert!(!Ghosting::default().applies("X", 99));
+    }
+
+    #[test]
+    fn a_ghost_sits_beside_its_transition_on_the_side_of_its_edge() {
+        let net = hubs();
+        let mut layout = Layout::default().with_ghosting(Ghosting::named(["H", "Out"]));
+        layout.compute(&net);
+        let (h, out) = (id_of(&net, "H"), id_of(&net, "Out"));
+        assert!(layout.is_ghosted(h) && !layout.is_ghosted(id_of(&net, "X")));
+        let t1 = transition_of(&net, "T1");
+        let at = layout.position_of_transition(t1).unwrap();
+        let above = layout.ghost_position(h, t1, GhostSide::Input).unwrap();
+        let below = layout.ghost_position(out, t1, GhostSide::Output).unwrap();
+        // Ranks grow downward: inputs above, outputs below.
+        assert!(above.y > at.y && below.y < at.y, "{above} {at} {below}");
+        assert!(layout.ghost_position(h, t1, GhostSide::Output).is_none());
+        // One ghost per (place, transition, side): H x 3, Out x 3.
+        assert_eq!(layout.ghosts().count(), 6);
+        // The home nodes stay.
+        assert!(layout.position_of_place(h).is_some());
+    }
+
+    #[test]
+    fn ghosted_edges_do_not_rank_or_order() {
+        let net = hubs();
+        let plain = {
+            let mut l = Layout::default();
+            l.compute(&net);
+            l
+        };
+        let ghosted = {
+            let mut l = Layout::default().with_ghosting(Ghosting::named(["H", "H2", "H3"]));
+            l.compute(&net);
+            l
+        };
+        let t1 = LayoutNode::Transition(transition_of(&net, "T1"));
+        let wide = LayoutNode::Transition(transition_of(&net, "Wide"));
+        // Through the hub, T1 is one rank below it; without the hub's
+        // edges it is read from X alone, which is a source too.
+        assert_eq!(plain.placement(t1).unwrap().rank, 1);
+        assert_eq!(ghosted.placement(t1).unwrap().rank, 1);
+        // `Wide` reads nothing but hubs: a source of its own.
+        assert_eq!(plain.placement(wide).unwrap().rank, 1);
+        assert_eq!(ghosted.placement(wide).unwrap().rank, 0);
+        // The hub is isolated: rank 0, whatever read it.
+        let h = LayoutNode::Place(id_of(&net, "H"));
+        assert_eq!(ghosted.placement(h).unwrap().rank, 0);
+    }
+
+    #[test]
+    fn a_transition_with_many_ghosts_gets_room_for_them() {
+        let net = hubs();
+        let mut layout = Layout::default().with_ghosting(Ghosting::named(["H", "H2", "H3"]));
+        layout.compute(&net);
+        let wide = transition_of(&net, "Wide");
+        let xs: Vec<f32> = ["H", "H2", "H3"]
+            .iter()
+            .map(|n| {
+                layout
+                    .ghost_position(id_of(&net, n), wide, GhostSide::Input)
+                    .unwrap()
+                    .x
+            })
+            .collect();
+        // Spread across the transition, one `ghost_sep` apart, in order.
+        assert!((xs[1] - xs[0] - layout.ghost_sep).abs() < 0.01);
+        assert!((xs[2] - xs[1] - layout.ghost_sep).abs() < 0.01);
+        // Neighbours in its rank are clear of the whole row.
+        let at = layout.position_of_transition(wide).unwrap();
+        for other in ["T1", "T2"] {
+            let o = layout
+                .position_of_transition(transition_of(&net, other))
+                .unwrap();
+            if (o.y - at.y).abs() < 1.0 {
+                assert!((o.x - at.x).abs() >= 3.0 * layout.ghost_sep, "{o} {at}");
+            }
+        }
+        // And the bounds hold every ghost.
+        let bounds = layout.bounds().unwrap();
+        for (p, t, s) in layout.ghosts() {
+            assert!(bounds.contains(layout.ghost_position(p, t, s).unwrap()));
+        }
     }
 }
