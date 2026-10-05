@@ -61,7 +61,7 @@ pub(crate) struct Applied {
 /// Why a notification could not be applied in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gap {
-    /// It was not the next version. Nothing was applied.
+    /// It was beyond the next version. Nothing was applied.
     Version { expected: u64, got: u64 },
     /// It named tokens the mirror does not know, in the places given. The
     /// rest of it was applied and the version moved; the places need paging.
@@ -413,15 +413,22 @@ impl Mirror {
     /// events it means for the view. A non-state notification is ignored
     /// here.
     ///
-    /// A version other than the next, or a name or id that cannot be read,
-    /// applies nothing. Tokens the mirror does not know are applied as far
-    /// as they can be (the count still moves, the known tokens still move,
-    /// the version still advances) and then reported, so the caller can
-    /// page their places.
+    /// A version at or below the mirror's is stale and applies nothing,
+    /// without being a gap: the mirror already reflects it. On a pipe that
+    /// cannot happen; over a relay a `get_state` answer can overtake the
+    /// notifications it already reflects (DESIGN §3.4). A version above the
+    /// next, or a name or id that cannot be read, applies nothing and is a
+    /// gap. Tokens the mirror does not know are applied as far as they can
+    /// be (the count still moves, the known tokens still move, the version
+    /// still advances) and then reported, so the caller can page their
+    /// places.
     pub(crate) fn apply(&mut self, notification: Notification) -> Result<Applied, Gap> {
         let Some(version) = notification.state_version() else {
             return Ok(Applied { queued: 0 });
         };
+        if version <= self.marking_version {
+            return Ok(Applied { queued: 0 });
+        }
         let expected = self.marking_version + 1;
         if version != expected {
             return Err(Gap::Version {
@@ -433,7 +440,9 @@ impl Mirror {
         let running = notification.running();
         let unknown = self.translate(notification)?;
         self.marking_version = version;
-        self.running = running;
+        if let Some(running) = running {
+            self.running = running;
+        }
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -843,5 +852,64 @@ mod tests {
         assert!(rows.contains(&("params".into(), r#"["u32"]"#.into())));
         assert!(rows.contains(&("docstring".into(), "null".into())));
         assert!(detail_rows(None).is_empty());
+    }
+
+    /// Two places and a transition between them, `1` and `2` in `A`, at
+    /// `version`.
+    fn mirror_at(version: u64) -> Mirror {
+        let state: State = wire::decode(
+            "get_state",
+            json!({
+                "protocol_version": 1, "runtime": "python", "net": "n", "generation": 1,
+                "marking_version": version, "running": false,
+                "topology": {
+                    "places": [{"name": "A"}, {"name": "B"}],
+                    "transitions": [{"name": "T"}],
+                    "edges": [{"place": "A", "transition": "T", "direction": "in"},
+                              {"place": "B", "transition": "T", "direction": "out"}],
+                },
+                "marking": {"places": {"A": {"count": 2, "tokens": [
+                    {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
+            }),
+        )
+        .expect("the state reads");
+        Mirror::from_state(state).expect("the mirror builds")
+    }
+
+    fn launched(version: u64, token: &str) -> Notification {
+        serde_json::from_value(json!({
+            "method": "launched",
+            "params": {"transition": "T", "consumed": [["A", token]],
+                       "marking_version": version, "running": true},
+        }))
+        .expect("the notification reads")
+    }
+
+    #[test]
+    fn a_stale_version_applies_nothing_and_is_not_a_gap() {
+        let mut mirror = mirror_at(5);
+        for stale in [5, 3, 0] {
+            assert_eq!(
+                mirror.apply(launched(stale, "1")),
+                Ok(Applied { queued: 0 }),
+                "version {stale}"
+            );
+        }
+        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.tokens_of(PlaceId::new(0)).len(), 2);
+        assert!(mirror.events.is_empty());
+        assert!(!mirror.running, "a stale notification says nothing");
+
+        assert_eq!(
+            mirror.apply(launched(7, "1")),
+            Err(Gap::Version {
+                expected: 6,
+                got: 7
+            }),
+            "only a version beyond the next is a gap"
+        );
+        assert_eq!(mirror.apply(launched(6, "1")), Ok(Applied { queued: 1 }));
+        assert_eq!(mirror.marking_version, 6);
+        assert_eq!(mirror.tokens_of(PlaceId::new(0)), [TokenId::new(2)]);
     }
 }

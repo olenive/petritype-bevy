@@ -13,8 +13,14 @@
 //! The controls drive it through the systems in `drive`: Step and Repeat
 //! Step send `step`, Activate sends `start` and `stop`, Reset sends `reset`,
 //! and a selected token is fetched with `get_token` (DESIGN §5, §6).
+//!
+//! The transports are in `transport` (a child process on pipes, and the
+//! scripted one) and, with the `http` feature, `http` (a net on a
+//! petritype-server worker, DESIGN §3.4).
 
 pub(crate) mod drive;
+#[cfg(feature = "http")]
+mod http;
 mod mirror;
 mod transport;
 mod wire;
@@ -28,6 +34,8 @@ use bevy::prelude::*;
 use petritype::{PlaceId, TokenId};
 use serde_json::{Value, json};
 
+#[cfg(feature = "http")]
+pub use http::HttpTransport;
 pub(crate) use mirror::Mirror;
 pub use transport::{ChildTransport, ScriptedHandle, ScriptedTransport, Transport, TransportError};
 use wire::{Line, Notification};
@@ -43,8 +51,11 @@ const PAGE: usize = 200;
 ///
 /// It moves forward frame by frame, never blocking: `describe` is sent on
 /// the first frame, `load` once it is answered, `get_state` once the net is
-/// loaded, and the view is built when the state arrives. A reload or a gap
-/// goes back to [`Syncing`](Phase::Syncing) until the fresh state arrives.
+/// loaded, and the view is built when the state arrives. A transport whose
+/// far end already holds a loaded net ([`Transport::skips_handshake`])
+/// starts at [`Syncing`](Phase::Syncing) and sends `get_state` on the first
+/// frame. A reload or a gap goes back to [`Syncing`](Phase::Syncing) until
+/// the fresh state arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     /// `describe` has been sent and not yet answered.
@@ -159,7 +170,8 @@ pub(crate) enum Pending {
 ///
 /// [`spawn`](RemoteNet::spawn) starts the net process itself and connects
 /// to it over its pipes; dropping the resource closes the process's stdin,
-/// which is how the protocol tells it to exit.
+/// which is how the protocol tells it to exit. With the `http` feature,
+/// `connect_http` reaches a net already loaded on a petritype-server worker.
 #[derive(Resource)]
 pub struct RemoteNet {
     transport: Box<dyn Transport>,
@@ -212,11 +224,20 @@ impl RemoteNet {
     /// the process describes if `None`, with `params` as its load
     /// parameters (a JSON object).
     ///
-    /// Nothing is sent until the first frame.
+    /// Nothing is sent until the first frame. When the transport skips the
+    /// handshake ([`Transport::skips_handshake`], as `HttpTransport` does),
+    /// `net` and `params` are ignored: the far end already holds a loaded
+    /// net, the connection starts at [`Syncing`](Phase::Syncing), and the
+    /// first frame sends `get_state`.
     pub fn connect(transport: impl Transport, net: Option<&str>, params: Value) -> Self {
+        let phase = if transport.skips_handshake() {
+            Phase::Syncing
+        } else {
+            Phase::Describing
+        };
         Self {
             transport: Box::new(transport),
-            phase: Phase::Describing,
+            phase,
             wanted_net: net.map(str::to_string),
             params,
             next_id: 1,
@@ -259,6 +280,37 @@ impl RemoteNet {
     /// connection instead: [`phase`](RemoteNet::phase) says why.
     pub fn spawn(command: Command, net: Option<&str>, params: Value) -> io::Result<Self> {
         Ok(Self::connect(ChildTransport::spawn(command)?, net, params))
+    }
+
+    /// Connects to the net `net_id`, already loaded on a petritype-server
+    /// worker at `server`, with [`HttpTransport::connect`] and the personal
+    /// access token `token`; see [`connect`](RemoteNet::connect). There is
+    /// no handshake: the first frame sends `get_state`.
+    ///
+    /// ```no_run
+    /// use petritype_bevy::RemoteNet;
+    ///
+    /// let token = std::env::var("PETRITYPE_TOKEN").expect("a token in the environment");
+    /// let remote = RemoteNet::connect_http(
+    ///     "https://petritype.example",
+    ///     "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e",
+    ///     &token,
+    /// );
+    /// # drop(remote);
+    /// ```
+    ///
+    /// Nothing is sent at construction, so this cannot fail. A token the
+    /// server refuses, a net that is not on a worker, or an event stream the
+    /// server will not open closes the connection instead:
+    /// [`phase`](RemoteNet::phase) says why. A token of scope `read` is
+    /// enough to watch; Step, Activate and Reset need `operate`.
+    #[cfg(feature = "http")]
+    pub fn connect_http(server: &str, net_id: &str, token: &str) -> Self {
+        Self::connect(
+            HttpTransport::connect(server, net_id, token),
+            None,
+            json!({}),
+        )
     }
 
     /// Where the connection is.
@@ -312,7 +364,9 @@ impl RemoteNet {
             .map(|(started, transition)| (started.as_deref(), transition.as_deref()))
     }
 
-    /// The net process's stderr, oldest first: the last thousand lines.
+    /// The net process's stderr, oldest first, with the connection's own
+    /// notes among it (`stream gap: ...` when a relay lost part of the
+    /// stream): the last thousand lines.
     pub fn log(&self) -> impl Iterator<Item = &str> {
         self.log.iter().map(String::as_str)
     }
@@ -484,13 +538,28 @@ impl RemoteNet {
         matches!(self.phase, Phase::Closed(_))
     }
 
+    /// Keeps one line for [`log`](RemoteNet::log), dropping the oldest
+    /// beyond the last thousand.
+    fn log_line(&mut self, line: String) {
+        if self.log.len() == LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
     /// One frame: start if this is the first, apply every line that has
     /// arrived, and keep the stderr.
     fn pump(&mut self) {
         if !self.started && !self.is_closed() {
             self.started = true;
-            self.set_phase(Phase::Describing);
-            self.send_quietly("describe", json!({}), Pending::Describe);
+            if self.transport.skips_handshake() {
+                // The far end holds a loaded net already.
+                self.set_phase(Phase::Syncing);
+                self.fetch_state();
+            } else {
+                self.set_phase(Phase::Describing);
+                self.send_quietly("describe", json!({}), Pending::Describe);
+            }
         }
         if !self.is_closed() {
             match self.transport.receive() {
@@ -513,10 +582,7 @@ impl RemoteNet {
         }
         for line in self.transport.stderr() {
             info!("net process: {line}");
-            if self.log.len() == LOG_LINES {
-                self.log.pop_front();
-            }
-            self.log.push_back(line);
+            self.log_line(line);
         }
     }
 
@@ -773,9 +839,26 @@ impl RemoteNet {
             Notification::LoadProgress { step, message, .. } => {
                 debug!("loading: {step:?} {message:?}");
             }
+            Notification::StreamGap { reason } => {
+                // A relay lost part of the stream: what was missed is
+                // unknown, so the whole state is fetched again (DESIGN §4.2).
+                info!("stream gap: {reason}");
+                self.log_line(format!("stream gap: {reason}"));
+                match self.phase {
+                    Phase::Live => {
+                        self.set_phase(Phase::Syncing);
+                        self.fetch_state();
+                    }
+                    Phase::Syncing => self.fetch_state(),
+                    // Before a net is loaded there is nothing to refetch.
+                    _ => {}
+                }
+            }
             state => self.on_state_notification(state),
         }
-        self.mirror.set_running(running);
+        if let Some(running) = running {
+            self.mirror.set_running(running);
+        }
         if self.mirror.running != was_running {
             self.revision += 1;
         }

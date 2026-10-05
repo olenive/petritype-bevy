@@ -32,6 +32,19 @@
 //! is left, and **Reset** has it rebuild the net from its own factory. The
 //! process's stderr goes to the log. Closing the window closes the
 //! process's stdin, and it exits. The README has the detail.
+//!
+//! The second form, built with the `http` feature, shows a net already
+//! loaded on a petritype-server worker instead of spawning one:
+//!
+//! ```text
+//! PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID
+//! ```
+//!
+//! `NET_ID` is the net's id on the server, and the personal access token
+//! comes from `PETRITYPE_TOKEN`, never from the command line, which a shell
+//! keeps in its history. A token of scope `read` is enough to watch; the
+//! controls need `operate`. There is no command and no `--param`: the net
+//! is loaded, with its parameters, on the server's page.
 
 use std::process::{Command, ExitCode};
 
@@ -44,15 +57,23 @@ struct Args {
     net: Option<String>,
     params: Map<String, Value>,
     command: Vec<String>,
+    /// A petritype-server's base URL, for the second form.
+    server: Option<String>,
 }
 
 /// What to print when the command line is not understood.
 const USAGE: &str = "\
 usage: cargo run --example remote -- [--net NAME] [--param KEY=VALUE]... -- COMMAND [ARGS...]
+       cargo run --example remote --features http -- --server URL --net NET_ID
 
 Spawns COMMAND as a net process, loads NAME (or the first net it describes)
 with the given parameters, and shows it. A VALUE that is JSON is read as
 JSON (trucks=3 is the number 3), anything else as a string.
+
+With --server, shows the net NET_ID already loaded on that petritype-server
+instead, with the personal access token in the PETRITYPE_TOKEN environment
+variable (scope read to watch, operate to drive it). It takes no COMMAND and
+no --param, and needs the http feature.
 
 The conformance net under the Python runner:
   cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
@@ -61,7 +82,10 @@ Under the Rust runner's example binary, built first with
   cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
 then:
   cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
-  cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner";
+  cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
+
+A net on a server:
+  PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID";
 
 /// Reads the command line, or says why it cannot: `Err(true)` for
 /// `--help`, `Err(false)` for anything not understood.
@@ -70,11 +94,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
         net: None,
         params: Map::new(),
         command: Vec::new(),
+        server: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Err(true),
             "--net" => parsed.net = Some(args.next().ok_or(false)?),
+            "--server" => parsed.server = Some(args.next().ok_or(false)?),
             "--param" => {
                 let pair = args.next().ok_or(false)?;
                 let (key, value) = pair.split_once('=').ok_or(false)?;
@@ -90,10 +116,41 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
             _ => return Err(false),
         }
     }
-    if parsed.command.is_empty() {
+    let understood = match parsed.server {
+        // The net is loaded on the server, with its parameters.
+        Some(_) => parsed.command.is_empty() && parsed.params.is_empty() && parsed.net.is_some(),
+        None => !parsed.command.is_empty(),
+    };
+    if !understood {
         return Err(false);
     }
     Ok(parsed)
+}
+
+/// The net `net_id` on `server`, with the token from `PETRITYPE_TOKEN`.
+#[cfg(feature = "http")]
+fn on_server(server: &str, net_id: &str) -> Result<RemoteNet, ExitCode> {
+    match std::env::var("PETRITYPE_TOKEN") {
+        Ok(token) if !token.is_empty() => Ok(RemoteNet::connect_http(server, net_id, &token)),
+        _ => {
+            eprintln!(
+                "set PETRITYPE_TOKEN to a personal access token (petri_pat_...) of scope read \
+                 or operate; it is read from the environment so that it stays out of the \
+                 shell's history"
+            );
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// Without the `http` feature there is no HTTP client to reach a server.
+#[cfg(not(feature = "http"))]
+fn on_server(_server: &str, _net_id: &str) -> Result<RemoteNet, ExitCode> {
+    eprintln!(
+        "--server needs the http feature: cargo run --example remote --features http -- \
+         --server URL --net NET_ID"
+    );
+    Err(ExitCode::from(2))
 }
 
 fn main() -> ExitCode {
@@ -104,27 +161,41 @@ fn main() -> ExitCode {
             return ExitCode::from(if help { 0 } else { 2 });
         }
     };
-    let mut command = Command::new(&args.command[0]);
-    command.args(&args.command[1..]);
-    let remote = match RemoteNet::spawn(command, args.net.as_deref(), Value::Object(args.params)) {
-        Ok(remote) => remote,
-        Err(error) => {
-            eprintln!("could not start the net process: {error}");
-            return ExitCode::from(1);
+    let (remote, title) = match &args.server {
+        Some(server) => {
+            let net_id = args.net.as_deref().unwrap_or_default();
+            match on_server(server, net_id) {
+                Ok(remote) => (remote, format!("petritype - server: {net_id}")),
+                Err(code) => return code,
+            }
+        }
+        None => {
+            let mut command = Command::new(&args.command[0]);
+            command.args(&args.command[1..]);
+            let params = Value::Object(args.params);
+            match RemoteNet::spawn(command, args.net.as_deref(), params) {
+                Ok(remote) => (
+                    remote,
+                    format!(
+                        "petritype - remote: {}",
+                        args.net.as_deref().unwrap_or("first net")
+                    ),
+                ),
+                Err(error) => {
+                    eprintln!("could not start the net process: {error}");
+                    return ExitCode::from(1);
+                }
+            }
         }
     };
-    let title = format!(
-        "petritype - remote: {}",
-        args.net.as_deref().unwrap_or("first net")
-    );
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window { title, ..default() }),
             ..default()
         }))
         .add_plugins(PetritypePlugin)
-        // In place of a `NetRes`: the net lives in the process, and Reset
-        // asks the process, so no `NetFactory` either.
+        // In place of a `NetRes`: the net lives in the process (or on the
+        // server), and Reset asks it, so no `NetFactory` either.
         .insert_resource(remote)
         .run();
     ExitCode::SUCCESS

@@ -1,6 +1,7 @@
 //! How lines reach a net process and come back: the [`Transport`] trait,
 //! [`ChildTransport`], a net process on pipes, and [`ScriptedTransport`],
-//! the one a test drives by hand.
+//! the one a test drives by hand. The third, `HttpTransport`, a net on a
+//! petritype-server worker, is in `http.rs` behind the `http` feature.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -19,7 +20,8 @@ use serde_json::Value;
 /// a system, so nothing here may block: [`receive`](Transport::receive)
 /// hands back whatever has arrived and returns at once. A child process on
 /// pipes is one implementation ([`ChildTransport`]); [`ScriptedTransport`]
-/// is another, for tests.
+/// is another, for tests; `HttpTransport`, with the `http` feature, is the
+/// third.
 pub trait Transport: Send + Sync + 'static {
     /// Writes one request line. The line comes without a trailing newline;
     /// the transport adds it.
@@ -41,6 +43,15 @@ pub trait Transport: Send + Sync + 'static {
     /// log. None by default.
     fn stderr(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Whether the far end already holds a loaded net and does not speak
+    /// `describe` or `load`, as a net on a petritype-server worker does.
+    /// [`RemoteNet`](crate::RemoteNet) then skips the handshake: the
+    /// connection starts at [`Syncing`](crate::Phase::Syncing) and its first
+    /// request is `get_state`. False by default.
+    fn skips_handshake(&self) -> bool {
+        false
     }
 }
 

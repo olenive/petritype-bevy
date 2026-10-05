@@ -15,6 +15,9 @@ petritype = { path = "../petritype-rs/petritype" }
 # The protocol of a net in another process: the client's own lenient reading.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The HTTP client of the `http` feature: blocking, on threads, with rustls
+# and webpki roots (its defaults). Absent from the default build.
+ureq = { version = "3", optional = true, default-features = true }
 
 [dev-dependencies]
 # The Rust runner's state machine, driven in process by tests/remote.rs.
@@ -24,3 +27,7 @@ petritype-runner = { path = "../petritype-rs/petritype-runner" }
 # Show a selected token as JSON in the inspector, for places the net marked
 # `serializable`. Turns on petritype's own `serde` feature.
 serde = ["petritype/serde"]
+# Reach a net already loaded on a petritype-server worker over HTTP and
+# server-sent events: `HttpTransport` and `RemoteNet::connect_http`. Pulls in
+# ureq and rustls, which the pipe path does not need.
+http = ["dep:ureq"]

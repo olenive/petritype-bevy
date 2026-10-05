@@ -5,12 +5,12 @@ Status: **design, 2026-10-03, revised the same day against protocol version
 the same day, slice 2 (the remote mirror) on 2026-10-04 and slice 3
 (driving a remote net from the controls) the same day, and slice 4 (the
 child process) on 2026-10-04 too, with slice 4a (hiding a token while
-its tween waits, found on the first run on screen) the same day; slice 5
-is not yet implemented.** This
-document
-covers one change: letting the visualiser show a net it does not own. The first cut of the crate is
-described in `../petritype-rs/DESIGN.md` §15, the interop decisions in §19
-of the same file, and the protocol itself in
+its tween waits, found on the first run on screen) the same day, and
+slice 5 (HTTP and server-sent events through petritype-server, behind the
+`http` feature) on 2026-10-05.** This document covers one change:
+letting the visualiser show a net it does not own. The first cut of the
+crate is described in `../petritype-rs/DESIGN.md` §15, the interop
+decisions in §19 of the same file, and the protocol itself in
 [`../petritype/PROTOCOL.md`](../petritype/PROTOCOL.md)
 (<https://github.com/olenive/petritype/blob/main/PROTOCOL.md>), which is the
 source of truth for every shape named here; this file does not restate them.
@@ -111,6 +111,9 @@ pub trait Transport: Send + Sync + 'static {
     fn receive(&mut self) -> Result<Vec<String>, TransportError>;
     /// The net process's stderr since the last call, for the log.
     fn stderr(&mut self) -> Vec<String> { Vec::new() }
+    /// The far end already holds a loaded net and does not speak
+    /// `describe` or `load` (§3.4).
+    fn skips_handshake(&self) -> bool { false }
 }
 ```
 
@@ -132,17 +135,20 @@ pub trait Transport: Send + Sync + 'static {
   just started and returns the error. As built (slice 4).
 - **`ScriptedTransport`** records what was sent and hands back whatever a
   test pushed. Public, because it is how a user tests their own app too.
+- **`HttpTransport`**, with the cargo feature `http`: a net already loaded
+  on a petritype-server worker, requests as the server's HTTP routes and
+  notifications as server-sent events. As built (slice 5), §3.4.
 - Tests also drive the Rust runner's `Owner` in process, behind the same
   trait, as a dev-dependency on `petritype-runner`: every request line goes
   to `Owner::handle` and its lines come back. That gives real Rust-shaped
   traffic with no child process; Python-shaped lines are written by hand
-  from the protocol's examples. HTTP and server-sent events are a third
-  implementation later (§3.4).
+  from the protocol's examples.
 
 ### 3.2 Connecting
 
 ```rust
-RemoteNet::spawn(command, net, params)  // ChildTransport
+RemoteNet::spawn(command, net, params)            // ChildTransport
+RemoteNet::connect_http(server, net_id, token)    // HttpTransport, feature `http`
 RemoteNet::connect(transport, net, params)
 ```
 
@@ -157,6 +163,10 @@ Syncing     --get_state answered-->           Live
 Live        --reloaded, or a gap-->           Syncing   (get_state sent)
 any         --error, EOF, wrong version-->    Closed(reason)
 ```
+
+A transport whose far end already holds a loaded net
+(`Transport::skips_handshake`, §3.4) starts at `Syncing`: the first frame
+sends `get_state`, and `net` and `params` are ignored.
 
 `describe` is checked for `protocol_version == 1` and for the named net;
 `load` and `describe` errors close the connection with the error's message.
@@ -203,14 +213,118 @@ What the net process last said, kept equal to it by applying notifications:
   asked again in the generation, since the selection would otherwise ask
   every frame.
 
-### 3.4 Later: HTTP and server-sent events through petritype-server
+### 3.4 HTTP and server-sent events through petritype-server
 
-A remote net already running on a worker, reached with a personal access
-token (`petri_pat_...`, scope `read` to watch, `operate` to drive). Requests
-become the server's HTTP routes and notifications arrive as server-sent
-events (protocol §9); `stream_gap` is a gap (§4.2). A third `Transport`
-behind a cargo feature so the default build gains no HTTP client. Not
-started until §3.1 works end to end.
+As built (slice 5, 2026-10-05), behind the cargo feature `http`:
+`HttpTransport` reaches a net already loaded on a petritype-server worker
+with a personal access token (`petri_pat_...`, scope `read` to watch,
+`operate` to drive), and `RemoteNet::connect_http(server, net_id, token)`
+makes one and connects. It speaks protocol §9 as the server serves it
+(`petritype_server/execution/proxy.py`, `workers/routes.py`); ureq,
+blocking, on `std` threads.
+
+- **Requests.** Each request line becomes a route under `/api/nets/{net}`
+  with `Authorization: Bearer <token>`: `get_state` is `GET
+  /execution/state?token_limit=`, `get_log` `GET
+  /execution/history?after=&limit=`, `get_token` `GET /tokens/{id}`,
+  `get_place_tokens` `GET /places/{place}/tokens?offset=&limit=`, `step`,
+  `start`, `stop` and `reset` `POST /execution/...`, `inject` `POST
+  /inject` with `{place, token}`, `enable` and `disable` `POST
+  /transitions/{name}/enable` or `/disable`. A query parameter the params
+  lack is left out, and a path segment is percent-encoded as the server's
+  `quote(text, safe='')` does. Each request runs on a thread of its own
+  (connect timeout 10 s; read timeout 60 s for `start` and `reset`, 30 s
+  otherwise), so a slow `step` does not hold up a `get_token` sent after
+  it, and `send` never blocks. A 2xx body is the `result`. An error status
+  whose body carries a string `reason` (a protocol error, or one of the
+  control plane's own refusals: `worker_unreachable`, `not_loaded`,
+  `not_assigned`, `net_not_found`, `timeout`) is an error with that code
+  and the `detail` as its message; any other error status is
+  `http_<status>` with the status line and up to 300 characters of the
+  body; a request that got no answer (refused, timed out, TLS) is
+  `unreachable`. `describe`, `load`, `set_param` and anything else without
+  a route answer `unsupported`, and a name a path needs and the params lack
+  `invalid_params`, without a request.
+- **No handshake.** The net is loaded on the server's page and the server
+  has no `describe` or `load`. `HttpTransport::skips_handshake` is true, so
+  `RemoteNet` starts at `Syncing` and the first frame sends `get_state`
+  (§3.2). `runtime()` comes from the state; `runtime_version()` stays
+  `None`.
+- **The stream.** One thread reads `GET /api/nets/{net}` for the net's
+  `worker_id`, then the worker's stream, `GET
+  /api/workers/{worker}/events?after=N` with `Accept: text/event-stream`
+  and no read timeout, line by line. Each event's `data` is the worker's
+  envelope `{seq, scope, net_id, kind, ts, data, marking_version,
+  running}`. The net's own events (`scope: "net"` and its `net_id`) become
+  notification lines `{method: kind, params: data}`, except
+  `subprocess_output`, whose `text` goes to `Transport::stderr` and so to
+  `RemoteNet::log`, and `memory_stats` and `log`, which are dropped. Other
+  nets' events and the worker's own are dropped. The thread keeps
+  `stream_version`, the envelope `marking_version` of the net's latest
+  event, moved under the same lock as the line it came with.
+- **Cursor rules**, petrivelte's (`openCursor` and `advanceCursor` in
+  `frontend/src/lib/workerStream.ts`). The first connection asks
+  `after=1000000000000`, so the worker replays nothing and sends one
+  `stream_gap` marker, whose `current_seq` seeds the cursor and is not a
+  gap. A later connection asks `after=<cursor>` and the worker replays what
+  followed; a marker there says the replay is incomplete, which is a gap,
+  and its `current_seq` becomes the cursor (0 after `restarted` without
+  one). An ordinary event at or below the cursor means the worker
+  restarted, a gap; otherwise the cursor moves up to its `seq`. Every
+  reopen after the first successful connection is a gap too, since what was
+  missed is unknown. A stream that ends is reopened after a second.
+  `event: worker_unavailable` is the control plane saying it cannot reach
+  the worker, before it closes the stream: the wait doubles, up to thirty
+  seconds, until an event arrives again, and the reopen's gap names it
+  (`worker unavailable: ConnectError`). Each gap reaches `RemoteNet` as a
+  `stream_gap` notification (§4.2).
+- **The hold rule.** A pipe writes a request's notifications before its
+  response (protocol §3), and the mirror and the stepper (§5) depend on
+  that order; over the relay the HTTP answer can overtake the stream. So
+  `receive` holds the answer to a state-changing request (`step`, `start`,
+  `stop`, `reset`, `inject`, `enable`, `disable`) when its
+  `result.marking_version` is above two baselines: `stream_version`, and
+  `answered_version`, the version of the latest answer handed over that
+  carried one (reads included, `get_state` among them; a held answer counts
+  when it is released). It hands the answer over, after the notification
+  lines, once the stream reaches its version. Since the version and its
+  line move under one lock, every notification that reaches the version is
+  handed over first. The second baseline keeps an answer that changed
+  nothing (a `stop`, an `enable`, a `step` that fired nothing) from waiting
+  on a quiet stream that has not yet carried an event of the net: the
+  `get_state` answer already said where the net is. **Decided 2026-10-05:**
+  both baselines are the latest, not the highest, so that they follow a net
+  whose versions start over, after a reload on the server's page or a
+  worker restart; a highest never comes back down, and every hold after the
+  restart would release at once until the stream passed the old mark. An
+  answer is held for two seconds at most, so that a stream that has died
+  cannot wedge the controls. Notifications that come after a released
+  answer are applied when they come, the stepper having moved on; if they
+  never come, the stream's reopen or the next notification's version is a
+  gap, and the whole state is fetched again. Reads, errors and answers
+  without a version are handed over at once.
+- **The stale rule.** Over a relay a `get_state` answer can overtake the
+  notifications it already reflects, so a state notification at or below
+  the mirror's version applies nothing and is not a gap (§4.1).
+- **A dead transport.** A token the server refuses (401 on any route), a
+  net row that cannot be read or has no `worker_id`, or an event stream
+  answered with an error status (401, 403, 404, the control plane's 400
+  `Worker is ..., not ready`) ends the transport: `receive` hands over the
+  lines already queued, then fails with one line (`the server refused the
+  token: 401 Unauthorized: ...`, `net <id> is not on a worker`, `the event
+  stream was refused: 403 Forbidden: ...`) and keeps failing, and `send`
+  fails the same way. `RemoteNet` closes as it does for a pipe. A 403 on a
+  route that changes the net (a `read` token driving it) is only that
+  request's error.
+- **Not yet.** The control plane does not relay `get_place_tokens` (the
+  worker has the route; a server follow-up). Its plain 404 reaches
+  `RemoteNet` as `http_404` and ends that place's paging, so a capped place
+  knows only what the notifications tell it until the next resync. A
+  transient worker outage is met only by the stream's reconnect: a
+  `get_state` refused `worker_unreachable` meanwhile closes the connection,
+  as any refused `get_state` does (§9, slice 2); riding out an outage is
+  for a later slice. The worker is looked up once, so a net moved to
+  another worker while connected is not followed.
 
 ## 4. Applying the protocol
 
@@ -220,7 +334,11 @@ A net process writes every notification a request causes before that
 request's response (protocol §3), from one thread. Two rules follow:
 
 - A state notification is applied when its `marking_version` is the
-  mirror's plus one, and the mirror moves to it. Anything else is a gap.
+  mirror's plus one, and the mirror moves to it. A higher one is a gap. A
+  version at or below the mirror's is stale: it applies nothing and is not
+  a gap. On a pipe it cannot arrive; over a relay a `get_state` answer can
+  overtake the notifications it reflects (§3.4). The stale rule landed in
+  slice 5, 2026-10-05.
 - While a `get_state` is outstanding, state notifications are **not**
   applied: every line read before the response is already reflected in it,
   and every line after it carries a higher version. The response installs
@@ -237,7 +355,12 @@ are discarded. (An earlier draft also refetched when a response's
 `generation` differed from the mirror's; on a pipe that cannot happen
 without a `reloaded` following, which refetches anyway, so it is not done.)
 A state, a version or a name the mirror cannot read applies nothing and is
-a gap too. The response **replaces the mirror wholesale and
+a gap too. As built (slice 5): `stream_gap {reason}` is a notification that
+moves no version and says nothing of `running`, its reason `unknown` when
+it gives none. It writes `stream gap: <reason>` to `RemoteNet::log` and,
+while live or syncing, sends `get_state` and goes to `Syncing`; before the
+net is loaded there is nothing to refetch. `HttpTransport` writes it
+(§3.4); no net process does. The response **replaces the mirror wholesale and
 bumps the epoch**, so `build_view` rebuilds the view from scratch and every
 token snaps into its slot. Diffing the old marking against the new one to
 keep tokens animating across a gap is possible and not done: gaps are rare
@@ -406,7 +529,9 @@ has already stopped the old net; it is harmless and not worth ordering.
 - `MirrorPlugin` stays headless. The remote source is tested under
   `MinimalPlugins` against `ScriptedTransport` and the in-process `Owner`,
   so the tests need no child process; the process tests (§9, slice 4) run
-  only when a runner is there, and pass with a message otherwise.
+  only when a runner is there, and pass with a message otherwise. The HTTP
+  transport is tested against a fake control plane on a local socket (§9,
+  slice 5).
 
 ## 8. What the remote state must carry, and does
 
@@ -491,7 +616,39 @@ Slices, each with tests, each approved before it starts:
    nothing that depends on a pipe closing exactly when its process exits. The example's `--param` reads a
    value as JSON when it parses and as a string otherwise.
 5. **HTTP and server-sent events** through petritype-server (§3.4), once
-   the server speaks version 1.
+   the server speaks version 1. Done 2026-10-05: `HttpTransport` and
+   `RemoteNet::connect_http` behind the `http` feature,
+   `Transport::skips_handshake`, the `stream_gap` notification (§4.2), the
+   stale rule (§4.1), and the `remote` example's second form, `--server URL
+   --net NET_ID` with the token in `PETRITYPE_TOKEN`. Headless tests in
+   `tests/remote_http.rs` against a fake control plane in the test crate
+   (`tests/control_plane`: a `TcpListener`, a minimal HTTP/1.1 reader, a
+   router each test scripts, a record of every request, and event streams
+   the test writes into, closes or refuses; no dev-dependency): going live
+   without a handshake, notifications over the stream, the hold rule, its
+   limit and its baselines, the stale rule, error answers, the host's
+   own events and other nets, reconnects and gaps, refusals, route shapes
+   and percent-encoding, and a slow `step` beside a `get_token`. One more
+   runs against a real server when `PETRITYPE_SERVER_URL`,
+   `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set, and passes with a
+   message otherwise. Settled on the way: the hold rule's two baselines,
+   both the latest version rather than the highest (§3.4), with a test that
+   an answer that changed nothing is handed over at once on a quiet stream
+   and one that a step's answer is still held after the net's versions start
+   over;
+   the stream thread starts on the first `send` or `receive`, so
+   construction sends nothing; the reconnect wait goes back to a second
+   whenever the worker's events arrive, which gives both a second's wait
+   after a dropped stream and the doubling while the worker is unavailable;
+   a `worker_unavailable` is reported as a gap when the stream reopens, not
+   when it arrives, since a refetch while the worker is unreachable would
+   be refused `worker_unreachable` and close the connection; a 401 on any
+   route ends the transport, while a 403 on a request is only its error;
+   every state-changing answer, held or not, is handed over after the
+   notifications read in the same call; a marker with no `current_seq` on a
+   first connection leaves the cursor unknown, so the next connection skips
+   the replay again; and a 2xx body that is not JSON is an `internal`
+   error.
 
 ## 10. Decisions of this pass
 
@@ -502,7 +659,27 @@ Slices, each with tests, each approved before it starts:
   in-process `Owner` in the tests keeps the two readings honest.
 - **The remote source is always compiled**, no cargo feature: `serde_json`
   is small and one build is one thing to test. The `serde` feature keeps
-  its meaning, JSON for a local token through `petritype/serde`.
+  its meaning, JSON for a local token through `petritype/serde`. The HTTP
+  transport is the exception, below.
+- **The `http` feature** (2026-10-05). ureq with rustls and webpki roots
+  (its defaults) is a large dependency set, rustls and ring among it,
+  that the pipe path does not need, so `HttpTransport` is behind a cargo
+  feature and the default build has no HTTP client (`cargo tree -e
+  features` shows neither ureq nor rustls). Blocking ureq on `std` threads
+  rather than an async client: no runtime to start, and the threads are
+  few, one for the stream and one per request in the air.
+- **The token comes from the environment** (2026-10-05): the example reads
+  `PETRITYPE_TOKEN`, never an argument, which a shell keeps in its history,
+  and `HttpTransport`'s `Debug` leaves the token out.
+- **The transport restores protocol §3's order** (2026-10-05) with the hold
+  rule (§3.4), rather than the mirror and the stepper tolerating disorder:
+  they were built and tested against a pipe's order, and one place that
+  restores it leaves them unchanged. The two-second limit trades a step
+  whose notifications arrive more than two seconds after its answer, shown
+  after the stepper has moved on, for controls that never wedge.
+- **`describe` and `load` have no HTTP form** (2026-10-05): the server
+  loads a net from its own page and serves no handshake, so the transport
+  says it skips it and `RemoteNet` starts at `Syncing` (§3.2).
 - **Nothing blocks at construction.** `describe`, `load` and the first
   `get_state` happen in systems, frame by frame, so a slow load is visible
   and a scripted test drives the whole sequence.

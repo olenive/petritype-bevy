@@ -200,6 +200,38 @@ test pushes through its `ScriptedHandle`, which is how `tests/remote.rs` and
 `tests/remote_drive.rs` play both runtimes; they drive the Rust runner's own
 state machine in process too.
 
+### A net on petritype-server
+
+With the `http` feature, the viewer shows a net already loaded on a
+petritype-server worker instead of spawning one: requests go to the
+server's HTTP routes and notifications arrive as server-sent events. The
+default build has no HTTP client.
+
+```
+PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID
+```
+
+`NET_ID` is the net's id on the server. The personal access token is read
+from `PETRITYPE_TOKEN`, never from the command line, which a shell keeps in
+its history. Scope `read` is enough to watch; Step, Repeat Step, Activate
+and Reset need `operate`, and with a `read` token they are refused and the
+mode goes back to idle. What differs from a spawned process: the net must
+already be loaded on the server's page (there is no `describe` or `load`,
+so there is no command and no `--param`), Reset rebuilds it on the server
+for everyone watching it, and the process's stderr reaches the log as the
+server relays it. In code:
+
+```rust
+.insert_resource(RemoteNet::connect_http(server, net_id, &token))
+```
+
+`HttpTransport` is the transport underneath. A dropped event stream is
+reopened, and the state fetched again since what was missed is unknown; a
+refused token, a net that is not on a worker, or a refused event stream
+closes the connection and the status line says why. A place holding more
+tokens than the state lists is not paged yet: the server does not relay
+that request.
+
 ## Layout
 
 Places and transitions are ranked top to bottom by their longest path from a
@@ -247,13 +279,15 @@ such as `uv run --directory ../petritype python -m petritype.runner
 --module tests.protocol_nets.parcel_distribution`. The slow-body test
 derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`. A test whose runner is
-not there says what to set and passes.
+not there says what to set and passes. `tests/remote_http.rs`, with
+`--features http`, runs the HTTP transport against a fake control plane
+on a local socket, and against a real server when `PETRITYPE_SERVER_URL`,
+`PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.
 
 ## Not here yet
 
 A way for net authors to register their own controls in the bar: a
-drop-down or fold-out menu of net-specific options. A remote net reached
-over HTTP through petritype-server, the one transport still to come.
+drop-down or fold-out menu of net-specific options.
 
 ## Licence
 

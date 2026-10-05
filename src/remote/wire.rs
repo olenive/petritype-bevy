@@ -701,11 +701,25 @@ pub(crate) enum Notification {
         #[serde(default)]
         running: bool,
     },
+    /// A relay lost part of what the net process said (protocol §9): refetch.
+    /// Never sent by a net process; the HTTP transport writes it. It carries
+    /// no version and says nothing of `running`.
+    StreamGap {
+        /// Why, in the relay's words: `evicted`, `restarted`, `reconnected`,
+        /// `worker unavailable: ...`; `unknown` when it does not say.
+        #[serde(default = "unknown")]
+        reason: String,
+    },
+}
+
+/// The reason a `stream_gap` that gives none reads as.
+fn unknown() -> String {
+    "unknown".to_string()
 }
 
 impl Notification {
     /// Every method this version reads; any other is skipped.
-    pub(crate) const METHODS: [&'static str; 15] = [
+    pub(crate) const METHODS: [&'static str; 16] = [
         "fired",
         "launched",
         "distributed",
@@ -721,6 +735,7 @@ impl Notification {
         "execution_stopped",
         "heartbeat",
         "load_progress",
+        "stream_gap",
     ];
 
     /// The version a state notification moves the marking to, or `None`
@@ -758,8 +773,9 @@ impl Notification {
         }
     }
 
-    /// Whether the net process said it is running.
-    pub(crate) fn running(&self) -> bool {
+    /// Whether the net process said it is running, or `None` for a
+    /// `stream_gap`, which does not say.
+    pub(crate) fn running(&self) -> Option<bool> {
         match self {
             Notification::Fired { running, .. }
             | Notification::Launched { running, .. }
@@ -775,7 +791,8 @@ impl Notification {
             | Notification::Idle { running, .. }
             | Notification::ExecutionStopped { running, .. }
             | Notification::Heartbeat { running, .. }
-            | Notification::LoadProgress { running, .. } => *running,
+            | Notification::LoadProgress { running, .. } => Some(*running),
+            Notification::StreamGap { .. } => None,
         }
     }
 }
@@ -891,6 +908,25 @@ mod tests {
         assert_eq!(parse_line("[1, 2]"), None);
         assert_eq!(parse_line("not json at all"), None);
         assert_eq!(parse_line(r#"{"neither": true}"#), None);
+    }
+
+    #[test]
+    fn a_stream_gap_is_read_with_or_without_a_reason() {
+        let gap = notification(r#"{"method":"stream_gap","params":{"reason":"evicted"}}"#);
+        assert_eq!(
+            gap,
+            Notification::StreamGap {
+                reason: "evicted".into()
+            }
+        );
+        assert_eq!((gap.state_version(), gap.running()), (None, None));
+        let gap = notification(r#"{"method":"stream_gap","params":{}}"#);
+        assert_eq!(
+            gap,
+            Notification::StreamGap {
+                reason: "unknown".into()
+            }
+        );
     }
 
     #[test]
