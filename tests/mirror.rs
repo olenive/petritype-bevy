@@ -1213,3 +1213,21 @@ fn a_resettable_net_with_a_factory_resets() {
     assert_eq!(net(&app).fired_count(), 0, "rebuilt");
     assert_eq!(app.world().resource::<Generation>().current(), 1);
 }
+
+#[test]
+fn a_clustered_layout_spawns_one_cluster_entity_per_cluster() {
+    let c = chain([1]);
+    let mut app = headless(c.net);
+    app.insert_resource(
+        Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
+    );
+    update(&mut app);
+    // The chain's names carry no prefix: one unnamed cluster.
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(index.clusters.len(), 1);
+    let view = app
+        .world()
+        .get::<petritype_bevy::ClusterView>(index.clusters[0])
+        .unwrap();
+    assert_eq!(view.name, "");
+}

@@ -241,6 +241,26 @@ crossings. To change it, insert a `Layout` before the app runs: set
 `direction`, `rank_sep` or `node_sep` on a `Layout::default()`, or use
 `Layout::default().with_direction(Direction::LeftRight)`.
 
+### Clusters
+
+A net with several subsystems is unreadable as one layered drawing: each
+subsystem is stretched over the full height and the edges between them cross
+everything. Set `Layout::clustering` to `Clustering::NamePrefix('/')` and
+nodes are grouped by the text of their name before the first `/` (`Def` in
+`Def/Board`; names without it share one unnamed cluster). Each cluster is
+laid out by the layered algorithm over only its own edges, and the clusters
+are packed in rows, in order of first declaration, into the shape that fills a
+landscape window best, `Layout::cluster_gap` apart. Edges between clusters are
+drawn straight and play no part in ranking. The renderer draws a faint
+rounded frame and a title around each cluster, under the nodes.
+`Layout::cluster_names`, `cluster_bounds` and `cluster_of` expose the result
+(the bounds include room for labels and a title strip), and each cluster is a
+`ClusterView` entity. It is off by default:
+
+```rust
+.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
+```
+
 Tokens are small circles packed inside their place: one in the centre, a ring
 of 6, then a ring of 12. A place holding more than 19 draws 19 and its count
 says the rest.

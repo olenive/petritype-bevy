@@ -18,8 +18,8 @@ use crate::reset::{self, ResetNet};
 use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper};
 use crate::selection;
 use crate::view::{
-    Departing, EdgeView, EdgeViewKind, Flash, PlaceFlash, PlaceState, PlaceView, TokenOverflow,
-    TokenView, TransitionState, TransitionView, Tween, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, Flash, PlaceFlash, PlaceState, PlaceView,
+    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -29,6 +29,8 @@ pub(crate) const NODE_Z: f32 = 0.0;
 pub(crate) const TOKEN_Z: f32 = 2.0;
 /// The z an edge entity sits at: behind everything else.
 pub(crate) const EDGE_Z: f32 = -1.0;
+/// The z a cluster's title is drawn at: behind the nodes.
+pub(crate) const CLUSTER_Z: f32 = -0.5;
 
 /// The net itself, as a Bevy resource: the in-process source.
 ///
@@ -210,6 +212,7 @@ fn build_view(
         .chain(index.transitions.values())
         .chain(index.tokens.values())
         .chain(index.edges.iter())
+        .chain(index.clusters.iter())
         .copied()
         .chain(departing.iter())
     {
@@ -228,11 +231,31 @@ fn build_view(
         .map(|info| (info.id, info.name))
         .collect();
     let edges = view.edges();
-    layout.compute_from(
-        places.iter().map(|(id, _)| *id),
-        transitions.iter().map(|(id, _)| *id),
+    layout.compute_named(
+        places.iter().cloned(),
+        transitions.iter().cloned(),
         edges.iter().copied(),
     );
+
+    for name in layout
+        .cluster_names()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    {
+        let Some(bounds) = layout.cluster_bounds(&name) else {
+            continue;
+        };
+        // Just inside the frame's top-left corner, where the title starts.
+        let corner = Vec2::new(bounds.min.x + 12.0, bounds.max.y - 8.0);
+        let entity = commands
+            .spawn((
+                Name::new(format!("cluster {name}")),
+                Transform::from_translation(corner.extend(CLUSTER_Z)),
+                ClusterView { name },
+            ))
+            .id();
+        index.clusters.push(entity);
+    }
 
     for (place, name) in &places {
         let centre = layout.position_of_place(*place).unwrap_or_default();

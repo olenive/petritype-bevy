@@ -373,6 +373,14 @@ fn drag(
 /// The drawing's extent with room for what is drawn outside the nodes:
 /// the place names, and the back-edges curving out to one side.
 fn framed_bounds(layout: &Layout) -> Option<Rect> {
+    // A clustered layout's frames already hold the labels and the curves.
+    let frames = layout
+        .cluster_names()
+        .filter_map(|name| layout.cluster_bounds(name))
+        .reduce(|a, b| a.union(b));
+    if let Some(frames) = frames {
+        return Some(frames.inflate(FRAME_MARGIN));
+    }
     let mut bounds = layout.bounds()?;
     let curves = layout.back_edges().next().is_some();
     match layout.direction {

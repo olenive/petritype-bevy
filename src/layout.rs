@@ -24,6 +24,26 @@
 //! the main simplification against `dot`, and it costs nothing on the nets
 //! this crate has been shown so far.
 //!
+//! # Clusters
+//!
+//! A net with a few dozen places per subsystem spreads each subsystem over
+//! the whole height of the drawing and tangles them. Set
+//! [`Layout::clustering`] to [`Clustering::NamePrefix`] and the nodes are
+//! grouped by the text of their name before a separator (`Def` in
+//! `Def/Board`); a name without the separator joins one unnamed cluster.
+//! Each cluster is then laid out on its own, by the four passes above over
+//! only the edges *inside* it, and the finished clusters are packed in rows,
+//! in the order their first node was declared, with [`Layout::cluster_gap`]
+//! between them. The row width is chosen so the whole comes out as wide as a
+//! landscape window will take it: the packing that frames largest on a
+//! screen 1.6 times as wide as high wins.
+//!
+//! Edges between clusters take no part in the layout, so they are drawn
+//! straight across the gaps, and no edge between clusters is ever a
+//! back-edge. [`Layout::cluster_names`], [`Layout::cluster_bounds`] and
+//! [`Layout::cluster_of`] say where each cluster is; the renderer draws a
+//! frame and a title from them.
+//!
 //! The mirror only ever asks [`Layout`] for a [`Vec2`]: the algorithm can be
 //! replaced without it noticing.
 
@@ -38,6 +58,20 @@ pub const TOKEN_CAPACITY: usize = 19;
 
 /// How many down-and-up barycentre sweeps the ordering pass makes.
 const SWEEPS: usize = 4;
+
+/// The shape of window the cluster packing aims for: width over height.
+const LANDSCAPE: f32 = 1.6;
+/// Room between a cluster's nodes and its frame.
+const CLUSTER_PAD: f32 = 24.0;
+/// Extra room along the top of a cluster's frame, for its title.
+const TITLE_ROOM: f32 = 26.0;
+/// How wide a character of a place's name is drawn, as an estimate: the
+/// renderer's 15-point text.
+const PLACE_CHAR_WIDTH: f32 = 8.0;
+/// The same for a transition's name, drawn in 14-point text.
+const TRANSITION_CHAR_WIDTH: f32 = 7.5;
+/// How wide the token count under a place's name is.
+const COUNT_WIDTH: f32 = 70.0;
 
 /// Which way the ranks grow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -71,6 +105,44 @@ pub struct Placement {
     pub position: Vec2,
 }
 
+/// How a layout groups its nodes into clusters.
+///
+/// See the [module docs](self#clusters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Clustering {
+    /// One drawing, no clusters: the default.
+    #[default]
+    None,
+    /// Cluster by the text of a node's name before the first occurrence of
+    /// this separator: with `'/'`, `Def/Board` and `Def/Fortress` share the
+    /// cluster `Def`. A name without the separator, or beginning with it,
+    /// belongs to the one unnamed cluster, whose name is `""`.
+    NamePrefix(char),
+}
+
+impl Clustering {
+    /// The named cluster `name` belongs to, or `None` if it belongs to the
+    /// unnamed one (or this is [`Clustering::None`]).
+    pub fn cluster_of<'a>(&self, name: &'a str) -> Option<&'a str> {
+        match *self {
+            Clustering::None => None,
+            Clustering::NamePrefix(separator) => name
+                .split_once(separator)
+                .map(|(prefix, _)| prefix)
+                .filter(|prefix| !prefix.is_empty()),
+        }
+    }
+}
+
+/// One cluster the last computation made.
+#[derive(Debug, Clone, PartialEq)]
+struct Cluster {
+    /// Its name, `""` for the unnamed one.
+    name: String,
+    /// Its frame, in world coordinates.
+    bounds: Rect,
+}
+
 /// The computed layout, and the knobs it was computed with.
 ///
 /// The public fields are configuration: insert a `Layout` with them set
@@ -91,12 +163,22 @@ pub struct Layout {
     pub token_radius: f32,
     /// The width and height of a transition.
     pub transition_size: Vec2,
+    /// How nodes are grouped into clusters. [`Clustering::None`] by
+    /// default, which lays the whole net out as one drawing.
+    pub clustering: Clustering,
+    /// The distance between neighbouring clusters' frames, both across and
+    /// down the rows they are packed in.
+    pub cluster_gap: f32,
     /// Every node the last [`compute`](Layout::compute) placed.
     nodes: HashMap<LayoutNode, Placement>,
     /// The edges the cycle-breaking pass set aside, as `(from, to)`.
     back_edges: HashSet<(LayoutNode, LayoutNode)>,
     /// How many ranks the last computation produced.
     ranks: usize,
+    /// The clusters the last computation made, in packing order.
+    clusters: Vec<Cluster>,
+    /// Which of `clusters` each node is in.
+    cluster_index: HashMap<LayoutNode, usize>,
 }
 
 impl Default for Layout {
@@ -108,9 +190,13 @@ impl Default for Layout {
             place_radius: 40.0,
             token_radius: 6.0,
             transition_size: Vec2::new(120.0, 50.0),
+            clustering: Clustering::None,
+            cluster_gap: 80.0,
             nodes: HashMap::new(),
             back_edges: HashSet::new(),
             ranks: 0,
+            clusters: Vec::new(),
+            cluster_index: HashMap::new(),
         }
     }
 }
@@ -126,12 +212,19 @@ impl Layout {
         self
     }
 
+    /// The default layout, grouping nodes by [`Clustering`] instead.
+    pub fn with_clustering(mut self, clustering: Clustering) -> Self {
+        self.clustering = clustering;
+        self
+    }
+
     /// Lays out every place and transition of `net`, replacing whatever was
     /// computed before and keeping the configuration.
     pub fn compute(&mut self, net: &Net) {
-        self.compute_from(
-            net.places().map(|(id, _)| id),
-            net.transitions().map(|(id, _)| id),
+        self.compute_named(
+            net.places().map(|(id, info)| (id, info.name.to_owned())),
+            net.transitions()
+                .map(|(id, info)| (id, info.name.to_owned())),
             net.edges(),
         );
     }
@@ -141,20 +234,65 @@ impl Layout {
     ///
     /// The nodes are taken in the order given, which should be declaration
     /// order: ties in the layout keep it. An edge naming a node not given is
-    /// left out. [`compute`](Layout::compute) feeds this from a [`Net`];
-    /// the mirror feeds it from whichever source is present.
+    /// left out. Without names there is nothing to cluster by, so this
+    /// ignores [`clustering`](Layout::clustering): use
+    /// [`compute_named`](Layout::compute_named) for that.
     pub fn compute_from(
         &mut self,
         places: impl IntoIterator<Item = PlaceId>,
         transitions: impl IntoIterator<Item = TransitionId>,
         edges: impl IntoIterator<Item = EdgeInfo>,
     ) {
-        let mut nodes: Vec<LayoutNode> = places.into_iter().map(LayoutNode::Place).collect();
-        nodes.extend(transitions.into_iter().map(LayoutNode::Transition));
+        self.run(
+            places.into_iter().map(|id| (id, String::new())).collect(),
+            transitions
+                .into_iter()
+                .map(|id| (id, String::new()))
+                .collect(),
+            edges.into_iter().collect(),
+            false,
+        );
+    }
+
+    /// [`compute_from`](Layout::compute_from) with each node's name, which
+    /// is what [`clustering`](Layout::clustering) groups by and what the
+    /// room for labels is estimated from. The mirror feeds the layout
+    /// through this, from whichever source is present.
+    pub fn compute_named(
+        &mut self,
+        places: impl IntoIterator<Item = (PlaceId, String)>,
+        transitions: impl IntoIterator<Item = (TransitionId, String)>,
+        edges: impl IntoIterator<Item = EdgeInfo>,
+    ) {
+        self.run(
+            places.into_iter().collect(),
+            transitions.into_iter().collect(),
+            edges.into_iter().collect(),
+            true,
+        );
+    }
+
+    /// The whole computation. `named` says whether the names mean anything.
+    fn run(
+        &mut self,
+        places: Vec<(PlaceId, String)>,
+        transitions: Vec<(TransitionId, String)>,
+        given: Vec<EdgeInfo>,
+        named: bool,
+    ) {
+        let mut nodes: Vec<LayoutNode> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (id, name) in places {
+            nodes.push(LayoutNode::Place(id));
+            names.push(name);
+        }
+        for (id, name) in transitions {
+            nodes.push(LayoutNode::Transition(id));
+            names.push(name);
+        }
         let index: HashMap<LayoutNode, usize> =
             nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
 
-        let given = edges;
         let mut edges = Vec::new();
         for edge in given {
             let (from, to) = match edge {
@@ -173,46 +311,194 @@ impl Layout {
             }
         }
 
-        let layers = layer(nodes.len(), &edges);
-
         self.nodes.clear();
         self.back_edges.clear();
-        self.ranks = layers.layers.len();
-        for (e, &(a, b)) in edges.iter().enumerate() {
-            if layers.back[e] {
-                self.back_edges.insert((nodes[a], nodes[b]));
+        self.clusters.clear();
+        self.cluster_index.clear();
+        self.ranks = 0;
+
+        // Which cluster each node is in, in order of first appearance. With
+        // no clustering there is one group and no cluster.
+        let clustered = named && self.clustering != Clustering::None;
+        let mut cluster_names: Vec<String> = Vec::new();
+        let mut group_of = vec![0_usize; nodes.len()];
+        if clustered {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for (i, name) in names.iter().enumerate() {
+                let key = self.clustering.cluster_of(name).unwrap_or("");
+                group_of[i] = *seen.entry(key).or_insert_with(|| {
+                    cluster_names.push(key.to_owned());
+                    cluster_names.len() - 1
+                });
             }
         }
+        let groups = cluster_names.len().max(1);
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); groups];
+        for (i, &g) in group_of.iter().enumerate() {
+            members[g].push(i);
+        }
 
-        let mut positions = Vec::with_capacity(nodes.len());
+        // Each group on its own, from its own edges.
+        let mut arranged: Vec<Arranged> = Vec::with_capacity(groups);
+        for (g, group) in members.iter().enumerate() {
+            let local: HashMap<usize, usize> =
+                group.iter().enumerate().map(|(l, &i)| (i, l)).collect();
+            let inside: Vec<(usize, usize)> = edges
+                .iter()
+                .filter(|&&(a, b)| group_of[a] == g && group_of[b] == g)
+                .map(|&(a, b)| (local[&a], local[&b]))
+                .collect();
+            let layers = layer(group.len(), &inside);
+            self.ranks = self.ranks.max(layers.layers.len());
+            for (e, &(a, b)) in inside.iter().enumerate() {
+                if layers.back[e] {
+                    self.back_edges.insert((nodes[group[a]], nodes[group[b]]));
+                }
+            }
+            arranged.push(self.arrange(group, &layers, &names, &nodes, &inside));
+        }
+
+        if !clustered {
+            // Centre the drawing on the origin, so a camera at rest sees it.
+            let only = arranged.pop().unwrap_or_default();
+            let points: Vec<Vec2> = only.placed.iter().map(|&(_, p)| p.position).collect();
+            let centre = bounding(&points).map_or(Vec2::ZERO, |b| b.center());
+            for (i, mut placement) in only.placed {
+                placement.position -= centre;
+                self.nodes.insert(nodes[i], placement);
+            }
+            return;
+        }
+
+        // Pack the clusters, then centre the whole on the origin.
+        let sizes: Vec<Vec2> = arranged.iter().map(|a| a.bounds.size()).collect();
+        let corners = pack(&sizes, self.cluster_gap);
+        let mut whole: Option<Rect> = None;
+        let mut shifted: Vec<Rect> = Vec::with_capacity(groups);
+        for (a, corner) in arranged.iter().zip(&corners) {
+            let shift = *corner - Vec2::new(a.bounds.min.x, a.bounds.max.y);
+            let rect = Rect::from_corners(a.bounds.min + shift, a.bounds.max + shift);
+            whole = Some(whole.map_or(rect, |w| w.union(rect)));
+            shifted.push(rect);
+        }
+        let centre = whole.map_or(Vec2::ZERO, |w| w.center());
+        for (g, a) in arranged.into_iter().enumerate() {
+            let shift = corners[g] - Vec2::new(a.bounds.min.x, a.bounds.max.y) - centre;
+            for (i, mut placement) in a.placed {
+                placement.position += shift;
+                self.cluster_index.insert(nodes[i], g);
+                self.nodes.insert(nodes[i], placement);
+            }
+            self.clusters.push(Cluster {
+                name: cluster_names[g].clone(),
+                bounds: Rect::from_corners(shifted[g].min - centre, shifted[g].max - centre),
+            });
+        }
+    }
+
+    /// Turns one group's layers into coordinates, in a frame of its own,
+    /// and works out the box around it.
+    fn arrange(
+        &self,
+        group: &[usize],
+        layers: &Layers,
+        names: &[String],
+        nodes: &[LayoutNode],
+        inside: &[(usize, usize)],
+    ) -> Arranged {
+        let mut placed = Vec::with_capacity(group.len());
+        let mut frame: Option<Rect> = None;
         for (rank, layer) in layers.layers.iter().enumerate() {
             let last = layer.len().saturating_sub(1) as f32;
-            for (order, &node) in layer.iter().enumerate() {
+            for (order, &local) in layer.iter().enumerate() {
                 let main = rank as f32 * self.rank_sep;
                 let cross = (order as f32 - last / 2.0) * self.node_sep;
                 let position = match self.direction {
                     Direction::TopDown => Vec2::new(cross, -main),
                     Direction::LeftRight => Vec2::new(main, -cross),
                 };
-                positions.push(position);
-                self.nodes.insert(
-                    nodes[node],
+                let global = group[local];
+                let reach = self.reach(nodes[global], &names[global], position);
+                frame = Some(frame.map_or(reach, |f| f.union(reach)));
+                placed.push((
+                    global,
                     Placement {
                         rank,
                         order,
                         position,
                     },
-                );
+                ));
             }
         }
+        let mut bounds = frame.unwrap_or_default();
+        // A back-edge bows out to one side: room for its apex.
+        let side = self.bow_side();
+        let position_of = |local: usize| {
+            placed
+                .iter()
+                .find(|(i, _)| *i == group[local])
+                .map_or(Vec2::ZERO, |(_, p)| p.position)
+        };
+        for (e, &(a, b)) in inside.iter().enumerate() {
+            if layers.back[e] {
+                let (a, b) = (position_of(a), position_of(b));
+                bounds = bounds.union_point((a + b) / 2.0 + side * 0.5 * self.bow(a, b));
+            }
+        }
+        Arranged {
+            placed,
+            bounds: bounds.inflate(CLUSTER_PAD),
+        }
+        .with_title_room()
+    }
 
-        // Centre the drawing on the origin, so a camera at rest sees it.
-        if let Some(bounds) = bounding(&positions) {
-            let centre = bounds.center();
-            for placement in self.nodes.values_mut() {
-                placement.position -= centre;
+    /// The box a node needs around `at`: its shape, and the labels the
+    /// renderer draws beside it, estimated from the name.
+    fn reach(&self, node: LayoutNode, name: &str, at: Vec2) -> Rect {
+        let chars = name.chars().count() as f32;
+        match node {
+            LayoutNode::Place(_) => {
+                let r = self.place_radius;
+                let width = (chars * PLACE_CHAR_WIDTH).max(COUNT_WIDTH);
+                let shape = Rect::from_center_half_size(at, Vec2::splat(r));
+                match self.direction {
+                    // Name and count to the left of the circle.
+                    Direction::TopDown => shape.union(Rect::new(
+                        at.x - r - 10.0 - width,
+                        at.y - 18.0,
+                        at.x,
+                        at.y + 18.0,
+                    )),
+                    // Name above, count below, both centred.
+                    Direction::LeftRight => shape.union(Rect::new(
+                        at.x - width / 2.0,
+                        at.y - r - 24.0,
+                        at.x + width / 2.0,
+                        at.y + r + 24.0,
+                    )),
+                }
+            }
+            LayoutNode::Transition(_) => {
+                let half = self.transition_size / 2.0;
+                let overflow = (chars * TRANSITION_CHAR_WIDTH / 2.0 - half.x).max(0.0);
+                Rect::from_center_half_size(at, half + Vec2::new(overflow, 0.0))
             }
         }
+    }
+
+    /// The side a back-edge bows out to: the side the ranks do not grow
+    /// toward.
+    pub(crate) fn bow_side(&self) -> Vec2 {
+        match self.direction {
+            Direction::TopDown => Vec2::X,
+            Direction::LeftRight => Vec2::NEG_Y,
+        }
+    }
+
+    /// How far the control point of a back-edge between `a` and `b` lies
+    /// from the midpoint, to the [`bow_side`](Layout::bow_side).
+    pub(crate) fn bow(&self, a: Vec2, b: Vec2) -> f32 {
+        0.8 * self.node_sep + 0.2 * a.distance(b)
     }
 
     /// Where a node was placed, or `None` if the last computation did not
@@ -270,7 +556,33 @@ impl Layout {
         self.back_edges.iter().copied()
     }
 
-    /// How many ranks the last computation produced.
+    /// The names of the clusters the last computation made, in the order
+    /// they were packed: that of the first node declared in each. Empty
+    /// without [`Clustering`]; `""` is the unnamed cluster of the names that
+    /// have no prefix.
+    pub fn cluster_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.clusters.iter().map(|c| c.name.as_str())
+    }
+
+    /// The frame of a cluster, in world coordinates: its nodes, their
+    /// labels, the curve of its back-edges and a strip along the top for its
+    /// title. `None` for a name that is not a cluster.
+    pub fn cluster_bounds(&self, name: &str) -> Option<Rect> {
+        self.clusters
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.bounds)
+    }
+
+    /// The cluster a node is in, or `None` without [`Clustering`] or for a
+    /// node the last computation did not see.
+    pub fn cluster_of(&self, node: LayoutNode) -> Option<&str> {
+        let &index = self.cluster_index.get(&node)?;
+        Some(self.clusters[index].name.as_str())
+    }
+
+    /// How many ranks the last computation produced: in a clustered layout,
+    /// the most of any cluster.
     pub fn rank_count(&self) -> usize {
         self.ranks
     }
@@ -308,6 +620,77 @@ fn bounding(points: &[Vec2]) -> Option<Rect> {
             .iter()
             .fold(Rect::from_corners(first, first), |r, &p| r.union_point(p)),
     )
+}
+
+/// One group of nodes, laid out in a frame of its own.
+#[derive(Debug, Default)]
+struct Arranged {
+    /// Each node of the group, by its index among all nodes, and where it
+    /// went.
+    placed: Vec<(usize, Placement)>,
+    /// The box around it, padded for its frame.
+    bounds: Rect,
+}
+
+impl Arranged {
+    /// The same, with a strip along the top for the cluster's title.
+    fn with_title_room(mut self) -> Self {
+        self.bounds.max.y += TITLE_ROOM;
+        self
+    }
+}
+
+/// Packs boxes of the given sizes in rows, in order, with `gap` between
+/// them, and returns the top-left corner of each in world coordinates (y
+/// up), the first row starting at the origin and the rows going down.
+///
+/// The row width is the one that makes the whole frame largest on a
+/// [`LANDSCAPE`] screen, that is, the one minimising the larger of its width
+/// over `LANDSCAPE` and its height, then its area. The candidates are the
+/// widths of every run of consecutive boxes.
+fn pack(sizes: &[Vec2], gap: f32) -> Vec<Vec2> {
+    let widest = sizes.iter().fold(0.0_f32, |w, s| w.max(s.x));
+    let mut best: Option<(f32, f32, Vec<Vec2>)> = None;
+    for start in 0..sizes.len() {
+        let mut limit = -gap;
+        for size in &sizes[start..] {
+            limit += gap + size.x;
+            if limit < widest {
+                continue;
+            }
+            let (corners, width, height) = pack_rows(sizes, limit, gap);
+            let score = (width / LANDSCAPE).max(height);
+            let better = best
+                .as_ref()
+                .is_none_or(|(s, a, _)| (score, width * height) < (*s, *a));
+            if better {
+                best = Some((score, width * height, corners));
+            }
+        }
+    }
+    best.map_or_else(
+        || pack_rows(sizes, widest, gap).0,
+        |(_, _, corners)| corners,
+    )
+}
+
+/// Fills rows no wider than `limit` (a row always takes at least one box),
+/// and returns the corners and the width and height of the whole.
+fn pack_rows(sizes: &[Vec2], limit: f32, gap: f32) -> (Vec<Vec2>, f32, f32) {
+    let mut corners = Vec::with_capacity(sizes.len());
+    let (mut x, mut y, mut row_height, mut width) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for size in sizes {
+        if x > 0.0 && x + size.x > limit {
+            y += row_height + gap;
+            x = 0.0;
+            row_height = 0.0;
+        }
+        corners.push(Vec2::new(x, -y));
+        x += size.x + gap;
+        width = width.max(x - gap);
+        row_height = row_height.max(size.y);
+    }
+    (corners, width, y + row_height)
 }
 
 /// What the layering passes produce, over node indices.
@@ -456,5 +839,128 @@ fn reorder(
     for (i, (_, node)) in keyed.into_iter().enumerate() {
         layer[i] = node;
         cross[node] = i as f32 - last / 2.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use petritype::{NetBuilder, TakeEdge};
+
+    use super::*;
+
+    /// `A/In -> A/Go -> A/Out -> B/Go -> B/Out`, and `Lone`, which has no
+    /// prefix. The net is built so the unnamed cluster is declared last.
+    fn net() -> Net {
+        let mut b = NetBuilder::new();
+        let a_in = b.place::<u32>("A/In");
+        let a_out = b.place::<u32>("A/Out");
+        let b_out = b.place::<u32>("B/Out");
+        let _lone = b.place::<u32>("Lone");
+        b.transition("A/Go", (TakeEdge(a_in),), (a_out,), |n: u32| (n,));
+        b.transition("B/Go", (TakeEdge(a_out),), (b_out,), |n: u32| (n,));
+        b.build().expect("the net builds")
+    }
+
+    fn clustered(net: &Net) -> Layout {
+        let mut layout = Layout::default().with_clustering(Clustering::NamePrefix('/'));
+        layout.compute(net);
+        layout
+    }
+
+    #[test]
+    fn a_prefix_names_its_cluster_and_the_rest_share_an_unnamed_one() {
+        let c = Clustering::NamePrefix('/');
+        assert_eq!(c.cluster_of("Def/Board"), Some("Def"));
+        assert_eq!(c.cluster_of("Def/Sub/Board"), Some("Def"));
+        assert_eq!(c.cluster_of("Board"), None);
+        assert_eq!(c.cluster_of("/Board"), None);
+        assert_eq!(Clustering::None.cluster_of("Def/Board"), None);
+    }
+
+    #[test]
+    fn clusters_come_in_order_of_first_declaration_and_hold_their_nodes() {
+        let net = net();
+        let layout = clustered(&net);
+        // Places are declared before transitions: A, B, then the unnamed.
+        assert_eq!(layout.cluster_names().collect::<Vec<_>>(), ["A", "B", ""]);
+        for (id, info) in net.places() {
+            let want = info.name.split_once('/').map_or("", |(p, _)| p);
+            assert_eq!(layout.cluster_of(LayoutNode::Place(id)), Some(want));
+        }
+        assert!(layout.cluster_bounds("nope").is_none());
+    }
+
+    #[test]
+    fn each_cluster_is_ranked_by_its_own_edges_and_frames_its_nodes() {
+        let net = net();
+        let layout = clustered(&net);
+        for (id, _) in net.places() {
+            let node = LayoutNode::Place(id);
+            let frame = layout
+                .cluster_bounds(layout.cluster_of(node).unwrap())
+                .unwrap();
+            assert!(frame.contains(layout.position_of(node).unwrap()));
+        }
+        // A/Out -> B/Go crosses clusters, so B/Go is a source of its own
+        // cluster: rank 0, not 2.
+        let b_go = net
+            .transitions()
+            .find(|(_, info)| info.name == "B/Go")
+            .unwrap()
+            .0;
+        assert_eq!(
+            layout.placement(LayoutNode::Transition(b_go)).unwrap().rank,
+            0
+        );
+    }
+
+    #[test]
+    fn frames_do_not_overlap_and_keep_the_gap() {
+        let net = net();
+        let layout = clustered(&net);
+        let frames: Vec<Rect> = layout
+            .cluster_names()
+            .map(|n| layout.cluster_bounds(n).unwrap())
+            .collect();
+        for (i, a) in frames.iter().enumerate() {
+            for b in &frames[i + 1..] {
+                let apart_x = a.max.x + layout.cluster_gap - 0.01 <= b.min.x
+                    || b.max.x + layout.cluster_gap - 0.01 <= a.min.x;
+                let apart_y = a.max.y + layout.cluster_gap - 0.01 <= b.min.y
+                    || b.max.y + layout.cluster_gap - 0.01 <= a.min.y;
+                assert!(apart_x || apart_y, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn packing_is_deterministic_and_tends_to_landscape() {
+        // Nine equal boxes pack to three by three or wider, never a column.
+        let sizes = vec![Vec2::new(100.0, 100.0); 9];
+        let corners = pack(&sizes, 10.0);
+        assert_eq!(corners, pack(&sizes, 10.0));
+        let width = corners.iter().map(|c| c.x + 100.0).fold(0.0, f32::max);
+        let height = corners.iter().map(|c| 100.0 - c.y).fold(0.0, f32::max);
+        assert!(width >= height * 0.9, "{width} x {height}");
+        assert!(width <= height * 3.0, "{width} x {height}");
+    }
+
+    #[test]
+    fn without_clustering_nothing_changes() {
+        let net = net();
+        let mut plain = Layout::default();
+        plain.compute(&net);
+        assert_eq!(plain.cluster_names().count(), 0);
+        let (id, _) = net.places().next().unwrap();
+        assert_eq!(plain.cluster_of(LayoutNode::Place(id)), None);
+        // `compute_from` has no names, so it never clusters.
+        let mut nameless = Layout::default().with_clustering(Clustering::NamePrefix('/'));
+        nameless.compute_from(
+            net.places().map(|(id, _)| id),
+            net.transitions().map(|(id, _)| id),
+            net.edges(),
+        );
+        assert_eq!(nameless.cluster_names().count(), 0);
+        assert_eq!(nameless.position_of_place(id), plain.position_of_place(id));
     }
 }

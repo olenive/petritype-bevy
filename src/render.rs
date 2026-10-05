@@ -30,8 +30,8 @@ use crate::mirror::MirrorSystems;
 use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
-    Departing, EdgeView, EdgeViewKind, PlaceState, PlaceView, TokenOverflow, TokenView,
-    TransitionState, TransitionView, Tween,
+    ClusterView, Departing, EdgeView, EdgeViewKind, PlaceState, PlaceView, TokenOverflow,
+    TokenView, TransitionState, TransitionView, Tween,
 };
 
 /// How long an arrowhead is.
@@ -122,6 +122,7 @@ impl Plugin for RenderPlugin {
                     attach_place_visuals,
                     attach_transition_visuals,
                     attach_token_visuals,
+                    attach_cluster_visuals,
                     restyle_places,
                     restyle_transitions,
                     recolour_materials,
@@ -269,6 +270,29 @@ fn attach_place_visuals(
             Transform::from_translation(count_at.extend(1.0)),
             ChildOf(entity),
             Name::new("place count"),
+        ));
+    }
+}
+
+/// A cluster's title, at the top-left corner of its frame.
+fn attach_cluster_visuals(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    clusters: Query<(Entity, &ClusterView), Added<ClusterView>>,
+) {
+    let colour = theme.palette().cluster_title;
+    for (entity, view) in &clusters {
+        if view.name.is_empty() {
+            continue;
+        }
+        commands.entity(entity).insert((
+            Text2d::new(view.name.clone()),
+            TextFont::from_font_size(18.0),
+            TextColor(colour),
+            Paint::ClusterTitle,
+            Anchor::TOP_LEFT,
+            // Inside the frame, off its corner.
+            Visibility::Inherited,
         ));
     }
 }
@@ -477,6 +501,17 @@ fn draw_edges(
     places: Query<&GlobalTransform, With<PlaceView>>,
 ) {
     let palette = theme.palette();
+    for name in layout.cluster_names() {
+        if let Some(bounds) = layout.cluster_bounds(name) {
+            edge_gizmos
+                .rounded_rect_2d(
+                    Isometry2d::from_translation(bounds.center()),
+                    bounds.size(),
+                    palette.cluster_frame,
+                )
+                .corner_radius(14.0);
+        }
+    }
     for place in &places {
         gizmos
             .circle_2d(
@@ -507,12 +542,7 @@ fn draw_edges(
         }
         // A back-edge bows out to the side the ranks do not grow toward, as
         // a quadratic curve through a control point off to that side.
-        let side = match layout.direction {
-            Direction::TopDown => Vec2::X,
-            Direction::LeftRight => Vec2::NEG_Y,
-        };
-        let bow = 0.8 * layout.node_sep + 0.2 * a.distance(b);
-        let control = (a + b) / 2.0 + side * bow;
+        let control = (a + b) / 2.0 + layout.bow_side() * layout.bow(a, b);
         let start = boundary(&layout, a, from_is_place, control);
         let end = boundary(&layout, b, to_is_place, control);
         let at = |t: f32| {

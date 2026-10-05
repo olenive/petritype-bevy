@@ -35,6 +35,8 @@
 //!   [`Stepper`]), and the systems that keep [`ViewIndex`], [`PlaceView`],
 //!   [`TransitionView`], [`TokenView`] and [`EdgeView`] equal to the net.
 //!   It runs under `MinimalPlugins`, which is how it is tested.
+//! - [`Layout`] positions the nodes in ranks; with [`Clustering`] it groups
+//!   them into framed clusters by name prefix, each laid out on its own.
 //! - Every system reads the net through a [`NetReader`], which hands out a
 //!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
 //!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
@@ -126,7 +128,7 @@ pub use camera::{
     fit_view, screen_to_world, zoom_about,
 };
 pub use controls::BAR_HEIGHT;
-pub use layout::{Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
+pub use layout::{Clustering, Direction, Layout, LayoutNode, Placement, TOKEN_CAPACITY};
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
 #[cfg(feature = "http")]
@@ -141,8 +143,8 @@ pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};
 pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{
-    Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, PlaceFlash, PlaceState, PlaceView,
-    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, PlaceFlash, PlaceState,
+    PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.

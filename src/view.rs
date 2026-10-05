@@ -220,6 +220,19 @@ impl Tween {
     }
 }
 
+/// The entity for one cluster of a clustered [`Layout`](crate::Layout): the
+/// frame the renderer draws around a subsystem, and its title.
+///
+/// It sits just inside the frame's top-left corner, where the title starts;
+/// the frame itself is read from the layout with
+/// [`cluster_bounds`](crate::Layout::cluster_bounds).
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterView {
+    /// The cluster's name: the text before the separator, `""` for the
+    /// unnamed one.
+    pub name: String,
+}
+
 /// The entity for one edge, between the two entities it joins.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeView {
@@ -262,6 +275,9 @@ pub struct ViewIndex {
     pub tokens: HashMap<TokenId, Entity>,
     /// One entity per edge, in the order the source reported them.
     pub edges: Vec<Entity>,
+    /// One entity per cluster, in the layout's packing order. Empty unless
+    /// the layout is clustered.
+    pub clusters: Vec<Entity>,
     /// The places in declaration order.
     pub place_order: Vec<PlaceId>,
     /// The transitions in declaration order.
