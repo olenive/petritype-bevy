@@ -256,7 +256,7 @@ fn build_view(
                     part.1.iter().cloned(),
                     part.2.iter().copied(),
                     all_edges.iter().copied(),
-                    filter.cluster_name(),
+                    filter.cluster_names().as_deref(),
                 );
                 part
             }
@@ -462,11 +462,10 @@ fn shown(
     transitions: &[(TransitionId, String)],
     edges: &[EdgeInfo],
 ) -> Option<Part> {
-    let wanted = filter.cluster_name()?;
-    if layout.clustering == Clustering::None {
+    if filter.cluster_names()?.is_empty() || layout.clustering == Clustering::None {
         return None;
     }
-    let in_cluster = |name: &str| layout.clustering.prefix_of(name).unwrap_or("") == wanted;
+    let in_cluster = |name: &str| filter.includes(layout.clustering.prefix_of(name).unwrap_or(""));
     let own: HashSet<TransitionId> = transitions
         .iter()
         .filter(|(_, name)| in_cluster(name))

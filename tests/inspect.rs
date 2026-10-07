@@ -566,3 +566,21 @@ fn writing_an_equal_filter_every_frame_leaves_the_camera_alone() {
     }
     assert!(!view(&app).auto_fit, "an equal write is not a new filter");
 }
+
+#[test]
+fn changing_from_one_cluster_to_a_set_refits_the_camera() {
+    let mut app = filter_app();
+    app.update();
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+    app.update();
+    app.update();
+
+    set_cursor(&mut app, Vec2::new(600.0, 300.0));
+    wheel(&mut app, MouseScrollUnit::Line, 3.0);
+    app.update();
+    assert!(!view(&app).auto_fit);
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::clusters(["A", "B"]);
+    app.update();
+    app.update();
+    assert!(view(&app).auto_fit, "a different drawing, framed anew");
+}

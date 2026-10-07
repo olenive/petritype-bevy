@@ -39,7 +39,8 @@
 //!   them into framed clusters by name prefix, each laid out on its own, and
 //!   with [`Ghosting`] it draws hub places as small ghosts beside each
 //!   transition that uses them ([`GhostView`]). The [`ViewFilter`] resource
-//!   narrows the view to one cluster, laid out on its own.
+//!   narrows the view to one cluster, laid out on its own, or to a set of
+//!   them, each in its frame.
 //! - Every system reads the net through a [`NetReader`], which hands out a
 //!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
 //!   [`TransitionSummary`], counts, tokens, labels, fireability, and an

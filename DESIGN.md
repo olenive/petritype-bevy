@@ -688,6 +688,19 @@ Slices, each with tests, each approved before it starts:
 - **A one-piece `fired` is played back in two halves** with a delayed
   tween (§4.4). Neither runner sends one since 2026-10-04; it is still
   decoded and played back so.
+- **A view filter can show a set of clusters** (2026-10-07). `ViewFilter::Clusters`
+  holds the set; `ViewFilter::clusters(iter)` normalises (none is `All`, one is
+  `Cluster`), so the canonical forms compare equal and the camera's
+  by-value refit (`refit_on_filter`) needs no change. One cluster is still
+  laid out as one frameless drawing, exactly as before; two or more are laid
+  out clustered so each keeps its frame, with the foreign places the shown
+  transitions touch in one extra block that has no frame. The ghosting rules
+  take the set as "inside": a ghosted place outside it has ghosts and no
+  home, one inside keeps its home, and names are shortened only for
+  members. An empty or unmatched set shows everything, as a typo in one name
+  already did. `ViewFilter::cluster_name` stays (`None` for a set, said in
+  its doc) rather than breaking callers; `Layout::compute_subgraph`'s
+  `focus` became `Option<&[&str]>`, the one breaking change.
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
   §5.1); the richer local token view (`local()` is where it would go).

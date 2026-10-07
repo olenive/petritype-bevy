@@ -1448,6 +1448,52 @@ fn a_cluster_filter_shows_its_transitions_and_the_places_they_touch() {
     assert_eq!(app.world().resource::<ViewIndex>().places.len(), 3);
 }
 
+/// `A/In -> A/Go -> A/Out -> B/Go -> B/Out -> C/Go -> C/Out`.
+fn trio_app(filter: ViewFilter) -> App {
+    let mut b = NetBuilder::new();
+    let a_in = b.place::<u32>("A/In");
+    let a_out = b.place::<u32>("A/Out");
+    let b_out = b.place::<u32>("B/Out");
+    let c_out = b.place::<u32>("C/Out");
+    b.seed(a_in, [1]);
+    b.transition("A/Go", (TakeEdge(a_in),), (a_out,), |n: u32| (n,));
+    b.transition("B/Go", (TakeEdge(a_out),), (b_out,), |n: u32| (n,));
+    b.transition("C/Go", (TakeEdge(b_out),), (c_out,), |n: u32| (n,));
+    let mut app = headless(b.build().expect("the net builds"));
+    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
+        .insert_resource(filter);
+    app.update();
+    app
+}
+
+#[test]
+fn a_set_of_clusters_shows_their_transitions_each_in_its_own_frame() {
+    let mut app = trio_app(ViewFilter::clusters(["A", "C"]));
+    let index = app.world().resource::<ViewIndex>();
+    // A/Go and C/Go, with every place they touch: B/Out is foreign.
+    assert_eq!(index.transitions.len(), 2);
+    assert_eq!(index.places.len(), 4);
+    assert_eq!(index.edges.len(), 4);
+    assert_eq!(index.clusters.len(), 2, "one frame per member of the set");
+    assert_eq!(layout(&app).cluster_names().collect::<Vec<_>>(), ["A", "C"]);
+
+    // Everything again: all three frames.
+    set_filter(&mut app, ViewFilter::All);
+    update(&mut app);
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 3);
+    assert_eq!(layout(&app).cluster_names().count(), 3);
+}
+
+#[test]
+fn a_set_with_no_match_shows_everything_and_one_with_some_shows_those() {
+    let app = trio_app(ViewFilter::clusters(["X", "Y"]));
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 3);
+    let app = trio_app(ViewFilter::Clusters(Default::default()));
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 3);
+    let app = trio_app(ViewFilter::clusters(["B", "Nope"]));
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 1);
+}
+
 #[test]
 fn a_filter_naming_no_cluster_shows_everything() {
     let (app, _) = split_app(ViewFilter::cluster("Nope"), Duration::ZERO);

@@ -387,25 +387,29 @@ impl Layout {
     /// ghosts, so a hub is a hub in every part of the net and not only where
     /// all its edges happen to be shown.
     ///
-    /// `focus` is the cluster the part was taken for, if any. With
-    /// [`clustering`](Layout::clustering) on, the nodes of that cluster are
+    /// `focus` is the set of clusters the part was taken for, if any. With
+    /// [`clustering`](Layout::clustering) on, the nodes of those clusters are
     /// drawn with their short names (see [`display_name`](Layout::display_name)),
     /// and a ghosted place of another cluster keeps its ghosts but gets no
-    /// home node of its own: the ghosts stand for it.
+    /// home node of its own: the ghosts stand for it. A focus of two or more
+    /// clusters is laid out clustered, so each keeps its frame; the nodes of
+    /// other clusters share one more block, with no frame
+    /// ([`cluster_of`](Layout::cluster_of) is `None` for them). A focus of
+    /// one is a plain drawing.
     pub fn compute_subgraph(
         &mut self,
         places: impl IntoIterator<Item = (PlaceId, String)>,
         transitions: impl IntoIterator<Item = (TransitionId, String)>,
         edges: impl IntoIterator<Item = EdgeInfo>,
         whole: impl IntoIterator<Item = EdgeInfo>,
-        focus: Option<&str>,
+        focus: Option<&[&str]>,
     ) {
         self.run(
             places.into_iter().collect(),
             transitions.into_iter().collect(),
             edges.into_iter().collect(),
             Some(whole.into_iter().collect()),
-            false,
+            focus.is_some_and(|f| f.len() > 1),
             focus,
         );
     }
@@ -441,7 +445,7 @@ impl Layout {
         given: Vec<EdgeInfo>,
         whole: Option<Vec<EdgeInfo>>,
         clustered: bool,
-        focus: Option<&str>,
+        focus: Option<&[&str]>,
     ) {
         let mut nodes: Vec<LayoutNode> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -547,14 +551,19 @@ impl Layout {
         // no clustering there is one group and no cluster.
         // With nothing to lay out there is nothing to cluster.
         let clustered = clustered && self.clustering != Clustering::None && !nodes.is_empty();
-        let mut cluster_names: Vec<String> = Vec::new();
+        let mut cluster_names: Vec<Option<String>> = Vec::new();
         let mut group_of = vec![0_usize; nodes.len()];
         if clustered {
-            let mut seen: HashMap<&str, usize> = HashMap::new();
+            // In a part, the nodes outside the focus share one frameless group.
+            let mut seen: HashMap<Option<&str>, usize> = HashMap::new();
             for (i, name) in names.iter().enumerate() {
                 let key = self.clustering.prefix_of(name).unwrap_or("");
+                let key = match focus {
+                    Some(focus) if !focus.contains(&key) => None,
+                    _ => Some(key),
+                };
                 group_of[i] = *seen.entry(key).or_insert_with(|| {
-                    cluster_names.push(key.to_owned());
+                    cluster_names.push(key.map(str::to_owned));
                     cluster_names.len() - 1
                 });
             }
@@ -574,10 +583,10 @@ impl Layout {
         if let Some(separator) = separator {
             for (i, name) in names.iter().enumerate() {
                 let prefix = self.clustering.prefix_of(name);
-                let own = match (clustered, focus) {
-                    (true, _) => prefix,
-                    (false, Some(focus)) => prefix.filter(|p| *p == focus),
-                    (false, None) => None,
+                let own = match focus {
+                    Some(focus) => prefix.filter(|p| focus.contains(p)),
+                    None if clustered => prefix,
+                    None => None,
                 };
                 if let Some(prefix) = own {
                     let cut = prefix.len() + separator.len_utf8();
@@ -585,9 +594,8 @@ impl Layout {
                     self.stripped.insert(nodes[i], cut);
                 }
                 if let (Some(focus), LayoutNode::Place(id)) = (focus, nodes[i])
-                    && !clustered
                     && self.ghosted.contains(&id)
-                    && prefix.unwrap_or("") != focus
+                    && !focus.contains(&prefix.unwrap_or(""))
                 {
                     homeless[i] = true;
                 }
@@ -653,13 +661,20 @@ impl Layout {
                 let shift = corners[g] - Vec2::new(a.bounds.min.x, a.bounds.max.y) - centre;
                 for (i, mut placement) in a.placed {
                     placement.position += shift;
-                    self.cluster_index.insert(nodes[i], g);
+                    if cluster_names[g].is_some() {
+                        self.cluster_index.insert(nodes[i], self.clusters.len());
+                    }
                     self.nodes.insert(nodes[i], placement);
                 }
-                self.clusters.push(Cluster {
-                    name: cluster_names[g].clone(),
-                    bounds: Rect::from_corners(shifted[g].min - centre, shifted[g].max - centre),
-                });
+                if let Some(name) = &cluster_names[g] {
+                    self.clusters.push(Cluster {
+                        name: name.clone(),
+                        bounds: Rect::from_corners(
+                            shifted[g].min - centre,
+                            shifted[g].max - centre,
+                        ),
+                    });
+                }
             }
         }
 
@@ -1644,7 +1659,7 @@ mod tests {
         assert_eq!(layout.cluster_names().count(), 0);
         assert!(layout.bounds().is_none());
         layout.compute_named([], [], []);
-        layout.compute_subgraph([], [], [], [], Some("A"));
+        layout.compute_subgraph([], [], [], [], Some(&["A"]));
     }
 
     #[test]
@@ -1692,7 +1707,7 @@ mod tests {
             net.transitions().map(|(id, i)| (id, i.name.to_owned())),
             net.edges(),
             net.edges(),
-            Some("A"),
+            Some(&["A"]),
         );
         let (a_in, hub) = (id_of(&net, "A/In"), id_of(&net, "B/Hub"));
         let go = transition_of(&net, "A/Go");
@@ -1711,9 +1726,68 @@ mod tests {
             net.transitions().map(|(id, i)| (id, i.name.to_owned())),
             net.edges(),
             net.edges(),
-            Some("B"),
+            Some(&["B"]),
         );
         assert!(layout.position_of_place(hub).is_some());
+    }
+
+    /// `A/Go` reads `A/In`, the hubs `B/Hub` and `C/Hub` and the plain
+    /// `D/Side`, and writes `A/Out`.
+    fn four_clusters() -> Net {
+        let mut b = NetBuilder::new();
+        let a_in = b.place::<u32>("A/In");
+        let b_hub = b.place::<u32>("B/Hub");
+        let c_hub = b.place::<u32>("C/Hub");
+        let d_side = b.place::<u32>("D/Side");
+        let a_out = b.place::<u32>("A/Out");
+        b.transition(
+            "A/Go",
+            (
+                TakeEdge(a_in),
+                TakeEdge(b_hub),
+                TakeEdge(c_hub),
+                TakeEdge(d_side),
+            ),
+            (a_out,),
+            |n: u32, _: u32, _: u32, _: u32| (n,),
+        );
+        b.build().expect("the net builds")
+    }
+
+    #[test]
+    fn a_part_for_two_clusters_keeps_both_frames_and_applies_the_ghosting_rules_to_the_set() {
+        let net = four_clusters();
+        let mut layout = Layout::default()
+            .with_clustering(Clustering::NamePrefix('/'))
+            .with_ghosting(Ghosting::named(["B/Hub", "C/Hub"]));
+        layout.compute_subgraph(
+            net.places().map(|(id, i)| (id, i.name.to_owned())),
+            net.transitions().map(|(id, i)| (id, i.name.to_owned())),
+            net.edges(),
+            net.edges(),
+            Some(&["A", "B"]),
+        );
+        let [a_in, b_hub, c_hub, d_side] =
+            ["A/In", "B/Hub", "C/Hub", "D/Side"].map(|n| id_of(&net, n));
+        let go = transition_of(&net, "A/Go");
+        // Each member keeps its frame; the foreign block has none.
+        assert_eq!(layout.cluster_names().collect::<Vec<_>>(), ["A", "B"]);
+        assert!(layout.cluster_bounds("D").is_none());
+        assert_eq!(layout.cluster_of(LayoutNode::Place(a_in)), Some("A"));
+        assert_eq!(layout.cluster_of(LayoutNode::Place(b_hub)), Some("B"));
+        assert_eq!(layout.cluster_of(LayoutNode::Place(d_side)), None);
+        // A ghosted hub inside the set keeps its home, one outside has none.
+        assert!(layout.position_of_place(b_hub).is_some());
+        assert!(layout.position_of_place(c_hub).is_none());
+        assert!(layout.ghost_position(c_hub, go, GhostSide::Input).is_some());
+        assert!(layout.ghost_position(b_hub, go, GhostSide::Input).is_some());
+        // A plain foreign place is drawn, under its full name.
+        assert!(layout.position_of_place(d_side).is_some());
+        let shown = |p, n| layout.display_name(LayoutNode::Place(p), n);
+        assert_eq!(shown(a_in, "A/In"), "In");
+        assert_eq!(shown(b_hub, "B/Hub"), "Hub");
+        assert_eq!(shown(c_hub, "C/Hub"), "C/Hub");
+        assert_eq!(shown(d_side, "D/Side"), "D/Side");
     }
 
     #[test]

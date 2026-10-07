@@ -6,7 +6,7 @@
 //! They hold no rendering of their own, so the whole mirror runs under
 //! `MinimalPlugins` and the tests need no window.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use bevy::prelude::*;
@@ -295,18 +295,29 @@ pub enum EdgeViewKind {
 /// Which part of the net the view shows.
 ///
 /// The default shows everything. [`Cluster`](ViewFilter::Cluster) shows one
-/// subsystem: the transitions of that [cluster](crate::Clustering), the places
+/// subsystem and [`Clusters`](ViewFilter::Clusters) a set of them together
+/// (build one with [`ViewFilter::clusters`], which turns no names into `All`
+/// and one into `Cluster`). Of each shown subsystem the view has the transitions of that [cluster](crate::Clustering), the places
 /// of that cluster, and the places those transitions touch, which may belong to
 /// other clusters and are drawn like any other place (a [ghosted](crate::Ghosting)
 /// one still as a home node with ghosts at the transitions). The edges drawn
 /// are those of the shown transitions. The shown part is laid out on its own
-/// by [`Layout::compute_subgraph`](crate::Layout::compute_subgraph): no
-/// clusters, no packing of the others, and the camera frames it again when
-/// the filter changes.
+/// by [`Layout::compute_subgraph`](crate::Layout::compute_subgraph): one
+/// cluster is a plain drawing with no frame and no packing of the others;
+/// two or more are packed side by side, each in its own frame, and the
+/// foreign places the shown transitions touch sit in a frameless block of
+/// their own. The camera frames the part again when the filter changes.
+///
+/// With a set, the ghosting rules apply to the set as a whole. A ghosted
+/// place of a cluster outside the set has ghosts and no home node; one inside
+/// the set keeps its home. A foreign place that is not ghosted is drawn under
+/// its full name, and names are shortened only for members of the set.
 ///
 /// A cluster the layout does not have (or any filter while
 /// [`Layout::clustering`](crate::Layout::clustering) is off) shows
-/// everything, so a typo does not blank the view.
+/// everything, and so does an empty set or one none of whose names match
+/// anything, so a typo does not blank the view. A set with some unmatched
+/// names shows the ones that match.
 ///
 /// # How hidden nodes stay hidden
 ///
@@ -331,6 +342,11 @@ pub enum ViewFilter {
     All,
     /// One cluster, by name: `""` is the unnamed one.
     Cluster(String),
+    /// A set of clusters, by name, shown together. Prefer
+    /// [`ViewFilter::clusters`], which keeps the filter in its canonical
+    /// form: a set built directly from one name is not equal to the `Cluster`
+    /// of that name, so changing between the two refits the camera.
+    Clusters(BTreeSet<String>),
 }
 
 impl ViewFilter {
@@ -339,11 +355,47 @@ impl ViewFilter {
         Self::Cluster(name.into())
     }
 
-    /// The cluster this filter shows, or `None` for everything.
-    pub fn cluster_name(&self) -> Option<&str> {
+    /// A filter showing the clusters called `names` together: no names give
+    /// [`All`](ViewFilter::All), one gives [`Cluster`](ViewFilter::Cluster),
+    /// and a repeated name counts once.
+    pub fn clusters<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
+        let mut set: BTreeSet<String> = names.into_iter().map(Into::into).collect();
+        match set.len() {
+            0 => Self::All,
+            1 => Self::Cluster(set.pop_first().unwrap_or_default()),
+            _ => Self::Clusters(set),
+        }
+    }
+
+    /// Whether the cluster called `prefix` is shown (`""` is the unnamed
+    /// one). An empty `Clusters` set shows everything, as the mirror does.
+    pub fn includes(&self, prefix: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Cluster(name) => name == prefix,
+            Self::Clusters(set) => set.is_empty() || set.contains(prefix),
+        }
+    }
+
+    /// The clusters this filter shows, in name order, or `None` for
+    /// everything. An empty `Clusters` set gives `Some` of nothing, which the
+    /// mirror treats as everything.
+    pub fn cluster_names(&self) -> Option<Vec<&str>> {
         match self {
             Self::All => None,
+            Self::Cluster(name) => Some(vec![name]),
+            Self::Clusters(set) => Some(set.iter().map(String::as_str).collect()),
+        }
+    }
+
+    /// The one cluster this filter shows, or `None` for everything **and for
+    /// a [`Clusters`](ViewFilter::Clusters) set**. Kept so existing callers
+    /// compile; use [`cluster_names`](ViewFilter::cluster_names) to cover
+    /// sets.
+    pub fn cluster_name(&self) -> Option<&str> {
+        match self {
             Self::Cluster(name) => Some(name),
+            Self::All | Self::Clusters(_) => None,
         }
     }
 }
@@ -391,6 +443,23 @@ impl ViewIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_set_of_clusters_is_normalised_and_asked_by_prefix() {
+        assert_eq!(ViewFilter::clusters(Vec::<String>::new()), ViewFilter::All);
+        assert_eq!(ViewFilter::clusters(["A", "A"]), ViewFilter::cluster("A"));
+        let both = ViewFilter::clusters(["B", "A"]);
+        assert_eq!(both, ViewFilter::clusters(["A", "B"]));
+        assert_eq!(both.cluster_names(), Some(vec!["A", "B"]));
+        assert_eq!(both.cluster_name(), None);
+        assert_eq!(ViewFilter::cluster("A").cluster_names(), Some(vec!["A"]));
+        assert_eq!(ViewFilter::cluster("A").cluster_name(), Some("A"));
+        assert_eq!(ViewFilter::All.cluster_names(), None);
+        assert!(both.includes("A") && both.includes("B") && !both.includes("C"));
+        assert!(ViewFilter::cluster("").includes("") && !ViewFilter::cluster("").includes("A"));
+        assert!(ViewFilter::All.includes("anything"));
+        assert!(ViewFilter::Clusters(BTreeSet::new()).includes("A"));
+    }
 
     #[test]
     fn a_delayed_tween_waits_then_moves_then_finishes() {
