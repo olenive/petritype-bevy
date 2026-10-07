@@ -15,6 +15,7 @@ mod common;
 use common::*;
 use petritype_bevy::{
     Layout, PlaceState, PlaceView, ResetNet, RunMode, StepPhase, Stepper, TokenValue, Tween,
+    ViewMode,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -379,6 +380,39 @@ fn a_step_before_the_connection_is_live_sends_nothing() {
     assert!(take_requests(&handle).is_empty());
     assert_eq!(mode(&app), RunMode::Idle);
     assert_eq!(step_phase(&app), StepPhase::Ready);
+}
+
+// ----- Read-only ---------------------------------------------------------------------
+
+#[test]
+fn a_read_only_remote_net_sends_no_firing_request_whatever_asks() {
+    let (mut app, handle) = live_python();
+    *app.world_mut().resource_mut::<ViewMode>() = ViewMode::ReadOnly;
+    for run_mode in [RunMode::RepeatStep, RunMode::Activate, RunMode::Idle] {
+        set_mode(&mut app, run_mode);
+        request_step(&mut app);
+        app.world_mut().write_message(ResetNet);
+        update(&mut app);
+        update(&mut app);
+    }
+    let methods: Vec<String> = take_requests(&handle)
+        .into_iter()
+        .map(|(_, method, _)| method)
+        .collect();
+    for sent in ["step", "start", "stop", "reset"] {
+        assert!(!methods.iter().any(|m| m == sent), "sent `{sent}`");
+    }
+    assert_eq!(step_phase(&app), StepPhase::Ready);
+
+    // Interactive again: nothing from the read-only time fires now.
+    *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
+    set_mode(&mut app, RunMode::Idle);
+    update(&mut app);
+    update(&mut app);
+    assert!(take_requests(&handle).is_empty());
+    request_step(&mut app);
+    update(&mut app);
+    one_request(&handle, "step");
 }
 
 // ----- Activate --------------------------------------------------------------------

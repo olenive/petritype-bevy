@@ -4,6 +4,12 @@
 //! [`RenderPlugin`](crate::RenderPlugin). Everything it does goes through
 //! [`RunMode`], [`Stepper::request_step`], [`Theme`], [`ViewCamera`],
 //! [`Inspector`] and [`Selection`], which the tests can set directly.
+//!
+//! Under [`ViewMode::ReadOnly`] the buttons that fire, step, activate or
+//! reset the net (Step, Repeat Step, Activate, Reset) are not spawned, and
+//! the keys for them (`Space`, `Right`, `R`) do nothing. Theme, Fit, the
+//! inspector button and the status line stay. [`sync_firing_controls`]
+//! spawns or removes the four buttons when the mode changes at run time.
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -14,9 +20,9 @@ use crate::mirror::MirrorSystems;
 use crate::reader::{NetReader, NetView};
 use crate::render::ViewCameraFilter;
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
-use crate::run::{RunMode, Stepper};
+use crate::run::{RunMode, Stepper, ViewMode};
 use crate::selection::{Inspector, Selection, pick};
-use crate::theme::{Paint, Theme};
+use crate::theme::{Paint, Palette, Theme};
 use crate::view::{
     GhostView, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
 };
@@ -47,6 +53,15 @@ enum ControlButton {
     Inspector,
 }
 
+/// The bar itself.
+#[derive(Component, Debug)]
+struct ControlBar;
+
+/// A button that fires, steps, activates or resets the net: the ones a
+/// read-only view does not have.
+#[derive(Component, Debug)]
+struct FiringControl;
+
 /// The status line in the bar.
 #[derive(Component, Debug)]
 struct StatusText;
@@ -68,6 +83,9 @@ pub(crate) fn build(app: &mut App) {
     app.add_systems(Startup, setup_controls).add_systems(
         Update,
         (
+            sync_firing_controls
+                .run_if(resource_changed::<ViewMode>)
+                .before(press_buttons),
             (press_buttons, keyboard)
                 .after(MirrorSystems::Build)
                 .before(MirrorSystems::Step),
@@ -77,27 +95,10 @@ pub(crate) fn build(app: &mut App) {
 }
 
 /// Spawns the bar along the top of the window, and the hidden tooltip.
-fn setup_controls(mut commands: Commands, theme: Res<Theme>) {
+fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>) {
     let palette = theme.palette();
-    let button = |kind: ControlButton| {
-        (
-            Button,
-            kind,
-            Node {
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
-                ..default()
-            },
-            BackgroundColor(palette.button_idle),
-        )
-    };
-    let label = |text: &str| {
-        (
-            Text::new(text),
-            TextFont::from_font_size(15.0),
-            TextColor(palette.button_text),
-            Paint::ButtonText,
-        )
-    };
+    let button = |kind: ControlButton| button_bundle(kind, &palette);
+    let label = |text: &str| label_bundle(text, &palette);
     commands
         .spawn((
             Node {
@@ -117,22 +118,12 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>) {
             // Only so that the pointer over the bar is known to be over UI.
             Interaction::None,
             Name::new("petritype control bar"),
+            ControlBar,
         ))
         .with_children(|bar| {
-            bar.spawn(button(ControlButton::Step)).with_children(|b| {
-                b.spawn(label("Step"));
-            });
-            bar.spawn(button(ControlButton::RepeatStep))
-                .with_children(|b| {
-                    b.spawn(label("Repeat Step"));
-                });
-            bar.spawn(button(ControlButton::Activate))
-                .with_children(|b| {
-                    b.spawn(label("Activate"));
-                });
-            bar.spawn(button(ControlButton::Reset)).with_children(|b| {
-                b.spawn(label("Reset"));
-            });
+            if !mode.is_read_only() {
+                spawn_firing_buttons(bar, &palette);
+            }
             bar.spawn(button(ControlButton::Theme)).with_children(|b| {
                 b.spawn((label("Light"), ThemeButtonLabel));
             });
@@ -182,6 +173,81 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>) {
         });
 }
 
+fn button_bundle(kind: ControlButton, palette: &Palette) -> impl Bundle + use<> {
+    (
+        Button,
+        kind,
+        Node {
+            padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+            ..default()
+        },
+        BackgroundColor(palette.button_idle),
+    )
+}
+
+fn label_bundle(text: &str, palette: &Palette) -> impl Bundle + use<> {
+    (
+        Text::new(text),
+        TextFont::from_font_size(15.0),
+        TextColor(palette.button_text),
+        Paint::ButtonText,
+    )
+}
+
+/// The buttons a read-only view does not have, in bar order.
+const FIRING_BUTTONS: [(ControlButton, &str); 4] = [
+    (ControlButton::Step, "Step"),
+    (ControlButton::RepeatStep, "Repeat Step"),
+    (ControlButton::Activate, "Activate"),
+    (ControlButton::Reset, "Reset"),
+];
+
+/// Spawns Step, Repeat Step, Activate and Reset, in that order, as the
+/// children of the bar being built.
+fn spawn_firing_buttons(bar: &mut ChildSpawnerCommands, palette: &Palette) {
+    for &(kind, text) in &FIRING_BUTTONS {
+        bar.spawn((button_bundle(kind, palette), FiringControl))
+            .with_children(|b| {
+                b.spawn(label_bundle(text, palette));
+            });
+    }
+}
+
+/// Makes the bar match the [`ViewMode`] when it changes: the four firing
+/// buttons are despawned in [`ReadOnly`](ViewMode::ReadOnly) and put back,
+/// before Theme, in [`Interactive`](ViewMode::Interactive). Does nothing when
+/// the bar already matches, which is the case at start-up.
+fn sync_firing_controls(
+    mut commands: Commands,
+    mode: Res<ViewMode>,
+    theme: Res<Theme>,
+    bar: Query<Entity, With<ControlBar>>,
+    firing: Query<Entity, With<FiringControl>>,
+) {
+    let Ok(bar) = bar.single() else {
+        return;
+    };
+    if mode.is_read_only() {
+        for entity in &firing {
+            commands.entity(entity).despawn();
+        }
+    } else if firing.is_empty() {
+        let palette = theme.palette();
+        let buttons: Vec<Entity> = FIRING_BUTTONS
+            .iter()
+            .map(|&(kind, text)| {
+                commands
+                    .spawn((button_bundle(kind, &palette), FiringControl))
+                    .with_children(|b| {
+                        b.spawn(label_bundle(text, &palette));
+                    })
+                    .id()
+            })
+            .collect();
+        commands.entity(bar).insert_children(0, &buttons);
+    }
+}
+
 /// Switches `mode` to `target`, or back to idle if it is already there.
 fn toggle(mode: &mut RunMode, target: RunMode) {
     *mode = if *mode == target {
@@ -201,9 +267,23 @@ fn press_buttons(
     mut view: ResMut<ViewCamera>,
     mut inspector: ResMut<Inspector>,
     mut reset: MessageWriter<ResetNet>,
+    view_mode: Res<ViewMode>,
 ) {
     for (interaction, button) in &buttons {
         if *interaction != Interaction::Pressed {
+            continue;
+        }
+        // A read-only view has none of these buttons; should one be added
+        // by hand, it still does nothing.
+        if view_mode.is_read_only()
+            && matches!(
+                button,
+                ControlButton::Step
+                    | ControlButton::RepeatStep
+                    | ControlButton::Activate
+                    | ControlButton::Reset
+            )
+        {
             continue;
         }
         match button {
@@ -227,7 +307,7 @@ fn press_buttons(
 /// `Space` toggles Repeat Step, `Right` takes one animated step while idle,
 /// `R` resets, `T` toggles the theme, `I` shows or hides the inspector and
 /// `Escape` clears the selection. (`F`, which frames the net, is read by the
-/// camera.)
+/// camera.) Under [`ViewMode::ReadOnly`] the first three are not read.
 #[allow(clippy::too_many_arguments)]
 fn keyboard(
     keys: Res<ButtonInput<KeyCode>>,
@@ -237,15 +317,18 @@ fn keyboard(
     mut inspector: ResMut<Inspector>,
     mut selection: ResMut<Selection>,
     mut reset: MessageWriter<ResetNet>,
+    view_mode: Res<ViewMode>,
 ) {
-    if keys.just_pressed(KeyCode::Space) {
-        toggle(&mut mode, RunMode::RepeatStep);
-    }
-    if keys.just_pressed(KeyCode::ArrowRight) && *mode == RunMode::Idle {
-        stepper.request_step();
-    }
-    if keys.just_pressed(KeyCode::KeyR) {
-        reset.write(ResetNet);
+    if !view_mode.is_read_only() {
+        if keys.just_pressed(KeyCode::Space) {
+            toggle(&mut mode, RunMode::RepeatStep);
+        }
+        if keys.just_pressed(KeyCode::ArrowRight) && *mode == RunMode::Idle {
+            stepper.request_step();
+        }
+        if keys.just_pressed(KeyCode::KeyR) {
+            reset.write(ResetNet);
+        }
     }
     if keys.just_pressed(KeyCode::KeyT) {
         *theme = theme.toggled();
@@ -316,9 +399,10 @@ fn style_buttons(
 fn update_status(
     net: NetReader,
     mode: Res<RunMode>,
+    view_mode: Res<ViewMode>,
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
-    let line = status_line(&net.view(), *mode);
+    let line = status_line(&net.view(), *mode, *view_mode);
     for mut text in &mut status {
         if text.0 != line {
             text.0.clone_from(&line);
@@ -327,18 +411,19 @@ fn update_status(
 }
 
 /// What the status line says.
-fn status_line(net: &NetView, mode: RunMode) -> String {
+fn status_line(net: &NetView, mode: RunMode, view_mode: ViewMode) -> String {
+    // A read-only view has no run mode to report.
+    let mode = match view_mode {
+        ViewMode::Interactive => mode.label(),
+        ViewMode::ReadOnly => "read-only",
+    };
     match net.remote().filter(|remote| !remote.is_live()) {
-        Some(remote) => format!(
-            "{}   mode: {}   F: fit",
-            remote.phase().label(),
-            mode.label()
-        ),
+        Some(remote) => format!("{}   mode: {}   F: fit", remote.phase().label(), mode),
         None => format!(
             "fired: {}   state: {}   mode: {}   in flight: {}   F: fit",
             net.fired_count(),
             net.version(),
-            mode.label(),
+            mode,
             net.in_flight_count(),
         ),
     }
@@ -482,12 +567,170 @@ mod tests {
         let remote = RemoteNet::connect(transport, None, serde_json::json!({}));
         let view = NetView::of_remote(&remote);
         assert_eq!(
-            status_line(&view, RunMode::Idle),
+            status_line(&view, RunMode::Idle, ViewMode::Interactive),
             "describing   mode: idle   F: fit"
+        );
+        assert_eq!(
+            status_line(&view, RunMode::Idle, ViewMode::ReadOnly),
+            "describing   mode: read-only   F: fit"
         );
         assert_eq!(
             reset_blocker(false, &view),
             Some("Reset waits for the connection to the net process to be live.")
+        );
+    }
+
+    /// `A -> Go -> B`, with one token in `A`: one firing, by hand or by key.
+    fn one_step_net() -> petritype::Net {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let a = b.place::<u32>("A");
+        let out = b.place::<u32>("B");
+        b.seed(a, [1]);
+        b.transition("Go", (TakeEdge(a),), (out,), |n: u32| (n,));
+        b.build().expect("the net builds")
+    }
+
+    /// The bar and the keyboard, headless: no window, no renderer.
+    fn bar_app(view_mode: ViewMode) -> App {
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+        use std::time::Duration;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(one_step_net()))
+            .insert_resource(Executor::Inline)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .insert_resource(view_mode)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Theme>()
+            .init_resource::<Inspector>()
+            .init_resource::<ViewCamera>()
+            .init_resource::<UiPointer>();
+        build(&mut app);
+        app.update();
+        app
+    }
+
+    /// The buttons of the bar, left to right.
+    fn buttons(app: &mut App) -> Vec<ControlButton> {
+        let mut query = app.world_mut().query::<(Entity, &ControlBar)>();
+        let bar = query.single(app.world()).expect("one bar").0;
+        app.world()
+            .get::<Children>(bar)
+            .expect("the bar has children")
+            .iter()
+            .filter_map(|child| app.world().get::<ControlButton>(child).copied())
+            .collect()
+    }
+
+    fn fired(app: &App) -> u64 {
+        app.world()
+            .resource::<crate::mirror::NetRes>()
+            .0
+            .fired_count()
+    }
+
+    /// Presses every key and every button there is, for a few frames.
+    fn press_everything(app: &mut App) {
+        for key in [
+            KeyCode::Space,
+            KeyCode::ArrowRight,
+            KeyCode::KeyR,
+            KeyCode::KeyT,
+            KeyCode::KeyI,
+            KeyCode::KeyF,
+            KeyCode::Escape,
+        ] {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+        }
+        let mut query = app.world_mut().query::<&mut Interaction>();
+        for mut interaction in query.iter_mut(app.world_mut()) {
+            *interaction = Interaction::Pressed;
+        }
+        for _ in 0..6 {
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear();
+        }
+    }
+
+    #[test]
+    fn a_read_only_bar_has_no_firing_control_and_no_key_or_button_fires() {
+        let mut app = bar_app(ViewMode::ReadOnly);
+        assert_eq!(
+            buttons(&mut app),
+            [
+                ControlButton::Theme,
+                ControlButton::Fit,
+                ControlButton::Inspector
+            ]
+        );
+        press_everything(&mut app);
+        assert_eq!(fired(&app), 0);
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert!(!app.world().resource::<Stepper>().is_busy());
+        // Hand-made firing buttons are as dead as the keys.
+        app.world_mut()
+            .spawn((Button, ControlButton::Activate, Interaction::Pressed));
+        app.world_mut()
+            .spawn((Button, ControlButton::Step, Interaction::Pressed));
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(fired(&app), 0);
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+
+        // A request through the API is dropped, not kept for later.
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.update();
+        *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(fired(&app), 0);
+    }
+
+    #[test]
+    fn an_interactive_bar_fires_so_the_read_only_test_means_something() {
+        let mut app = bar_app(ViewMode::Interactive);
+        assert_eq!(buttons(&mut app).len(), 7);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowRight);
+        for _ in 0..6 {
+            app.update();
+        }
+        assert_eq!(fired(&app), 1);
+    }
+
+    #[test]
+    fn switching_the_mode_removes_and_restores_the_firing_buttons_before_theme() {
+        let mut app = bar_app(ViewMode::Interactive);
+        *app.world_mut().resource_mut::<ViewMode>() = ViewMode::ReadOnly;
+        app.update();
+        assert_eq!(buttons(&mut app).len(), 3);
+        *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
+        app.update();
+        app.update();
+        assert_eq!(
+            buttons(&mut app),
+            [
+                ControlButton::Step,
+                ControlButton::RepeatStep,
+                ControlButton::Activate,
+                ControlButton::Reset,
+                ControlButton::Theme,
+                ControlButton::Fit,
+                ControlButton::Inspector
+            ]
         );
     }
 }

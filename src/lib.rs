@@ -100,6 +100,16 @@
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
 //! the inspector, and `Escape` clears the selection.
 //!
+//! # Read-only
+//!
+//! Insert [`ViewMode::ReadOnly`] to make the view a pure viewer, for a net
+//! somebody else drives. The Step, Repeat Step, Activate and Reset buttons
+//! are not spawned and `Space`, `Right` and `R` do nothing; Theme, Fit,
+//! Inspector, their keys (`T`, `F`, `I`) and `Escape` and the status line
+//! stay. [`RunMode`] never changes, [`Stepper::request_step`] and
+//! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
+//! `start`, `stop` or `reset`. See [`ViewMode`] for changing it at run time.
+//!
 //! # Not here yet
 //!
 //! A way for net authors to register their own controls in the bar (a
@@ -145,7 +155,7 @@ pub use remote::{
 };
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};
-pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper};
+pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode};
 pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{

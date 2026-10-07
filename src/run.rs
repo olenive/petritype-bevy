@@ -62,6 +62,64 @@ impl RunMode {
     }
 }
 
+/// Whether the view may drive the net.
+///
+/// The default is [`Interactive`](ViewMode::Interactive). In
+/// [`ReadOnly`](ViewMode::ReadOnly) the view only shows the net, whoever
+/// runs it: the net is another process's, or the app's own code fires it.
+///
+/// - The Step, Repeat Step, Activate and Reset buttons are not spawned, and
+///   `Space`, `Right` and `R` do nothing. Theme, Fit, Inspector (and the keys
+///   `T`, `F`, `I`, `Escape`) stay, and so does the status line, which reads
+///   `mode: read-only`.
+/// - [`RunMode`] is never changed by the view. An app that sets it anyway is
+///   ignored: nothing launches, and for a remote net nothing is sent.
+/// - [`Stepper::request_step`] is dropped, not kept for later, so a request
+///   made while read-only does not fire when the mode changes back.
+/// - A [`ResetNet`](crate::ResetNet) does nothing, locally and remotely.
+/// - For a [`RemoteNet`](crate::RemoteNet) the drive systems never send
+///   `step`, `start`, `stop` or `reset`; `describe`, `load`, `get_state`
+///   and `get_token` (what showing the net takes) still go out. Completions
+///   of firings already launched are still distributed.
+///
+/// The mode may change while the app runs: the bar's four buttons are
+/// removed or put back to match. Driving is *paused* by switching to
+/// `ReadOnly`, not undone: a step or Activate under way stops where it is
+/// and a remote `start` is not followed by `stop`, so choose the mode before
+/// the first frame for a viewer that must never drive, and do not rely on
+/// switching to stop a run.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ViewMode {
+    /// The controls may fire, step, activate and reset the net.
+    #[default]
+    Interactive,
+    /// The view shows the net and never drives it.
+    ReadOnly,
+}
+
+impl ViewMode {
+    /// Whether this is [`ReadOnly`](ViewMode::ReadOnly).
+    pub fn is_read_only(self) -> bool {
+        self == Self::ReadOnly
+    }
+}
+
+/// Run condition: the view may drive the net.
+pub(crate) fn interactive(mode: Res<ViewMode>) -> bool {
+    !mode.is_read_only()
+}
+
+/// Run condition: the view only shows the net.
+pub(crate) fn read_only(mode: Res<ViewMode>) -> bool {
+    mode.is_read_only()
+}
+
+/// In a read-only view, forgets a single step that was asked for, so it is
+/// ignored rather than waiting to fire.
+pub(crate) fn discard_step_requests(mut stepper: ResMut<Stepper>) {
+    stepper.take_single();
+}
+
 /// How long a token takes to travel, in each mode.
 ///
 /// Set both to [`Duration::ZERO`] and every move completes on the frame it

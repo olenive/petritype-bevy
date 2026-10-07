@@ -485,6 +485,17 @@ Reset drops the mode to idle and the stepper to `Ready`, as today. Under
 Activate the `stop` that leaving the mode sends follows the `reset`, which
 has already stopped the old net; it is harmless and not worth ordering.
 
+**Read-only** (2026-10-07). With `ViewMode::ReadOnly` none of the above is
+driven: the four systems per source (`activate` and `step`, and the two
+`reset`s) have a run condition that is off, so a remote net is never sent
+`step`, `start`, `stop` or `reset`, whatever sets `RunMode` or calls
+`request_step`. A small system drops a pending single step each frame, so
+a request made read-only is ignored rather than fired later. Completions of
+firings already launched are still distributed (a local net) and every
+notification is still mirrored. The bar does not spawn Step, Repeat Step,
+Activate or Reset, `Space`, `Right` and `R` are not read, and the status
+line shows `mode: read-only`.
+
 ## 6. Inspector, status line, tooltip
 
 - **Overview.** Counts of places, transitions and edges, `fired`, the mode,
@@ -701,6 +712,18 @@ Slices, each with tests, each approved before it starts:
   already did. `ViewFilter::cluster_name` stays (`None` for a set, said in
   its doc) rather than breaking callers; `Layout::compute_subgraph`'s
   `focus` became `Option<&[&str]>`, the one breaking change.
+- **Read-only is a resource, checked every frame** (2026-10-07).
+  `ViewMode` (default `Interactive`) is read by the controls, the drive
+  systems and the stepper, rather than being a plugin option or a cargo
+  feature, so one binary serves both and a test can flip it. It may change
+  while the app runs: a system adds or removes the four buttons when it
+  changes. Switching to `ReadOnly` *pauses* driving: a step or Activate under
+  way stops where it is and is not undone (no `stop` is sent), which is why
+  a viewer that must never drive sets it before the first frame. The
+  controls are not hidden but not spawned, so there is nothing to press, and
+  the keys and the button handler check the mode as well, so a button added
+  by hand does nothing. Compiling the stepper out for wasm (item 9 of the
+  game's requests) is not this change.
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
   §5.1); the richer local token view (`local()` is where it would go).

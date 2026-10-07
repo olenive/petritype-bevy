@@ -15,7 +15,9 @@ use crate::layout::{Clustering, GhostSide, Layout, LayoutNode};
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
-use crate::run::{self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper};
+use crate::run::{
+    self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode,
+};
 use crate::selection;
 use crate::view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, Flash, GhostView, PlaceFlash, PlaceState,
@@ -140,6 +142,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<ViewIndex>()
             .init_resource::<Layout>()
             .init_resource::<ViewFilter>()
+            .init_resource::<ViewMode>()
             .init_resource::<DirtyPlaces>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
@@ -157,19 +160,28 @@ impl Plugin for MirrorPlugin {
                 (
                     (
                         remote::pump.run_if(resource_exists::<RemoteNet>),
-                        reset::reset_net.run_if(resource_exists::<NetRes>),
-                        remote::drive::reset.run_if(resource_exists::<RemoteNet>),
+                        reset::reset_net
+                            .run_if(resource_exists::<NetRes>)
+                            .run_if(run::interactive),
+                        remote::drive::reset
+                            .run_if(resource_exists::<RemoteNet>)
+                            .run_if(run::interactive),
                         build_view,
                     )
                         .chain()
                         .in_set(MirrorSystems::Build),
                     (
-                        (run::collect_completions, run::activate, run::step)
+                        run::collect_completions.run_if(resource_exists::<NetRes>),
+                        (run::activate, run::step)
                             .chain()
-                            .run_if(resource_exists::<NetRes>),
+                            .after(run::collect_completions)
+                            .run_if(resource_exists::<NetRes>)
+                            .run_if(run::interactive),
                         (remote::drive::activate, remote::drive::step)
                             .chain()
-                            .run_if(resource_exists::<RemoteNet>),
+                            .run_if(resource_exists::<RemoteNet>)
+                            .run_if(run::interactive),
+                        run::discard_step_requests.run_if(run::read_only),
                     )
                         .in_set(MirrorSystems::Step),
                     mirror_events.in_set(MirrorSystems::Mirror),
