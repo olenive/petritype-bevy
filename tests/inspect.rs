@@ -20,9 +20,10 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
 use petritype_bevy::{
-    BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, INSPECTOR_WIDTH,
-    Inspector, Layout, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet, RunMode, Selection,
-    TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room, fit_view, screen_to_world, zoom_about,
+    BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, FitMargin,
+    INSPECTOR_WIDTH, Inspector, Layout, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet, RunMode,
+    Selection, TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room, fit_view, screen_to_world,
+    zoom_about,
 };
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -583,4 +584,98 @@ fn changing_from_one_cluster_to_a_set_refits_the_camera() {
     app.update();
     app.update();
     assert!(view(&app).auto_fit, "a different drawing, framed anew");
+}
+
+#[test]
+fn a_fit_margin_comes_off_the_room_and_the_fit_keeps_the_net_out_of_it() {
+    // Zero changes nothing.
+    for open in [false, true] {
+        let room = fit_room(WINDOW, open);
+        assert_eq!(FitMargin::default().shrink(room), room);
+    }
+
+    let margin = FitMargin {
+        top: 60.0,
+        right: 10.0,
+        bottom: 30.0,
+        left: 20.0,
+    };
+    for open in [false, true] {
+        let room = fit_room(WINDOW, open);
+        let shrunk = margin.shrink(room);
+        assert_eq!(shrunk.min, room.min + Vec2::new(20.0, 60.0));
+        assert_eq!(shrunk.max, room.max - Vec2::new(10.0, 30.0));
+
+        // The net frames inside the shrunk room, centred in it.
+        let bounds = Rect::from_center_size(Vec2::new(100.0, 50.0), Vec2::new(400.0, 1200.0));
+        let (camera, scale) = fit_view(bounds, WINDOW, shrunk);
+        let centre = screen_to_world(shrunk.center(), WINDOW, camera, scale);
+        assert!(centre.distance(bounds.center()) < 1e-3);
+        // Its corners land inside the shrunk room, and so clear of the
+        // bar's strip of the toolbar the app put under it.
+        let on_screen = |world: Vec2| {
+            Vec2::new(
+                WINDOW.x / 2.0 + (world.x - camera.x) / scale,
+                WINDOW.y / 2.0 - (world.y - camera.y) / scale,
+            )
+        };
+        for corner in [bounds.min, bounds.max] {
+            let at = on_screen(corner);
+            assert!(
+                at.x >= shrunk.min.x - 1e-2 && at.x <= shrunk.max.x + 1e-2,
+                "{at}"
+            );
+            assert!(
+                at.y >= shrunk.min.y - 1e-2 && at.y <= shrunk.max.y + 1e-2,
+                "{at}"
+            );
+        }
+        assert!(
+            scale > fit_view(bounds, WINDOW, room).1,
+            "less room, a smaller drawing"
+        );
+    }
+
+    // Negative amounts count as zero; huge ones leave a pixel, never an
+    // inverted room.
+    let room = fit_room(WINDOW, false);
+    assert_eq!(FitMargin::all(-5.0).shrink(room), room);
+    let squeezed = FitMargin::all(1.0e6).shrink(room);
+    assert!(squeezed.width() >= 1.0 && squeezed.height() >= 1.0);
+}
+
+#[test]
+fn the_camera_frames_the_net_below_the_fit_margin_and_reframes_when_it_changes() {
+    let mut app = with_camera(chain().unwrap());
+    app.update();
+    app.update();
+    let plain = camera(&mut app);
+    assert!(view(&app).auto_fit);
+
+    app.insert_resource(FitMargin {
+        top: 200.0,
+        ..default()
+    });
+    app.update();
+    app.update();
+    let (centre, scale) = camera(&mut app);
+    assert_eq!(scale, view(&app).fit_scale());
+    assert!(scale >= plain.1, "less room, a drawing no larger");
+    assert_ne!((centre, scale), plain, "the margin moved the framing");
+    // The framed drawing's centre (the world point in the middle of the
+    // plain room) is now in the middle of what is left.
+    let framed = screen_to_world(fit_room(WINDOW, false).center(), WINDOW, plain.0, plain.1);
+    let room = FitMargin {
+        top: 200.0,
+        ..default()
+    }
+    .shrink(fit_room(WINDOW, false));
+    let at = screen_to_world(room.center(), WINDOW, centre, scale);
+    assert!(at.distance(framed) < 1.0, "{at} vs {framed}");
+
+    // Back to nothing: the plain framing again.
+    app.insert_resource(FitMargin::default());
+    app.update();
+    app.update();
+    assert_eq!(camera(&mut app), plain);
 }

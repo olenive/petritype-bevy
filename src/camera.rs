@@ -4,11 +4,15 @@
 //! [`auto_fit`](ViewCamera::auto_fit) is on, the camera frames the whole
 //! drawing in the free part of the window (below the control bar, left of
 //! the inspector when it is open) and reframes whenever the layout, the
-//! window size or the inspector changes. The first pan or zoom turns it off;
-//! `F`, the Fit button and Reset turn it back on.
+//! window size, the inspector or the [`FitMargin`] changes. The first pan or
+//! zoom turns it off; `F`, the Fit button and Reset turn it back on.
+//!
+//! An app that draws its own UI over the window (a toolbar under the control
+//! bar, say) sets [`FitMargin`] to the room that UI takes, and the fit
+//! avoids it too.
 //!
 //! The maths is in plain functions ([`zoom_about`], [`fit_room`],
-//! [`fit_view`], [`screen_to_world`]) so that it can be tested without a
+//! [`fit_view`], [`FitMargin::shrink`], [`screen_to_world`]) so that it can be tested without a
 //! window. [`CameraPlugin`] itself needs a primary `Window`, a `Camera2d`
 //! with an orthographic projection, and the mouse and keyboard input
 //! resources; under `DefaultPlugins` all of those are there, and a test can
@@ -136,6 +140,7 @@ pub struct CameraPlugin;
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ViewCamera>()
+            .init_resource::<FitMargin>()
             .init_resource::<UiPointer>()
             .add_message::<CanvasClick>()
             .add_message::<ResetNet>()
@@ -193,9 +198,57 @@ pub fn zoom_about(
     (camera, new_scale)
 }
 
+/// Room the fit keeps clear on each side of the window, in logical pixels,
+/// on top of what [`fit_room`] already keeps clear (the control bar and the
+/// open inspector).
+///
+/// Insert it when the app puts its own UI over the window, so that the
+/// fitted net is never covered: `top` is measured from the bottom of the
+/// control bar, `right` from the left edge of the inspector when it is open
+/// and from the window's edge when it is not. The default is zero on every
+/// side, which leaves the fit as it was. Auto-fit, `F`, the Fit button and
+/// Reset all use it, and changing it reframes the camera (while
+/// [`auto_fit`](ViewCamera::auto_fit) is on). It does not move the camera by
+/// itself, and does not stop a pan or a zoom going under the app's UI.
+/// Negative amounts count as zero, and the margins never leave the drawing
+/// less than one pixel of room.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+pub struct FitMargin {
+    /// Room kept clear below the control bar.
+    pub top: f32,
+    /// Room kept clear at the right: of the window, or of the inspector.
+    pub right: f32,
+    /// Room kept clear at the bottom of the window.
+    pub bottom: f32,
+    /// Room kept clear at the left of the window.
+    pub left: f32,
+}
+
+impl FitMargin {
+    /// The same `amount` on every side.
+    pub fn all(amount: f32) -> Self {
+        Self {
+            top: amount,
+            right: amount,
+            bottom: amount,
+            left: amount,
+        }
+    }
+
+    /// `room` (from [`fit_room`]) with the margins taken off its edges.
+    pub fn shrink(self, room: Rect) -> Rect {
+        let min = room.min + Vec2::new(self.left.max(0.0), self.top.max(0.0));
+        let max = room.max - Vec2::new(self.right.max(0.0), self.bottom.max(0.0));
+        // Margins cannot take all of the room: keep a pixel, on the near
+        // side of where the room started.
+        let max = max.max(min + Vec2::ONE);
+        Rect::from_corners(min, max)
+    }
+}
+
 /// The part of a window of size `window` the drawing may use, in logical
 /// pixels with the origin top left: below the control bar, and left of the
-/// inspector when it is open.
+/// inspector when it is open. An app's own [`FitMargin`] comes off this.
 pub fn fit_room(window: Vec2, inspector_open: bool) -> Rect {
     let right = if inspector_open {
         window.x - INSPECTOR_WIDTH
@@ -427,17 +480,18 @@ fn refit_on_filter(
 }
 
 /// Frames the layout in the free part of the window whenever the layout,
-/// the window size or the inspector changes, or a fit was asked for — but
+/// the window size, the inspector or the [`FitMargin`] changes, or a fit was asked for — but
 /// only moves the camera while [`ViewCamera::auto_fit`] is on. The fitting
 /// scale is kept up to date either way, because the zoom limits hang off
 /// it.
 fn fit_camera(
     layout: Res<Layout>,
     inspector: Res<Inspector>,
+    margin: Res<FitMargin>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
     mut cameras: Query<(&mut Transform, &mut Projection), ViewCameraFilter>,
-    mut framed: Local<Option<(Rect, Vec2, bool)>>,
+    mut framed: Local<Option<(Rect, Vec2, bool, FitMargin)>>,
 ) {
     let Ok(window) = windows.single() else {
         return;
@@ -446,13 +500,13 @@ fn fit_camera(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    let key = (bounds, size, inspector.open);
+    let key = (bounds, size, inspector.open, *margin);
     if *framed == Some(key) && !view.refit {
         return;
     }
     *framed = Some(key);
 
-    let (centre, scale) = fit_view(bounds, size, fit_room(size, inspector.open));
+    let (centre, scale) = fit_view(bounds, size, margin.shrink(fit_room(size, inspector.open)));
     if view.fit_scale != scale {
         view.fit_scale = scale;
     }

@@ -78,7 +78,8 @@
 //!   press and release that moved less than [`CLICK_SLOP`] is a click,
 //!   sent as a [`CanvasClick`]. [`ViewCamera::auto_fit`] keeps the net
 //!   framed until the first pan or zoom; `F`, the Fit button and Reset turn
-//!   it back on. Neither the wheel nor a drag starts over the UI.
+//!   it back on. [`FitMargin`] reserves screen room, on top of the control
+//!   bar and the inspector, for an app's own overlay. Neither the wheel nor a drag starts over the UI.
 //! - The inspector is a read-only panel on the right, [`INSPECTOR_WIDTH`]
 //!   wide: the net's overview, or the place, transition or token in the
 //!   [`Selection`]. [`Inspector`] says whether it is open; [`FiringStats`]
@@ -138,8 +139,8 @@ mod view;
 use bevy::prelude::*;
 
 pub use camera::{
-    CLICK_SLOP, CameraPlugin, INSPECTOR_WIDTH, UiPointer, ViewCamera, ZOOM_RANGE, fit_room,
-    fit_view, screen_to_world, zoom_about,
+    CLICK_SLOP, CameraPlugin, FitMargin, INSPECTOR_WIDTH, UiPointer, ViewCamera, ZOOM_RANGE,
+    fit_room, fit_view, screen_to_world, zoom_about,
 };
 pub use controls::BAR_HEIGHT;
 pub use layout::{

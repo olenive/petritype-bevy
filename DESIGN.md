@@ -724,6 +724,14 @@ Slices, each with tests, each approved before it starts:
   the keys and the button handler check the mode as well, so a button added
   by hand does nothing. Compiling the stepper out for wasm (item 9 of the
   game's requests) is not this change.
+- **The fit margin is a resource added to `fit_room`** (2026-10-07).
+  `FitMargin` (logical pixels per side, default zero) comes off the room
+  `fit_room` returns, in `fit_camera`, rather than being a new argument of
+  `fit_room`, which stays as it was for callers. The margin is part of what
+  `fit_camera` compares to decide to reframe, so changing it refits while
+  auto-fit is on. It only affects the fit: a pan or zoom can still go under
+  the app's overlay, as it can under the control bar. Margins are clamped so
+  the room never inverts.
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
   §5.1); the richer local token view (`local()` is where it would go).
