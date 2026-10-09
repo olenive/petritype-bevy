@@ -53,6 +53,16 @@ pub trait Transport: Send + Sync + 'static {
     fn skips_handshake(&self) -> bool {
         false
     }
+
+    /// Whether a request can name an inner net with `nested_id` (protocol
+    /// §12.1), which [`RemoteNet::descend`](crate::RemoteNet::descend)
+    /// needs: true for a net process on pipes, false for `HttpTransport`,
+    /// since petritype-server does not relay `nested_id` yet. True by
+    /// default; a transport that wraps another says what the inner one
+    /// says.
+    fn addresses_inner_nets(&self) -> bool {
+        true
+    }
 }
 
 /// Why a [`Transport`] could not send or receive: the far end is gone, in

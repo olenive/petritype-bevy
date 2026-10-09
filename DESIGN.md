@@ -7,7 +7,9 @@ the same day, slice 2 (the remote mirror) on 2026-10-04 and slice 3
 child process) on 2026-10-04 too, with slice 4a (hiding a token while
 its tween waits, found on the first run on screen) the same day, and
 slice 5 (HTTP and server-sent events through petritype-server, behind the
-`http` feature) on 2026-10-05.** This document covers one change:
+`http` feature) on 2026-10-05. Nested nets (§3.5: a badge on a token that
+holds nets, and descending into one over `RemoteNet`), phase 4 of nets as
+tokens, landed on 2026-10-09.** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -114,6 +116,9 @@ pub trait Transport: Send + Sync + 'static {
     /// The far end already holds a loaded net and does not speak
     /// `describe` or `load` (§3.4).
     fn skips_handshake(&self) -> bool { false }
+    /// A request can name an inner net by `nested_id` (§3.5); false for
+    /// `HttpTransport`.
+    fn addresses_inner_nets(&self) -> bool { true }
 }
 ```
 
@@ -161,6 +166,7 @@ Describing  --describe answered, version 1-->  Loading
 Loading     --load answered-->                Syncing   (get_state sent)
 Syncing     --get_state answered-->           Live
 Live        --reloaded, or a gap-->           Syncing   (get_state sent)
+Live        --descend, ascend-->              Syncing   (get_state, §3.5)
 any         --error, EOF, wrong version-->    Closed(reason)
 ```
 
@@ -187,9 +193,11 @@ What the net process last said, kept equal to it by applying notifications:
 
 - the name tables of this generation: `Vec<String>` per kind, index = id,
   and the reverse maps;
-- per place: `type_name`, `serializable`, the true `count`, and the known
-  tokens oldest first (a prefix, §4.3);
-- per token: its place, `label`, `color?`;
+- per place: `type_name`, `serializable`, `nested`, `passive`, the true
+  `count`, and the known tokens oldest first (a prefix, §4.3);
+- per token: its place, `label`, `color?`, and the `nets` its last full
+  listing gave, their counts kept since (§3.5); and which known token holds
+  each inner net, by nested id;
 - per transition: `enabled`, `in_flight`, `priority?`, `detail` rows; and
   the fireable set, with a counter moved by each `fireable` notification,
   because that notification leaves `marking_version` alone and the view's
@@ -325,6 +333,131 @@ blocking, on `std` threads.
   as any refused `get_state` does (§9, slice 2); riding out an outage is
   for a later slice. The worker is looked up once, so a net moved to
   another worker while connected is not followed.
+
+### 3.5 Nested nets: the badge and descending
+
+As built 2026-10-09: phase 4 of nets as tokens
+(`Cyberpunk2020-Simulation/dev-docs/NETS_AS_TOKENS.md`, R9; "minimum for
+v1: descend into one level over `RemoteNet`"), on protocol §12 as
+`petritype-runner` sends it (`../petritype-rs/DESIGN.md` §19.3.11,
+transcript `05_nested_nets.json`).
+
+- **What the wire gives.** A place may be `nested` (and `passive`). A
+  token entry in a state, a page or a `get_token` answer may carry `nets:
+  [{name, nested_id, path, template?, count}]`; absent means none. An
+  event inside an inner net arrives as `nested {path, nested_id, event,
+  marking_version, running}`, whose `event` is read exactly as a line's
+  notification is (an inner method this version does not know skips the
+  whole line, quietly). It is not a state notification of the outer net:
+  it moves no outer version and is never a gap (protocol §7.2, §12.3). The
+  `produced` entries of a firing, `added` and `mutated` carry no `nets`
+  (§12.2).
+- **The badge.** `NetView::inner_count(place, token)` is the number of
+  tokens in all the nets a token holds, `None` for a token that holds none;
+  `NetView::inner_nets` lists them as `InnerNet` (name, nested id, path,
+  template, count), and `PlaceSummary` says `nested` and `passive`.
+  `TokenView::inner_count` carries the count, set when the entity is
+  spawned and refreshed with the label (`StaleLabel`); the renderer draws
+  it in a disc at the token's top-right, in the palette's `badge()` with
+  `badge_text()` for the number and a thin ring, `99+` past 99. Its
+  radius is the token's and three world units more, its digits 13 units
+  tall: the transit city fits a 1280 by 720 window at about 1.6 units a
+  pixel, where the disc is 11 pixels across and its digits as tall as a
+  transition's name. A net in process answers from `Net::nested` and the
+  inner nets' place counts; a
+  change inside comes out of its log as `Event::Nested`, which marks the
+  token stale. A remote token keeps the `nets` its last full listing gave,
+  and a `nested` for an id a known token holds moves that token's count:
+  `added` +1, `removed` −1, `fired` +produced −consumed, `launched`
+  −consumed, `distributed` +produced, a `failed` that restored +consumed;
+  `mutated`, `toggled`, `param_changed` and `fireable` nothing; an inner
+  `reloaded` (the net replaced wholesale) reads the token again. A
+  `nested` for an id no known token holds is ignored, as is any while a
+  whole state is on its way, which will say it. The remote mirror tells the
+  view which tokens' counts moved, since no event of the outer net says so.
+- **Reading a token's nets.** A token a firing or an `added` puts into a
+  nested place is read with `get_token`, the request the selection makes,
+  and its `nets` are taken from the answer; until then it has no badge. The
+  answer is later than every `nested` read before it, so it simply replaces
+  the count. While a body holds a token (from `launched` to the landing) the
+  mirror does not have it, and the token's inner events are not counted:
+  the read on landing covers them. A token a restoring `failed` puts back is
+  read again, since what the body did inside stands (core DESIGN §6.6). A
+  `nested` that touches a token also drops its fetched value, so that a
+  selected token shows its inner marking as it is. The count is a hint, as
+  the protocol says (§12.3): not versioned, and over HTTP, where answers and
+  events travel apart, it may be an event out until the next read.
+- **Descending.** `RemoteNet::descend(place, token)` shows the token's
+  first inner net (`nets[0]`) in place of the outer one. The address
+  (`Address {nested_id, path, name}`) is set and the *scope* moves: token
+  values, failed fetches and pages in the air are dropped, and an answer to
+  a `get_token` or `get_place_tokens` asked in another scope is discarded
+  (a `get_state` is already only counted when it is the latest). The phase
+  goes to `Syncing` and `get_state {nested_id}` is sent; its answer replaces
+  the mirror wholesale and the view is rebuilt, as for any resync (§4.2).
+  The epoch moves although an inner net's generation is 1 like an outer
+  one's: across a change of net, `sync` counts on instead of starting
+  again. `net_name()` is then the inner net's (`cabin`), `outer_net_name()`
+  the loaded one's, and `template()` the inner state's. `ascend()` clears
+  the address and fetches `get_state {}` the same way. The camera refits on
+  both (`refit_on_address`).
+- **What carries the address.** Every read the viewer makes while descended
+  names the net by `nested_id`, never `path`: the nested id survives the
+  token's moves (R9's "keeps the inner view attached"), the path does not.
+  That is `get_state` (the first, and every resync), `get_place_tokens`
+  (paging, §4.3) and `get_token` (the selection, and the nets of a token
+  arriving in a nested place one level down). `RemoteNet::request` adds it
+  to those three when the params name no net, and reads the answer to one
+  that names another net as it reads any other answer, never as the
+  mirror's. `step`, `start`, `stop`, `reset`, `enable` and `disable` act on
+  the outer net (protocol §12.3) and are sent as before, so every control
+  stays: a Step while descended steps the whole net, and when the firing is
+  inside the net shown the view plays it, the stepper following the
+  unwrapped events as it follows the outer net's.
+- **Applied and ignored while descended.** A `nested` whose `nested_id` is
+  the address is unwrapped and applied as a top-level notification would
+  be, its *inner* `marking_version` driving the version rule (§4.1), so a
+  gap resyncs with `get_state {nested_id}`; its `path` updates the
+  address, so the breadcrumb follows the bus from `Depot` to `In Transit`.
+  Any other `nested` only moves the badge of a token of the net shown (the
+  second level), or is ignored. The outer net's state notifications and its
+  `fireable` are ignored: they are not the net shown, and its version does
+  not move. `heartbeat`, `execution_stopped`, `idle` and `load_progress`
+  are kept as before.
+- **Back up by itself.** An outer `reloaded` (a `reset` or a `load`: every
+  inner net is gone, protocol §12.6) ascends with the notice `inner net
+  gone: <reason>`. An answer `unknown_net` to a read of the shown net (the
+  token was consumed without being put back, §12.6) ascends with the notice
+  `inner net gone`. Any other error answering the inner `get_state` ascends
+  too (`could not read the inner net: ...`), rather than closing the
+  connection as an error answering the outer one does.
+- **The HTTP limit.** petritype-server does not relay `nested_id` yet.
+  `Transport::addresses_inner_nets`, true by default, is false for
+  `HttpTransport`, and `descend` over it sets the notice `descend needs a
+  direct runner` and does nothing. Badges work over HTTP: they need no
+  address.
+- **Controls.** `Enter` and a Descend button, there only while a token
+  that holds nets is selected in a remote net, descend; `Backspace` and an
+  Up button, there only while descended, ascend. They drive nothing, so
+  they work in `ViewMode::ReadOnly` too. The status line begins with the
+  breadcrumb, `transit > Depot/#17/cabin`, then the notice if there is one,
+  and says `Backspace: up` before `F: fit`. The notice
+  (`RemoteNet::notice`) stays until the next descend or ascend.
+  `RemoteNet::descend_blocker(place, token)` says why a descend would do
+  nothing; the inspector shows it in place of `Enter: descend`.
+- **Not in this phase.** Descending into a net in process: the badge is
+  there, and the inspector says descending needs a remote source. Nor do
+  the local run modes fire inner nets: they `select` and `launch` the outer
+  net's transitions (§5), never `Net::step_inside`, so a net in process
+  moves inside only when an outer body or the app steps an inner net; the
+  badge follows either way. Deeper
+  than one level: a nested token inside an inner net shows its badge, and
+  `Enter` on it sets the notice `descend goes one level down for now`; the
+  address could nest, a path of addresses with a breadcrumb per level.
+  Choosing among several inner nets of one token: the first is taken. A
+  second window attached to an inner net, R9's other form. Descending over
+  HTTP, until the server relays `nested_id`. Drawing token colours, as
+  before.
 
 ## 4. Applying the protocol
 
@@ -524,8 +657,21 @@ line shows `mode: read-only`.
 - **Status line.** `fired`, `state` (the version), the mode, `in flight`
   for both; a remote source that is not live shows its phase instead, then
   the mode (`loading   mode: idle   F: fit`, `closed: load failed: ...`).
-  The phase is named without the net, which the overview shows.
-- **Tooltip.** Unchanged: names, counts and states come from `NetReader`.
+  The phase is named without the net, which the overview shows. While an
+  inner net is shown (§3.5) the line begins with the breadcrumb,
+  `transit > Depot/#17/cabin`, then the notice if there is one (`inner net
+  gone: reset`, `descend needs a direct runner`), and says `Backspace: up`
+  before `F: fit`.
+- **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
+  outer net, `address:` its path, `nested id:`, `template:` and
+  `Backspace: up`. A nested place says `holds nets: yes` (and that an
+  outer body steps them, if passive). A token that holds nets lists them
+  under `Inner nets`, `cabin: 3 tokens, template Cabin`, then `Enter:
+  descend`, or why not: a net in process says descending needs a remote
+  source, an inner net that it goes one level down for now, HTTP that it
+  needs a direct runner.
+- **Tooltip.** Names, counts and states come from `NetReader`; a token that
+  holds nets adds `holds cabin (3 tokens)`, one line per net.
 - The inspector stays read-only. Enable and disable, `inject` and
   `set_param` are the same two requests or `Command`s on either source and
   are a separate change.
@@ -559,6 +705,10 @@ carries each of them; the last two rows are what it does not.
 | token identity across frames | stable token ids within a generation |
 | token labels | `label` on `marking`, `fired`, `distributed`, `added`, `mutated` |
 | token colour | `color?`: kept in the mirror, not drawn yet (nothing local has one) |
+| a token's badge: the tokens its nets hold | `nets[].count` on token entries (`get_state`, `get_place_tokens`, `get_token`), kept from `nested` (§3.5) |
+| a place whose tokens hold nets (inspector) | `topology.places[].nested`, `passive` |
+| the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
+| what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
 | tie-break, resettable, executor (overview) | local only |
 | the chosen transition before its body runs | local and Rust only (§5) |
 
@@ -661,6 +811,35 @@ Slices, each with tests, each approved before it starts:
    the replay again; and a 2xx body that is not JSON is an `internal`
    error.
 
+6. **Nested nets** (§3.5), phase 4 of nets as tokens. Done 2026-10-09:
+   the wire's `nets`, `nested`, `passive`, the inner state's `path`,
+   `nested_id` and `template`, and the `nested` notification; the badge
+   from either source (`NetView::inner_count`, `inner_nets`, `InnerNet`,
+   `TokenView::inner_count`, `PlaceSummary::nested` and `passive`), drawn
+   in the theme's `badge()` colours; `RemoteNet::descend`, `ascend`,
+   `address`, `outer_net_name`, `template`, `breadcrumb`, `notice` and
+   `descend_blocker`; `Transport::addresses_inner_nets`; `Enter`,
+   `Backspace`, the Descend and Up buttons, the breadcrumb, the inspector's
+   rows and the camera's refit. Headless tests in `tests/nested.rs` (the
+   count kept from `nested`, a landed token read for its nets, descend and
+   ascend, what is applied and ignored inside, the inner gap, paging with
+   the nested id, the ways back up, Step and Reset staying outer, the
+   refusal over a transport that cannot address an inner net, the Rust
+   runner's state machine in process over `transit`, the core's example
+   included by path with `#[rustfmt::skip]` so that `cargo fmt` here never
+   touches petritype-rs, and a net in process with a nested place),
+   in-crate tests of the panel, the status
+   line, the keys and buttons and the badge entity, one over HTTP against
+   the fake control plane, and a process test against the Rust runner's
+   `transit` (three boardings badged, a descent by the mirror's nested id, a
+   `Sit` seen inside, back up, the badge at three). Settled on the way: the
+   scope, so that answers asked of one net are never read as another's; the
+   epoch's `sync` counting on across a change of net, since an inner net's
+   generation is 1; a token arriving in a nested place read with `get_token`
+   for its nets; a `nested` touching a token dropping its fetched value; a
+   restored token read again; the inner `fireable` applied only once the
+   inner state is in; and `>` in the breadcrumb.
+
 ## 10. Decisions of this pass
 
 - **Own wire types, not `petritype_runner::protocol`.** The runner's types
@@ -732,6 +911,40 @@ Slices, each with tests, each approved before it starts:
   auto-fit is on. It only affects the fit: a pan or zoom can still go under
   the app's overlay, as it can under the control bar. Margins are clamped so
   the room never inverts.
+- **Descending replaces the view in the same window** (2026-10-09), with
+  a breadcrumb back, rather than opening a viewer window on the inner net:
+  R9 allows either, one window needs no second process, and the scope and
+  resync machinery already rebuild the view wholesale. A window per inner
+  net remains possible: a second `RemoteNet` that descends at once.
+- **The first inner net** (2026-10-09). `descend` takes `nets[0]`; every
+  transit vehicle holds one net, and choosing among several is UI for a
+  later version.
+- **Inner nets are named by nested id, never path** (2026-10-09), in every
+  read made while descended: the id survives the token's moves, which give
+  the token a new id and so a new path. The path is kept for display only,
+  updated from the inner state and from each `nested` line.
+- **Driving stays outer-level while descended** (2026-10-09). The protocol
+  has `step`, `start`, `stop`, `reset`, `enable` and `disable` act on the
+  outer net alone (§12.3); hiding the controls while descended would leave
+  a viewer that cannot move the net it shows. A Step fires whatever the net
+  process picks, inside or out, and the inner view shows it when it is
+  inside.
+- **The badge counts tokens in the token's nets**, as `nets[].count` does
+  on the wire: the inner nets' places, not anything nested deeper. It is
+  kept from the `nested` events between full listings rather than read
+  after each one, so a busy net costs no extra requests; a read replaces it
+  whenever one comes.
+- **The breadcrumb is ASCII** (2026-10-09): `transit > Depot/#17/cabin`.
+  The brief asked for `›`, but Bevy's bundled font (FiraMono-subset) has no
+  glyph past ASCII, which is also why labels are cut with `...`.
+- **`TokenView` gained `inner_count`** (2026-10-09), a public field on a
+  struct without `#[non_exhaustive]`: reading it is additive, and code
+  outside the crate that builds a `TokenView` by hand (none here, the
+  mirror spawns them) must add the field. `PlaceSummary` and the new
+  `InnerNet` and `Address` are `#[non_exhaustive]`; `Palette` gained
+  methods, not fields, and `Transport` a method with a default.
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
-  §5.1); the richer local token view (`local()` is where it would go).
+  §5.1); the richer local token view (`local()` is where it would go);
+  descending into a net in process, deeper than one level, or over HTTP
+  (§3.5).

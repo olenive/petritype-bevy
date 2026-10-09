@@ -125,6 +125,11 @@ pub struct TokenView {
     pub place: PlaceId,
     /// The token rendered with `Net::label`, refreshed when it is mutated.
     pub label: String,
+    /// How many tokens the nets it holds hold between them, which its
+    /// badge shows, or `None` for a token that holds no nets: read with
+    /// [`NetView::inner_count`](crate::NetView::inner_count) and refreshed
+    /// when an inner net moves (DESIGN §3.5).
+    pub inner_count: Option<usize>,
 }
 
 /// A token entity whose token has been consumed, travelling to the

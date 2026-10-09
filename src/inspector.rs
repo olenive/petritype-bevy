@@ -436,6 +436,13 @@ fn panel_rows(
                 truncate(&info.type_name, TYPE_CHARS)
             )));
             rows.push(body(format!("count: {}", info.count)));
+            if info.nested {
+                rows.push(body(if info.passive {
+                    "holds nets: yes, stepped only by an outer body".to_string()
+                } else {
+                    "holds nets: yes".to_string()
+                }));
+            }
             rows.push(body(
                 "order: FIFO, the oldest token is taken first".to_string(),
             ));
@@ -563,6 +570,30 @@ fn panel_rows(
             };
             rows.push(Row::new(RowKind::Heading, "Label"));
             rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
+            if let Some(nets) = net.inner_nets(place, token) {
+                rows.push(Row::new(RowKind::Heading, "Inner nets"));
+                for inner in &nets {
+                    let name = if inner.name.is_empty() {
+                        "(unnamed)"
+                    } else {
+                        inner.name.as_str()
+                    };
+                    let noun = if inner.count == 1 { "token" } else { "tokens" };
+                    rows.push(body(match &inner.template {
+                        Some(template) => {
+                            format!("{name}: {} {noun}, template {template}", inner.count)
+                        }
+                        None => format!("{name}: {} {noun}", inner.count),
+                    }));
+                }
+                rows.push(body(match net.remote() {
+                    Some(remote) => match remote.descend_blocker(place, token) {
+                        None => "Enter: descend".to_string(),
+                        Some(why) => why,
+                    },
+                    None => "descending needs a remote source".to_string(),
+                }));
+            }
             #[cfg(feature = "serde")]
             if let Some(json) = net.local().and_then(|local| local.json(place, token)) {
                 rows.push(Row::new(RowKind::Heading, "JSON"));
@@ -609,6 +640,17 @@ fn remote_rows(remote: &RemoteNet) -> Vec<String> {
     if let Some(name) = remote.net_name() {
         rows.push(format!("net: {name}"));
     }
+    if let Some(address) = remote.address() {
+        if let Some(outer) = remote.outer_net_name() {
+            rows.push(format!("inside: {outer}"));
+        }
+        rows.push(format!("address: {}", address.path));
+        rows.push(format!("nested id: {}", address.nested_id));
+        if let Some(template) = remote.template() {
+            rows.push(format!("template: {template}"));
+        }
+        rows.push("Backspace: up".to_string());
+    }
     rows.push(format!("generation: {}", remote.generation()));
     rows.push(format!("version: {}", remote.marking_version()));
     rows.push(format!("connection: {}", remote.phase().label()));
@@ -652,6 +694,108 @@ mod tests {
         assert!(
             !texts.iter().any(|t| t.starts_with("executor")),
             "{texts:?}"
+        );
+    }
+
+    fn texts(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|row| row.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_token_that_holds_nets_lists_them_and_how_to_descend() {
+        use crate::remote::testing::live_city;
+        let (remote, _handle) = live_city(3);
+        let rows = panel_rows(
+            &NetView::of_remote(&remote),
+            Selection::Token {
+                place: PlaceId::new(0),
+                token: TokenId::new(1),
+            },
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+        );
+        let shown = texts(&rows);
+        let at = shown
+            .iter()
+            .position(|t| *t == "Inner nets")
+            .unwrap_or_else(|| panic!("no inner nets: {shown:?}"));
+        assert_eq!(
+            shown[at + 1..at + 3],
+            ["cabin: 3 tokens, template Cabin", "Enter: descend"]
+        );
+        // A passenger holds none.
+        let rows = panel_rows(
+            &NetView::of_remote(&remote),
+            Selection::Token {
+                place: PlaceId::new(1),
+                token: TokenId::new(2),
+            },
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+        );
+        assert!(!texts(&rows).contains(&"Inner nets"));
+    }
+
+    #[test]
+    fn the_overview_of_an_inner_net_shows_where_it_is() {
+        use crate::remote::testing::{answer, cabin, live_city};
+        let (mut remote, handle) = live_city(3);
+        assert!(remote.descend(PlaceId::new(0), TokenId::new(1)));
+        answer(&handle, cabin(3));
+        remote.pump();
+        let rows = remote_rows(&remote);
+        for row in [
+            "net: cabin",
+            "inside: transit",
+            "address: transit/Depot/#1/cabin",
+            "nested id: 7",
+            "template: Cabin",
+            "Backspace: up",
+        ] {
+            assert!(rows.iter().any(|r| r == row), "no {row:?} in {rows:?}");
+        }
+        // One level only: a nested token in here is not descended into, and
+        // the panel says so.
+        assert_eq!(
+            remote
+                .descend_blocker(PlaceId::new(0), TokenId::new(1))
+                .as_deref(),
+            Some("descend goes one level down for now")
+        );
+    }
+
+    #[test]
+    fn a_token_in_process_that_holds_nets_lists_them_but_cannot_be_descended() {
+        use petritype::{Net, NetBuilder};
+        let mut inner = NetBuilder::new();
+        let cargo = inner.place::<u32>("Cargo");
+        inner.seed(cargo, [1, 2]);
+        let inner = inner.build().expect("the inner net builds");
+        let mut b = NetBuilder::new();
+        let yard = b.place_nested::<Net>("Yard");
+        b.seed(yard, [inner]);
+        let net = b.build().expect("the net builds");
+        let token = net.tokens(yard.id()).next().expect("a token").0;
+        let rows = panel_rows(
+            &NetView::of_local(&net),
+            Selection::Token {
+                place: yard.id(),
+                token,
+            },
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+        );
+        let shown = texts(&rows);
+        assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
+        assert!(
+            shown.contains(&"descending needs a remote source"),
+            "{shown:?}"
         );
     }
 

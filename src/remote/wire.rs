@@ -85,17 +85,57 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
         return None;
     };
     let params = object.remove("params").unwrap_or(Value::Null);
-    if !Notification::METHODS.contains(&method.as_str()) {
-        debug!("skipped a notification this viewer does not know: {method}");
-        return None;
-    }
-    let tagged = serde_json::json!({ "method": method, "params": params });
-    match serde_json::from_value(tagged) {
-        Ok(notification) => Some(Line::Notification(notification)),
+    match read_notification(&method, params) {
+        Ok(Some(notification)) => Some(Line::Notification(notification)),
+        Ok(None) => {
+            debug!("skipped a notification this viewer does not know: {method}");
+            None
+        }
         Err(error) => {
             warn!("skipped a `{method}` notification that could not be read ({error}): {line}");
             None
         }
+    }
+}
+
+/// Reads one notification from its `method` and `params`: `Ok(None)` for a
+/// method this version does not know, which is skipped quietly (protocol
+/// §2), and an error for one it knows that does not read. A `nested`
+/// wrapping a method this version does not know is unknown too. The line
+/// parser and the `event` of a `nested` both read through here, so an inner
+/// notification is read exactly as a top-level one is.
+fn read_notification(method: &str, params: Value) -> Result<Option<Notification>, String> {
+    if !Notification::METHODS.contains(&method) {
+        return Ok(None);
+    }
+    if method == "nested" {
+        let inner = params["event"]["method"].as_str().unwrap_or_default();
+        if !Notification::METHODS.contains(&inner) || inner == "nested" {
+            return Ok(None);
+        }
+    }
+    let tagged = serde_json::json!({ "method": method, "params": params });
+    serde_json::from_value(tagged)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// The `event` of a `nested`: an object `{method, params}`, read as a line's
+/// notification is.
+fn inner_event<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Box<Notification>, D::Error> {
+    let Value::Object(mut object) = Value::deserialize(deserializer)? else {
+        return Err(de::Error::custom("a nested event is not an object"));
+    };
+    let Some(Value::String(method)) = object.remove("method") else {
+        return Err(de::Error::custom("a nested event has no method"));
+    };
+    let params = object.remove("params").unwrap_or(Value::Null);
+    match read_notification(&method, params) {
+        Ok(Some(notification)) => Ok(Box::new(notification)),
+        Ok(None) => Err(de::Error::custom(format!(
+            "a nested `{method}` is not a notification this viewer reads"
+        ))),
+        Err(error) => Err(de::Error::custom(error)),
     }
 }
 
@@ -187,6 +227,16 @@ pub(crate) struct State {
     /// The runner's firing statistics.
     #[serde(default)]
     pub(crate) progress: Progress,
+    /// The path of the inner net this is the state of (protocol §12.3);
+    /// absent for the outer net.
+    #[serde(default)]
+    pub(crate) path: Option<String>,
+    /// Its nested id; absent for the outer net.
+    #[serde(default)]
+    pub(crate) nested_id: Option<String>,
+    /// The template that built it, when the runtime knows one.
+    #[serde(default)]
+    pub(crate) template: Option<String>,
 }
 
 /// The net's shape, by names (protocol §5.1). `hints` is not read: the
@@ -215,6 +265,12 @@ pub(crate) struct Place {
     /// Whether its tokens have a JSON form.
     #[serde(default)]
     pub(crate) serializable: bool,
+    /// Whether its tokens may hold nets of their own (protocol §12.2).
+    #[serde(default)]
+    pub(crate) nested: bool,
+    /// Whether those nets are stepped only by an outer body (§12.3).
+    #[serde(default)]
+    pub(crate) passive: bool,
 }
 
 /// A transition in [`Topology`].
@@ -300,6 +356,31 @@ pub(crate) struct Token {
     /// Only when it differs from the place's.
     #[serde(default)]
     pub(crate) type_name: Option<String>,
+    /// The nets it holds, only when it holds some (protocol §12.2).
+    #[serde(default)]
+    pub(crate) nets: Option<Vec<NetRef>>,
+}
+
+/// One net a token holds, as a token entry lists it (protocol §12.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub(crate) struct NetRef {
+    /// Its name within the token: `""` for a token that is a net.
+    #[serde(default)]
+    pub(crate) name: String,
+    /// Its nested id: opaque, compared as a string, stable while the token
+    /// moves (§12.1).
+    #[serde(default)]
+    pub(crate) nested_id: String,
+    /// Its path as the marking stood when it was listed.
+    #[serde(default)]
+    pub(crate) path: String,
+    /// The template that built it, when the runtime knows one.
+    #[serde(default)]
+    pub(crate) template: Option<String>,
+    /// How many tokens it holds over all its places: a hint, read with the
+    /// outer state.
+    #[serde(default)]
+    pub(crate) count: usize,
 }
 
 /// The runner's firing statistics (protocol §5.4).
@@ -345,6 +426,12 @@ pub(crate) struct PlaceTokens {
     /// Whether tokens follow it.
     #[serde(default)]
     pub(crate) has_more: bool,
+    /// The inner net's path, for a page of an inner net.
+    #[serde(default)]
+    pub(crate) path: Option<String>,
+    /// The inner net's nested id, for a page of an inner net.
+    #[serde(default)]
+    pub(crate) nested_id: Option<String>,
 }
 
 /// The answer to `get_token` (protocol §6.5).
@@ -370,6 +457,13 @@ pub(crate) struct TokenValue {
     /// The full rendering, for `kind: "text"`.
     #[serde(default)]
     pub(crate) text: Option<String>,
+    /// The inner net's nested id, for a token of an inner net.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) nested_id: Option<String>,
+    /// The nets the token holds, only when it holds some (§12.2).
+    #[serde(default)]
+    pub(crate) nets: Option<Vec<NetRef>>,
 }
 
 /// The answer to `step` (protocol §6.3).
@@ -392,6 +486,14 @@ pub(crate) struct StepResult {
     /// Whether the net process is running.
     #[serde(default)]
     pub(crate) running: bool,
+    /// The inner net's path, when the firing was inside one (§12.3).
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) path: Option<String>,
+    /// The inner net's nested id, when the firing was inside one.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) nested_id: Option<String>,
 }
 
 // ----- notifications ---------------------------------------------------------
@@ -701,6 +803,27 @@ pub(crate) enum Notification {
         #[serde(default)]
         running: bool,
     },
+    /// An event inside an inner net (protocol §12.4): the notification
+    /// that net would send on its own, wrapped once whatever the depth. Not
+    /// a state notification of the outer net: `marking_version` is the
+    /// outer net's, unchanged, and the inner net's is in `event`.
+    Nested {
+        /// The inner net's path as the marking stood when the event
+        /// happened.
+        #[serde(default)]
+        path: String,
+        /// The inner net's nested id.
+        nested_id: String,
+        /// The inner notification, read as a line's is.
+        #[serde(deserialize_with = "inner_event")]
+        event: Box<Notification>,
+        /// The outer net's version, which this does not move.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
     /// A relay lost part of what the net process said (protocol §9): refetch.
     /// Never sent by a net process; the HTTP transport writes it. It carries
     /// no version and says nothing of `running`.
@@ -719,7 +842,7 @@ fn unknown() -> String {
 
 impl Notification {
     /// Every method this version reads; any other is skipped.
-    pub(crate) const METHODS: [&'static str; 16] = [
+    pub(crate) const METHODS: [&'static str; 17] = [
         "fired",
         "launched",
         "distributed",
@@ -735,6 +858,7 @@ impl Notification {
         "execution_stopped",
         "heartbeat",
         "load_progress",
+        "nested",
         "stream_gap",
     ];
 
@@ -791,7 +915,8 @@ impl Notification {
             | Notification::Idle { running, .. }
             | Notification::ExecutionStopped { running, .. }
             | Notification::Heartbeat { running, .. }
-            | Notification::LoadProgress { running, .. } => Some(*running),
+            | Notification::LoadProgress { running, .. }
+            | Notification::Nested { running, .. } => Some(*running),
             Notification::StreamGap { .. } => None,
         }
     }
@@ -927,6 +1052,99 @@ mod tests {
                 reason: "unknown".into()
             }
         );
+    }
+
+    #[test]
+    fn a_nested_notification_wraps_one_read_as_a_line_is() {
+        let n = notification(
+            r#"{"method":"nested","params":{"path":"transit/Depot/#17/cabin","nested_id":"3",
+                "event":{"method":"launched","params":{"transition":"Sit","consumed":[["Door","1"]],
+                         "marking_version":4,"running":false}},
+                "marking_version":42,"running":true}}"#,
+        );
+        let Notification::Nested {
+            path,
+            nested_id,
+            event,
+            marking_version,
+            running,
+        } = &n
+        else {
+            panic!("not nested: {n:?}");
+        };
+        assert_eq!(
+            (path.as_str(), nested_id.as_str()),
+            ("transit/Depot/#17/cabin", "3")
+        );
+        assert_eq!((*marking_version, *running), (42, true));
+        assert_eq!(
+            event.state_version(),
+            Some(4),
+            "the inner version is inside"
+        );
+        assert!(
+            matches!(**event, Notification::Launched { ref transition, .. } if transition == "Sit")
+        );
+        assert_eq!(
+            n.state_version(),
+            None,
+            "not a state notification of the outer net"
+        );
+        assert_eq!(n.running(), Some(true));
+
+        // One around a method this viewer does not know is skipped, quietly.
+        assert_eq!(
+            parse_line(
+                r#"{"method":"nested","params":{"path":"p","nested_id":"3",
+                    "event":{"method":"teleported","params":{}},"marking_version":1}}"#
+            ),
+            None
+        );
+        // One around a known method that does not read is skipped too.
+        assert_eq!(
+            parse_line(
+                r#"{"method":"nested","params":{"path":"p","nested_id":"3",
+                    "event":{"method":"added","params":{"place":7}},"marking_version":1}}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn nets_nested_places_and_an_inner_state_are_read() {
+        let value = json!({
+            "net": "cabin", "generation": 1, "marking_version": 2,
+            "path": "transit/Depot/#1/cabin", "nested_id": "3", "template": "Cabin",
+            "topology": {"places": [
+                {"name": "Depot", "nested": true, "passive": true},
+                {"name": "Door"},
+            ]},
+            "marking": {"places": {"Depot": {"count": 1, "tokens": [
+                {"id": "1", "label": "Bus", "nets": [
+                    {"name": "cabin", "nested_id": "3", "path": "transit/Depot/#1/cabin",
+                     "template": "Cabin", "count": 2, "unknown": true}]},
+                {"id": "2", "label": "Tram"},
+            ]}}},
+        });
+        let state: State = decode("get_state", value).expect("it reads");
+        assert_eq!(state.nested_id.as_deref(), Some("3"));
+        assert_eq!(state.template.as_deref(), Some("Cabin"));
+        let places = &state.topology.places;
+        assert!(places[0].nested && places[0].passive);
+        assert!(!places[1].nested && !places[1].passive);
+        let tokens = &state.marking.places["Depot"].tokens;
+        let nets = tokens[0].nets.as_ref().expect("the bus holds a net");
+        assert_eq!(
+            nets[..],
+            [NetRef {
+                name: "cabin".into(),
+                nested_id: "3".into(),
+                path: "transit/Depot/#1/cabin".into(),
+                template: Some("Cabin".into()),
+                count: 2,
+            }]
+        );
+        assert_eq!(tokens[1].nets, None, "absent means none");
     }
 
     #[test]

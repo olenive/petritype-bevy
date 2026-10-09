@@ -14,6 +14,11 @@
 //! Step send `step`, Activate sends `start` and `stop`, Reset sends `reset`,
 //! and a selected token is fetched with `get_token` (DESIGN §5, §6).
 //!
+//! A token that holds nets is badged with how many tokens they hold, kept
+//! from the `nested` notifications, and [`RemoteNet::descend`] shows the
+//! first of its nets in place of the outer one until
+//! [`RemoteNet::ascend`] (DESIGN §3.5).
+//!
 //! The transports are in `transport` (a child process on pipes, and the
 //! scripted one) and, with the `http` feature, `http` (a net on a
 //! petritype-server worker, DESIGN §3.4).
@@ -37,6 +42,7 @@ use serde_json::{Value, json};
 #[cfg(feature = "http")]
 pub use http::HttpTransport;
 pub(crate) use mirror::Mirror;
+use mirror::Touch;
 pub use transport::{ChildTransport, ScriptedHandle, ScriptedTransport, Transport, TransportError};
 use wire::{Line, Notification};
 
@@ -97,6 +103,23 @@ pub enum TokenValue {
     Text(String),
 }
 
+/// The inner net a [`RemoteNet`] shows in place of the outer one, after
+/// [`descend`](RemoteNet::descend) (DESIGN §3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Address {
+    /// The inner net's nested id, which every request made while it is
+    /// shown names it by: it survives the moves of the token that holds
+    /// it, where the path does not (protocol §12.1).
+    pub nested_id: String,
+    /// Its path as last reported: the outer net's name, the place, `#` and
+    /// the holding token's id, and the net's name within the token
+    /// (`transit/Depot/#17/cabin`). It follows the token as it moves.
+    pub path: String,
+    /// The net's name within its token: `""` for a token that is a net.
+    pub name: String,
+}
+
 /// What a control request came to, for the systems that drive the net
 /// (`drive`): filled as answers and notifications arrive, drained by
 /// those systems.
@@ -125,10 +148,11 @@ pub(crate) enum Pending {
     Load,
     /// `get_state`.
     GetState,
-    /// `get_place_tokens` for one place.
-    GetPlaceTokens(PlaceId),
-    /// `get_token` for one token, in the generation it was asked in.
-    GetToken(TokenId, u64),
+    /// `get_place_tokens` for one place, in the scope it was asked in.
+    GetPlaceTokens(PlaceId, u64),
+    /// `get_token` for one token, in the generation and the scope it was
+    /// asked in.
+    GetToken(TokenId, u64, u64),
     /// `step`.
     Step,
     /// `start`.
@@ -202,6 +226,17 @@ pub struct RemoteNet {
     /// The tokens whose `get_token` failed in this generation, which are
     /// not asked again: the selection would otherwise ask every frame.
     unfetchable: HashSet<TokenId>,
+    /// The inner net shown in place of the outer one, if any.
+    address: Option<Address>,
+    /// The outer net's name, kept while an inner net is shown.
+    outer_name: Option<String>,
+    /// What the status line says about the last descend or ascend.
+    notice: Option<String>,
+    /// Moves with every descend and ascend: ids and answers from one net
+    /// mean nothing in the other.
+    scope: u64,
+    /// The scope of the state the mirror holds.
+    synced_scope: u64,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -215,6 +250,8 @@ impl fmt::Debug for RemoteNet {
             .field("marking_version", &self.mirror.marking_version)
             .field("sync", &self.sync)
             .field("revision", &self.revision)
+            .field("address", &self.address)
+            .field("notice", &self.notice)
             .finish_non_exhaustive()
     }
 }
@@ -255,6 +292,11 @@ impl RemoteNet {
             token_values: HashMap::new(),
             fetching: HashSet::new(),
             unfetchable: HashSet::new(),
+            address: None,
+            outer_name: None,
+            notice: None,
+            scope: 0,
+            synced_scope: 0,
         }
     }
 
@@ -334,9 +376,199 @@ impl RemoteNet {
         self.runtime_version.as_deref()
     }
 
-    /// The loaded net's name, once its state has arrived.
+    /// The name of the net shown, once its state has arrived: the loaded
+    /// net's, or while an inner net is shown, that net's name within its
+    /// token (`cabin`).
     pub fn net_name(&self) -> Option<&str> {
         self.mirror.net_name.as_deref()
+    }
+
+    /// The loaded net's name, whichever net is shown.
+    pub fn outer_net_name(&self) -> Option<&str> {
+        match &self.address {
+            Some(_) => self.outer_name.as_deref(),
+            None => self.mirror.net_name.as_deref(),
+        }
+    }
+
+    /// The inner net shown in place of the outer one, after
+    /// [`descend`](RemoteNet::descend), or `None` while the outer net is.
+    pub fn address(&self) -> Option<&Address> {
+        self.address.as_ref()
+    }
+
+    /// The template that built the inner net shown, when the runtime says.
+    pub fn template(&self) -> Option<&str> {
+        self.address.as_ref().and(self.mirror.template.as_deref())
+    }
+
+    /// Where the view is, for the status line, while an inner net is shown:
+    /// the outer net's name, then the inner net's path after it,
+    /// `transit > Depot/#17/cabin`. ASCII, since the bundled font has
+    /// nothing else.
+    pub fn breadcrumb(&self) -> Option<String> {
+        let address = self.address.as_ref()?;
+        let (first, rest) = address
+            .path
+            .split_once('/')
+            .unwrap_or((address.path.as_str(), ""));
+        let outer = self.outer_name.as_deref().unwrap_or(first);
+        let rest = if rest.is_empty() {
+            address.name.as_str()
+        } else {
+            rest
+        };
+        Some(format!("{outer} > {rest}"))
+    }
+
+    /// What the last [`descend`](RemoteNet::descend) or
+    /// [`ascend`](RemoteNet::ascend) came to, when there is something to
+    /// say: why a descend did nothing (`descend needs a direct runner`), or
+    /// why the view went back up by itself (`inner net gone: reset`). Kept
+    /// until the next descend or ascend.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Why [`descend`](RemoteNet::descend) into `token`, in `place` of the
+    /// net shown, would do nothing, or `None` if it would descend.
+    pub fn descend_blocker(&self, place: PlaceId, token: TokenId) -> Option<String> {
+        if !self.transport.addresses_inner_nets() {
+            return Some("descend needs a direct runner".to_string());
+        }
+        if self.address.is_some() {
+            return Some("descend goes one level down for now".to_string());
+        }
+        if !self.is_live() {
+            return Some("descend waits for the connection to be live".to_string());
+        }
+        match self.mirror.inner_nets(place, token).and_then(<[_]>::first) {
+            Some(net) if !net.nested_id.is_empty() => None,
+            Some(_) => Some("this token's net has no nested id".to_string()),
+            None if self.nets_unknown(place, token) => {
+                Some("this token's nets are not known yet".to_string())
+            }
+            None => Some("this token holds no nets".to_string()),
+        }
+    }
+
+    /// Whether `token` sits in a nested place of the net shown and its nets
+    /// have not been read yet.
+    fn nets_unknown(&self, place: PlaceId, token: TokenId) -> bool {
+        self.mirror.place(place).is_some_and(|p| p.nested)
+            && self.mirror.label(place, token).is_some()
+            && self.mirror.inner_nets(place, token).is_none()
+            && (self.mirror.landed_nested.contains(&token) || self.fetching.contains(&token))
+    }
+
+    /// Shows the first net `token` holds (DESIGN §3.5), in place of the
+    /// net shown, and returns whether it did.
+    ///
+    /// The view is rebuilt from that net's state, asked for now with
+    /// `get_state {nested_id}`, and kept from its `nested` notifications;
+    /// every read made while it is shown names it by its nested id, which
+    /// stays the same as the outer token moves. Driving stays with the
+    /// outer net: Step, Activate and Reset act on the whole net, as the
+    /// protocol has them (§12.3). [`ascend`](RemoteNet::ascend) goes back.
+    ///
+    /// It does nothing, and [`notice`](RemoteNet::notice) says why, when
+    /// the transport cannot name an inner net (`HttpTransport`), when an
+    /// inner net is already shown (one level for now), before the
+    /// connection is live, and for a token that holds no nets the mirror
+    /// knows of; [`descend_blocker`](RemoteNet::descend_blocker) asks
+    /// first.
+    pub fn descend(&mut self, place: PlaceId, token: TokenId) -> bool {
+        if let Some(reason) = self.descend_blocker(place, token) {
+            info!("not descending: {reason}");
+            self.notice = Some(reason);
+            self.revision += 1;
+            return false;
+        }
+        // The first: a token holding several is one choice a later version
+        // may offer.
+        let Some(net) = self
+            .mirror
+            .inner_nets(place, token)
+            .and_then(<[_]>::first)
+            .cloned()
+        else {
+            return false;
+        };
+        info!("descending into {} ({})", net.path, net.nested_id);
+        self.outer_name = self.mirror.net_name.clone();
+        self.address = Some(Address {
+            nested_id: net.nested_id,
+            path: net.path,
+            name: net.name,
+        });
+        self.notice = None;
+        self.rescope();
+        true
+    }
+
+    /// Shows the outer net again, after [`descend`](RemoteNet::descend),
+    /// and returns whether an inner net was shown. The view is rebuilt from
+    /// the outer net's state.
+    pub fn ascend(&mut self) -> bool {
+        if self.address.is_none() {
+            return false;
+        }
+        self.notice = None;
+        self.leave_inner();
+        true
+    }
+
+    /// Goes back up by itself, saying why: the inner net is gone.
+    fn ascend_because(&mut self, reason: String) {
+        if self.address.is_none() {
+            return;
+        }
+        info!("back to the outer net: {reason}");
+        self.notice = Some(reason);
+        self.leave_inner();
+    }
+
+    fn leave_inner(&mut self) {
+        self.address = None;
+        self.rescope();
+    }
+
+    /// The net shown has changed: forget what was asked of the other one,
+    /// and fetch the whole state of this one.
+    fn rescope(&mut self) {
+        self.scope += 1;
+        self.revision += 1;
+        self.token_values.clear();
+        self.fetching.clear();
+        self.unfetchable.clear();
+        self.paging.clear();
+        if self.is_closed() {
+            return;
+        }
+        self.set_phase(Phase::Syncing);
+        self.fetch_state();
+    }
+
+    /// `params` naming the net shown: with its nested id while an inner net
+    /// is shown.
+    fn addressed(&self, mut params: Value) -> Value {
+        if let (Some(address), Value::Object(map)) = (&self.address, &mut params) {
+            map.insert("nested_id".into(), Value::String(address.nested_id.clone()));
+        }
+        params
+    }
+
+    /// Whether the params of a read name the net shown: none names it, as
+    /// does the shown inner net's nested id or path.
+    fn names_shown(&self, params: &Value) -> bool {
+        let nested_id = params.get("nested_id").and_then(Value::as_str);
+        let path = params.get("path").and_then(Value::as_str);
+        match (&self.address, nested_id, path) {
+            (_, None, None) => true,
+            (Some(address), Some(id), None) => id == address.nested_id,
+            (Some(address), None, Some(path)) => path == address.path,
+            _ => false,
+        }
     }
 
     /// The generation the mirror holds: loads and resets in the net
@@ -396,8 +628,8 @@ impl RemoteNet {
         {
             return;
         }
-        let pending = Pending::GetToken(token, self.mirror.generation);
-        let params = json!({ "id": token.get().to_string() });
+        let pending = Pending::GetToken(token, self.mirror.generation, self.scope);
+        let params = self.addressed(json!({ "id": token.get().to_string() }));
         if self.send_quietly("get_token", params, pending).is_some() {
             self.fetching.insert(token);
         }
@@ -413,18 +645,38 @@ impl RemoteNet {
     /// other answer is logged at debug level, and an error at warning
     /// level.
     ///
+    /// While an inner net is shown ([`descend`](RemoteNet::descend)), a
+    /// `get_state`, `get_place_tokens` or `get_token` that names no net is
+    /// sent with the shown net's `nested_id`, and one that names another net
+    /// is answered as any other request is, never as the mirror's.
+    ///
     /// # Errors
     ///
     /// When the transport cannot send, which also closes the connection.
     pub fn request(&mut self, method: &str, params: Value) -> Result<String, TransportError> {
+        let reads_shown = matches!(method, "get_state" | "get_place_tokens" | "get_token")
+            && self.names_shown(&params);
+        let names_none = params.get("nested_id").is_none() && params.get("path").is_none();
+        let params = if reads_shown && names_none {
+            self.addressed(params)
+        } else {
+            params
+        };
         let pending = match method {
+            _ if !reads_shown
+                && matches!(method, "get_state" | "get_place_tokens" | "get_token") =>
+            {
+                Pending::Other(method.to_string())
+            }
             "get_state" => Pending::GetState,
             "get_place_tokens" => match params["place"].as_str().map(|p| self.mirror.place_id(p)) {
-                Some(Ok(place)) => Pending::GetPlaceTokens(place),
+                Some(Ok(place)) => Pending::GetPlaceTokens(place, self.scope),
                 _ => Pending::Other(method.to_string()),
             },
             "get_token" => match params["id"].as_str().map(str::parse::<u64>) {
-                Some(Ok(id)) => Pending::GetToken(TokenId::new(id), self.mirror.generation),
+                Some(Ok(id)) => {
+                    Pending::GetToken(TokenId::new(id), self.mirror.generation, self.scope)
+                }
                 _ => Pending::Other(method.to_string()),
             },
             "step" => Pending::Step,
@@ -435,7 +687,7 @@ impl RemoteNet {
         };
         let is_state = pending == Pending::GetState;
         let fetching = match pending {
-            Pending::GetToken(token, _) => Some(token),
+            Pending::GetToken(token, ..) => Some(token),
             _ => None,
         };
         let id = self.send(method, params, pending)?;
@@ -476,6 +728,12 @@ impl RemoteNet {
         std::mem::take(&mut self.mirror.events)
     }
 
+    /// The tokens whose badges changed with no event of their own, for the
+    /// view to redraw.
+    pub(crate) fn drain_touched(&mut self) -> Vec<TokenId> {
+        std::mem::take(&mut self.mirror.touched)
+    }
+
     /// Writes one request line and remembers what it was for. A failure
     /// closes the connection.
     fn send(
@@ -501,10 +759,11 @@ impl RemoteNet {
         self.send(method, params, pending).ok()
     }
 
-    /// Asks for the whole state; only the answer to the most recent ask
-    /// counts.
+    /// Asks for the whole state of the net shown; only the answer to the
+    /// most recent ask counts.
     fn fetch_state(&mut self) {
-        if let Some(id) = self.send_quietly("get_state", json!({}), Pending::GetState) {
+        let params = self.addressed(json!({}));
+        if let Some(id) = self.send_quietly("get_state", params, Pending::GetState) {
             self.awaiting_state = Some(id);
         }
     }
@@ -549,7 +808,7 @@ impl RemoteNet {
 
     /// One frame: start if this is the first, apply every line that has
     /// arrived, and keep the stderr.
-    fn pump(&mut self) {
+    pub(crate) fn pump(&mut self) {
         if !self.started && !self.is_closed() {
             self.started = true;
             if self.transport.skips_handshake() {
@@ -598,9 +857,9 @@ impl RemoteNet {
             (Pending::Load, Ok(result)) => self.on_loaded(result),
             (Pending::Load, Err(error)) => self.close(format!("load failed: {error}")),
             (Pending::GetState, outcome) => self.on_state(&id, outcome),
-            (Pending::GetPlaceTokens(place), outcome) => self.on_page(place, outcome),
-            (Pending::GetToken(token, generation), outcome) => {
-                self.on_token(token, generation, outcome);
+            (Pending::GetPlaceTokens(place, scope), outcome) => self.on_page(place, scope, outcome),
+            (Pending::GetToken(token, generation, scope), outcome) => {
+                self.on_token(token, generation, scope, outcome);
             }
             (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
                 Ok(step) => {
@@ -696,25 +955,43 @@ impl RemoteNet {
             return;
         }
         self.awaiting_state = None;
+        let inside = self.address.is_some();
         let result = match outcome {
             Ok(result) => result,
+            // The token holding it was consumed, or the net reloaded
+            // (protocol §12.6): back to the outer net.
+            Err(error) if inside && error.code == "unknown_net" => {
+                return self.ascend_because("inner net gone".to_string());
+            }
+            Err(error) if inside => {
+                return self.ascend_because(format!("could not read the inner net: {error}"));
+            }
             Err(error) => return self.close(format!("get_state failed: {error}")),
         };
         let state: wire::State = match wire::decode("get_state", result) {
             Ok(state) => state,
+            Err(error) if inside => return self.ascend_because(error),
             Err(error) => return self.close(error),
         };
         let mut mirror = match Mirror::from_state(state) {
             Ok(mirror) => mirror,
+            Err(error) if inside => return self.ascend_because(error),
             Err(error) => return self.close(error),
         };
+        if let (Some(address), Some(path)) = (self.address.as_mut(), mirror.path.as_ref()) {
+            address.path.clone_from(path);
+        }
         mirror.last_heartbeat = self.mirror.last_heartbeat.take();
         let same_generation = mirror.generation == self.mirror.generation;
-        self.sync = if same_generation && self.sync > 0 {
+        // A descend or an ascend shows another net, whose generation may
+        // be the same number (an inner net's is 1): the epoch moves on.
+        let same_net = self.synced_scope == self.scope;
+        self.sync = if (same_generation || !same_net) && self.sync > 0 {
             self.sync + 1
         } else {
             1
         };
+        self.synced_scope = self.scope;
         if !same_generation {
             // A token id is never reused within a generation, and may be in
             // the next one (protocol §2, §4).
@@ -730,20 +1007,25 @@ impl RemoteNet {
         self.set_phase(Phase::Live);
     }
 
-    /// `get_token` answered: keep the value, if it is for this generation.
+    /// `get_token` answered: keep the value, if it is for this generation
+    /// and the net shown, and the nets the token holds.
     fn on_token(
         &mut self,
         token: TokenId,
         generation: u64,
+        scope: u64,
         outcome: Result<Value, wire::ErrorBody>,
     ) {
-        if generation != self.mirror.generation {
-            debug!("discarded the value of token {token} from an earlier generation");
+        if generation != self.mirror.generation || scope != self.scope {
+            debug!("discarded the value of token {token} from an earlier generation or net");
             return;
         }
         self.fetching.remove(&token);
         let result = match outcome {
             Ok(result) => result,
+            Err(error) if self.address.is_some() && error.code == "unknown_net" => {
+                return self.ascend_because("inner net gone".to_string());
+            }
             Err(error) => {
                 warn!("get_token for {token} failed: {error}");
                 self.unfetchable.insert(token);
@@ -751,20 +1033,8 @@ impl RemoteNet {
                 return;
             }
         };
-        let value = match wire::decode::<wire::TokenValue>("get_token", result.clone()) {
-            Ok(wire::TokenValue {
-                kind,
-                value: Some(value),
-                ..
-            }) if kind == "json" => TokenValue::Json(value),
-            Ok(wire::TokenValue {
-                kind,
-                text: Some(text),
-                ..
-            }) if kind == "text" => TokenValue::Text(text),
-            // A kind this version does not know, or one missing its field:
-            // show what came.
-            Ok(_) => TokenValue::Text(result.to_string()),
+        let decoded = match wire::decode::<wire::TokenValue>("get_token", result.clone()) {
+            Ok(decoded) => decoded,
             Err(error) => {
                 warn!("{error}");
                 self.unfetchable.insert(token);
@@ -772,16 +1042,35 @@ impl RemoteNet {
                 return;
             }
         };
+        if self.mirror.tokens.contains_key(&token) {
+            // The answer lists the token in full, and is later than every
+            // `nested` read before it.
+            self.mirror.set_nets(token, decoded.nets);
+        }
+        let value = match (decoded.kind.as_str(), decoded.value, decoded.text) {
+            ("json", Some(value), _) => TokenValue::Json(value),
+            ("text", _, Some(text)) => TokenValue::Text(text),
+            // A kind this version does not know, or one missing its field:
+            // show what came.
+            _ => TokenValue::Text(result.to_string()),
+        };
         self.token_values.insert(token, value);
         self.revision += 1;
     }
 
     /// `get_place_tokens` answered: install the page, unless a whole state
     /// is on its way, which will cover it.
-    fn on_page(&mut self, place: PlaceId, outcome: Result<Value, wire::ErrorBody>) {
+    fn on_page(&mut self, place: PlaceId, scope: u64, outcome: Result<Value, wire::ErrorBody>) {
+        if scope != self.scope {
+            debug!("discarded a page of the net shown before");
+            return;
+        }
         self.paging.remove(&place);
         let result = match outcome {
             Ok(result) => result,
+            Err(error) if self.address.is_some() && error.code == "unknown_net" => {
+                return self.ascend_because("inner net gone".to_string());
+            }
             Err(error) => {
                 warn!("get_place_tokens failed: {error}");
                 return;
@@ -800,10 +1089,20 @@ impl RemoteNet {
 
     /// Handles a notification: the ones that move no version whenever
     /// they come, the state ones by the version rule.
+    ///
+    /// While an inner net is shown (DESIGN §3.5), the outer net's state
+    /// notifications and `fireable` are not its own and are ignored; a
+    /// `nested` of the shown net is applied as if it were top-level; and a
+    /// `reloaded` means every inner net is gone (protocol §12.6), so the
+    /// view goes back up.
     fn on_notification(&mut self, notification: Notification) {
         let running = notification.running();
         let was_running = self.mirror.running;
+        let inside = self.address.is_some();
         match notification {
+            Notification::Reloaded { reason, .. } if inside => {
+                self.ascend_because(format!("inner net gone: {reason}"));
+            }
             Notification::Reloaded {
                 generation, reason, ..
             } => {
@@ -813,6 +1112,8 @@ impl RemoteNet {
                 }
                 self.fetch_state();
             }
+            // The outer net's set, which the inner view does not show.
+            Notification::Fireable { .. } if inside => {}
             Notification::Fireable { transitions, .. } => self.mirror.set_fireable(&transitions),
             Notification::Idle { idle_since, .. } => {
                 debug!("the net process is idle since {idle_since:?}");
@@ -854,6 +1155,14 @@ impl RemoteNet {
                     _ => {}
                 }
             }
+            Notification::Nested {
+                path,
+                nested_id,
+                event,
+                ..
+            } => self.on_nested(path, &nested_id, *event),
+            // The outer net's own change: not the net shown.
+            _ if inside => {}
             state => self.on_state_notification(state),
         }
         if let Some(running) = running {
@@ -864,9 +1173,72 @@ impl RemoteNet {
         }
     }
 
+    /// A `nested` notification (protocol §12.4). One about the inner net
+    /// shown is unwrapped and applied as if it were top-level, its version
+    /// the inner net's; one about a net a token of the shown net holds
+    /// keeps that token's count; any other is ignored (DESIGN §3.5).
+    fn on_nested(&mut self, path: String, nested_id: &str, event: Notification) {
+        if let Some(address) = self.address.as_mut()
+            && address.nested_id == nested_id
+        {
+            if !path.is_empty() && address.path != path {
+                address.path = path;
+                self.revision += 1;
+            }
+            return self.on_inner_event(event);
+        }
+        // A whole state on its way will say it.
+        if self.phase != Phase::Live || self.awaiting_state.is_some() {
+            return;
+        }
+        match self.mirror.apply_nested(nested_id, &event) {
+            Touch::Nobody => {}
+            Touch::Held(token) => {
+                // Its value, if fetched, no longer is.
+                self.token_values.remove(&token);
+                self.revision += 1;
+            }
+            Touch::Lost(token) => {
+                self.token_values.remove(&token);
+                self.unfetchable.remove(&token);
+                self.revision += 1;
+                self.fetch_token(token);
+            }
+        }
+    }
+
+    /// An event of the inner net shown, unwrapped: applied as the outer
+    /// net's own are when it is shown.
+    fn on_inner_event(&mut self, event: Notification) {
+        match event {
+            // Until the state of this net arrives, the mirror is another's.
+            Notification::Fireable { transitions, .. } => {
+                if self.synced_scope == self.scope {
+                    self.mirror.set_fireable(&transitions);
+                }
+            }
+            // Replaced wholesale: its state is read again.
+            Notification::Reloaded { .. } => {
+                if self.phase == Phase::Live {
+                    self.set_phase(Phase::Syncing);
+                }
+                self.fetch_state();
+            }
+            // Nothing a net process sends inside a `nested`.
+            Notification::Nested { .. }
+            | Notification::Idle { .. }
+            | Notification::ExecutionStopped { .. }
+            | Notification::Heartbeat { .. }
+            | Notification::LoadProgress { .. }
+            | Notification::StreamGap { .. } => {}
+            state => self.on_state_notification(state),
+        }
+    }
+
     /// A state notification: applied at the next version while live and no
     /// whole state is on its way (DESIGN §4.1); unknown tokens page their
-    /// places (§4.3); any other gap fetches the whole state (§4.2).
+    /// places (§4.3); any other gap fetches the whole state (§4.2). A token
+    /// it put into a nested place is read with `get_token`, for its nets.
     fn on_state_notification(&mut self, notification: Notification) {
         if self.phase != Phase::Live || self.awaiting_state.is_some() {
             return;
@@ -882,7 +1254,15 @@ impl RemoteNet {
                 debug!("fetching the whole state again: {gap}");
                 self.set_phase(Phase::Syncing);
                 self.fetch_state();
+                return;
             }
+        }
+        for token in std::mem::take(&mut self.mirror.landed_nested) {
+            // A read of an earlier listing may be in the air; this one is
+            // later.
+            self.token_values.remove(&token);
+            self.unfetchable.remove(&token);
+            self.fetch_token(token);
         }
     }
 
@@ -894,9 +1274,10 @@ impl RemoteNet {
         let Some(name) = self.mirror.place(place).map(|p| p.name.clone()) else {
             return;
         };
-        let params = json!({ "place": name, "offset": 0, "limit": PAGE });
+        let params = self.addressed(json!({ "place": name, "offset": 0, "limit": PAGE }));
+        let pending = Pending::GetPlaceTokens(place, self.scope);
         if self
-            .send_quietly("get_place_tokens", params, Pending::GetPlaceTokens(place))
+            .send_quietly("get_place_tokens", params, pending)
             .is_some()
         {
             self.paging.insert(place);
@@ -908,4 +1289,93 @@ impl RemoteNet {
 /// the first of the mirror's systems, in `Startup` and every frame.
 pub(crate) fn pump(mut remote: ResMut<RemoteNet>) {
     remote.pump();
+}
+
+/// What the crate's own tests share about a remote net: a scripted net
+/// process taken live by hand, without an app, on a small transit net whose
+/// bus holds a cabin.
+#[cfg(test)]
+pub(crate) mod testing {
+    use serde_json::{Value, json};
+
+    use super::{RemoteNet, ScriptedHandle, ScriptedTransport};
+
+    /// The cabin's nested id.
+    pub(crate) const CABIN: &str = "7";
+
+    /// Answers the last request sent with `result`.
+    pub(crate) fn answer(handle: &ScriptedHandle, result: Value) {
+        let (id, _, _) = handle.sent_requests().pop().expect("a request was sent");
+        handle.take_sent();
+        handle.push(json!({ "id": id, "result": result }).to_string());
+    }
+
+    /// The outer net: the bus (token 1) in `Depot` holding `aboard`
+    /// passengers, and `Platform@Depot` with one passenger (token 2).
+    pub(crate) fn city(aboard: usize) -> Value {
+        json!({
+            "protocol_version": 1, "runtime": "rust", "net": "transit", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true},
+                    {"name": "Platform@Depot", "type_name": "String", "serializable": true},
+                ],
+                "transitions": [{"name": "Board Depot"}],
+                "edges": [
+                    {"place": "Platform@Depot", "transition": "Board Depot", "direction": "in", "kind": "take"},
+                    {"place": "Depot", "transition": "Board Depot", "direction": "in", "kind": "mutate"},
+                ],
+            },
+            "transitions": {"Board Depot": {"enabled": true, "fireable": true, "in_flight": false}},
+            "marking": {"places": {
+                "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Vehicle { name: \"Bus 1\" }",
+                    "nets": [{"name": "cabin", "nested_id": CABIN, "path": "transit/Depot/#1/cabin",
+                              "template": "Cabin", "count": aboard}]}]},
+                "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"Dan\""}]},
+            }},
+        })
+    }
+
+    /// The cabin, with `door` tokens at its door.
+    pub(crate) fn cabin(door: usize) -> Value {
+        let tokens: Vec<Value> = (1..=door)
+            .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
+            .collect();
+        json!({
+            "protocol_version": 1, "runtime": "rust", "net": "cabin", "generation": 1,
+            "marking_version": 5, "running": false,
+            "path": "transit/Depot/#1/cabin", "nested_id": CABIN, "template": "Cabin",
+            "topology": {
+                "places": [{"name": "Door"}, {"name": "Seats"}],
+                "transitions": [{"name": "Sit"}],
+                "edges": [
+                    {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
+                    {"place": "Seats", "transition": "Sit", "direction": "out"},
+                ],
+            },
+            "marking": {"places": {"Door": {"count": door, "tokens": tokens}}},
+        })
+    }
+
+    /// A remote net live on [`city`], and the handle playing its process.
+    pub(crate) fn live_city(aboard: usize) -> (RemoteNet, ScriptedHandle) {
+        let (transport, handle) = ScriptedTransport::new();
+        let mut remote = RemoteNet::connect(transport, None, json!({}));
+        remote.pump();
+        answer(
+            &handle,
+            json!({"protocol_version": 1, "runtime": "rust", "nets": [{"name": "transit"}]}),
+        );
+        remote.pump();
+        answer(
+            &handle,
+            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        );
+        remote.pump();
+        answer(&handle, city(aboard));
+        remote.pump();
+        assert!(remote.is_live(), "{:?}", remote.phase());
+        (remote, handle)
+    }
 }

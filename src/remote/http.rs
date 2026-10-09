@@ -108,7 +108,9 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 ///
 /// There is no `describe` or `load` over HTTP: the net is loaded on the
 /// server's page, and [`skips_handshake`](Transport::skips_handshake) is
-/// true. [`RemoteNet::connect_http`](crate::RemoteNet::connect_http) makes
+/// true. Nor can a request name an inner net yet, since the server relays
+/// no `nested_id`: [`addresses_inner_nets`](Transport::addresses_inner_nets)
+/// is false, and a token's badge is shown but descending into it is not. [`RemoteNet::connect_http`](crate::RemoteNet::connect_http) makes
 /// one and connects to it:
 ///
 /// ```no_run
@@ -437,6 +439,13 @@ impl Transport for HttpTransport {
 
     fn skips_handshake(&self) -> bool {
         true
+    }
+
+    /// The server relays no `nested_id` yet, so an inner net cannot be
+    /// read through it: [`RemoteNet::descend`](crate::RemoteNet::descend)
+    /// says so and stays where it is.
+    fn addresses_inner_nets(&self) -> bool {
+        false
     }
 }
 

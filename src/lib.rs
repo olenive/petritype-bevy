@@ -68,6 +68,13 @@
 //!   loaded on a petritype-server worker over `HttpTransport`: requests
 //!   become the server's HTTP routes, notifications arrive as server-sent
 //!   events, and there is no `describe` or `load`.
+//! - A token that holds nets of its own is drawn with a badge counting the
+//!   tokens inside ([`NetView::inner_count`], [`NetView::inner_nets`],
+//!   [`InnerNet`], [`TokenView::inner_count`]), from either source.
+//!   [`RemoteNet::descend`] shows a token's inner net in place of the
+//!   whole net, named by its nested id so that it stays attached as the
+//!   token moves, and [`RemoteNet::ascend`] goes back; [`Address`] says
+//!   where the view is.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -99,7 +106,9 @@
 //!
 //! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
-//! the inspector, and `Escape` clears the selection.
+//! the inspector, and `Escape` clears the selection. For a remote net,
+//! `Enter` shows the selected token's inner net and `Backspace` goes back
+//! up, read-only or not.
 //!
 //! # Read-only
 //!
@@ -147,12 +156,12 @@ pub use layout::{
     Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, TOKEN_CAPACITY,
 };
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
-pub use reader::{Epoch, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
+pub use reader::{Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{
-    ChildTransport, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
-    TransportError,
+    Address, ChildTransport, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue,
+    Transport, TransportError,
 };
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};

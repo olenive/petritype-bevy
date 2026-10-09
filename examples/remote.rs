@@ -22,7 +22,13 @@
 //! ```text
 //! cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
 //! cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
+//! cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
 //! ```
+//!
+//! The last is a city whose vehicles carry cabins, nets of their own: a
+//! token that holds nets is badged with the number of tokens inside, and
+//! with one selected, `Enter` (or the Descend button) shows its cabin in
+//! place of the city and `Backspace` (or Up) goes back.
 //!
 //! The view is empty for the moment it takes the process to load the net;
 //! the status line says how far it has got. Then the controls ask the
@@ -83,6 +89,13 @@ Under the Rust runner's example binary, built first with
 then:
   cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
+  cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
+
+Keys: Right steps, Space toggles Repeat Step, R resets, T switches the theme,
+F frames the net, I shows the inspector, Escape clears the selection. A token
+that holds nets (transit's vehicles) is badged with the tokens inside: select
+it and press Enter to show its inner net, Backspace to go back up (not over
+--server, which cannot reach an inner net yet).
 
 A net on a server:
   PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID";

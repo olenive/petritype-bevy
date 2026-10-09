@@ -10,6 +10,12 @@
 //! the keys for them (`Space`, `Right`, `R`) do nothing. Theme, Fit, the
 //! inspector button and the status line stay. [`sync_firing_controls`]
 //! spawns or removes the four buttons when the mode changes at run time.
+//!
+//! For a remote net, `Enter` (and a Descend button, there only while a
+//! token that holds nets is selected) shows the selected token's inner net,
+//! and `Backspace` (and an Up button, there only while an inner net is
+//! shown) goes back up (DESIGN §3.5). They drive nothing, so they work in a
+//! read-only view too.
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -18,6 +24,7 @@ use crate::camera::{UiPointer, ViewCamera};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::reader::{NetReader, NetView};
+use crate::remote::RemoteNet;
 use crate::render::ViewCameraFilter;
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
 use crate::run::{RunMode, Stepper, ViewMode};
@@ -51,6 +58,10 @@ enum ControlButton {
     Fit,
     /// Shows or hides the inspector panel.
     Inspector,
+    /// Shows the selected token's inner net: [`RemoteNet::descend`].
+    Descend,
+    /// Goes back up to the outer net: [`RemoteNet::ascend`].
+    Up,
 }
 
 /// The bar itself.
@@ -61,6 +72,11 @@ struct ControlBar;
 /// read-only view does not have.
 #[derive(Component, Debug)]
 struct FiringControl;
+
+/// A button that comes and goes with what is shown: Descend while a token
+/// that holds nets is selected, Up while an inner net is shown.
+#[derive(Component, Debug)]
+struct NestControl;
 
 /// The status line in the bar.
 #[derive(Component, Debug)]
@@ -86,6 +102,9 @@ pub(crate) fn build(app: &mut App) {
             sync_firing_controls
                 .run_if(resource_changed::<ViewMode>)
                 .before(press_buttons),
+            sync_nest_controls
+                .after(MirrorSystems::Refresh)
+                .before(style_buttons),
             (press_buttons, keyboard)
                 .after(MirrorSystems::Build)
                 .before(MirrorSystems::Step),
@@ -248,6 +267,77 @@ fn sync_firing_controls(
     }
 }
 
+/// Spawns or removes Descend and Up to match what is shown: Descend while a
+/// token that holds nets is selected in a remote net, Up while a remote net
+/// shows an inner net. They go just before the status line.
+fn sync_nest_controls(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    net: NetReader,
+    selection: Res<Selection>,
+    bar: Query<(Entity, &Children), With<ControlBar>>,
+    status: Query<(), With<StatusText>>,
+    shown: Query<(Entity, &ControlButton), With<NestControl>>,
+) {
+    let Ok((bar, children)) = bar.single() else {
+        return;
+    };
+    let net = net.view();
+    let Some(remote) = net.remote() else {
+        return;
+    };
+    let descend = match *selection {
+        Selection::Token { place, token } => net.inner_count(place, token).is_some(),
+        _ => false,
+    };
+    let up = remote.address().is_some();
+    let wanted: Vec<(ControlButton, &str)> = [
+        (descend, ControlButton::Descend, "Descend"),
+        (up, ControlButton::Up, "Up"),
+    ]
+    .into_iter()
+    .filter(|(on, _, _)| *on)
+    .map(|(_, kind, text)| (kind, text))
+    .collect();
+    let have: Vec<ControlButton> = shown.iter().map(|(_, kind)| *kind).collect();
+    if have.len() == wanted.len() && wanted.iter().all(|(kind, _)| have.contains(kind)) {
+        return;
+    }
+    for (entity, _) in &shown {
+        commands.entity(entity).despawn();
+    }
+    let palette = theme.palette();
+    let buttons: Vec<Entity> = wanted
+        .iter()
+        .map(|&(kind, text)| {
+            commands
+                .spawn((button_bundle(kind, &palette), NestControl))
+                .with_children(|b| {
+                    b.spawn(label_bundle(text, &palette));
+                })
+                .id()
+        })
+        .collect();
+    let at = children
+        .iter()
+        .position(|child| status.contains(child))
+        .unwrap_or(children.len());
+    // The ones being despawned are still children until the commands run.
+    let before = children[..at]
+        .iter()
+        .filter(|child| shown.contains(**child))
+        .count();
+    commands.entity(bar).insert_children(at - before, &buttons);
+}
+
+/// Shows the selected token's inner net, or says on the status line why
+/// not; a net in process has none to show.
+fn descend_selected(selection: Selection, remote: Option<&mut RemoteNet>) {
+    if let (Selection::Token { place, token }, Some(remote)) = (selection, remote) {
+        remote.descend(place, token);
+    }
+}
+
 /// Switches `mode` to `target`, or back to idle if it is already there.
 fn toggle(mode: &mut RunMode, target: RunMode) {
     *mode = if *mode == target {
@@ -268,6 +358,8 @@ fn press_buttons(
     mut inspector: ResMut<Inspector>,
     mut reset: MessageWriter<ResetNet>,
     view_mode: Res<ViewMode>,
+    selection: Res<Selection>,
+    mut remote: Option<ResMut<RemoteNet>>,
 ) {
     for (interaction, button) in &buttons {
         if *interaction != Interaction::Pressed {
@@ -300,6 +392,12 @@ fn press_buttons(
             ControlButton::Theme => *theme = theme.toggled(),
             ControlButton::Fit => view.fit(),
             ControlButton::Inspector => inspector.open = !inspector.open,
+            ControlButton::Descend => descend_selected(*selection, remote.as_deref_mut()),
+            ControlButton::Up => {
+                if let Some(remote) = remote.as_deref_mut() {
+                    remote.ascend();
+                }
+            }
         }
     }
 }
@@ -307,7 +405,9 @@ fn press_buttons(
 /// `Space` toggles Repeat Step, `Right` takes one animated step while idle,
 /// `R` resets, `T` toggles the theme, `I` shows or hides the inspector and
 /// `Escape` clears the selection. (`F`, which frames the net, is read by the
-/// camera.) Under [`ViewMode::ReadOnly`] the first three are not read.
+/// camera.) Under [`ViewMode::ReadOnly`] the first three are not read. For
+/// a remote net, `Enter` shows the selected token's inner net and
+/// `Backspace` goes back up, read-only or not.
 #[allow(clippy::too_many_arguments)]
 fn keyboard(
     keys: Res<ButtonInput<KeyCode>>,
@@ -318,7 +418,16 @@ fn keyboard(
     mut selection: ResMut<Selection>,
     mut reset: MessageWriter<ResetNet>,
     view_mode: Res<ViewMode>,
+    mut remote: Option<ResMut<RemoteNet>>,
 ) {
+    if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
+        descend_selected(*selection, remote.as_deref_mut());
+    }
+    if keys.just_pressed(KeyCode::Backspace)
+        && let Some(remote) = remote.as_deref_mut()
+    {
+        remote.ascend();
+    }
     if !view_mode.is_read_only() {
         if keys.just_pressed(KeyCode::Space) {
             toggle(&mut mode, RunMode::RepeatStep);
@@ -366,7 +475,10 @@ fn style_buttons(
             // Lit while the camera follows the net by itself.
             ControlButton::Fit => view.auto_fit,
             ControlButton::Inspector => inspector.open,
-            ControlButton::Reset | ControlButton::Theme => false,
+            ControlButton::Reset
+            | ControlButton::Theme
+            | ControlButton::Descend
+            | ControlButton::Up => false,
         };
         let colour = match interaction {
             // Greyed out, and pressing it does nothing.
@@ -395,7 +507,10 @@ fn style_buttons(
 
 /// `fired: N   state: M   mode: ...   in flight: k   F: fit`, or for a
 /// remote net that is not live, its connection's phase in place of the
-/// counts: `loading   mode: idle   F: fit`.
+/// counts: `loading   mode: idle   F: fit`. While a remote net shows an
+/// inner net, the breadcrumb comes first and `Backspace: up` before
+/// `F: fit` (`transit > Depot/#17/cabin   fired: ...`); the remote net's
+/// [`notice`](RemoteNet::notice), if any, comes next.
 fn update_status(
     net: NetReader,
     mode: Res<RunMode>,
@@ -417,16 +532,36 @@ fn status_line(net: &NetView, mode: RunMode, view_mode: ViewMode) -> String {
         ViewMode::Interactive => mode.label(),
         ViewMode::ReadOnly => "read-only",
     };
-    match net.remote().filter(|remote| !remote.is_live()) {
-        Some(remote) => format!("{}   mode: {}   F: fit", remote.phase().label(), mode),
-        None => format!(
-            "fired: {}   state: {}   mode: {}   in flight: {}   F: fit",
+    let remote = net.remote();
+    let mut line = String::new();
+    if let Some(crumb) = remote.and_then(RemoteNet::breadcrumb) {
+        line.push_str(&crumb);
+        line.push_str("   ");
+    }
+    if let Some(notice) = remote.and_then(RemoteNet::notice) {
+        line.push_str(notice);
+        line.push_str("   ");
+    }
+    let up = if remote.is_some_and(|remote| remote.address().is_some()) {
+        "Backspace: up   "
+    } else {
+        ""
+    };
+    match remote.filter(|remote| !remote.is_live()) {
+        Some(remote) => line.push_str(&format!(
+            "{}   mode: {}   {up}F: fit",
+            remote.phase().label(),
+            mode
+        )),
+        None => line.push_str(&format!(
+            "fired: {}   state: {}   mode: {}   in flight: {}   {up}F: fit",
             net.fired_count(),
             net.version(),
             mode,
             net.in_flight_count(),
-        ),
+        )),
     }
+    line
 }
 
 /// Shows what is under the pointer: a token's full label, a transition's
@@ -514,10 +649,19 @@ fn describe(
 ) -> Option<String> {
     match picked {
         Selection::None => None,
-        Selection::Token { token, .. } => tokens
-            .iter()
-            .find(|(view, _)| view.id == token)
-            .map(|(view, _)| truncate(&view.label, TOOLTIP_CHARS)),
+        Selection::Token { place, token } => {
+            tokens
+                .iter()
+                .find(|(view, _)| view.id == token)
+                .map(|(view, _)| {
+                    let mut text = truncate(&view.label, TOOLTIP_CHARS);
+                    for inner in net.inner_nets(place, token).into_iter().flatten() {
+                        text.push('\n');
+                        text.push_str(&holds(&inner.name, inner.count));
+                    }
+                    text
+                })
+        }
         Selection::Transition(id) => {
             let name = net.transition(id).map(|info| info.name).unwrap_or_default();
             Some(format!("{name}\n{}", state_label(state_of(id))))
@@ -528,6 +672,17 @@ fn describe(
             let noun = if count == 1 { "token" } else { "tokens" };
             Some(format!("{name}\n{count} {noun}"))
         }
+    }
+}
+
+/// `holds cabin (3 tokens)`: one net a token holds, as the tooltip and the
+/// inspector say it. A token that is a net holds one with no name.
+pub(crate) fn holds(name: &str, count: usize) -> String {
+    let noun = if count == 1 { "token" } else { "tokens" };
+    if name.is_empty() {
+        format!("holds a net ({count} {noun})")
+    } else {
+        format!("holds {name} ({count} {noun})")
     }
 }
 
@@ -558,8 +713,9 @@ pub(crate) fn truncate(label: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::{RemoteNet, ScriptedTransport};
+    use crate::remote::ScriptedTransport;
     use crate::reset::reset_blocker;
+    use serde_json::Value;
 
     #[test]
     fn a_remote_net_that_is_not_live_shows_its_phase_and_reset_waits() {
@@ -578,6 +734,168 @@ mod tests {
             reset_blocker(false, &view),
             Some("Reset waits for the connection to the net process to be live.")
         );
+    }
+
+    #[test]
+    fn the_status_line_says_where_an_inner_view_is_and_why_a_descend_did_nothing() {
+        use crate::remote::testing::{answer, cabin, live_city};
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = live_city(3);
+        let (depot, bus) = (PlaceId::new(0), TokenId::new(1));
+        assert!(remote.descend(depot, bus));
+        assert_eq!(
+            status_line(
+                &NetView::of_remote(&remote),
+                RunMode::Idle,
+                ViewMode::ReadOnly
+            ),
+            "transit > Depot/#1/cabin   syncing   mode: read-only   Backspace: up   F: fit"
+        );
+        answer(&handle, cabin(3));
+        remote.pump();
+        assert_eq!(
+            status_line(
+                &NetView::of_remote(&remote),
+                RunMode::Idle,
+                ViewMode::Interactive
+            ),
+            "transit > Depot/#1/cabin   fired: 0   state: 5   mode: idle   in flight: 0   \
+             Backspace: up   F: fit"
+        );
+        assert!(!remote.descend(depot, bus), "one level only");
+        assert!(
+            status_line(
+                &NetView::of_remote(&remote),
+                RunMode::Idle,
+                ViewMode::Interactive
+            )
+            .starts_with(
+                "transit > Depot/#1/cabin   descend goes one level down for now   fired: 0"
+            )
+        );
+        assert!(remote.ascend());
+        answer(&handle, crate::remote::testing::city(3));
+        remote.pump();
+        assert_eq!(
+            status_line(
+                &NetView::of_remote(&remote),
+                RunMode::Idle,
+                ViewMode::Interactive
+            ),
+            "fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
+        );
+    }
+
+    #[test]
+    fn the_tooltip_says_what_a_token_holds() {
+        assert_eq!(holds("cabin", 3), "holds cabin (3 tokens)");
+        assert_eq!(holds("", 1), "holds a net (1 token)");
+    }
+
+    /// The bar, the keyboard and the mirror, headless, on a remote net live
+    /// on the small transit net.
+    fn remote_bar_app(view_mode: ViewMode) -> (App, crate::remote::ScriptedHandle) {
+        use crate::mirror::MirrorPlugin;
+        use crate::remote::testing::live_city;
+        let (remote, handle) = live_city(3);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote)
+            .insert_resource(view_mode)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Theme>()
+            .init_resource::<Inspector>()
+            .init_resource::<ViewCamera>()
+            .init_resource::<UiPointer>();
+        build(&mut app);
+        app.update();
+        app.update();
+        (app, handle)
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(key);
+        keys.clear();
+    }
+
+    /// The last request of `method` the app sent: `(id, params)`.
+    fn sent(handle: &crate::remote::ScriptedHandle, method: &str) -> Option<(String, Value)> {
+        handle
+            .sent_requests()
+            .into_iter()
+            .rev()
+            .find(|(_, m, _)| m == method)
+            .map(|(id, _, params)| (id, params))
+    }
+
+    #[test]
+    fn enter_descends_and_backspace_ascends_with_their_buttons_even_read_only() {
+        use crate::remote::testing::{CABIN, cabin, city};
+        use petritype::{PlaceId, TokenId};
+        let (mut app, handle) = remote_bar_app(ViewMode::ReadOnly);
+        assert_eq!(
+            buttons(&mut app).len(),
+            3,
+            "nothing selected, nothing to descend"
+        );
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: PlaceId::new(0),
+            token: TokenId::new(1),
+        };
+        app.update();
+        app.update();
+        assert_eq!(
+            buttons(&mut app),
+            [
+                ControlButton::Theme,
+                ControlButton::Fit,
+                ControlButton::Inspector,
+                ControlButton::Descend
+            ]
+        );
+
+        press(&mut app, KeyCode::Enter);
+        let remote = app.world().resource::<RemoteNet>();
+        assert_eq!(remote.address().map(|a| a.nested_id.as_str()), Some(CABIN));
+        let (id, params) = sent(&handle, "get_state").expect("the inner state is asked for");
+        assert_eq!(params, serde_json::json!({ "nested_id": CABIN }));
+        handle.push(serde_json::json!({ "id": id, "result": cabin(2) }).to_string());
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<RemoteNet>().net_name(),
+            Some("cabin")
+        );
+        assert_eq!(
+            buttons(&mut app),
+            [
+                ControlButton::Theme,
+                ControlButton::Fit,
+                ControlButton::Inspector,
+                ControlButton::Up
+            ],
+            "the selection went with the outer net; Up came"
+        );
+
+        handle.take_sent();
+        press(&mut app, KeyCode::Backspace);
+        assert!(app.world().resource::<RemoteNet>().address().is_none());
+        let (id, params) = sent(&handle, "get_state").expect("the outer state is asked for");
+        assert_eq!(params, serde_json::json!({}));
+        handle.push(serde_json::json!({ "id": id, "result": city(2) }).to_string());
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<RemoteNet>().net_name(),
+            Some("transit")
+        );
+        assert_eq!(buttons(&mut app).len(), 3);
     }
 
     /// `A -> Go -> B`, with one token in `A`: one firing, by hand or by key.

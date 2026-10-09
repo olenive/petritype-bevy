@@ -11,7 +11,9 @@
 //! `uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution`.
 //! One test runs only under the Python runner, on the `slow-body` net:
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module after
-//! `--module` swapped for `tests.protocol_nets.slow_body`.
+//! `--module` swapped for `tests.protocol_nets.slow_body`. One runs only
+//! under the Rust runner, on the conformance net `transit` its example
+//! binary carries: a bus's badge, and descending into its cabin and back.
 //! The tests at the end need no runner.
 
 mod common;
@@ -145,6 +147,17 @@ for_each_runner!(
     reset_starts_again,
     single_steps,
 );
+
+/// Rust only, on `transit`, which the Rust runner's example binary carries
+/// (DESIGN §3.5).
+#[test]
+fn rust_descends_into_a_cabin_and_back() {
+    run(
+        rust_runner(),
+        "descends_into_a_cabin_and_back",
+        descends_into_a_cabin_and_back,
+    );
+}
 
 /// Python only: the Rust runner has no `slow-body` net, and its side of
 /// the comparison is in `tests/remote_drive.rs`.
@@ -444,6 +457,150 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
     });
     assert_eq!(in_and_out(&mut app), (1, 1));
     assert_eq!(read(&mut app, |view| view.fired_count()), 1);
+}
+
+/// A place of the net shown, by name.
+#[track_caller]
+fn place_named(app: &mut App, name: &'static str) -> PlaceId {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| {
+            net.view()
+                .places()
+                .into_iter()
+                .find(|place| place.name == name)
+                .map(|place| place.id)
+        })
+        .expect("the reader runs")
+        .unwrap_or_else(|| panic!("no place {name}"))
+}
+
+/// How many tokens a place of the net shown holds.
+fn count_in(app: &mut App, place: PlaceId) -> usize {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().count(place))
+        .expect("the reader runs")
+}
+
+/// The tokens a place of the net shown lists.
+fn listed(app: &mut App, place: PlaceId) -> Vec<TokenId> {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().tokens(place))
+        .expect("the reader runs")
+}
+
+/// What a token's badge counts, as the reader answers it.
+fn inner_count(app: &mut App, place: PlaceId, token: TokenId) -> Option<usize> {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().inner_count(place, token))
+        .expect("the reader runs")
+}
+
+/// One step, until the stepper is ready again and `done` holds.
+#[track_caller]
+fn step_until(app: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
+    app.world_mut().resource_mut::<Stepper>().request_step();
+    wait_for(app, what, |app| {
+        step_phase(app) == StepPhase::Ready && done(app)
+    });
+}
+
+/// Transcript 05's opening over `transit`, then the viewer's part: the
+/// holds disabled, three boardings counted on the bus's badge, a descent
+/// into its cabin by the nested id the mirror holds, a step that fires
+/// `Sit` inside (a token from `Door` to `Seats`), the way back up, and one
+/// more step inside that leaves the badge at three.
+fn descends_into_a_cabin_and_back(runner: &Runner) {
+    const HOLDS: [&str; 9] = [
+        "Alight Depot",
+        "Alight Central",
+        "Alight Harbour",
+        "Alight Airport",
+        "Depart Depot",
+        "Depart Central",
+        "Depart Harbour",
+        "Depart Airport",
+        "Arrive",
+    ];
+    let mut app = spawn_net(runner, "transit", json!({}));
+    wait_live(&mut app);
+    for transition in HOLDS {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request("disable", json!({ "transition": transition }))
+            .expect("the request is sent");
+    }
+    wait_for(&mut app, "the holds", |app| {
+        read(app, |view| {
+            view.transitions().iter().filter(|t| !t.enabled).count()
+        }) == HOLDS.len()
+    });
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    assert_eq!(inner_count(&mut app, depot, bus), Some(0), "an empty cabin");
+    for aboard in 1..=3 {
+        step_until(&mut app, "a boarding", move |app| {
+            inner_count(app, depot, bus) == Some(aboard)
+        });
+    }
+    let shown = token_view(&mut app, bus).expect("the bus has an entity");
+    assert_eq!(shown.inner_count, Some(3), "the badge says three aboard");
+
+    let nested_id = read(&mut app, |view| {
+        let depot = view
+            .places()
+            .into_iter()
+            .find(|place| place.name == "Depot")
+            .expect("a depot");
+        let bus = view.tokens(depot.id)[0];
+        view.inner_nets(depot.id, bus)
+            .expect("the bus holds its cabin")[0]
+            .nested_id
+            .clone()
+    });
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(depot, bus)
+    );
+    wait_for(&mut app, "the cabin", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("cabin")
+    });
+    assert_eq!(
+        remote(&app).address().map(|a| a.nested_id.clone()),
+        Some(nested_id)
+    );
+    assert_eq!(remote(&app).template(), Some("Cabin"));
+    let door = place_named(&mut app, "Door");
+    let seats = place_named(&mut app, "Seats");
+    assert_eq!(
+        (count_in(&mut app, door), count_in(&mut app, seats)),
+        (3, 0)
+    );
+    let first = listed(&mut app, door)[0];
+    step_until(&mut app, "Sit inside the cabin", move |app| {
+        count_in(app, seats) == 1
+    });
+    assert_eq!(count_in(&mut app, door), 2);
+    assert!(
+        !listed(&mut app, door).contains(&first),
+        "the oldest at the door sat down"
+    );
+    assert_eq!(listed(&mut app, seats).len(), 1);
+    assert_mirror_exact(&mut app);
+
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    wait_for(&mut app, "the city", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("transit")
+    });
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    // Inside the cabin again, unseen: the count stays.
+    step_until(&mut app, "the second sit", |_| true);
+    assert_eq!(inner_count(&mut app, depot, bus), Some(3));
+    assert_eq!(
+        token_view(&mut app, bus).and_then(|view| view.inner_count),
+        Some(3)
+    );
 }
 
 // ----- no runner needed ----------------------------------------------------------------

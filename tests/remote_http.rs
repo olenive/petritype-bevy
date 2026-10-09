@@ -149,6 +149,10 @@ impl<T: Transport> Transport for Recording<T> {
     fn skips_handshake(&self) -> bool {
         self.inner.skips_handshake()
     }
+
+    fn addresses_inner_nets(&self) -> bool {
+        self.inner.addresses_inner_nets()
+    }
 }
 
 // ----- the app ---------------------------------------------------------------------
@@ -981,6 +985,43 @@ fn a_slow_step_does_not_hold_up_a_token_fetched_after_it() {
 /// what it saw. Skips unless `PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID`
 /// and `PETRITYPE_TOKEN` (of scope `operate`) are set and the net is
 /// loaded.
+#[test]
+fn a_token_that_holds_nets_is_badged_and_descending_into_it_is_refused() {
+    // The server relays no `nested_id` yet, which the transport says
+    // without being started.
+    assert!(!HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).addresses_inner_nets());
+
+    let mut state = python_state(1);
+    state["topology"]["places"][0]["nested"] = json!(true);
+    state["marking"]["places"]["Receiving"]["tokens"][0]["nets"] = json!([
+        {"name": "contents", "nested_id": "5", "path": "parcel-distribution/Receiving/#1/contents",
+         "count": 2}
+    ]);
+    let mut rig = Rig::live(state);
+    let badge = |app: &mut App| {
+        app.world_mut()
+            .run_system_once(|net: NetReader| net.view().inner_count(RECEIVING, token(1)))
+            .expect("the reader runs")
+    };
+    assert_eq!(badge(&mut rig.app), Some(2), "the badge needs no address");
+    let states = |cp: &ControlPlane| {
+        cp.requests()
+            .iter()
+            .filter(|r| r.target.contains("/execution/state"))
+            .count()
+    };
+    let before = states(&rig.cp);
+    assert!(!remote_mut(&mut rig.app).descend(RECEIVING, token(1)));
+    assert_eq!(
+        remote(&rig.app).notice(),
+        Some("descend needs a direct runner")
+    );
+    idle(&mut rig.app, 5);
+    assert_eq!(states(&rig.cp), before, "nothing is asked");
+    assert_eq!(phase(&rig.app), Phase::Live);
+    assert!(remote(&rig.app).address().is_none());
+}
+
 #[test]
 fn a_real_server_goes_live_steps_and_resets() {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());

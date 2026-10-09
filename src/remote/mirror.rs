@@ -7,6 +7,10 @@
 //! tokens than the state listed knows only its oldest ones; the rest
 //! surface when a notification names one, which is a gap the caller pages
 //! (DESIGN §4.3).
+//!
+//! A token that holds nets keeps the `nets` its last full listing gave, and
+//! the counts in them move with the `nested` notifications of those nets,
+//! found by their nested ids (DESIGN §3.5).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -15,7 +19,7 @@ use bevy::log::warn;
 use petritype::{EdgeInfo, EdgeKind, Event, PlaceId, TokenId, TransitionId};
 use serde_json::Value;
 
-use super::wire::{self, Notification, PlaceTokens, State};
+use super::wire::{self, NetRef, Notification, PlaceTokens, State};
 use crate::reader::{PlaceSummary, TransitionSummary};
 
 /// One place as the mirror knows it.
@@ -24,6 +28,10 @@ pub(crate) struct RemotePlace {
     pub(crate) name: String,
     pub(crate) type_name: Option<String>,
     pub(crate) serializable: bool,
+    /// Whether its tokens may hold nets of their own.
+    pub(crate) nested: bool,
+    /// Whether those nets are stepped only by an outer body.
+    pub(crate) passive: bool,
     /// The true number of tokens, which may exceed `tokens.len()`.
     pub(crate) count: usize,
     /// The tokens the mirror knows, oldest first.
@@ -49,6 +57,24 @@ pub(crate) struct RemoteToken {
     /// Kept, not drawn yet.
     #[allow(dead_code)]
     pub(crate) color: Option<String>,
+    /// The nets it holds, as its last full listing (a state, a page, a
+    /// `get_token`) gave them, their counts kept since by the `nested`
+    /// notifications. `None` for a token that holds none, and for one that
+    /// arrived by a notification, which carries no `nets` (protocol §12.2),
+    /// until a read brings them.
+    pub(crate) nets: Option<Vec<NetRef>>,
+}
+
+/// What a `nested` notification came to for the net shown (DESIGN §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Touch {
+    /// No token the mirror knows holds that net.
+    Nobody,
+    /// The token holding it: its inner net changed, and its count is kept.
+    Held(TokenId),
+    /// The token holding it, whose count can no longer be told from the
+    /// events (the inner net was replaced wholesale): read it again.
+    Lost(TokenId),
 }
 
 /// What applying a notification did.
@@ -112,6 +138,19 @@ pub(crate) struct Mirror {
     pub(crate) progress: wire::Progress,
     pub(crate) runtime: Option<String>,
     pub(crate) net_name: Option<String>,
+    /// For an inner net: its path and template, as its state said.
+    pub(crate) path: Option<String>,
+    pub(crate) template: Option<String>,
+    /// Which known token holds each inner net, by nested id.
+    holders: HashMap<String, TokenId>,
+    /// Tokens whose inner counts changed with no event of their own, for the
+    /// view to redraw their badges; drained by the view.
+    pub(crate) touched: Vec<TokenId>,
+    /// Tokens whose nets must be read: put into a nested place by a
+    /// notification, which carries no `nets`, or put back by a failure
+    /// after a body held them; drained by `RemoteNet`, which asks
+    /// `get_token`.
+    pub(crate) landed_nested: Vec<TokenId>,
     /// `(step_started_at, executing_transition)` of the last heartbeat.
     pub(crate) last_heartbeat: Option<(Option<String>, Option<String>)>,
     /// What the view has not drained yet.
@@ -175,6 +214,8 @@ impl Mirror {
             progress: state.progress,
             runtime: Some(state.runtime),
             net_name: Some(state.net),
+            path: state.path,
+            template: state.template,
             ..Mirror::default()
         };
         for (i, place) in state.topology.places.into_iter().enumerate() {
@@ -186,6 +227,8 @@ impl Mirror {
                 name: place.name,
                 type_name: place.type_name,
                 serializable: place.serializable,
+                nested: place.nested,
+                passive: place.passive,
                 count: 0,
                 tokens: VecDeque::new(),
             });
@@ -237,12 +280,15 @@ impl Mirror {
                     continue;
                 };
                 mirror.put_back(place, id, token.label, token.color);
+                mirror.set_nets(id, token.nets);
             }
             // The true count, which the listed tokens may fall short of.
             if let Some(record) = mirror.place_mut(place) {
                 record.count = marking.count;
             }
         }
+        // A whole state is drawn from scratch: nothing to redraw.
+        mirror.touched.clear();
         Ok(mirror)
     }
 
@@ -348,6 +394,7 @@ impl Mirror {
                 place,
                 label,
                 color,
+                nets: None,
             },
         );
     }
@@ -365,7 +412,9 @@ impl Mirror {
         if let Some(at) = record.tokens.iter().position(|t| *t == token) {
             record.tokens.remove(at);
         }
-        self.tokens.remove(&token)
+        let known = self.tokens.remove(&token)?;
+        self.unindex(&known);
+        Some(known)
     }
 
     /// Puts a token back at the front of its place.
@@ -376,7 +425,100 @@ impl Mirror {
         };
         record.tokens.push_front(token);
         record.count += 1;
+        self.index(token, &known);
         self.tokens.insert(token, known);
+    }
+
+    /// Records which token holds each of `known`'s inner nets.
+    fn index(&mut self, token: TokenId, known: &RemoteToken) {
+        for net in known.nets.iter().flatten() {
+            if !net.nested_id.is_empty() {
+                self.holders.insert(net.nested_id.clone(), token);
+            }
+        }
+    }
+
+    /// Forgets which token held `known`'s inner nets.
+    fn unindex(&mut self, known: &RemoteToken) {
+        for net in known.nets.iter().flatten() {
+            self.holders.remove(&net.nested_id);
+        }
+    }
+
+    /// Sets the nets a known token holds, from a full listing of it: an
+    /// empty list is none. The view redraws its badge.
+    pub(crate) fn set_nets(&mut self, token: TokenId, nets: Option<Vec<NetRef>>) {
+        let Some(mut known) = self.tokens.remove(&token) else {
+            return;
+        };
+        self.unindex(&known);
+        known.nets = nets.filter(|nets| !nets.is_empty());
+        self.index(token, &known);
+        self.tokens.insert(token, known);
+        self.landed_nested.retain(|t| *t != token);
+        self.touched.push(token);
+    }
+
+    /// The nets a token holds, if it is in `place` and holds any the mirror
+    /// knows of.
+    pub(crate) fn inner_nets(&self, place: PlaceId, token: TokenId) -> Option<&[NetRef]> {
+        self.tokens
+            .get(&token)
+            .filter(|known| known.place == place)
+            .and_then(|known| known.nets.as_deref())
+    }
+
+    /// The tokens in all the nets a token holds, or `None` for a token that
+    /// holds none the mirror knows of.
+    pub(crate) fn inner_count(&self, place: PlaceId, token: TokenId) -> Option<usize> {
+        self.inner_nets(place, token)
+            .map(|nets| nets.iter().map(|net| net.count).sum())
+    }
+
+    /// The token the mirror knows to hold the inner net `nested_id`.
+    pub(crate) fn holder(&self, nested_id: &str) -> Option<TokenId> {
+        self.holders.get(nested_id).copied()
+    }
+
+    /// Keeps the count of the inner net `nested_id` from one of its events,
+    /// if a token the mirror knows holds it (DESIGN §3.5): `added` one more,
+    /// `removed` one fewer, `fired` its produced less its consumed,
+    /// `launched` its consumed fewer, `distributed` its produced more, a
+    /// `failed` that restored its consumed back; nothing else moves it. An
+    /// inner `reloaded` says the net was replaced wholesale, and the count
+    /// can only be read again.
+    pub(crate) fn apply_nested(&mut self, nested_id: &str, event: &Notification) -> Touch {
+        let Some(token) = self.holder(nested_id) else {
+            return Touch::Nobody;
+        };
+        let delta: isize = match event {
+            Notification::Added { .. } => 1,
+            Notification::Removed { .. } => -1,
+            Notification::Fired {
+                consumed, produced, ..
+            } => produced.len() as isize - consumed.len() as isize,
+            Notification::Launched { consumed, .. } => -(consumed.len() as isize),
+            Notification::Distributed { produced, .. } => produced.len() as isize,
+            Notification::Failed {
+                restored: true,
+                consumed,
+                ..
+            } => consumed.len() as isize,
+            Notification::Reloaded { .. } => return Touch::Lost(token),
+            _ => 0,
+        };
+        if delta != 0 {
+            let net = self
+                .tokens
+                .get_mut(&token)
+                .and_then(|known| known.nets.as_mut())
+                .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id));
+            if let Some(net) = net {
+                net.count = net.count.saturating_add_signed(delta);
+                self.touched.push(token);
+            }
+        }
+        Touch::Held(token)
     }
 
     /// Records the fireable set a `fireable` notification sent.
@@ -546,6 +688,7 @@ impl Mirror {
                 let p = self.place_id(&place)?;
                 let token = token_id(&id)?;
                 self.put_back(p, token, label, color);
+                self.note_landed(p, token);
                 self.events.push(Event::Added { place: p, token });
             }
             Notification::Removed { place, id, .. } => {
@@ -614,9 +757,20 @@ impl Mirror {
             .map(|arrival| {
                 let pair = (arrival.place, arrival.token);
                 self.put_back(arrival.place, arrival.token, arrival.label, arrival.color);
+                self.note_landed(arrival.place, arrival.token);
                 pair
             })
             .collect()
+    }
+
+    /// Notes a token a notification put into a nested place: a produced or
+    /// added entry carries no `nets` (protocol §12.2), so they are read.
+    fn note_landed(&mut self, place: PlaceId, token: TokenId) {
+        let nested = self.place(place).is_some_and(|record| record.nested);
+        let unknown = self.tokens.get(&token).is_some_and(|t| t.nets.is_none());
+        if nested && unknown && !self.landed_nested.contains(&token) {
+            self.landed_nested.push(token);
+        }
     }
 
     /// A failure that restored its tokens: each one is at the front of its
@@ -639,7 +793,13 @@ impl Mirror {
             match flying.iter().position(|(t, _)| *t == token) {
                 Some(at) => {
                     let (_, record) = flying.swap_remove(at);
+                    // What the failed body did inside it stands, unseen
+                    // while it was taken: its nets are read again.
+                    let reread = record.nets.is_some();
                     self.put_front(token, record);
+                    if reread && !self.landed_nested.contains(&token) {
+                        self.landed_nested.push(token);
+                    }
                 }
                 None => unknown.push((place, entry.id.clone())),
             }
@@ -679,23 +839,25 @@ impl Mirror {
         let mut fresh = Vec::new();
         for token in page.tokens {
             match token_id(&token.id) {
-                Ok(id) => fresh.push((id, token.label, token.color)),
+                Ok(id) => fresh.push((id, token.label, token.color, token.nets)),
                 Err(_) => warn!(
                     "skipped token {:?} in a page of {:?}: its id is not a decimal integer",
                     token.id, page.place
                 ),
             }
         }
-        let keep: HashSet<TokenId> = fresh.iter().map(|(id, _, _)| *id).collect();
+        let keep: HashSet<TokenId> = fresh.iter().map(|(id, ..)| *id).collect();
         for token in old.iter().filter(|t| !keep.contains(t)) {
-            self.tokens.remove(token);
+            if let Some(known) = self.tokens.remove(token) {
+                self.unindex(&known);
+            }
             self.events.push(Event::Removed {
                 place,
                 token: *token,
             });
         }
         let mut order = VecDeque::with_capacity(fresh.len());
-        for (token, label, color) in fresh {
+        for (token, label, color, nets) in fresh {
             order.push_back(token);
             match self.tokens.get_mut(&token) {
                 Some(known) if known.place == place => {
@@ -706,17 +868,23 @@ impl Mirror {
                     known.color = color;
                 }
                 _ => {
-                    self.tokens.insert(
+                    let replaced = self.tokens.insert(
                         token,
                         RemoteToken {
                             place,
                             label,
                             color,
+                            nets: None,
                         },
                     );
+                    if let Some(replaced) = replaced {
+                        self.unindex(&replaced);
+                    }
                     self.events.push(Event::Added { place, token });
                 }
             }
+            // A page lists a token in full, its nets included.
+            self.set_nets(token, nets);
         }
         if let Some(record) = self.place_mut(place) {
             record.tokens = order;
@@ -772,6 +940,8 @@ impl Mirror {
             type_name: record.type_name.clone().unwrap_or_default(),
             count: record.count,
             serializable: record.serializable,
+            nested: record.nested,
+            passive: record.passive,
         })
     }
 

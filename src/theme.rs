@@ -158,6 +158,19 @@ impl Palette {
         cluster_title: Color::srgba_u8(99, 179, 237, 200),
     };
 
+    /// The disc of the badge on a token that holds nets: the place
+    /// outline's colour, opaque, which stands off both the token and the
+    /// place's fill in either theme.
+    pub fn badge(&self) -> Color {
+        self.place_outline.with_alpha(1.0)
+    }
+
+    /// The count on that badge, and the ring around it: the page's colour,
+    /// which contrasts with the disc in either theme.
+    pub fn badge_text(&self) -> Color {
+        self.page.with_alpha(1.0)
+    }
+
     /// The colour a [`Paint`] role stands for.
     pub fn of(&self, paint: Paint) -> Color {
         match paint {

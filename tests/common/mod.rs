@@ -413,8 +413,15 @@ pub struct OwnerTransport {
 
 impl OwnerTransport {
     pub fn new() -> Self {
+        Self::carrying(vec![NetEntry::new(
+            "parcel-distribution",
+            parcel_distribution,
+        )])
+    }
+
+    /// The runner's state machine carrying `nets`.
+    pub fn carrying(nets: Vec<NetEntry>) -> Self {
         let status = Arc::new(Mutex::new(None));
-        let nets = vec![NetEntry::new("parcel-distribution", parcel_distribution)];
         Self {
             owner: Mutex::new(Owner::new(nets, status, Duration::from_secs(30))),
             lines: VecDeque::new(),

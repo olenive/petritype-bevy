@@ -66,6 +66,29 @@ pub struct PlaceSummary {
     pub count: usize,
     /// Whether its tokens have a JSON form.
     pub serializable: bool,
+    /// Whether its tokens may hold nets of their own (DESIGN §3.5).
+    pub nested: bool,
+    /// Whether those nets fire only when an outer body steps them.
+    pub passive: bool,
+}
+
+/// One net a token holds, as every source can describe it (DESIGN §3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InnerNet {
+    /// Its name within the token: `""` for a token that is itself a net.
+    pub name: String,
+    /// Its stable id, the same while the token moves: the protocol's
+    /// nested id for a remote net, the inner `NetId` for a net in process.
+    pub nested_id: String,
+    /// Its path as the source last gave it (`transit/Depot/#17/cabin`), or
+    /// `None` for a net in process, which has no paths.
+    pub path: Option<String>,
+    /// The template that built it, if the source knows one. For a net in
+    /// process, only with this crate's `serde` feature.
+    pub template: Option<String>,
+    /// How many tokens it holds, over all its places.
+    pub count: usize,
 }
 
 /// One transition, as every source can describe it.
@@ -263,6 +286,52 @@ impl<'a> NetView<'a> {
         }
     }
 
+    /// The nets a token holds, in the token's own order, or `None` for a
+    /// token that holds none, or is not in `place` (DESIGN §3.5). A remote
+    /// token that arrived by a notification has none until the read its
+    /// arrival asks for is answered.
+    pub fn inner_nets(&self, place: PlaceId, token: TokenId) -> Option<Vec<InnerNet>> {
+        let nets: Vec<InnerNet> = match self.source {
+            Source::Local(net) => net
+                .nested(place, token)?
+                .into_iter()
+                .map(|(name, inner)| InnerNet {
+                    name: name.to_string(),
+                    nested_id: inner.id().to_string(),
+                    path: None,
+                    template: local_template(inner),
+                    count: tokens_in(inner),
+                })
+                .collect(),
+            Source::Remote(remote) => remote
+                .mirror()
+                .inner_nets(place, token)?
+                .iter()
+                .map(|net| InnerNet {
+                    name: net.name.clone(),
+                    nested_id: net.nested_id.clone(),
+                    path: Some(net.path.clone()),
+                    template: net.template.clone(),
+                    count: net.count,
+                })
+                .collect(),
+        };
+        (!nets.is_empty()).then_some(nets)
+    }
+
+    /// How many tokens the nets a token holds hold between them: what its
+    /// badge shows. `None` for a token that holds no nets, or is not in
+    /// `place`.
+    pub fn inner_count(&self, place: PlaceId, token: TokenId) -> Option<usize> {
+        match self.source {
+            Source::Local(net) => {
+                let nets = net.nested(place, token)?;
+                (!nets.is_empty()).then(|| nets.iter().map(|(_, inner)| tokens_in(inner)).sum())
+            }
+            Source::Remote(remote) => remote.mirror().inner_count(place, token),
+        }
+    }
+
     /// Whether the transition's switch is on.
     pub fn is_enabled(&self, transition: TransitionId) -> bool {
         match self.source {
@@ -369,7 +438,27 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
         type_name: info.type_name.to_string(),
         count: info.count,
         serializable: info.serializable,
+        nested: info.nested,
+        passive: info.passive,
     }
+}
+
+/// How many tokens a net in process holds, over all its places.
+fn tokens_in(net: &Net) -> usize {
+    net.places().map(|(_, info)| info.count).sum()
+}
+
+/// The template that built a net in process, which the core keeps only
+/// with its `serde` feature.
+#[cfg(feature = "serde")]
+fn local_template(net: &Net) -> Option<String> {
+    net.template().map(str::to_string)
+}
+
+/// Without the `serde` feature the core keeps no templates.
+#[cfg(not(feature = "serde"))]
+fn local_template(_net: &Net) -> Option<String> {
+    None
 }
 
 /// A transition of a net in process as a [`TransitionSummary`].
@@ -450,5 +539,15 @@ impl NetEvents<'_> {
     /// If there is no source, or two.
     pub fn view(&self) -> NetView<'_> {
         pick(self.local.as_deref(), self.remote.as_deref())
+    }
+
+    /// The tokens whose badges changed with no event of their own since the
+    /// last call: a remote token whose inner net moved, or whose nets a read
+    /// brought. A net in process says so with `Event::Nested`, so none.
+    pub(crate) fn drain_touched(&mut self) -> Vec<TokenId> {
+        match self.remote.as_mut() {
+            Some(remote) => remote.drain_touched(),
+            None => Vec::new(),
+        }
     }
 }

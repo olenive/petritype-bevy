@@ -26,6 +26,7 @@ use bevy::window::PrimaryWindow;
 use crate::controls::BAR_HEIGHT;
 use crate::layout::{Direction, Layout};
 use crate::mirror::MirrorSystems;
+use crate::remote::RemoteNet;
 use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
 use crate::selection::{CanvasClick, Inspector};
@@ -149,7 +150,14 @@ impl Plugin for CameraPlugin {
             .add_systems(
                 Update,
                 (
-                    (track_ui_pointer, fit_requests, refit_on_filter, zoom, drag)
+                    (
+                        track_ui_pointer,
+                        fit_requests,
+                        refit_on_filter,
+                        refit_on_address,
+                        zoom,
+                        drag,
+                    )
                         .chain()
                         .before(MirrorSystems::Refresh),
                     fit_camera.after(MirrorSystems::Refresh),
@@ -473,6 +481,29 @@ fn refit_on_filter(
         None => *seen = Some(filter.clone()),
         Some(old) if *old != *filter => {
             *seen = Some(filter.clone());
+            view.fit();
+        }
+        Some(_) => {}
+    }
+}
+
+/// Frames the net again when a remote net descends into an inner net or
+/// ascends from one (DESIGN §3.5): what is shown is a different net. The
+/// fit lands when its state arrives and the view is laid out again, since
+/// the camera keeps framing until the next pan or zoom.
+fn refit_on_address(
+    remote: Option<Res<RemoteNet>>,
+    mut view: ResMut<ViewCamera>,
+    mut seen: Local<Option<Option<String>>>,
+) {
+    let Some(remote) = remote else {
+        return;
+    };
+    let shown = remote.address().map(|address| address.nested_id.clone());
+    match &*seen {
+        None => *seen = Some(shown),
+        Some(old) if *old != shown => {
+            *seen = Some(shown);
             view.fit();
         }
         Some(_) => {}

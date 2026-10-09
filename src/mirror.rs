@@ -67,7 +67,8 @@ pub struct NetRes(
 #[derive(Resource, Debug, Default)]
 struct DirtyPlaces(HashSet<PlaceId>);
 
-/// The token entities whose label the net has changed under them.
+/// The token entities whose label, or inner count, the net has changed
+/// under them.
 #[derive(Component, Debug)]
 struct StaleLabel;
 
@@ -329,6 +330,7 @@ fn build_view(
                     id: token,
                     place: *place,
                     label: label.clone(),
+                    inner_count: view.inner_count(*place, token),
                 },
                 Name::new(format!("token {label}")),
                 Transform::from_translation(slot.unwrap_or(centre).extend(TOKEN_Z)),
@@ -570,6 +572,7 @@ impl Apply<'_> {
                 id: token,
                 place,
                 label: label.clone(),
+                inner_count: self.view.inner_count(place, token),
             },
             Name::new(format!("token {label}")),
             Transform::from_translation(start.extend(TOKEN_Z)),
@@ -686,7 +689,7 @@ impl Apply<'_> {
 /// then out (DESIGN §4.4).
 #[allow(clippy::too_many_arguments)]
 fn mirror_events(
-    commands: Commands,
+    mut commands: Commands,
     mut net: NetEvents,
     mut index: ResMut<ViewIndex>,
     mut dirty: ResMut<DirtyPlaces>,
@@ -699,10 +702,18 @@ fn mirror_events(
     mut out: MessageWriter<PetritypeEvent>,
 ) {
     let events = net.drain();
-    if events.is_empty() {
+    let touched = net.drain_touched();
+    if events.is_empty() && touched.is_empty() {
         return;
     }
     let view = net.view();
+    // A remote token whose inner net moved, or whose nets a read brought:
+    // its badge is read again.
+    for token in touched {
+        if let Some(&entity) = index.tokens.get(&token) {
+            commands.entity(entity).insert(StaleLabel);
+        }
+    }
     let tween = pace.tween_for(*mode);
     let inputs_travelling = matches!(
         stepper.phase(),
@@ -770,7 +781,9 @@ fn mirror_events(
             }
             NetEvent::Added { place, token } => apply.arrive(*place, *token, None, None),
             NetEvent::Removed { place, token } => apply.vanish(*place, *token),
-            NetEvent::Mutated { token, .. } => {
+            // Something happened inside a token's net (a net in process
+            // says so as it happens): its badge is read again.
+            NetEvent::Mutated { token, .. } | NetEvent::Nested { token, .. } => {
                 if let Some(&entity) = apply.index.tokens.get(token) {
                     apply.commands.entity(entity).insert(StaleLabel);
                 }
@@ -802,7 +815,8 @@ fn mirror_events(
     }
 }
 
-/// Re-reads the label of every token the net mutated under us.
+/// Re-reads the label and the inner count of every token the net changed
+/// under us.
 fn refresh_labels(
     mut commands: Commands,
     net: NetReader,
@@ -814,6 +828,10 @@ fn refresh_labels(
             && view.label != label
         {
             view.label = label;
+        }
+        let inner_count = net.inner_count(view.place, view.id);
+        if view.inner_count != inner_count {
+            view.inner_count = inner_count;
         }
         commands.entity(entity).remove::<StaleLabel>();
     }

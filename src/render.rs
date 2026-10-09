@@ -3,7 +3,8 @@
 //!
 //! Everything here needs `DefaultPlugins`. Places are filled circles with an
 //! outline, transitions are boxes coloured by [`TransitionState`], tokens are
-//! small circles packed inside their place, and edges are gizmo arrows —
+//! small circles packed inside their place (one that holds nets carries a
+//! badge at its corner with the number of tokens inside), and edges are gizmo arrows —
 //! straight for forward edges, curved for the back-edges the layout set
 //! aside. Every colour comes from the [`Theme`]'s palette.
 //!
@@ -44,6 +45,16 @@ const CROSS_CLUSTER_ALPHA: f32 = 0.45;
 const GHOST_DASHES: usize = 10;
 /// How many straight segments a curved back-edge is drawn with.
 const CURVE_SEGMENTS: usize = 20;
+/// How much larger than a token its badge's disc is. The transit city
+/// fits a 1280 by 720 window at about 1.6 world units a pixel, so the
+/// default disc is about 11 pixels across and its digits about 8 pixels
+/// tall, as large as the transitions' names.
+const BADGE_GROWTH: f32 = 3.0;
+/// The badge's font size, in world units, for one or two digits.
+const BADGE_FONT: f32 = 13.0;
+/// The badge's font size for three characters (`99+`), which then still
+/// fit the disc.
+const BADGE_FONT_SMALL: f32 = 9.5;
 
 /// The render layer the edges are drawn on. Keep it free of anything else:
 /// only an [`EdgeCamera`] sees it.
@@ -82,6 +93,10 @@ struct ViewAssets {
     place_input: Handle<ColorMaterial>,
     place_output: Handle<ColorMaterial>,
     token: Handle<ColorMaterial>,
+    badge_mesh: Handle<Mesh>,
+    badge_ring_mesh: Handle<Mesh>,
+    badge: Handle<ColorMaterial>,
+    badge_ring: Handle<ColorMaterial>,
 }
 
 impl ViewAssets {
@@ -112,6 +127,15 @@ fn ghost_fill(colour: Color) -> Color {
 /// The text beside a place showing how many tokens it holds.
 #[derive(Component, Debug)]
 struct PlaceCountText;
+
+/// The badge on a token that holds nets: a disc at its corner, a child of
+/// the token entity, so it moves and hides with it.
+#[derive(Component, Debug)]
+struct TokenBadge;
+
+/// The count on a [`TokenBadge`].
+#[derive(Component, Debug)]
+struct BadgeText;
 
 /// Draws whatever [`MirrorPlugin`](crate::MirrorPlugin) has mirrored, and
 /// adds the control bar, the hover tooltip, the inspector panel, the mouse
@@ -157,6 +181,8 @@ impl Plugin for RenderPlugin {
                     // token is judged in the frame it is first drawn.
                     token_visibility.after(attach_token_visuals),
                     update_place_counts,
+                    // After the token's mesh, so the badge is drawn with it.
+                    badge_tokens.after(attach_token_visuals),
                     draw_edges,
                 )
                     .after(MirrorSystems::Refresh),
@@ -189,6 +215,10 @@ fn setup_render(
         place_input: materials.add(ColorMaterial::from_color(palette.place_input)),
         place_output: materials.add(ColorMaterial::from_color(palette.place_output)),
         token: materials.add(ColorMaterial::from_color(palette.token)),
+        badge_mesh: meshes.add(Circle::new(badge_radius(&layout))),
+        badge_ring_mesh: meshes.add(Circle::new(badge_radius(&layout) + 1.0)),
+        badge: materials.add(ColorMaterial::from_color(palette.badge())),
+        badge_ring: materials.add(ColorMaterial::from_color(palette.badge_text())),
     });
     if cameras.is_empty() {
         commands.spawn((Camera2d, Name::new("petritype camera")));
@@ -498,9 +528,115 @@ fn recolour_materials(
         (&assets.place_input, palette.place_input),
         (&assets.place_output, palette.place_output),
         (&assets.token, palette.token),
+        (&assets.badge, palette.badge()),
+        (&assets.badge_ring, palette.badge_text()),
     ] {
         if let Some(mut material) = materials.get_mut(handle) {
             material.color = colour;
+        }
+    }
+}
+
+/// How big a token's badge is: a little larger than the token, so its count
+/// reads at the fitted zoom.
+fn badge_radius(layout: &Layout) -> f32 {
+    layout.token_radius + BADGE_GROWTH
+}
+
+/// What a badge says: the count, or `99+`.
+fn badge_text(count: usize) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
+/// The font size a badge's text is drawn at.
+fn badge_font(text: &str) -> f32 {
+    if text.len() > 2 {
+        BADGE_FONT_SMALL
+    } else {
+        BADGE_FONT
+    }
+}
+
+/// Gives a token that holds nets its badge, keeps the count on it, and
+/// takes it off a token that no longer holds any: a disc in the palette's
+/// badge colour, ringed in the badge text's colour so it stands off the
+/// token and the place, at the token's top-right, with the number of tokens
+/// its nets hold (DESIGN §3.5).
+#[allow(clippy::type_complexity)]
+fn badge_tokens(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    tokens: Query<(Entity, &TokenView, Option<&Children>), Changed<TokenView>>,
+    badges: Query<&Children, With<TokenBadge>>,
+    mut texts: Query<(&mut Text2d, &mut TextFont, &mut TextColor), With<BadgeText>>,
+) {
+    let colour = theme.palette().badge_text();
+    if theme.is_changed() {
+        for (_, _, mut text_colour) in &mut texts {
+            text_colour.0 = colour;
+        }
+    }
+    for (entity, view, children) in &tokens {
+        let badge = children
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|child| badges.contains(*child));
+        match (view.inner_count, badge) {
+            (None, None) => {}
+            (None, Some(badge)) => commands.entity(badge).despawn(),
+            (Some(count), Some(badge)) => {
+                let wanted = badge_text(count);
+                let child = badges
+                    .get(badge)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .find(|child| texts.contains(*child));
+                if let Some((mut text, mut font, _)) = child.and_then(|c| texts.get_mut(c).ok())
+                    && text.0 != wanted
+                {
+                    font.font_size = bevy::text::FontSize::Px(badge_font(&wanted));
+                    text.0 = wanted;
+                }
+            }
+            (Some(count), None) => {
+                // Over the token's top-right, leaving most of it in sight.
+                let corner = Vec2::splat(layout.token_radius);
+                let text = badge_text(count);
+                // Above the token, which is at `TOKEN_Z`, and above its
+                // neighbours in the place.
+                commands
+                    .spawn((
+                        TokenBadge,
+                        Mesh2d(assets.badge_mesh.clone()),
+                        MeshMaterial2d(assets.badge.clone()),
+                        Transform::from_translation(corner.extend(0.5)),
+                        Visibility::Inherited,
+                        ChildOf(entity),
+                        Name::new("token badge"),
+                    ))
+                    .with_children(|badge| {
+                        badge.spawn((
+                            Mesh2d(assets.badge_ring_mesh.clone()),
+                            MeshMaterial2d(assets.badge_ring.clone()),
+                            Transform::from_xyz(0.0, 0.0, -0.05),
+                        ));
+                        badge.spawn((
+                            BadgeText,
+                            TextFont::from_font_size(badge_font(&text)),
+                            Text2d::new(text),
+                            TextColor(colour),
+                            Transform::from_xyz(0.0, 0.0, 0.1),
+                        ));
+                    });
+            }
         }
     }
 }
@@ -712,6 +848,7 @@ mod tests {
                 id: TokenId::new(0),
                 place: PlaceId::new(0),
                 label: String::new(),
+                inner_count: None,
             },
             Visibility::Inherited,
         ));
@@ -722,6 +859,61 @@ mod tests {
             entity.insert(TokenOverflow);
         }
         entity.id()
+    }
+
+    /// The text on `token`'s badge, if it has one.
+    fn badge_on(world: &mut World, token: Entity) -> Option<String> {
+        let children: Vec<Entity> = world
+            .get::<Children>(token)
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        let badge = children
+            .into_iter()
+            .find(|child| world.get::<TokenBadge>(*child).is_some())?;
+        let parts: Vec<Entity> = world
+            .get::<Children>(badge)
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        parts
+            .into_iter()
+            .find_map(|part| world.get::<Text2d>(part).map(|text| text.0.clone()))
+    }
+
+    #[test]
+    fn a_token_that_holds_nets_gets_a_badge_that_follows_its_count() {
+        let mut world = World::new();
+        world.init_resource::<Theme>();
+        world.insert_resource(Layout::default());
+        world.insert_resource(ViewAssets {
+            place_mesh: Handle::default(),
+            token_mesh: Handle::default(),
+            ghost_mesh: Handle::default(),
+            ghost_idle: Handle::default(),
+            ghost_input: Handle::default(),
+            ghost_output: Handle::default(),
+            place_idle: Handle::default(),
+            place_input: Handle::default(),
+            place_output: Handle::default(),
+            token: Handle::default(),
+            badge_mesh: Handle::default(),
+            badge_ring_mesh: Handle::default(),
+            badge: Handle::default(),
+            badge_ring: Handle::default(),
+        });
+        let plain = token(&mut world, None, false);
+        let bus = token(&mut world, None, false);
+        world.get_mut::<TokenView>(bus).unwrap().inner_count = Some(3);
+        world.run_system_once(badge_tokens).unwrap();
+        assert_eq!(badge_on(&mut world, plain), None);
+        assert_eq!(badge_on(&mut world, bus).as_deref(), Some("3"));
+
+        world.get_mut::<TokenView>(bus).unwrap().inner_count = Some(140);
+        world.run_system_once(badge_tokens).unwrap();
+        assert_eq!(badge_on(&mut world, bus).as_deref(), Some("99+"));
+
+        world.get_mut::<TokenView>(bus).unwrap().inner_count = None;
+        world.run_system_once(badge_tokens).unwrap();
+        assert_eq!(badge_on(&mut world, bus), None, "no nets, no badge");
     }
 
     fn visibility(world: &World, entity: Entity) -> Visibility {
