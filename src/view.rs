@@ -149,6 +149,15 @@ pub struct Departing {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenOverflow;
 
+/// A token the [`TokenFilter`](crate::TokenFilter) hides: it keeps its
+/// entity, with its [`TokenView`], but is not drawn, not picked by a click
+/// or the tooltip, and takes no slot in its place (it waits at the place's
+/// centre, as a [`TokenOverflow`] does). Counted by
+/// [`HiddenTokens`](crate::HiddenTokens), so that the view says how many are
+/// hidden (DESIGN §3.6).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FilteredOut;
+
 /// A straight-line move of an entity's translation, eased in and out, after
 /// an optional wait.
 ///

@@ -9,7 +9,8 @@ its tween waits, found on the first run on screen) the same day, and
 slice 5 (HTTP and server-sent events through petritype-server, behind the
 `http` feature) on 2026-10-05. Nested nets (§3.5: a badge on a token that
 holds nets, and descending into one over `RemoteNet`), phase 4 of nets as
-tokens, landed on 2026-10-09.** This document covers one change:
+tokens, landed on 2026-10-09, and keys and the token filter (§3.6), phase 4
+of token keys, the same day.** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -58,6 +59,7 @@ files: `mirror.rs`, `run.rs`, `render.rs`, `inspector.rs`, `selection.rs`,
 | `is_enabled`, `is_in_flight`, `fireable()`, `priority_of` | the read API | `transitions[name]` and the `fireable` notification |
 | `fired_count()`, `in_flight_count()` | `Net::fired_count`, `in_flight().len()` | `progress.step_count`, the `in_flight` flags |
 | `is_resettable()` | the builder's flag | always true: the net process rebuilds from its own factory |
+| `keys`, `distinct`, `matches` (§3.6) | `Net::keys`, `Net::distinct_values` | the keys the mirror keeps, and the `distinct` answers |
 | `local()` | `Some(&Net)` | `None` |
 
 `places()` and `transitions()` return crate-owned summaries (`PlaceSummary`,
@@ -193,11 +195,13 @@ What the net process last said, kept equal to it by applying notifications:
 
 - the name tables of this generation: `Vec<String>` per kind, index = id,
   and the reverse maps;
-- per place: `type_name`, `serializable`, `nested`, `passive`, the true
-  `count`, and the known tokens oldest first (a prefix, §4.3);
-- per token: its place, `label`, `color?`, and the `nets` its last full
-  listing gave, their counts kept since (§3.5); and which known token holds
-  each inner net, by nested id;
+- per place: `type_name`, `serializable`, `nested`, `passive`,
+  `key_names`, the true `count`, and the known tokens oldest first (a
+  prefix, §4.3);
+- per token: its place, `label`, `color?`, its `keys` as the last entry
+  that listed it gave them (§3.6), and the `nets` its last full listing
+  gave, their counts kept since (§3.5); and which known token holds each
+  inner net, by nested id;
 - per transition: `enabled`, `in_flight`, `priority?`, `detail` rows; and
   the fireable set, with a counter moved by each `fireable` notification,
   because that notification leaves `marking_version` alone and the view's
@@ -205,7 +209,8 @@ What the net process last said, kept equal to it by applying notifications:
 - the tokens a `launched` took, by transition, so that a `failed
   {restored: true}` can put them back at the front with their labels;
 - `edges` as `EdgeInfo` (an input `kind` this version does not know draws
-  as `Take`, the plain edge the protocol asks for);
+  as `Take`, the plain edge the protocol asks for; a `take_where` or
+  `mutate_where` carries its `filter`, places by id, §3.6);
 - `generation`, `marking_version`, `running`, `progress` (its
   `step_count` and `fired_counts` counted on from each `fired` and
   `distributed`, since no notification carries them), `runtime`, the loaded
@@ -219,7 +224,9 @@ What the net process last said, kept equal to it by applying notifications:
   nothing else invalidates it. An answer to a `get_token` asked in an
   earlier generation is dropped, and an id whose `get_token` failed is not
   asked again in the generation, since the selection would otherwise ask
-  every frame.
+  every frame;
+- the `distinct` answers by key and the last `query` answer, of this
+  generation and the net shown (§3.6).
 
 ### 3.4 HTTP and server-sent events through petritype-server
 
@@ -459,6 +466,128 @@ transcript `05_nested_nets.json`).
   HTTP, until the server relays `nested_id`. Drawing token colours, as
   before.
 
+### 3.6 Keys and the token filter
+
+As built 2026-10-09: phase 4 of token keys
+(`Cyberpunk2020-Simulation/dev-docs/TOKEN_QUERYING_AND_FILTERING.md`, R4,
+and the decisions of its §7), on protocol §13 as `petritype-runner` sends
+it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
+
+- **What the wire carries.** `topology.places[].key_names`; `keys` on a
+  token entry (a state, a page, a `get_token` answer, a query match), on
+  `added` and `mutated` (as they stand after the change) and as the fifth
+  element of a `produced` entry, whose fourth is then `null` when the token
+  has no colour; `take_where` and `mutate_where` edges with their `filter`
+  (`{clauses, places?, prefix?}`, places by name); and `hidden {kind,
+  place}`, which a connection under a projection receives in place of an
+  `added`, `removed` or `mutated` about a token its filter hides. The
+  reading is lenient as everywhere (§10): a key value that is not a string,
+  an integer or a boolean is dropped with its key, `keys` that is not an
+  object is none, a filter clause with neither `values` nor `param` accepts
+  nothing, and a filter's place that the net does not have is dropped with
+  a warning. `hidden` is a state notification: it moves the version by one
+  and adjusts the place's count for `added` and `removed`, and nothing else,
+  since the token is not described; no event reaches the view. `query`,
+  `distinct` and `set_filter` are requests, their answers read as
+  `{marking_version, count, matches: [{place, token, json?}]}`,
+  `{marking_version, key, values}` and `{marking_version}`.
+- **Where keys live.** A net in process derives them when asked
+  (`Net::keys`). The remote mirror keeps each known token's keys from the
+  last entry that listed it, as the core's `Keys`: in the order the place
+  declares its key names, then any other the entry carried, by name.
+  `Keys` holds `&'static str` names, and the wire's are strings, so each
+  distinct name is interned, leaked once and kept for the life of the
+  process; a net declares a handful and every token repeats them, so the
+  set is as small as the nets watched. `NetView::keys(place, token)`
+  answers from either source, and `PlaceSummary::key_names` lists a
+  place's.
+- **`TokenFilter`, beside `ViewFilter`.** `ViewFilter` (§10) says which
+  places and transitions are laid out, by cluster; `TokenFilter` says which
+  tokens of the shown places are drawn, by their keys. It holds a core
+  `Filter` (clauses by key and values; `places` and `prefix` unused by the
+  bar, honoured for code that sets them), `tabs`, the key whose values are
+  tabs, and `tab`, the chosen value (`None` is "all"). The effective filter
+  is the clauses and, in tabs mode with a tab chosen, `tabs in {tab}`. A
+  token is drawn iff its place is shown and it matches: `NetView::matches`
+  asks `Filter::matches` of the token's keys, after the filter's `places`
+  and `prefix`, so a token of a place without keys matches only a filter
+  without clauses, and a `{key, param}` clause matches nothing, from either
+  source: the viewer has no parameter values over the wire, and the same
+  rule on both sources keeps a local and a remote view of one net alike.
+- **Hidden is not absent.** A token the filter hides keeps its entity,
+  marked `FilteredOut`: not drawn (nor its badge), not picked by a click or
+  the tooltip, and given no slot, so the drawn tokens pack from the centre
+  and the hidden ones wait at it, as a token past the place's capacity
+  does. The entities stay the mirror's tokens (the tests' invariant holds),
+  and changing the filter rebuilds nothing. `HiddenTokens` counts the
+  hidden tokens of every shown place. A place's count reads `matching /
+  count` (`1 / 2 tokens`) while a filter is active and `2 tokens`
+  otherwise; its tooltip adds `n hidden by the token filter`; the status
+  line notes `filter: class in {Bird, Mammal}`; and a banner, a button
+  before the status line in the theme's `banner()` colour, there only while
+  a filter is active, reads `5 tokens hidden by filter | clear` and one
+  click clears the clauses, tabs mode and the tab. Why: a filter that hid
+  tokens silently would make a busy place look empty, and the spec's
+  decision (§7) is that a hidden token must never be taken for an absent
+  one. The inspector's place panel lists only the matching tokens and says
+  `(n hidden)`; a selected token the filter hides is refused, cleared by
+  `refuse_filtered_selection` whenever it is set by hand or becomes hidden
+  while selected (a token that is gone stays selected, as before), so the
+  inspector and the remote `get_token` never touch one.
+- **When tokens are judged.** Every token is judged when the filter
+  changes or the view is rebuilt; otherwise only the tokens that arrived
+  in the frame and the ones a mutation touched (`StaleLabel`, which a
+  `mutated` and a page that changed a token's keys set), so a frame costs
+  what changed. A place whose marks changed is laid out again; a token
+  shown again snaps into its slot, and after a change of the filter the
+  tokens at rest snap too rather than slide. `HiddenTokens` is recounted
+  from the marked entities when a mark comes or goes, a token leaves, the
+  view changes or the filter does.
+- **Tabs.** The filter bar (`K`, or the Filter button) is a column on the
+  left, `FILTER_BAR_WIDTH` wide, which the camera's fit keeps clear while it
+  is open. It lists the key names of the shown places, in order of first
+  appearance, and under each its values as toggles: a value on is in the
+  key's clause, and a key with no value on has no clause, so "all birds" is
+  one click and "birds and mammals" two. Each key has a `tabs` switch:
+  turned on, the key's clause goes and its toggles give way to `all` and
+  one tab per value, one of them chosen; one key at a time. The values are
+  `NetView::distinct(key)`. The bar is rebuilt when what it lists changes
+  (the net, the shown part, a new value, a key in or out of tabs mode), and
+  its buttons are lit from the filter every frame.
+- **What `distinct` costs.** A net in process answers from its index
+  (`Net::distinct_values`). The remote mirror knows the keys of the tokens
+  it knows, which is every token unless a place holds more than its state
+  listed (the capped prefix, §4.3); `NetView::distinct` gives the values of
+  those in order of first appearance. When the mirror does not know every
+  token (`RemoteNet::knows_every_token`), the bar asks `distinct` once per
+  key as it opens, and again when the net shown changes while it is open,
+  never twice for a key at one marking version; the answer is cached for
+  the generation and the net shown, and `NetView::distinct` gives its
+  values, then any value of a known token the answer lacks. The matching
+  count of such a place is a lower bound (`1+ / 300 tokens`), and the
+  banner's count likewise (`5+ tokens`): nothing is known of the keys of
+  the unlisted tokens, which are not drawn either.
+- **`query`.** `RemoteNet::query(filter, token_limit)` sends the filter in
+  the protocol's shape (places by name) and keeps the answer, in the ids of
+  the net shown, as `RemoteNet::query_answer`. The viewer does not use it
+  itself; it is there for an app that wants the matching tokens' data. Both
+  requests name the inner net shown by its nested id (§3.5). Over HTTP
+  petritype-server has no route for either yet: the transport answers
+  `unsupported`, which is logged, and the mirror's own values stand in.
+- **The projection, off.** `set_filter` would have the process stop sending
+  the hidden tokens' details. Not built (deferred, §10): one process may
+  serve several viewers through petritype-server, whose HTTP transport has
+  no `set_filter` route; and under a projection a token that stops matching
+  arrives as a `removed` that is no removal, and one that comes to match as
+  an `added`, so the mirror's counts would drift from the truth until the
+  next `get_state`, where the filter on the view side keeps them exact. The
+  wire shapes are read (`hidden`, `matching` on a place's marking and a
+  page), so a projection set by hand through `RemoteNet::request` is
+  followed as far as the counts allow. The next step is a switch on
+  `TokenFilter`, off by default and only over a pipe, that sends
+  `set_filter` and refetches the state after every `added` or `removed`
+  the filter could explain.
+
 ## 4. Applying the protocol
 
 ### 4.1 Order and the version rule
@@ -638,17 +767,26 @@ line shows `mode: read-only`.
   `executing_transition` and when its body started. The panel refreshes
   on `RemoteNet::revision`, which moves with what the version does not
   say: the phase, a heartbeat, `running`, a token's value.
-- **Place.** Name, type name, count, the tokens oldest first (up to 50, of
-  the mirror's known prefix), readers and fillers from `edges()`. Same for
-  both.
+- **Place.** Name, type name, count, its key names, the tokens oldest
+  first (up to 50, of the mirror's known prefix), readers and fillers from
+  `edges()`, a keyed edge with its filter (`Migrate Forest Wetland
+  (TakeWhere class in {Bird})`). Same for both. While the token filter is
+  active the count says how many are hidden (`count: 2 (1 hidden by the
+  token filter)`), and the tokens listed are the matching ones under
+  `Tokens (1 hidden)` (§3.6).
 - **Transition.** State, enabled, in flight, times fired (`FiringStats`,
   built from `PetritypeEvent`, which both sources emit), last failure,
-  inputs, outputs; `priority` when known; `detachable` and `params` when
+  inputs (a keyed one with its filter, `Forest (TakeWhere class in
+  {Bird})`), outputs; `priority` when known; `detachable` and `params` when
   the source has them; the `detail` rows (Python's `function_name`,
   `signature`, `docstring`; Rust's `params`, `detachable`) as plain key
   and value rows, which the viewer shows and never depends on (protocol
   §5.1).
-- **Token.** Place and label for both. Then: locally, the JSON through
+- **Token.** Place, its keys (`species: Robin`, one row each, in
+  declaration order, above the label) and label for both. A token the
+  token filter hides is never shown: the selection refuses it, and the
+  panel says `This token is hidden by the token filter.` in the frame
+  before it does. Then: locally, the JSON through
   `local()` with the crate's `serde` feature, as today; remotely,
   `get_token`, requested when the selection lands on a token not yet in the
   cache and shown when its response arrives, `kind: "json"` pretty-printed
@@ -661,7 +799,9 @@ line shows `mode: read-only`.
   inner net is shown (§3.5) the line begins with the breadcrumb,
   `transit > Depot/#17/cabin`, then the notice if there is one (`inner net
   gone: reset`, `descend needs a direct runner`), and says `Backspace: up`
-  before `F: fit`.
+  before `F: fit`. While the token filter is active the line says
+  `filter: class in {Mammal}` before those last hints, and the banner
+  stands just before it (§3.6).
 - **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
   outer net, `address:` its path, `nested id:`, `template:` and
   `Backspace: up`. A nested place says `holds nets: yes` (and that an
@@ -671,7 +811,11 @@ line shows `mode: read-only`.
   source, an inner net that it goes one level down for now, HTTP that it
   needs a direct runner.
 - **Tooltip.** Names, counts and states come from `NetReader`; a token that
-  holds nets adds `holds cabin (3 tokens)`, one line per net.
+  holds nets adds `holds cabin (3 tokens)`, one line per net. A place reads
+  `matching / count` and `n hidden by the token filter` while the filter is
+  active; a hidden token is never under the pointer.
+- **Overview.** While the token filter is active, `token filter: class in
+  {Mammal}`.
 - The inspector stays read-only. Enable and disable, `inject` and
   `set_param` are the same two requests or `Command`s on either source and
   are a separate change.
@@ -709,6 +853,10 @@ carries each of them; the last two rows are what it does not.
 | a place whose tokens hold nets (inspector) | `topology.places[].nested`, `passive` |
 | the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
 | what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
+| a token's keys (inspector), the token filter, the filter bar's keys and values | `topology.places[].key_names`, `keys` on token entries, `added`, `mutated` and the fifth element of `produced` (§3.6) |
+| a key's values over the whole net, when the mirror knows only some tokens | `distinct {key}` (§3.6) |
+| a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
+| a hidden token's arrival or departure under a projection | `hidden {kind, place}`; the projection itself (`set_filter`) is not used (§3.6) |
 | tie-break, resettable, executor (overview) | local only |
 | the chosen transition before its body runs | local and Rust only (§5) |
 
@@ -840,6 +988,32 @@ Slices, each with tests, each approved before it starts:
    restored token read again; the inner `fireable` applied only once the
    inner state is in; and `>` in the breadcrumb.
 
+7. **Keys and the token filter** (§3.6), phase 4 of token keys. Done
+   2026-10-09: the wire's `key_names`, `keys` (token entries, `added`,
+   `mutated`, five-element `produced`), keyed edges with their filters,
+   `hidden`, and the `query` and `distinct` answers; `NetView::keys`,
+   `distinct` and `matches`, `PlaceSummary::key_names`; `TokenFilter`,
+   `FilteredOut`, `HiddenTokens`, `FilterBar` and `FILTER_BAR_WIDTH`;
+   `RemoteNet::fetch_distinct`, `distinct_answer`, `knows_every_token`,
+   `query` and `query_answer` (`QueryAnswer`, `QueryMatch`); the filter bar,
+   `K` and the Filter button, the banner, the `matching / count` labels, the
+   status line's `filter:`, the tooltip's and the inspector's rows, the
+   dashed keyed edge, and the camera's fit beside the bar. Headless tests
+   in `tests/keys.rs` (keys from a state, a `fired`, an `added` and a
+   `mutated`; `hidden` moving the version and the count; keyed edges and
+   their filters, drawn; the `Mammal` tab and its counts, toggles, `all`
+   and clear; tokens judged as they arrive and change; the composition with
+   a `ViewFilter`; the refused and the dropped selection; `distinct` from
+   the mirror and from the process; a `query`; the Rust runner's state
+   machine in process over `wildlife`, the core's example included by path,
+   through a migration; and the same net in process), in-crate tests of the
+   wire, the panel, the bar, the banner and its click, `K`, and the hidden
+   token's visibility, and a process test against the Rust runner's
+   `wildlife` (the spec's done-when), which skips when the example binary
+   predates the keys. Settled on the way: hidden tokens keep their entities;
+   tabs mode drops the key's clause; the projection deferred; `|` for the
+   banner's `·`.
+
 ## 10. Decisions of this pass
 
 - **Own wire types, not `petritype_runner::protocol`.** The runner's types
@@ -943,8 +1117,57 @@ Slices, each with tests, each approved before it starts:
   mirror spawns them) must add the field. `PlaceSummary` and the new
   `InnerNet` and `Address` are `#[non_exhaustive]`; `Palette` gained
   methods, not fields, and `Transport` a method with a default.
+- **The token filter is separate from the view filter and composes with
+  it** (2026-10-09, the spec's §7): `ViewFilter` decides the layout, which
+  is rebuilt when it changes; `TokenFilter` decides which tokens of the
+  shown places are drawn, which needs no layout. One resource for both
+  would have rebuilt the view on every toggle.
+- **A hidden token keeps its entity** (2026-10-09), marked `FilteredOut`,
+  rather than being despawned as a hidden node is. The token entities stay
+  exactly the mirror's tokens, which every animation path relies on (a
+  hidden token consumed by a firing still departs, unseen, and one produced
+  still arrives); a toggle marks and unmarks rather than rebuilding; and
+  the hidden count is a count of marked entities.
+- **Matching asks the keys alone** (2026-10-09): `NetView::matches` runs
+  `Filter::matches` on the token's keys, after `places` and `prefix`, for
+  either source. A `{key, param}` clause matches nothing in the viewer,
+  which knows no parameter values over the wire; a net in process could
+  read them (`Net::matches`), and a filter that differed by source would
+  show one net two ways.
+- **Tabs mode replaces the key's toggles** (2026-10-09): turning tabs on
+  for a key drops that key's clause, so that the tab chosen is the whole
+  of what the filter says about it and no toggle hides behind the tabs.
+- **The banner is a button in the bar** (2026-10-09), before the status
+  line, rather than a strip under the bar: the camera's fit already keeps
+  the bar clear, and the Descend and Up buttons set the pattern of a button
+  that comes and goes. Its text is `5 tokens hidden by filter | clear`: the
+  brief's `·` is not in Bevy's bundled font, as `›` was not (above).
+- **`K` toggles the filter bar** (2026-10-09): `F` is fit, and `K` (keys)
+  was free. The bar is on the left, so that it and the inspector can be
+  open together; the fit keeps it clear by adding its width to the left
+  margin, and `fit_room` is unchanged for callers.
+- **`distinct` is asked only when the mirror knows less than the net**
+  (2026-10-09), once per key when the bar opens: otherwise the mirror's own
+  values are all of them, and a request per key per open would be traffic
+  for nothing.
+- **Key names are interned** (2026-10-09): the core's `Keys` holds
+  `&'static str` names, so a remote token's keys, to be the same `Keys` a
+  net in process gives and to be asked with `Filter::matches`, need names
+  that live for ever. Each distinct name is leaked once; the alternative, a
+  second keys type of the viewer's own, would have made `NetView::keys`
+  answer two ways.
+- **The projection is deferred** (2026-10-09, §3.6): off by default as the
+  brief asked, and not built, since it needs a refetch rule to keep counts
+  true and is pipe-only.
+- **`PlaceSummary` gained `key_names`, `ControlButton` two buttons, the bar
+  a fourth always-there button (Filter)** (2026-10-09): `PlaceSummary` is
+  `#[non_exhaustive]`, so the field is additive; the bar's tests count one
+  more button. `TokenView` is unchanged: whether a token is hidden is a
+  component of its own, `FilteredOut`, as `TokenOverflow` is.
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
   §5.1); the richer local token view (`local()` is where it would go);
   descending into a net in process, deeper than one level, or over HTTP
-  (§3.5).
+  (§3.5); the projection (`set_filter`, §3.6); keys of inner tokens by
+  path (`NETS_AS_TOKENS.md` R8); a search over labels (keys are the
+  searchable surface, spec R7).

@@ -171,6 +171,13 @@ impl Palette {
         self.page.with_alpha(1.0)
     }
 
+    /// The banner that says how many tokens the token filter hides: the
+    /// colour of a transition Repeat Step chose, opaque, which stands out of
+    /// the bar in either theme and reads with the button text on it.
+    pub fn banner(&self) -> Color {
+        self.transition_selected.with_alpha(1.0)
+    }
+
     /// The colour a [`Paint`] role stands for.
     pub fn of(&self, paint: Paint) -> Color {
         match paint {

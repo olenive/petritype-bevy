@@ -6,16 +6,19 @@
 //! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
 //! from a pool that only grows: a refresh rewrites the rows' text and hides
 //! the ones it does not need, and happens only when something it shows
-//! could have changed. It never writes to the net.
+//! could have changed. It never writes to the net, and never shows a token
+//! the [`TokenFilter`] hides: a place lists its matching tokens and says how
+//! many are hidden.
 
 use std::collections::HashMap;
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use petritype::{EdgeInfo, PlaceId, TokenId, TransitionId};
+use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, TokenId, TransitionId};
 
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
+use crate::filter::{TokenFilter, filter_text};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::reader::{Epoch, NetReader, NetView};
@@ -23,7 +26,9 @@ use crate::remote::{RemoteNet, TokenValue};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
-use crate::view::{GhostView, TokenOverflow, TransitionState, TransitionView, ViewIndex};
+use crate::view::{
+    FilteredOut, GhostView, TokenOverflow, TransitionState, TransitionView, ViewIndex,
+};
 
 /// How many of a place's tokens the panel lists.
 const TOKEN_ROWS: usize = 50;
@@ -181,6 +186,7 @@ fn refresh_panel(
     executor: Res<Executor>,
     theme: Res<Theme>,
     index: Res<ViewIndex>,
+    token_filter: Res<TokenFilter>,
     views: Query<&TransitionView>,
     roots: Query<Entity, With<InspectorRoot>>,
     mut rows: Query<(&PanelRow, &mut Text, &mut TextFont, &mut Node), Without<InspectorRoot>>,
@@ -216,12 +222,20 @@ fn refresh_panel(
         executor: *executor,
         remote: net.remote().map(RemoteNet::revision),
     };
-    if *shown == Some(key) && !stats.is_changed() {
+    if *shown == Some(key) && !stats.is_changed() && !token_filter.is_changed() {
         return;
     }
     *shown = Some(key);
 
-    let content = panel_rows(&net, *selection, &stats, view_state, *mode, *executor);
+    let content = panel_rows(
+        &net,
+        *selection,
+        &stats,
+        view_state,
+        *mode,
+        *executor,
+        &token_filter,
+    );
     let mut used = vec![false; content.len()];
     for (row, mut text, mut font, mut node) in &mut rows {
         match content.get(row.0) {
@@ -304,7 +318,7 @@ fn draw_selection(
     index: Res<ViewIndex>,
     layout: Res<Layout>,
     theme: Res<Theme>,
-    nodes: Query<(&GlobalTransform, Has<TokenOverflow>)>,
+    nodes: Query<(&GlobalTransform, Has<TokenOverflow>, Has<FilteredOut>)>,
     ghosts: Query<(&GhostView, &GlobalTransform)>,
 ) {
     let colour = theme.palette().of(Paint::Selection);
@@ -328,10 +342,10 @@ fn draw_selection(
         Selection::Transition(t) => index.transitions.get(&t),
         Selection::Token { token, .. } => index.tokens.get(&token),
     };
-    let Some((at, hidden)) = entity.and_then(|&e| nodes.get(e).ok()) else {
+    let Some((at, overflow, filtered)) = entity.and_then(|&e| nodes.get(e).ok()) else {
         return;
     };
-    if hidden {
+    if overflow || filtered {
         return;
     }
     let centre = at.translation().truncate();
@@ -372,6 +386,19 @@ fn token_number(token: TokenId) -> String {
     format!("#{token}")
 }
 
+/// How an input edge reads its place, as the panel says it: `Take`, or for
+/// a keyed edge its filter too, `TakeWhere class in {Bird}`.
+fn edge_kind_text(
+    kind: EdgeKind,
+    filter: Option<&Filter>,
+    place_name: impl Fn(PlaceId) -> String,
+) -> String {
+    match filter {
+        Some(filter) => format!("{kind:?} {}", filter_text(filter, place_name)),
+        None => format!("{kind:?}"),
+    }
+}
+
 /// Everything the panel says, row by row.
 fn panel_rows(
     net: &NetView,
@@ -380,6 +407,7 @@ fn panel_rows(
     view_state: Option<TransitionState>,
     mode: RunMode,
     executor: Executor,
+    token_filter: &TokenFilter,
 ) -> Vec<Row> {
     let places = net.places();
     let transitions = net.transitions();
@@ -395,6 +423,8 @@ fn panel_rows(
     let transition_name =
         |t: TransitionId| transition_names.get(&t).copied().unwrap_or("<unknown>");
     let body = |text: String| Row::new(RowKind::Body, text);
+    let filtering = token_filter.is_active();
+    let effective = token_filter.effective();
     let mut rows = Vec::new();
 
     match selection {
@@ -422,6 +452,12 @@ fn panel_rows(
             if let Some(remote) = net.remote() {
                 rows.extend(remote_rows(remote).into_iter().map(body));
             }
+            if filtering {
+                rows.push(body(format!(
+                    "token filter: {}",
+                    filter_text(&effective, |p| place_name(p).to_string())
+                )));
+            }
             rows.push(Row::new(RowKind::Heading, "Click a place or transition."));
         }
         Selection::Place(place) => {
@@ -435,7 +471,24 @@ fn panel_rows(
                 "token type: {}",
                 truncate(&info.type_name, TYPE_CHARS)
             )));
-            rows.push(body(format!("count: {}", info.count)));
+            // Only the tokens the token filter lets through are listed; the
+            // rest are counted, never shown.
+            let (matching, hidden): (Vec<TokenId>, Vec<TokenId>) = net
+                .tokens(place)
+                .into_iter()
+                .partition(|&token| !filtering || net.matches(&effective, place, token));
+            if filtering {
+                rows.push(body(format!(
+                    "count: {} ({} hidden by the token filter)",
+                    info.count,
+                    hidden.len()
+                )));
+            } else {
+                rows.push(body(format!("count: {}", info.count)));
+            }
+            if !info.key_names.is_empty() {
+                rows.push(body(format!("keys: {}", info.key_names.join(", "))));
+            }
             if info.nested {
                 rows.push(body(if info.passive {
                     "holds nets: yes, stepped only by an outer body".to_string()
@@ -447,11 +500,18 @@ fn panel_rows(
                 "order: FIFO, the oldest token is taken first".to_string(),
             ));
 
-            rows.push(Row::new(RowKind::Heading, "Tokens"));
-            if info.count == 0 {
+            rows.push(Row::new(
+                RowKind::Heading,
+                if filtering {
+                    format!("Tokens ({} hidden)", hidden.len())
+                } else {
+                    "Tokens".to_string()
+                },
+            ));
+            if matching.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            for token in net.tokens(place).into_iter().take(TOKEN_ROWS) {
+            for &token in matching.iter().take(TOKEN_ROWS) {
                 let label = net.label(place, token).unwrap_or_default();
                 rows.push(body(format!(
                     "{} {}",
@@ -459,8 +519,14 @@ fn panel_rows(
                     truncate(&label, ROW_LABEL_CHARS)
                 )));
             }
-            if info.count > TOKEN_ROWS {
-                rows.push(body(format!("... and {} more", info.count - TOKEN_ROWS)));
+            // Past what is listed: the matching tokens beyond the rows, and
+            // for a remote place, the tokens the mirror does not know.
+            let rest = info.count - hidden.len().min(info.count);
+            if rest > TOKEN_ROWS.min(matching.len()) {
+                rows.push(body(format!(
+                    "... and {} more",
+                    rest - TOKEN_ROWS.min(matching.len())
+                )));
             }
 
             let mut takers = Vec::new();
@@ -471,8 +537,14 @@ fn panel_rows(
                         place: p,
                         transition,
                         kind,
+                        filter,
+                        ..
                     } if p == place => {
-                        takers.push(format!("{} ({kind:?})", transition_name(transition)));
+                        takers.push(format!(
+                            "{} ({})",
+                            transition_name(transition),
+                            edge_kind_text(kind, filter.as_ref(), |p| place_name(p).to_string())
+                        ));
                     }
                     EdgeInfo::Output {
                         transition,
@@ -530,8 +602,24 @@ fn panel_rows(
             if info.inputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
+            // A keyed edge's filter, from the edges: the summary's inputs
+            // carry the kind alone.
+            let edges = net.edges();
             for &(place, kind) in &info.inputs {
-                rows.push(body(format!("{} ({kind:?})", place_name(place))));
+                let filter = edges.iter().find_map(|edge| match edge {
+                    EdgeInfo::Input {
+                        place: p,
+                        transition: t,
+                        filter,
+                        ..
+                    } if *p == place && *t == transition => filter.as_ref(),
+                    _ => None,
+                });
+                rows.push(body(format!(
+                    "{} ({})",
+                    place_name(place),
+                    edge_kind_text(kind, filter, |p| place_name(p).to_string())
+                )));
             }
             rows.push(Row::new(RowKind::Heading, "Outputs"));
             if info.outputs.is_empty() {
@@ -568,6 +656,20 @@ fn panel_rows(
                 ));
                 return rows;
             };
+            // Never shown: the selection refuses such a token, and this says
+            // nothing of it in the frame before it does.
+            if filtering && !net.matches(&effective, place, token) {
+                rows.push(body(
+                    "This token is hidden by the token filter.".to_string(),
+                ));
+                return rows;
+            }
+            if let Some(keys) = net.keys(place, token).filter(|keys| !keys.is_empty()) {
+                rows.push(Row::new(RowKind::Heading, "Keys"));
+                for (name, value) in keys.iter() {
+                    rows.push(body(format!("{name}: {value}")));
+                }
+            }
             rows.push(Row::new(RowKind::Heading, "Label"));
             rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
             if let Some(nets) = net.inner_nets(place, token) {
@@ -688,6 +790,7 @@ mod tests {
             None,
             RunMode::Idle,
             Executor::Threads,
+            &TokenFilter::default(),
         );
         let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
         assert!(texts.contains(&"connection: describing"), "{texts:?}");
@@ -715,6 +818,7 @@ mod tests {
             None,
             RunMode::Idle,
             Executor::Threads,
+            &TokenFilter::default(),
         );
         let shown = texts(&rows);
         let at = shown
@@ -736,6 +840,7 @@ mod tests {
             None,
             RunMode::Idle,
             Executor::Threads,
+            &TokenFilter::default(),
         );
         assert!(!texts(&rows).contains(&"Inner nets"));
     }
@@ -790,6 +895,7 @@ mod tests {
             None,
             RunMode::Idle,
             Executor::Threads,
+            &TokenFilter::default(),
         );
         let shown = texts(&rows);
         assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
@@ -797,6 +903,83 @@ mod tests {
             shown.contains(&"descending needs a remote source"),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn a_place_lists_only_its_matching_tokens_and_a_token_shows_its_keys() {
+        use crate::remote::testing::live_zoo;
+        let (remote, _handle) = live_zoo();
+        let (forest, robin, fox) = (PlaceId::new(0), TokenId::new(0), TokenId::new(1));
+        let mut mammals = TokenFilter::default();
+        mammals.toggle("class", "Mammal".into());
+        let rows = |selection, filter: &TokenFilter| {
+            panel_rows(
+                &NetView::of_remote(&remote),
+                selection,
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                filter,
+            )
+        };
+
+        let unfiltered = rows(Selection::Place(forest), &TokenFilter::default());
+        let shown = texts(&unfiltered);
+        for row in [
+            "count: 2",
+            "keys: species, class",
+            "Tokens",
+            "#0 Robin",
+            "#1 Fox",
+            "Migrate (TakeWhere class in {Bird})",
+        ] {
+            assert!(shown.contains(&row), "no {row:?} in {shown:?}");
+        }
+
+        let filtered = rows(Selection::Place(forest), &mammals);
+        let shown = texts(&filtered);
+        for row in [
+            "count: 2 (1 hidden by the token filter)",
+            "Tokens (1 hidden)",
+            "#1 Fox",
+        ] {
+            assert!(shown.contains(&row), "no {row:?} in {shown:?}");
+        }
+        assert!(!shown.contains(&"#0 Robin"), "{shown:?}");
+
+        let token = rows(
+            Selection::Token {
+                place: forest,
+                token: fox,
+            },
+            &mammals,
+        );
+        let shown = texts(&token);
+        let at = shown.iter().position(|t| *t == "Keys").expect("keys");
+        assert_eq!(
+            shown[at + 1..at + 4],
+            ["species: Fox", "class: Mammal", "Label"],
+            "the keys above the label, in declaration order"
+        );
+        let hidden = rows(
+            Selection::Token {
+                place: forest,
+                token: robin,
+            },
+            &mammals,
+        );
+        let shown = texts(&hidden);
+        assert!(
+            shown.contains(&"This token is hidden by the token filter."),
+            "{shown:?}"
+        );
+        assert!(!shown.contains(&"Robin") && !shown.contains(&"Label"));
+
+        let transition = rows(Selection::Transition(TransitionId::new(0)), &mammals);
+        assert!(texts(&transition).contains(&"Forest (TakeWhere class in {Bird})"));
+        let overview = rows(Selection::None, &mammals);
+        assert!(texts(&overview).contains(&"token filter: class in {Mammal}"));
     }
 
     #[test]

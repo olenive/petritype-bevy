@@ -13,7 +13,8 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use petritype::{
-    EdgeInfo, EdgeKind, Event, Net, PlaceId, PlaceInfo, TokenId, TransitionId, TransitionInfo,
+    EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, TokenId,
+    TransitionId, TransitionInfo,
 };
 
 use crate::mirror::NetRes;
@@ -70,6 +71,9 @@ pub struct PlaceSummary {
     pub nested: bool,
     /// Whether those nets fire only when an outer body steps them.
     pub passive: bool,
+    /// The keys it derives from its tokens, in declaration order; empty for
+    /// a place that declares none (DESIGN §3.6).
+    pub key_names: Vec<String>,
 }
 
 /// One net a token holds, as every source can describe it (DESIGN §3.5).
@@ -286,6 +290,79 @@ impl<'a> NetView<'a> {
         }
     }
 
+    /// How many of `place`'s tokens the view can know about: all of them
+    /// for a net in process, the listed prefix for a remote net (DESIGN
+    /// §4.3). Tokens past it have no entities, and nothing is known of their
+    /// keys.
+    pub(crate) fn known(&self, place: PlaceId) -> usize {
+        match self.source {
+            Source::Local(net) => net.count(place),
+            Source::Remote(remote) => remote.mirror().known(place),
+        }
+    }
+
+    /// A token's keys, or `None` if it is not in `place`, or its place
+    /// declares none (DESIGN §3.6). A net in process derives them now
+    /// (`Net::keys`); a remote one answers with the keys the last entry that
+    /// listed the token carried.
+    pub fn keys(&self, place: PlaceId, token: TokenId) -> Option<Keys> {
+        match self.source {
+            Source::Local(net) => net.keys(place, token),
+            Source::Remote(remote) => remote.mirror().keys(place, token).cloned(),
+        }
+    }
+
+    /// The values `key` takes over the net's tokens, in order of first
+    /// appearance (place order, then token order): what a filter bar makes
+    /// its toggles and tabs of. Empty for a key no place declares.
+    ///
+    /// A net in process answers from its index (`Net::distinct_values`). A
+    /// remote net answers with the last `distinct` its process answered in
+    /// this generation ([`RemoteNet::fetch_distinct`]), then any value of
+    /// the tokens the mirror knows that it lacks; before an answer, with the
+    /// known tokens' values alone, which are all of them unless a place holds
+    /// more tokens than the mirror knows.
+    pub fn distinct(&self, key: &str) -> Vec<KeyValue> {
+        match self.source {
+            Source::Local(net) => net.distinct_values(key, None),
+            Source::Remote(remote) => {
+                let mut values: Vec<KeyValue> =
+                    remote.distinct_answer(key).unwrap_or_default().to_vec();
+                for value in remote.mirror().distinct(key) {
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+                values
+            }
+        }
+    }
+
+    /// Whether a token passes `filter`: it is in a place the filter covers
+    /// ([`places`](Filter::places), [`prefix`](Filter::prefix)) and its keys
+    /// pass every clause, by [`Filter::matches`]. A token whose place
+    /// declares no keys passes only a filter without clauses, and a
+    /// [`Clause::IsParam`](petritype::Clause::IsParam) passes nothing: the
+    /// viewer asks with the keys alone, from either source. A token that
+    /// is not in `place` is asked as one without keys would be.
+    pub fn matches(&self, filter: &Filter, place: PlaceId, token: TokenId) -> bool {
+        if filter
+            .places
+            .as_ref()
+            .is_some_and(|places| !places.contains(&place))
+        {
+            return false;
+        }
+        if let Some(prefix) = &filter.prefix
+            && !self
+                .place(place)
+                .is_some_and(|info| info.name.starts_with(prefix.as_str()))
+        {
+            return false;
+        }
+        filter.matches(&self.keys(place, token).unwrap_or_default())
+    }
+
     /// The nets a token holds, in the token's own order, or `None` for a
     /// token that holds none, or is not in `place` (DESIGN §3.5). A remote
     /// token that arrived by a notification has none until the read its
@@ -440,6 +517,7 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
         serializable: info.serializable,
         nested: info.nested,
         passive: info.passive,
+        key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
     }
 }
 

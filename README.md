@@ -46,17 +46,20 @@ under the Python or the Rust runner ([Try it](#try-it)).
 | **Light** / **Dark** button, or `T` | Switch the theme (dark by default). |
 | **Fit** button, or `F` | Frame the whole net again, and keep it framed until the next pan or zoom. Lit while the camera follows the net. |
 | **Inspector** button, or `I` | Show or hide the inspector panel. |
+| **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
+| **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides. One click clears it. |
 | Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. |
 | `Escape` | Clear the selection. |
 | **Descend** button, or `Enter` | Remote nets only: with a token that holds nets selected, show the first of its nets in place of the whole net. The button is there only then. Works in a read-only view. |
 | **Up** button, or `Backspace` | Back up to the whole net after a descend. The button is there only while descended. Works in a read-only view. |
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. |
 | Left or middle drag | Pan. A press and release that moves less than 4 pixels is a click. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`), a transition's name and state, or a place's name and count. |
+| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
-many transitions are `in flight`, and that `F` fits the view. While an
-inner net is shown it starts with where it is, `transit > Depot/#17/cabin`.
+many transitions are `in flight`, the token filter if one is active
+(`filter: class in {Mammal}`), and that `F` fits the view. While an inner
+net is shown it starts with where it is, `transit > Depot/#17/cabin`.
 
 ## Camera and inspector
 
@@ -73,9 +76,11 @@ token type, its count, the tokens in it (oldest first, up to 50), and the
 transitions that read or take from it and fill it. For a transition: its
 state, current priority, whether it is enabled, in flight and detachable,
 how many times it has fired, its last failure, its inputs, outputs and
-parameters. For a token: its place and its full label, and, with this
+parameters. For a token: its place, its keys, its full label, and, with this
 crate's `serde` feature, its JSON if the place is serializable. The selected
-node gets a ring in the theme's selection colour.
+node gets a ring in the theme's selection colour. While a token filter is
+active, a place lists only its matching tokens and says how many are
+hidden, and a hidden token cannot be selected.
 
 `Selection`, `Inspector` and `FiringStats` are plain resources kept by
 `MirrorPlugin`, so they work, and are tested, without a window. A click
@@ -350,6 +355,55 @@ Tokens are small circles packed inside their place: one in the centre, a ring
 of 6, then a ring of 12. A place holding more than 19 draws 19 and its count
 says the rest.
 
+## Keys and the token filter
+
+A place may declare *keys*, named attributes its tokens carry
+(`NetBuilder::keys` in the core; `key_names` and `keys` on the wire,
+protocol §13): a habitat holding species keys each by `species`, `class`
+and `diet`. The inspector shows a token's keys above its label, and the
+token filter draws only the tokens whose keys you choose.
+
+Press `K` (or **Filter**) for the filter bar, on the left. It lists the
+keys of the places shown and, under each, its values as toggles: one click
+on `Mammal` draws only mammals, a second on `Bird` birds and mammals too. A
+key's **tabs** switch turns its values into tabs, `all` and one per value,
+one of them chosen. Tokens the filter hides are not drawn and cannot be
+selected, but they are never taken for absent: a place's count reads
+`matching / count` (`1 / 2 tokens`), its tooltip says how many are hidden,
+the status line names the filter, and a banner before the status line reads
+`5 tokens hidden by filter | clear`, one click clearing it. The token filter
+composes with the [view filter](#filtered-views): a token is drawn when its
+place is shown and it matches.
+
+It is a resource, `TokenFilter`, which any system can set:
+
+```rust
+fn mammals_only(mut filter: ResMut<TokenFilter>) {
+    filter.set_tabs(Some("class".into()));
+    filter.select_tab(Some("Mammal".into()));
+}
+```
+
+or with `toggle(key, value)`, `clear()`, or a core `Filter` in its
+`filter` field (whose `places` and `prefix` the bar leaves alone).
+`HiddenTokens` says how many tokens of each shown place it hides, and a
+hidden token's entity carries `FilteredOut`. It works the same for a net
+in process and for a remote one. For a remote place holding more tokens
+than its state listed, the viewer knows the keys of the listed ones only:
+its count reads `1+ / 300 tokens`, and when the filter bar opens the
+process is asked for each key's values over the whole net (`distinct`).
+`RemoteNet::query` asks the process for every token a filter lets through,
+with its data. A keyed edge, which takes the oldest token its filter
+accepts, is drawn dashed, and the inspector shows its filter.
+
+```
+cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
+cargo run --example remote -- --net wildlife -- ../petritype-rs/target/debug/examples/parcel_runner
+```
+
+shows the keys' conformance net: species in habitats, with `class`, `diet`
+and `species` to filter by.
+
 ## The plugins
 
 `PetritypePlugin` is `MirrorPlugin` + `RenderPlugin`.
@@ -378,8 +432,9 @@ Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
 frame that the set of token entities *is* the net's marking.
 `tests/inspect.rs` does the same for the selection, the firing statistics and
 the camera (with a window and a camera spawned by hand), and
-`tests/remote.rs` and `tests/remote_drive.rs` for a remote net, and
-`tests/nested.rs` for tokens that hold nets.
+`tests/remote.rs` and `tests/remote_drive.rs` for a remote net,
+`tests/nested.rs` for tokens that hold nets, and `tests/keys.rs` for keys
+and the token filter.
 `tests/remote_process.rs` spawns the real runners and drives them in real
 time: the Rust runner from `PETRITYPE_RUNNER_BIN`, or from
 `../petritype-rs/target/debug/examples/parcel_runner` once that is built,
@@ -388,7 +443,8 @@ such as `uv run --directory ../petritype python -m petritype.runner
 --module tests.protocol_nets.parcel_distribution`. The slow-body test
 derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`. A test whose runner is
-not there says what to set and passes. `tests/remote_http.rs`, with
+not there says what to set and passes, as does the token filter's, on
+`wildlife`, under an example binary built before the keys. `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
 on a local socket, and against a real server when `PETRITYPE_SERVER_URL`,
 `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.

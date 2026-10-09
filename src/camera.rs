@@ -3,9 +3,10 @@
 //! [`ViewCamera`] says whether the camera follows the net by itself. While
 //! [`auto_fit`](ViewCamera::auto_fit) is on, the camera frames the whole
 //! drawing in the free part of the window (below the control bar, left of
-//! the inspector when it is open) and reframes whenever the layout, the
-//! window size, the inspector or the [`FitMargin`] changes. The first pan or
-//! zoom turns it off; `F`, the Fit button and Reset turn it back on.
+//! the inspector and right of the filter bar when they are open) and
+//! reframes whenever the layout, the window size, the inspector, the filter
+//! bar or the [`FitMargin`] changes. The first pan or zoom turns it off;
+//! `F`, the Fit button and Reset turn it back on.
 //!
 //! An app that draws its own UI over the window (a toolbar under the control
 //! bar, say) sets [`FitMargin`] to the room that UI takes, and the fit
@@ -24,6 +25,8 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::controls::BAR_HEIGHT;
+use crate::filter::FilterBar;
+use crate::filter_bar::FILTER_BAR_WIDTH;
 use crate::layout::{Direction, Layout};
 use crate::mirror::MirrorSystems;
 use crate::remote::RemoteNet;
@@ -511,13 +514,16 @@ fn refit_on_address(
 }
 
 /// Frames the layout in the free part of the window whenever the layout,
-/// the window size, the inspector or the [`FitMargin`] changes, or a fit was asked for — but
-/// only moves the camera while [`ViewCamera::auto_fit`] is on. The fitting
-/// scale is kept up to date either way, because the zoom limits hang off
-/// it.
+/// the window size, the inspector, the filter bar or the [`FitMargin`]
+/// changes, or a fit was asked for — but only moves the camera while
+/// [`ViewCamera::auto_fit`] is on. The fitting scale is kept up to date
+/// either way, because the zoom limits hang off it. The open filter bar
+/// comes off the left of the room, as the app's own left margin does.
+#[allow(clippy::too_many_arguments)]
 fn fit_camera(
     layout: Res<Layout>,
     inspector: Res<Inspector>,
+    bar: Option<Res<FilterBar>>,
     margin: Res<FitMargin>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
@@ -531,7 +537,11 @@ fn fit_camera(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    let key = (bounds, size, inspector.open, *margin);
+    let mut margin = *margin;
+    if bar.is_some_and(|bar| bar.open) {
+        margin.left = margin.left.max(0.0) + FILTER_BAR_WIDTH;
+    }
+    let key = (bounds, size, inspector.open, margin);
     if *framed == Some(key) && !view.refit {
         return;
     }

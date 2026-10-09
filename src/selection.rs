@@ -13,10 +13,13 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
 
+use crate::filter::TokenFilter;
 use crate::layout::Layout;
 use crate::mirror::PetritypeEvent;
 use crate::reader::{Epoch, NetReader};
-use crate::view::{GhostView, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex};
+use crate::view::{
+    FilteredOut, GhostView, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex,
+};
 
 /// What the inspector is showing: nothing in particular, or one place,
 /// transition or token.
@@ -192,15 +195,38 @@ pub(crate) fn forget_hidden_selection(index: Res<ViewIndex>, mut selection: ResM
     }
 }
 
+/// Refuses a selected token the [`TokenFilter`] hides, clearing it: a click
+/// cannot pick one (it is not drawn), and a token that becomes hidden while
+/// selected is deselected, so that the inspector never shows a hidden
+/// token. A selected token that is gone stays selected, as it always has,
+/// and the inspector says it is gone.
+pub(crate) fn refuse_filtered_selection(
+    net: NetReader,
+    filter: Res<TokenFilter>,
+    mut selection: ResMut<Selection>,
+) {
+    let Selection::Token { place, token } = *selection else {
+        return;
+    };
+    if !filter.is_active() {
+        return;
+    }
+    let net = net.view();
+    if net.label(place, token).is_some() && !net.matches(&filter.effective(), place, token) {
+        *selection = Selection::None;
+    }
+}
+
 /// Turns each [`CanvasClick`] into a [`Selection`], and opens the
-/// inspector when the click picked something.
+/// inspector when the click picked something. A token the token filter
+/// hides is not there to pick.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
     layout: Res<Layout>,
     mut selection: ResMut<Selection>,
     mut inspector: ResMut<Inspector>,
-    tokens: Query<(&TokenView, &Transform), Without<TokenOverflow>>,
+    tokens: Query<(&TokenView, &Transform), (Without<TokenOverflow>, Without<FilteredOut>)>,
     transitions: Query<(&TransitionView, &Transform)>,
     places: Query<(&PlaceView, &Transform)>,
     ghosts: Query<(&GhostView, &Transform)>,

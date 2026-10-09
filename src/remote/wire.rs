@@ -3,7 +3,9 @@
 //! These are the protocol's shapes as a viewer needs them, and they are
 //! lenient where the runner's own types are strict. Every optional field
 //! defaults, unknown fields are ignored, a transition's `detail` is a free
-//! value, and a produced entry may have three elements or four. A line this
+//! value, a produced entry may have three elements, four or five, and a
+//! token's keys keep only the values a key may have (a string, an integer
+//! or a boolean), dropping any other with its key. A line this
 //! version cannot read is skipped with a warning and never closes the
 //! connection; an unknown notification is skipped quietly, as protocol §2
 //! asks.
@@ -15,6 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bevy::log::{debug, warn};
+use petritype::KeyValue;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use serde_json::Value;
@@ -271,6 +274,10 @@ pub(crate) struct Place {
     /// Whether those nets are stepped only by an outer body (§12.3).
     #[serde(default)]
     pub(crate) passive: bool,
+    /// The keys it derives from its tokens, in declaration order (§13.1);
+    /// absent for a place that declares none.
+    #[serde(default)]
+    pub(crate) key_names: Vec<String>,
 }
 
 /// A transition in [`Topology`].
@@ -298,6 +305,88 @@ pub(crate) struct Edge {
     /// The output slot.
     #[serde(default)]
     pub(crate) slot: Option<usize>,
+    /// The filter of a keyed edge (`take_where`, `mutate_where`), as
+    /// declared (§13.5).
+    #[serde(default)]
+    pub(crate) filter: Option<Filter>,
+}
+
+/// A filter as the protocol writes it (§13.2): clauses by key, and the
+/// places by name. A clause with neither `values` nor `param` is kept and
+/// read as accepting nothing; a value that is not a key value is dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub(crate) struct Filter {
+    /// Every one must pass.
+    #[serde(default)]
+    pub(crate) clauses: Vec<Clause>,
+    /// The places to look in, by name.
+    #[serde(default)]
+    pub(crate) places: Option<Vec<String>>,
+    /// The start of the name of every place to look in.
+    #[serde(default)]
+    pub(crate) prefix: Option<String>,
+}
+
+/// One clause of a [`Filter`]: `{key, values}` or `{key, param}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub(crate) struct Clause {
+    /// The key's name.
+    #[serde(default)]
+    pub(crate) key: String,
+    /// The accepted values.
+    #[serde(default, deserialize_with = "key_values")]
+    pub(crate) values: Option<Vec<KeyValue>>,
+    /// The net parameter whose value is accepted.
+    #[serde(default)]
+    pub(crate) param: Option<String>,
+}
+
+/// A JSON value as a key value: a string, an integer that fits an `i64`, or
+/// a boolean (protocol §13.1); `None` for anything else.
+pub(crate) fn key_value(value: &Value) -> Option<KeyValue> {
+    match value {
+        Value::String(text) => Some(KeyValue::Str(text.clone())),
+        Value::Number(number) => number.as_i64().map(KeyValue::Int),
+        Value::Bool(flag) => Some(KeyValue::Bool(*flag)),
+        _ => None,
+    }
+}
+
+/// A key value as the JSON value it is on the wire.
+pub(crate) fn key_value_json(value: &KeyValue) -> Value {
+    match value {
+        KeyValue::Str(text) => Value::String(text.clone()),
+        KeyValue::Int(number) => Value::from(*number),
+        KeyValue::Bool(flag) => Value::Bool(*flag),
+    }
+}
+
+/// A token's keys, `{name: value}`, keeping the values a key may have and
+/// dropping any other with its key; anything but an object is no keys.
+fn keys_from(value: Option<Value>) -> Option<BTreeMap<String, KeyValue>> {
+    let Value::Object(map) = value? else {
+        return None;
+    };
+    Some(
+        map.into_iter()
+            .filter_map(|(name, value)| Some((name, key_value(&value)?)))
+            .collect(),
+    )
+}
+
+/// Reads a token's `keys` leniently (see [`keys_from`]).
+fn keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, KeyValue>>, D::Error> {
+    Ok(keys_from(Option::<Value>::deserialize(deserializer)?))
+}
+
+/// Reads a list of key values leniently, dropping any other value.
+fn key_values<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<KeyValue>>, D::Error> {
+    Ok(Option::<Vec<Value>>::deserialize(deserializer)?
+        .map(|values| values.iter().filter_map(key_value).collect()))
 }
 
 /// One transition's state (protocol §5.2).
@@ -339,6 +428,11 @@ pub(crate) struct PlaceMarking {
     /// The oldest, capped.
     #[serde(default)]
     pub(crate) tokens: Vec<Token>,
+    /// How many of them a connection's filter lets through, while one is
+    /// set (§13.4); the tokens are then only those.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) matching: Option<usize>,
 }
 
 /// A token on the wire.
@@ -359,6 +453,9 @@ pub(crate) struct Token {
     /// The nets it holds, only when it holds some (protocol §12.2).
     #[serde(default)]
     pub(crate) nets: Option<Vec<NetRef>>,
+    /// Its keys, only when its place declares some (protocol §13.1).
+    #[serde(default, deserialize_with = "keys")]
+    pub(crate) keys: Option<BTreeMap<String, KeyValue>>,
 }
 
 /// One net a token holds, as a token entry lists it (protocol §12.2).
@@ -423,6 +520,11 @@ pub(crate) struct PlaceTokens {
     /// The page.
     #[serde(default)]
     pub(crate) tokens: Vec<Token>,
+    /// How many tokens of the place a connection's filter lets through,
+    /// while one is set (§13.4).
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) matching: Option<usize>,
     /// Whether tokens follow it.
     #[serde(default)]
     pub(crate) has_more: bool,
@@ -496,6 +598,47 @@ pub(crate) struct StepResult {
     pub(crate) nested_id: Option<String>,
 }
 
+/// The answer to `query` (protocol §13.3).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct QueryResult {
+    /// The version it reflects.
+    #[serde(default)]
+    pub(crate) marking_version: u64,
+    /// How many tokens matched.
+    #[serde(default)]
+    pub(crate) count: usize,
+    /// The first `token_limit` of them.
+    #[serde(default)]
+    pub(crate) matches: Vec<QueryMatch>,
+}
+
+/// One token a `query` found.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct QueryMatch {
+    /// The place it is in.
+    pub(crate) place: String,
+    /// The token entry, keys included.
+    pub(crate) token: Token,
+    /// Its JSON value, where its place is serializable.
+    #[serde(default)]
+    pub(crate) json: Option<Value>,
+}
+
+/// The answer to `distinct` (protocol §13.3).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct DistinctResult {
+    /// The version it reflects.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) marking_version: u64,
+    /// The key asked about.
+    #[serde(default)]
+    pub(crate) key: String,
+    /// Its values, in order of first appearance.
+    #[serde(default, deserialize_with = "key_values")]
+    pub(crate) values: Option<Vec<KeyValue>>,
+}
+
 // ----- notifications ---------------------------------------------------------
 
 /// `[place, id]` of a consumed or removed token.
@@ -520,7 +663,8 @@ impl<'de> Deserialize<'de> for Consumed {
     }
 }
 
-/// `[place, id, label, color?]` of a produced token.
+/// `[place, id, label, color?, keys?]` of a produced token: the colour
+/// `null` when the keys follow it without one (protocol §7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Produced {
     /// The place it went to.
@@ -529,8 +673,10 @@ pub(crate) struct Produced {
     pub(crate) id: String,
     /// Its label.
     pub(crate) label: String,
-    /// Its colour, the fourth element when present.
+    /// Its colour, the fourth element when present and not `null`.
     pub(crate) color: Option<String>,
+    /// Its keys, the fifth element when its place declares keys.
+    pub(crate) keys: Option<BTreeMap<String, KeyValue>>,
 }
 
 impl<'de> Deserialize<'de> for Produced {
@@ -544,6 +690,7 @@ impl<'de> Deserialize<'de> for Produced {
             id: id.to_string(),
             label: label.to_string(),
             color: items.get(3).and_then(Value::as_str).map(str::to_string),
+            keys: keys_from(items.get(4).cloned()),
         })
     }
 }
@@ -655,6 +802,9 @@ pub(crate) enum Notification {
         /// Its colour.
         #[serde(default)]
         color: Option<String>,
+        /// Its keys, when its place declares some.
+        #[serde(default, deserialize_with = "keys")]
+        keys: Option<BTreeMap<String, KeyValue>>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -684,6 +834,25 @@ pub(crate) enum Notification {
         /// Its new label.
         #[serde(default)]
         label: Option<String>,
+        /// Its keys after the change, when its place declares some.
+        #[serde(default, deserialize_with = "keys")]
+        keys: Option<BTreeMap<String, KeyValue>>,
+        /// The version after it.
+        #[serde(default)]
+        marking_version: u64,
+        /// Whether the net process is running.
+        #[serde(default)]
+        running: bool,
+    },
+    /// Stands in for an `added`, `removed` or `mutated` about a token the
+    /// connection's filter hides (§13.4): it moves the version, and says
+    /// only where and what.
+    Hidden {
+        /// `"added"`, `"removed"` or `"mutated"`.
+        #[serde(default)]
+        kind: String,
+        /// The place it happened in.
+        place: String,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -842,7 +1011,7 @@ fn unknown() -> String {
 
 impl Notification {
     /// Every method this version reads; any other is skipped.
-    pub(crate) const METHODS: [&'static str; 17] = [
+    pub(crate) const METHODS: [&'static str; 18] = [
         "fired",
         "launched",
         "distributed",
@@ -850,6 +1019,7 @@ impl Notification {
         "added",
         "removed",
         "mutated",
+        "hidden",
         "toggled",
         "param_changed",
         "reloaded",
@@ -887,6 +1057,9 @@ impl Notification {
             | Notification::Mutated {
                 marking_version, ..
             }
+            | Notification::Hidden {
+                marking_version, ..
+            }
             | Notification::Toggled {
                 marking_version, ..
             }
@@ -908,6 +1081,7 @@ impl Notification {
             | Notification::Added { running, .. }
             | Notification::Removed { running, .. }
             | Notification::Mutated { running, .. }
+            | Notification::Hidden { running, .. }
             | Notification::Toggled { running, .. }
             | Notification::ParamChanged { running, .. }
             | Notification::Reloaded { running, .. }
@@ -1145,6 +1319,99 @@ mod tests {
             }]
         );
         assert_eq!(tokens[1].nets, None, "absent means none");
+    }
+
+    #[test]
+    fn keys_ride_on_produced_entries_added_mutated_and_tokens_leniently() {
+        let n = notification(
+            r##"{"method":"distributed","params":{"transition":"Settle",
+                "produced":[["Wetland","9","Robin",null,{"species":"Robin","legs":2,"weight":0.5}],
+                            ["Sky","10","Kite","#ff0000"]],
+                "marking_version":4}}"##,
+        );
+        let Notification::Distributed { produced, .. } = n else {
+            panic!("not distributed");
+        };
+        assert_eq!(produced[0].color, None, "null is no colour");
+        let keys = produced[0].keys.as_ref().expect("keys fifth");
+        assert_eq!(keys["species"], KeyValue::from("Robin"));
+        assert_eq!(keys["legs"], KeyValue::Int(2));
+        assert!(!keys.contains_key("weight"), "a float is no key value");
+        assert_eq!(
+            (produced[1].color.as_deref(), &produced[1].keys),
+            (Some("#ff0000"), &None)
+        );
+
+        let n = notification(
+            r#"{"method":"mutated","params":{"place":"Forest","id":"1",
+                "keys":{"class":"Bird","flies":true},"marking_version":5}}"#,
+        );
+        let Notification::Mutated { keys, label, .. } = n else {
+            panic!("not mutated");
+        };
+        assert_eq!(label, None);
+        assert_eq!(keys.expect("keys")["flies"], KeyValue::Bool(true));
+        let n = notification(
+            r#"{"method":"added","params":{"place":"Forest","id":"1","label":"x","keys":[1],
+                "marking_version":6}}"#,
+        );
+        assert!(
+            matches!(n, Notification::Added { keys: None, .. }),
+            "keys that are not an object are none"
+        );
+
+        let token: Token = serde_json::from_value(json!({"id": "1", "label": "x"})).unwrap();
+        assert_eq!(token.keys, None, "absent means the place declares none");
+    }
+
+    #[test]
+    fn hidden_is_a_state_notification() {
+        let n = notification(
+            r#"{"method":"hidden","params":{"kind":"added","place":"Forest","marking_version":7,"running":true}}"#,
+        );
+        assert_eq!(
+            n,
+            Notification::Hidden {
+                kind: "added".into(),
+                place: "Forest".into(),
+                marking_version: 7,
+                running: true,
+            }
+        );
+        assert_eq!((n.state_version(), n.running()), (Some(7), Some(true)));
+    }
+
+    #[test]
+    fn a_keyed_edge_carries_its_filter_and_a_place_its_key_names() {
+        let edge: Edge = serde_json::from_value(json!({
+            "place": "Forest", "transition": "Migrate", "direction": "in", "kind": "take_where",
+            "filter": {"clauses": [{"key": "class", "values": ["Bird", 3, true, null]},
+                                   {"key": "class", "param": "season"}, {"key": "odd"}],
+                       "places": ["Forest"], "prefix": "Fo"},
+        }))
+        .expect("it reads");
+        let filter = edge.filter.expect("a filter");
+        assert_eq!(
+            filter.clauses[0].values.as_deref(),
+            Some(&["Bird".into(), KeyValue::Int(3), KeyValue::Bool(true)][..])
+        );
+        assert_eq!(filter.clauses[1].param.as_deref(), Some("season"));
+        assert_eq!(
+            (
+                filter.clauses[2].values.as_ref(),
+                filter.clauses[2].param.as_ref()
+            ),
+            (None, None)
+        );
+        assert_eq!(filter.places.as_deref(), Some(&["Forest".to_string()][..]));
+        assert_eq!(filter.prefix.as_deref(), Some("Fo"));
+
+        let place: Place =
+            serde_json::from_value(json!({"name": "Forest", "key_names": ["species", "class"]}))
+                .unwrap();
+        assert_eq!(place.key_names, ["species", "class"]);
+        let bare: Place = serde_json::from_value(json!({"name": "Sky"})).unwrap();
+        assert!(bare.key_names.is_empty());
     }
 
     #[test]

@@ -19,6 +19,11 @@
 //! first of its nets in place of the outer one until
 //! [`RemoteNet::ascend`] (DESIGN §3.5).
 //!
+//! Tokens carry their keys, which the mirror keeps for the tokens it knows;
+//! [`RemoteNet::fetch_distinct`] asks the process for a key's values over
+//! the whole net, and [`RemoteNet::query`] for the tokens a filter lets
+//! through (DESIGN §3.6).
+//!
 //! The transports are in `transport` (a child process on pipes, and the
 //! scripted one) and, with the `http` feature, `http` (a net on a
 //! petritype-server worker, DESIGN §3.4).
@@ -36,7 +41,7 @@ use std::io;
 use std::process::Command;
 
 use bevy::prelude::*;
-use petritype::{PlaceId, TokenId};
+use petritype::{Filter, KeyValue, Keys, PlaceId, TokenId};
 use serde_json::{Value, json};
 
 #[cfg(feature = "http")]
@@ -103,6 +108,36 @@ pub enum TokenValue {
     Text(String),
 }
 
+/// What a `query` found (protocol §13.3), as
+/// [`RemoteNet::query_answer`] keeps it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct QueryAnswer {
+    /// The version the answer reflects.
+    pub marking_version: u64,
+    /// How many tokens matched, over the whole net.
+    pub count: usize,
+    /// The first `token_limit` of them, in place order then token order.
+    pub matches: Vec<QueryMatch>,
+}
+
+/// One token a `query` found, in the ids of the net shown.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct QueryMatch {
+    /// The place it is in.
+    pub place: PlaceId,
+    /// The token.
+    pub token: TokenId,
+    /// Its label.
+    pub label: String,
+    /// Its keys, in the order its place declares them; empty for a place
+    /// that declares none.
+    pub keys: Keys,
+    /// Its JSON value, where its place is serializable.
+    pub json: Option<Value>,
+}
+
 /// The inner net a [`RemoteNet`] shows in place of the outer one, after
 /// [`descend`](RemoteNet::descend) (DESIGN §3.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +188,11 @@ pub(crate) enum Pending {
     /// `get_token` for one token, in the generation and the scope it was
     /// asked in.
     GetToken(TokenId, u64, u64),
+    /// `distinct` for one key, in the generation and the scope it was asked
+    /// in.
+    Distinct(String, u64, u64),
+    /// `query`, in the generation and the scope it was asked in.
+    Query(u64, u64),
     /// `step`.
     Step,
     /// `start`.
@@ -237,6 +277,15 @@ pub struct RemoteNet {
     scope: u64,
     /// The scope of the state the mirror holds.
     synced_scope: u64,
+    /// The `distinct` answers of this generation and scope, by key.
+    distinct: HashMap<String, Vec<KeyValue>>,
+    /// The version each key's `distinct` was last asked at, so that it is
+    /// not asked twice for the same marking.
+    distinct_asked: HashMap<String, u64>,
+    /// The keys with a `distinct` in the air.
+    distinct_fetching: HashSet<String>,
+    /// The answer to the last `query` of this generation and scope.
+    query_answer: Option<QueryAnswer>,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -297,6 +346,10 @@ impl RemoteNet {
             notice: None,
             scope: 0,
             synced_scope: 0,
+            distinct: HashMap::new(),
+            distinct_asked: HashMap::new(),
+            distinct_fetching: HashSet::new(),
+            query_answer: None,
         }
     }
 
@@ -542,6 +595,7 @@ impl RemoteNet {
         self.fetching.clear();
         self.unfetchable.clear();
         self.paging.clear();
+        self.forget_answers();
         if self.is_closed() {
             return;
         }
@@ -635,6 +689,76 @@ impl RemoteNet {
         }
     }
 
+    /// The values `key` takes over the whole net shown, as the last
+    /// `distinct` answered in this generation, or `None` before one has.
+    /// [`NetView::distinct`](crate::NetView::distinct) adds the values of
+    /// the tokens the mirror knows that arrived since.
+    pub fn distinct_answer(&self, key: &str) -> Option<&[KeyValue]> {
+        self.distinct.get(key).map(Vec::as_slice)
+    }
+
+    /// Asks for the values `key` takes over the whole net shown with
+    /// `distinct` (protocol §13.3), unless one is in the air, it was asked
+    /// already at this marking version, or the connection is not live. The
+    /// answer is read by [`distinct_answer`](RemoteNet::distinct_answer).
+    ///
+    /// The mirror knows every token's keys only when it knows every token;
+    /// a place holding more than its state listed (DESIGN §4.3) is why this
+    /// exists. The filter bar asks once per key when it opens.
+    pub fn fetch_distinct(&mut self, key: &str) {
+        let version = self.mirror.marking_version;
+        if !self.is_live()
+            || self.distinct_fetching.contains(key)
+            || self.distinct_asked.get(key) == Some(&version)
+        {
+            return;
+        }
+        let pending = Pending::Distinct(key.to_string(), self.mirror.generation, self.scope);
+        let params = self.addressed(json!({ "key": key }));
+        if self.send_quietly("distinct", params, pending).is_some() {
+            self.distinct_fetching.insert(key.to_string());
+            self.distinct_asked.insert(key.to_string(), version);
+        }
+    }
+
+    /// Whether the mirror knows every token of the net shown: no place
+    /// holds more than its state or its last page listed. Until it does,
+    /// what the mirror says of keys is about the tokens it knows.
+    pub fn knows_every_token(&self) -> bool {
+        !self.mirror.is_partial()
+    }
+
+    /// Asks for every token of the net shown that `filter` lets through
+    /// with `query` (protocol §13.3), the first `token_limit` of them
+    /// listed; the answer replaces [`query_answer`](RemoteNet::query_answer).
+    /// Nothing is sent before the connection is live.
+    pub fn query(&mut self, filter: &Filter, token_limit: usize) {
+        if !self.is_live() {
+            return;
+        }
+        let pending = Pending::Query(self.mirror.generation, self.scope);
+        let params = self.addressed(json!({
+            "filter": self.mirror.filter_json(filter),
+            "token_limit": token_limit,
+        }));
+        self.send_quietly("query", params, pending);
+    }
+
+    /// The answer to the last [`query`](RemoteNet::query) of this
+    /// generation, in the ids of the net shown.
+    pub fn query_answer(&self) -> Option<&QueryAnswer> {
+        self.query_answer.as_ref()
+    }
+
+    /// Forgets the `distinct` and `query` answers: they were about another
+    /// net, or another generation of this one.
+    fn forget_answers(&mut self) {
+        self.distinct.clear();
+        self.distinct_asked.clear();
+        self.distinct_fetching.clear();
+        self.query_answer = None;
+    }
+
     /// Sends one request and returns its id.
     ///
     /// The mirror follows what it causes: notifications are applied as
@@ -654,8 +778,10 @@ impl RemoteNet {
     ///
     /// When the transport cannot send, which also closes the connection.
     pub fn request(&mut self, method: &str, params: Value) -> Result<String, TransportError> {
-        let reads_shown = matches!(method, "get_state" | "get_place_tokens" | "get_token")
-            && self.names_shown(&params);
+        let reads_shown = matches!(
+            method,
+            "get_state" | "get_place_tokens" | "get_token" | "distinct" | "query"
+        ) && self.names_shown(&params);
         let names_none = params.get("nested_id").is_none() && params.get("path").is_none();
         let params = if reads_shown && names_none {
             self.addressed(params)
@@ -664,10 +790,18 @@ impl RemoteNet {
         };
         let pending = match method {
             _ if !reads_shown
-                && matches!(method, "get_state" | "get_place_tokens" | "get_token") =>
+                && matches!(
+                    method,
+                    "get_state" | "get_place_tokens" | "get_token" | "distinct" | "query"
+                ) =>
             {
                 Pending::Other(method.to_string())
             }
+            "distinct" => match params["key"].as_str() {
+                Some(key) => Pending::Distinct(key.to_string(), self.mirror.generation, self.scope),
+                None => Pending::Other(method.to_string()),
+            },
+            "query" => Pending::Query(self.mirror.generation, self.scope),
             "get_state" => Pending::GetState,
             "get_place_tokens" => match params["place"].as_str().map(|p| self.mirror.place_id(p)) {
                 Some(Ok(place)) => Pending::GetPlaceTokens(place, self.scope),
@@ -690,12 +824,19 @@ impl RemoteNet {
             Pending::GetToken(token, ..) => Some(token),
             _ => None,
         };
+        let distinct = match &pending {
+            Pending::Distinct(key, ..) => Some(key.clone()),
+            _ => None,
+        };
         let id = self.send(method, params, pending)?;
         if is_state {
             self.awaiting_state = Some(id.clone());
         }
         if let Some(token) = fetching {
             self.fetching.insert(token);
+        }
+        if let Some(key) = distinct {
+            self.distinct_fetching.insert(key);
         }
         Ok(id)
     }
@@ -861,6 +1002,12 @@ impl RemoteNet {
             (Pending::GetToken(token, generation, scope), outcome) => {
                 self.on_token(token, generation, scope, outcome);
             }
+            (Pending::Distinct(key, generation, scope), outcome) => {
+                self.on_distinct(key, generation, scope, outcome);
+            }
+            (Pending::Query(generation, scope), outcome) => {
+                self.on_query(generation, scope, outcome);
+            }
             (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
                 Ok(step) => {
                     self.note_running(step.running);
@@ -998,6 +1145,7 @@ impl RemoteNet {
             self.token_values.clear();
             self.fetching.clear();
             self.unfetchable.clear();
+            self.forget_answers();
         }
         if self.mirror.running != mirror.running {
             self.revision += 1;
@@ -1058,6 +1206,92 @@ impl RemoteNet {
         self.revision += 1;
     }
 
+    /// `distinct` answered: keep the values, if they are about the net shown
+    /// in this generation.
+    fn on_distinct(
+        &mut self,
+        key: String,
+        generation: u64,
+        scope: u64,
+        outcome: Result<Value, wire::ErrorBody>,
+    ) {
+        if generation != self.mirror.generation || scope != self.scope {
+            debug!("discarded the values of {key:?} from an earlier generation or net");
+            return;
+        }
+        self.distinct_fetching.remove(&key);
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                // The mirror's own values stand in; asked again at the next
+                // version, not before.
+                warn!("distinct for {key:?} failed: {error}");
+                return;
+            }
+        };
+        match wire::decode::<wire::DistinctResult>("distinct", result) {
+            Ok(answer) => {
+                let key = if answer.key.is_empty() {
+                    key
+                } else {
+                    answer.key
+                };
+                self.distinct.insert(key, answer.values.unwrap_or_default());
+                self.revision += 1;
+            }
+            Err(error) => warn!("{error}"),
+        }
+    }
+
+    /// `query` answered: keep the matches, in the ids of the net shown, if
+    /// they are about it in this generation. A match naming a place the
+    /// mirror does not have, or an id that is not a decimal integer, is
+    /// skipped.
+    fn on_query(&mut self, generation: u64, scope: u64, outcome: Result<Value, wire::ErrorBody>) {
+        if generation != self.mirror.generation || scope != self.scope {
+            debug!("discarded a query answer from an earlier generation or net");
+            return;
+        }
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                warn!("query failed: {error}");
+                return;
+            }
+        };
+        let answer = match wire::decode::<wire::QueryResult>("query", result) {
+            Ok(answer) => answer,
+            Err(error) => {
+                warn!("{error}");
+                return;
+            }
+        };
+        let matches = answer
+            .matches
+            .into_iter()
+            .filter_map(|found| {
+                let place = self.mirror.place_id(&found.place).ok()?;
+                let token = found.token.id.parse::<u64>().ok().map(TokenId::new)?;
+                Some(QueryMatch {
+                    place,
+                    token,
+                    label: found.token.label,
+                    keys: self
+                        .mirror
+                        .keys_of(place, found.token.keys)
+                        .unwrap_or_default(),
+                    json: found.json,
+                })
+            })
+            .collect();
+        self.query_answer = Some(QueryAnswer {
+            marking_version: answer.marking_version,
+            count: answer.count,
+            matches,
+        });
+        self.revision += 1;
+    }
+
     /// `get_place_tokens` answered: install the page, unless a whole state
     /// is on its way, which will cover it.
     fn on_page(&mut self, place: PlaceId, scope: u64, outcome: Result<Value, wire::ErrorBody>) {
@@ -1082,6 +1316,9 @@ impl RemoteNet {
         match wire::decode::<wire::PlaceTokens>("get_place_tokens", result) {
             Ok(page) => {
                 self.mirror.install_page(place, page);
+                // What the mirror knows of the place moved, which the
+                // version does not say.
+                self.revision += 1;
             }
             Err(error) => warn!("{error}"),
         }
@@ -1356,6 +1593,59 @@ pub(crate) mod testing {
             },
             "marking": {"places": {"Door": {"count": door, "tokens": tokens}}},
         })
+    }
+
+    /// A small net with keys: `Forest` holding a robin (token 0, a bird) and
+    /// a fox (token 1, a mammal), each keyed by `species` and `class`, and
+    /// `Migrate` taking the oldest bird from it through a keyed edge into
+    /// `Sky`, which declares no keys.
+    pub(crate) fn zoo() -> Value {
+        json!({
+            "protocol_version": 1, "runtime": "rust", "net": "zoo", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Forest", "type_name": "Species", "serializable": true,
+                     "key_names": ["species", "class"]},
+                    {"name": "Sky", "type_name": "Species"},
+                ],
+                "transitions": [{"name": "Migrate"}],
+                "edges": [
+                    {"place": "Forest", "transition": "Migrate", "direction": "in",
+                     "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
+                    {"place": "Sky", "transition": "Migrate", "direction": "out"},
+                ],
+            },
+            "transitions": {"Migrate": {"enabled": true, "fireable": true, "in_flight": false}},
+            "marking": {"places": {
+                "Forest": {"count": 2, "tokens": [
+                    {"id": "0", "label": "Robin", "keys": {"species": "Robin", "class": "Bird"}},
+                    {"id": "1", "label": "Fox", "keys": {"class": "Mammal", "species": "Fox"}},
+                ]},
+                "Sky": {"count": 0, "tokens": []},
+            }},
+        })
+    }
+
+    /// A remote net live on [`zoo`], and the handle playing its process.
+    pub(crate) fn live_zoo() -> (RemoteNet, ScriptedHandle) {
+        let (transport, handle) = ScriptedTransport::new();
+        let mut remote = RemoteNet::connect(transport, None, json!({}));
+        remote.pump();
+        answer(
+            &handle,
+            json!({"protocol_version": 1, "runtime": "rust", "nets": [{"name": "zoo"}]}),
+        );
+        remote.pump();
+        answer(
+            &handle,
+            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        );
+        remote.pump();
+        answer(&handle, zoo());
+        remote.pump();
+        assert!(remote.is_live(), "{:?}", remote.phase());
+        (remote, handle)
     }
 
     /// A remote net live on [`city`], and the handle playing its process.

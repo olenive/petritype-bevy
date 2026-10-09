@@ -4,9 +4,12 @@
 //! Everything here needs `DefaultPlugins`. Places are filled circles with an
 //! outline, transitions are boxes coloured by [`TransitionState`], tokens are
 //! small circles packed inside their place (one that holds nets carries a
-//! badge at its corner with the number of tokens inside), and edges are gizmo arrows —
-//! straight for forward edges, curved for the back-edges the layout set
-//! aside. Every colour comes from the [`Theme`]'s palette.
+//! badge at its corner with the number of tokens inside; one the token
+//! filter hides is not drawn, and its place's count reads `matching /
+//! count`), and edges are gizmo arrows — straight for forward edges, curved
+//! for the back-edges the layout set aside, dashed for a keyed edge, which
+//! takes or mutates the oldest token its filter accepts. Every colour comes
+//! from the [`Theme`]'s palette.
 //!
 //! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
@@ -25,13 +28,15 @@ use bevy::sprite::Anchor;
 
 use crate::camera::CameraPlugin;
 use crate::controls;
+use crate::filter::{HiddenTokens, count_label};
+use crate::filter_bar::FilterBarPlugin;
 use crate::inspector::InspectorPlugin;
 use crate::layout::{Direction, Layout, LayoutNode};
 use crate::mirror::MirrorSystems;
 use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, GhostView, PlaceState, PlaceView,
+    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, PlaceState, PlaceView,
     TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
 };
 
@@ -45,6 +50,9 @@ const CROSS_CLUSTER_ALPHA: f32 = 0.45;
 const GHOST_DASHES: usize = 10;
 /// How many straight segments a curved back-edge is drawn with.
 const CURVE_SEGMENTS: usize = 20;
+/// How long one dash of a keyed edge is, and the gap after it, in world
+/// units.
+const DASH: f32 = 7.0;
 /// How much larger than a token its badge's disc is. The transit city
 /// fits a 1280 by 720 window at about 1.6 world units a pixel, so the
 /// default disc is about 11 pixels across and its digits about 8 pixels
@@ -156,7 +164,7 @@ impl Plugin for RenderPlugin {
         if !app.is_plugin_added::<CameraPlugin>() {
             app.add_plugins(CameraPlugin);
         }
-        app.add_plugins(InspectorPlugin);
+        app.add_plugins((InspectorPlugin, FilterBarPlugin));
         app.init_gizmo_group::<EdgeGizmos>();
         app.add_systems(Startup, setup_render)
             .add_systems(
@@ -326,7 +334,7 @@ fn attach_place_visuals(
         ));
         commands.spawn((
             PlaceCountText,
-            Text2d::new(count_text(net.count(view.id))),
+            Text2d::new(count_label(&HiddenTokens::default(), &net, view.id)),
             TextFont::from_font_size(12.0),
             TextColor(label),
             Paint::Label,
@@ -641,18 +649,24 @@ fn badge_tokens(
     }
 }
 
-/// Hides the tokens a full place has no room to draw, and a token whose
-/// tween is still waiting: drawn, it would sit on its transition before
-/// the tokens it came from had arrived (DESIGN §4.4).
+/// Hides the tokens a full place has no room to draw, the ones the token
+/// filter hides (on their way out too), and a token whose tween is still
+/// waiting: drawn, it would sit on its transition before the tokens it came
+/// from had arrived (DESIGN §4.4).
 #[allow(clippy::type_complexity)]
 fn token_visibility(
     mut tokens: Query<
-        (&mut Visibility, Has<TokenOverflow>, Option<&Tween>),
+        (
+            &mut Visibility,
+            Has<TokenOverflow>,
+            Has<FilteredOut>,
+            Option<&Tween>,
+        ),
         Or<(With<TokenView>, With<Departing>)>,
     >,
 ) {
-    for (mut visibility, overflow, tween) in &mut tokens {
-        let hidden = overflow || tween.is_some_and(Tween::is_waiting);
+    for (mut visibility, overflow, filtered, tween) in &mut tokens {
+        let hidden = overflow || filtered || tween.is_some_and(Tween::is_waiting);
         let wanted = if hidden {
             Visibility::Hidden
         } else {
@@ -664,18 +678,12 @@ fn token_visibility(
     }
 }
 
-/// `3 tokens`, `1 token`.
-fn count_text(count: usize) -> String {
-    if count == 1 {
-        "1 token".to_string()
-    } else {
-        format!("{count} tokens")
-    }
-}
-
-/// Keeps the count beside each place equal to what the net holds.
+/// Keeps the count beside each place equal to what the net holds: `3
+/// tokens`, or while a token filter is active `1 / 3 tokens`, the tokens
+/// that match over all of them (DESIGN §3.6).
 fn update_place_counts(
     net: NetReader,
+    hidden: Res<HiddenTokens>,
     places: Query<&PlaceView>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
 ) {
@@ -684,7 +692,7 @@ fn update_place_counts(
         let Ok(view) = places.get(parent.parent()) else {
             continue;
         };
-        let count = count_text(net.count(view.id));
+        let count = count_label(&hidden, &net, view.id);
         if text.0 != count {
             text.0 = count;
         }
@@ -804,12 +812,23 @@ fn draw_edges(
         } else {
             colour
         };
+        // A keyed edge takes or mutates the oldest token its filter
+        // accepts: dashed, with its arrowhead.
+        let keyed = matches!(edge.kind, EdgeViewKind::Input(kind) if kind.is_keyed());
         if !edge.back {
             let start = boundary(&layout, a, from_shape, b);
             let end = boundary(&layout, b, to_shape, a);
-            edge_gizmos
-                .arrow_2d(start, end, colour)
-                .with_tip_length(TIP_LENGTH);
+            if keyed {
+                dashes(&mut edge_gizmos, &[start, end], colour);
+                let tip = end - (end - start).normalize_or_zero() * TIP_LENGTH;
+                edge_gizmos
+                    .arrow_2d(tip, end, colour)
+                    .with_tip_length(TIP_LENGTH);
+            } else {
+                edge_gizmos
+                    .arrow_2d(start, end, colour)
+                    .with_tip_length(TIP_LENGTH);
+            }
             continue;
         }
         // A back-edge bows out to the side the ranks do not grow toward, as
@@ -824,11 +843,43 @@ fn draw_edges(
         let points: Vec<Vec2> = (0..CURVE_SEGMENTS)
             .map(|i| at(i as f32 / CURVE_SEGMENTS as f32))
             .collect();
-        edge_gizmos.linestrip_2d(points.iter().copied(), colour);
+        if keyed {
+            dashes(&mut edge_gizmos, &points, colour);
+        } else {
+            edge_gizmos.linestrip_2d(points.iter().copied(), colour);
+        }
         if let Some(&last) = points.last() {
             edge_gizmos
                 .arrow_2d(last, end, colour)
                 .with_tip_length(TIP_LENGTH);
+        }
+    }
+}
+
+/// Draws the polyline through `points` dashed: [`DASH`] on, [`DASH`] off,
+/// carried across its corners.
+fn dashes(gizmos: &mut Gizmos<EdgeGizmos>, points: &[Vec2], colour: Color) {
+    // How far into the current dash or gap the pen is, and whether it is
+    // drawing.
+    let mut into = 0.0;
+    let mut on = true;
+    for pair in points.windows(2) {
+        let (mut from, to) = (pair[0], pair[1]);
+        let mut left = from.distance(to);
+        let direction = (to - from).normalize_or_zero();
+        while left > 0.0 {
+            let step = (DASH - into).min(left);
+            let next = from + direction * step;
+            if on {
+                gizmos.line_2d(from, next, colour);
+            }
+            into += step;
+            left -= step;
+            from = next;
+            if into >= DASH {
+                into = 0.0;
+                on = !on;
+            }
         }
     }
 }
@@ -921,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_token_is_hidden_until_it_moves() {
+    fn a_waiting_or_filtered_token_is_hidden() {
         let mut world = World::new();
         let second = Duration::from_secs(1);
         let waiting = token(
@@ -936,12 +987,18 @@ mod tests {
         );
         let resting = token(&mut world, None, false);
         let overflow = token(&mut world, None, true);
+        let filtered = token(&mut world, None, false);
+        world.entity_mut(filtered).insert(FilteredOut);
 
         world.run_system_once(token_visibility).unwrap();
         assert_eq!(visibility(&world, waiting), Visibility::Hidden);
         assert_eq!(visibility(&world, moving), Visibility::Inherited);
         assert_eq!(visibility(&world, resting), Visibility::Inherited);
         assert_eq!(visibility(&world, overflow), Visibility::Hidden);
+        assert_eq!(visibility(&world, filtered), Visibility::Hidden);
+        world.entity_mut(filtered).remove::<FilteredOut>();
+        world.run_system_once(token_visibility).unwrap();
+        assert_eq!(visibility(&world, filtered), Visibility::Inherited);
 
         world.get_mut::<Tween>(waiting).unwrap().elapsed = second;
         world.run_system_once(token_visibility).unwrap();

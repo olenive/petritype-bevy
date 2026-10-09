@@ -11,6 +11,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
 
+use crate::filter;
 use crate::layout::{Clustering, GhostSide, Layout, LayoutNode};
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
@@ -20,9 +21,9 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, Flash, GhostView, PlaceFlash, PlaceState,
-    PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
-    ViewFilter, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, Flash, GhostView, PlaceFlash,
+    PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -65,17 +66,18 @@ pub struct NetRes(
 /// The places whose token stacks changed this frame and must be laid out
 /// again.
 #[derive(Resource, Debug, Default)]
-struct DirtyPlaces(HashSet<PlaceId>);
+pub(crate) struct DirtyPlaces(pub(crate) HashSet<PlaceId>);
 
 /// The token entities whose label, or inner count, the net has changed
-/// under them.
+/// under them: a mutation, which may have changed their keys too.
 #[derive(Component, Debug)]
-struct StaleLabel;
+pub(crate) struct StaleLabel;
 
 /// A token entity that appeared from outside the net (seeded, `put`, ...)
-/// and has no position yet: it snaps into its slot instead of travelling.
+/// and has no position yet, or one the token filter shows again: it snaps
+/// into its slot instead of travelling.
 #[derive(Component, Debug)]
-struct Unplaced;
+pub(crate) struct Unplaced;
 
 /// A token entity produced by a remote firing whose inputs are still
 /// travelling to it: its first move waits this long, so that the firing
@@ -116,9 +118,10 @@ pub enum MirrorSystems {
     Step,
     /// Drain the event log and apply it to the view.
     Mirror,
-    /// Refresh labels, move tokens, time out the flashes, work out how each
-    /// transition is drawn, count firings for the inspector, and turn
-    /// canvas clicks into a [`Selection`](crate::Selection).
+    /// Mark the tokens the [`TokenFilter`](crate::TokenFilter) hides and
+    /// count them, refresh labels, move tokens, time out the flashes, work
+    /// out how each transition is drawn, count firings for the inspector,
+    /// and turn canvas clicks into a [`Selection`](crate::Selection).
     Refresh,
 }
 
@@ -134,6 +137,7 @@ pub struct MirrorPlugin;
 impl Plugin for MirrorPlugin {
     fn build(&self, app: &mut App) {
         selection::build(app);
+        filter::build(app);
         app.init_resource::<RunMode>()
             .init_resource::<Pace>()
             .init_resource::<Executor>()
@@ -187,6 +191,8 @@ impl Plugin for MirrorPlugin {
                         .in_set(MirrorSystems::Step),
                     mirror_events.in_set(MirrorSystems::Mirror),
                     (
+                        filter::filter_tokens,
+                        filter::count_hidden,
                         refresh_labels,
                         layout_tokens,
                         tick_tweens,
@@ -197,8 +203,10 @@ impl Plugin for MirrorPlugin {
                         selection::track_firings,
                         selection::forget_stale_selection,
                         selection::forget_hidden_selection,
+                        selection::refuse_filtered_selection,
                         selection::select_at,
                         remote::drive::fetch_selected_token.run_if(resource_exists::<RemoteNet>),
+                        filter::ask_distinct.run_if(resource_exists::<RemoteNet>),
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),
@@ -267,8 +275,8 @@ fn build_view(
                 layout.compute_subgraph(
                     part.0.iter().cloned(),
                     part.1.iter().cloned(),
-                    part.2.iter().copied(),
-                    all_edges.iter().copied(),
+                    part.2.iter().cloned(),
+                    all_edges.iter().cloned(),
                     filter.cluster_names().as_deref(),
                 );
                 part
@@ -277,7 +285,7 @@ fn build_view(
                 layout.compute_named(
                     places.iter().cloned(),
                     transitions.iter().cloned(),
-                    all_edges.iter().copied(),
+                    all_edges.iter().cloned(),
                 );
                 (places, transitions, all_edges)
             }
@@ -391,6 +399,7 @@ fn build_view(
                 place,
                 transition,
                 kind,
+                ..
             } => (
                 LayoutNode::Place(place),
                 LayoutNode::Transition(transition),
@@ -495,13 +504,13 @@ fn shown(
     }
     let mine: Vec<EdgeInfo> = edges
         .iter()
-        .copied()
         .filter(|edge| match edge {
             EdgeInfo::Input { transition, .. } | EdgeInfo::Output { transition, .. } => {
                 own.contains(transition)
             }
             _ => false,
         })
+        .cloned()
         .collect();
     for edge in &mine {
         if let EdgeInfo::Input { place, .. } | EdgeInfo::Output { place, .. } = edge {
@@ -839,7 +848,9 @@ fn refresh_labels(
 
 /// Sends every token of every place whose contents changed this frame to
 /// its slot: a new [`Tween`] from where it is now, unless it is already
-/// there or already heading there.
+/// there or already heading there. Only the drawn tokens take slots: a token
+/// the token filter hides ([`FilteredOut`]) waits at the place's centre, as
+/// one past the place's capacity does.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn layout_tokens(
     mut commands: Commands,
@@ -857,6 +868,7 @@ fn layout_tokens(
             Has<Unplaced>,
             Has<TokenOverflow>,
             Option<&ViaGhost>,
+            Has<FilteredOut>,
         ),
         With<TokenView>,
     >,
@@ -866,11 +878,14 @@ fn layout_tokens(
     let places: Vec<PlaceId> = dirty.0.drain().collect();
     for place in places {
         let centre = layout.position_of_place(place).unwrap_or_default();
-        for (k, token) in net.tokens(place).into_iter().enumerate() {
+        // The slot the next drawn token takes.
+        let mut k = 0;
+        for token in net.tokens(place) {
             let Some(&entity) = index.tokens.get(&token) else {
                 continue;
             };
-            let Ok((mut transform, tween, held, unplaced, overflow, via)) = tokens.get_mut(entity)
+            let Ok((mut transform, tween, held, unplaced, overflow, via, filtered)) =
+                tokens.get_mut(entity)
             else {
                 continue;
             };
@@ -888,7 +903,16 @@ fn layout_tokens(
                 }
                 continue;
             }
-            let Some(slot) = layout.position_of_token(place, k) else {
+            if filtered {
+                // Hidden by the token filter: parked at the centre, without
+                // a slot, until it is shown again and snaps into one.
+                transform.translation = centre.extend(TOKEN_Z);
+                entity.remove::<(Tween, Unplaced, TokenOverflow)>();
+                continue;
+            }
+            let slot = layout.position_of_token(place, k);
+            k += 1;
+            let Some(slot) = slot else {
                 // Not drawn: park it at the centre, out of everyone's way.
                 transform.translation = centre.extend(TOKEN_Z);
                 entity.remove::<(Tween, Unplaced)>();

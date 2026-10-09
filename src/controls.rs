@@ -16,11 +16,18 @@
 //! and `Backspace` (and an Up button, there only while an inner net is
 //! shown) goes back up (DESIGN §3.5). They drive nothing, so they work in a
 //! read-only view too.
+//!
+//! `K` and the Filter button show or hide the filter bar. While the
+//! [`TokenFilter`] is active, a banner button before the status line says
+//! how many tokens it hides, and one click on it clears the filter; the
+//! status line says what the filter is, and a place's tooltip how many of
+//! its tokens are hidden (DESIGN §3.6).
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::camera::{UiPointer, ViewCamera};
+use crate::filter::{FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, filter_text};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::reader::{NetReader, NetView};
@@ -31,7 +38,8 @@ use crate::run::{RunMode, Stepper, ViewMode};
 use crate::selection::{Inspector, Selection, pick};
 use crate::theme::{Paint, Palette, Theme};
 use crate::view::{
-    GhostView, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
+    FilteredOut, GhostView, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
+    ViewIndex,
 };
 
 /// The height of the control bar, in logical pixels.
@@ -62,6 +70,11 @@ enum ControlButton {
     Descend,
     /// Goes back up to the outer net: [`RemoteNet::ascend`].
     Up,
+    /// Shows or hides the filter bar: [`FilterBar::open`].
+    Filter,
+    /// The banner, there only while the token filter is active: says how
+    /// many tokens it hides, and clears it: [`TokenFilter::clear`].
+    ClearFilter,
 }
 
 /// The bar itself.
@@ -77,6 +90,14 @@ struct FiringControl;
 /// that holds nets is selected, Up while an inner net is shown.
 #[derive(Component, Debug)]
 struct NestControl;
+
+/// The banner while the token filter is active.
+#[derive(Component, Debug)]
+struct FilterBanner;
+
+/// The text on the [`FilterBanner`].
+#[derive(Component, Debug)]
+struct BannerText;
 
 /// The status line in the bar.
 #[derive(Component, Debug)]
@@ -102,7 +123,8 @@ pub(crate) fn build(app: &mut App) {
             sync_firing_controls
                 .run_if(resource_changed::<ViewMode>)
                 .before(press_buttons),
-            sync_nest_controls
+            (sync_nest_controls, sync_filter_banner)
+                .chain()
                 .after(MirrorSystems::Refresh)
                 .before(style_buttons),
             (press_buttons, keyboard)
@@ -153,6 +175,9 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
                 .with_children(|b| {
                     b.spawn(label("Inspector"));
                 });
+            bar.spawn(button(ControlButton::Filter)).with_children(|b| {
+                b.spawn(label("Filter"));
+            });
             bar.spawn((
                 StatusText,
                 Text::new(String::new()),
@@ -269,14 +294,16 @@ fn sync_firing_controls(
 
 /// Spawns or removes Descend and Up to match what is shown: Descend while a
 /// token that holds nets is selected in a remote net, Up while a remote net
-/// shows an inner net. They go just before the status line.
+/// shows an inner net. They go just before the filter banner, if there is
+/// one, and the status line.
+#[allow(clippy::type_complexity)]
 fn sync_nest_controls(
     mut commands: Commands,
     theme: Res<Theme>,
     net: NetReader,
     selection: Res<Selection>,
     bar: Query<(Entity, &Children), With<ControlBar>>,
-    status: Query<(), With<StatusText>>,
+    status: Query<(), Or<(With<StatusText>, With<FilterBanner>)>>,
     shown: Query<(Entity, &ControlButton), With<NestControl>>,
 ) {
     let Ok((bar, children)) = bar.single() else {
@@ -330,6 +357,62 @@ fn sync_nest_controls(
     commands.entity(bar).insert_children(at - before, &buttons);
 }
 
+/// Spawns the filter banner just before the status line while the token
+/// filter is active, removes it when it is not, and keeps its count:
+/// `5 tokens hidden by filter | clear`, with `+` when a shown place holds
+/// tokens the view knows nothing of.
+#[allow(clippy::too_many_arguments)]
+fn sync_filter_banner(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    net: NetReader,
+    hidden: Res<HiddenTokens>,
+    index: Res<ViewIndex>,
+    bar: Query<(Entity, &Children), With<ControlBar>>,
+    status: Query<(), With<StatusText>>,
+    banners: Query<Entity, With<FilterBanner>>,
+    mut texts: Query<&mut Text, With<BannerText>>,
+) {
+    let Ok((bar, children)) = bar.single() else {
+        return;
+    };
+    if !hidden.is_active() {
+        for banner in &banners {
+            commands.entity(banner).despawn();
+        }
+        return;
+    }
+    let net = net.view();
+    let partial = index
+        .place_order
+        .iter()
+        .any(|&place| hidden.is_partial(&net, place));
+    let wanted = banner_text(hidden.total(), partial);
+    if !banners.is_empty() {
+        for mut text in &mut texts {
+            if text.0 != wanted {
+                text.0.clone_from(&wanted);
+            }
+        }
+        return;
+    }
+    let palette = theme.palette();
+    let banner = commands
+        .spawn((
+            button_bundle(ControlButton::ClearFilter, &palette),
+            FilterBanner,
+        ))
+        .with_children(|b| {
+            b.spawn((label_bundle(&wanted, &palette), BannerText));
+        })
+        .id();
+    let at = children
+        .iter()
+        .position(|child| status.contains(child))
+        .unwrap_or(children.len());
+    commands.entity(bar).insert_children(at, &[banner]);
+}
+
 /// Shows the selected token's inner net, or says on the status line why
 /// not; a net in process has none to show.
 fn descend_selected(selection: Selection, remote: Option<&mut RemoteNet>) {
@@ -360,6 +443,8 @@ fn press_buttons(
     view_mode: Res<ViewMode>,
     selection: Res<Selection>,
     mut remote: Option<ResMut<RemoteNet>>,
+    mut filter_bar: ResMut<FilterBar>,
+    mut token_filter: ResMut<TokenFilter>,
 ) {
     for (interaction, button) in &buttons {
         if *interaction != Interaction::Pressed {
@@ -398,16 +483,18 @@ fn press_buttons(
                     remote.ascend();
                 }
             }
+            ControlButton::Filter => filter_bar.open = !filter_bar.open,
+            ControlButton::ClearFilter => token_filter.clear(),
         }
     }
 }
 
 /// `Space` toggles Repeat Step, `Right` takes one animated step while idle,
-/// `R` resets, `T` toggles the theme, `I` shows or hides the inspector and
-/// `Escape` clears the selection. (`F`, which frames the net, is read by the
-/// camera.) Under [`ViewMode::ReadOnly`] the first three are not read. For
-/// a remote net, `Enter` shows the selected token's inner net and
-/// `Backspace` goes back up, read-only or not.
+/// `R` resets, `T` toggles the theme, `I` shows or hides the inspector, `K`
+/// the filter bar, and `Escape` clears the selection. (`F`, which frames the
+/// net, is read by the camera.) Under [`ViewMode::ReadOnly`] the first three
+/// are not read. For a remote net, `Enter` shows the selected token's inner
+/// net and `Backspace` goes back up, read-only or not.
 #[allow(clippy::too_many_arguments)]
 fn keyboard(
     keys: Res<ButtonInput<KeyCode>>,
@@ -419,6 +506,7 @@ fn keyboard(
     mut reset: MessageWriter<ResetNet>,
     view_mode: Res<ViewMode>,
     mut remote: Option<ResMut<RemoteNet>>,
+    mut filter_bar: ResMut<FilterBar>,
 ) {
     if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
         descend_selected(*selection, remote.as_deref_mut());
@@ -445,6 +533,9 @@ fn keyboard(
     if keys.just_pressed(KeyCode::KeyI) {
         inspector.open = !inspector.open;
     }
+    if keys.just_pressed(KeyCode::KeyK) {
+        filter_bar.open = !filter_bar.open;
+    }
     if keys.just_pressed(KeyCode::Escape) {
         selection.set_if_neq(Selection::None);
     }
@@ -459,6 +550,7 @@ fn style_buttons(
     theme: Res<Theme>,
     view: Res<ViewCamera>,
     inspector: Res<Inspector>,
+    filter_bar: Res<FilterBar>,
     net: NetReader,
     factory: Option<Res<NetFactory>>,
     mut buttons: Query<(&Interaction, &ControlButton, &mut BackgroundColor)>,
@@ -475,10 +567,12 @@ fn style_buttons(
             // Lit while the camera follows the net by itself.
             ControlButton::Fit => view.auto_fit,
             ControlButton::Inspector => inspector.open,
+            ControlButton::Filter => filter_bar.open,
             ControlButton::Reset
             | ControlButton::Theme
             | ControlButton::Descend
-            | ControlButton::Up => false,
+            | ControlButton::Up
+            | ControlButton::ClearFilter => false,
         };
         let colour = match interaction {
             // Greyed out, and pressing it does nothing.
@@ -486,6 +580,8 @@ fn style_buttons(
                 palette.button_idle.with_alpha(0.35)
             }
             Interaction::Pressed => palette.button_active,
+            // The banner stands out until it is pressed.
+            _ if *button == ControlButton::ClearFilter => palette.banner(),
             _ if on => palette.button_active,
             Interaction::Hovered => palette.button_hover,
             Interaction::None => palette.button_idle,
@@ -510,14 +606,25 @@ fn style_buttons(
 /// counts: `loading   mode: idle   F: fit`. While a remote net shows an
 /// inner net, the breadcrumb comes first and `Backspace: up` before
 /// `F: fit` (`transit > Depot/#17/cabin   fired: ...`); the remote net's
-/// [`notice`](RemoteNet::notice), if any, comes next.
+/// [`notice`](RemoteNet::notice), if any, comes next. While the token filter
+/// is active it is named before those last hints:
+/// `filter: class in {Bird, Mammal}`.
 fn update_status(
     net: NetReader,
     mode: Res<RunMode>,
     view_mode: Res<ViewMode>,
+    token_filter: Res<TokenFilter>,
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
-    let line = status_line(&net.view(), *mode, *view_mode);
+    let net = net.view();
+    let filter = token_filter.is_active().then(|| {
+        filter_text(&token_filter.effective(), |place| {
+            net.place(place)
+                .map(|info| info.name)
+                .unwrap_or_else(|| "<unknown>".to_string())
+        })
+    });
+    let line = status_line(&net, *mode, *view_mode, filter.as_deref());
     for mut text in &mut status {
         if text.0 != line {
             text.0.clone_from(&line);
@@ -525,8 +632,9 @@ fn update_status(
     }
 }
 
-/// What the status line says.
-fn status_line(net: &NetView, mode: RunMode, view_mode: ViewMode) -> String {
+/// What the status line says, `filter` the token filter's text while one
+/// is active.
+fn status_line(net: &NetView, mode: RunMode, view_mode: ViewMode, filter: Option<&str>) -> String {
     // A read-only view has no run mode to report.
     let mode = match view_mode {
         ViewMode::Interactive => mode.label(),
@@ -547,14 +655,15 @@ fn status_line(net: &NetView, mode: RunMode, view_mode: ViewMode) -> String {
     } else {
         ""
     };
+    let filter = filter.map_or_else(String::new, |filter| format!("filter: {filter}   "));
     match remote.filter(|remote| !remote.is_live()) {
         Some(remote) => line.push_str(&format!(
-            "{}   mode: {}   {up}F: fit",
+            "{}   mode: {}   {filter}{up}F: fit",
             remote.phase().label(),
             mode
         )),
         None => line.push_str(&format!(
-            "fired: {}   state: {}   mode: {}   in flight: {}   {up}F: fit",
+            "fired: {}   state: {}   mode: {}   in flight: {}   {filter}{up}F: fit",
             net.fired_count(),
             net.version(),
             mode,
@@ -563,6 +672,15 @@ fn status_line(net: &NetView, mode: RunMode, view_mode: ViewMode) -> String {
     }
     line
 }
+
+/// The tokens the tooltip can pick: drawn ones, never one past its place's
+/// capacity or one the token filter hides.
+type DrawnTokens<'w, 's> = Query<
+    'w,
+    's,
+    (&'static TokenView, &'static GlobalTransform),
+    (Without<TokenOverflow>, Without<FilteredOut>),
+>;
 
 /// Shows what is under the pointer: a token's full label, a transition's
 /// name and state, or a place's name and count — or, over a Reset button
@@ -578,7 +696,8 @@ fn hover(
     net: NetReader,
     layout: Res<Layout>,
     pointer: Res<UiPointer>,
-    tokens: Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
+    hidden: Res<HiddenTokens>,
+    tokens: DrawnTokens,
     transitions: Query<(&TransitionView, &GlobalTransform)>,
     places: Query<(&PlaceView, &GlobalTransform)>,
     ghosts: Query<(&GhostView, &GlobalTransform)>,
@@ -621,7 +740,7 @@ fn hover(
                 .find(|(v, _)| v.id == id)
                 .map_or(TransitionState::Idle, |(v, _)| v.state)
         };
-        Some((cursor, describe(&net, picked, &tokens, state)?))
+        Some((cursor, describe(&net, picked, &tokens, &hidden, state)?))
     })();
 
     let Some((cursor, text)) = found else {
@@ -640,11 +759,14 @@ fn hover(
     }
 }
 
-/// What the tooltip says about whatever was picked, if anything.
+/// What the tooltip says about whatever was picked, if anything. A token
+/// the token filter hides is never picked; a place says how many of its
+/// tokens match and how many are hidden while a filter is active.
 fn describe(
     net: &NetView,
     picked: Selection,
-    tokens: &Query<(&TokenView, &GlobalTransform), Without<TokenOverflow>>,
+    tokens: &DrawnTokens,
+    hidden: &HiddenTokens,
     state_of: impl Fn(petritype::TransitionId) -> TransitionState,
 ) -> Option<String> {
     match picked {
@@ -666,13 +788,23 @@ fn describe(
             let name = net.transition(id).map(|info| info.name).unwrap_or_default();
             Some(format!("{name}\n{}", state_label(state_of(id))))
         }
-        Selection::Place(id) => {
-            let name = net.place(id).map(|info| info.name).unwrap_or_default();
-            let count = net.count(id);
-            let noun = if count == 1 { "token" } else { "tokens" };
-            Some(format!("{name}\n{count} {noun}"))
-        }
+        Selection::Place(id) => Some(place_tip(net, hidden, id)),
     }
+}
+
+/// What the tooltip says of a place: its name and count, `Forest\n2
+/// tokens`; while a token filter is active, `Forest\n1 / 2 tokens\n1 hidden
+/// by the token filter`.
+fn place_tip(net: &NetView, hidden: &HiddenTokens, place: petritype::PlaceId) -> String {
+    let name = net.place(place).map(|info| info.name).unwrap_or_default();
+    let mut tip = format!("{name}\n{}", count_label(hidden, net, place));
+    if hidden.is_active() {
+        tip.push_str(&format!(
+            "\n{} hidden by the token filter",
+            hidden.in_place(place)
+        ));
+    }
+    tip
 }
 
 /// `holds cabin (3 tokens)`: one net a token holds, as the tooltip and the
@@ -715,6 +847,7 @@ mod tests {
     use super::*;
     use crate::remote::ScriptedTransport;
     use crate::reset::reset_blocker;
+    use bevy::ecs::system::RunSystemOnce;
     use serde_json::Value;
 
     #[test]
@@ -723,11 +856,11 @@ mod tests {
         let remote = RemoteNet::connect(transport, None, serde_json::json!({}));
         let view = NetView::of_remote(&remote);
         assert_eq!(
-            status_line(&view, RunMode::Idle, ViewMode::Interactive),
+            status_line(&view, RunMode::Idle, ViewMode::Interactive, None),
             "describing   mode: idle   F: fit"
         );
         assert_eq!(
-            status_line(&view, RunMode::Idle, ViewMode::ReadOnly),
+            status_line(&view, RunMode::Idle, ViewMode::ReadOnly, None),
             "describing   mode: read-only   F: fit"
         );
         assert_eq!(
@@ -747,7 +880,8 @@ mod tests {
             status_line(
                 &NetView::of_remote(&remote),
                 RunMode::Idle,
-                ViewMode::ReadOnly
+                ViewMode::ReadOnly,
+                None
             ),
             "transit > Depot/#1/cabin   syncing   mode: read-only   Backspace: up   F: fit"
         );
@@ -757,7 +891,8 @@ mod tests {
             status_line(
                 &NetView::of_remote(&remote),
                 RunMode::Idle,
-                ViewMode::Interactive
+                ViewMode::Interactive,
+                None
             ),
             "transit > Depot/#1/cabin   fired: 0   state: 5   mode: idle   in flight: 0   \
              Backspace: up   F: fit"
@@ -767,7 +902,8 @@ mod tests {
             status_line(
                 &NetView::of_remote(&remote),
                 RunMode::Idle,
-                ViewMode::Interactive
+                ViewMode::Interactive,
+                None
             )
             .starts_with(
                 "transit > Depot/#1/cabin   descend goes one level down for now   fired: 0"
@@ -780,7 +916,8 @@ mod tests {
             status_line(
                 &NetView::of_remote(&remote),
                 RunMode::Idle,
-                ViewMode::Interactive
+                ViewMode::Interactive,
+                None
             ),
             "fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
         );
@@ -795,9 +932,13 @@ mod tests {
     /// The bar, the keyboard and the mirror, headless, on a remote net live
     /// on the small transit net.
     fn remote_bar_app(view_mode: ViewMode) -> (App, crate::remote::ScriptedHandle) {
+        let (remote, handle) = crate::remote::testing::live_city(3);
+        (bar_app_on(remote, view_mode), handle)
+    }
+
+    /// The bar, the keyboard and the mirror, headless, on `remote`.
+    fn bar_app_on(remote: RemoteNet, view_mode: ViewMode) -> App {
         use crate::mirror::MirrorPlugin;
-        use crate::remote::testing::live_city;
-        let (remote, handle) = live_city(3);
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_plugins(MirrorPlugin)
@@ -811,7 +952,7 @@ mod tests {
         build(&mut app);
         app.update();
         app.update();
-        (app, handle)
+        app
     }
 
     fn press(app: &mut App, key: KeyCode) {
@@ -841,7 +982,7 @@ mod tests {
         let (mut app, handle) = remote_bar_app(ViewMode::ReadOnly);
         assert_eq!(
             buttons(&mut app).len(),
-            3,
+            4,
             "nothing selected, nothing to descend"
         );
         *app.world_mut().resource_mut::<Selection>() = Selection::Token {
@@ -856,6 +997,7 @@ mod tests {
                 ControlButton::Theme,
                 ControlButton::Fit,
                 ControlButton::Inspector,
+                ControlButton::Filter,
                 ControlButton::Descend
             ]
         );
@@ -878,6 +1020,7 @@ mod tests {
                 ControlButton::Theme,
                 ControlButton::Fit,
                 ControlButton::Inspector,
+                ControlButton::Filter,
                 ControlButton::Up
             ],
             "the selection went with the outer net; Up came"
@@ -895,7 +1038,95 @@ mod tests {
             app.world().resource::<RemoteNet>().net_name(),
             Some("transit")
         );
-        assert_eq!(buttons(&mut app).len(), 3);
+        assert_eq!(buttons(&mut app).len(), 4);
+    }
+
+    /// The text of the first entity with `T` and a `Text`.
+    fn text_of<T: Component>(app: &mut App) -> Option<String> {
+        let mut query = app.world_mut().query_filtered::<&Text, With<T>>();
+        query.iter(app.world()).next().map(|text| text.0.clone())
+    }
+
+    #[test]
+    fn the_banner_counts_the_hidden_tokens_and_one_click_clears_the_filter() {
+        use crate::remote::testing::live_zoo;
+        use petritype::PlaceId;
+        let (remote, _handle) = live_zoo();
+        let mut app = bar_app_on(remote, ViewMode::Interactive);
+        assert!(!buttons(&mut app).contains(&ControlButton::ClearFilter));
+        assert_eq!(
+            text_of::<StatusText>(&mut app).as_deref(),
+            Some("fired: 0   state: 3   mode: idle   in flight: 0   F: fit")
+        );
+
+        app.world_mut()
+            .resource_mut::<TokenFilter>()
+            .toggle("class", "Mammal".into());
+        app.update();
+        assert_eq!(
+            buttons(&mut app)[buttons(&mut app).len() - 2..],
+            [ControlButton::Filter, ControlButton::ClearFilter],
+            "the banner, last before the status line"
+        );
+        assert_eq!(
+            text_of::<BannerText>(&mut app).as_deref(),
+            Some("1 token hidden by filter | clear")
+        );
+        assert_eq!(
+            text_of::<StatusText>(&mut app).as_deref(),
+            Some(
+                "fired: 0   state: 3   mode: idle   in flight: 0   filter: class in {Mammal}   \
+                 F: fit"
+            )
+        );
+        let tip = app
+            .world_mut()
+            .run_system_once(|net: NetReader, hidden: Res<HiddenTokens>| {
+                place_tip(&net.view(), &hidden, PlaceId::new(0))
+            })
+            .unwrap();
+        assert_eq!(tip, "Forest\n1 / 2 tokens\n1 hidden by the token filter");
+
+        let mut query = app
+            .world_mut()
+            .query::<(&ControlButton, &mut Interaction)>();
+        for (button, mut interaction) in query.iter_mut(app.world_mut()) {
+            if *button == ControlButton::ClearFilter {
+                *interaction = Interaction::Pressed;
+            }
+        }
+        app.update();
+        assert_eq!(
+            *app.world().resource::<TokenFilter>(),
+            TokenFilter::default()
+        );
+        app.update();
+        assert!(!buttons(&mut app).contains(&ControlButton::ClearFilter));
+        assert_eq!(
+            app.world_mut()
+                .run_system_once(|net: NetReader, hidden: Res<HiddenTokens>| {
+                    place_tip(&net.view(), &hidden, PlaceId::new(0))
+                })
+                .unwrap(),
+            "Forest\n2 tokens"
+        );
+    }
+
+    #[test]
+    fn k_and_the_filter_button_open_and_close_the_filter_bar_even_read_only() {
+        let (mut app, _handle) = remote_bar_app(ViewMode::ReadOnly);
+        press(&mut app, KeyCode::KeyK);
+        assert!(app.world().resource::<FilterBar>().open);
+        let mut query = app
+            .world_mut()
+            .query::<(&ControlButton, &mut Interaction)>();
+        for (button, mut interaction) in query.iter_mut(app.world_mut()) {
+            if *button == ControlButton::Filter {
+                *interaction = Interaction::Pressed;
+            }
+        }
+        app.update();
+        assert!(!app.world().resource::<FilterBar>().open);
     }
 
     /// `A -> Go -> B`, with one token in `A`: one firing, by hand or by key.
@@ -988,7 +1219,8 @@ mod tests {
             [
                 ControlButton::Theme,
                 ControlButton::Fit,
-                ControlButton::Inspector
+                ControlButton::Inspector,
+                ControlButton::Filter
             ]
         );
         press_everything(&mut app);
@@ -1019,7 +1251,7 @@ mod tests {
     #[test]
     fn an_interactive_bar_fires_so_the_read_only_test_means_something() {
         let mut app = bar_app(ViewMode::Interactive);
-        assert_eq!(buttons(&mut app).len(), 7);
+        assert_eq!(buttons(&mut app).len(), 8);
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::ArrowRight);
@@ -1034,7 +1266,7 @@ mod tests {
         let mut app = bar_app(ViewMode::Interactive);
         *app.world_mut().resource_mut::<ViewMode>() = ViewMode::ReadOnly;
         app.update();
-        assert_eq!(buttons(&mut app).len(), 3);
+        assert_eq!(buttons(&mut app).len(), 4);
         *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
         app.update();
         app.update();
@@ -1047,7 +1279,8 @@ mod tests {
                 ControlButton::Reset,
                 ControlButton::Theme,
                 ControlButton::Fit,
-                ControlButton::Inspector
+                ControlButton::Inspector,
+                ControlButton::Filter
             ]
         );
     }

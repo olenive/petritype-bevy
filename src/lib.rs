@@ -75,6 +75,15 @@
 //!   whole net, named by its nested id so that it stays attached as the
 //!   token moves, and [`RemoteNet::ascend`] goes back; [`Address`] says
 //!   where the view is.
+//! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s
+//!   `key_names`), and the [`TokenFilter`] draws only the tokens of the
+//!   shown places whose keys it accepts, composing with the [`ViewFilter`].
+//!   A hidden token keeps its entity, marked [`FilteredOut`], and
+//!   [`HiddenTokens`] counts them, so that counts read `matching / count`
+//!   and a banner says how many are hidden. The [`FilterBar`] lists the keys
+//!   and their values ([`NetView::distinct`]) as toggles and tabs. Over a
+//!   remote net, [`RemoteNet::fetch_distinct`] and [`RemoteNet::query`] ask
+//!   the process.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -106,17 +115,17 @@
 //!
 //! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
-//! the inspector, and `Escape` clears the selection. For a remote net,
-//! `Enter` shows the selected token's inner net and `Backspace` goes back
-//! up, read-only or not.
+//! the inspector, `K` the filter bar, and `Escape` clears the selection.
+//! For a remote net, `Enter` shows the selected token's inner net and
+//! `Backspace` goes back up, read-only or not.
 //!
 //! # Read-only
 //!
 //! Insert [`ViewMode::ReadOnly`] to make the view a pure viewer, for a net
 //! somebody else drives. The Step, Repeat Step, Activate and Reset buttons
 //! are not spawned and `Space`, `Right` and `R` do nothing; Theme, Fit,
-//! Inspector, their keys (`T`, `F`, `I`) and `Escape` and the status line
-//! stay. [`RunMode`] never changes, [`Stepper::request_step`] and
+//! Inspector, Filter, their keys (`T`, `F`, `I`, `K`) and `Escape` and the
+//! status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
 //! `start`, `stop` or `reset`. See [`ViewMode`] for changing it at run time.
 //!
@@ -133,6 +142,8 @@
 
 mod camera;
 mod controls;
+mod filter;
+mod filter_bar;
 mod inspector;
 mod layout;
 mod mirror;
@@ -152,6 +163,8 @@ pub use camera::{
     fit_room, fit_view, screen_to_world, zoom_about,
 };
 pub use controls::BAR_HEIGHT;
+pub use filter::{FilterBar, HiddenTokens, TokenFilter};
+pub use filter_bar::FILTER_BAR_WIDTH;
 pub use layout::{
     Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, TOKEN_CAPACITY,
 };
@@ -160,8 +173,8 @@ pub use reader::{Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, T
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{
-    Address, ChildTransport, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue,
-    Transport, TransportError,
+    Address, ChildTransport, Phase, QueryAnswer, QueryMatch, RemoteNet, ScriptedHandle,
+    ScriptedTransport, TokenValue, Transport, TransportError,
 };
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};
@@ -169,9 +182,9 @@ pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode}
 pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, Flash, GhostView, PlaceFlash,
-    PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
-    ViaGhost, ViewFilter, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, FilteredOut, Flash, GhostView,
+    PlaceFlash, PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
+    Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.

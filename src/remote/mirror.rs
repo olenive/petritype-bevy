@@ -11,12 +11,19 @@
 //! A token that holds nets keeps the `nets` its last full listing gave, and
 //! the counts in them move with the `nested` notifications of those nets,
 //! found by their nested ids (DESIGN §3.5).
+//!
+//! Every known token keeps its keys as the last entry that listed it gave
+//! them (a state, a page, a produced entry, an `added` or a `mutated`), so
+//! the view can filter the tokens the mirror knows (DESIGN §3.6).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use bevy::log::warn;
-use petritype::{EdgeInfo, EdgeKind, Event, PlaceId, TokenId, TransitionId};
+use petritype::{
+    Clause, EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, PlaceId, TokenId, TransitionId,
+};
 use serde_json::Value;
 
 use super::wire::{self, NetRef, Notification, PlaceTokens, State};
@@ -32,6 +39,8 @@ pub(crate) struct RemotePlace {
     pub(crate) nested: bool,
     /// Whether those nets are stepped only by an outer body.
     pub(crate) passive: bool,
+    /// The keys it derives from its tokens, in declaration order.
+    pub(crate) key_names: Vec<String>,
     /// The true number of tokens, which may exceed `tokens.len()`.
     pub(crate) count: usize,
     /// The tokens the mirror knows, oldest first.
@@ -63,6 +72,9 @@ pub(crate) struct RemoteToken {
     /// arrived by a notification, which carries no `nets` (protocol §12.2),
     /// until a read brings them.
     pub(crate) nets: Option<Vec<NetRef>>,
+    /// Its keys, as the last entry that listed it gave them, or `None` when
+    /// none did (its place declares none).
+    pub(crate) keys: Option<Keys>,
 }
 
 /// What a `nested` notification came to for the net shown (DESIGN §3.5).
@@ -171,6 +183,8 @@ fn edge_kind(kind: Option<&str>) -> EdgeKind {
         Some("take_all") => EdgeKind::TakeAll,
         Some("snapshot") => EdgeKind::Snapshot,
         Some("mutate") => EdgeKind::Mutate,
+        Some("take_where") => EdgeKind::TakeWhere,
+        Some("mutate_where") => EdgeKind::MutateWhere,
         _ => EdgeKind::Take,
     }
 }
@@ -229,6 +243,7 @@ impl Mirror {
                 serializable: place.serializable,
                 nested: place.nested,
                 passive: place.passive,
+                key_names: place.key_names,
                 count: 0,
                 tokens: VecDeque::new(),
             });
@@ -279,7 +294,8 @@ impl Mirror {
                     );
                     continue;
                 };
-                mirror.put_back(place, id, token.label, token.color);
+                let keys = mirror.keys_of(place, token.keys);
+                mirror.put_back(place, id, token.label, token.color, keys);
                 mirror.set_nets(id, token.nets);
             }
             // The true count, which the listed tokens may fall short of.
@@ -293,16 +309,26 @@ impl Mirror {
     }
 
     /// An edge of the topology as the core's, or `None` if it names a node
-    /// the net does not have or a direction this version does not know.
+    /// the net does not have or a direction this version does not know. A
+    /// keyed edge carries its filter (protocol §13.5); a filter on any other
+    /// kind is not the core's to carry, and is dropped.
     fn edge(&self, edge: &wire::Edge) -> Option<EdgeInfo> {
         let place = *self.place_ids.get(&edge.place)?;
         let transition = *self.transition_ids.get(&edge.transition)?;
         match edge.direction.as_str() {
-            "in" => Some(EdgeInfo::Input {
-                place,
-                transition,
-                kind: edge_kind(edge.kind.as_deref()),
-            }),
+            "in" => {
+                let kind = edge_kind(edge.kind.as_deref());
+                let filter = match &edge.filter {
+                    Some(filter) if kind.is_keyed() => Some(self.filter(filter)),
+                    _ => None,
+                };
+                Some(EdgeInfo::Input {
+                    place,
+                    transition,
+                    kind,
+                    filter,
+                })
+            }
             "out" => Some(EdgeInfo::Output {
                 transition,
                 place,
@@ -310,6 +336,96 @@ impl Mirror {
             }),
             _ => None,
         }
+    }
+
+    /// A wire filter as the core's: places by name become ids, a name the
+    /// net does not have is dropped (with a warning), and a clause with
+    /// neither `values` nor `param` accepts nothing.
+    pub(crate) fn filter(&self, filter: &wire::Filter) -> Filter {
+        let clauses = filter
+            .clauses
+            .iter()
+            .map(|clause| match (&clause.values, &clause.param) {
+                (None, Some(param)) => Clause::IsParam {
+                    key: clause.key.clone(),
+                    param: param.clone(),
+                },
+                (values, _) => Clause::In {
+                    key: clause.key.clone(),
+                    values: values.clone().unwrap_or_default(),
+                },
+            })
+            .collect();
+        let places = filter.places.as_ref().map(|names| {
+            names
+                .iter()
+                .filter_map(|name| {
+                    let id = self.place_ids.get(name).copied();
+                    if id.is_none() {
+                        warn!("a filter names {name:?}, which is not a place of the net");
+                    }
+                    id
+                })
+                .collect()
+        });
+        Filter {
+            clauses,
+            places,
+            prefix: filter.prefix.clone(),
+        }
+    }
+
+    /// A core filter in the protocol's shape (§13.2), places by name, for a
+    /// request that carries one (`query`, `set_filter`). A place this net
+    /// does not have is left out.
+    pub(crate) fn filter_json(&self, filter: &Filter) -> Value {
+        let clauses: Vec<Value> = filter
+            .clauses
+            .iter()
+            .filter_map(|clause| match clause {
+                Clause::In { key, values } => Some(serde_json::json!({
+                    "key": key,
+                    "values": values.iter().map(wire::key_value_json).collect::<Vec<_>>(),
+                })),
+                Clause::IsParam { key, param } => {
+                    Some(serde_json::json!({ "key": key, "param": param }))
+                }
+                // A clause this version does not know cannot be written.
+                _ => None,
+            })
+            .collect();
+        let mut json = serde_json::json!({ "clauses": clauses });
+        if let Some(places) = &filter.places {
+            let names: Vec<&str> = places
+                .iter()
+                .filter_map(|place| self.place(*place).map(|p| p.name.as_str()))
+                .collect();
+            json["places"] = serde_json::json!(names);
+        }
+        if let Some(prefix) = &filter.prefix {
+            json["prefix"] = Value::String(prefix.clone());
+        }
+        json
+    }
+
+    /// A token's keys from the wire as the core's [`Keys`]: in the order the
+    /// place declares them, then any other the entry carried, by name.
+    /// `None` when the entry carried none.
+    pub(crate) fn keys_of(
+        &self,
+        place: PlaceId,
+        wire: Option<BTreeMap<String, KeyValue>>,
+    ) -> Option<Keys> {
+        let mut wire = wire?;
+        let declared = self.place(place).map_or(&[][..], |p| &p.key_names[..]);
+        let mut keys: Vec<(&'static str, KeyValue)> = Vec::with_capacity(wire.len());
+        for name in declared {
+            if let Some(value) = wire.remove(name) {
+                keys.push((intern(name), value));
+            }
+        }
+        keys.extend(wire.into_iter().map(|(name, value)| (intern(&name), value)));
+        Some(keys.into_iter().collect())
     }
 
     /// A place by name.
@@ -354,16 +470,19 @@ impl Mirror {
             .collect()
     }
 
-    /// Produced entries in the core's ids, with their labels and colours.
+    /// Produced entries in the core's ids, with their labels, colours and
+    /// keys.
     fn resolve_produced(&self, entries: &[wire::Produced]) -> Result<Vec<Arrival>, Gap> {
         entries
             .iter()
             .map(|entry| {
+                let place = self.place_id(&entry.place)?;
                 Ok(Arrival {
-                    place: self.place_id(&entry.place)?,
+                    place,
                     token: token_id(&entry.id)?,
                     label: entry.label.clone(),
                     color: entry.color.clone(),
+                    keys: self.keys_of(place, entry.keys.clone()),
                 })
             })
             .collect()
@@ -375,11 +494,21 @@ impl Mirror {
     }
 
     /// Appends a token to the back of its place.
-    fn put_back(&mut self, place: PlaceId, token: TokenId, label: String, color: Option<String>) {
+    fn put_back(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        label: String,
+        color: Option<String>,
+        keys: Option<Keys>,
+    ) {
         if self.holds(place, token) {
             if let Some(known) = self.tokens.get_mut(&token) {
                 known.label = label;
                 known.color = color;
+                if keys.is_some() {
+                    known.keys = keys;
+                }
             }
             return;
         }
@@ -395,6 +524,7 @@ impl Mirror {
                 label,
                 color,
                 nets: None,
+                keys,
             },
         );
     }
@@ -683,11 +813,13 @@ impl Mirror {
                 id,
                 label,
                 color,
+                keys,
                 ..
             } => {
                 let p = self.place_id(&place)?;
                 let token = token_id(&id)?;
-                self.put_back(p, token, label, color);
+                let keys = self.keys_of(p, keys);
+                self.put_back(p, token, label, color, keys);
                 self.note_landed(p, token);
                 self.events.push(Event::Added { place: p, token });
             }
@@ -700,16 +832,40 @@ impl Mirror {
                 self.events.push(Event::Removed { place: p, token });
             }
             Notification::Mutated {
-                place, id, label, ..
+                place,
+                id,
+                label,
+                keys,
+                ..
             } => {
                 let p = self.place_id(&place)?;
                 let token = token_id(&id)?;
+                let keys = self.keys_of(p, keys);
                 if !self.holds(p, token) {
                     unknown.push((p, id));
-                } else if let (Some(label), Some(known)) = (label, self.tokens.get_mut(&token)) {
-                    known.label = label;
+                } else if let Some(known) = self.tokens.get_mut(&token) {
+                    if let Some(label) = label {
+                        known.label = label;
+                    }
+                    // The keys as they stand after the change.
+                    if keys.is_some() {
+                        known.keys = keys;
+                    }
                 }
                 self.events.push(Event::Mutated { place: p, token });
+            }
+            // A token the connection's filter hides (protocol §13.4): only
+            // the count can be kept, and only an arrival or a departure moves
+            // it. The view is told nothing, having nothing to draw.
+            Notification::Hidden { kind, place, .. } => {
+                let p = self.place_id(&place)?;
+                if let Some(record) = self.place_mut(p) {
+                    match kind.as_str() {
+                        "added" => record.count += 1,
+                        "removed" => record.count = record.count.saturating_sub(1),
+                        _ => {}
+                    }
+                }
             }
             Notification::Toggled {
                 transition,
@@ -756,7 +912,13 @@ impl Mirror {
         made.into_iter()
             .map(|arrival| {
                 let pair = (arrival.place, arrival.token);
-                self.put_back(arrival.place, arrival.token, arrival.label, arrival.color);
+                self.put_back(
+                    arrival.place,
+                    arrival.token,
+                    arrival.label,
+                    arrival.color,
+                    arrival.keys,
+                );
                 self.note_landed(arrival.place, arrival.token);
                 pair
             })
@@ -839,7 +1001,10 @@ impl Mirror {
         let mut fresh = Vec::new();
         for token in page.tokens {
             match token_id(&token.id) {
-                Ok(id) => fresh.push((id, token.label, token.color, token.nets)),
+                Ok(id) => {
+                    let keys = self.keys_of(place, token.keys);
+                    fresh.push((id, token.label, token.color, token.nets, keys));
+                }
                 Err(_) => warn!(
                     "skipped token {:?} in a page of {:?}: its id is not a decimal integer",
                     token.id, page.place
@@ -857,12 +1022,13 @@ impl Mirror {
             });
         }
         let mut order = VecDeque::with_capacity(fresh.len());
-        for (token, label, color, nets) in fresh {
+        for (token, label, color, nets, keys) in fresh {
             order.push_back(token);
             match self.tokens.get_mut(&token) {
                 Some(known) if known.place == place => {
-                    if known.label != label {
+                    if known.label != label || known.keys != keys {
                         known.label = label;
+                        known.keys = keys;
                         self.events.push(Event::Mutated { place, token });
                     }
                     known.color = color;
@@ -875,6 +1041,7 @@ impl Mirror {
                             label,
                             color,
                             nets: None,
+                            keys,
                         },
                     );
                     if let Some(replaced) = replaced {
@@ -923,6 +1090,49 @@ impl Mirror {
             .map(|known| known.label.clone())
     }
 
+    /// A known token's keys, if it is in `place` and an entry gave some.
+    pub(crate) fn keys(&self, place: PlaceId, token: TokenId) -> Option<&Keys> {
+        self.tokens
+            .get(&token)
+            .filter(|known| known.place == place)
+            .and_then(|known| known.keys.as_ref())
+    }
+
+    /// How many of a place's tokens the mirror knows: its listed prefix.
+    pub(crate) fn known(&self, place: PlaceId) -> usize {
+        self.place(place).map_or(0, |record| record.tokens.len())
+    }
+
+    /// Whether some place holds more tokens than the mirror knows, so that
+    /// what it says of keys is about a part of the net only.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.places
+            .iter()
+            .any(|record| record.count > record.tokens.len())
+    }
+
+    /// The values `key` takes over the tokens the mirror knows, in order of
+    /// first appearance: place order, then token order, as `distinct`
+    /// answers (protocol §13.3).
+    pub(crate) fn distinct(&self, key: &str) -> Vec<KeyValue> {
+        let mut values: Vec<KeyValue> = Vec::new();
+        for record in &self.places {
+            for token in &record.tokens {
+                let value = self
+                    .tokens
+                    .get(token)
+                    .and_then(|known| known.keys.as_ref())
+                    .and_then(|keys| keys.get(key));
+                if let Some(value) = value
+                    && !values.contains(value)
+                {
+                    values.push(value.clone());
+                }
+            }
+        }
+        values
+    }
+
     /// Every place as a summary, in topology order.
     pub(crate) fn place_summaries(&self) -> Vec<PlaceSummary> {
         (0..self.places.len())
@@ -942,6 +1152,7 @@ impl Mirror {
             serializable: record.serializable,
             nested: record.nested,
             passive: record.passive,
+            key_names: record.key_names.clone(),
         })
     }
 
@@ -966,6 +1177,7 @@ impl Mirror {
                     place,
                     transition,
                     kind,
+                    ..
                 } if transition == id => inputs.push((place, kind)),
                 EdgeInfo::Output {
                     transition,
@@ -997,6 +1209,26 @@ struct Arrival {
     token: TokenId,
     label: String,
     color: Option<String>,
+    keys: Option<Keys>,
+}
+
+/// A key name read from the wire, as the `&'static str` the core's [`Keys`]
+/// holds. Each distinct name is leaked once and kept for the life of the
+/// process: a net declares a handful of key names, and the same names come
+/// back on every token and every connection, so the set stays as small as
+/// the nets watched (DESIGN §3.6).
+fn intern(name: &str) -> &'static str {
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(&known) = names.get(name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    leaked
 }
 
 /// A topology position as an id's index.

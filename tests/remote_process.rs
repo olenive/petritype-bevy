@@ -14,7 +14,10 @@
 //! `--module` swapped for `tests.protocol_nets.slow_body`. One runs only
 //! under the Rust runner, on the conformance net `transit` its example
 //! binary carries: a bus's badge, and descending into its cabin and back.
-//! The tests at the end need no runner.
+//! Another runs only under the Rust runner too, on `wildlife`: the token
+//! filter's `Mammal` tab, and a migration while it stands; it skips with a
+//! message when the example binary predates the keys and has no
+//! `wildlife`. The tests at the end need no runner.
 
 mod common;
 
@@ -22,7 +25,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use common::*;
-use petritype_bevy::{ChildTransport, ResetNet, RunMode, StepPhase, Stepper};
+use petritype_bevy::{
+    ChildTransport, FilteredOut, HiddenTokens, ResetNet, RunMode, StepPhase, Stepper, TokenFilter,
+};
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
 /// How long any one wait may take before the test fails.
@@ -156,6 +161,17 @@ fn rust_descends_into_a_cabin_and_back() {
         rust_runner(),
         "descends_into_a_cabin_and_back",
         descends_into_a_cabin_and_back,
+    );
+}
+
+/// Rust only, on `wildlife`, which the Rust runner's example binary carries
+/// since the keys (DESIGN §3.6): the spec's done-when for the viewer.
+#[test]
+fn rust_filters_wildlife_through_the_mammal_tab() {
+    run(
+        rust_runner(),
+        "filters_wildlife_through_the_mammal_tab",
+        filters_wildlife_through_the_mammal_tab,
     );
 }
 
@@ -601,6 +617,122 @@ fn descends_into_a_cabin_and_back(runner: &Runner) {
         token_view(&mut app, bus).and_then(|view| view.inner_count),
         Some(3)
     );
+}
+
+/// The species of the drawn tokens, by place name: the token entities the
+/// token filter does not hide, sorted.
+fn drawn_species(app: &mut App) -> Vec<(String, String)> {
+    let shown: Vec<(PlaceId, TokenId)> = {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&TokenView, Without<FilteredOut>>();
+        query
+            .iter(app.world())
+            .map(|view| (view.place, view.id))
+            .collect()
+    };
+    let mut drawn: Vec<(String, String)> = app
+        .world_mut()
+        .run_system_once(move |net: NetReader| {
+            let view = net.view();
+            shown
+                .iter()
+                .map(|&(place, token)| {
+                    let name = view.place(place).map(|p| p.name).unwrap_or_default();
+                    let species = view
+                        .keys(place, token)
+                        .and_then(|keys| keys.get("species").map(ToString::to_string))
+                        .unwrap_or_default();
+                    (name, species)
+                })
+                .collect::<Vec<_>>()
+        })
+        .expect("the reader runs");
+    drawn.sort();
+    drawn
+}
+
+/// `(matching, count)` of the place called `name`, as its label reads it.
+fn matching_of(app: &mut App, name: &'static str) -> (usize, usize) {
+    let place = place_named(app, name);
+    app.world_mut()
+        .run_system_once(move |net: NetReader, hidden: Res<HiddenTokens>| {
+            let view = net.view();
+            (hidden.matching(&view, place), view.count(place))
+        })
+        .expect("the reader runs")
+}
+
+/// The spec's done-when (`TOKEN_QUERYING_AND_FILTERING.md` R4) against the
+/// real process: the `Mammal` tab shows fox, zebra and hare only, the counts
+/// read `matching / count`, the banner's count is the five hidden, and with
+/// `season` set to `Autumn` a step migrates the robin while the filter
+/// stands, the robin hidden throughout.
+fn filters_wildlife_through_the_mammal_tab(runner: &Runner) {
+    let mut app = spawn_net(runner, "wildlife", json!({}));
+    let started = Instant::now();
+    loop {
+        update(&mut app);
+        match phase(&app) {
+            Phase::Live => break,
+            Phase::Closed(reason) if reason.contains("no net named") => {
+                eprintln!(
+                    "skipping: {reason}; the runner's example binary predates the keys, rebuild \
+                     it with `cargo build --manifest-path ../petritype-rs/Cargo.toml -p \
+                     petritype-runner --example parcel_runner`"
+                );
+                return;
+            }
+            Phase::Closed(reason) => panic!("closed: {reason}"),
+            _ => {}
+        }
+        assert!(started.elapsed() < PATIENCE, "timed out going live");
+        std::thread::sleep(NAP);
+    }
+    {
+        let mut filter = app.world_mut().resource_mut::<TokenFilter>();
+        filter.set_tabs(Some("class".into()));
+        filter.select_tab(Some("Mammal".into()));
+    }
+    update(&mut app);
+    let mammals: Vec<(String, String)> = [
+        ("Forest", "Fox"),
+        ("Savanna", "Zebra"),
+        ("Tundra", "Arctic Hare"),
+        ("Tundra", "Fox"),
+    ]
+    .map(|(place, species)| (place.to_string(), species.to_string()))
+    .to_vec();
+    assert_eq!(drawn_species(&mut app), mammals);
+    for (place, counts) in [
+        ("Forest", (1, 2)),
+        ("Wetland", (0, 2)),
+        ("Savanna", (1, 2)),
+        ("Reef", (0, 1)),
+        ("Tundra", (2, 2)),
+        ("Migrating", (0, 0)),
+    ] {
+        assert_eq!(matching_of(&mut app, place), counts, "{place}");
+    }
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+
+    app.world_mut()
+        .resource_mut::<RemoteNet>()
+        .request("set_param", json!({"param": "season", "value": "Autumn"}))
+        .expect("the request is sent");
+    let migrating = place_named(&mut app, "Migrating");
+    step_until(&mut app, "the robin to migrate", move |app| {
+        count_in(app, migrating) == 1
+    });
+    assert_eq!(drawn_species(&mut app), mammals, "the filter stands");
+    assert_eq!(matching_of(&mut app, "Forest"), (1, 1));
+    assert_eq!(matching_of(&mut app, "Migrating"), (0, 1));
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+    assert_eq!(
+        app.world().resource::<TokenFilter>().tab,
+        Some("Mammal".into())
+    );
+    assert_mirror_exact(&mut app);
 }
 
 // ----- no runner needed ----------------------------------------------------------------
