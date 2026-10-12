@@ -48,24 +48,30 @@ under the Python or the Rust runner ([Try it](#try-it)).
 | **Inspector** button, or `I` | Show or hide the inspector panel. |
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
 | **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides. One click clears it. |
-| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. |
+| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. In the side panel, select within the inner net it shows. |
+| Double-click | On a token that holds nets (remote nets only): descend into it, as `Enter` does. |
 | `Escape` | Clear the selection. |
-| **Descend** button, or `Enter` | Remote nets only: with a token that holds nets selected, show the first of its nets in place of the whole net. The button is there only then. Works in a read-only view. |
+| **Descend** button, or `Enter` | Remote nets only: with a token that holds nets selected, show the first of its nets on the canvas in place of the whole net. Always there for a remote net: dim, and lit in the theme's active colour while such a token is hovered or selected. Works in a read-only view. |
+| **Window** button | Remote nets only: open the selected token's inner net in a window of its own, titled with its path and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
+| **Panel** button, or `P` | Remote nets only: unfold or fold the side panel, which shows the inner net of the selected token beside the canvas and follows the selection. Folded at first. |
 | **Up** button, or `Backspace` | Back up to the whole net after a descend. The button is there only while descended. Works in a read-only view. |
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. |
 | Left or middle drag | Pan. A press and release that moves less than 4 pixels is a click. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
+| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
 many transitions are `in flight`, the token filter if one is active
 (`filter: class in {Mammal}`), and that `F` fits the view. While an inner
-net is shown it starts with where it is, `transit > Depot/#17/cabin`.
+net is shown it starts with where it is, `transit > Depot/#17/cabin`,
+names for a moment the outer firing that just touched it (`outer: Board
+Depot`), and counts `fired: 3 inner | 5 outer`: the inner net's own
+firings, and the outer ones that touched it since it was opened.
 
 ## Camera and inspector
 
 Until you pan or zoom, the camera frames the whole net below the control bar
-(and left of the inspector, when it is open) and reframes when the window is
-resized or the inspector opens or closes. The first pan or zoom hands the
+(and left of the inspector and the side panel, when they are open) and
+reframes when the window is resized or either opens or closes. The first pan or zoom hands the
 camera to you; `F`, the Fit button or Reset hands it back. `ViewCamera`
 holds that switch.
 
@@ -77,7 +83,9 @@ transitions that read or take from it and fill it. For a transition: its
 state, current priority, whether it is enabled, in flight and detachable,
 how many times it has fired, its last failure, its inputs, outputs and
 parameters. For a token: its place, its keys, its full label, and, with this
-crate's `serde` feature, its JSON if the place is serializable. The selected
+crate's `serde` feature, its JSON if the place is serializable; for a remote
+token that holds nets, its nets and a peek inside the first (`Inside
+cabin`: each place with its count, then the fireable transitions). The selected
 node gets a ring in the theme's selection colour. While a token filter is
 active, a place lists only its matching tokens and says how many are
 hidden, and a hidden token cannot be selected.
@@ -174,18 +182,42 @@ A token may hold Petri nets of its own (protocol §12): a bus carrying a
 cabin with its passengers. Such a token is drawn with a badge at its corner
 counting the tokens inside, kept up to date as the inner nets fire, and the
 inspector lists its nets with their templates. This works for a net in
-process too. For a remote net, select the token and press `Enter` (or
-**Descend**) to show its inner net in place of the whole one: the status
-line says where you are, the view follows the inner net's own events, and
-it stays attached as the bus moves from station to station. Step, Repeat
-Step, Activate and Reset still act on the whole net, so a step may fire
-outside, unseen, or inside, on screen. `Backspace` (or **Up**) goes back. If
-the token is consumed, or the net is reset, the view goes back up by itself
-and the status line says the inner net is gone. One level down is as deep
-as it goes for now, and over HTTP descending is not offered yet:
-petritype-server does not relay the inner net's address (the badge is
-shown all the same). `RemoteNet::descend`, `ascend` and `address` do the
-same from code; DESIGN.md §3.5 has the rules.
+process too. For a remote net there are four ways to look inside, all over
+the one connection, which follows the whole net throughout:
+
+- **In place.** Select the token and press `Enter` (or **Descend**), or
+  double-click it, to show its inner net on the canvas in place of the
+  whole one: the status line says where you are, the view follows the
+  inner net's own events, and it stays attached as the bus moves from
+  station to station. `Backspace` (or **Up**) goes back at once: the whole
+  net was kept up to date meanwhile.
+- **Beside the canvas.** `P` (or **Panel**) unfolds the side panel on the
+  right, which shows the inner net of whichever token that holds nets is
+  selected, with its own layout and fit, and follows the selection. Firings
+  inside play there as on the canvas. A click in the panel selects within
+  the inner net, and the inspector shows that until the next click on the
+  canvas. The view filter and the token filter are the canvas's only.
+- **In a window.** **Window** opens the selected token's inner net in a
+  window of its own, titled with its path (`transit > Depot/#1/cabin`),
+  read-only. Several may be open, one per inner net; the canvas and the
+  panel may show the same net at the same time. Close it as any window.
+- **A peek.** With such a token selected, the inspector lists its inner
+  net's places with their counts and its fireable transitions, read once
+  and again only when something inside moves; hovering the token then
+  shows the counts too.
+
+Step, Repeat Step, Activate and Reset still act on the whole net, so a step
+may fire outside or inside. When a firing of the outer net touches an inner
+net that is shown anywhere (a passenger boarding the bus, the bus arriving
+and opening its doors), the status line of whatever shows it names that
+firing for a moment (`outer: Board Depot`) and the inner places it touched
+flash. If the token is consumed, removed or the net is reset, whatever
+showed its inner net says the inner net is gone: the canvas goes back up,
+the panel says so, a window closes. One level down is as deep as it goes
+for now, and over HTTP none of this is offered yet: petritype-server does
+not relay the inner net's address (the badge is shown all the same).
+`RemoteNet::descend`, `ascend`, `open_inner`, `close_inner` and `peek` do
+the same from code; DESIGN.md §3.5 has the rules.
 
 To start the net process yourself and connect to it over its stdin and
 stdout, hand `RemoteNet::spawn` the command that runs it:
@@ -222,10 +254,19 @@ the process describes by default) and each `--param KEY=VALUE` is one load
 parameter, read as JSON when it is JSON (`trucks=3` is a number) and as a
 string otherwise. The same net runs under either runtime, and the viewer
 does not care which. The last is the nets-as-tokens conformance net, a city
-whose vehicles carry cabins: Step a few times to board passengers onto the
-bus in `Depot` (its badge counts them), select it and press `Enter` to see
-its cabin. Further steps fire inside the cabin once the city has nothing
-else to do, and the view follows the bus as it moves.
+whose vehicles carry cabins. Every cabin has `Doors Open` and `Doors
+Closed` places holding one token per door (`Front` on the bus, `Bow` and
+`Stern` on the ferry), so a vehicle's state is where its doors are, and the
+bus's badge reads 1 before anyone boards. Select the bus and press `P`:
+the side panel shows its cabin, and each Step that boards a passenger is
+named there (`outer: Board Depot`) as the passenger appears at the `Door`.
+Repeat Step runs the whole journey on its own: the city fires what it can,
+a cabin gets its turn when the city cannot (passengers sit or stand, the
+doors close one by one), the bus departs, arrives with its doors opened and
+an announcement up, and its passengers alight; after 45 firings all seven
+passengers are in `Arrived`, and the vehicles go round empty. Double-click
+the bus (or press `Enter`) to follow its cabin on the canvas, or **Window**
+to watch the ferry's deck in a window of its own while you do.
 
 `ScriptedTransport` records what the app sends and hands back whatever a
 test pushes through its `ScriptedHandle`, which is how `tests/remote.rs` and
@@ -433,8 +474,11 @@ frame that the set of token entities *is* the net's marking.
 `tests/inspect.rs` does the same for the selection, the firing statistics and
 the camera (with a window and a camera spawned by hand), and
 `tests/remote.rs` and `tests/remote_drive.rs` for a remote net,
-`tests/nested.rs` for tokens that hold nets, and `tests/keys.rs` for keys
-and the token filter.
+`tests/nested.rs` for tokens that hold nets and the inner views (the side
+panel, the windows' registry, the peek, the outer firings seen from inside),
+and `tests/keys.rs` for keys and the token filter. A pane's entities (the
+side panel's and the windows' drawings) are marked `InPane`; the canvas's
+are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
 time: the Rust runner from `PETRITYPE_RUNNER_BIN`, or from
 `../petritype-rs/target/debug/examples/parcel_runner` once that is built,

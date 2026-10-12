@@ -22,7 +22,10 @@ use common::*;
 use control_plane::{
     Answer, ControlPlane, EventStream, Recorded, gap_marker, net_event, worker_event,
 };
-use petritype_bevy::{HttpTransport, ResetNet, RunMode, StepPhase, Stepper};
+use petritype_bevy::{
+    HttpTransport, InnerWindows, OpenInnerWindow, OuterNotes, ResetNet, RunMode, SidePanel,
+    StepPhase, Stepper,
+};
 
 const NET: &str = "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e";
 const OTHER_NET: &str = "11111111-2222-4333-8444-555555555555";
@@ -1020,6 +1023,42 @@ fn a_token_that_holds_nets_is_badged_and_descending_into_it_is_refused() {
     assert_eq!(states(&rig.cp), before, "nothing is asked");
     assert_eq!(phase(&rig.app), Phase::Live);
     assert!(remote(&rig.app).address().is_none());
+
+    // Every other inner view is refused the same way: one opened by hand,
+    // the side panel's, a window's, and the inspector's peek; the token
+    // stays selected and badged.
+    assert_eq!(
+        remote_mut(&mut rig.app).open_inner(RECEIVING, token(1)),
+        Err("descend needs a direct runner".to_string())
+    );
+    rig.app.world_mut().resource_mut::<SidePanel>().open = true;
+    *rig.app.world_mut().resource_mut::<Selection>() = Selection::Token {
+        place: RECEIVING,
+        token: token(1),
+    };
+    rig.app.world_mut().write_message(OpenInnerWindow {
+        place: RECEIVING,
+        token: token(1),
+    });
+    idle(&mut rig.app, 5);
+    let panel = rig.app.world().resource::<SidePanel>();
+    assert_eq!(panel.view(), None);
+    assert_eq!(
+        panel.status_line(
+            Some(remote(&rig.app)),
+            rig.app.world().resource::<OuterNotes>()
+        ),
+        "descend needs a direct runner"
+    );
+    assert!(rig.app.world().resource::<InnerWindows>().is_empty());
+    assert_eq!(remote(&rig.app).peek_answer("5"), None);
+    assert!(remote(&rig.app).inner_views().is_empty());
+    assert_eq!(
+        states(&rig.cp),
+        before,
+        "still nothing asked of the inner net"
+    );
+    assert_eq!(badge(&mut rig.app), Some(2));
 }
 
 #[test]

@@ -9,6 +9,7 @@
 //! drag, and a test can send one directly.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
@@ -16,10 +17,15 @@ use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
 use crate::filter::TokenFilter;
 use crate::layout::Layout;
 use crate::mirror::PetritypeEvent;
-use crate::reader::{Epoch, NetReader};
+use crate::reader::{Epoch, NetReader, NetView};
+use crate::remote::RemoteNet;
 use crate::view::{
-    FilteredOut, GhostView, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex,
+    FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex,
 };
+
+/// How soon a second click on the same token must follow the first to be a
+/// double-click, which descends into a token that holds nets.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// What the inspector is showing: nothing in particular, or one place,
 /// transition or token.
@@ -220,16 +226,30 @@ pub(crate) fn refuse_filtered_selection(
 /// Turns each [`CanvasClick`] into a [`Selection`], and opens the
 /// inspector when the click picked something. A token the token filter
 /// hides is not there to pick.
+///
+/// A second click on the same token that holds nets within
+/// [`DOUBLE_CLICK`] is a double-click, which descends into it, as `Enter`
+/// does (DESIGN §3.5).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
     layout: Res<Layout>,
+    time: Res<Time>,
     mut selection: ResMut<Selection>,
     mut inspector: ResMut<Inspector>,
-    tokens: Query<(&TokenView, &Transform), (Without<TokenOverflow>, Without<FilteredOut>)>,
-    transitions: Query<(&TransitionView, &Transform)>,
-    places: Query<(&PlaceView, &Transform)>,
-    ghosts: Query<(&GhostView, &Transform)>,
+    mut remote: Option<ResMut<RemoteNet>>,
+    mut last: Local<Option<(Duration, Selection)>>,
+    tokens: Query<
+        (&TokenView, &Transform),
+        (
+            Without<TokenOverflow>,
+            Without<FilteredOut>,
+            Without<InPane>,
+        ),
+    >,
+    transitions: Query<(&TransitionView, &Transform), Without<InPane>>,
+    places: Query<(&PlaceView, &Transform), Without<InPane>>,
+    ghosts: Query<(&GhostView, &Transform), Without<InPane>>,
 ) {
     for click in clicks.read() {
         let picked = pick(
@@ -251,6 +271,19 @@ pub(crate) fn select_at(
         selection.set_if_neq(picked);
         if picked != Selection::None && !inspector.open {
             inspector.open = true;
+        }
+        let now = time.elapsed();
+        let double = last
+            .is_some_and(|(at, before)| before == picked && now.saturating_sub(at) <= DOUBLE_CLICK);
+        *last = Some((now, picked));
+        if let (true, Selection::Token { place, token }, Some(remote)) =
+            (double, picked, remote.as_deref_mut())
+            && NetView::of_remote(remote)
+                .inner_count(place, token)
+                .is_some()
+        {
+            remote.descend(place, token);
+            *last = None;
         }
     }
 }

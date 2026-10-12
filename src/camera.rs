@@ -27,8 +27,10 @@ use bevy::window::PrimaryWindow;
 use crate::controls::BAR_HEIGHT;
 use crate::filter::FilterBar;
 use crate::filter_bar::FILTER_BAR_WIDTH;
+use crate::inner_views::SidePanel;
 use crate::layout::{Direction, Layout};
 use crate::mirror::MirrorSystems;
+use crate::pane_render::SIDE_PANEL_WIDTH;
 use crate::remote::RemoteNet;
 use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
@@ -437,7 +439,7 @@ fn drag(
 
 /// The drawing's extent with room for what is drawn outside the nodes:
 /// the place names, and the back-edges curving out to one side.
-fn framed_bounds(layout: &Layout) -> Option<Rect> {
+pub(crate) fn framed_bounds(layout: &Layout) -> Option<Rect> {
     // A clustered layout's frames already hold the labels and the curves.
     let frames = layout
         .cluster_names()
@@ -514,16 +516,18 @@ fn refit_on_address(
 }
 
 /// Frames the layout in the free part of the window whenever the layout,
-/// the window size, the inspector, the filter bar or the [`FitMargin`]
-/// changes, or a fit was asked for — but only moves the camera while
-/// [`ViewCamera::auto_fit`] is on. The fitting scale is kept up to date
-/// either way, because the zoom limits hang off it. The open filter bar
-/// comes off the left of the room, as the app's own left margin does.
+/// the window size, the inspector, the filter bar, the side panel or the
+/// [`FitMargin`] changes, or a fit was asked for — but only moves the
+/// camera while [`ViewCamera::auto_fit`] is on. The fitting scale is kept
+/// up to date either way, because the zoom limits hang off it. The open
+/// filter bar comes off the left of the room, as the app's own left margin
+/// does, and the unfolded side panel off the right.
 #[allow(clippy::too_many_arguments)]
 fn fit_camera(
     layout: Res<Layout>,
     inspector: Res<Inspector>,
     bar: Option<Res<FilterBar>>,
+    panel: Option<Res<SidePanel>>,
     margin: Res<FitMargin>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
@@ -540,6 +544,10 @@ fn fit_camera(
     let mut margin = *margin;
     if bar.is_some_and(|bar| bar.open) {
         margin.left = margin.left.max(0.0) + FILTER_BAR_WIDTH;
+    }
+    // The side panel is to the right of the canvas, left of the inspector.
+    if panel.is_some_and(|panel| panel.open) {
+        margin.right = margin.right.max(0.0) + SIDE_PANEL_WIDTH;
     }
     let key = (bounds, size, inspector.open, margin);
     if *framed == Some(key) && !view.refit {

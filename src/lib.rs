@@ -71,10 +71,18 @@
 //! - A token that holds nets of its own is drawn with a badge counting the
 //!   tokens inside ([`NetView::inner_count`], [`NetView::inner_nets`],
 //!   [`InnerNet`], [`TokenView::inner_count`]), from either source.
-//!   [`RemoteNet::descend`] shows a token's inner net in place of the
-//!   whole net, named by its nested id so that it stays attached as the
-//!   token moves, and [`RemoteNet::ascend`] goes back; [`Address`] says
-//!   where the view is.
+//!   A remote connection follows any number of inner nets beside the
+//!   outer one, each in an inner view of its own ([`RemoteNet::open_inner`],
+//!   [`InnerViewId`], [`InnerStatus`]), named by its nested id so that it
+//!   stays attached as the token moves. [`RemoteNet::descend`] shows one on
+//!   the canvas in place of the whole net and [`RemoteNet::ascend`] goes
+//!   back; [`Address`] says where it is. The [`SidePanel`] shows one beside
+//!   the canvas and [`InnerWindows`] each in a window of its own, both
+//!   drawn as a [`Pane`] whose entities are marked [`InPane`];
+//!   [`RemoteNet::peek`] reads an inner net's counts for the inspector. An
+//!   outer firing that touches an inner net shown anywhere is named on the
+//!   status line ([`OuterNotes`]) and flashes the places it touched
+//!   ([`OuterFlash`]).
 //! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s
 //!   `key_names`), and the [`TokenFilter`] draws only the tokens of the
 //!   shown places whose keys it accepts, composing with the [`ViewFilter`].
@@ -116,8 +124,9 @@
 //! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
 //! the inspector, `K` the filter bar, and `Escape` clears the selection.
-//! For a remote net, `Enter` shows the selected token's inner net and
-//! `Backspace` goes back up, read-only or not.
+//! For a remote net, `Enter` (or a double-click on the token) shows the
+//! selected token's inner net, `Backspace` goes back up, and `P` unfolds
+//! or folds the side panel, read-only or not.
 //!
 //! # Read-only
 //!
@@ -144,9 +153,12 @@ mod camera;
 mod controls;
 mod filter;
 mod filter_bar;
+mod inner_views;
 mod inspector;
 mod layout;
 mod mirror;
+mod pane;
+mod pane_render;
 mod reader;
 mod remote;
 mod render;
@@ -165,26 +177,36 @@ pub use camera::{
 pub use controls::BAR_HEIGHT;
 pub use filter::{FilterBar, HiddenTokens, TokenFilter};
 pub use filter_bar::FILTER_BAR_WIDTH;
+pub use inner_views::{Hovered, InnerWindow, InnerWindows, OpenInnerWindow, PaneClick, SidePanel};
 pub use layout::{
     Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, TOKEN_CAPACITY,
 };
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
+pub use pane::{
+    OUTER_FLASH_DURATION, OUTER_NOTE_DURATION, OuterFlash, OuterNotes, PANE_SPACING, Pane,
+};
+pub use pane_render::{
+    PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
+};
 pub use reader::{Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{
-    Address, ChildTransport, Phase, QueryAnswer, QueryMatch, RemoteNet, ScriptedHandle,
-    ScriptedTransport, TokenValue, Transport, TransportError,
+    Address, ChildTransport, InnerStatus, InnerViewId, OuterTouch, Peek, Phase, QueryAnswer,
+    QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
+    TransportError,
 };
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode};
-pub use selection::{CanvasClick, FiringStats, Inspector, Selection, TransitionStats};
+pub use selection::{
+    CanvasClick, DOUBLE_CLICK, FiringStats, Inspector, Selection, TransitionStats,
+};
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, FilteredOut, Flash, GhostView,
-    PlaceFlash, PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
-    Tween, ViaGhost, ViewFilter, ViewIndex,
+    InPane, PlaceFlash, PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState,
+    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.

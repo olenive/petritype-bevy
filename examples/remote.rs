@@ -27,8 +27,10 @@
 //!
 //! The last is a city whose vehicles carry cabins, nets of their own: a
 //! token that holds nets is badged with the number of tokens inside, and
-//! with one selected, `Enter` (or the Descend button) shows its cabin in
-//! place of the city and `Backspace` (or Up) goes back.
+//! with one selected, `Enter`, a double-click or the Descend button shows
+//! its cabin in place of the city and `Backspace` (or Up) goes back; `P` (or
+//! the Panel button) shows it in a side panel beside the city instead, the
+//! Window button in a window of its own, and the inspector peeks inside.
 //!
 //! The view is empty for the moment it takes the process to load the net;
 //! the status line says how far it has got. Then the controls ask the

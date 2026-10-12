@@ -110,7 +110,8 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 /// server's page, and [`skips_handshake`](Transport::skips_handshake) is
 /// true. Nor can a request name an inner net yet, since the server relays
 /// no `nested_id`: [`addresses_inner_nets`](Transport::addresses_inner_nets)
-/// is false, and a token's badge is shown but descending into it is not. [`RemoteNet::connect_http`](crate::RemoteNet::connect_http) makes
+/// is false, and a token's badge is shown but no inner view of it is opened
+/// (no descent, side panel, window or peek). [`RemoteNet::connect_http`](crate::RemoteNet::connect_http) makes
 /// one and connects to it:
 ///
 /// ```no_run
@@ -442,8 +443,9 @@ impl Transport for HttpTransport {
     }
 
     /// The server relays no `nested_id` yet, so an inner net cannot be
-    /// read through it: [`RemoteNet::descend`](crate::RemoteNet::descend)
-    /// says so and stays where it is.
+    /// read through it: [`RemoteNet::descend`](crate::RemoteNet::descend),
+    /// [`RemoteNet::open_inner`](crate::RemoteNet::open_inner) and
+    /// [`RemoteNet::peek`](crate::RemoteNet::peek) say so and do nothing.
     fn addresses_inner_nets(&self) -> bool {
         false
     }

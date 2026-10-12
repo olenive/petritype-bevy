@@ -12,7 +12,9 @@ use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
 
 use crate::filter;
+use crate::inner_views;
 use crate::layout::{Clustering, GhostSide, Layout, LayoutNode};
+use crate::pane;
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
@@ -21,9 +23,9 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, Flash, GhostView, PlaceFlash,
-    PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
-    ViaGhost, ViewFilter, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, Flash, GhostView, InPane,
+    PlaceFlash, PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
+    Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -83,7 +85,7 @@ pub(crate) struct Unplaced;
 /// travelling to it: its first move waits this long, so that the firing
 /// plays as in, then out (DESIGN §4.4).
 #[derive(Component, Debug)]
-struct Held(Duration);
+pub(crate) struct Held(Duration);
 
 /// One drained [`petritype::Event`], re-emitted so that other systems can
 /// react to the same change the mirror did.
@@ -138,6 +140,7 @@ impl Plugin for MirrorPlugin {
     fn build(&self, app: &mut App) {
         selection::build(app);
         filter::build(app);
+        inner_views::build(app);
         app.init_resource::<RunMode>()
             .init_resource::<Pace>()
             .init_resource::<Executor>()
@@ -165,6 +168,11 @@ impl Plugin for MirrorPlugin {
                 (
                     (
                         remote::pump.run_if(resource_exists::<RemoteNet>),
+                        // Before the canvas drains the events of the net it
+                        // shows, which a pane may draw too.
+                        (pane::build_panes, pane::mirror_panes)
+                            .chain()
+                            .run_if(resource_exists::<RemoteNet>),
                         reset::reset_net
                             .run_if(resource_exists::<NetRes>)
                             .run_if(run::interactive),
@@ -207,6 +215,23 @@ impl Plugin for MirrorPlugin {
                         selection::select_at,
                         remote::drive::fetch_selected_token.run_if(resource_exists::<RemoteNet>),
                         filter::ask_distinct.run_if(resource_exists::<RemoteNet>),
+                        (
+                            inner_views::select_in_panes,
+                            inner_views::follow_selection,
+                            inner_views::open_inner_windows,
+                            inner_views::close_inner_windows,
+                            (
+                                pane::refresh_pane_labels,
+                                pane::layout_pane_tokens,
+                                pane::derive_pane_states,
+                                pane::note_outer_touches,
+                                inner_views::fetch_panel_token,
+                                inner_views::peek_selected,
+                            )
+                                .chain()
+                                .run_if(resource_exists::<RemoteNet>),
+                        )
+                            .chain(),
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),
@@ -232,7 +257,7 @@ fn build_view(
     mut index: ResMut<ViewIndex>,
     mut layout: ResMut<Layout>,
     mut dirty: ResMut<DirtyPlaces>,
-    departing: Query<Entity, With<Departing>>,
+    departing: Query<Entity, (With<Departing>, Without<InPane>)>,
     filter: Res<ViewFilter>,
     mut out: MessageWriter<PetritypeEvent>,
 ) {
@@ -256,8 +281,42 @@ fn build_view(
     {
         commands.entity(entity).despawn();
     }
-    *index = ViewIndex::default();
     dirty.0.clear();
+    *index = spawn_view(&mut commands, &view, &mut layout, &filter, None);
+
+    index.epoch = Some(epoch);
+    index.filter = filter.clone();
+    // The view was read from the state these events produced, so replaying
+    // them would double-count. For the same net they are still news to
+    // whoever counts firings, so they are passed on without being applied.
+    let events = net.drain();
+    if same_net {
+        for event in events {
+            out.write(PetritypeEvent(event));
+        }
+    }
+}
+
+/// Lays out the part of `view` the `filter` shows and spawns one entity
+/// per place, transition, edge, ghost, cluster and token, returning the
+/// index of them (its epoch and filter left for the caller to set).
+///
+/// With a `root`, every entity is a child of it and carries [`InPane`]: a
+/// pane's drawing of an inner view, which the canvas's systems leave
+/// alone.
+pub(crate) fn spawn_view(
+    commands: &mut Commands,
+    view: &NetView,
+    layout: &mut Layout,
+    filter: &ViewFilter,
+    root: Option<Entity>,
+) -> ViewIndex {
+    let mut index = ViewIndex::default();
+    let in_pane = |entity: &mut EntityCommands| {
+        if let Some(root) = root {
+            entity.insert((InPane(root), ChildOf(root)));
+        }
+    };
     let places: Vec<(PlaceId, String)> = view
         .places()
         .into_iter()
@@ -270,7 +329,7 @@ fn build_view(
         .collect();
     let all_edges = view.edges();
     let (places, transitions, edges) =
-        match shown(&filter, &layout, &places, &transitions, &all_edges) {
+        match shown(filter, layout, &places, &transitions, &all_edges) {
             Some(part) => {
                 layout.compute_subgraph(
                     part.0.iter().cloned(),
@@ -301,13 +360,13 @@ fn build_view(
         };
         // Just inside the frame's top-left corner, where the title starts.
         let corner = Vec2::new(bounds.min.x + 12.0, bounds.max.y - 8.0);
-        let entity = commands
-            .spawn((
-                Name::new(format!("cluster {name}")),
-                Transform::from_translation(corner.extend(CLUSTER_Z)),
-                ClusterView { name },
-            ))
-            .id();
+        let mut entity = commands.spawn((
+            Name::new(format!("cluster {name}")),
+            Transform::from_translation(corner.extend(CLUSTER_Z)),
+            ClusterView { name },
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
         index.clusters.push(entity);
     }
 
@@ -317,16 +376,16 @@ fn build_view(
         let Some(centre) = layout.position_of_place(*place) else {
             continue;
         };
-        let entity = commands
-            .spawn((
-                PlaceView {
-                    id: *place,
-                    state: PlaceState::Idle,
-                },
-                Name::new(format!("place {name}")),
-                Transform::from_translation(centre.extend(NODE_Z)),
-            ))
-            .id();
+        let mut entity = commands.spawn((
+            PlaceView {
+                id: *place,
+                state: PlaceState::Idle,
+            },
+            Name::new(format!("place {name}")),
+            Transform::from_translation(centre.extend(NODE_Z)),
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
         index.places.insert(*place, entity);
         index.place_order.push(*place);
 
@@ -346,6 +405,7 @@ fn build_view(
             if slot.is_none() {
                 entity.insert(TokenOverflow);
             }
+            in_pane(&mut entity);
             index.tokens.insert(token, entity.id());
         }
     }
@@ -354,16 +414,16 @@ fn build_view(
         let centre = layout
             .position_of_transition(*transition)
             .unwrap_or_default();
-        let entity = commands
-            .spawn((
-                TransitionView {
-                    id: *transition,
-                    state: TransitionState::Idle,
-                },
-                Name::new(format!("transition {name}")),
-                Transform::from_translation(centre.extend(NODE_Z)),
-            ))
-            .id();
+        let mut entity = commands.spawn((
+            TransitionView {
+                id: *transition,
+                state: TransitionState::Idle,
+            },
+            Name::new(format!("transition {name}")),
+            Transform::from_translation(centre.extend(NODE_Z)),
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
         index.transitions.insert(*transition, entity);
         index.transition_order.push(*transition);
     }
@@ -378,18 +438,18 @@ fn build_view(
             .find(|(id, _)| *id == key.0)
             .map(|(_, name)| name.as_str())
             .unwrap_or_default();
-        let entity = commands
-            .spawn((
-                GhostView {
-                    place: key.0,
-                    transition: key.1,
-                    side: key.2,
-                    state: PlaceState::Idle,
-                },
-                Name::new(format!("ghost {name}")),
-                Transform::from_translation(at.extend(NODE_Z)),
-            ))
-            .id();
+        let mut entity = commands.spawn((
+            GhostView {
+                place: key.0,
+                transition: key.1,
+                side: key.2,
+                state: PlaceState::Idle,
+            },
+            Name::new(format!("ghost {name}")),
+            Transform::from_translation(at.extend(NODE_Z)),
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
         index.ghosts.insert(key, entity);
     }
 
@@ -437,36 +497,25 @@ fn build_view(
         let (Some(from_entity), Some(to_entity)) = (entity_of(from), entity_of(to)) else {
             continue;
         };
-        let entity = commands
-            .spawn((
-                EdgeView {
-                    from: from_entity,
-                    to: to_entity,
-                    kind,
-                    back: layout.is_back_edge(from, to),
-                    cross_cluster: !ghosted_edge
-                        && layout
-                            .cluster_of(from)
-                            .is_some_and(|a| layout.cluster_of(to).is_some_and(|b| a != b)),
-                },
-                Name::new("edge"),
-                Transform::from_xyz(0.0, 0.0, EDGE_Z),
-            ))
-            .id();
+        let mut entity = commands.spawn((
+            EdgeView {
+                from: from_entity,
+                to: to_entity,
+                kind,
+                back: layout.is_back_edge(from, to),
+                cross_cluster: !ghosted_edge
+                    && layout
+                        .cluster_of(from)
+                        .is_some_and(|a| layout.cluster_of(to).is_some_and(|b| a != b)),
+            },
+            Name::new("edge"),
+            Transform::from_xyz(0.0, 0.0, EDGE_Z),
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
         index.edges.push(entity);
     }
-
-    index.epoch = Some(epoch);
-    index.filter = filter.clone();
-    // The view was read from the state these events produced, so replaying
-    // them would double-count. For the same net they are still news to
-    // whoever counts firings, so they are passed on without being applied.
-    let events = net.drain();
-    if same_net {
-        for event in events {
-            out.write(PetritypeEvent(event));
-        }
-    }
+    index
 }
 
 /// The places, transitions and edges a filter shows.
@@ -534,28 +583,32 @@ fn shown(
 
 /// Everything one pass of [`mirror_events`] writes through, gathered so
 /// that the per-event helpers take one argument instead of eight.
-struct Apply<'a> {
-    commands: Commands<'a, 'a>,
-    index: &'a mut ViewIndex,
-    dirty: &'a mut DirtyPlaces,
-    layout: &'a Layout,
-    view: &'a NetView<'a>,
-    transforms: &'a Query<'a, 'a, &'static Transform>,
+pub(crate) struct Apply<'a, 'w, 's> {
+    pub(crate) commands: &'a mut Commands<'w, 's>,
+    pub(crate) index: &'a mut ViewIndex,
+    pub(crate) dirty: &'a mut DirtyPlaces,
+    pub(crate) layout: &'a Layout,
+    pub(crate) view: &'a NetView<'a>,
+    pub(crate) transforms: &'a Query<'a, 'a, &'static Transform>,
     /// The places to light up, applied once the pass is over.
-    highlights: Vec<(PlaceId, PlaceState)>,
+    pub(crate) highlights: Vec<(PlaceId, PlaceState)>,
     /// Where the entities spawned during this pass start out: they are not
     /// in the world until the commands are applied, so a token produced and
     /// consumed in one frame is found here.
-    spawned: HashMap<Entity, Vec2>,
+    pub(crate) spawned: HashMap<Entity, Vec2>,
     /// How long a move started now takes.
-    tween: Duration,
+    pub(crate) tween: Duration,
     /// How long a token arriving from a transition waits before it moves:
     /// zero, except for a remote net while a step's inputs may still be
-    /// travelling (DESIGN §4.4).
-    hold: Duration,
+    /// travelling (DESIGN §4.4), and in a pane for the outputs of a firing
+    /// reported in one piece.
+    pub(crate) hold: Duration,
+    /// The pane whose drawing this is, whose root every token spawned is a
+    /// child of; `None` for the canvas.
+    pub(crate) root: Option<Entity>,
 }
 
-impl Apply<'_> {
+impl Apply<'_, '_, '_> {
     /// Spawns the entity for a token that is now in `place`, unless it
     /// already has one. It starts at `origin` and travels to its slot, or —
     /// with no origin — snaps into its slot. One that travels waits
@@ -595,6 +648,9 @@ impl Apply<'_> {
             if let Some(ghost) = via {
                 entity.insert(ViaGhost(ghost));
             }
+        }
+        if let Some(root) = self.root {
+            entity.insert((InPane(root), ChildOf(root)));
         }
         let entity = entity.id();
         self.spawned.insert(entity, start);
@@ -734,7 +790,7 @@ fn mirror_events(
         Duration::ZERO
     };
     let mut apply = Apply {
-        commands,
+        commands: &mut commands,
         index: &mut index,
         dirty: &mut dirty,
         layout: &layout,
@@ -744,26 +800,36 @@ fn mirror_events(
         spawned: HashMap::new(),
         tween,
         hold,
+        root: None,
     };
-
     for event in events {
-        match &event {
+        apply.event(&event);
+        out.write(PetritypeEvent(event));
+    }
+    let highlights = std::mem::take(&mut apply.highlights);
+    light_up(&mut commands, &index, &mut places, highlights);
+}
+
+impl Apply<'_, '_, '_> {
+    /// Applies one event to the drawing.
+    pub(crate) fn event(&mut self, event: &NetEvent) {
+        match event {
             NetEvent::Fired {
                 transition,
                 consumed,
                 produced,
             } => {
-                apply.consumed(*transition, consumed);
-                apply.produced(*transition, produced);
+                self.consumed(*transition, consumed);
+                self.produced(*transition, produced);
             }
             NetEvent::Launched {
                 transition,
                 consumed,
-            } => apply.consumed(*transition, consumed),
+            } => self.consumed(*transition, consumed),
             NetEvent::Distributed {
                 transition,
                 produced,
-            } => apply.produced(*transition, produced),
+            } => self.produced(*transition, produced),
             NetEvent::Failed {
                 transition,
                 consumed,
@@ -775,26 +841,26 @@ fn mirror_events(
                         // Back at the front of their places with the ids
                         // they had: travel back from the transition, or stay
                         // put if a sequential `step` never moved them.
-                        let origin = apply.centre_of(*transition);
-                        let via = apply
+                        let origin = self.centre_of(*transition);
+                        let via = self
                             .layout
                             .ghost_position(place, *transition, GhostSide::Input);
-                        apply.arrive(place, token, origin, via);
+                        self.arrive(place, token, origin, via);
                     } else {
-                        apply.depart(place, token, *transition);
+                        self.depart(place, token, *transition);
                     }
                 }
-                if let Some(&entity) = apply.index.transitions.get(transition) {
-                    apply.commands.entity(entity).insert(Flash::default());
+                if let Some(&entity) = self.index.transitions.get(transition) {
+                    self.commands.entity(entity).insert(Flash::default());
                 }
             }
-            NetEvent::Added { place, token } => apply.arrive(*place, *token, None, None),
-            NetEvent::Removed { place, token } => apply.vanish(*place, *token),
+            NetEvent::Added { place, token } => self.arrive(*place, *token, None, None),
+            NetEvent::Removed { place, token } => self.vanish(*place, *token),
             // Something happened inside a token's net (a net in process
             // says so as it happens): its badge is read again.
             NetEvent::Mutated { token, .. } | NetEvent::Nested { token, .. } => {
-                if let Some(&entity) = apply.index.tokens.get(token) {
-                    apply.commands.entity(entity).insert(StaleLabel);
+                if let Some(&entity) = self.index.tokens.get(token) {
+                    self.commands.entity(entity).insert(StaleLabel);
                 }
             }
             // `Toggled` is read straight off the net when the transition's
@@ -802,15 +868,17 @@ fn mirror_events(
             // `Event` is `#[non_exhaustive]`.
             _ => {}
         }
-        out.write(PetritypeEvent(event));
     }
+}
 
-    let Apply {
-        mut commands,
-        highlights,
-        index,
-        ..
-    } = apply;
+/// Lights up the places a pass over the events touched, each with a
+/// [`PlaceFlash`] that times it out.
+pub(crate) fn light_up(
+    commands: &mut Commands,
+    index: &ViewIndex,
+    places: &mut Query<&mut PlaceView>,
+    highlights: Vec<(PlaceId, PlaceState)>,
+) {
     for (place, state) in highlights {
         let Some(&entity) = index.places.get(&place) else {
             continue;
@@ -826,32 +894,56 @@ fn mirror_events(
 
 /// Re-reads the label and the inner count of every token the net changed
 /// under us.
+#[allow(clippy::type_complexity)]
 fn refresh_labels(
     mut commands: Commands,
     net: NetReader,
-    mut tokens: Query<(Entity, &mut TokenView), With<StaleLabel>>,
+    mut tokens: Query<(Entity, &mut TokenView), (With<StaleLabel>, Without<InPane>)>,
 ) {
     let net = net.view();
     for (entity, mut view) in &mut tokens {
-        if let Some(label) = net.label(view.place, view.id)
-            && view.label != label
-        {
-            view.label = label;
-        }
-        let inner_count = net.inner_count(view.place, view.id);
-        if view.inner_count != inner_count {
-            view.inner_count = inner_count;
-        }
-        commands.entity(entity).remove::<StaleLabel>();
+        refresh_label(&mut commands, &net, entity, &mut view);
     }
 }
 
+/// Re-reads one token's label and inner count from `net`.
+pub(crate) fn refresh_label(
+    commands: &mut Commands,
+    net: &NetView,
+    entity: Entity,
+    view: &mut Mut<TokenView>,
+) {
+    if let Some(label) = net.label(view.place, view.id)
+        && view.label != label
+    {
+        view.label = label;
+    }
+    let inner_count = net.inner_count(view.place, view.id);
+    if view.inner_count != inner_count {
+        view.inner_count = inner_count;
+    }
+    commands.entity(entity).remove::<StaleLabel>();
+}
+
 /// Sends every token of every place whose contents changed this frame to
-/// its slot: a new [`Tween`] from where it is now, unless it is already
-/// there or already heading there. Only the drawn tokens take slots: a token
-/// the token filter hides ([`FilteredOut`]) waits at the place's centre, as
-/// one past the place's capacity does.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+/// its slot (see [`place_tokens`]).
+/// The token entities [`place_tokens`] moves: by entity, from an index.
+pub(crate) type SlottedTokens<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        Option<&'static Tween>,
+        Option<&'static Held>,
+        Has<Unplaced>,
+        Has<TokenOverflow>,
+        Option<&'static ViaGhost>,
+        Has<FilteredOut>,
+    ),
+    With<TokenView>,
+>;
+
+#[allow(clippy::too_many_arguments)]
 fn layout_tokens(
     mut commands: Commands,
     net: NetReader,
@@ -860,22 +952,35 @@ fn layout_tokens(
     mode: Res<RunMode>,
     pace: Res<Pace>,
     mut dirty: ResMut<DirtyPlaces>,
-    mut tokens: Query<
-        (
-            &mut Transform,
-            Option<&Tween>,
-            Option<&Held>,
-            Has<Unplaced>,
-            Has<TokenOverflow>,
-            Option<&ViaGhost>,
-            Has<FilteredOut>,
-        ),
-        With<TokenView>,
-    >,
+    mut tokens: SlottedTokens,
 ) {
     let net = net.view();
-    let duration = pace.tween_for(*mode);
     let places: Vec<PlaceId> = dirty.0.drain().collect();
+    place_tokens(
+        &mut commands,
+        &net,
+        &layout,
+        &index,
+        places,
+        pace.tween_for(*mode),
+        &mut tokens,
+    );
+}
+
+/// Sends every token of `places` to its slot: a new [`Tween`] from where
+/// it is now, unless it is already there or already heading there. Only
+/// the drawn tokens take slots: a token the token filter hides
+/// ([`FilteredOut`]) waits at the place's centre, as one past the place's
+/// capacity does.
+pub(crate) fn place_tokens(
+    commands: &mut Commands,
+    net: &NetView,
+    layout: &Layout,
+    index: &ViewIndex,
+    places: Vec<PlaceId>,
+    duration: Duration,
+    tokens: &mut SlottedTokens,
+) {
     for place in places {
         let centre = layout.position_of_place(place).unwrap_or_default();
         // The slot the next drawn token takes.
@@ -1043,7 +1148,7 @@ fn derive_transition_states(
     net: NetReader,
     stepper: Res<Stepper>,
     mut cache: Local<FireableCache>,
-    mut transitions: Query<(&mut TransitionView, Has<Flash>)>,
+    mut transitions: Query<(&mut TransitionView, Has<Flash>), Without<InPane>>,
 ) {
     let net = net.view();
     // The epoch too: after a reset, a fresh net starts its counters at zero
@@ -1059,21 +1164,33 @@ fn derive_transition_states(
         _ => None,
     };
     for (mut view, failed) in &mut transitions {
-        let state = if failed {
-            TransitionState::Failed
-        } else if chosen == Some(view.id) {
-            TransitionState::Selected
-        } else if net.is_in_flight(view.id) {
-            TransitionState::Running
-        } else if !net.is_enabled(view.id) {
-            TransitionState::Disabled
-        } else if cache.fireable.contains(&view.id) {
-            TransitionState::Fireable
-        } else {
-            TransitionState::Idle
-        };
+        let state = transition_state(&net, view.id, failed, chosen, &cache.fireable);
         if view.state != state {
             view.state = state;
         }
+    }
+}
+
+/// How a transition is drawn: a failure flash first, then being the one a
+/// step chose, then in flight, then its switch, then fireability.
+pub(crate) fn transition_state(
+    net: &NetView,
+    transition: TransitionId,
+    failed: bool,
+    chosen: Option<TransitionId>,
+    fireable: &HashSet<TransitionId>,
+) -> TransitionState {
+    if failed {
+        TransitionState::Failed
+    } else if chosen == Some(transition) {
+        TransitionState::Selected
+    } else if net.is_in_flight(transition) {
+        TransitionState::Running
+    } else if !net.is_enabled(transition) {
+        TransitionState::Disabled
+    } else if fireable.contains(&transition) {
+        TransitionState::Fireable
+    } else {
+        TransitionState::Idle
     }
 }

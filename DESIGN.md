@@ -10,7 +10,10 @@ slice 5 (HTTP and server-sent events through petritype-server, behind the
 `http` feature) on 2026-10-05. Nested nets (§3.5: a badge on a token that
 holds nets, and descending into one over `RemoteNet`), phase 4 of nets as
 tokens, landed on 2026-10-09, and keys and the token filter (§3.6), phase 4
-of token keys, the same day.** This document covers one change:
+of token keys, the same day. Inner views (§3.5: several inner nets
+followed beside the outer one over one connection, shown in place, in a
+side panel, in windows of their own and as a peek, with the outer firings
+that touch them shown from inside) on 2026-10-10.** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -168,9 +171,12 @@ Describing  --describe answered, version 1-->  Loading
 Loading     --load answered-->                Syncing   (get_state sent)
 Syncing     --get_state answered-->           Live
 Live        --reloaded, or a gap-->           Syncing   (get_state sent)
-Live        --descend, ascend-->              Syncing   (get_state, §3.5)
 any         --error, EOF, wrong version-->    Closed(reason)
 ```
+
+`RemoteNet::phase` also reads `Syncing` while the canvas waits for the
+state of the inner net it descended into, or of the one it shows after a
+gap in it (§3.5); the connection itself stays `Live`.
 
 A transport whose far end already holds a loaded net
 (`Transport::skips_handshake`, §3.4) starts at `Syncing`: the first frame
@@ -341,13 +347,18 @@ blocking, on `std` threads.
   for a later slice. The worker is looked up once, so a net moved to
   another worker while connected is not followed.
 
-### 3.5 Nested nets: the badge and descending
+### 3.5 Nested nets: the badge, and inner nets four ways
 
 As built 2026-10-09: phase 4 of nets as tokens
 (`Cyberpunk2020-Simulation/dev-docs/NETS_AS_TOKENS.md`, R9; "minimum for
 v1: descend into one level over `RemoteNet`"), on protocol §12 as
 `petritype-runner` sends it (`../petritype-rs/DESIGN.md` §19.3.11,
-transcript `05_nested_nets.json`).
+transcript `05_nested_nets.json`). Rebuilt 2026-10-10 as several views over
+one connection, shown four ways (in place, a side panel, a window, a peek),
+with the outer firings that touch an inner net shown from inside: Oleg
+descended into a bus's cabin and could not tell what was going on, outer
+firings touched the cabin and showed only as counts changing, and leaving
+the cabin meant losing it.
 
 - **What the wire gives.** A place may be `nested` (and `passive`). A
   token entry in a state, a page or a `get_token` answer may carry `nets:
@@ -394,77 +405,162 @@ transcript `05_nested_nets.json`).
   selected token shows its inner marking as it is. The count is a hint, as
   the protocol says (§12.3): not versioned, and over HTTP, where answers and
   events travel apart, it may be an event out until the next read.
-- **Descending.** `RemoteNet::descend(place, token)` shows the token's
-  first inner net (`nets[0]`) in place of the outer one. The address
-  (`Address {nested_id, path, name}`) is set and the *scope* moves: token
-  values, failed fetches and pages in the air are dropped, and an answer to
-  a `get_token` or `get_place_tokens` asked in another scope is discarded
-  (a `get_state` is already only counted when it is the latest). The phase
-  goes to `Syncing` and `get_state {nested_id}` is sent; its answer replaces
-  the mirror wholesale and the view is rebuilt, as for any resync (§4.2).
-  The epoch moves although an inner net's generation is 1 like an outer
-  one's: across a change of net, `sync` counts on instead of starting
-  again. `net_name()` is then the inner net's (`cabin`), `outer_net_name()`
-  the loaded one's, and `template()` the inner state's. `ascend()` clears
-  the address and fetches `get_state {}` the same way. The camera refits on
-  both (`refit_on_address`).
-- **What carries the address.** Every read the viewer makes while descended
-  names the net by `nested_id`, never `path`: the nested id survives the
-  token's moves (R9's "keeps the inner view attached"), the path does not.
-  That is `get_state` (the first, and every resync), `get_place_tokens`
-  (paging, §4.3) and `get_token` (the selection, and the nets of a token
-  arriving in a nested place one level down). `RemoteNet::request` adds it
-  to those three when the params name no net, and reads the answer to one
-  that names another net as it reads any other answer, never as the
-  mirror's. `step`, `start`, `stop`, `reset`, `enable` and `disable` act on
-  the outer net (protocol §12.3) and are sent as before, so every control
-  stays: a Step while descended steps the whole net, and when the firing is
-  inside the net shown the view plays it, the stepper following the
-  unwrapped events as it follows the outer net's.
-- **Applied and ignored while descended.** A `nested` whose `nested_id` is
-  the address is unwrapped and applied as a top-level notification would
-  be, its *inner* `marking_version` driving the version rule (§4.1), so a
-  gap resyncs with `get_state {nested_id}`; its `path` updates the
-  address, so the breadcrumb follows the bus from `Depot` to `In Transit`.
-  Any other `nested` only moves the badge of a token of the net shown (the
-  second level), or is ignored. The outer net's state notifications and its
-  `fireable` are ignored: they are not the net shown, and its version does
-  not move. `heartbeat`, `execution_stopped`, `idle` and `load_progress`
-  are kept as before.
-- **Back up by itself.** An outer `reloaded` (a `reset` or a `load`: every
-  inner net is gone, protocol §12.6) ascends with the notice `inner net
-  gone: <reason>`. An answer `unknown_net` to a read of the shown net (the
-  token was consumed without being put back, §12.6) ascends with the notice
-  `inner net gone`. Any other error answering the inner `get_state` ascends
-  too (`could not read the inner net: ...`), rather than closing the
-  connection as an error answering the outer one does.
+- **Several views over one connection** (as built 2026-10-10, replacing
+  the swap of the mirror that descending did on 2026-10-09). `RemoteNet`
+  keeps the outer mirror and any number of *inner views* beside it, each
+  the mirror of one inner net: `open_inner(place, token)` opens one on the
+  first net of a token of the loaded net (`nets[0]`), reads it once with
+  `get_state {nested_id}` and keeps it from the `nested` notifications of
+  that net. Each view has its own mirror and bookkeeping (token values,
+  pages in the air, `distinct` and `query` answers), so its own
+  `marking_version` drives the version rule for it alone (§4.1) and a gap
+  in it resyncs it alone; the outer version keeps driving the outer
+  mirror, which stays live whatever is shown. A request remembers which net
+  it was about (the outer net, or a view by `InnerViewId`, never reused),
+  and its answer goes into that net's mirror or, for a view that has
+  closed, nowhere. The views are held: a second `open_inner` on the same
+  net holds the view already open (one per inner net), and
+  `close_inner` releases a hold, the view closing with the last.
+  `inner_views`, `inner_status` (`Opening`, `Live`, `Gone(reason)`),
+  `inner_address`, `inner_breadcrumb`, `inner_fired`, `outer_touch` and
+  `inner_net_view` (a `NetView` of the view's net, which every system that
+  reads a net can read) describe them; `shown_inner` says which one the
+  canvas shows.
+- **Routing.** A `nested {path, nested_id, event}` moves the badge of the
+  outer token holding that net (§ above), and of a token of an open view's
+  net holding it (a second level); it marks a peek of that net out of date;
+  and if a view of that net is open, its event is unwrapped and applied to
+  that view's mirror as a top-level notification would be, its `path`
+  becoming the view's address (the breadcrumb follows the bus from `Depot`
+  to `In Transit`). A `nested` for a net no view has open only moves
+  badges, as before. Every read made of a view names it by `nested_id`,
+  never `path`: `get_state`, `get_place_tokens` and `get_token`. A view's
+  events are read by whatever draws it in the frame they were applied,
+  without draining them, since the canvas and several panes may draw one
+  net; the canvas still drains the events of the net it shows.
+- **Lifetimes.** A view closes when its net is gone, whoever holds it: an
+  answer `unknown_net` to a read of it, an outer `reloaded` (a reset or a
+  load: every view, `inner net gone: reset`), or an outer `removed` of the
+  token holding it (`inner net gone: its token was removed`). A token an
+  outer firing takes is followed up at the landing: if the mirror does not
+  see it back holding the net (a restoring `failed` puts it back; a token
+  put into a nested place is known only once its `get_token` answers), the
+  net is asked after with `get_state {nested_id, token_limit: 0}`, whose
+  `unknown_net` closes the view and whose answer otherwise gives the net's
+  path now. A closed view's status is `Gone(reason)` until its holders let
+  go; the presentations showing it say so and fall back (below). Any other
+  error answering a view's `get_state` closes it too (`could not read the
+  inner net: ...`).
+- **The four presentations.**
+  1. *In place*, the canvas, as on 2026-10-09: `Enter`, the Descend button
+     or a double-click (two clicks on the same token within `DOUBLE_CLICK`,
+     400 ms) on a token that holds nets show its net on the canvas, and
+     `Backspace` or Up go back. `descend` opens (or holds) the view and the
+     canvas switches to it once its state is in, at once if another
+     presentation already holds it; `phase()` says `Syncing` until then and
+     the outer net stays drawn. `ascend` releases it and rebuilds the view
+     from the outer mirror, which was kept live: nothing is fetched. The
+     epoch counts on across a change of net, as before. The Descend button
+     is always there for a remote net: dim when nothing it could act on is
+     hovered or selected, lit in the theme's active colour when a token that
+     holds nets is (the hover is kept in `Hovered` by the tooltip), so that a
+     user learns the net allows it. Controls stay outer-level (§10).
+  2. *The side panel* (`SidePanel`), a second viewport on the right of the
+     canvas, left of the inspector, `SIDE_PANEL_WIDTH` (420) wide, folded at
+     first; `P` (free: `ArrowRight`, `Backspace`, `Enter`, `Escape`, `F`,
+     `I`, `K`, `R`, `T` and `Space` were taken) and the Panel button unfold
+     and fold it, and the canvas's fit leaves room for it. Unfolded, it
+     opens a view on the token selected on the canvas when that token holds
+     nets and follows the selection, releasing the view when the selection
+     moves on or the panel folds; while the token stays selected it stays on
+     its net, which the view follows as the token moves. With no such token
+     selected its status line says `Select a token that holds nets to see
+     inside it.`; a refusal says why (over HTTP, or a token inside the inner
+     net the canvas shows: one level), and a view gone says that. It has its
+     own `Pane`: its own index and layout (the defaults, no clusters, no
+     ghosts) and its own fit; the cluster filter and the token filter apply
+     to the canvas only. Firings inside animate there as on the canvas
+     (the outputs of a firing in one piece wait for its inputs). A click in
+     it (`PaneClick`) selects within the inner net, `SidePanel::selection`,
+     and the inspector shows that selection, asking `get_token {nested_id}`
+     for a token, until the next click on the canvas.
+  3. *A window* per inner net (`InnerWindows`): the Window button, beside
+     Descend and lit by the same rule, sends `OpenInnerWindow` for the
+     selected token, which opens a view and a pane of its own; a second ask
+     for the same net focuses the window already open. `RenderPlugin`
+     spawns the `Window`, titled with the breadcrumb (`transit >
+     Depot/#1/cabin`, kept as the token moves), a camera rendering the pane
+     into it, and a status line on that camera. It is read-only: no bar, no
+     clicks, keys pressed in it are not the canvas's, and it stays fitted
+     (`F` refits). It closes when the user closes it (its `Window` entity is
+     gone) and by itself when its net is gone, its view and pane with it.
+     Every open window holds its view, and the canvas and the panel may show
+     the same net at the same time.
+  4. *A peek*: for a token that holds nets selected on the canvas, the
+     inspector lists its first net's places with their counts and its
+     fireable transitions, from one `get_state {nested_id, token_limit: 0}`
+     (`RemoteNet::peek`), asked again only when a `nested` of that net has
+     moved its version past the answer's, one request in the air per net at
+     most. The hover tooltip of a badged token gives the counts when a
+     current peek knows them: `holds cabin: Door 3 | Doors Open 1`, places
+     with tokens only.
+- **Panes.** The panel's and each window's drawing is a `Pane`: a root
+  entity with the view drawn, its own `ViewIndex`, layout and dirty
+  places, whose drawing's entities are its children marked `InPane`. The
+  canvas's systems leave `InPane` entities alone (its tokens are still
+  exactly the marking of the net shown); the pane systems keep each pane's
+  entities equal to its view's mirror with the canvas's own functions
+  (`spawn_view`, `Apply`, `place_tokens`, `transition_state`). Each pane
+  sits far from the canvas and from the others (`PANE_SPACING`), its
+  drawing on `PANE_LAYER` (by propagation from the root, labels and badges
+  included) and its edges on `PANE_EDGE_LAYER`, which only the panes'
+  cameras see; the panel's camera renders after the canvas's into its
+  viewport, and the canvas's camera is the default UI camera.
+- **Outer firings seen from inside.** The runner writes what an outer
+  firing does inside the tokens it holds next to that firing: between its
+  `launched` and its landing (protocol §12.4), or, as the Rust runner's
+  example binary reports a step's firing in one piece, before its `fired`.
+  An inner `added`, `removed`, `mutated` or `param_changed` that is not one
+  of the inner net's own firings is that outer firing touching the inner
+  net: put down to the firing under way, or claimed by the next `launched`
+  or `fired` that comes before any answer (one that comes first was a
+  change from outside any firing, an `inject`). Each view keeps the last
+  touch (`OuterTouch`: the transition, the inner places touched, a stamp)
+  and the outer firings that touched it since it opened. Wherever the view
+  is shown, the status line names the firing for `OUTER_NOTE_DURATION`
+  (three seconds, `outer: Alight Central`, `OuterNotes`), and the touched
+  inner places carry an `OuterFlash` for `OUTER_FLASH_DURATION`, drawn as a
+  ring in the theme's firing colour (`Palette::firing`, the colour of the
+  transition a step chose). The fired count of an inner view reads `fired:
+  3 inner | 5 outer`: its own firings, and the outer ones that touched it.
 - **The HTTP limit.** petritype-server does not relay `nested_id` yet.
   `Transport::addresses_inner_nets`, true by default, is false for
-  `HttpTransport`, and `descend` over it sets the notice `descend needs a
-  direct runner` and does nothing. Badges work over HTTP: they need no
-  address.
-- **Controls.** `Enter` and a Descend button, there only while a token
-  that holds nets is selected in a remote net, descend; `Backspace` and an
-  Up button, there only while descended, ascend. They drive nothing, so
-  they work in `ViewMode::ReadOnly` too. The status line begins with the
-  breadcrumb, `transit > Depot/#17/cabin`, then the notice if there is one,
-  and says `Backspace: up` before `F: fit`. The notice
-  (`RemoteNet::notice`) stays until the next descend or ascend.
-  `RemoteNet::descend_blocker(place, token)` says why a descend would do
-  nothing; the inspector shows it in place of `Enter: descend`.
-- **Not in this phase.** Descending into a net in process: the badge is
-  there, and the inspector says descending needs a remote source. Nor do
-  the local run modes fire inner nets: they `select` and `launch` the outer
-  net's transitions (§5), never `Net::step_inside`, so a net in process
-  moves inside only when an outer body or the app steps an inner net; the
-  badge follows either way. Deeper
-  than one level: a nested token inside an inner net shows its badge, and
-  `Enter` on it sets the notice `descend goes one level down for now`; the
-  address could nest, a path of addresses with a breadcrumb per level.
-  Choosing among several inner nets of one token: the first is taken. A
-  second window attached to an inner net, R9's other form. Descending over
-  HTTP, until the server relays `nested_id`. Drawing token colours, as
-  before.
+  `HttpTransport`, and every inner view is refused with `descend needs a
+  direct runner`: `descend` and `open_inner`, the side panel (which says
+  so), a window (the canvas's notice says so) and a peek (nothing is asked).
+  Badges work over HTTP: they need no address.
+- **Controls and status.** The status line begins with the breadcrumb
+  while the canvas shows an inner net, `transit > Depot/#17/cabin`, then
+  the notice if there is one (`inner net gone: reset`, `descend needs a
+  direct runner`), then the outer note, and says `fired: 0 inner | 1 outer`
+  and `Backspace: up` before `F: fit`. The notice (`RemoteNet::notice`)
+  stays until the next descend or ascend. `descend_blocker(place, token)`
+  says why a descend, a window or the panel would do nothing; the inspector
+  shows it in place of `Enter: descend`. The panel's and the windows' status
+  lines say where the view is, the outer note, `fired: N inner | M outer`
+  and the inner version.
+- **Not in this phase.** Inner views of a net in process: the badge is
+  there, and the inspector says descending needs a remote source (a local
+  `NetRes` would read `Net::nested` directly). Nor do the local run modes
+  fire inner nets: they `select` and `launch` the outer net's transitions
+  (§5), never `Net::step_inside`, so a net in process moves inside only
+  when an outer body or the app steps an inner net; the badge follows
+  either way. Deeper than one level: a nested token inside an inner net
+  shows its badge, and `Enter`, the panel and a window on it say `descend
+  goes one level down for now`. A token's other inner nets: the first is
+  taken. Inner views over HTTP, until the server relays `nested_id`.
+  Panning and zooming a pane. Keys of inner tokens by path. Drawing token
+  colours, as before.
 
 ### 3.6 Keys and the token filter
 
@@ -798,8 +894,10 @@ line shows `mode: read-only`.
   The phase is named without the net, which the overview shows. While an
   inner net is shown (§3.5) the line begins with the breadcrumb,
   `transit > Depot/#17/cabin`, then the notice if there is one (`inner net
-  gone: reset`, `descend needs a direct runner`), and says `Backspace: up`
-  before `F: fit`. While the token filter is active the line says
+  gone: reset`, `descend needs a direct runner`), then for a moment the
+  outer firing that touched the inner net (`outer: Board Depot`), counts
+  its firings `fired: 0 inner | 1 outer`, and says `Backspace: up` before
+  `F: fit`. While the token filter is active the line says
   `filter: class in {Mammal}` before those last hints, and the banner
   stands just before it (§3.6).
 - **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
@@ -810,8 +908,27 @@ line shows `mode: read-only`.
   descend`, or why not: a net in process says descending needs a remote
   source, an inner net that it goes one level down for now, HTTP that it
   needs a direct runner.
+- **Peek** (§3.5). Under that, for a remote token the canvas could descend
+  into, what the peek into its first net found, under `Inside cabin`: one
+  row per place with its count (`Door: 3`, `Seats: 0`, ..., every place,
+  in topology order), then `fireable: Sit, Stand` or `fireable: none`;
+  `peeking inside...` until the answer comes, and `inner net gone` if it
+  was answered `unknown_net`. The rows refresh on `RemoteNet::revision`,
+  which a peek's answer moves.
+- **The side panel's selection** (§3.5). After a click in the side panel
+  the inspector describes the panel's inner net: its overview (`Inner
+  net`, places, transitions, `inside:`, `address:`, `nested id:`, `fired: 3
+  inner | 5 outer`, `Click a place or transition in the panel.`), or the
+  place, transition or token selected in it, read from that view's mirror
+  (a token's value asked with `get_token {nested_id}`; a transition notes
+  that `times fired` counts the canvas's net). The canvas's token filter
+  does not apply there. The next click on the canvas gives the inspector
+  back to the canvas's selection.
 - **Tooltip.** Names, counts and states come from `NetReader`; a token that
-  holds nets adds `holds cabin (3 tokens)`, one line per net. A place reads
+  holds nets adds `holds cabin (3 tokens)`, one line per net, or for its
+  first net while a current peek knows them the counts of the places with
+  tokens, `holds cabin: Door 3 | Doors Open 1` (`|` for the brief's `·`,
+  which the bundled font lacks). A place reads
   `matching / count` and `n hidden by the token filter` while the filter is
   active; a hidden token is never under the pointer.
 - **Overview.** While the token filter is active, `token filter: class in
@@ -853,6 +970,10 @@ carries each of them; the last two rows are what it does not.
 | a place whose tokens hold nets (inspector) | `topology.places[].nested`, `passive` |
 | the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
 | what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
+| several inner nets followed at once (canvas, side panel, windows), each by its own version | one `get_state {nested_id}` per inner view; `nested` routed by `nested_id`, the inner `marking_version` per net |
+| an inner net gone, and the views on it closing | `unknown_net` answering a read of it; an outer `reloaded`; an outer `removed` of its token; `get_state {nested_id, token_limit: 0}` after a firing took its token |
+| a peek: an inner net's counts and fireable transitions | `get_state {nested_id, token_limit: 0}`: `marking.places[].count`, `transitions[].fireable`; asked again when a `nested` moves its version |
+| the outer firing that touched an inner net, and where | an inner `added`, `removed`, `mutated` or `param_changed` between an outer `launched` and its landing, or before an outer `fired` in one piece; the inner place it names |
 | a token's keys (inspector), the token filter, the filter bar's keys and values | `topology.places[].key_names`, `keys` on token entries, `added`, `mutated` and the fifth element of `produced` (§3.6) |
 | a key's values over the whole net, when the mirror knows only some tokens | `distinct {key}` (§3.6) |
 | a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
@@ -1014,6 +1135,46 @@ Slices, each with tests, each approved before it starts:
    tabs mode drops the key's clause; the projection deferred; `|` for the
    banner's `·`.
 
+8. **Inner views** (§3.5), four ways to look at an inner net. Done
+   2026-10-10: the connection keeps the outer mirror and any number of
+   inner views (`open_inner`, `close_inner`, `inner_views`,
+   `inner_status`, `inner_address`, `inner_breadcrumb`, `inner_fired`,
+   `outer_touch`, `inner_net_view`, `fetch_inner_token`, `shown_inner`,
+   `InnerViewId`, `InnerStatus`, `OuterTouch`), with `nested` routed to the
+   view of its net and the outer mirror live throughout; `descend` and
+   `ascend` on top of them (ascend fetches nothing); `RemoteNet::peek`,
+   `peek_answer`, `peek_is_current`, `peek_gone` and `Peek`; panes (`Pane`,
+   `InPane`, `PANE_SPACING`, `PaneCamera`, `PANE_LAYER`, `PANE_EDGE_LAYER`,
+   `PaneGizmos`, `PaneEdgeGizmos`), the side panel (`SidePanel`,
+   `SIDE_PANEL_WIDTH`, `P`, the Panel button, `PaneClick`), inner windows
+   (`InnerWindows`, `InnerWindow`, `OpenInnerWindow`, the Window button),
+   the double-click (`DOUBLE_CLICK`), the lit or dim Descend and Window
+   (`Hovered`), and the outer touches (`OuterNotes`, `OuterFlash`,
+   `OUTER_NOTE_DURATION`, `OUTER_FLASH_DURATION`, `Palette::firing`).
+   Headless tests in `tests/nested.rs` (two views following their own nets
+   while the outer mirror stays live, a gap in one, holds; a view closing
+   on `unknown_net`, an outer reset, a removal and a firing that keeps its
+   token, with the panel and the window falling back; a token taken and put
+   back keeping its view; the panel folded, unfolded, following the
+   selection, its pane drawing the view and a click in it; the
+   double-click; the peek's single request and its refresh; the window
+   registry; the outer firing named and flashing in the panes and on the
+   canvas, the split count, a firing in one piece and an inject; the
+   refusals over a transport that cannot name an inner net), in-crate tests
+   (the lit and dim buttons and `P`, the Window button's refusal, the
+   status line, the inspector's peek and panel rows, the tooltip's counts,
+   a window the user closes), one over HTTP against the fake control plane
+   (every inner view refused), and four process tests against the Rust
+   runner's `transit` (a descent by double-click, the panel showing the
+   cabin while the city steps and naming `Board Depot`, the peek's counts
+   for the bus, a window on the ferry while the canvas shows the bus).
+   Settled on the way: the outer mirror kept live (ascend fetches
+   nothing); pane entities reuse the canvas's components, marked `InPane`;
+   panes far apart in the world and on layers of their own; a change of
+   the inner net before a one-piece `fired` claimed by it, since the Rust
+   runner's example binary reports a step that way; `param_changed` counts
+   as a touch; `P` for the panel.
+
 ## 10. Decisions of this pass
 
 - **Own wire types, not `petritype_runner::protocol`.** The runner's types
@@ -1086,10 +1247,59 @@ Slices, each with tests, each approved before it starts:
   the app's overlay, as it can under the control bar. Margins are clamped so
   the room never inverts.
 - **Descending replaces the view in the same window** (2026-10-09), with
-  a breadcrumb back, rather than opening a viewer window on the inner net:
-  R9 allows either, one window needs no second process, and the scope and
-  resync machinery already rebuild the view wholesale. A window per inner
-  net remains possible: a second `RemoteNet` that descends at once.
+  a breadcrumb back. On 2026-10-10 it became one of four ways to look, all
+  over one connection: the side panel, a window and a peek joined it, and
+  a window is a pane of the same `RemoteNet`, not a second one.
+- **Several views over one connection, the outer mirror kept live**
+  (2026-10-10). Descending used to swap the outer mirror for the inner
+  one, so the outer net was forgotten while descended and fetched again on
+  the way up, and nothing else could look inside. One connection now keeps
+  the outer mirror and a mirror per inner view, each with its own version:
+  the panel and the windows need the outer net and an inner one at once,
+  the protocol's versions are per net already (§12.3), and the way back up
+  is a rebuild from a mirror that is current. `descend`, `ascend`,
+  `address`, `breadcrumb` and `Transport::addresses_inner_nets` keep their
+  names; what changed is that `ascend` fetches nothing, that the outer
+  net's notifications are applied while descended, and that a net gone
+  sends the canvas back up without a fetch.
+- **Pane entities are the canvas's components, marked `InPane`**
+  (2026-10-10), rather than a second set of components or a world apart:
+  the meshes, badges, tweens, flashes and visibility rules apply as they
+  are, and the canvas's systems skip `InPane`. A pane keeps its own index,
+  layout and dirty places in its `Pane` component, where the canvas has
+  them as resources; the public resources stay the canvas's. The cost is
+  that a query of `TokenView` now meets pane tokens too: the canvas's are
+  the ones `Without<InPane>`.
+- **Panes far apart, on layers of their own** (2026-10-10). Each pane's
+  drawing sits `PANE_SPACING` from the canvas and from the others, on
+  `PANE_LAYER` (edges on `PANE_EDGE_LAYER`), which only pane cameras see:
+  gizmo groups cannot be made per pane, so two groups serve every pane, and
+  the distance keeps one pane's edges out of another's view.
+- **The side panel is folded at first** (2026-10-10): the canvas keeps the
+  whole window until the user asks for the panel, a net without nested
+  places has no use for it, and folded it opens no inner view, so a viewer
+  that never unfolds it sends nothing more than before.
+- **Inner windows are read-only** (2026-10-10): no bar, no clicks, and keys
+  pressed in one are not the canvas's. Every control acts on the outer net
+  anyway (§12.3), the one control bar is where they are, and a second bar
+  per window would drive the same net from several places. A window keeps
+  its net fitted; selection and the inspector stay with the canvas and the
+  panel.
+- **Controls stay outer-level while descended**, and wherever an inner net
+  is shown (2026-10-10, as on 2026-10-09 below): the protocol has no
+  inner-only step, so a control that seemed to act on the inner net shown
+  would act on the whole net all the same.
+- **An outer touch is put down to the firing beside it** (2026-10-10). The
+  protocol says the runner writes an outer firing's inner effects after its
+  `launched` and before its landing; the Rust runner's example binary at
+  `79a7778` reports a step's firing in one piece, its inner effects first
+  and the `fired` last. Both are read: a change while a firing is under way
+  is that firing's, and one that comes with none under way is claimed by
+  the next `launched` or `fired` before any answer, or else counts as from
+  outside (an `inject`). An inner `param_changed` counts as a touch, so that
+  `Depart`, which only tells the cabin it is moving, is named too; it flashes
+  no place.
+- **`P` for the side panel** (2026-10-10): free, and the panel's initial.
 - **The first inner net** (2026-10-09). `descend` takes `nets[0]`; every
   transit vehicle holds one net, and choosing among several is UI for a
   later version.
@@ -1167,7 +1377,8 @@ Slices, each with tests, each approved before it starts:
 - **Not in these slices:** drawing token colours; enable and disable from
   the inspector; `inject`; position hints (the layout stays ours, protocol
   §5.1); the richer local token view (`local()` is where it would go);
-  descending into a net in process, deeper than one level, or over HTTP
-  (§3.5); the projection (`set_filter`, §3.6); keys of inner tokens by
-  path (`NETS_AS_TOKENS.md` R8); a search over labels (keys are the
-  searchable surface, spec R7).
+  inner views of a net in process (they would read `Net::nested`
+  directly), deeper than one level, of a token's other inner nets, or over
+  HTTP (§3.5); panning and zooming a pane; the projection (`set_filter`,
+  §3.6); keys of inner tokens by path (`NETS_AS_TOKENS.md` R8); a search
+  over labels (keys are the searchable surface, spec R7).

@@ -55,8 +55,11 @@ pub trait Transport: Send + Sync + 'static {
     }
 
     /// Whether a request can name an inner net with `nested_id` (protocol
-    /// §12.1), which [`RemoteNet::descend`](crate::RemoteNet::descend)
-    /// needs: true for a net process on pipes, false for `HttpTransport`,
+    /// §12.1), which every inner view needs
+    /// ([`RemoteNet::descend`](crate::RemoteNet::descend),
+    /// [`RemoteNet::open_inner`](crate::RemoteNet::open_inner),
+    /// [`RemoteNet::peek`](crate::RemoteNet::peek)): true for a net process
+    /// on pipes, false for `HttpTransport`,
     /// since petritype-server does not relay `nested_id` yet. True by
     /// default; a transport that wraps another says what the inner one
     /// says.

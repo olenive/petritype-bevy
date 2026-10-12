@@ -1,6 +1,9 @@
 //! The inspector: a read-only panel down the right-hand side describing the
 //! net, or the place, transition or token in [`Selection`], and a ring
-//! around whatever is selected.
+//! around whatever is selected. After a click in the side panel it
+//! describes the side panel's inner net, or what is selected in it, until
+//! the next click on the canvas; a token that holds nets lists what a peek
+//! into its first net found (DESIGN §3.5, §6).
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
@@ -19,10 +22,12 @@ use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, TokenId, TransitionId};
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
 use crate::filter::{TokenFilter, filter_text};
+use crate::inner_views::SidePanel;
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
+use crate::pane::{Pane, fired_text};
 use crate::reader::{Epoch, NetReader, NetView};
-use crate::remote::{RemoteNet, TokenValue};
+use crate::remote::{GONE, InnerViewId, ONE_LEVEL, RemoteNet, TokenValue};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -116,6 +121,9 @@ impl Row {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PanelKey {
     selection: Selection,
+    /// The side panel's inner view, while the inspector shows its
+    /// selection.
+    inner: Option<InnerViewId>,
     epoch: Epoch,
     version: u64,
     fired: u64,
@@ -187,6 +195,7 @@ fn refresh_panel(
     theme: Res<Theme>,
     index: Res<ViewIndex>,
     token_filter: Res<TokenFilter>,
+    (side_panel, remote, panes): (Res<SidePanel>, Option<Res<RemoteNet>>, Query<&Pane>),
     views: Query<&TransitionView>,
     roots: Query<Entity, With<InspectorRoot>>,
     mut rows: Query<(&PanelRow, &mut Text, &mut TextFont, &mut Node), Without<InspectorRoot>>,
@@ -200,7 +209,20 @@ fn refresh_panel(
     let Ok(root) = roots.single() else {
         return;
     };
-    let net = net.view();
+    // The side panel's net, while the last click was in it.
+    let inner = side_panel
+        .view()
+        .filter(|_| side_panel.inspecting)
+        .and_then(|view| Some((view, remote.as_deref()?.inner_net_view(view)?)));
+    let pane_index = side_panel
+        .pane()
+        .and_then(|pane| panes.get(pane).ok())
+        .map(Pane::index);
+    let (net, selection, index) = match (inner, pane_index) {
+        (Some((_, net)), Some(pane_index)) => (net, side_panel.selection, pane_index),
+        _ => (net.view(), *selection, &*index),
+    };
+    let inner = inner.map(|(view, _)| view);
     let state_of = |t: TransitionId| {
         index
             .transitions
@@ -208,12 +230,13 @@ fn refresh_panel(
             .and_then(|&e| views.get(e).ok())
             .map(|view| view.state)
     };
-    let view_state = match *selection {
+    let view_state = match selection {
         Selection::Transition(t) => state_of(t),
         _ => None,
     };
     let key = PanelKey {
-        selection: *selection,
+        selection,
+        inner,
         epoch: net.epoch(),
         version: net.version(),
         fired: net.fired_count(),
@@ -227,14 +250,22 @@ fn refresh_panel(
     }
     *shown = Some(key);
 
+    // The canvas's firing statistics and token filter are not the inner
+    // net's.
+    let none = TokenFilter::default();
     let content = panel_rows(
         &net,
-        *selection,
+        selection,
         &stats,
         view_state,
         *mode,
         *executor,
-        &token_filter,
+        if inner.is_some() {
+            &none
+        } else {
+            &token_filter
+        },
+        inner,
     );
     let mut used = vec![false; content.len()];
     for (row, mut text, mut font, mut node) in &mut rows {
@@ -399,7 +430,9 @@ fn edge_kind_text(
     }
 }
 
-/// Everything the panel says, row by row.
+/// Everything the panel says, row by row: about the net `net` views, the
+/// canvas's or, with `inner`, the side panel's inner view's.
+#[allow(clippy::too_many_arguments)]
 fn panel_rows(
     net: &NetView,
     selection: Selection,
@@ -408,6 +441,7 @@ fn panel_rows(
     mode: RunMode,
     executor: Executor,
     token_filter: &TokenFilter,
+    inner: Option<InnerViewId>,
 ) -> Vec<Row> {
     let places = net.places();
     let transitions = net.transitions();
@@ -428,6 +462,18 @@ fn panel_rows(
     let mut rows = Vec::new();
 
     match selection {
+        Selection::None if inner.is_some() => {
+            rows.push(Row::new(RowKind::Title, "Inner net"));
+            rows.push(body(format!("places: {}", places.len())));
+            rows.push(body(format!("transitions: {}", transitions.len())));
+            if let (Some(remote), Some(view)) = (net.remote(), inner) {
+                rows.extend(inner_rows(remote, view).into_iter().map(body));
+            }
+            rows.push(Row::new(
+                RowKind::Heading,
+                "Click a place or transition in the panel.",
+            ));
+        }
         Selection::None => {
             rows.push(Row::new(RowKind::Title, "Net"));
             rows.push(body(format!("places: {}", places.len())));
@@ -643,6 +689,9 @@ fn panel_rows(
                     rows.push(body(format!("{key}: {}", truncate(value, BLOCK_CHARS))));
                 }
             }
+            if inner.is_some() {
+                rows.push(body("times fired counts the canvas's net only".to_string()));
+            }
         }
         Selection::Token { place, token } => {
             rows.push(Row::new(
@@ -688,13 +737,19 @@ fn panel_rows(
                         None => format!("{name}: {} {noun}", inner.count),
                     }));
                 }
-                rows.push(body(match net.remote() {
-                    Some(remote) => match remote.descend_blocker(place, token) {
-                        None => "Enter: descend".to_string(),
-                        Some(why) => why,
-                    },
-                    None => "descending needs a remote source".to_string(),
+                let blocker = match (net.remote(), inner) {
+                    // A token of an inner net is one level further down.
+                    (Some(_), Some(_)) => Some(ONE_LEVEL.to_string()),
+                    (Some(remote), None) => remote.descend_blocker(place, token),
+                    (None, _) => Some("descending needs a remote source".to_string()),
+                };
+                rows.push(body(match &blocker {
+                    None => "Enter: descend".to_string(),
+                    Some(why) => why.clone(),
                 }));
+                if let (Some(remote), None, Some(first)) = (net.remote(), &blocker, nets.first()) {
+                    rows.extend(peek_rows(remote, &first.name, &first.nested_id));
+                }
             }
             #[cfg(feature = "serde")]
             if let Some(json) = net.local().and_then(|local| local.json(place, token)) {
@@ -706,8 +761,8 @@ fn panel_rows(
             }
             // A remote token's full value, fetched with `get_token` when it
             // was selected.
-            if let Some(remote) = net.remote() {
-                match remote.token_value(token) {
+            if net.remote().is_some() {
+                match net.token_value(token) {
                     Some(TokenValue::Json(value)) => {
                         let pretty = serde_json::to_string_pretty(value)
                             .unwrap_or_else(|_| value.to_string());
@@ -718,13 +773,58 @@ fn panel_rows(
                         rows.push(Row::new(RowKind::Heading, "Value"));
                         rows.push(Row::new(RowKind::Block, truncate(text, BLOCK_CHARS)));
                     }
-                    None if remote.token_unfetchable(token) => {
+                    None if net.token_unfetchable(token) => {
                         rows.push(body("the full value could not be fetched".to_string()));
                     }
                     None => rows.push(body("fetching the full value...".to_string())),
                 }
             }
         }
+    }
+    rows
+}
+
+/// What a peek into a token's first net found, under `Inside cabin`: each
+/// place with its count, and the fireable transitions; `peeking inside...`
+/// until the answer comes.
+fn peek_rows(remote: &RemoteNet, name: &str, nested_id: &str) -> Vec<Row> {
+    let name = if name.is_empty() { "its net" } else { name };
+    let mut rows = vec![Row::new(RowKind::Heading, format!("Inside {name}"))];
+    if remote.peek_gone(nested_id) {
+        rows.push(Row::new(RowKind::Body, GONE));
+        return rows;
+    }
+    let Some(peek) = remote.peek_answer(nested_id) else {
+        rows.push(Row::new(RowKind::Body, "peeking inside..."));
+        return rows;
+    };
+    for (place, count) in &peek.places {
+        rows.push(Row::new(RowKind::Body, format!("{place}: {count}")));
+    }
+    rows.push(Row::new(
+        RowKind::Body,
+        if peek.fireable.is_empty() {
+            "fireable: none".to_string()
+        } else {
+            format!("fireable: {}", peek.fireable.join(", "))
+        },
+    ));
+    rows
+}
+
+/// The overview's rows for an inner view's net, in the side panel: where it
+/// is and what has fired.
+fn inner_rows(remote: &RemoteNet, view: InnerViewId) -> Vec<String> {
+    let mut rows = Vec::new();
+    if let Some(address) = remote.inner_address(view) {
+        if let Some(outer) = remote.outer_net_name() {
+            rows.push(format!("inside: {outer}"));
+        }
+        rows.push(format!("address: {}", address.path));
+        rows.push(format!("nested id: {}", address.nested_id));
+    }
+    if let Some((inner, outer)) = remote.inner_fired(view) {
+        rows.push(fired_text(inner, outer));
     }
     rows
 }
@@ -791,6 +891,7 @@ mod tests {
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
+            None,
         );
         let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
         assert!(texts.contains(&"connection: describing"), "{texts:?}");
@@ -819,6 +920,7 @@ mod tests {
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
+            None,
         );
         let shown = texts(&rows);
         let at = shown
@@ -841,6 +943,7 @@ mod tests {
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
+            None,
         );
         assert!(!texts(&rows).contains(&"Inner nets"));
     }
@@ -896,6 +999,7 @@ mod tests {
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
+            None,
         );
         let shown = texts(&rows);
         assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
@@ -921,6 +1025,7 @@ mod tests {
                 RunMode::Idle,
                 Executor::Threads,
                 filter,
+                None,
             )
         };
 
@@ -980,6 +1085,109 @@ mod tests {
         assert!(texts(&transition).contains(&"Forest (TakeWhere class in {Bird})"));
         let overview = rows(Selection::None, &mammals);
         assert!(texts(&overview).contains(&"token filter: class in {Mammal}"));
+    }
+
+    #[test]
+    fn a_token_that_holds_nets_shows_what_a_peek_found_inside() {
+        use crate::remote::testing::{CABIN, answer, cabin, live_city};
+        let (mut remote, handle) = live_city(3);
+        let bus = Selection::Token {
+            place: PlaceId::new(0),
+            token: TokenId::new(1),
+        };
+        let rows = |remote: &RemoteNet| {
+            panel_rows(
+                &NetView::of_remote(remote),
+                bus,
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+            )
+        };
+        let before = rows(&remote);
+        let shown = texts(&before);
+        let at = shown
+            .iter()
+            .position(|t| *t == "Inside cabin")
+            .unwrap_or_else(|| panic!("no peek: {shown:?}"));
+        assert_eq!(shown[at + 1], "peeking inside...");
+
+        remote.peek(CABIN);
+        let (_, method, params) = handle.sent_requests().pop().expect("asked");
+        assert_eq!(
+            (method.as_str(), params),
+            (
+                "get_state",
+                serde_json::json!({"nested_id": CABIN, "token_limit": 0})
+            )
+        );
+        answer(&handle, cabin(3));
+        remote.pump();
+        let after = rows(&remote);
+        let shown = texts(&after);
+        let at = shown
+            .iter()
+            .position(|t| *t == "Inside cabin")
+            .expect("peek");
+        assert_eq!(
+            shown[at + 1..at + 4],
+            ["Door: 3", "Seats: 0", "fireable: none"]
+        );
+    }
+
+    #[test]
+    fn the_overview_of_the_side_panels_net_says_where_it_is_and_what_fired() {
+        use crate::remote::testing::{answer, cabin, live_city};
+        let (mut remote, handle) = live_city(3);
+        let view = remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("opens");
+        answer(&handle, cabin(2));
+        remote.pump();
+        let net = remote.inner_net_view(view).expect("live");
+        let rows = panel_rows(
+            &net,
+            Selection::None,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            Some(view),
+        );
+        let shown = texts(&rows);
+        for row in [
+            "Inner net",
+            "inside: transit",
+            "address: transit/Depot/#1/cabin",
+            "nested id: 7",
+            "fired: 0 inner | 0 outer",
+            "Click a place or transition in the panel.",
+        ] {
+            assert!(shown.contains(&row), "no {row:?} in {shown:?}");
+        }
+        let token = panel_rows(
+            &net,
+            Selection::Token {
+                place: PlaceId::new(0),
+                token: TokenId::new(1),
+            },
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            Some(view),
+        );
+        let shown = texts(&token);
+        assert!(shown.contains(&"place: Door"), "{shown:?}");
+        assert!(
+            shown.contains(&"fetching the full value..."),
+            "the inner token's value, asked by its nested id: {shown:?}"
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ use petritype::{Clause, Filter, KeyValue, PlaceId};
 use crate::mirror::{DirtyPlaces, StaleLabel, Unplaced};
 use crate::reader::{Epoch, NetReader, NetView};
 use crate::remote::RemoteNet;
-use crate::view::{FilteredOut, TokenView, Tween, ViewFilter, ViewIndex};
+use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 
 /// Which tokens the view draws, by their keys: a core [`Filter`], and a
 /// *tabs* mode in which one key's values are tabs and one of them (or
@@ -314,8 +314,15 @@ pub(crate) fn filter_tokens(
     filter: Res<TokenFilter>,
     index: Res<ViewIndex>,
     mut dirty: ResMut<DirtyPlaces>,
-    tokens: Query<(Entity, &TokenView, Has<FilteredOut>, Has<Tween>)>,
-    fresh: Query<Entity, (With<TokenView>, Or<(Added<TokenView>, With<StaleLabel>)>)>,
+    tokens: Query<(Entity, &TokenView, Has<FilteredOut>, Has<Tween>), Without<InPane>>,
+    fresh: Query<
+        Entity,
+        (
+            With<TokenView>,
+            Without<InPane>,
+            Or<(Added<TokenView>, With<StaleLabel>)>,
+        ),
+    >,
     mut built: Local<Option<(Option<Epoch>, ViewFilter)>>,
 ) {
     let shown = (index.epoch(), index.filter.clone());
@@ -377,7 +384,7 @@ pub(crate) fn count_hidden(
     marked: Query<(), Added<FilteredOut>>,
     mut unmarked: RemovedComponents<FilteredOut>,
     mut left: RemovedComponents<TokenView>,
-    hidden: Query<&TokenView, With<FilteredOut>>,
+    hidden: Query<&TokenView, (With<FilteredOut>, Without<InPane>)>,
 ) {
     let unmarked = unmarked.read().count() > 0;
     let left = left.read().count() > 0;

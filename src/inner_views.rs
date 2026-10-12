@@ -1,0 +1,480 @@
+//! The presentations of inner views beside the canvas, headless (DESIGN
+//! §3.5): the side panel that follows the selection, the registry of inner
+//! windows, the clicks in a pane, the peek the inspector shows, and what
+//! the pointer is over.
+//!
+//! Everything here is state and systems kept by
+//! [`MirrorPlugin`](crate::MirrorPlugin), so it runs, and is tested,
+//! without a window: the side panel opens and releases inner views and
+//! owns its [`Pane`], the registry opens one inner view and one pane per
+//! window and closes them when the window is closed or its net is gone,
+//! and a [`PaneClick`] selects within a pane. What is drawn (the panel's
+//! frame and camera, each window and its camera) is `pane_render`'s, under
+//! [`RenderPlugin`](crate::RenderPlugin): the actual window is spawned
+//! there, in one thin system.
+
+use bevy::prelude::*;
+use bevy::window::Window;
+use petritype::{PlaceId, TokenId};
+
+use crate::pane::{OuterNotes, Pane, PaneSlots, inner_status_line, spawn_pane};
+use crate::reader::NetView;
+use crate::remote::{GONE, InnerStatus, InnerViewId, RemoteNet};
+use crate::selection::{CanvasClick, Inspector, Selection, pick};
+use crate::view::{InPane, PlaceView, TokenOverflow, TokenView, TransitionView};
+
+/// What the side panel says while no token that holds nets is selected.
+pub(crate) const NOTHING_TO_SHOW: &str = "Select a token that holds nets to see inside it.";
+
+/// The side panel: a second view of an inner net beside the canvas, on its
+/// right, as a notebook shows a city beside a cabin (DESIGN §3.5).
+///
+/// Folded at first; `P` and the Panel button unfold and fold it. Unfolded,
+/// it shows the inner net of the token selected on the canvas, when that
+/// token holds nets, and follows the selection: an inner view is opened for
+/// it ([`RemoteNet::open_inner`]) and released when the selection moves on
+/// or the panel folds. While the token stays selected the panel stays on
+/// its net, which the view follows as the token moves. With no such token
+/// selected it says so in one line; when the view cannot be opened (over
+/// HTTP, or a token inside an inner net shown on the canvas) it says why,
+/// and when its net is gone, that it is gone.
+///
+/// Its drawing has its own layout and its own fit: the cluster filter
+/// ([`ViewFilter`](crate::ViewFilter)) and the token filter
+/// ([`TokenFilter`](crate::TokenFilter)) apply to the canvas only. A click
+/// in it selects within the inner net, [`selection`](SidePanel::selection),
+/// and the inspector shows that selection until the next click on the
+/// canvas ([`inspecting`](SidePanel::inspecting)).
+#[derive(Resource, Debug, Default)]
+pub struct SidePanel {
+    /// Whether it is unfolded.
+    pub open: bool,
+    /// What is selected in the inner net it shows.
+    pub selection: Selection,
+    /// Whether the inspector shows [`selection`](SidePanel::selection)
+    /// rather than the canvas's: the last click was in the panel.
+    pub inspecting: bool,
+    /// Its pane, spawned the first time it unfolds.
+    pane: Option<Entity>,
+    /// The token on the canvas it follows.
+    following: Option<(PlaceId, TokenId)>,
+    /// The inner view it holds.
+    view: Option<InnerViewId>,
+    /// Why it shows nothing, when there is more to say than that nothing
+    /// is selected.
+    reason: Option<String>,
+}
+
+impl SidePanel {
+    /// The inner view it shows, if any.
+    pub fn view(&self) -> Option<InnerViewId> {
+        self.view
+    }
+
+    /// Its pane, once it has unfolded.
+    pub fn pane(&self) -> Option<Entity> {
+        self.pane
+    }
+
+    /// The token on the canvas whose net it shows, or tried to.
+    pub fn following(&self) -> Option<(PlaceId, TokenId)> {
+        self.following
+    }
+
+    /// What its status line says: the inner view's line (where it is, the
+    /// outer firing that touched it, its firings, its version), or why it
+    /// shows nothing, in one line.
+    pub fn status_line(&self, remote: Option<&RemoteNet>, notes: &OuterNotes) -> String {
+        let Some(remote) = remote else {
+            return "the side panel needs a remote source".to_string();
+        };
+        match (self.view, &self.reason) {
+            (Some(view), _) => inner_status_line(remote, view, notes),
+            (None, Some(reason)) => reason.clone(),
+            (None, None) => NOTHING_TO_SHOW.to_string(),
+        }
+    }
+}
+
+/// A click in a pane, as opposed to a drag, at a point in the pane's own
+/// coordinates (its layout's, the pane's origin taken off). Picks whatever
+/// is there in the side panel into [`SidePanel::selection`]; an inner
+/// window is read-only and takes no clicks.
+#[derive(Message, Debug, Clone, Copy, PartialEq)]
+pub struct PaneClick {
+    /// The pane's root.
+    pub pane: Entity,
+    /// Where the click landed, relative to the pane's origin.
+    pub at: Vec2,
+}
+
+/// What the pointer is over on the canvas, as the hover tooltip picks it:
+/// the Descend and Window buttons light up over a token they would act on,
+/// so that a user learns the net allows it. Kept by the tooltip under
+/// [`RenderPlugin`](crate::RenderPlugin); `Selection::None` otherwise.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hovered(pub Selection);
+
+/// Asks for an inner window on the first net of `token`, in `place` of the
+/// loaded net: a window of its own titled with the net's path, showing it
+/// read-only. A second ask for the same net focuses the window already
+/// open (DESIGN §3.5).
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenInnerWindow {
+    /// The place of the loaded net holding the token.
+    pub place: PlaceId,
+    /// The token.
+    pub token: TokenId,
+}
+
+/// The inner windows open: one per inner net, each holding an inner view
+/// and a [`Pane`] of its own (DESIGN §3.5).
+///
+/// An [`OpenInnerWindow`] adds one, or focuses the one already open for
+/// that net. A window closes when the user closes it, and by itself when
+/// its net is gone; either way its view and its pane go with it. The
+/// windows are spawned by [`RenderPlugin`](crate::RenderPlugin); headless,
+/// an entry has no window and the rest works the same.
+#[derive(Resource, Debug, Default)]
+pub struct InnerWindows {
+    windows: Vec<InnerWindow>,
+}
+
+/// One inner window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InnerWindow {
+    /// The inner view it holds.
+    pub view: InnerViewId,
+    /// Its pane's root.
+    pub pane: Entity,
+    /// The `Window` entity, once `RenderPlugin` has spawned it.
+    pub window: Option<Entity>,
+    /// Whether a second ask for its net wants it focused.
+    pub focus: bool,
+}
+
+impl InnerWindows {
+    /// Every window open, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &InnerWindow> {
+        self.windows.iter()
+    }
+
+    /// How many are open.
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    /// The window holding `view`, if any.
+    pub fn of_view(&self, view: InnerViewId) -> Option<&InnerWindow> {
+        self.windows.iter().find(|window| window.view == view)
+    }
+
+    /// Every window open, to spawn, focus or title.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut InnerWindow> {
+        self.windows.iter_mut()
+    }
+}
+
+/// Adds the side panel, the window registry, the pane clicks and the hover
+/// to the mirror. Called from [`MirrorPlugin`](crate::MirrorPlugin), which
+/// orders the systems.
+pub(crate) fn build(app: &mut App) {
+    app.init_resource::<SidePanel>()
+        .init_resource::<InnerWindows>()
+        .init_resource::<Hovered>()
+        .init_resource::<PaneSlots>()
+        .init_resource::<OuterNotes>()
+        .add_message::<PaneClick>()
+        .add_message::<OpenInnerWindow>();
+}
+
+/// Keeps the side panel on the inner net of the token selected on the
+/// canvas: opens an inner view when a token that holds nets is selected
+/// while the panel is unfolded, releases it when the selection moves on or
+/// the panel folds, and says why when the view cannot be opened or its net
+/// is gone. Spawns the panel's pane the first time it unfolds, and points
+/// it at the view.
+pub(crate) fn follow_selection(
+    mut commands: Commands,
+    mut panel: ResMut<SidePanel>,
+    selection: Res<Selection>,
+    remote: Option<ResMut<RemoteNet>>,
+    mut slots: ResMut<PaneSlots>,
+    mut panes: Query<&mut Pane>,
+) {
+    let Some(mut remote) = remote else {
+        return;
+    };
+    let panel = &mut *panel;
+    // Its net went: say why, until the selection moves on.
+    if let Some(view) = panel.view {
+        let gone = match remote.inner_status(view) {
+            Some(InnerStatus::Gone(reason)) => Some(reason),
+            None => Some(GONE.to_string()),
+            Some(_) => None,
+        };
+        if let Some(reason) = gone {
+            remote.close_inner(view);
+            panel.view = None;
+            panel.reason = Some(reason);
+            panel.selection = Selection::None;
+            panel.inspecting = false;
+        }
+    }
+    let wanted = match *selection {
+        _ if !panel.open => None,
+        Selection::Token { place, token } => {
+            let badged = NetView::of_remote(&remote)
+                .inner_count(place, token)
+                .is_some();
+            // The token it follows may have moved on, its net with it.
+            let held = panel.following == Some((place, token));
+            (badged || held).then_some((place, token))
+        }
+        _ => None,
+    };
+    if wanted != panel.following {
+        if let Some(view) = panel.view.take() {
+            remote.close_inner(view);
+        }
+        panel.following = wanted;
+        panel.selection = Selection::None;
+        panel.inspecting = false;
+        panel.reason = None;
+        if let Some((place, token)) = wanted {
+            let opened = match remote.descend_blocker(place, token) {
+                Some(reason) => Err(reason),
+                None => remote.open_inner(place, token),
+            };
+            match opened {
+                Ok(view) => panel.view = Some(view),
+                Err(reason) => panel.reason = Some(reason),
+            }
+        }
+    }
+    if panel.open && panel.pane.is_none() {
+        panel.pane = Some(spawn_pane(
+            &mut commands,
+            &mut slots,
+            panel.view,
+            "petritype side panel",
+        ));
+    }
+    if let Some(pane) = panel.pane
+        && let Ok(mut pane) = panes.get_mut(pane)
+        && pane.view() != panel.view
+    {
+        pane.show(panel.view);
+    }
+}
+
+/// Turns each [`PaneClick`] in the side panel into its
+/// [`selection`](SidePanel::selection), and has the inspector show it,
+/// opening the inspector when the click picked something. A click on the
+/// canvas has the inspector show the canvas's selection again.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub(crate) fn select_in_panes(
+    mut clicks: MessageReader<PaneClick>,
+    mut canvas_clicks: MessageReader<CanvasClick>,
+    mut panel: ResMut<SidePanel>,
+    mut inspector: ResMut<Inspector>,
+    panes: Query<&Pane>,
+    tokens: Query<(&TokenView, &Transform, &InPane), Without<TokenOverflow>>,
+    transitions: Query<(&TransitionView, &Transform, &InPane)>,
+    places: Query<(&PlaceView, &Transform, &InPane)>,
+) {
+    if canvas_clicks.read().count() > 0 && panel.inspecting {
+        panel.inspecting = false;
+    }
+    for click in clicks.read() {
+        if Some(click.pane) != panel.pane {
+            continue;
+        }
+        let Ok(pane) = panes.get(click.pane) else {
+            continue;
+        };
+        let here = |in_pane: &InPane| in_pane.0 == click.pane;
+        let picked = pick(
+            pane.layout(),
+            click.at,
+            tokens
+                .iter()
+                .filter(|(_, _, p)| here(p))
+                .map(|(view, at, _)| (view.place, view.id, at.translation.truncate())),
+            transitions
+                .iter()
+                .filter(|(_, _, p)| here(p))
+                .map(|(view, at, _)| (view.id, at.translation.truncate())),
+            places
+                .iter()
+                .filter(|(_, _, p)| here(p))
+                .map(|(view, at, _)| (view.id, at.translation.truncate())),
+            std::iter::empty(),
+        );
+        panel.selection = picked;
+        panel.inspecting = true;
+        if picked != Selection::None && !inspector.open {
+            inspector.open = true;
+        }
+    }
+}
+
+/// Fetches the full value of a token selected in the side panel, with
+/// `get_token {nested_id}`, once per token.
+pub(crate) fn fetch_panel_token(panel: Res<SidePanel>, mut remote: ResMut<RemoteNet>) {
+    if let (true, Some(view), Selection::Token { token, .. }) =
+        (panel.inspecting, panel.view, panel.selection)
+    {
+        remote.fetch_inner_token(view, token);
+    }
+}
+
+/// Peeks into the first net of the token selected on the canvas, while the
+/// canvas shows the loaded net: one `get_state {nested_id, token_limit:
+/// 0}`, asked again only when that net's version has moved past the
+/// answer's ([`RemoteNet::peek`]).
+pub(crate) fn peek_selected(selection: Res<Selection>, mut remote: ResMut<RemoteNet>) {
+    let Selection::Token { place, token } = *selection else {
+        return;
+    };
+    if remote.shown_inner().is_some() {
+        return;
+    }
+    let nested_id = NetView::of_remote(&remote)
+        .inner_nets(place, token)
+        .and_then(|nets| nets.into_iter().next())
+        .map(|net| net.nested_id);
+    if let Some(nested_id) = nested_id {
+        remote.peek(&nested_id);
+    }
+}
+
+/// Opens an inner window for each [`OpenInnerWindow`]: an inner view and a
+/// pane of its own, or, for a net a window already shows, that window
+/// focused. A refusal is the canvas's notice, on its status line.
+pub(crate) fn open_inner_windows(
+    mut commands: Commands,
+    mut requests: MessageReader<OpenInnerWindow>,
+    remote: Option<ResMut<RemoteNet>>,
+    mut windows: ResMut<InnerWindows>,
+    mut slots: ResMut<PaneSlots>,
+) {
+    let Some(mut remote) = remote else {
+        requests.clear();
+        return;
+    };
+    for request in requests.read() {
+        match remote.open_inner(request.place, request.token) {
+            Err(reason) => remote.set_notice(reason),
+            Ok(view) => {
+                if let Some(open) = windows.windows.iter_mut().find(|w| w.view == view) {
+                    // One hold per window.
+                    remote.close_inner(view);
+                    open.focus = true;
+                } else {
+                    let pane = spawn_pane(
+                        &mut commands,
+                        &mut slots,
+                        Some(view),
+                        "petritype inner window",
+                    );
+                    windows.windows.push(InnerWindow {
+                        view,
+                        pane,
+                        window: None,
+                        focus: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Closes the inner windows the user closed (their `Window` entity is
+/// gone) and the ones whose net is gone, despawning the window if it is
+/// still there, and its pane, and releasing its view.
+pub(crate) fn close_inner_windows(
+    mut commands: Commands,
+    remote: Option<ResMut<RemoteNet>>,
+    mut windows: ResMut<InnerWindows>,
+    open: Query<(), With<Window>>,
+) {
+    let Some(mut remote) = remote else {
+        return;
+    };
+    windows.windows.retain(|entry| {
+        let gone = !matches!(
+            remote.inner_status(entry.view),
+            Some(InnerStatus::Live | InnerStatus::Opening)
+        );
+        let closed = entry.window.is_some_and(|window| !open.contains(window));
+        if !gone && !closed {
+            return true;
+        }
+        if let Some(window) = entry.window
+            && open.contains(window)
+        {
+            commands.entity(window).despawn();
+        }
+        commands.entity(entry.pane).despawn();
+        remote.close_inner(entry.view);
+        false
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mirror::MirrorPlugin;
+    use crate::remote::testing::{answer, cabin, live_city};
+
+    #[test]
+    fn a_window_the_user_closes_lets_go_of_its_view_and_its_pane() {
+        let (remote, handle) = live_city(3);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote);
+        app.update();
+        app.world_mut().write_message(OpenInnerWindow {
+            place: PlaceId::new(0),
+            token: TokenId::new(1),
+        });
+        app.update();
+        answer(&handle, cabin(2));
+        app.update();
+        let entry = app
+            .world()
+            .resource::<InnerWindows>()
+            .iter()
+            .next()
+            .cloned()
+            .expect("an entry");
+        assert_eq!(
+            app.world().resource::<RemoteNet>().inner_status(entry.view),
+            Some(InnerStatus::Live)
+        );
+        // What `RenderPlugin` does: a window for it.
+        let window = app.world_mut().spawn(Window::default()).id();
+        for open in app.world_mut().resource_mut::<InnerWindows>().iter_mut() {
+            open.window = Some(window);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<InnerWindows>().len(), 1);
+        // The user closes it.
+        app.world_mut().despawn(window);
+        app.update();
+        assert!(app.world().resource::<InnerWindows>().is_empty());
+        assert_eq!(
+            app.world().resource::<RemoteNet>().inner_status(entry.view),
+            None
+        );
+        assert!(app.world().get_entity(entry.pane).is_err());
+    }
+}

@@ -1,5 +1,7 @@
-//! Tokens that hold nets, headless: the badge, and descending into an inner
-//! net and back up (DESIGN §3.5).
+//! Tokens that hold nets, headless: the badge, descending into an inner
+//! net and back up, and the inner views beside the canvas, the side panel,
+//! the windows' registry, the peek and the outer firings seen from inside
+//! (DESIGN §3.5).
 //!
 //! The remote tests play a Rust-shaped runner on a small transit net
 //! through a [`ScriptedHandle`], with the shapes of protocol §12 as
@@ -13,7 +15,10 @@
 mod common;
 
 use common::*;
-use petritype_bevy::{InnerNet, NetRes, Transport};
+use petritype_bevy::{
+    CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, Transport,
+};
 
 const DEPOT: PlaceId = PlaceId::new(0);
 const PLATFORM: PlaceId = PlaceId::new(1);
@@ -451,10 +456,11 @@ fn descend_reads_the_inner_net_by_its_nested_id_and_rebuilds_the_view() {
 }
 
 #[test]
-fn while_descended_its_events_apply_and_the_outer_net_and_other_nets_do_not() {
+fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_mirror() {
     let (mut app, handle) = live_city(3, 1);
     descend(&mut app, &handle, 3);
-    // The outer net's own: ignored, and not a gap either.
+    // The outer net's own: applied to the outer mirror, kept live beside
+    // the view, and not a gap either.
     notify(
         &handle,
         "launched",
@@ -517,6 +523,16 @@ fn while_descended_its_events_apply_and_the_outer_net_and_other_nets_do_not() {
         Some("transit > In Transit/#9/cabin")
     );
     assert!(take_requests(&handle).is_empty(), "no gap");
+
+    // Back up, the outer net is where its own notifications left it.
+    assert!(remote_mut(&mut app).ascend());
+    update(&mut app);
+    assert_eq!(read(&mut app, |view| view.version()), OUTER + 1);
+    assert!(
+        tokens_of(&mut app, PLATFORM).is_empty(),
+        "the passenger taken"
+    );
+    assert!(take_requests(&handle).is_empty());
 }
 
 #[test]
@@ -572,15 +588,16 @@ fn a_place_of_the_inner_net_is_paged_with_its_nested_id() {
 }
 
 #[test]
-fn ascend_rebuilds_the_outer_view() {
+fn ascend_rebuilds_the_outer_view_from_the_mirror_kept_live() {
     let (mut app, handle) = live_city(3, 0);
     descend(&mut app, &handle, 3);
     let inner_epoch = epoch(&app);
     assert!(remote_mut(&mut app).ascend());
     assert!(remote(&app).address().is_none());
-    let (id, params) = one_request(&handle, "get_state");
-    assert_eq!(params, json!({}));
-    respond(&handle, &id, city(3, 0));
+    assert!(
+        take_requests(&handle).is_empty(),
+        "the outer mirror stayed live: nothing to fetch"
+    );
     update(&mut app);
     assert_eq!(phase(&app), Phase::Live);
     assert_eq!(remote(&app).net_name(), Some("transit"));
@@ -607,10 +624,7 @@ fn an_inner_net_that_is_gone_sends_the_view_back_up() {
     update(&mut app);
     assert!(remote(&app).address().is_none());
     assert_eq!(remote(&app).notice(), Some("inner net gone"));
-    let (id, params) = one_request(&handle, "get_state");
-    assert_eq!(params, json!({}));
-    respond(&handle, &id, city(3, 0));
-    update(&mut app);
+    assert!(take_requests(&handle).is_empty(), "the outer net is live");
     assert_eq!(phase(&app), Phase::Live);
     assert_eq!(remote(&app).net_name(), Some("transit"));
 
@@ -624,8 +638,11 @@ fn an_inner_net_that_is_gone_sends_the_view_back_up() {
     update(&mut app);
     assert!(remote(&app).address().is_none());
     assert_eq!(remote(&app).notice(), Some("inner net gone"));
-    let (_, params) = one_request(&handle, "get_state");
-    assert_eq!(params, json!({}));
+    assert!(take_requests(&handle).is_empty());
+    assert_eq!(
+        place_names(&mut app),
+        ["Depot", "Platform@Depot", "In Transit"]
+    );
 
     // An outer reload (a reset): every inner net is gone.
     let (mut app, handle) = live_city(3, 0);
@@ -754,6 +771,953 @@ fn a_token_without_nets_or_a_second_level_is_not_descended_into() {
     let _ = (BOARD, DEPART);
 }
 
+// ----- inner views: several over one connection ------------------------------------
+
+/// The ferry's deck's nested id, opaque on the wire.
+const DECK: &str = "d-5";
+/// The ferry's token id in `Harbour`.
+const FERRY: u64 = 20;
+/// `Harbour`, after the city's three places.
+const HARBOUR: PlaceId = PlaceId::new(3);
+/// The deck's version in [`deck`].
+const DECK_VERSION: u64 = 7;
+
+/// The city of [`city`] with a ferry too: `Harbour` (nested) holding the
+/// ferry, token 20, whose deck holds `aboard`.
+fn city_and_ferry(aboard: usize) -> Value {
+    let mut state = city(aboard, 1);
+    state["topology"]["places"]
+        .as_array_mut()
+        .expect("places")
+        .push(
+            json!({"name": "Harbour", "type_name": "transit::Vehicle", "serializable": true,
+               "nested": true}),
+        );
+    state["marking"]["places"]["Harbour"] = json!({"count": 1, "tokens": [
+        {"id": FERRY.to_string(), "label": "Vehicle { name: \"Ferry 1\", kind: Ferry, .. }",
+         "nets": [{"name": "deck", "nested_id": DECK, "path": format!("transit/Harbour/#{FERRY}/deck"),
+                   "template": "Deck", "count": aboard}]}]});
+    state
+}
+
+/// The deck as `get_state {nested_id}` answers it: `Door` with tokens 1 to
+/// `door`, `Lower Deck` empty, `Doors Open` with the bow's door.
+fn deck(door: u64) -> Value {
+    let tokens: Vec<Value> = (1..=door)
+        .map(|id| json!({"id": id.to_string(), "label": format!("\"F{id}\"")}))
+        .collect();
+    json!({
+        "protocol_version": 1, "runtime": "rust", "net": "deck", "generation": 1,
+        "marking_version": DECK_VERSION, "running": false,
+        "path": format!("transit/Harbour/#{FERRY}/deck"), "nested_id": DECK, "template": "Deck",
+        "topology": {
+            "places": [{"name": "Door"}, {"name": "Lower Deck"}, {"name": "Doors Open"}],
+            "transitions": [{"name": "Go Below"}],
+            "edges": [
+                {"place": "Door", "transition": "Go Below", "direction": "in", "kind": "take"},
+                {"place": "Lower Deck", "transition": "Go Below", "direction": "out"},
+            ],
+        },
+        "transitions": {"Go Below": {"enabled": true, "fireable": door > 0, "in_flight": false}},
+        "marking": {"places": {
+            "Door": {"count": door, "tokens": tokens},
+            "Doors Open": {"count": 1, "tokens": [{"id": "9", "label": "\"Bow\""}]},
+        }},
+        "progress": {"step_count": 2, "last_fired": "Go Below", "fired_counts": {"Go Below": 2}},
+    })
+}
+
+/// An app live on [`city_and_ferry`].
+fn live_city_and_ferry(aboard: usize) -> (App, ScriptedHandle) {
+    let (mut app, handle) = scripted(Some("transit"));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        city_and_ferry(aboard),
+    );
+    (app, handle)
+}
+
+/// Opens an inner view on `token` in `place` and answers its `get_state`
+/// with `state`.
+fn open_view(
+    app: &mut App,
+    handle: &ScriptedHandle,
+    place: PlaceId,
+    holder: u64,
+    state: Value,
+) -> InnerViewId {
+    take_requests(handle);
+    let view = remote_mut(app)
+        .open_inner(place, token(holder))
+        .expect("the view opens");
+    let (id, params) = one_request(handle, "get_state");
+    assert_eq!(params["nested_id"], json!(nested_of(place)));
+    respond(handle, &id, state);
+    update(app);
+    assert_eq!(remote(app).inner_status(view), Some(InnerStatus::Live));
+    view
+}
+
+/// The reads that open an inner view among the requests sent since the
+/// last call: `get_state` naming a nested id with no token limit, which a
+/// peek and a probe have. The selection's `get_token` and the peek go by.
+fn view_reads(handle: &ScriptedHandle) -> Vec<(String, Value)> {
+    take_requests(handle)
+        .into_iter()
+        .filter(|(_, method, params)| {
+            method == "get_state"
+                && params.get("nested_id").is_some()
+                && params.get("token_limit").is_none()
+        })
+        .map(|(id, _, params)| (id, params))
+        .collect()
+}
+
+/// The one read that opens an inner view among the requests sent since
+/// the last call.
+#[track_caller]
+fn one_view_read(handle: &ScriptedHandle) -> (String, Value) {
+    let mut reads = view_reads(handle);
+    assert_eq!(reads.len(), 1, "one inner view opened: {reads:?}");
+    reads.remove(0)
+}
+
+fn nested_of(place: PlaceId) -> &'static str {
+    if place == HARBOUR { DECK } else { CABIN }
+}
+
+/// The version of an inner view's net.
+fn inner_version(app: &App, view: InnerViewId) -> Option<u64> {
+    remote(app).inner_net_view(view).map(|net| net.version())
+}
+
+/// The tokens an inner view's mirror knows, over every place.
+fn view_tokens(app: &App, view: InnerViewId) -> HashSet<TokenId> {
+    let Some(net) = remote(app).inner_net_view(view) else {
+        return HashSet::new();
+    };
+    net.places()
+        .iter()
+        .flat_map(|place| net.tokens(place.id))
+        .collect()
+}
+
+/// The token entities of one pane.
+fn pane_tokens(app: &mut App, pane: Entity) -> HashSet<TokenId> {
+    let mut query = app.world_mut().query::<(&TokenView, &InPane)>();
+    query
+        .iter(app.world())
+        .filter(|(_, in_pane)| in_pane.0 == pane)
+        .map(|(view, _)| view.id)
+        .collect()
+}
+
+/// The place entity of a pane standing for `place`.
+fn pane_place(app: &App, pane: Entity, place: PlaceId) -> Option<Entity> {
+    app.world()
+        .get::<Pane>(pane)?
+        .index()
+        .places
+        .get(&place)
+        .copied()
+}
+
+fn panel(app: &App) -> &SidePanel {
+    app.world().resource::<SidePanel>()
+}
+
+fn select(app: &mut App, selection: Selection) {
+    *app.world_mut().resource_mut::<Selection>() = selection;
+}
+
+fn bus_selected() -> Selection {
+    Selection::Token {
+        place: DEPOT,
+        token: token(BUS),
+    }
+}
+
+/// `Board Depot` as the runner writes it: the passenger taken, the cabin's
+/// `added` at `Door` (its next version, `inner`), the bus mutated, the
+/// firing landed; the outer net at `outer` and on.
+fn board(handle: &ScriptedHandle, outer: u64, inner: u64, passenger: u64) {
+    notify(
+        handle,
+        "launched",
+        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", passenger.to_string()]],
+               "marking_version": outer + 1, "running": false}),
+    );
+    nested(
+        handle,
+        CABIN,
+        &path("Depot", BUS),
+        "added",
+        json!({"place": "Door", "id": "50", "label": "\"Dan\"", "marking_version": inner,
+               "running": false}),
+    );
+    notify(
+        handle,
+        "mutated",
+        json!({"place": "Depot", "id": BUS.to_string(), "label": bus_label(),
+               "marking_version": outer + 2, "running": false}),
+    );
+    notify(
+        handle,
+        "distributed",
+        json!({"transition": "Board Depot", "produced": [], "duration_ms": 0.1,
+               "marking_version": outer + 3, "running": false}),
+    );
+}
+
+#[test]
+fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
+    let (mut app, handle) = live_city_and_ferry(2);
+    let outer_epoch = epoch(&app);
+    let cabin_view = open_view(&mut app, &handle, DEPOT, BUS, cabin(2));
+    let deck_view = open_view(&mut app, &handle, HARBOUR, FERRY, deck(3));
+    assert_ne!(cabin_view, deck_view);
+    assert_eq!(remote(&app).inner_views(), [cabin_view, deck_view]);
+    assert_eq!(
+        epoch(&app),
+        outer_epoch,
+        "the canvas still shows the outer net"
+    );
+
+    // One frame's lines: an outer firing, a firing inside the cabin and an
+    // arrival on the deck, each to its own mirror.
+    board(&handle, OUTER, INNER + 1, 2);
+    nested(
+        &handle,
+        DECK,
+        &format!("transit/Harbour/#{FERRY}/deck"),
+        "fired",
+        json!({"transition": "Go Below", "consumed": [["Door", "1"]],
+               "produced": [["Lower Deck", "4", "\"F1\""]],
+               "marking_version": DECK_VERSION + 1, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(read(&mut app, |view| view.version()), OUTER + 3);
+    assert_eq!(inner_version(&app, cabin_view), Some(INNER + 1));
+    assert_eq!(inner_version(&app, deck_view), Some(DECK_VERSION + 1));
+    assert!(view_tokens(&app, cabin_view).contains(&token(50)));
+    assert!(view_tokens(&app, deck_view).contains(&token(4)));
+    assert!(!view_tokens(&app, deck_view).contains(&token(1)));
+    assert_eq!(badge(&mut app, token(BUS)), Some(3), "the badge moves too");
+    assert_eq!(remote(&app).inner_fired(deck_view), Some((3, 0)));
+    assert!(take_requests(&handle).is_empty(), "no gap anywhere");
+
+    // A gap in the deck reads the deck again, and nothing else.
+    nested(
+        &handle,
+        DECK,
+        &format!("transit/Harbour/#{FERRY}/deck"),
+        "added",
+        json!({"place": "Door", "id": "8", "label": "\"F8\"",
+               "marking_version": DECK_VERSION + 5, "running": false}),
+    );
+    update(&mut app);
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": DECK}));
+    assert_eq!(
+        remote(&app).inner_status(cabin_view),
+        Some(InnerStatus::Live)
+    );
+    let mut fresh = deck(1);
+    fresh["marking_version"] = json!(DECK_VERSION + 5);
+    respond(&handle, &id, fresh);
+    update(&mut app);
+    assert_eq!(inner_version(&app, deck_view), Some(DECK_VERSION + 5));
+    assert_eq!(epoch(&app), outer_epoch);
+
+    // A second open of the cabin holds the view already open: no request,
+    // and it closes with the last hold.
+    let again = remote_mut(&mut app)
+        .open_inner(DEPOT, token(BUS))
+        .expect("held");
+    assert_eq!(again, cabin_view);
+    assert!(take_requests(&handle).is_empty());
+    remote_mut(&mut app).close_inner(cabin_view);
+    assert_eq!(
+        remote(&app).inner_status(cabin_view),
+        Some(InnerStatus::Live)
+    );
+    remote_mut(&mut app).close_inner(cabin_view);
+    assert_eq!(remote(&app).inner_status(cabin_view), None);
+    assert_eq!(remote(&app).inner_views(), [deck_view]);
+}
+
+#[test]
+fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back() {
+    /// The cabin open in the side panel (following the bus) and in a
+    /// window, both live.
+    fn both(app: &mut App, handle: &ScriptedHandle) -> InnerViewId {
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        select(app, bus_selected());
+        update(app);
+        let (id, params) = one_view_read(handle);
+        assert_eq!(params, json!({"nested_id": CABIN}));
+        respond(handle, &id, cabin(2));
+        app.world_mut().write_message(OpenInnerWindow {
+            place: DEPOT,
+            token: token(BUS),
+        });
+        update(app);
+        update(app);
+        let view = panel(app).view().expect("the panel holds the cabin");
+        assert_eq!(
+            app.world()
+                .resource::<InnerWindows>()
+                .of_view(view)
+                .map(|w| w.view),
+            Some(view),
+            "the window holds the same view"
+        );
+        assert!(view_reads(handle).is_empty(), "one read for both");
+        view
+    }
+
+    // `unknown_net` answering a read of it.
+    let (mut app, handle) = live_city(3, 1);
+    let view = both(&mut app, &handle);
+    remote_mut(&mut app).fetch_inner_token(view, token(1));
+    let (id, params) = one_request(&handle, "get_token");
+    assert_eq!(params, json!({"id": "1", "nested_id": CABIN}));
+    respond_error(&handle, &id, "unknown_net", "no net with nested id c-17");
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(panel(&app).view(), None);
+    assert!(app.world().resource::<InnerWindows>().is_empty());
+    assert_eq!(remote(&app).inner_status(view), None, "every hold released");
+    let notes = app.world().resource::<OuterNotes>();
+    let status = panel(&app).status_line(Some(remote(&app)), notes);
+    assert_eq!(status, "inner net gone");
+
+    // An outer reload, a reset: every inner net is gone.
+    let (mut app, handle) = live_city(3, 1);
+    let view = both(&mut app, &handle);
+    notify(
+        &handle,
+        "reloaded",
+        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(
+        remote(&app).inner_status(view),
+        None,
+        "gone, and let go by the panel and the window in the same frame"
+    );
+    assert!(app.world().resource::<InnerWindows>().is_empty());
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(
+        panel(&app).status_line(Some(remote(&app)), notes),
+        "inner net gone: reset"
+    );
+
+    // The token holding it removed from outside.
+    let (mut app, handle) = live_city(3, 1);
+    let view = both(&mut app, &handle);
+    notify(
+        &handle,
+        "removed",
+        json!({"place": "Depot", "id": BUS.to_string(), "marking_version": OUTER + 1,
+               "running": false}),
+    );
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(remote(&app).inner_status(view), None);
+    assert!(app.world().resource::<InnerWindows>().is_empty());
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(
+        panel(&app).status_line(Some(remote(&app)), notes),
+        "inner net gone: its token was removed"
+    );
+
+    // Taken by a firing that does not put it back: asked after when the
+    // firing lands, and the answer says it is gone.
+    let (mut app, handle) = live_city(3, 1);
+    let view = remote_mut(&mut app)
+        .open_inner(DEPOT, token(BUS))
+        .expect("opens");
+    let (id, _) = one_request(&handle, "get_state");
+    respond(&handle, &id, cabin(2));
+    update(&mut app);
+    notify(
+        &handle,
+        "launched",
+        json!({"transition": "Depart Depot", "consumed": [["Depot", BUS.to_string()]],
+               "marking_version": OUTER + 1, "running": false}),
+    );
+    update(&mut app);
+    assert!(take_requests(&handle).is_empty(), "not before it lands");
+    notify(
+        &handle,
+        "distributed",
+        json!({"transition": "Depart Depot", "produced": [], "duration_ms": 0.2,
+               "marking_version": OUTER + 2, "running": false}),
+    );
+    update(&mut app);
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": CABIN, "token_limit": 0}));
+    respond_error(&handle, &id, "unknown_net", "no net with nested id c-17");
+    update(&mut app);
+    assert_eq!(
+        remote(&app).inner_status(view),
+        Some(InnerStatus::Gone("inner net gone".into()))
+    );
+}
+
+#[test]
+fn a_token_taken_and_put_back_keeps_its_view() {
+    let (mut app, handle) = live_city(3, 0);
+    let view = open_view(&mut app, &handle, DEPOT, BUS, cabin(2));
+    // `Depart Depot`: taken, and put into `In Transit` under a new id; the
+    // probe finds the net alive and where it is now.
+    notify(
+        &handle,
+        "launched",
+        json!({"transition": "Depart Depot", "consumed": [["Depot", BUS.to_string()]],
+               "marking_version": OUTER + 1, "running": false}),
+    );
+    notify(
+        &handle,
+        "distributed",
+        json!({"transition": "Depart Depot", "produced": [["In Transit", "9", bus_label()]],
+               "duration_ms": 0.2, "marking_version": OUTER + 2, "running": false}),
+    );
+    update(&mut app);
+    let requests = take_requests(&handle);
+    let probe = requests
+        .iter()
+        .find(|(_, method, params)| method == "get_state" && params["token_limit"] == json!(0))
+        .expect("asked after");
+    let mut alive = cabin(2);
+    alive["path"] = json!(path("In Transit", 9));
+    respond(&handle, &probe.0, alive);
+    update(&mut app);
+    assert_eq!(remote(&app).inner_status(view), Some(InnerStatus::Live));
+    assert_eq!(
+        remote(&app).inner_breadcrumb(view).as_deref(),
+        Some("transit > In Transit/#9/cabin")
+    );
+}
+
+#[test]
+fn the_side_panel_is_folded_at_first_and_follows_the_selection_when_unfolded() {
+    let (mut app, handle) = live_city(3, 1);
+    assert!(!panel(&app).open, "folded by default");
+    select(&mut app, bus_selected());
+    update(&mut app);
+    assert!(view_reads(&handle).is_empty(), "folded, it opens nothing");
+    assert_eq!(panel(&app).pane(), None);
+
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    update(&mut app);
+    let (id, params) = one_view_read(&handle);
+    assert_eq!(params, json!({"nested_id": CABIN}));
+    respond(&handle, &id, cabin(3));
+    update(&mut app);
+    update(&mut app);
+    let view = panel(&app).view().expect("the panel follows the bus");
+    let pane = panel(&app).pane().expect("its pane");
+    assert_eq!(
+        app.world().get::<Pane>(pane).and_then(Pane::view),
+        Some(view)
+    );
+    assert_eq!(pane_tokens(&mut app, pane), view_tokens(&app, view));
+    assert_eq!(pane_tokens(&mut app, pane).len(), 3);
+    assert_mirror_exact(&mut app);
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(
+        panel(&app).status_line(Some(remote(&app)), notes),
+        "transit > Depot/#1/cabin   fired: 0 inner | 0 outer   state: 4"
+    );
+
+    // Firings inside play in the pane as on the canvas.
+    nested(
+        &handle,
+        CABIN,
+        &path("Depot", BUS),
+        "fired",
+        json!({"transition": "Sit", "consumed": [["Door", "1"]],
+               "produced": [["Seats", "4", "\"P1\""]],
+               "marking_version": INNER + 1, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(pane_tokens(&mut app, pane), view_tokens(&app, view));
+    assert!(pane_tokens(&mut app, pane).contains(&token(4)));
+
+    // A click in it selects within the inner net, and the inspector shows
+    // that; a click on the canvas gives the inspector back.
+    let sit = *app
+        .world()
+        .get::<Pane>(pane)
+        .expect("the pane")
+        .index()
+        .transitions
+        .get(&SIT)
+        .expect("Sit is drawn");
+    let at = app
+        .world()
+        .get::<Transform>(sit)
+        .expect("placed")
+        .translation
+        .truncate();
+    app.world_mut().write_message(PaneClick { pane, at });
+    update(&mut app);
+    assert_eq!(panel(&app).selection, Selection::Transition(SIT));
+    assert!(panel(&app).inspecting);
+    assert!(app.world().resource::<petritype_bevy::Inspector>().open);
+    app.world_mut().write_message(CanvasClick {
+        world: Vec2::new(1.0e6, 1.0e6),
+    });
+    update(&mut app);
+    assert!(!panel(&app).inspecting);
+
+    // A passenger holds no nets: the view goes, and the panel says so.
+    select(
+        &mut app,
+        Selection::Token {
+            place: PLATFORM,
+            token: token(2),
+        },
+    );
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(panel(&app).view(), None);
+    assert_eq!(remote(&app).inner_status(view), None);
+    assert!(pane_tokens(&mut app, pane).is_empty());
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(
+        panel(&app).status_line(Some(remote(&app)), notes),
+        "Select a token that holds nets to see inside it."
+    );
+
+    // Folded again with the bus selected: nothing held.
+    select(&mut app, bus_selected());
+    app.world_mut().resource_mut::<SidePanel>().open = false;
+    update(&mut app);
+    assert!(view_reads(&handle).is_empty());
+    assert!(remote(&app).inner_views().is_empty());
+}
+
+#[test]
+fn a_double_click_on_a_token_that_holds_nets_descends_and_a_single_click_does_not() {
+    let (mut app, handle) = live_city(3, 1);
+    let at = |app: &mut App, id: TokenId| -> Vec2 {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(&TokenView, &Transform), Without<InPane>>();
+        query
+            .iter(app.world())
+            .find(|(view, _)| view.id == id)
+            .map(|(_, at)| at.translation.truncate())
+            .expect("the token is drawn")
+    };
+    let bus = at(&mut app, token(BUS));
+    take_requests(&handle);
+    app.world_mut().write_message(CanvasClick { world: bus });
+    update(&mut app);
+    assert_eq!(*app.world().resource::<Selection>(), bus_selected());
+    assert!(remote(&app).address().is_none(), "one click selects");
+    // Too slow for a double-click.
+    for _ in 0..30 {
+        update(&mut app);
+    }
+    app.world_mut().write_message(CanvasClick { world: bus });
+    update(&mut app);
+    assert!(remote(&app).address().is_none());
+    // A passenger, twice: it holds no nets.
+    let passenger = at(&mut app, token(2));
+    for _ in 0..2 {
+        app.world_mut()
+            .write_message(CanvasClick { world: passenger });
+        update(&mut app);
+    }
+    assert!(remote(&app).address().is_none());
+    assert!(view_reads(&handle).is_empty());
+
+    for _ in 0..2 {
+        app.world_mut().write_message(CanvasClick { world: bus });
+        update(&mut app);
+    }
+    assert_eq!(
+        remote(&app).address().map(|a| a.nested_id.as_str()),
+        Some(CABIN)
+    );
+    let (_, params) = one_view_read(&handle);
+    assert_eq!(params, json!({"nested_id": CABIN}));
+}
+
+#[test]
+fn a_peek_is_read_once_and_again_only_when_its_net_moves() {
+    let (mut app, handle) = live_city(3, 1);
+    take_requests(&handle);
+    select(&mut app, bus_selected());
+    update(&mut app);
+    // The selected token's value, and one peek.
+    let requests = take_requests(&handle);
+    let peeks: Vec<&(String, String, Value)> = requests
+        .iter()
+        .filter(|(_, method, params)| method == "get_state" && params["token_limit"] == json!(0))
+        .collect();
+    assert_eq!(peeks.len(), 1);
+    assert_eq!(peeks[0].2, json!({"nested_id": CABIN, "token_limit": 0}));
+    let peek_id = peeks[0].0.clone();
+    for _ in 0..3 {
+        update(&mut app);
+    }
+    assert!(take_requests(&handle).is_empty(), "one in flight at most");
+    respond(&handle, &peek_id, cabin(3));
+    update(&mut app);
+    let peek = remote(&app).peek_answer(CABIN).cloned().expect("answered");
+    assert_eq!(peek.marking_version, INNER);
+    assert_eq!(
+        peek.places,
+        [
+            ("Door".to_string(), 3),
+            ("Seats".to_string(), 0),
+            ("Standing".to_string(), 0),
+            ("Announcements".to_string(), 0)
+        ]
+    );
+    assert_eq!(peek.fireable, ["Sit"]);
+    assert!(remote(&app).peek_is_current(CABIN));
+    for _ in 0..3 {
+        update(&mut app);
+    }
+    assert!(
+        take_requests(&handle).is_empty(),
+        "current: not asked again"
+    );
+
+    // A `nested` of that net moves its version: asked again, once, however
+    // many come before the answer.
+    for version in [INNER + 1, INNER + 2] {
+        nested(
+            &handle,
+            CABIN,
+            &path("Depot", BUS),
+            "added",
+            json!({"place": "Door", "id": (version + 10).to_string(), "label": "\"x\"",
+                   "marking_version": version, "running": false}),
+        );
+        update(&mut app);
+    }
+    assert!(!remote(&app).peek_is_current(CABIN));
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": CABIN, "token_limit": 0}));
+    let mut later = cabin(5);
+    later["marking_version"] = json!(INNER + 2);
+    respond(&handle, &id, later);
+    update(&mut app);
+    assert!(remote(&app).peek_is_current(CABIN));
+    assert_eq!(
+        remote(&app).peek_answer(CABIN).map(|peek| peek.places[0].1),
+        Some(5)
+    );
+}
+
+#[test]
+fn the_window_registry_opens_focuses_and_closes_on_gone() {
+    let (mut app, handle) = live_city_and_ferry(2);
+    take_requests(&handle);
+    let ask = |app: &mut App, place: PlaceId, holder: u64| {
+        app.world_mut().write_message(OpenInnerWindow {
+            place,
+            token: token(holder),
+        });
+        update(app);
+    };
+    ask(&mut app, DEPOT, BUS);
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": CABIN}));
+    respond(&handle, &id, cabin(2));
+    ask(&mut app, HARBOUR, FERRY);
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": DECK}));
+    respond(&handle, &id, deck(1));
+    update(&mut app);
+    update(&mut app);
+    let windows: Vec<InnerWindow> = app
+        .world()
+        .resource::<InnerWindows>()
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(windows.len(), 2, "several allowed, one per inner net");
+    assert!(
+        windows.iter().all(|w| w.window.is_none() && !w.focus),
+        "headless: no window"
+    );
+    let cabin_window = windows[0].clone();
+    assert_eq!(
+        pane_tokens(&mut app, cabin_window.pane),
+        view_tokens(&app, cabin_window.view)
+    );
+
+    // A second ask for the cabin focuses its window: no new one, no read,
+    // one hold.
+    ask(&mut app, DEPOT, BUS);
+    let registry = app.world().resource::<InnerWindows>();
+    assert_eq!(registry.len(), 2);
+    assert!(
+        registry
+            .of_view(cabin_window.view)
+            .expect("still there")
+            .focus
+    );
+    assert!(take_requests(&handle).is_empty());
+
+    // The ferry removed: its window closes itself, its pane with it.
+    let deck_window = windows[1].clone();
+    notify(
+        &handle,
+        "removed",
+        json!({"place": "Harbour", "id": FERRY.to_string(), "marking_version": OUTER + 1,
+               "running": false}),
+    );
+    update(&mut app);
+    update(&mut app);
+    let registry = app.world().resource::<InnerWindows>();
+    assert_eq!(registry.len(), 1);
+    assert!(registry.of_view(deck_window.view).is_none());
+    assert!(
+        app.world().get_entity(deck_window.pane).is_err(),
+        "its pane despawned"
+    );
+    assert_eq!(remote(&app).inner_status(deck_window.view), None);
+    assert_eq!(
+        remote(&app).inner_status(cabin_window.view),
+        Some(InnerStatus::Live)
+    );
+}
+
+#[test]
+fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_shown() {
+    let (mut app, handle) = live_city(3, 2);
+    // The cabin in the side panel and in a window.
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, bus_selected());
+    update(&mut app);
+    let (id, _) = one_view_read(&handle);
+    respond(&handle, &id, cabin(2));
+    app.world_mut().write_message(OpenInnerWindow {
+        place: DEPOT,
+        token: token(BUS),
+    });
+    update(&mut app);
+    update(&mut app);
+    take_requests(&handle);
+    let view = panel(&app).view().expect("the panel shows the cabin");
+    let panel_pane = panel(&app).pane().expect("a pane");
+    let window_pane = app
+        .world()
+        .resource::<InnerWindows>()
+        .of_view(view)
+        .expect("a window")
+        .pane;
+
+    board(&handle, OUTER, INNER + 1, 2);
+    update(&mut app);
+    update(&mut app);
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(notes.text(view).as_deref(), Some("outer: Board Depot"));
+    assert_eq!(remote(&app).inner_fired(view), Some((0, 1)));
+    let touch = remote(&app).outer_touch(view).expect("touched").clone();
+    assert_eq!(touch.transition.as_deref(), Some("Board Depot"));
+    assert_eq!(touch.places, [DOOR]);
+    assert_eq!(
+        panel(&app).status_line(Some(remote(&app)), notes),
+        "transit > Depot/#1/cabin   outer: Board Depot   fired: 0 inner | 1 outer   state: 5"
+    );
+    for pane in [panel_pane, window_pane] {
+        let door = pane_place(&app, pane, DOOR).expect("the door");
+        assert!(
+            app.world().get::<OuterFlash>(door).is_some(),
+            "the touched place flashes"
+        );
+        let seats = pane_place(&app, pane, SEATS).expect("the seats");
+        assert!(app.world().get::<OuterFlash>(seats).is_none());
+    }
+
+    // A firing inside is the net's own: counted inner, named nothing new.
+    nested(
+        &handle,
+        CABIN,
+        &path("Depot", BUS),
+        "fired",
+        json!({"transition": "Sit", "consumed": [["Door", "50"]],
+               "produced": [["Seats", "51", "\"Dan\""]],
+               "marking_version": INNER + 2, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(remote(&app).inner_fired(view), Some((1, 1)));
+
+    // A second outer firing counts; then the note runs out.
+    board(&handle, OUTER + 3, INNER + 3, 3);
+    update(&mut app);
+    assert_eq!(remote(&app).inner_fired(view), Some((1, 2)));
+    let frames = (petritype_bevy::OUTER_NOTE_DURATION.as_millis() / FRAME.as_millis()) as usize + 2;
+    for _ in 0..frames {
+        update(&mut app);
+    }
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(notes.text(view), None, "for a moment only");
+    let door = pane_place(&app, panel_pane, DOOR).expect("the door");
+    assert!(app.world().get::<OuterFlash>(door).is_none());
+
+    // On the canvas too, while it shows the cabin.
+    let (mut app, handle) = live_city(3, 2);
+    descend(&mut app, &handle, 2);
+    let view = remote(&app).shown_inner().expect("descended");
+    board(&handle, OUTER, INNER + 1, 2);
+    update(&mut app);
+    update(&mut app);
+    let door = *app
+        .world()
+        .resource::<ViewIndex>()
+        .places
+        .get(&DOOR)
+        .expect("the canvas shows the door");
+    assert!(app.world().get::<OuterFlash>(door).is_some());
+    assert_eq!(remote(&app).inner_fired(view), Some((0, 1)));
+    assert_eq!(read(&mut app, |view| view.version()), INNER + 1);
+}
+
+#[test]
+fn a_firing_in_one_piece_claims_what_it_did_inside_and_an_inject_is_from_outside() {
+    // As the Rust runner's example binary writes a step: the cabin's
+    // `added` and the bus's `mutated` first, then the one-piece `fired`.
+    let (mut app, handle) = live_city(3, 2);
+    let view = open_view(&mut app, &handle, DEPOT, BUS, cabin(2));
+    nested(
+        &handle,
+        CABIN,
+        &path("Depot", BUS),
+        "added",
+        json!({"place": "Door", "id": "50", "label": "\"Dan\"", "marking_version": INNER + 1,
+               "running": false}),
+    );
+    notify(
+        &handle,
+        "mutated",
+        json!({"place": "Depot", "id": BUS.to_string(), "label": bus_label(),
+               "marking_version": OUTER + 1, "running": false}),
+    );
+    notify(
+        &handle,
+        "fired",
+        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", "2"]],
+               "produced": [], "marking_version": OUTER + 2, "running": false}),
+    );
+    respond(
+        &handle,
+        "999",
+        json!({"fired": true, "transition": "Board Depot", "marking_version": OUTER + 2}),
+    );
+    update(&mut app);
+    let touch = remote(&app).outer_touch(view).expect("touched").clone();
+    assert_eq!(touch.transition.as_deref(), Some("Board Depot"));
+    assert_eq!(touch.places, [DOOR]);
+    assert_eq!(remote(&app).inner_fired(view), Some((0, 1)));
+    assert_eq!(
+        app.world().resource::<OuterNotes>().text(view).as_deref(),
+        Some("outer: Board Depot")
+    );
+
+    // An `inject` into the cabin: its `added`, then the answer, and no
+    // firing.
+    nested(
+        &handle,
+        CABIN,
+        &path("Depot", BUS),
+        "added",
+        json!({"place": "Door", "id": "51", "label": "\"Hal\"", "marking_version": INNER + 2,
+               "running": false}),
+    );
+    respond(
+        &handle,
+        "998",
+        json!({"status": "injected", "id": "51", "marking_version": INNER + 2}),
+    );
+    update(&mut app);
+    let touch = remote(&app).outer_touch(view).expect("touched").clone();
+    assert_eq!(touch.transition, None);
+    assert_eq!(remote(&app).inner_fired(view), Some((0, 1)), "no firing");
+    assert_eq!(
+        app.world().resource::<OuterNotes>().text(view).as_deref(),
+        Some("outer: from outside")
+    );
+}
+
+#[test]
+fn over_a_transport_that_cannot_name_an_inner_net_every_inner_view_is_refused() {
+    let (transport, handle) = ScriptedTransport::new();
+    let mut app = headless(RemoteNet::connect(
+        NoInnerNets(transport),
+        Some("transit"),
+        json!({}),
+    ));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        city(3, 1),
+    );
+    take_requests(&handle);
+    assert_eq!(badge(&mut app, token(BUS)), Some(3), "the badge is shown");
+    // Opened by hand.
+    assert_eq!(
+        remote_mut(&mut app).open_inner(DEPOT, token(BUS)),
+        Err("descend needs a direct runner".to_string())
+    );
+    // The side panel.
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, bus_selected());
+    update(&mut app);
+    assert_eq!(panel(&app).view(), None);
+    let notes = app.world().resource::<OuterNotes>();
+    assert_eq!(
+        panel(&app).status_line(Some(remote(&app)), notes),
+        "descend needs a direct runner"
+    );
+    // A window.
+    app.world_mut().write_message(OpenInnerWindow {
+        place: DEPOT,
+        token: token(BUS),
+    });
+    update(&mut app);
+    assert!(app.world().resource::<InnerWindows>().is_empty());
+    assert_eq!(remote(&app).notice(), Some("descend needs a direct runner"));
+    // A double-click.
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&TokenView, &Transform), Without<InPane>>();
+    let bus = query
+        .iter(app.world())
+        .find(|(view, _)| view.id == token(BUS))
+        .map(|(_, at)| at.translation.truncate())
+        .expect("drawn");
+    for _ in 0..2 {
+        app.world_mut().write_message(CanvasClick { world: bus });
+        update(&mut app);
+    }
+    assert!(remote(&app).address().is_none());
+    // The peek: nothing asked, whatever is selected.
+    assert_eq!(remote(&app).peek_answer(CABIN), None);
+    let requests = take_requests(&handle);
+    assert!(
+        requests
+            .iter()
+            .all(|(_, method, params)| method != "get_state" || params.get("nested_id").is_none()),
+        "no inner net named: {requests:?}"
+    );
+}
+
 // ----- the Rust runner, in process --------------------------------------------------
 
 /// The protocol's conformance net `transit`, the core's own example, as the
@@ -811,8 +1775,10 @@ fn step(app: &mut App) {
 }
 
 /// The Rust runner's own lines for transcript 05's opening, read by the
-/// viewer: the holds disabled, three boardings counted on the bus's badge,
-/// a descent into its cabin, `Sit` fired inside, and back up.
+/// viewer: the holds disabled (and the ferry's boarding, so that the city
+/// has nothing left to fire after the bus's), three boardings counted on
+/// the bus's badge over its one open door, a descent into its cabin, `Sit`
+/// fired inside, and back up.
 #[test]
 fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
     let mut app = headless(RemoteNet::connect(
@@ -834,6 +1800,7 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
         "Depart Harbour",
         "Depart Airport",
         "Arrive",
+        "Board Harbour",
     ] {
         remote_mut(&mut app)
             .request("disable", json!({ "transition": transition }))
@@ -842,14 +1809,18 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
     update(&mut app);
     let depot = place_named(&mut app, "Depot");
     let bus = listed(&mut app, depot)[0];
-    assert_eq!(badge(&mut app, bus), Some(0));
+    assert_eq!(badge(&mut app, bus), Some(1), "its door, `Front`, open");
     for aboard in 1..=3 {
         step(&mut app);
-        assert_eq!(badge(&mut app, bus), Some(aboard), "boarding {aboard}");
+        assert_eq!(badge(&mut app, bus), Some(aboard + 1), "boarding {aboard}");
     }
     let harbour = place_named(&mut app, "Harbour");
     let ferry = listed(&mut app, harbour)[0];
-    assert_eq!(badge(&mut app, ferry), Some(0), "the ferry's deck is empty");
+    assert_eq!(
+        badge(&mut app, ferry),
+        Some(2),
+        "nobody aboard the ferry, its two doors open"
+    );
 
     assert!(remote_mut(&mut app).descend(depot, bus));
     update(&mut app);
@@ -882,7 +1853,11 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
     update(&mut app);
     assert_eq!(remote(&app).net_name(), Some("transit"));
     step(&mut app);
-    assert_eq!(badge(&mut app, bus), Some(3), "a sit moves nobody out");
+    assert_eq!(
+        badge(&mut app, bus),
+        Some(4),
+        "a sit moves nobody out of the cabin"
+    );
 }
 
 // ----- a net in process ----------------------------------------------------------

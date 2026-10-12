@@ -163,6 +163,12 @@ pub(crate) struct Mirror {
     /// after a body held them; drained by `RemoteNet`, which asks
     /// `get_token`.
     pub(crate) landed_nested: Vec<TokenId>,
+    /// The nested ids of the nets held by tokens that left the mirror, with
+    /// whether the token was removed from outside (and so took its nets
+    /// with it) rather than taken by a firing, which may put it back;
+    /// drained by `RemoteNet`, which follows up the inner views open on
+    /// them (DESIGN §3.5).
+    pub(crate) released: Vec<(String, bool)>,
     /// `(step_started_at, executing_transition)` of the last heartbeat.
     pub(crate) last_heartbeat: Option<(Option<String>, Option<String>)>,
     /// What the view has not drained yet.
@@ -213,11 +219,6 @@ fn plain(value: &Value) -> String {
 }
 
 impl Mirror {
-    /// The mirror before the first state: nothing in it, generation 0.
-    pub(crate) fn empty() -> Self {
-        Self::default()
-    }
-
     /// A mirror of a whole state, or why it cannot be one (a reason to
     /// close the connection).
     pub(crate) fn from_state(state: State) -> Result<Mirror, String> {
@@ -568,6 +569,16 @@ impl Mirror {
         }
     }
 
+    /// Notes that `known`, which left the mirror, held nets: removed from
+    /// outside, or taken by a firing.
+    fn release(&mut self, known: &RemoteToken, removed: bool) {
+        for net in known.nets.iter().flatten() {
+            if !net.nested_id.is_empty() {
+                self.released.push((net.nested_id.clone(), removed));
+            }
+        }
+    }
+
     /// Forgets which token held `known`'s inner nets.
     fn unindex(&mut self, known: &RemoteToken) {
         for net in known.nets.iter().flatten() {
@@ -826,8 +837,9 @@ impl Mirror {
             Notification::Removed { place, id, .. } => {
                 let p = self.place_id(&place)?;
                 let token = token_id(&id)?;
-                if self.take(p, token).is_none() {
-                    unknown.push((p, id));
+                match self.take(p, token) {
+                    Some(known) => self.release(&known, true),
+                    None => unknown.push((p, id)),
                 }
                 self.events.push(Event::Removed { place: p, token });
             }
@@ -900,7 +912,10 @@ impl Mirror {
         let mut known = Vec::new();
         for (&(place, token), entry) in taken.iter().zip(wire) {
             match self.take(place, token) {
-                Some(record) => known.push((token, record)),
+                Some(record) => {
+                    self.release(&record, false);
+                    known.push((token, record));
+                }
                 None => unknown.push((place, entry.id.clone())),
             }
         }
@@ -982,8 +997,9 @@ impl Mirror {
             if flying.iter().any(|(t, _)| *t == token) {
                 continue;
             }
-            if self.take(place, token).is_none() {
-                unknown.push((place, entry.id.clone()));
+            match self.take(place, token) {
+                Some(known) => self.release(&known, false),
+                None => unknown.push((place, entry.id.clone())),
             }
         }
     }

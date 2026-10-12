@@ -178,6 +178,13 @@ impl Palette {
         self.transition_selected.with_alpha(1.0)
     }
 
+    /// The ring around an inner place an outer firing just touched (DESIGN
+    /// §3.5): the colour of a transition a step chose, the one firing,
+    /// opaque.
+    pub fn firing(&self) -> Color {
+        self.transition_selected.with_alpha(1.0)
+    }
+
     /// The colour a [`Paint`] role stands for.
     pub fn of(&self, paint: Paint) -> Color {
         match paint {

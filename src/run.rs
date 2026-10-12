@@ -31,7 +31,7 @@ use bevy::prelude::*;
 use petritype::{Completed, Firing, TransitionId};
 
 use crate::mirror::NetRes;
-use crate::view::{Departing, PlaceFlash, PlaceState, PlaceView, Tween};
+use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, Tween};
 
 /// What the app is doing with the net.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -418,7 +418,7 @@ pub(crate) fn step(
     mut net: ResMut<NetRes>,
     animating: Query<(), With<Tween>>,
     departing: Query<&Departing>,
-    mut places: Query<(Entity, &mut PlaceView)>,
+    mut places: Query<(Entity, &mut PlaceView), Without<InPane>>,
 ) {
     match stepper.phase {
         StepPhase::Ready => {
@@ -489,7 +489,7 @@ pub(crate) fn step(
 /// over, for either source.
 pub(crate) fn clear_highlights(
     commands: &mut Commands,
-    places: &mut Query<(Entity, &mut PlaceView)>,
+    places: &mut Query<(Entity, &mut PlaceView), Without<InPane>>,
 ) {
     for (entity, mut place) in places.iter_mut() {
         if place.state != PlaceState::Idle {

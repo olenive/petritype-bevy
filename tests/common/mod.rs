@@ -18,9 +18,9 @@ pub use petritype::{
     Event, Net, NetBuilder, PlaceId, TakeAllEdge, TakeEdge, TokenId, TransitionId,
 };
 pub use petritype_bevy::{
-    Departing, Epoch, MirrorPlugin, MirrorSystems, NetReader, NetView, Pace, PetritypeEvent, Phase,
-    RemoteNet, ScriptedHandle, ScriptedTransport, Selection, TokenView, TransitionState,
-    TransitionView, Transport, TransportError, ViewIndex,
+    Departing, Epoch, InPane, MirrorPlugin, MirrorSystems, NetReader, NetView, Pace,
+    PetritypeEvent, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, Selection, TokenView,
+    TransitionState, TransitionView, Transport, TransportError, ViewIndex,
 };
 pub use petritype_runner::protocol::Request;
 pub use petritype_runner::{Input, LoadError, NetEntry, Outgoing, Owner, Params};
@@ -115,18 +115,25 @@ pub fn tokens_of(app: &mut App, place: PlaceId) -> Vec<TokenId> {
     }
 }
 
+/// The canvas's token entities: a pane's ([`InPane`]) are another net's.
 pub fn token_entities(app: &mut App) -> HashSet<TokenId> {
-    let mut query = app.world_mut().query::<&TokenView>();
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&TokenView, Without<InPane>>();
     query.iter(app.world()).map(|view| view.id).collect()
 }
 
 pub fn token_view(app: &mut App, id: TokenId) -> Option<TokenView> {
-    let mut query = app.world_mut().query::<&TokenView>();
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&TokenView, Without<InPane>>();
     query.iter(app.world()).find(|view| view.id == id).cloned()
 }
 
 pub fn transition_state(app: &mut App, id: TransitionId) -> TransitionState {
-    let mut query = app.world_mut().query::<&TransitionView>();
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&TransitionView, Without<InPane>>();
     query
         .iter(app.world())
         .find(|view| view.id == id)
@@ -134,8 +141,8 @@ pub fn transition_state(app: &mut App, id: TransitionId) -> TransitionState {
         .expect("the transition has an entity")
 }
 
-/// The invariant: after any update, the `TokenView`s are the mirror's
-/// tokens, and [`ViewIndex`] agrees.
+/// The invariant: after any update, the canvas's `TokenView`s are the
+/// mirror's tokens, and [`ViewIndex`] agrees.
 #[track_caller]
 pub fn assert_mirror_exact(app: &mut App) {
     let expected = marking(app);

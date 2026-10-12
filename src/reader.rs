@@ -18,7 +18,7 @@ use petritype::{
 };
 
 use crate::mirror::NetRes;
-use crate::remote::RemoteNet;
+use crate::remote::{Followed, RemoteNet, TokenValue};
 
 /// What a system that needs the net but finds no source says.
 const NO_SOURCE: &str = "petritype-bevy has no net to show: insert a NetRes or a RemoteNet \
@@ -128,8 +128,15 @@ pub struct TransitionSummary {
 enum Source<'a> {
     /// A net in process.
     Local(&'a Net),
-    /// A net in another process, through its mirror.
-    Remote(&'a RemoteNet),
+    /// A net in another process, through one of the mirrors its connection
+    /// keeps: the net the canvas shows, or an inner view's (DESIGN §3.5),
+    /// with the count of whole states that net has been given, for the
+    /// epoch.
+    Remote {
+        remote: &'a RemoteNet,
+        net: &'a Followed,
+        sync: u64,
+    },
 }
 
 /// A borrowed, read-only view of whichever source is present.
@@ -149,10 +156,29 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// A view of a net in another process.
+    /// A view of a net in another process: the net its canvas shows.
     pub(crate) fn of_remote(remote: &'a RemoteNet) -> Self {
         Self {
-            source: Source::Remote(remote),
+            source: Source::Remote {
+                remote,
+                net: remote.canvas(),
+                sync: remote.sync(),
+            },
+        }
+    }
+
+    /// A view of an inner view's net, given whole `sync` times.
+    pub(crate) fn of_inner(remote: &'a RemoteNet, net: &'a Followed, sync: u64) -> Self {
+        Self {
+            source: Source::Remote { remote, net, sync },
+        }
+    }
+
+    /// The mirror a remote view reads.
+    fn followed(&self) -> Option<&'a Followed> {
+        match self.source {
+            Source::Local(_) => None,
+            Source::Remote { net, .. } => Some(net),
         }
     }
 
@@ -163,9 +189,9 @@ impl<'a> NetView<'a> {
                 net: net.id(),
                 topology: net.topology_counter(),
             },
-            Source::Remote(remote) => Epoch::Remote {
-                generation: remote.mirror().generation,
-                sync: remote.sync(),
+            Source::Remote { net, sync, .. } => Epoch::Remote {
+                generation: net.mirror.generation,
+                sync,
             },
         }
     }
@@ -176,7 +202,7 @@ impl<'a> NetView<'a> {
     pub fn version(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.state_counter(),
-            Source::Remote(remote) => remote.mirror().marking_version,
+            Source::Remote { net, .. } => net.mirror.marking_version,
         }
     }
 
@@ -187,10 +213,7 @@ impl<'a> NetView<'a> {
     pub(crate) fn fireable_key(&self) -> (u64, u64) {
         match self.source {
             Source::Local(net) => (net.state_counter(), 0),
-            Source::Remote(remote) => (
-                remote.mirror().marking_version,
-                remote.mirror().fireable_stamp,
-            ),
+            Source::Remote { net, .. } => (net.mirror.marking_version, net.mirror.fireable_stamp),
         }
     }
 
@@ -198,7 +221,7 @@ impl<'a> NetView<'a> {
     pub fn fired_count(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.fired_count(),
-            Source::Remote(remote) => remote.mirror().progress.step_count,
+            Source::Remote { net, .. } => net.mirror.progress.step_count,
         }
     }
 
@@ -206,7 +229,7 @@ impl<'a> NetView<'a> {
     pub fn in_flight_count(&self) -> usize {
         match self.source {
             Source::Local(net) => net.in_flight().len(),
-            Source::Remote(remote) => remote.mirror().in_flight_count(),
+            Source::Remote { net, .. } => net.mirror.in_flight_count(),
         }
     }
 
@@ -217,7 +240,7 @@ impl<'a> NetView<'a> {
                 .places()
                 .map(|(id, info)| place_summary(id, info))
                 .collect(),
-            Source::Remote(remote) => remote.mirror().place_summaries(),
+            Source::Remote { net, .. } => net.mirror.place_summaries(),
         }
     }
 
@@ -228,7 +251,7 @@ impl<'a> NetView<'a> {
                 .places()
                 .find(|(p, _)| *p == id)
                 .map(|(id, info)| place_summary(id, info)),
-            Source::Remote(remote) => remote.mirror().place_summary(id),
+            Source::Remote { net, .. } => net.mirror.place_summary(id),
         }
     }
 
@@ -239,7 +262,7 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .map(|(id, info)| transition_summary(id, info))
                 .collect(),
-            Source::Remote(remote) => remote.mirror().transition_summaries(),
+            Source::Remote { net, .. } => net.mirror.transition_summaries(),
         }
     }
 
@@ -250,7 +273,7 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .find(|(t, _)| *t == id)
                 .map(|(id, info)| transition_summary(id, info)),
-            Source::Remote(remote) => remote.mirror().transition_summary(id),
+            Source::Remote { net, .. } => net.mirror.transition_summary(id),
         }
     }
 
@@ -260,7 +283,7 @@ impl<'a> NetView<'a> {
     pub fn edges(&self) -> Vec<EdgeInfo> {
         match self.source {
             Source::Local(net) => net.edges().collect(),
-            Source::Remote(remote) => remote.mirror().edges.clone(),
+            Source::Remote { net, .. } => net.mirror.edges.clone(),
         }
     }
 
@@ -268,7 +291,7 @@ impl<'a> NetView<'a> {
     pub fn count(&self, place: PlaceId) -> usize {
         match self.source {
             Source::Local(net) => net.count(place),
-            Source::Remote(remote) => remote.mirror().place(place).map_or(0, |p| p.count),
+            Source::Remote { net, .. } => net.mirror.place(place).map_or(0, |p| p.count),
         }
     }
 
@@ -278,7 +301,7 @@ impl<'a> NetView<'a> {
     pub fn tokens(&self, place: PlaceId) -> Vec<TokenId> {
         match self.source {
             Source::Local(net) => net.tokens(place).map(|(token, _)| token).collect(),
-            Source::Remote(remote) => remote.mirror().tokens_of(place),
+            Source::Remote { net, .. } => net.mirror.tokens_of(place),
         }
     }
 
@@ -286,7 +309,7 @@ impl<'a> NetView<'a> {
     pub fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
         match self.source {
             Source::Local(net) => net.label(place, token),
-            Source::Remote(remote) => remote.mirror().label(place, token),
+            Source::Remote { net, .. } => net.mirror.label(place, token),
         }
     }
 
@@ -297,7 +320,7 @@ impl<'a> NetView<'a> {
     pub(crate) fn known(&self, place: PlaceId) -> usize {
         match self.source {
             Source::Local(net) => net.count(place),
-            Source::Remote(remote) => remote.mirror().known(place),
+            Source::Remote { net, .. } => net.mirror.known(place),
         }
     }
 
@@ -308,7 +331,7 @@ impl<'a> NetView<'a> {
     pub fn keys(&self, place: PlaceId, token: TokenId) -> Option<Keys> {
         match self.source {
             Source::Local(net) => net.keys(place, token),
-            Source::Remote(remote) => remote.mirror().keys(place, token).cloned(),
+            Source::Remote { net, .. } => net.mirror.keys(place, token).cloned(),
         }
     }
 
@@ -325,10 +348,10 @@ impl<'a> NetView<'a> {
     pub fn distinct(&self, key: &str) -> Vec<KeyValue> {
         match self.source {
             Source::Local(net) => net.distinct_values(key, None),
-            Source::Remote(remote) => {
+            Source::Remote { net, .. } => {
                 let mut values: Vec<KeyValue> =
-                    remote.distinct_answer(key).unwrap_or_default().to_vec();
-                for value in remote.mirror().distinct(key) {
+                    net.distinct_answer(key).unwrap_or_default().to_vec();
+                for value in net.mirror.distinct(key) {
                     if !values.contains(&value) {
                         values.push(value);
                     }
@@ -380,8 +403,8 @@ impl<'a> NetView<'a> {
                     count: tokens_in(inner),
                 })
                 .collect(),
-            Source::Remote(remote) => remote
-                .mirror()
+            Source::Remote { net, .. } => net
+                .mirror
                 .inner_nets(place, token)?
                 .iter()
                 .map(|net| InnerNet {
@@ -405,7 +428,7 @@ impl<'a> NetView<'a> {
                 let nets = net.nested(place, token)?;
                 (!nets.is_empty()).then(|| nets.iter().map(|(_, inner)| tokens_in(inner)).sum())
             }
-            Source::Remote(remote) => remote.mirror().inner_count(place, token),
+            Source::Remote { net, .. } => net.mirror.inner_count(place, token),
         }
     }
 
@@ -413,10 +436,9 @@ impl<'a> NetView<'a> {
     pub fn is_enabled(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_enabled(transition),
-            Source::Remote(remote) => remote
-                .mirror()
-                .transition(transition)
-                .is_some_and(|t| t.enabled),
+            Source::Remote { net, .. } => {
+                net.mirror.transition(transition).is_some_and(|t| t.enabled)
+            }
         }
     }
 
@@ -424,8 +446,8 @@ impl<'a> NetView<'a> {
     pub fn is_in_flight(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_in_flight(transition),
-            Source::Remote(remote) => remote
-                .mirror()
+            Source::Remote { net, .. } => net
+                .mirror
                 .transition(transition)
                 .is_some_and(|t| t.in_flight),
         }
@@ -435,7 +457,7 @@ impl<'a> NetView<'a> {
     pub fn fireable(&self) -> Vec<TransitionId> {
         match self.source {
             Source::Local(net) => net.fireable(),
-            Source::Remote(remote) => remote.mirror().fireable(),
+            Source::Remote { net, .. } => net.mirror.fireable(),
         }
     }
 
@@ -447,10 +469,9 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .any(|(t, _)| t == transition)
                 .then(|| net.priority_of(transition)),
-            Source::Remote(remote) => remote
-                .mirror()
-                .transition(transition)
-                .and_then(|t| t.priority),
+            Source::Remote { net, .. } => {
+                net.mirror.transition(transition).and_then(|t| t.priority)
+            }
         }
     }
 
@@ -460,7 +481,7 @@ impl<'a> NetView<'a> {
     pub fn is_resettable(&self) -> bool {
         match self.source {
             Source::Local(net) => net.is_resettable(),
-            Source::Remote(remote) => remote.is_live(),
+            Source::Remote { remote, .. } => remote.is_live(),
         }
     }
 
@@ -469,17 +490,31 @@ impl<'a> NetView<'a> {
     pub fn local(&self) -> Option<&'a Net> {
         match self.source {
             Source::Local(net) => Some(net),
-            Source::Remote(_) => None,
+            Source::Remote { .. } => None,
         }
     }
 
     /// The remote net, if the source is one. What only a remote net can
     /// say (its runtime, its phase, the last heartbeat) goes through here.
+    /// For a view of an inner view's net it is the connection, whose
+    /// methods about "the net shown" are about the canvas's.
     pub fn remote(&self) -> Option<&'a RemoteNet> {
         match self.source {
             Source::Local(_) => None,
-            Source::Remote(remote) => Some(remote),
+            Source::Remote { remote, .. } => Some(remote),
         }
+    }
+
+    /// A remote token's full value, once `get_token` has answered for it
+    /// in this generation of the net viewed; `None` for a net in process.
+    pub fn token_value(&self, token: TokenId) -> Option<&'a TokenValue> {
+        self.followed()?.token_value(token)
+    }
+
+    /// Whether `get_token` failed for this remote token in this generation.
+    pub(crate) fn token_unfetchable(&self, token: TokenId) -> bool {
+        self.followed()
+            .is_some_and(|net| net.token_unfetchable(token))
     }
 }
 

@@ -25,7 +25,7 @@ use crate::reader::NetView;
 use crate::reset::ResetNet;
 use crate::run::{self, RunMode, StepPhase, Stepper};
 use crate::selection::Selection;
-use crate::view::{Departing, PlaceView, Tween};
+use crate::view::{Departing, InPane, PlaceView, Tween};
 
 /// Activate: `start` on entering the mode, `stop` on leaving it, and back
 /// to idle when the net process stops on its own or refuses to start.
@@ -120,9 +120,9 @@ pub(crate) fn step(
     mut remote: ResMut<RemoteNet>,
     mut messages: MessageReader<PetritypeEvent>,
     mut request: Local<StepRequest>,
-    animating: Query<(), With<Tween>>,
-    departing: Query<&Departing>,
-    mut places: Query<(Entity, &mut PlaceView)>,
+    animating: Query<(), (With<Tween>, Without<InPane>)>,
+    departing: Query<&Departing, Without<InPane>>,
+    mut places: Query<(Entity, &mut PlaceView), Without<InPane>>,
 ) {
     // Read every frame, so that nothing from before a step is mistaken for
     // what it caused.

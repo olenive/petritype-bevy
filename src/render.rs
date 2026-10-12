@@ -33,11 +33,13 @@ use crate::filter_bar::FilterBarPlugin;
 use crate::inspector::InspectorPlugin;
 use crate::layout::{Direction, Layout, LayoutNode};
 use crate::mirror::MirrorSystems;
+use crate::pane::OuterFlash;
+use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
 use crate::reader::NetReader;
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, PlaceState, PlaceView,
-    TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, InPane, PlaceState,
+    PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
 };
 
 /// How long an arrowhead is.
@@ -79,8 +81,9 @@ pub struct EdgeGizmos;
 #[derive(Component, Debug)]
 pub struct EdgeCamera;
 
-/// The view's own 2D camera, never its [`EdgeCamera`].
-pub(crate) type ViewCameraFilter = (With<Camera2d>, Without<EdgeCamera>);
+/// The view's own 2D camera, never its [`EdgeCamera`] nor a pane's
+/// camera.
+pub(crate) type ViewCameraFilter = (With<Camera2d>, Without<EdgeCamera>, Without<PaneCamera>);
 
 /// On a `Camera2d` that has its [`EdgeCamera`].
 #[derive(Component, Debug)]
@@ -90,7 +93,7 @@ struct HasEdgeCamera;
 /// these materials recolours every entity using it, which is what makes a
 /// theme change cheap.
 #[derive(Resource, Debug)]
-struct ViewAssets {
+pub(crate) struct ViewAssets {
     place_mesh: Handle<Mesh>,
     token_mesh: Handle<Mesh>,
     ghost_mesh: Handle<Mesh>,
@@ -108,7 +111,7 @@ struct ViewAssets {
 }
 
 impl ViewAssets {
-    fn place_material(&self, state: PlaceState) -> Handle<ColorMaterial> {
+    pub(crate) fn place_material(&self, state: PlaceState) -> Handle<ColorMaterial> {
         match state {
             PlaceState::Idle => self.place_idle.clone(),
             PlaceState::InputSelected => self.place_input.clone(),
@@ -134,7 +137,7 @@ fn ghost_fill(colour: Color) -> Color {
 
 /// The text beside a place showing how many tokens it holds.
 #[derive(Component, Debug)]
-struct PlaceCountText;
+pub(crate) struct PlaceCountText;
 
 /// The badge on a token that holds nets: a disc at its corner, a child of
 /// the token entity, so it moves and hides with it.
@@ -164,7 +167,7 @@ impl Plugin for RenderPlugin {
         if !app.is_plugin_added::<CameraPlugin>() {
             app.add_plugins(CameraPlugin);
         }
-        app.add_plugins((InspectorPlugin, FilterBarPlugin));
+        app.add_plugins((InspectorPlugin, FilterBarPlugin, PaneRenderPlugin));
         app.init_gizmo_group::<EdgeGizmos>();
         app.add_systems(Startup, setup_render)
             .add_systems(
@@ -192,6 +195,7 @@ impl Plugin for RenderPlugin {
                     // After the token's mesh, so the badge is drawn with it.
                     badge_tokens.after(attach_token_visuals),
                     draw_edges,
+                    draw_outer_flashes,
                 )
                     .after(MirrorSystems::Refresh),
             );
@@ -229,7 +233,9 @@ fn setup_render(
         badge_ring: materials.add(ColorMaterial::from_color(palette.badge_text())),
     });
     if cameras.is_empty() {
-        commands.spawn((Camera2d, Name::new("petritype camera")));
+        // The UI is the canvas camera's: a pane's camera, drawn after it in
+        // the panel's viewport, must not take it over.
+        commands.spawn((Camera2d, IsDefaultUiCamera, Name::new("petritype camera")));
     }
 }
 
@@ -239,21 +245,25 @@ fn setup_render(
 fn attach_edge_cameras(
     mut commands: Commands,
     mut cameras: Query<
-        (Entity, &mut Camera, Option<&RenderTarget>),
+        (Entity, &mut Camera, Option<&RenderTarget>, Has<PaneCamera>),
         (With<Camera2d>, Without<EdgeCamera>, Without<HasEdgeCamera>),
     >,
 ) {
-    for (entity, mut camera, target) in &mut cameras {
+    for (entity, mut camera, target, pane) in &mut cameras {
         let edge_camera = Camera {
             order: camera.order - 1,
             clear_color: camera.clear_color,
+            viewport: camera.viewport.clone(),
+            is_active: camera.is_active,
             ..default()
         };
         camera.clear_color = ClearColorConfig::None;
+        // A pane's edges are on a layer of their own.
+        let layer = if pane { PANE_EDGE_LAYER } else { EDGE_LAYER };
         let mut child = commands.spawn((
             Camera2d,
             edge_camera,
-            RenderLayers::layer(EDGE_LAYER),
+            RenderLayers::layer(layer),
             EdgeCamera,
             Transform::IDENTITY,
             ChildOf(entity),
@@ -290,16 +300,48 @@ fn follow_edge_cameras(
 /// A filled circle, with the place's name and token count beside it: to
 /// the left in a top-down layout, where nothing else is, and above and
 /// below in a left-right one.
+#[allow(clippy::type_complexity)]
 fn attach_place_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
     net: NetReader,
     layout: Res<Layout>,
     theme: Res<Theme>,
-    places: Query<(Entity, &PlaceView), Added<PlaceView>>,
+    places: Query<(Entity, &PlaceView), (Added<PlaceView>, Without<InPane>)>,
 ) {
     let net = net.view();
     let label = theme.palette().label;
+    for (entity, view) in &places {
+        let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
+        let name = layout
+            .display_name(LayoutNode::Place(view.id), &name)
+            .to_owned();
+        let count = count_label(&HiddenTokens::default(), &net, view.id);
+        place_visuals(
+            &mut commands,
+            &assets,
+            &layout,
+            label,
+            entity,
+            view,
+            name,
+            count,
+        );
+    }
+}
+
+/// A place's circle, its name and its count text, on `entity`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_visuals(
+    commands: &mut Commands,
+    assets: &ViewAssets,
+    layout: &Layout,
+    label: Color,
+    entity: Entity,
+    view: &PlaceView,
+    name: String,
+    count: String,
+) {
     let r = layout.place_radius;
     let (name_at, count_at, anchor) = match layout.direction {
         Direction::TopDown => (
@@ -313,37 +355,31 @@ fn attach_place_visuals(
             Anchor::CENTER,
         ),
     };
-    for (entity, view) in &places {
-        let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
-        let name = layout
-            .display_name(LayoutNode::Place(view.id), &name)
-            .to_owned();
-        commands.entity(entity).insert((
-            Mesh2d(assets.place_mesh.clone()),
-            MeshMaterial2d(assets.place_material(view.state)),
-        ));
-        commands.spawn((
-            Text2d::new(name),
-            TextFont::from_font_size(15.0),
-            TextColor(label),
-            Paint::Label,
-            anchor,
-            Transform::from_translation(name_at.extend(1.0)),
-            ChildOf(entity),
-            Name::new("place name"),
-        ));
-        commands.spawn((
-            PlaceCountText,
-            Text2d::new(count_label(&HiddenTokens::default(), &net, view.id)),
-            TextFont::from_font_size(12.0),
-            TextColor(label),
-            Paint::Label,
-            anchor,
-            Transform::from_translation(count_at.extend(1.0)),
-            ChildOf(entity),
-            Name::new("place count"),
-        ));
-    }
+    commands.entity(entity).insert((
+        Mesh2d(assets.place_mesh.clone()),
+        MeshMaterial2d(assets.place_material(view.state)),
+    ));
+    commands.spawn((
+        Text2d::new(name),
+        TextFont::from_font_size(15.0),
+        TextColor(label),
+        Paint::Label,
+        anchor,
+        Transform::from_translation(name_at.extend(1.0)),
+        ChildOf(entity),
+        Name::new("place name"),
+    ));
+    commands.spawn((
+        PlaceCountText,
+        Text2d::new(count),
+        TextFont::from_font_size(12.0),
+        TextColor(label),
+        Paint::Label,
+        anchor,
+        Transform::from_translation(count_at.extend(1.0)),
+        ChildOf(entity),
+        Name::new("place count"),
+    ));
 }
 
 /// A small faint circle with the place's name, for every ghost.
@@ -425,12 +461,13 @@ fn attach_cluster_visuals(
 }
 
 /// A box with the transition's name on it.
+#[allow(clippy::type_complexity)]
 fn attach_transition_visuals(
     mut commands: Commands,
     net: NetReader,
     layout: Res<Layout>,
     theme: Res<Theme>,
-    transitions: Query<(Entity, &TransitionView), Added<TransitionView>>,
+    transitions: Query<(Entity, &TransitionView), (Added<TransitionView>, Without<InPane>)>,
 ) {
     let net = net.view();
     let palette = theme.palette();
@@ -442,20 +479,32 @@ fn attach_transition_visuals(
         let name = layout
             .display_name(LayoutNode::Transition(view.id), &name)
             .to_owned();
-        commands.entity(entity).insert(Sprite::from_color(
-            transition_colour(&palette, view.state),
-            layout.transition_size,
-        ));
-        commands.spawn((
-            Text2d::new(name),
-            TextFont::from_font_size(14.0),
-            TextColor(palette.label),
-            Paint::Label,
-            Transform::from_xyz(0.0, 0.0, 1.0),
-            ChildOf(entity),
-            Name::new("transition name"),
-        ));
+        transition_visuals(&mut commands, &layout, &palette, entity, view, name);
     }
+}
+
+/// A transition's box and its name, on `entity`.
+pub(crate) fn transition_visuals(
+    commands: &mut Commands,
+    layout: &Layout,
+    palette: &Palette,
+    entity: Entity,
+    view: &TransitionView,
+    name: String,
+) {
+    commands.entity(entity).insert(Sprite::from_color(
+        transition_colour(palette, view.state),
+        layout.transition_size,
+    ));
+    commands.spawn((
+        Text2d::new(name),
+        TextFont::from_font_size(14.0),
+        TextColor(palette.label),
+        Paint::Label,
+        Transform::from_xyz(0.0, 0.0, 1.0),
+        ChildOf(entity),
+        Name::new("transition name"),
+    ));
 }
 
 /// A small circle, for every token entity that has none yet — including a
@@ -507,7 +556,7 @@ fn restyle_transitions(
 }
 
 /// The fill for each transition state.
-fn transition_colour(palette: &Palette, state: TransitionState) -> Color {
+pub(crate) fn transition_colour(palette: &Palette, state: TransitionState) -> Color {
     match state {
         TransitionState::Idle => palette.transition_idle,
         TransitionState::Fireable => palette.transition_fireable,
@@ -684,7 +733,7 @@ fn token_visibility(
 fn update_place_counts(
     net: NetReader,
     hidden: Res<HiddenTokens>,
-    places: Query<&PlaceView>,
+    places: Query<&PlaceView, Without<InPane>>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
 ) {
     let net = net.view();
@@ -745,36 +794,59 @@ fn draw_edges(
     mut edge_gizmos: Gizmos<EdgeGizmos>,
     layout: Res<Layout>,
     theme: Res<Theme>,
-    edges: Query<&EdgeView>,
+    edges: Query<&EdgeView, Without<InPane>>,
     nodes: Query<(&GlobalTransform, Has<PlaceView>, Has<GhostView>)>,
-    places: Query<&GlobalTransform, With<PlaceView>>,
-    ghosts: Query<&GlobalTransform, With<GhostView>>,
+    places: Query<&GlobalTransform, (With<PlaceView>, Without<InPane>)>,
+    ghosts: Query<&GlobalTransform, (With<GhostView>, Without<InPane>)>,
 ) {
-    let palette = theme.palette();
+    draw_net(
+        &mut gizmos,
+        &mut edge_gizmos,
+        &layout,
+        &theme.palette(),
+        edges.iter(),
+        &nodes,
+        places.iter().map(|at| at.translation().truncate()),
+        ghosts.iter().map(|at| at.translation().truncate()),
+        Vec2::ZERO,
+    );
+}
+
+/// Draws one drawing's cluster frames, place and ghost outlines (with
+/// `outlines`) and edges (with `edges_with`), its layout's positions
+/// shifted by `origin`: the canvas's at the world's origin, a pane's at
+/// its own.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
+    outlines: &mut Gizmos<A>,
+    edges_with: &mut Gizmos<B>,
+    layout: &Layout,
+    palette: &Palette,
+    edges: impl Iterator<Item = &'a EdgeView>,
+    nodes: &Query<(&GlobalTransform, Has<PlaceView>, Has<GhostView>)>,
+    places: impl Iterator<Item = Vec2>,
+    ghosts: impl Iterator<Item = Vec2>,
+    origin: Vec2,
+) {
     for name in layout.cluster_names() {
         if let Some(bounds) = layout.cluster_bounds(name) {
-            edge_gizmos
+            edges_with
                 .rounded_rect_2d(
-                    Isometry2d::from_translation(bounds.center()),
+                    Isometry2d::from_translation(origin + bounds.center()),
                     bounds.size(),
                     palette.cluster_frame,
                 )
                 .corner_radius(14.0);
         }
     }
-    for place in &places {
-        gizmos
-            .circle_2d(
-                place.translation().truncate(),
-                layout.place_radius,
-                palette.place_outline,
-            )
+    for place in places {
+        outlines
+            .circle_2d(place, layout.place_radius, palette.place_outline)
             .resolution(64);
     }
     // A ghost's outline is dashed, and thinner than a place's.
     let outline = palette.place_outline.with_alpha(0.7);
-    for ghost in &ghosts {
-        let centre = ghost.translation().truncate();
+    for centre in ghosts {
         let step = std::f32::consts::TAU / GHOST_DASHES as f32;
         for k in 0..GHOST_DASHES {
             let from = k as f32 * step;
@@ -782,7 +854,7 @@ fn draw_edges(
                 let angle = from + step * 0.6 * i as f32 / 3.0;
                 centre + Vec2::from_angle(angle) * layout.ghost_radius
             });
-            gizmos.linestrip_2d(points, outline);
+            outlines.linestrip_2d(points, outline);
         }
     }
     let shape_of = |is_place: bool, is_ghost: bool| {
@@ -794,7 +866,7 @@ fn draw_edges(
             Shape::Box
         }
     };
-    for edge in &edges {
+    for edge in edges {
         let (Ok((from, from_place, from_ghost)), Ok((to, to_place, to_ghost))) =
             (nodes.get(edge.from), nodes.get(edge.to))
         else {
@@ -816,16 +888,16 @@ fn draw_edges(
         // accepts: dashed, with its arrowhead.
         let keyed = matches!(edge.kind, EdgeViewKind::Input(kind) if kind.is_keyed());
         if !edge.back {
-            let start = boundary(&layout, a, from_shape, b);
-            let end = boundary(&layout, b, to_shape, a);
+            let start = boundary(layout, a, from_shape, b);
+            let end = boundary(layout, b, to_shape, a);
             if keyed {
-                dashes(&mut edge_gizmos, &[start, end], colour);
+                dashes(edges_with, &[start, end], colour);
                 let tip = end - (end - start).normalize_or_zero() * TIP_LENGTH;
-                edge_gizmos
+                edges_with
                     .arrow_2d(tip, end, colour)
                     .with_tip_length(TIP_LENGTH);
             } else {
-                edge_gizmos
+                edges_with
                     .arrow_2d(start, end, colour)
                     .with_tip_length(TIP_LENGTH);
             }
@@ -834,8 +906,8 @@ fn draw_edges(
         // A back-edge bows out to the side the ranks do not grow toward, as
         // a quadratic curve through a control point off to that side.
         let control = (a + b) / 2.0 + layout.bow_side() * layout.bow(a, b);
-        let start = boundary(&layout, a, from_shape, control);
-        let end = boundary(&layout, b, to_shape, control);
+        let start = boundary(layout, a, from_shape, control);
+        let end = boundary(layout, b, to_shape, control);
         let at = |t: f32| {
             let u = 1.0 - t;
             u * u * start + 2.0 * u * t * control + t * t * end
@@ -844,21 +916,50 @@ fn draw_edges(
             .map(|i| at(i as f32 / CURVE_SEGMENTS as f32))
             .collect();
         if keyed {
-            dashes(&mut edge_gizmos, &points, colour);
+            dashes(edges_with, &points, colour);
         } else {
-            edge_gizmos.linestrip_2d(points.iter().copied(), colour);
+            edges_with.linestrip_2d(points.iter().copied(), colour);
         }
         if let Some(&last) = points.last() {
-            edge_gizmos
+            edges_with
                 .arrow_2d(last, end, colour)
                 .with_tip_length(TIP_LENGTH);
         }
     }
 }
 
+/// A ring in the theme's firing colour around every place of the canvas an
+/// outer firing just touched, inside the inner net the canvas shows
+/// (DESIGN §3.5).
+fn draw_outer_flashes(
+    mut gizmos: Gizmos,
+    layout: Res<Layout>,
+    theme: Res<Theme>,
+    places: Query<&GlobalTransform, (With<OuterFlash>, Without<InPane>)>,
+) {
+    let colour = theme.palette().firing();
+    for at in &places {
+        outer_ring(&mut gizmos, &layout, at.translation().truncate(), colour);
+    }
+}
+
+/// The ring an outer touch puts around a place.
+pub(crate) fn outer_ring<G: GizmoConfigGroup>(
+    gizmos: &mut Gizmos<G>,
+    layout: &Layout,
+    centre: Vec2,
+    colour: Color,
+) {
+    for k in 0..2 {
+        gizmos
+            .circle_2d(centre, layout.place_radius + 9.0 + k as f32, colour)
+            .resolution(64);
+    }
+}
+
 /// Draws the polyline through `points` dashed: [`DASH`] on, [`DASH`] off,
 /// carried across its corners.
-fn dashes(gizmos: &mut Gizmos<EdgeGizmos>, points: &[Vec2], colour: Color) {
+fn dashes<G: GizmoConfigGroup>(gizmos: &mut Gizmos<G>, points: &[Vec2], colour: Color) {
     // How far into the current dash or gap the pen is, and whether it is
     // drawing.
     let mut into = 0.0;

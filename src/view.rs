@@ -143,6 +143,21 @@ pub struct Departing {
     pub token: TokenId,
 }
 
+/// An entity of a pane's drawing rather than the canvas's: a place,
+/// transition, edge or token of the inner net a pane shows (the side panel
+/// or an inner window, DESIGN §3.5), a child of the pane's root, which it
+/// names.
+///
+/// The canvas's entities are the ones without it: its systems, and the
+/// invariant that the canvas's [`TokenView`]s are the marking of the net
+/// shown, leave pane entities alone, and each pane keeps its own index and
+/// layout ([`Pane`](crate::Pane)).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InPane(
+    /// The pane's root entity.
+    pub Entity,
+);
+
 /// A token past the [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)th in its place:
 /// it sits at the place's centre and is not drawn. The place's count says it
 /// is there.

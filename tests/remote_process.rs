@@ -13,7 +13,10 @@
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module after
 //! `--module` swapped for `tests.protocol_nets.slow_body`. One runs only
 //! under the Rust runner, on the conformance net `transit` its example
-//! binary carries: a bus's badge, and descending into its cabin and back.
+//! binary carries: a bus's badge, and descending into its cabin and back;
+//! four more there: a descent by double-click, the side panel showing the
+//! cabin while the city steps, a peek into the bus, and a window on the
+//! ferry while the canvas shows the bus.
 //! Another runs only under the Rust runner too, on `wildlife`: the token
 //! filter's `Mammal` tab, and a migration while it stands; it skips with a
 //! message when the example binary predates the keys and has no
@@ -26,7 +29,9 @@ use std::time::Instant;
 
 use common::*;
 use petritype_bevy::{
-    ChildTransport, FilteredOut, HiddenTokens, ResetNet, RunMode, StepPhase, Stepper, TokenFilter,
+    CanvasClick, ChildTransport, FilteredOut, HiddenTokens, InnerStatus, InnerViewId, InnerWindows,
+    OpenInnerWindow, OuterNotes, Pane, ResetNet, RunMode, SidePanel, StepPhase, Stepper,
+    TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -161,6 +166,45 @@ fn rust_descends_into_a_cabin_and_back() {
         rust_runner(),
         "descends_into_a_cabin_and_back",
         descends_into_a_cabin_and_back,
+    );
+}
+
+/// Rust only, on `transit`: a double-click on the bus descends into its
+/// cabin (DESIGN §3.5).
+#[test]
+fn rust_descends_into_a_cabin_by_double_click() {
+    run(
+        rust_runner(),
+        "descends_into_a_cabin_by_double_click",
+        descends_into_a_cabin_by_double_click,
+    );
+}
+
+/// Rust only, on `transit`: the side panel shows the bus's cabin while the
+/// city steps, and names the outer firing that touched it.
+#[test]
+fn rust_the_side_panel_shows_the_cabin_while_the_city_steps() {
+    run(
+        rust_runner(),
+        "the_side_panel_shows_the_cabin_while_the_city_steps",
+        the_side_panel_shows_the_cabin_while_the_city_steps,
+    );
+}
+
+/// Rust only, on `transit`: the inspector's peek into the bus's cabin.
+#[test]
+fn rust_peeks_into_the_bus() {
+    run(rust_runner(), "peeks_into_the_bus", peeks_into_the_bus);
+}
+
+/// Rust only, on `transit`: a window on the ferry's deck while the canvas
+/// shows the bus's cabin.
+#[test]
+fn rust_opens_a_window_on_the_ferry_while_the_canvas_shows_the_bus() {
+    run(
+        rust_runner(),
+        "opens_a_window_on_the_ferry_while_the_canvas_shows_the_bus",
+        opens_a_window_on_the_ferry_while_the_canvas_shows_the_bus,
     );
 }
 
@@ -520,46 +564,67 @@ fn step_until(app: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
     });
 }
 
-/// Transcript 05's opening over `transit`, then the viewer's part: the
-/// holds disabled, three boardings counted on the bus's badge, a descent
-/// into its cabin by the nested id the mirror holds, a step that fires
-/// `Sit` inside (a token from `Door` to `Seats`), the way back up, and one
-/// more step inside that leaves the badge at three.
-fn descends_into_a_cabin_and_back(runner: &Runner) {
-    const HOLDS: [&str; 9] = [
-        "Alight Depot",
-        "Alight Central",
-        "Alight Harbour",
-        "Alight Airport",
-        "Depart Depot",
-        "Depart Central",
-        "Depart Harbour",
-        "Depart Airport",
-        "Arrive",
-    ];
-    let mut app = spawn_net(runner, "transit", json!({}));
-    wait_live(&mut app);
+/// The transitions held off so that the city stands still around the bus
+/// at `Depot`: the journey's (alighting, departing, arriving), and the
+/// ferry's boarding, so that once the bus has boarded the city has nothing
+/// to fire and a step fires inside a cabin, the bus's first.
+const HOLDS: [&str; 10] = [
+    "Alight Depot",
+    "Alight Central",
+    "Alight Harbour",
+    "Alight Airport",
+    "Depart Depot",
+    "Depart Central",
+    "Depart Harbour",
+    "Depart Airport",
+    "Arrive",
+    "Board Harbour",
+];
+
+/// Disables [`HOLDS`] and waits until the mirror says so.
+#[track_caller]
+fn hold_the_city(app: &mut App) {
     for transition in HOLDS {
         app.world_mut()
             .resource_mut::<RemoteNet>()
             .request("disable", json!({ "transition": transition }))
             .expect("the request is sent");
     }
-    wait_for(&mut app, "the holds", |app| {
+    wait_for(app, "the holds", |app| {
         read(app, |view| {
             view.transitions().iter().filter(|t| !t.enabled).count()
         }) == HOLDS.len()
     });
+}
+
+/// Transcript 05's opening over `transit`, then the viewer's part: the
+/// city held, three boardings counted on the bus's badge (over the cabin's
+/// one open door, `Front`, which every cabin holds as built), a descent
+/// into its cabin by the nested id the mirror holds, a step that fires
+/// `Sit` inside (a token from `Door` to `Seats`), the way back up, and one
+/// more step inside that leaves the badge at four.
+fn descends_into_a_cabin_and_back(runner: &Runner) {
+    let mut app = spawn_net(runner, "transit", json!({}));
+    wait_live(&mut app);
+    hold_the_city(&mut app);
     let depot = place_named(&mut app, "Depot");
     let bus = listed(&mut app, depot)[0];
-    assert_eq!(inner_count(&mut app, depot, bus), Some(0), "an empty cabin");
+    assert_eq!(
+        inner_count(&mut app, depot, bus),
+        Some(1),
+        "nobody aboard, the front door open"
+    );
     for aboard in 1..=3 {
         step_until(&mut app, "a boarding", move |app| {
-            inner_count(app, depot, bus) == Some(aboard)
+            inner_count(app, depot, bus) == Some(aboard + 1)
         });
     }
     let shown = token_view(&mut app, bus).expect("the bus has an entity");
-    assert_eq!(shown.inner_count, Some(3), "the badge says three aboard");
+    assert_eq!(
+        shown.inner_count,
+        Some(4),
+        "the badge says three aboard and the open door"
+    );
 
     let nested_id = read(&mut app, |view| {
         let depot = view
@@ -588,9 +653,14 @@ fn descends_into_a_cabin_and_back(runner: &Runner) {
     assert_eq!(remote(&app).template(), Some("Cabin"));
     let door = place_named(&mut app, "Door");
     let seats = place_named(&mut app, "Seats");
+    let open = place_named(&mut app, "Doors Open");
     assert_eq!(
-        (count_in(&mut app, door), count_in(&mut app, seats)),
-        (3, 0)
+        (
+            count_in(&mut app, door),
+            count_in(&mut app, seats),
+            count_in(&mut app, open)
+        ),
+        (3, 0, 1)
     );
     let first = listed(&mut app, door)[0];
     step_until(&mut app, "Sit inside the cabin", move |app| {
@@ -612,11 +682,231 @@ fn descends_into_a_cabin_and_back(runner: &Runner) {
     let bus = listed(&mut app, depot)[0];
     // Inside the cabin again, unseen: the count stays.
     step_until(&mut app, "the second sit", |_| true);
-    assert_eq!(inner_count(&mut app, depot, bus), Some(3));
+    assert_eq!(inner_count(&mut app, depot, bus), Some(4));
     assert_eq!(
         token_view(&mut app, bus).and_then(|view| view.inner_count),
-        Some(3)
+        Some(4)
     );
+}
+
+/// `transit` live and held ([`HOLDS`]), and the bus at `Depot`: its place
+/// and token.
+fn held_transit(runner: &Runner) -> (App, PlaceId, TokenId) {
+    let mut app = spawn_net(runner, "transit", json!({}));
+    wait_live(&mut app);
+    hold_the_city(&mut app);
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    (app, depot, bus)
+}
+
+/// Where a token of the canvas is drawn.
+fn drawn_at(app: &mut App, id: TokenId) -> Vec2 {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&TokenView, &Transform), Without<InPane>>();
+    query
+        .iter(app.world())
+        .find(|(view, _)| view.id == id)
+        .map(|(_, at)| at.translation.truncate())
+        .expect("the token is drawn")
+}
+
+/// How many tokens a place of an inner view's net holds, by name.
+fn inner_count_in(app: &App, view: InnerViewId, name: &str) -> Option<usize> {
+    let net = remote(app).inner_net_view(view)?;
+    let place = net.places().into_iter().find(|place| place.name == name)?;
+    Some(net.count(place.id))
+}
+
+fn descends_into_a_cabin_by_double_click(runner: &Runner) {
+    let (mut app, _depot, bus) = held_transit(runner);
+    let at = drawn_at(&mut app, bus);
+    for _ in 0..2 {
+        app.world_mut().write_message(CanvasClick { world: at });
+        update(&mut app);
+    }
+    wait_for(&mut app, "the cabin", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("cabin")
+    });
+    let open = place_named(&mut app, "Doors Open");
+    assert_eq!(count_in(&mut app, open), 1, "the front door, open");
+    assert_eq!(
+        remote(&app)
+            .breadcrumb()
+            .as_deref()
+            .map(|crumb| crumb.starts_with("transit > Depot/#")),
+        Some(true)
+    );
+    assert_mirror_exact(&mut app);
+}
+
+fn the_side_panel_shows_the_cabin_while_the_city_steps(runner: &Runner) {
+    let (mut app, depot, bus) = held_transit(runner);
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+        place: depot,
+        token: bus,
+    };
+    wait_for(&mut app, "the panel's cabin", |app| {
+        let panel = app.world().resource::<SidePanel>();
+        panel.view().is_some_and(|view| {
+            remote(app).inner_status(view) == Some(InnerStatus::Live)
+                && app
+                    .world()
+                    .get::<Pane>(panel.pane().expect("a pane"))
+                    .and_then(Pane::built)
+                    == Some(view)
+        })
+    });
+    let view = app.world().resource::<SidePanel>().view().expect("a view");
+    assert_eq!(inner_count_in(&app, view, "Door"), Some(0));
+    // The city steps: `Board Depot` puts a passenger at the cabin's door.
+    step_until(&mut app, "a boarding seen inside", move |app| {
+        inner_count_in(app, view, "Door") == Some(1)
+    });
+    wait_for(&mut app, "the outer firing named", move |app| {
+        app.world().resource::<OuterNotes>().text(view).as_deref() == Some("outer: Board Depot")
+    });
+    assert_eq!(
+        remote(&app).inner_fired(view).map(|(_, outer)| outer),
+        Some(1)
+    );
+    let line = {
+        let panel = app.world().resource::<SidePanel>();
+        panel.status_line(Some(remote(&app)), app.world().resource::<OuterNotes>())
+    };
+    assert!(
+        line.contains("outer: Board Depot") && line.contains("| 1 outer"),
+        "{line}"
+    );
+    let pane = app.world().resource::<SidePanel>().pane().expect("a pane");
+    let drawn: HashSet<TokenId> = {
+        let mut query = app.world_mut().query::<(&TokenView, &InPane)>();
+        query
+            .iter(app.world())
+            .filter(|(_, in_pane)| in_pane.0 == pane)
+            .map(|(view, _)| view.id)
+            .collect()
+    };
+    let known: HashSet<TokenId> = {
+        let net = remote(&app).inner_net_view(view).expect("live");
+        net.places()
+            .iter()
+            .flat_map(|place| net.tokens(place.id))
+            .collect()
+    };
+    assert_eq!(drawn, known, "the pane draws the cabin's tokens");
+    assert_eq!(
+        remote(&app).net_name(),
+        Some("transit"),
+        "the canvas stays on the city"
+    );
+    assert_mirror_exact(&mut app);
+}
+
+fn peeks_into_the_bus(runner: &Runner) {
+    let (mut app, depot, bus) = held_transit(runner);
+    let nested_id = read(&mut app, |view| {
+        let depot = view
+            .places()
+            .into_iter()
+            .find(|place| place.name == "Depot")
+            .expect("a depot");
+        let bus = view.tokens(depot.id)[0];
+        view.inner_nets(depot.id, bus).expect("its cabin")[0]
+            .nested_id
+            .clone()
+    });
+    *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+        place: depot,
+        token: bus,
+    };
+    let id = nested_id.clone();
+    wait_for(&mut app, "the peek", move |app| {
+        remote(app).peek_answer(&id).is_some()
+    });
+    let peek = remote(&app)
+        .peek_answer(&nested_id)
+        .cloned()
+        .expect("answered");
+    let counts: Vec<(&str, usize)> = peek
+        .places
+        .iter()
+        .map(|(name, count)| (name.as_str(), *count))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("Door", 0),
+            ("Seats", 0),
+            ("Standing", 0),
+            ("Announcements", 0),
+            ("Doors Open", 1),
+            ("Doors Closed", 0)
+        ]
+    );
+    assert!(
+        peek.fireable.contains(&"Close Doors".to_string()),
+        "nobody aboard: the doors may close; {:?}",
+        peek.fireable
+    );
+}
+
+fn opens_a_window_on_the_ferry_while_the_canvas_shows_the_bus(runner: &Runner) {
+    let (mut app, depot, bus) = held_transit(runner);
+    let harbour = place_named(&mut app, "Harbour");
+    let ferry = listed(&mut app, harbour)[0];
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(depot, bus)
+    );
+    wait_for(&mut app, "the cabin", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("cabin")
+    });
+    app.world_mut().write_message(OpenInnerWindow {
+        place: harbour,
+        token: ferry,
+    });
+    wait_for(&mut app, "the ferry's window", |app| {
+        app.world()
+            .resource::<InnerWindows>()
+            .iter()
+            .next()
+            .is_some_and(|window| remote(app).inner_status(window.view) == Some(InnerStatus::Live))
+    });
+    let window = app
+        .world()
+        .resource::<InnerWindows>()
+        .iter()
+        .next()
+        .cloned()
+        .expect("a window");
+    assert_eq!(app.world().resource::<InnerWindows>().len(), 1);
+    assert!(
+        remote(&app)
+            .inner_address(window.view)
+            .is_some_and(|address| address.path.starts_with("transit/Harbour/#")),
+        "{:?}",
+        remote(&app).inner_address(window.view)
+    );
+    assert_eq!(
+        inner_count_in(&app, window.view, "Doors Open"),
+        Some(2),
+        "bow and stern"
+    );
+    assert!(
+        inner_count_in(&app, window.view, "Lower Deck").is_some(),
+        "a deck"
+    );
+    assert_eq!(
+        remote(&app).net_name(),
+        Some("cabin"),
+        "the canvas stays on the bus"
+    );
+    assert_ne!(remote(&app).shown_inner(), Some(window.view));
+    assert_mirror_exact(&mut app);
 }
 
 /// The species of the drawn tokens, by place name: the token entities the
