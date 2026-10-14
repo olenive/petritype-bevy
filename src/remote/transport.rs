@@ -66,6 +66,15 @@ pub trait Transport: Send + Sync + 'static {
     fn addresses_inner_nets(&self) -> bool {
         true
     }
+
+    /// Whether the far end takes `set_filter` (protocol §13.4), which a
+    /// projection needs ([`RemoteNet::project`](crate::RemoteNet::project)):
+    /// true for a net process on pipes, false for `HttpTransport`, since
+    /// petritype-server has no route for it. True by default; a transport
+    /// that wraps another says what the inner one says.
+    fn sets_filters(&self) -> bool {
+        true
+    }
 }
 
 /// Why a [`Transport`] could not send or receive: the far end is gone, in

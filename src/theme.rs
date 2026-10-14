@@ -185,6 +185,16 @@ impl Palette {
         self.transition_selected.with_alpha(1.0)
     }
 
+    /// The side panel's backdrop: the page a quarter darker, opaque, so the
+    /// pane reads as a surface of its own. It wore the bar's colour at
+    /// first, which in the dark theme is the idle transition's fill, and
+    /// the first look on screen (2026-10-13) found every box that could not
+    /// fire gone into it.
+    pub fn panel(&self) -> Color {
+        let page = self.page.to_srgba();
+        Color::srgb(page.red * 0.75, page.green * 0.75, page.blue * 0.75)
+    }
+
     /// The colour a [`Paint`] role stands for.
     pub fn of(&self, paint: Paint) -> Color {
         match paint {
@@ -195,6 +205,7 @@ impl Palette {
             Paint::Tooltip => self.tooltip,
             Paint::Selection => self.selection,
             Paint::ClusterTitle => self.cluster_title,
+            Paint::Panel => self.panel(),
         }
     }
 }
@@ -223,6 +234,8 @@ pub enum Paint {
     Selection,
     /// [`Palette::cluster_title`]: the name over a cluster's frame.
     ClusterTitle,
+    /// [`Palette::panel`]: the side panel's backdrop.
+    Panel,
 }
 
 /// The [`Theme`] resource, `ClearColor`, and the system that applies the

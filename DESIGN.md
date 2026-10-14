@@ -13,7 +13,12 @@ tokens, landed on 2026-10-09, and keys and the token filter (§3.6), phase 4
 of token keys, the same day. Inner views (§3.5: several inner nets
 followed beside the outer one over one connection, shown in place, in a
 side panel, in windows of their own and as a peek, with the outer firings
-that touch them shown from inside) on 2026-10-10.** This document covers one change:
+that touch them shown from inside) on 2026-10-10. Slice 9, six follow-ups
+(§9), on 2026-10-12: the projection (§3.6), inner views of a net in
+process, deeper than one level and of a token's other nets (§3.5), panning
+and zooming the panes, and token colours. Slice 10 (§9), on 2026-10-13:
+tokens moving along the drawn edges (§3.8), and a speed control and key
+tooltips (§3.9).** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -124,6 +129,8 @@ pub trait Transport: Send + Sync + 'static {
     /// A request can name an inner net by `nested_id` (§3.5); false for
     /// `HttpTransport`.
     fn addresses_inner_nets(&self) -> bool { true }
+    /// The far end takes `set_filter` (§3.6); false for `HttpTransport`.
+    fn sets_filters(&self) -> bool { true }
 }
 ```
 
@@ -202,9 +209,9 @@ What the net process last said, kept equal to it by applying notifications:
 - the name tables of this generation: `Vec<String>` per kind, index = id,
   and the reverse maps;
 - per place: `type_name`, `serializable`, `nested`, `passive`,
-  `key_names`, the true `count`, and the known tokens oldest first (a
-  prefix, §4.3);
-- per token: its place, `label`, `color?`, its `keys` as the last entry
+  `key_names`, the true `count`, under a projection its `matching` (§3.6),
+  and the known tokens oldest first (a prefix, §4.3);
+- per token: its place, `label`, `color?` (drawn, §3.7), its `keys` as the last entry
   that listed it gave them (§3.6), and the `nets` its last full listing
   gave, their counts kept since (§3.5); and which known token holds each
   inner net, by nested id;
@@ -440,8 +447,9 @@ the cabin meant losing it.
   net; the canvas still drains the events of the net it shows.
 - **Lifetimes.** A view closes when its net is gone, whoever holds it: an
   answer `unknown_net` to a read of it, an outer `reloaded` (a reset or a
-  load: every view, `inner net gone: reset`), or an outer `removed` of the
-  token holding it (`inner net gone: its token was removed`). A token an
+  load: every view, `inner net gone: reset`), a `removed` of the token
+  holding it (`inner net gone: its token was removed`), or, since slice 9,
+  its parent view's going (below). A token an
   outer firing takes is followed up at the landing: if the mirror does not
   see it back holding the net (a restoring `failed` puts it back; a token
   put into a nested place is known only once its `get_token` answers), the
@@ -455,11 +463,12 @@ the cabin meant losing it.
   1. *In place*, the canvas, as on 2026-10-09: `Enter`, the Descend button
      or a double-click (two clicks on the same token within `DOUBLE_CLICK`,
      400 ms) on a token that holds nets show its net on the canvas, and
-     `Backspace` or Up go back. `descend` opens (or holds) the view and the
+     `Backspace` or Up go back, one level at a time since slice 9 (below).
+     `descend` opens (or holds) the view and the
      canvas switches to it once its state is in, at once if another
      presentation already holds it; `phase()` says `Syncing` until then and
-     the outer net stays drawn. `ascend` releases it and rebuilds the view
-     from the outer mirror, which was kept live: nothing is fetched. The
+     the net above stays drawn. `ascend` releases it and rebuilds the view
+     from the mirror above, which was kept live: nothing is fetched. The
      epoch counts on across a change of net, as before. The Descend button
      is always there for a remote net: dim when nothing it could act on is
      hovered or selected, lit in the theme's active colour when a token that
@@ -475,8 +484,14 @@ the cabin meant losing it.
      moves on or the panel folds; while the token stays selected it stays on
      its net, which the view follows as the token moves. With no such token
      selected its status line says `Select a token that holds nets to see
-     inside it.`; a refusal says why (over HTTP, or a token inside the inner
-     net the canvas shows: one level), and a view gone says that. It has its
+     inside it.`; a refusal says why (over HTTP), and a view gone says that.
+     Its drawing sits on `Palette::panel()`, the page a quarter darker,
+     under a status line on the bar's colour: the panel wore the bar's
+     colour throughout at first, which in the dark theme is the idle
+     transition's fill, and the first look on screen (2026-10-13) found
+     every box that could not fire gone into it.
+     Since slice 9 the token may be one of an inner net the canvas shows,
+     and the panel shows the net of it the inspector chose. It has its
      own `Pane`: its own index and layout (the defaults, no clusters, no
      ghosts) and its own fit; the cluster filter and the token filter apply
      to the canvas only. Firings inside animate there as on the canvas
@@ -549,18 +564,105 @@ the cabin meant losing it.
   shows it in place of `Enter: descend`. The panel's and the windows' status
   lines say where the view is, the outer note, `fired: N inner | M outer`
   and the inner version.
-- **Not in this phase.** Inner views of a net in process: the badge is
-  there, and the inspector says descending needs a remote source (a local
-  `NetRes` would read `Net::nested` directly). Nor do the local run modes
-  fire inner nets: they `select` and `launch` the outer net's transitions
-  (§5), never `Net::step_inside`, so a net in process moves inside only
-  when an outer body or the app steps an inner net; the badge follows
-  either way. Deeper than one level: a nested token inside an inner net
-  shows its badge, and `Enter`, the panel and a window on it say `descend
-  goes one level down for now`. A token's other inner nets: the first is
-  taken. Inner views over HTTP, until the server relays `nested_id`.
-  Panning and zooming a pane. Keys of inner tokens by path. Drawing token
-  colours, as before.
+- **Deeper than one level** (slice 9, 2026-10-12). A view may be opened on
+  a net a token of another view's net holds, at any depth:
+  `open_inner_net(within, place, token, net)` names the view whose net
+  holds the token (`None` for the loaded net). The views form a tree
+  (`inner_parent`): a child holds its parent open, since the parent's
+  mirror is where the child's token is followed, and closes with it when
+  the parent's net is gone, or by itself when its own token goes in the
+  parent's net (a `removed`; a token a firing of the parent's net took is
+  probed at that firing's landing, as at the top). A `nested` names the
+  innermost net and carries the full path whatever the depth (protocol
+  §12.4), so it is routed to the view of that net wherever it is in the
+  tree, and moves the badge of the token holding it in whichever mirror
+  knows that token. The canvas keeps a stack: `descend` opens a view on a
+  token of the net it shows, one level further down, and holds every level
+  it went through; `ascend` (`Backspace`, Up) goes one level back up, to a
+  mirror kept live, fetching nothing. While a level it asked for is not in
+  yet, it stays on the one above and refuses another descend (`descend
+  waits for the inner net`). The breadcrumb lists every level, `transit >
+  Depot/#17/cabin > Door/#3/luggage`, the path cut after its first segment
+  into place, token and net. A touch is put down to the firing of the net
+  just above (the loaded net's, or the parent view's, each remembered from
+  its `launched` to its landing). The panel, a window and the peek work on
+  a token of whatever net the canvas shows. Over HTTP every view is still
+  refused.
+- **A token's other nets** (slice 9). `descend_net`, `descend_net_blocker`
+  and `open_inner_net` take the net's number in the token's own order;
+  `Enter`, a double-click, Descend and Window take the first. The inspector
+  lists each net (name, count, template) with Descend, Window and Panel
+  buttons of its own, and Panel (or either of the others) chooses that net
+  for the side panel (`SidePanel::choose`, `chosen`), which shows it while
+  the token stays selected, the first by default; the peek is of the net
+  chosen. The tooltip names them, `holds cabin, luggage`, then one line
+  each. An `OpenInnerWindow` still names a token of the loaded net and its
+  first net, as built; the buttons ask for a token of the net the canvas
+  shows, and its net by number, through the window registry.
+- **Inner views of a net in process** (slice 9). `NetRes` has the same
+  views, with the same `InnerViewId`s and the same panes, kept in a
+  resource of the crate's own (`LocalViews`) and reached, with the remote
+  connection's, through one pair of system parameters (`InnerNets`,
+  `InnerNetsMut`) that every presentation asks. A view finds its net with
+  `Net::nested`, level by level, by the inner net's `NetId`, which stays the
+  same while its token moves and changes id: where the token was last seen
+  is tried first, and the nested places of the net above are searched when
+  it is not there. It keeps a mirror of that net, the remote mirror's own
+  type read whole from it (`Mirror::from_local`: topology, marking, keys,
+  the nets its tokens hold) whenever its state counter has moved, so that
+  it is drawn exactly as a remote inner net is, and can still be drawn
+  while a body holds its token and the net is out of reach. Its events come
+  from the outer log: the canvas's drain routes every `Event::Nested` to
+  the view of the net it names, unwrapped once per level, kept for the
+  frame, as a remote view's are; the panes of a net in process apply them
+  after the canvas's drain, since the net logs as it is driven. While the
+  canvas shows an inner net, its drain hands out that net's events and its
+  reader that net's mirror; the epoch is the inner net's `NetId` and
+  topology counter. A view whose net is not found while nothing is in
+  flight above it is gone (`inner net gone`), and a reset (a new `NetId`)
+  takes every view (`inner net gone: reset`). A change inside that is not
+  one of the inner net's own firings is a touch, as remotely. The peek
+  reads the net on the spot, so it is always current. The Panel, Descend
+  and Window buttons are there for a net in process that has a nested place.
+  Local tokens have no keys of the remote kind beyond `Net::keys`, and no
+  colour.
+- **Stepping inside, in process** (slice 9). The local run modes call
+  `Net::step_inside` when the net's own selector picks nothing (Repeat Step
+  and Step) or nothing is fireable out here (Activate), as the core's
+  drivers do (§5); an inner firing is one piece, inline, and its events are
+  lifted into the outer log, which the badge, the views and the panes
+  follow.
+- **Panning and zooming a pane** (slice 9). The side panel and each inner
+  window pan and zoom as the canvas does: the wheel (and over the panel the
+  pinch) zooms about the pointer, a left or middle drag pans, each through
+  the pane's own camera and its own `ViewCamera` (a `PaneView` on the
+  camera), with the canvas's limits, `ZOOM_RANGE` times the pane's fitting
+  scale either way; either turns the pane's fit off. Where the pointer is
+  decides which takes a wheel or a drag (`PaneAim`): the panel's drawing in
+  its viewport, an inner window when the pointer is in it, the canvas
+  otherwise, and the canvas's camera leaves alone what is aimed at a pane.
+  `F` fits the pane under the pointer, or the inner window that has the
+  focus, and the canvas otherwise. A click in the panel that moved less than
+  `CLICK_SLOP` is still a `PaneClick`.
+- **Not yet.** Inner views over HTTP, until the server relays `nested_id`.
+  Keys of inner tokens by path. The projection of a net a pane shows (the
+  token filter is the canvas's).
+
+### 3.7 Token colours
+
+As built 2026-10-12 (slice 9). A token entry's `color` (`"#rrggbb"`,
+protocol §5.3), a produced entry's fourth element and an `added`'s are kept
+by the mirror (§3.3), and so is a `mutated`'s should a runtime send one (the
+protocol's has none; the reading is lenient). `NetView::colour` reads it as
+a colour when it is six hex digits after `#`, and as nothing otherwise, so an
+unreadable colour is ignored; a net in process gives none. The mirror puts a
+`TokenColour` on the token's entity as it spawns it and again whenever it
+reads its label (`StaleLabel`), and takes it off when the colour goes.
+`RenderPlugin` fills such a token with its colour (one material per colour,
+shared, never repainted by the theme) and draws behind it a ring a little
+larger in the theme's token colour, so that a dark colour reads on the dark
+theme and a pale one on the light; a token without one keeps the theme's
+colour.
 
 ### 3.6 Keys and the token filter
 
@@ -670,19 +772,192 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   requests name the inner net shown by its nested id (§3.5). Over HTTP
   petritype-server has no route for either yet: the transport answers
   `unsupported`, which is logged, and the mirror's own values stand in.
-- **The projection, off.** `set_filter` would have the process stop sending
-  the hidden tokens' details. Not built (deferred, §10): one process may
-  serve several viewers through petritype-server, whose HTTP transport has
-  no `set_filter` route; and under a projection a token that stops matching
-  arrives as a `removed` that is no removal, and one that comes to match as
-  an `added`, so the mirror's counts would drift from the truth until the
-  next `get_state`, where the filter on the view side keeps them exact. The
-  wire shapes are read (`hidden`, `matching` on a place's marking and a
-  page), so a projection set by hand through `RemoteNet::request` is
-  followed as far as the counts allow. The next step is a switch on
-  `TokenFilter`, off by default and only over a pipe, that sends
-  `set_filter` and refetches the state after every `added` or `removed`
-  the filter could explain.
+- **The projection** (built 2026-10-12, slice 9; deferred on 2026-10-09,
+  §10). `TokenFilter::projected`, off by default, has the connection
+  project the net the canvas shows through the effective filter
+  (`RemoteNet::project`, called every frame by a mirror system, sending only
+  when what is wanted changes). On, or on a change of the filter, the viewer
+  sends `set_filter {filter}`, places by name and an inner net by its
+  nested id, then a whole `get_state`, whose answer lists only the matching
+  tokens with each place's true `count` and its `matching`: the mirror is
+  replaced and the view rebuilt, so a hidden token has no entity at all.
+  Off, or with nothing left to project through (the filter cleared, which
+  leaves the switch as it is), it sends `set_filter` without `filter`, then
+  a whole `get_state`, which brings the hidden tokens back. When the canvas
+  changes net, the old net's projection ends and the new one's begins; a
+  load or a reset ends it in the process (protocol §13.4), and the next
+  frame sets it again. It needs a pipe: `Transport::sets_filters` is false
+  for `HttpTransport`, and a net in process has no connection. The filter
+  stays the canvas's: a pane draws its net whole.
+- **Counts under the projection.** The mirror keeps them true. A `hidden
+  {kind, place}` moves the version by one and the place's `count` by its
+  kind, `added` up, `removed` down, `mutated` neither, as before; `matching`
+  is moved by the tokens the mirror itself learns or loses, all of which
+  match. An `added` or a `removed` that no firing in flight explains (its
+  token is not among the tokens a `launched` took) is a token crossing the
+  filter, the process saying `added` for one that came to match and
+  `removed` for one that stopped, although it did not move: its place's
+  count is now one off. A firing whose lists are shorter than its edges
+  (fewer `consumed` than its consuming input edges take, any count for a
+  `take_all`, fewer `produced` than its output edges, or a restoring
+  `failed` short likewise) took or placed hidden tokens the lists leave out.
+  Either leaves the counts in doubt, and the viewer reads them again with
+  `get_state {token_limit: 0}` (of the inner net by its nested id): one
+  read in the air per net, another after it if doubt came meanwhile, none
+  while a whole state is on its way. The answer reflects every line read
+  before it and none after (protocol §3), so on a pipe it is at the
+  mirror's version, and each place's `count` and `matching` are taken from
+  it; at another version it is asked again. `NetView::projected_matching`
+  gives the matching count, `HiddenTokens` counts a projected place's
+  hidden tokens as its count less its matching (there are no entities to
+  count), recounted whenever the version or the connection's revision moves,
+  and a place's label reads `matching / count`, exact rather than `1+`.
+- **What it shows.** The filter bar has a Project button beside clear,
+  always there: lit in the theme's active colour while projecting, dim when
+  it would do nothing, with a tooltip saying why (`projecting needs a remote
+  net: a net in process has no connection`, `projecting needs a direct
+  runner: the server has no set_filter`, `set a token filter to project the
+  net through it`); a dim one does nothing. The banner reads `5 tokens
+  hidden by filter, projected | clear`, the status line `filter: class in
+  {Mammal}, projected`, and the inspector's place panel `count: 1 of 2
+  match, projected` and `Tokens (1 hidden)`.
+
+### 3.8 Moves along the arrows
+
+As built (slice 10, 2026-10-13), for either source and every drawing:
+every token move follows the arrow the canvas draws for its edge, so that
+the two cannot disagree. Until then a token flew straight between its slot
+and the transition's centre while the arrow between them bowed, and a token
+on a back-edge cut across empty canvas.
+
+- **One geometry** (`src/route.rs`). `route::arrow` takes the two nodes'
+  positions, their outlines (a place's or a ghost's circle, a
+  transition's box) and whether the layout set the edge aside, and returns
+  the points the arrow runs through, from its start on one outline to its
+  tip on the other: two for a forward edge; for a back-edge
+  `CURVE_SEGMENTS` (20) samples of the quadratic through the bow's control
+  point (`Layout::bow`, `bow_side`), then the tip. The last segment is the
+  arrowhead's. The renderer draws every edge, the canvas's and the
+  panes', through those points, computed from the nodes' own translations
+  (`render::drawn_arrow`), which are their layout positions; the mirror
+  asks for the same edge from the layout (`route::edge_arrow`: through the
+  place's ghost beside the transition when it has one, curved when the
+  layout set the edge aside, exactly as `spawn_view` decides it). The
+  inputs are the same numbers, so the points are; a test checks every
+  edge of a drawn net, the back-edge and a ghost's among them, to the bit.
+- **The route.** A consumed token goes from where it is (its slot, or the
+  ghost it leaves from) to the arrow's start on its place's outline, along
+  the arrow to its tip on the transition's box, and on to the
+  transition's centre, where it is absorbed (`route::route_in`). A
+  produced token goes the other way: from the transition's centre to the
+  arrow's start on the box, along it, to its tip on the place's outline,
+  and into its slot (`route::route_out`). The slot is known only to the
+  layout pass, so the mirror leaves the route on the new entity
+  (`Inbound`) and `place_tokens` adds the slot. Through a ghost the token
+  goes to the ghost's centre and snaps into its slot from there, as
+  before. A restoring failure's tokens go back along their input arrow,
+  turned round. An edge the layout has no arrow for is crossed straight.
+- **`Tween` is a path**: `from`, up to 30 corners, `to`
+  (`Tween::MAX_POINTS`, 32 in all, held inline so that it stays `Copy`; a
+  longer path keeps evenly chosen points). `Tween::new(from, to, duration)`
+  is the two-point case and moves exactly as before; `Tween::along(points,
+  duration)` makes a path. **Even pacing**: the entity is at the point
+  `progress x length` along the path, so equal times cover equal lengths
+  whatever the segments, and the smoothstep ease is over the whole move,
+  not each segment. **Fixed time**: the duration is still
+  `Pace::tween_for(mode)` whatever the path's length, so a long curve is
+  covered faster than a short arrow.
+- **Retargeting.** A token on its route whose slot moves (another token left
+  the place) keeps its route and its time, and only the route's end moves;
+  a straight move is made again from where the token is, as before. A
+  token consumed mid-route goes from where it is to its new arrow's start.
+- **Panes.** The panes' tokens are moved by the same `Apply` and
+  `place_tokens`, with the pane's own layout, in the pane's coordinates
+  (their entities are children of the pane's root), and the pane renderer
+  draws from its nodes' local translations shifted by the pane's origin,
+  as a token's own position is. A test checks the side panel's tokens on
+  the arrows of its own drawing, not the canvas's.
+- **Defaults doubled**: 1400 ms a move under Repeat Step and while idle,
+  400 ms under Activate (`Pace::DEFAULT_STEP_TWEEN`,
+  `DEFAULT_ACTIVATE_TWEEN`).
+
+### 3.9 The speed control and the key tooltips
+
+As built (slice 10, 2026-10-13).
+
+- **Speed** is a button of the bar after Reset, next to the controls whose
+  pace it sets, and there in a read-only view too, since tokens still
+  travel. It opens and closes a panel dropped down under it
+  (`SpeedPanel::open`; an absolutely placed child of the button, above the
+  rest of the UI but the tooltip): `ms per move`, a `slower` button, a
+  slider, a `faster` button and the time, `1400 ms`. The slider is a track with a
+  thumb, hand-rolled on `Interaction` and `RelativeCursorPosition` like
+  the rest of the bar: a press on the track sets the time from the
+  pointer, and the track stays pressed through a drag, wherever the
+  pointer goes, until the button is released. No experimental widgets.
+  The panel holds the pointer as the bar does: no pan, zoom or click of
+  the canvas under it. It stays open until Speed is pressed again; Escape
+  keeps its meaning, clearing the selection, except while the time is
+  typed in (below).
+- **The time** is a step's move, from 5000 ms at the left end of the
+  track to 100 at the right, so that further right is faster. The track is
+  logarithmic (revised 2026-10-13, §10): equal distances are equal ratios,
+  so halving the time is the same slide wherever the thumb is, and the
+  middle is √(100 × 5000) ≈ 707 ms (`speed::slider_share`,
+  `slider_value`). The slider snaps to 10 ms; `slower` and `faster` step
+  100 ms from whatever the time is, clamped (`Pace::MIN_STEP_TWEEN`,
+  `MAX_STEP_TWEEN`, `STEP_TWEEN_NUDGE`).
+  `Pace::set_step_tween` sets it and Activate's move with it at the
+  defaults' ratio, 2 : 7. `Pace` is the one source: the thumb and the
+  number are read back from it every frame, so a change an app makes
+  shows in the control. A change applies to the moves started afterwards;
+  each `Tween` keeps the duration it was made with.
+- **Typing the time** (2026-10-13). The time is a box to type in
+  (`ControlButton::Millis`), hand-rolled on `Interaction` and Bevy's
+  `KeyboardInput` messages, read by their `logical_key`. A press on it
+  goes through `BarActions::press`, like any button's, and starts an edit
+  (`speed::SpeedDraft`): the box shows the digits with a caret, `1400|`,
+  its border in the theme's active colour. A digit typed is added (six at
+  most), `Backspace` takes the last one off, `Enter` sets the time through
+  `Pace::set_step_tween` (so clamped to 100–5000, and Activate's with it;
+  an empty draft leaves it alone), and `Escape` drops the edit. A press of
+  a mouse button anywhere but on the box sets the time as `Enter` does,
+  before the press does whatever it does there: a press on `faster` sets
+  the typed time and then goes 100 ms faster from it. Anything else typed
+  is ignored. The panel closed under an edit, which only an app can do (a
+  press on Speed is a press elsewhere), drops it. Not being edited, the
+  box shows what `Pace` holds, `1400 ms`, its border in the idle colour.
+- **The keys are off while typing.** While the box is edited the bar's
+  keyboard does nothing: `Backspace` does not go up, `Enter` does not
+  descend, `Escape` does not clear the selection, `-` and `+` do not nudge
+  and no letter acts, and `F` frames neither the canvas nor a pane. The
+  keyboard runs before the box reads what was typed, so that the `Enter`
+  or `Escape` that ends an edit is not the bar's too; the bar's buttons
+  and the slider run after the box, so that a press elsewhere sets the
+  typed time first.
+- **Keys.** `-` (`Minus`, `NumpadSubtract`) and `+` (`Equal`, `NumpadAdd`)
+  do what the buttons do, with the panel open or not (except while the
+  time is typed in): `-` is slower, 100 ms more per move, `+` faster, 100 ms
+  less.
+- **Keys bound once.** `controls::KEYS` binds each key to the button it
+  stands for, with the name the button's tooltip shows. The keyboard reads
+  it (Fit's `F` is read by the canvas's and the panes' cameras, through the
+  same table) and presses the button through `BarActions::press`, the
+  function a click goes through, so a key does exactly what its button
+  does and a tooltip cannot name a key that is not bound. A test presses
+  every key and its button and compares what changed.
+- **Key tooltips.** With the pointer resting on a button that has a key
+  for 400 ms (`KEY_TIP_DELAY`), the tooltip box names the key on its
+  first line: Step `Right`, Repeat Step `Space`, Reset `R`, Light/Dark
+  `T`, Fit `F`, Inspector `I`, Filter `K`, Descend `Enter`, Panel `P`, Up
+  `Backspace`, and in the panel `slower` and `faster`, each with what it
+  does (`-`, `100 ms more per move`); Speed names both, `- / +`. A dim Reset says
+  why under its key. The time, which has no key, says after the same rest
+  how to type in it: `type ms per move: Enter sets it, Escape cancels`.
+  Moving off the button hides the tooltip at once.
+  Activate and Window have no key and show nothing; the dim Project shows
+  its reason at once, as before; a node's tooltip on the canvas comes at
+  once, as before.
 
 ## 4. Applying the protocol
 
@@ -783,11 +1058,30 @@ counterparts only when `RemoteNet` does.
 
 | control | local (today) | remote |
 |---|---|---|
-| Step | `select`, `launch`, body on a thread, `distribute` | one `step` request; animate from what it causes |
+| Step | `select`, `launch`, body on a thread, `distribute`; when the selector picks nothing, `Net::step_inside` | one `step` request; animate from what it causes |
 | Repeat Step | as Step, waiting for each animation | `step`, wait for its response and the animation, then the next `step` |
-| Activate | launch everything fireable every frame | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
+| Activate | launch everything fireable every frame; when nothing is, one `Net::step_inside` a frame | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
 | Reset | rebuild from `NetFactory` | one `reset` request; `reloaded` then `get_state` rebuild the view (§4.2) |
 | Executor, Generation | as today | not used: bodies run in the net process; `generation` comes from the protocol |
+
+How long a step's animation plays, which Repeat Step waits for, is the
+speed control's to set, for either source (§3.9): every token move takes
+`Pace`'s time, whatever its length.
+
+**Inner nets, in process** (slice 9, 2026-10-12). A net whose tokens hold
+nets moves inside too, as the core's drivers move it: when the net's own
+selector picks nothing, Step and Repeat Step call `Net::step_inside`, one
+firing in the first inner net that has one (nested places in order, passive
+ones skipped, tokens oldest first), inline and in one piece, its events
+lifted into the outer log; Repeat Step then rests a step's tween before the
+next, since a firing inside may have nothing on the canvas to wait for, and
+goes idle only when nothing fires inside either. Activate, when nothing is
+fireable out here, steps inside once a frame, and goes idle when nothing is
+in flight and nothing fires inside. A remote net already moved inside: the
+runners' `step` and running net do this in the process (protocol §12.3).
+Until slice 9 the local modes never called `step_inside`, and a net in
+process moved inside only when an outer body or the app stepped an inner
+net.
 
 **Step and Repeat Step.** `StepPhase` gains a variant, `Requested`: a
 `step` has been sent and the net process has not yet said which transition
@@ -869,7 +1163,8 @@ line shows `mode: read-only`.
   (TakeWhere class in {Bird})`). Same for both. While the token filter is
   active the count says how many are hidden (`count: 2 (1 hidden by the
   token filter)`), and the tokens listed are the matching ones under
-  `Tokens (1 hidden)` (§3.6).
+  `Tokens (1 hidden)` (§3.6). Under a projection the count is the
+  process's, `count: 1 of 2 match, projected`.
 - **Transition.** State, enabled, in flight, times fired (`FiringStats`,
   built from `PetritypeEvent`, which both sources emit), last failure,
   inputs (a keyed one with its filter, `Forest (TakeWhere class in
@@ -879,7 +1174,9 @@ line shows `mode: read-only`.
   and value rows, which the viewer shows and never depends on (protocol
   §5.1).
 - **Token.** Place, its keys (`species: Robin`, one row each, in
-  declaration order, above the label) and label for both. A token the
+  declaration order, above the label), its colour (`colour: #d94f4f`; for a
+  net in process, inner nets included, `colour: the theme's, a net in
+  process gives none`, slice 9) and label for both. A token the
   token filter hides is never shown: the selection refuses it, and the
   panel says `This token is hidden by the token filter.` in the frame
   before it does. Then: locally, the JSON through
@@ -897,19 +1194,30 @@ line shows `mode: read-only`.
   gone: reset`, `descend needs a direct runner`), then for a moment the
   outer firing that touched the inner net (`outer: Board Depot`), counts
   its firings `fired: 0 inner | 1 outer`, and says `Backspace: up` before
-  `F: fit`. While the token filter is active the line says
-  `filter: class in {Mammal}` before those last hints, and the banner
-  stands just before it (§3.6).
+  `F: fit`. Since slice 9 the breadcrumb lists every level, `transit >
+  Depot/#17/cabin > Door/#3/luggage`, and a net in process's starts at its
+  first level, `Desk/#0/`. While the token filter is active the line says
+  `filter: class in {Mammal}` before those last hints, with `, projected`
+  while the connection projects the net, and the banner stands just before
+  it (§3.6).
 - **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
   outer net, `address:` its path, `nested id:`, `template:` and
-  `Backspace: up`. A nested place says `holds nets: yes` (and that an
-  outer body steps them, if passive). A token that holds nets lists them
-  under `Inner nets`, `cabin: 3 tokens, template Cabin`, then `Enter:
-  descend`, or why not: a net in process says descending needs a remote
-  source, an inner net that it goes one level down for now, HTTP that it
-  needs a direct runner.
-- **Peek** (§3.5). Under that, for a remote token the canvas could descend
-  into, what the peek into its first net found, under `Inside cabin`: one
+  `Backspace: up`; a net in process's, `source: in process` and `inside:`
+  its levels. A nested place says `holds nets: yes` (and that an outer body
+  steps them, if passive). A token that holds nets lists them under `Inner
+  nets`, one row each, `cabin: 3 tokens, template Cabin` (`(the panel's)`
+  after the one the side panel shows, when there are several), each row
+  with Descend, Window and Panel buttons of its own (slice 9: Descend shows
+  that net on the canvas, Window opens it in a window, Panel unfolds the
+  side panel on it; each chooses it for the panel; Descend and Window dim
+  when they would do nothing), then `Enter: descend`, or why not: HTTP that
+  it needs a direct runner, a token of the panel's net that it is
+  descended into from the canvas. A token of an inner net the canvas shows
+  is a token like any other, at any depth.
+- **Peek** (§3.5). Under that, for a token the canvas could descend
+  into, what the peek into the net the side panel shows for it (its first
+  by default) found, under `Inside cabin`; a net in process is read on the
+  spot: one
   row per place with its count (`Door: 3`, `Seats: 0`, ..., every place,
   in topology order), then `fireable: Sit, Stand` or `fireable: none`;
   `peeking inside...` until the answer comes, and `inner net gone` if it
@@ -925,10 +1233,15 @@ line shows `mode: read-only`.
   does not apply there. The next click on the canvas gives the inspector
   back to the canvas's selection.
 - **Tooltip.** Names, counts and states come from `NetReader`; a token that
-  holds nets adds `holds cabin (3 tokens)`, one line per net, or for its
-  first net while a current peek knows them the counts of the places with
-  tokens, `holds cabin: Door 3 | Doors Open 1` (`|` for the brief's `·`,
-  which the bundled font lacks). A place reads
+  holds nets adds `holds cabin (3 tokens)`, or while a current peek knows
+  them the counts of the places with tokens, `holds cabin: Door 3 | Doors
+  Open 1` (`|` for the brief's `·`, which the bundled font lacks); one that
+  holds several names them, `holds cabin, luggage`, then a line each,
+  `cabin: Door 3` or `luggage (2 tokens)`. Over the filter bar's dim
+  Project button it says why the projection would do nothing. Over a
+  button of the bar that answers to a key, once the pointer has rested on
+  it for 400 ms, it names the key, and for a dim Reset why it is dim on
+  the lines after (§3.9). A place reads
   `matching / count` and `n hidden by the token filter` while the filter is
   active; a hidden token is never under the pointer.
 - **Overview.** While the token filter is active, `token filter: class in
@@ -965,19 +1278,21 @@ carries each of them; the last two rows are what it does not.
 | failed firing (red flash, tokens travelling back) | `failed {restored, consumed}` |
 | token identity across frames | stable token ids within a generation |
 | token labels | `label` on `marking`, `fired`, `distributed`, `added`, `mutated` |
-| token colour | `color?`: kept in the mirror, not drawn yet (nothing local has one) |
+| token colour (its fill, ringed in the theme's token colour, §3.7) | `color?` on token entries, the fourth element of `produced`, `added` (and a `mutated`'s, read if sent); nothing local has one |
 | a token's badge: the tokens its nets hold | `nets[].count` on token entries (`get_state`, `get_place_tokens`, `get_token`), kept from `nested` (§3.5) |
 | a place whose tokens hold nets (inspector) | `topology.places[].nested`, `passive` |
 | the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
 | what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
 | several inner nets followed at once (canvas, side panel, windows), each by its own version | one `get_state {nested_id}` per inner view; `nested` routed by `nested_id`, the inner `marking_version` per net |
+| inner nets at any depth, and the breadcrumb of every level | `get_state {nested_id}` of a net a token of an inner net holds; one `nested` wrapper whatever the depth, with the innermost `nested_id` and the full `path` |
+| a token's other nets (inspector rows, the panel's choice, the tooltip) | every entry of `nets` on a token entry |
 | an inner net gone, and the views on it closing | `unknown_net` answering a read of it; an outer `reloaded`; an outer `removed` of its token; `get_state {nested_id, token_limit: 0}` after a firing took its token |
 | a peek: an inner net's counts and fireable transitions | `get_state {nested_id, token_limit: 0}`: `marking.places[].count`, `transitions[].fireable`; asked again when a `nested` moves its version |
 | the outer firing that touched an inner net, and where | an inner `added`, `removed`, `mutated` or `param_changed` between an outer `launched` and its landing, or before an outer `fired` in one piece; the inner place it names |
 | a token's keys (inspector), the token filter, the filter bar's keys and values | `topology.places[].key_names`, `keys` on token entries, `added`, `mutated` and the fifth element of `produced` (§3.6) |
 | a key's values over the whole net, when the mirror knows only some tokens | `distinct {key}` (§3.6) |
 | a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
-| a hidden token's arrival or departure under a projection | `hidden {kind, place}`; the projection itself (`set_filter`) is not used (§3.6) |
+| a projection: only the matching tokens told of, and every count true | `set_filter {filter}` and `set_filter` without one, each followed by `get_state`; `matching` on a place's marking and a page; `hidden {kind, place}`; `get_state {token_limit: 0}` when an `added`, a `removed` or a firing's lists leave the counts in doubt (§3.6) |
 | tie-break, resettable, executor (overview) | local only |
 | the chosen transition before its body runs | local and Rust only (§5) |
 
@@ -1131,7 +1446,7 @@ Slices, each with tests, each approved before it starts:
    wire, the panel, the bar, the banner and its click, `K`, and the hidden
    token's visibility, and a process test against the Rust runner's
    `wildlife` (the spec's done-when), which skips when the example binary
-   predates the keys. Settled on the way: hidden tokens keep their entities;
+   predates the keys or the net's second edition. Settled on the way: hidden tokens keep their entities;
    tabs mode drops the key's clause; the projection deferred; `|` for the
    banner's `·`.
 
@@ -1175,7 +1490,93 @@ Slices, each with tests, each approved before it starts:
    runner's example binary reports a step that way; `param_changed` counts
    as a touch; `P` for the panel.
 
+9. **Six follow-ups**, 2026-10-12. The projection (§3.6:
+   `TokenFilter::projected`, `TokenFilter::projection`, `RemoteNet::project`,
+   `is_projected`, `can_project`, `Transport::sets_filters`,
+   `NetView::projected_matching`, the counting rules and the count read, the
+   Project button and its tooltip, `projected` on the banner, the status
+   line and the inspector). Inner views of a net in process (§3.5: the
+   crate's `LocalViews` and the `InnerNets` parameters every presentation
+   reads through, `Mirror::from_local`, the outer log's `Nested` events
+   routed to the views, `Net::step_inside` in the local run modes, §5).
+   Deeper than one level (`open_inner_net`, `inner_parent`,
+   `inner_net_blocker`, the canvas's stack, `ascend` one level, the tree of
+   views, routing and touches at any depth, the breadcrumb of every level).
+   A token's other nets (`descend_net`, `descend_net_blocker`,
+   `SidePanel::choose` and `chosen`, the inspector's rows and buttons, the
+   tooltip). Panning and zooming the panes (`PaneAim`, `PaneView`, the wheel,
+   the pinch, drags and `F` routed by the pointer). Token colours (§3.7:
+   `NetView::colour`, `TokenColour`, a `mutated`'s colour read). Headless
+   tests in `tests/keys.rs` (the `set_filter` traffic on toggle, change, off
+   and clear; `hidden`, a crossing and a short firing under the projection,
+   with the count reads; the projection on the Rust runner's own lines over
+   `wildlife`, in process), `tests/nested.rs` (a net in process: the panel,
+   a window, Repeat Step moving the net inside, a descent by double-click,
+   two levels down with the panel a level below the canvas; two levels
+   over the scripted runner with the breadcrumb, routing and the badge a
+   level up, ascending a level at a time; a child view closing with its
+   parent and with its own token; a token's second net chosen for the panel
+   and descended into), `tests/remote.rs` (colours from a state, a produced
+   entry, an `added`, a `mutated`, an unreadable one; none in process),
+   `tests/remote_http.rs` (the projection refused over HTTP), in-crate tests
+   (colour parsing and the drawn fill and ring, the pointer's choice of
+   camera and the pane zoom and pan arithmetic, the Project button's lit
+   rule and its reasons, the inspector's rows for several nets and for a
+   projected place, the tooltip's lines, the local views following a token
+   that moves, waiting while a body holds it, going on a removal and on a
+   reset), and two process tests against the Rust runner (the projection
+   over `wildlife` through a migration of the hidden robin; a second level
+   of `transit`, which says that no cabin token holds a net and leaves the
+   depth to the headless tests). Settled on the way: every change of the
+   projection reads the whole state again (below); a firing's short lists
+   doubt the counts as a crossing does; `OpenInnerWindow` keeps naming a
+   token of the loaded net; the canvas is built again before the drain and
+   at the end of a frame, so that a descend asked mid-frame is drawn in the
+   same frame; Repeat Step rests a tween after a firing inside.
+
+10. **Tokens on the edges, a speed control, key tooltips** (§3.8, §3.9),
+   2026-10-13. `src/route.rs` (`arrow`, `edge_arrow`, `route_in`,
+   `route_out`; `boundary`, `Shape` and `CURVE_SEGMENTS` moved there from
+   the renderer), `render::drawn_arrow`, the mirror's `Inbound`; `Tween`
+   as a path (`Tween::along`, `corners`, `points`, `is_straight`, `length`,
+   `MAX_POINTS`); `Pace`'s doubled defaults and `Pace::set_step_tween`,
+   with `DEFAULT_STEP_TWEEN`, `DEFAULT_ACTIVATE_TWEEN`, `MIN_STEP_TWEEN`,
+   `MAX_STEP_TWEEN` and `STEP_TWEEN_NUDGE`; the Speed button and its panel
+   (`src/speed.rs`, `SpeedPanel`), `slower` and `faster`, the key table
+   (`controls::KEYS`), one press path for a button and its key
+   (`BarActions`), and the key tooltips (`KEY_TIP_DELAY`, `button_tip`).
+   Headless tests in `route.rs` (a forward edge straight between the two
+   outlines; a back-edge's midpoint off its chord by the bow; a consumed
+   token's route from its slot through the arrow's start and tip to the
+   centre, a produced one's the reverse; a ghost's leg; an edge the layout
+   lacks; the renderer's points for every edge of a drawn net equal to the
+   mover's; a firing's tokens moving through them, the curve whole),
+   `view.rs` (even pacing and the ease over the whole move, two points as
+   before, a move's time whatever its length, a path over capacity),
+   `run.rs` (the ratio kept, the clamps), `speed.rs` (the track's
+   arithmetic), `controls.rs` (Speed opening its panel; `slower` and `faster`, their
+   buttons and keys, by 100 ms within the bounds, read-only too, with a
+   move under way keeping its time; the track by a click and a drag; the
+   number and the thumb following `Pace`, a change from code included; the
+   key tooltips' 400 ms, the dim Reset's reason under its key, Activate's
+   nothing, moving off; every key named, and doing what its button does),
+   `tests/mirror.rs` (a short straight move and a long curved one taking
+   the same time; a change of pace applying to the moves after it) and
+   `tests/nested.rs` (the side panel's tokens on the arrows of its own
+   drawing). Settled on the way: the geometry in a module of its own; the
+   renderer reading its nodes' local translations; `Tween` kept `Copy`; a
+   route kept when its slot moves; Speed after Reset; right is faster; the
+   slider rounding to 100 ms; one press path; Speed's tooltip naming both
+   keys; the dim Reset's reason waiting with its key (below).
+
 ## 10. Decisions of this pass
+
+- **The bar's text is 13 px and never wraps** (2026-10-13). On a laptop
+  window at 15 px `Repeat Step` broke into two lines and bulged out of the
+  bar, and the status line wrapped after it. Labels and the status line
+  are one line each (`LineBreak::NoWrap`), the buttons' padding
+  is a touch smaller, and the bar clips what still does not fit rather
+  than letting it spill (`BAR_FONT_SIZE`).
 
 - **Own wire types, not `petritype_runner::protocol`.** The runner's types
   are the server's and strict where a client must be lenient: they would
@@ -1368,17 +1769,166 @@ Slices, each with tests, each approved before it starts:
   answer two ways.
 - **The projection is deferred** (2026-10-09, §3.6): off by default as the
   brief asked, and not built, since it needs a refetch rule to keep counts
-  true and is pipe-only.
+  true and is pipe-only. Built on 2026-10-12 with that rule (below).
 - **`PlaceSummary` gained `key_names`, `ControlButton` two buttons, the bar
   a fourth always-there button (Filter)** (2026-10-09): `PlaceSummary` is
   `#[non_exhaustive]`, so the field is additive; the bar's tests count one
   more button. `TokenView` is unchanged: whether a token is hidden is a
   component of its own, `FilteredOut`, as `TokenOverflow` is.
-- **Not in these slices:** drawing token colours; enable and disable from
-  the inspector; `inject`; position hints (the layout stays ours, protocol
-  §5.1); the richer local token view (`local()` is where it would go);
-  inner views of a net in process (they would read `Net::nested`
-  directly), deeper than one level, of a token's other inner nets, or over
-  HTTP (§3.5); panning and zooming a pane; the projection (`set_filter`,
-  §3.6); keys of inner tokens by path (`NETS_AS_TOKENS.md` R8); a search
-  over labels (keys are the searchable surface, spec R7).
+- **A crossing is followed by a count read** (2026-10-12, §3.6). Under a
+  projection the process tells of a token coming to match as `added` and of
+  one ceasing to as `removed`, although it did not move, and leaves the
+  hidden tokens a firing takes or places out of its lists; nothing on the
+  wire tells those from a token arriving or leaving, or says how many a
+  list left out. Rather than guess, an `added` or `removed` no firing in
+  flight explains, or a firing whose lists are shorter than its edges, puts
+  the counts in doubt, and one `get_state {token_limit: 0}` settles them:
+  cheap (no tokens listed), exact on a pipe (it reflects every line before
+  it and none after), one in the air per net. The alternative, keeping the
+  previous filter's view of every token to tell a crossing from a move, is
+  what the process's projection already keeps; and the counts between the
+  doubt and the answer are off by the crossing, for a frame or two.
+- **Every change of the projection reads the whole state** (2026-10-12):
+  the process announces nothing on `set_filter`, and a widened filter shows
+  tokens the mirror never saw, so turning it on, changing it and turning it
+  off each send `set_filter` then `get_state`, and the view is rebuilt from
+  the answer, as after a gap (§4.2). A narrowed filter could be applied
+  locally; one rule for every change is simpler, and a change is a click.
+- **`TokenFilter` gained a public field, `projected`** (2026-10-12), as
+  `TokenView` gained `inner_count`: reading and setting it is additive, and
+  code that builds a `TokenFilter` by hand adds `projected: false` (this
+  crate's own tests did once). `clear` keeps the switch: it says how the
+  filter is to be applied, not what it is.
+- **The pointer picks the camera** (2026-10-12): a wheel, a pinch or a drag
+  goes to the drawing under the pointer, the side panel's when it is in the
+  panel's viewport, an inner window's when it is in that window, the
+  canvas's otherwise, and `F` to the pane under the pointer or to the inner
+  window that has the focus. A mode (a focused pane that takes every wheel)
+  would need a way to tell which pane is focused that the canvas does not
+  have, and the panel shares the canvas's window; the pointer is where the
+  user is looking. Each pane keeps its own fit, limits and auto-fit, as the
+  canvas does, so a pane fits by itself until the user pans or zooms it.
+- **A coloured token keeps the theme's outline** (2026-10-12, §3.7): a
+  runtime chooses a colour without knowing the theme, and a dark red token
+  on the dark theme's place fill, or a pale yellow one on the light theme's,
+  would vanish. The ring in the theme's token colour, which is chosen to
+  read on the theme's place fill, keeps every token visible whatever its
+  colour, and a token without a colour looks as before.
+- **Inner views of a net in process are mirrors** (2026-10-12, §3.5): the
+  remote mirror's own type read whole from the inner net whenever its state
+  counter moves, rather than a view reading the inner `Net` each frame. A
+  body that holds a token holds its nets out of reach, for as long as its
+  firing is in flight, and a canvas or a pane descended into one would
+  otherwise have nothing to draw; the mirror stands meanwhile, and every
+  presentation draws a local inner net exactly as it draws a remote one.
+  The cost is one read of an inner net per change of it, for the views open
+  only.
+- **`OpenInnerWindow` keeps naming a token of the loaded net** (2026-10-12):
+  it is public and its meaning was "the loaded net"; the Window buttons,
+  which act on the token selected on whatever net the canvas shows, ask the
+  window registry directly, with the net's number.
+- **The views form a tree, a child holding its parent** (2026-10-12, §3.5):
+  the parent's mirror is where a child's token is seen to leave, so the
+  parent stays open while a child is; a child's net goes with its parent's.
+  The canvas holds every level it went through, so that `Backspace` goes up
+  one level at a time to a mirror kept live.
+- **A move takes a fixed time, whatever its length** (Oleg, 2026-10-13),
+  as before the paths, not a constant speed. Repeat Step waits for each
+  move, so a fixed time keeps every step's rhythm the same whichever edge
+  it takes, and one number says how long a step plays; at a constant speed
+  a long back-edge would crawl and a short arrow blink.
+- **The speed control shows milliseconds per move as a number, with a
+  slider, `-` and `+` buttons, and keys that do the same** (Oleg,
+  2026-10-13). The number says exactly what is set, the slider gets there
+  in one gesture, and `-`, `+` and their keys adjust it while watching
+  without reaching for the panel.
+- **One factor** (Oleg, 2026-10-13): Activate's quick moves scale with a
+  step's, at the defaults' ratio, 2 : 7. One control with one meaning;
+  Activate stays the quicker by the same proportion.
+- **No settings file** (Oleg, 2026-10-13): the time lasts for the session.
+  A library viewer writes no files of its own; an app that wants another
+  default sets `Pace` (or calls `set_step_tween`) at start-up, and the
+  control shows it.
+- **Key tooltips after a 400 ms rest** (Oleg, 2026-10-13): one at once over
+  every button would flicker as the pointer crosses the bar; a rest is a
+  question. A node's tooltip on the canvas stays immediate: there the
+  hover is the question.
+- **The edge geometry is one function in a module of its own**
+  (2026-10-13), `route.rs`, rather than `layout.rs`: the layout places
+  nodes, and the arrow between two of them is drawing geometry (outlines,
+  a curve's samples, the arrowhead's segment) that the renderer and the
+  mirror share. The renderer reads the nodes' local translations rather
+  than their global ones: they are the layout's positions to the bit, a
+  pane's included, which is what the mirror computes from, and the pane's
+  origin is added afterwards exactly as it is to a token's position.
+- **`Tween` stays `Copy`** (2026-10-13): its corners are held inline, up to
+  `Tween::MAX_POINTS` (32) points, rather than in a `Vec`, so that code
+  that copies a `Tween` (this crate's tests do) still compiles; a route
+  along a back-edge needs 23. `Tween::new` and `delayed` stand, and its
+  public fields keep their meaning (`from` and `to` are the path's ends).
+  The new fields are private, so a struct literal no longer builds one; it
+  could not have without naming them anyway.
+- **A route keeps its course when its slot moves** (2026-10-13): only its
+  end moves, with its time, rather than a fresh straight move from where
+  the token is, which would leave the arrow mid-flight under Activate; a
+  straight move within a place is made again as before.
+- **Speed sits after Reset** (2026-10-13), not after Filter: next to the
+  controls whose pace it sets. It stays in a read-only view, where tokens
+  still travel; the bar's tests count one more button.
+- **Right is faster, and the buttons read `slower` and `faster`**
+  (2026-10-13). As first built the slider ran from 100 ms at the left to
+  5000 at the right, so pushing a control called Speed to the right made
+  the moves slower, and its `-` and `+` buttons could be read either way;
+  Oleg found it backwards on the first look. Now the track runs the other
+  way, the buttons say what they do, and the `-` and `+` keys follow the
+  words, slower and faster, with the number still ms per move. (The
+  brief's `−` would not have drawn anyway: the bundled font has no glyph
+  past ASCII, as with `›` and `·` above.)
+- **The slider rounds to 100 ms** (2026-10-13), the step of `slower` and `faster`, so
+  that they go on from a round number; a track 160 pixels wide has about
+  three pixels a step. (Replaced the same day: on the logarithmic track
+  the slider snaps to 10 ms, below.)
+- **One press path** (2026-10-13): a key and its button both go through
+  `BarActions::press`, which replaced two copies of every action, so a key
+  cannot drift from its button and the key table is the one place a key
+  is bound.
+- **Speed's tooltip names `-` and `+`** (2026-10-13): the keys work with the
+  panel closed, and Speed is where a user looks for them. The brief named
+  no key for Speed; it has none of its own.
+- **A dim Reset's reason waits with its key** (2026-10-13): one tooltip per
+  button, after the rest, its key first. Until now the reason showed at
+  once. The dim Project, which has no key, still says why at once.
+- **A logarithmic track** (Oleg, 2026-10-13, on trying the control on
+  screen). On a linear track the fast settings sat crammed at one end:
+  100 to 700 ms was an eighth of it, 2500 to 5000 half. What a viewer
+  feels is the speed, the inverse of the time, so equal distances are now
+  equal ratios: halving the time is the same slide anywhere, and 707 ms,
+  √(100 × 5000), is the middle. The ends stay 5000 ms at the left and 100
+  at the right, and `Pace` stays the one source; only the arithmetic
+  between a share of the track and a time changed.
+- **The slider snaps to 10 ms; the buttons keep 100** (Oleg, 2026-10-13).
+  On the logarithmic track a 100 ms step is a fifth of it at the fast end
+  (100 to 200 ms), so snapping to 100 would leave the fast settings out of
+  reach again; at 10 ms every stretch of the track sets a time of its own
+  (at the slow end, where a pixel is about 120 ms, the box and the buttons
+  reach the times between). `slower`, `faster`, `-` and `+` keep their 100
+  ms, a step a user can count, from whatever the time is (1325 goes to
+  1425), so they no longer always land on a round number.
+- **The number is a box to type in** (Oleg, 2026-10-13): a time known in
+  advance is typed rather than slid to. It behaves as a text field does:
+  a press starts the edit from the digits shown (a press and `Enter`
+  change nothing), `Enter` and a press elsewhere set, `Escape` cancels.
+  Hand-rolled on `Interaction` and `KeyboardInput` like the rest of the
+  bar, with no experimental widget; its press goes through
+  `BarActions::press`, and its tooltip through `button_tip` and the same
+  400 ms rest. While it is edited the bar's keys are off, `F` included:
+  every key it does not take as a digit (`Backspace`, `Enter`, `Escape`,
+  `-`, `+`, the letters) would otherwise be a command too. It takes six
+  digits at most, more than any time needs, so that it cannot grow
+  without end; whatever is typed is clamped by `Pace::set_step_tween`.
+- **Not in these slices:** enable and disable from the inspector;
+  `inject`; position hints (the layout stays ours, protocol §5.1); the
+  richer local token view (`local()` is where it would go); inner views
+  over HTTP (§3.5); the projection of a net a pane shows; keys of inner
+  tokens by path (`NETS_AS_TOKENS.md` R8); a search over labels (keys are
+  the searchable surface, spec R7).

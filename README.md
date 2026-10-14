@@ -7,8 +7,8 @@ A `Net` goes in as a resource and comes out as entities: one per place,
 transition, edge and token, laid out in ranks the way Graphviz `dot` would.
 The app launches firings when you ask it to, runs their bodies off the main
 thread, mirrors the net's event log onto those entities, and animates tokens
-travelling from place to transition to place. A frame costs O(changes), never
-O(state).
+travelling along the drawn edges from place to transition to place. A frame
+costs O(changes), never O(state).
 
 ```rust
 use bevy::prelude::*;
@@ -42,27 +42,34 @@ under the Python or the Rust runner ([Try it](#try-it)).
 | **Step** button, or `Right` | One animated step, while idle. Ignored while a step is under way. |
 | **Repeat Step** button, or `Space` | Toggle Repeat Step mode. |
 | **Activate** button | Toggle Activate mode. |
-| **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out, with a tooltip saying why, unless the net is resettable and a factory is present. For a remote net, sends `reset` to its process, and is on whenever the connection is live. |
+| **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out unless the net is resettable and a factory is present, its tooltip then saying why under its key. For a remote net, sends `reset` to its process, and is on whenever the connection is live. |
+| **Speed** button | Drop down the speed control under it, or fold it away: `ms per move`, a **slower** button, a slider (click or drag along it; further right is faster), a **faster** button, and the time, `1400 ms` by default. From 100 to 5000 ms. The slider is logarithmic, so that halving the time is the same slide anywhere along it (707 ms in the middle), in steps of 10 ms. Click the time to type it: it shows the digits with a caret (`1400\|`), digits and `Backspace` edit them, `Enter` or a click anywhere else sets the time, `Escape` cancels; while you type, the bar's keys are off. Activate's moves follow at 2 to 7 of it (400 ms by default). A change applies to the moves started afterwards: one under way keeps its time. Lasts for the session. Lit while open. Works in a read-only view. |
+| **slower** button, or `-` | 100 ms more per move. The key works whether the speed control is open or not, read-only too. |
+| **faster** button, or `+` (`=`) | 100 ms less per move. |
 | **Light** / **Dark** button, or `T` | Switch the theme (dark by default). |
-| **Fit** button, or `F` | Frame the whole net again, and keep it framed until the next pan or zoom. Lit while the camera follows the net. |
+| **Fit** button, or `F` | Frame the whole net again, and keep it framed until the next pan or zoom. Lit while the camera follows the net. With the pointer over the side panel, or in an inner window that has the focus, `F` frames that pane instead. |
 | **Inspector** button, or `I` | Show or hide the inspector panel. |
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
-| **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides. One click clears it. |
+| **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides (`, projected` while the net is projected through it). One click clears it. |
+| **Project** button, in the filter bar | Remote nets on a pipe only: project the net shown through the token filter on the connection, so that the process stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over HTTP, or while no filter is set ([below](#keys-and-the-token-filter)). |
 | Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. In the side panel, select within the inner net it shows. |
-| Double-click | On a token that holds nets (remote nets only): descend into it, as `Enter` does. |
+| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. |
 | `Escape` | Clear the selection. |
-| **Descend** button, or `Enter` | Remote nets only: with a token that holds nets selected, show the first of its nets on the canvas in place of the whole net. Always there for a remote net: dim, and lit in the theme's active colour while such a token is hovered or selected. Works in a read-only view. |
-| **Window** button | Remote nets only: open the selected token's inner net in a window of its own, titled with its path and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
-| **Panel** button, or `P` | Remote nets only: unfold or fold the side panel, which shows the inner net of the selected token beside the canvas and follows the selection. Folded at first. |
-| **Up** button, or `Backspace` | Back up to the whole net after a descend. The button is there only while descended. Works in a read-only view. |
-| Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. |
-| Left or middle drag | Pan. A press and release that moves less than 4 pixels is a click. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
+| **Descend** button, or `Enter` | With a token that holds nets selected, show the first of its nets on the canvas in place of the net shown: one level further down, at whatever level the canvas is. There for a remote net, and for a net in process with a nested place: dim, and lit in the theme's active colour while such a token is hovered or selected. Works in a read-only view. |
+| **Window** button | Open the selected token's first inner net in a window of its own, titled with its path and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
+| **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default) and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. |
+| **Up** button, or `Backspace` | One level back up after a descend. The button is there only while descended. Works in a read-only view. |
+| Inspector's **Descend**, **Window**, **Panel** | Under each net a selected token holds: show that net on the canvas, in a window, or in the side panel. Each chooses it for the panel. |
+| Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
+| Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
+| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
+| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
 many transitions are `in flight`, the token filter if one is active
-(`filter: class in {Mammal}`), and that `F` fits the view. While an inner
-net is shown it starts with where it is, `transit > Depot/#17/cabin`,
+(`filter: class in {Mammal}`, and `, projected` while the net is projected
+through it), and that `F` fits the view. While an inner net is shown it
+starts with where it is, every level of it, `transit > Depot/#17/cabin`,
 names for a moment the outer firing that just touched it (`outer: Board
 Depot`), and counts `fired: 3 inner | 5 outer`: the inner net's own
 firings, and the outer ones that touched it since it was opened.
@@ -83,9 +90,10 @@ transitions that read or take from it and fill it. For a transition: its
 state, current priority, whether it is enabled, in flight and detachable,
 how many times it has fired, its last failure, its inputs, outputs and
 parameters. For a token: its place, its keys, its full label, and, with this
-crate's `serde` feature, its JSON if the place is serializable; for a remote
-token that holds nets, its nets and a peek inside the first (`Inside
-cabin`: each place with its count, then the fireable transitions). The selected
+crate's `serde` feature, its JSON if the place is serializable; for a token
+that holds nets, its nets, each with Descend, Window and Panel buttons, and
+a peek inside the one the side panel shows (`Inside cabin`: each place with
+its count, then the fireable transitions). The selected
 node gets a ring in the theme's selection colour. While a token filter is
 active, a place lists only its matching tokens and says how many are
 hidden, and a hidden token cannot be selected.
@@ -112,6 +120,15 @@ reaches them as a `CanvasClick` message.
 
 Both go back to idle by themselves when nothing is fireable and nothing is in
 flight. Bodies already running when you stop a mode are still distributed.
+
+A token travels along the arrow drawn for its edge, around the curve of a
+back-edge too: from its slot to where the arrow leaves its place, along the
+arrow, and into the transition's centre; a produced token the same way out,
+to its slot (through a ghost, to the ghost and then into its slot). Every
+move takes the same time whatever its length, so a long curve is covered
+faster than a short arrow: 1400 ms under Repeat Step and while idle, 400 ms
+under Activate. The speed control sets both (`Pace::set_step_tween`, which
+keeps that ratio); an app can set `Pace` itself, and the control shows it.
 
 ## Reset
 
@@ -181,30 +198,45 @@ own rendering of it.
 A token may hold Petri nets of its own (protocol §12): a bus carrying a
 cabin with its passengers. Such a token is drawn with a badge at its corner
 counting the tokens inside, kept up to date as the inner nets fire, and the
-inspector lists its nets with their templates. This works for a net in
-process too. For a remote net there are four ways to look inside, all over
-the one connection, which follows the whole net throughout:
+inspector lists its nets with their templates. There are four ways to look
+inside, for a remote net all over the one connection, which follows the
+whole net throughout, and for a net in process straight off the nets its
+tokens hold:
 
 - **In place.** Select the token and press `Enter` (or **Descend**), or
   double-click it, to show its inner net on the canvas in place of the
   whole one: the status line says where you are, the view follows the
   inner net's own events, and it stays attached as the bus moves from
-  station to station. `Backspace` (or **Up**) goes back at once: the whole
-  net was kept up to date meanwhile.
+  station to station. A token in there that holds a net of its own is
+  descended into the same way, as deep as the nesting goes, and the status
+  line lists every level (`transit > Depot/#17/cabin > Racks/#3/luggage`).
+  `Backspace` (or **Up**) goes one level back at once: every level above
+  was kept up to date meanwhile.
 - **Beside the canvas.** `P` (or **Panel**) unfolds the side panel on the
   right, which shows the inner net of whichever token that holds nets is
   selected, with its own layout and fit, and follows the selection. Firings
-  inside play there as on the canvas. A click in the panel selects within
-  the inner net, and the inspector shows that until the next click on the
-  canvas. The view filter and the token filter are the canvas's only.
+  inside play there as on the canvas. The wheel and a drag zoom and pan it
+  as they do the canvas, and `F` with the pointer over it fits it again. A
+  click in the panel selects within the inner net, and the inspector shows
+  that until the next click on the canvas. The view filter and the token
+  filter are the canvas's only.
 - **In a window.** **Window** opens the selected token's inner net in a
   window of its own, titled with its path (`transit > Depot/#1/cabin`),
-  read-only. Several may be open, one per inner net; the canvas and the
-  panel may show the same net at the same time. Close it as any window.
+  read-only, which zooms and pans as the panel does. Several may be open,
+  one per inner net; the canvas and the panel may show the same net at the
+  same time. Close it as any window.
 - **A peek.** With such a token selected, the inspector lists its inner
   net's places with their counts and its fireable transitions, read once
-  and again only when something inside moves; hovering the token then
-  shows the counts too.
+  and again only when something inside moves (a net in process is read on
+  the spot); hovering the token then shows the counts too.
+
+A token that holds several nets (a bus with its cabin and its hold) lists
+each in the inspector, with **Descend**, **Window** and **Panel** buttons
+of its own; `Enter`, a double-click and the bar's buttons take the first,
+and the side panel shows the one the inspector chose last. A net in process
+moves inside as well as out: when it has nothing of its own to fire, Step,
+Repeat Step and Activate fire the first inner net that can, as the core's
+drivers do (`Net::step_inside`).
 
 Step, Repeat Step, Activate and Reset still act on the whole net, so a step
 may fire outside or inside. When a firing of the outer net touches an inner
@@ -212,12 +244,17 @@ net that is shown anywhere (a passenger boarding the bus, the bus arriving
 and opening its doors), the status line of whatever shows it names that
 firing for a moment (`outer: Board Depot`) and the inner places it touched
 flash. If the token is consumed, removed or the net is reset, whatever
-showed its inner net says the inner net is gone: the canvas goes back up,
-the panel says so, a window closes. One level down is as deep as it goes
-for now, and over HTTP none of this is offered yet: petritype-server does
-not relay the inner net's address (the badge is shown all the same).
-`RemoteNet::descend`, `ascend`, `open_inner`, `close_inner` and `peek` do
-the same from code; DESIGN.md §3.5 has the rules.
+showed its inner net says the inner net is gone, and the nets below it go
+with it: the canvas goes back up, the panel says so, a window closes. Over
+HTTP none of this is offered yet: petritype-server does not relay the inner
+net's address (the badge is shown all the same). `RemoteNet::descend`,
+`descend_net`, `ascend`, `open_inner`, `open_inner_net`, `close_inner` and
+`peek` do the same from code; DESIGN.md §3.5 has the rules.
+
+A token whose runtime gives it a colour (`color`, `#rrggbb`, protocol
+§5.3; Python's `.color`) is drawn in it, ringed in the theme's token colour
+so that it reads on either theme; a colour that is not `#rrggbb` is ignored,
+and a net in process keeps the theme's colour.
 
 To start the net process yourself and connect to it over its stdin and
 stdout, hand `RemoteNet::spawn` the command that runs it:
@@ -437,13 +474,27 @@ process is asked for each key's values over the whole net (`distinct`).
 with its data. A keyed edge, which takes the oldest token its filter
 accepts, is drawn dashed, and the inspector shows its filter.
 
+For a remote net on a pipe, **Project** in the filter bar (or
+`TokenFilter::projected`) has the process apply the filter itself
+(`set_filter`, protocol §13.4): it stops telling of the hidden tokens, which
+then have no entities at all, and the view is read afresh. Each place's
+count stays the truth: the process says how many match, the inspector reads
+`count: 1 of 2 match, projected`, and when a token crosses the filter, or a
+firing moves tokens the projection hides, the viewer reads the counts again
+(`get_state {token_limit: 0}`). Off, the hidden tokens are read back.
+Project is dim, and its tooltip says why, for a net in process, over HTTP
+(the server has no route for it), or while no filter is set.
+
 ```
 cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
 cargo run --example remote -- --net wildlife -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
 shows the keys' conformance net: species in habitats, with `class`, `diet`
-and `species` to filter by.
+and `species` to filter by. Repeat Step runs the autumn: the birds of the
+forest and the tundra migrate to the wetland, the egret spreads there from
+the savanna, the deer and the lemmings decline to a floor; nineteen
+firings, and the zebra never leaves the grass.
 
 ## The plugins
 
@@ -475,8 +526,10 @@ frame that the set of token entities *is* the net's marking.
 the camera (with a window and a camera spawned by hand), and
 `tests/remote.rs` and `tests/remote_drive.rs` for a remote net,
 `tests/nested.rs` for tokens that hold nets and the inner views (the side
-panel, the windows' registry, the peek, the outer firings seen from inside),
-and `tests/keys.rs` for keys and the token filter. A pane's entities (the
+panel, the windows' registry, the peek, the outer firings seen from inside,
+two levels down, a token's other nets, and a net in process's views and its
+steps inside), and `tests/keys.rs` for keys, the token filter and the
+projection. A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
@@ -487,8 +540,8 @@ such as `uv run --directory ../petritype python -m petritype.runner
 --module tests.protocol_nets.parcel_distribution`. The slow-body test
 derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`. A test whose runner is
-not there says what to set and passes, as does the token filter's, on
-`wildlife`, under an example binary built before the keys. `tests/remote_http.rs`, with
+not there says what to set and passes, as do the token filter's and the
+projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`). `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
 on a local socket, and against a real server when `PETRITYPE_SERVER_URL`,
 `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.

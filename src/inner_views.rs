@@ -17,6 +17,7 @@ use bevy::prelude::*;
 use bevy::window::Window;
 use petritype::{PlaceId, TokenId};
 
+use crate::inner_nets::{InnerNetsMut, Inners};
 use crate::pane::{OuterNotes, Pane, PaneSlots, inner_status_line, spawn_pane};
 use crate::reader::NetView;
 use crate::remote::{GONE, InnerStatus, InnerViewId, RemoteNet};
@@ -30,14 +31,16 @@ pub(crate) const NOTHING_TO_SHOW: &str = "Select a token that holds nets to see 
 /// right, as a notebook shows a city beside a cabin (DESIGN §3.5).
 ///
 /// Folded at first; `P` and the Panel button unfold and fold it. Unfolded,
-/// it shows the inner net of the token selected on the canvas, when that
+/// it shows an inner net of the token selected on the canvas, when that
 /// token holds nets, and follows the selection: an inner view is opened for
-/// it ([`RemoteNet::open_inner`]) and released when the selection moves on
-/// or the panel folds. While the token stays selected the panel stays on
-/// its net, which the view follows as the token moves. With no such token
-/// selected it says so in one line; when the view cannot be opened (over
-/// HTTP, or a token inside an inner net shown on the canvas) it says why,
-/// and when its net is gone, that it is gone.
+/// it ([`RemoteNet::open_inner_net`], or a net in process's own) and
+/// released when the selection moves on or the panel folds. It shows the
+/// net the inspector last chose for that token ([`choose`](SidePanel::choose)),
+/// the first by default, at whatever level the canvas is. While the token
+/// stays selected the panel stays on its net, which the view follows as the
+/// token moves. With no such token selected it says so in one line; when
+/// the view cannot be opened (over HTTP) it says why, and when its net is
+/// gone, that it is gone.
 ///
 /// Its drawing has its own layout and its own fit: the cluster filter
 /// ([`ViewFilter`](crate::ViewFilter)) and the token filter
@@ -56,8 +59,12 @@ pub struct SidePanel {
     pub inspecting: bool,
     /// Its pane, spawned the first time it unfolds.
     pane: Option<Entity>,
-    /// The token on the canvas it follows.
+    /// The token on the canvas it follows, and which of its nets.
     following: Option<(PlaceId, TokenId)>,
+    /// Which of that token's nets it shows.
+    following_net: usize,
+    /// The net the inspector last chose for a token.
+    chosen: Option<((PlaceId, TokenId), usize)>,
     /// The inner view it holds.
     view: Option<InnerViewId>,
     /// Why it shows nothing, when there is more to say than that nothing
@@ -81,17 +88,36 @@ impl SidePanel {
         self.following
     }
 
-    /// What its status line says: the inner view's line (where it is, the
-    /// outer firing that touched it, its firings, its version), or why it
-    /// shows nothing, in one line.
+    /// Chooses the net numbered `net` (in the token's own order, from 0) of
+    /// `token`, in `place` of the net the canvas shows, for the panel to show
+    /// while that token is selected: what the inspector's row for that net
+    /// does (DESIGN §3.5).
+    pub fn choose(&mut self, place: PlaceId, token: TokenId, net: usize) {
+        self.chosen = Some(((place, token), net));
+    }
+
+    /// The net the panel shows for `token`: the one last chosen for it,
+    /// the first otherwise.
+    pub fn chosen(&self, place: PlaceId, token: TokenId) -> usize {
+        match self.chosen {
+            Some((chosen, net)) if chosen == (place, token) => net,
+            _ => 0,
+        }
+    }
+
+    /// What its status line says for a remote net: the inner view's line
+    /// (where it is, the outer firing that touched it, its firings, its
+    /// version), or why it shows nothing, in one line.
     pub fn status_line(&self, remote: Option<&RemoteNet>, notes: &OuterNotes) -> String {
-        let Some(remote) = remote else {
-            return "the side panel needs a remote source".to_string();
-        };
-        match (self.view, &self.reason) {
-            (Some(view), _) => inner_status_line(remote, view, notes),
-            (None, Some(reason)) => reason.clone(),
-            (None, None) => NOTHING_TO_SHOW.to_string(),
+        self.line(remote.map(Inners::Remote), notes)
+    }
+
+    /// Its status line, from either source's views.
+    pub(crate) fn line(&self, inner: Option<Inners>, notes: &OuterNotes) -> String {
+        match (self.view, &self.reason, inner) {
+            (Some(view), _, Some(inner)) => inner_status_line(inner, view, notes),
+            (_, Some(reason), _) => reason.clone(),
+            _ => NOTHING_TO_SHOW.to_string(),
         }
     }
 }
@@ -116,9 +142,10 @@ pub struct PaneClick {
 pub struct Hovered(pub Selection);
 
 /// Asks for an inner window on the first net of `token`, in `place` of the
-/// loaded net: a window of its own titled with the net's path, showing it
-/// read-only. A second ask for the same net focuses the window already
-/// open (DESIGN §3.5).
+/// loaded net (or the net in process): a window of its own titled with the
+/// net's path, showing it read-only. A second ask for the same net focuses
+/// the window already open (DESIGN §3.5). The Window buttons ask for a
+/// token of whatever net the canvas shows, at any depth.
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenInnerWindow {
     /// The place of the loaded net holding the token.
@@ -128,7 +155,8 @@ pub struct OpenInnerWindow {
 }
 
 /// The inner windows open: one per inner net, each holding an inner view
-/// and a [`Pane`] of its own (DESIGN §3.5).
+/// and a [`Pane`] of its own (DESIGN §3.5). A net in process's inner nets
+/// have windows as a remote net's do.
 ///
 /// An [`OpenInnerWindow`] adds one, or focuses the one already open for
 /// that net. A window closes when the user closes it, and by itself when
@@ -138,6 +166,8 @@ pub struct OpenInnerWindow {
 #[derive(Resource, Debug, Default)]
 pub struct InnerWindows {
     windows: Vec<InnerWindow>,
+    /// Windows asked for on a token's other nets, by the inspector.
+    asked: Vec<(PlaceId, TokenId, usize)>,
 }
 
 /// One inner window.
@@ -179,6 +209,13 @@ impl InnerWindows {
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut InnerWindow> {
         self.windows.iter_mut()
     }
+
+    /// Asks for a window on the net numbered `net` of `token`, in `place`
+    /// of the net the canvas shows, as an [`OpenInnerWindow`] does for the
+    /// first.
+    pub(crate) fn ask(&mut self, place: PlaceId, token: TokenId, net: usize) {
+        self.asked.push((place, token, net));
+    }
 }
 
 /// Adds the side panel, the window registry, the pane clicks and the hover
@@ -204,23 +241,23 @@ pub(crate) fn follow_selection(
     mut commands: Commands,
     mut panel: ResMut<SidePanel>,
     selection: Res<Selection>,
-    remote: Option<ResMut<RemoteNet>>,
+    mut inner: InnerNetsMut,
     mut slots: ResMut<PaneSlots>,
     mut panes: Query<&mut Pane>,
 ) {
-    let Some(mut remote) = remote else {
+    let Some(mut inner) = inner.get() else {
         return;
     };
     let panel = &mut *panel;
     // Its net went: say why, until the selection moves on.
     if let Some(view) = panel.view {
-        let gone = match remote.inner_status(view) {
+        let gone = match inner.as_ref().status(view) {
             Some(InnerStatus::Gone(reason)) => Some(reason),
             None => Some(GONE.to_string()),
             Some(_) => None,
         };
         if let Some(reason) = gone {
-            remote.close_inner(view);
+            inner.close(view);
             panel.view = None;
             panel.reason = Some(reason);
             panel.selection = Selection::None;
@@ -230,29 +267,27 @@ pub(crate) fn follow_selection(
     let wanted = match *selection {
         _ if !panel.open => None,
         Selection::Token { place, token } => {
-            let badged = NetView::of_remote(&remote)
-                .inner_count(place, token)
-                .is_some();
+            let badged = inner.as_ref().canvas().inner_count(place, token).is_some();
             // The token it follows may have moved on, its net with it.
             let held = panel.following == Some((place, token));
-            (badged || held).then_some((place, token))
+            (badged || held).then_some((place, token, panel.chosen(place, token)))
         }
         _ => None,
     };
-    if wanted != panel.following {
+    let following = panel
+        .following
+        .map(|(place, token)| (place, token, panel.following_net));
+    if wanted != following {
         if let Some(view) = panel.view.take() {
-            remote.close_inner(view);
+            inner.close(view);
         }
-        panel.following = wanted;
+        panel.following = wanted.map(|(place, token, _)| (place, token));
+        panel.following_net = wanted.map_or(0, |(_, _, net)| net);
         panel.selection = Selection::None;
         panel.inspecting = false;
         panel.reason = None;
-        if let Some((place, token)) = wanted {
-            let opened = match remote.descend_blocker(place, token) {
-                Some(reason) => Err(reason),
-                None => remote.open_inner(place, token),
-            };
-            match opened {
+        if let Some((place, token, net)) = wanted {
+            match inner.open(place, token, net) {
                 Ok(view) => panel.view = Some(view),
                 Err(reason) => panel.reason = Some(reason),
             }
@@ -335,20 +370,21 @@ pub(crate) fn fetch_panel_token(panel: Res<SidePanel>, mut remote: ResMut<Remote
     }
 }
 
-/// Peeks into the first net of the token selected on the canvas, while the
-/// canvas shows the loaded net: one `get_state {nested_id, token_limit:
-/// 0}`, asked again only when that net's version has moved past the
-/// answer's ([`RemoteNet::peek`]).
-pub(crate) fn peek_selected(selection: Res<Selection>, mut remote: ResMut<RemoteNet>) {
+/// Peeks into the net of the token selected on the canvas that the
+/// inspector chose, the first by default, at whatever level the canvas is:
+/// one `get_state {nested_id, token_limit: 0}`, asked again only when that
+/// net's version has moved past the answer's ([`RemoteNet::peek`]).
+pub(crate) fn peek_selected(
+    selection: Res<Selection>,
+    panel: Res<SidePanel>,
+    mut remote: ResMut<RemoteNet>,
+) {
     let Selection::Token { place, token } = *selection else {
         return;
     };
-    if remote.shown_inner().is_some() {
-        return;
-    }
     let nested_id = NetView::of_remote(&remote)
         .inner_nets(place, token)
-        .and_then(|nets| nets.into_iter().next())
+        .and_then(|nets| nets.into_iter().nth(panel.chosen(place, token)))
         .map(|net| net.nested_id);
     if let Some(nested_id) = nested_id {
         remote.peek(&nested_id);
@@ -361,21 +397,39 @@ pub(crate) fn peek_selected(selection: Res<Selection>, mut remote: ResMut<Remote
 pub(crate) fn open_inner_windows(
     mut commands: Commands,
     mut requests: MessageReader<OpenInnerWindow>,
-    remote: Option<ResMut<RemoteNet>>,
+    mut inner: InnerNetsMut,
     mut windows: ResMut<InnerWindows>,
     mut slots: ResMut<PaneSlots>,
 ) {
-    let Some(mut remote) = remote else {
+    let Some(mut inner) = inner.get() else {
         requests.clear();
+        windows.asked.clear();
         return;
     };
-    for request in requests.read() {
-        match remote.open_inner(request.place, request.token) {
-            Err(reason) => remote.set_notice(reason),
+    // A message names a token of the loaded net; the buttons, a token of
+    // the net the canvas shows.
+    let asked: Vec<(bool, PlaceId, TokenId, usize)> = requests
+        .read()
+        .map(|request| (true, request.place, request.token, 0))
+        .chain(
+            windows
+                .asked
+                .drain(..)
+                .map(|(place, token, net)| (false, place, token, net)),
+        )
+        .collect();
+    for (outer, place, token, net) in asked {
+        let opened = if outer {
+            inner.open_outer(place, token, net)
+        } else {
+            inner.open(place, token, net)
+        };
+        match opened {
+            Err(reason) => inner.set_notice(reason),
             Ok(view) => {
                 if let Some(open) = windows.windows.iter_mut().find(|w| w.view == view) {
                     // One hold per window.
-                    remote.close_inner(view);
+                    inner.close(view);
                     open.focus = true;
                 } else {
                     let pane = spawn_pane(
@@ -401,16 +455,16 @@ pub(crate) fn open_inner_windows(
 /// still there, and its pane, and releasing its view.
 pub(crate) fn close_inner_windows(
     mut commands: Commands,
-    remote: Option<ResMut<RemoteNet>>,
+    mut inner: InnerNetsMut,
     mut windows: ResMut<InnerWindows>,
     open: Query<(), With<Window>>,
 ) {
-    let Some(mut remote) = remote else {
+    let Some(mut inner) = inner.get() else {
         return;
     };
     windows.windows.retain(|entry| {
         let gone = !matches!(
-            remote.inner_status(entry.view),
+            inner.as_ref().status(entry.view),
             Some(InnerStatus::Live | InnerStatus::Opening)
         );
         let closed = entry.window.is_some_and(|window| !open.contains(window));
@@ -423,7 +477,7 @@ pub(crate) fn close_inner_windows(
             commands.entity(window).despawn();
         }
         commands.entity(entry.pane).despawn();
-        remote.close_inner(entry.view);
+        inner.close(entry.view);
         false
     });
 }

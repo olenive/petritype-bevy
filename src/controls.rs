@@ -11,39 +11,64 @@
 //! inspector button and the status line stay. [`sync_firing_controls`]
 //! spawns or removes the four buttons when the mode changes at run time.
 //!
-//! For a remote net, `Enter`, a double-click and the Descend button show
-//! the selected token's inner net on the canvas, and `Backspace` (and an Up
-//! button, there only while an inner net is shown) goes back up; the Window
-//! button opens the selected token's inner net in a window of its own, and
-//! `P` and the Panel button unfold and fold the side panel (DESIGN §3.5).
-//! Descend and Window are always there for a remote net: dim when nothing
-//! they could act on is hovered or selected, lit in the theme's active
-//! colour when a token that holds nets is, so that a user learns the net
-//! allows it. None of them drives the net, so they work in a read-only view
-//! too.
+//! `Enter`, a double-click and the Descend button show the selected token's
+//! first inner net on the canvas, one level further down at whatever level
+//! it is, and `Backspace` (and an Up button, there only while an inner net
+//! is shown) goes one level back up; the Window button opens the selected
+//! token's first inner net in a window of its own, and `P` and the Panel
+//! button unfold and fold the side panel (DESIGN §3.5). They are always
+//! there for a remote net, and for a net in process that has a nested
+//! place: dim when nothing they could act on is hovered or selected, lit in
+//! the theme's active colour when a token that holds nets is, so that a
+//! user learns the net allows it. None of them drives the net, so they work
+//! in a read-only view too. The inspector has the same for each of a
+//! token's nets.
 //!
 //! `K` and the Filter button show or hide the filter bar. While the
 //! [`TokenFilter`] is active, a banner button before the status line says
 //! how many tokens it hides, and one click on it clears the filter; the
 //! status line says what the filter is, and a place's tooltip how many of
-//! its tokens are hidden (DESIGN §3.6).
+//! its tokens are hidden (DESIGN §3.6). Over the filter bar's Project
+//! button, while it is dim, the tooltip says why the projection would do
+//! nothing.
+//!
+//! The Speed button drops down the speed control under it (`speed.rs`):
+//! `slower` and `faster` buttons, a logarithmic slider, further right
+//! faster, and a box to type the time in, that set how long a token's move
+//! takes, which the `-` and `+` keys set too. While the box is typed in,
+//! the keys are its own: the bar's are off.
+//! A button that answers to a key names
+//! it in its tooltip once the pointer has rested on it for
+//! [`KEY_TIP_DELAY`], with, for a dim Reset, why it is dim on the lines
+//! after; the box says how to type in it, after the same rest. The keys
+//! are bound in one table, [`KEYS`], which both the
+//! keyboard and the tooltips read; a key does whatever its button does,
+//! through the same [`BarActions::press`] (DESIGN §3.9).
 
+use std::time::Duration;
+
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::camera::{UiPointer, ViewCamera};
-use crate::filter::{FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, filter_text};
-use crate::inner_views::{Hovered, OpenInnerWindow, SidePanel};
+use crate::filter::{
+    FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, filter_text, project_blocker,
+};
+use crate::filter_bar::FilterButton;
+use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
+use crate::inner_views::{Hovered, InnerWindows, SidePanel};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::pane::{OuterNotes, fired_text};
 use crate::pane_render::IsInnerWindow;
-use crate::reader::{NetReader, NetView};
+use crate::reader::{InnerNet, NetReader, NetView};
 use crate::remote::{Peek, RemoteNet};
 use crate::render::ViewCameraFilter;
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
-use crate::run::{RunMode, Stepper, ViewMode};
+use crate::run::{Pace, RunMode, Stepper, ViewMode};
 use crate::selection::{Inspector, Selection, pick};
+use crate::speed::{self, SpeedDraft, SpeedPanel};
 use crate::theme::{Paint, Palette, Theme};
 use crate::view::{
     FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionState,
@@ -56,10 +81,13 @@ pub const BAR_HEIGHT: f32 = 40.0;
 const TOOLTIP_CHARS: usize = 120;
 /// How much of a button's colour a button that would do nothing keeps.
 const DIM: f32 = 0.35;
+/// How long the pointer rests on a button before its tooltip names the key
+/// it answers to. A node's tooltip on the canvas comes at once.
+pub(crate) const KEY_TIP_DELAY: Duration = Duration::from_millis(400);
 
 /// What a button in the bar does.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlButton {
+pub(crate) enum ControlButton {
     /// One animated step, while idle: [`Stepper::request_step`].
     Step,
     /// Toggles [`RunMode::RepeatStep`].
@@ -81,7 +109,8 @@ enum ControlButton {
     /// hovered or selected.
     Descend,
     /// Opens the selected token's inner net in a window of its own:
-    /// [`OpenInnerWindow`]. Lit by the same rule as Descend.
+    /// [`OpenInnerWindow`](crate::OpenInnerWindow), for the net the canvas
+    /// shows. Lit by the same rule as Descend.
     Window,
     /// Goes back up to the outer net: [`RemoteNet::ascend`].
     Up,
@@ -92,6 +121,64 @@ enum ControlButton {
     /// The banner, there only while the token filter is active: says how
     /// many tokens it hides, and clears it: [`TokenFilter::clear`].
     ClearFilter,
+    /// Opens or closes the speed control under it: [`SpeedPanel::open`].
+    Speed,
+    /// In the speed control, `faster`, or `+`: a move 100 ms shorter
+    /// ([`Pace::set_step_tween`]).
+    Faster,
+    /// In the speed control, `slower`, or `-`: a move 100 ms longer.
+    Slower,
+    /// In the speed control, the time, in a box to type it in: a press
+    /// starts the edit ([`SpeedDraft::begin`]). It has no key, and no
+    /// background of its own.
+    Millis,
+}
+
+/// The keys the bar's buttons answer to, by button, with the name each
+/// button's tooltip gives them: the one place a key is bound to a button.
+/// [`keyboard`] reads them all but Fit's, which the camera reads (it fits
+/// the pane under the pointer with it too), so that a tooltip cannot name
+/// a key that does not do what its button does. `Escape`, which clears the
+/// selection, has no button.
+pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 12] = [
+    (
+        ControlButton::Descend,
+        &[KeyCode::Enter, KeyCode::NumpadEnter],
+        "Enter",
+    ),
+    (ControlButton::Up, &[KeyCode::Backspace], "Backspace"),
+    (ControlButton::RepeatStep, &[KeyCode::Space], "Space"),
+    (ControlButton::Step, &[KeyCode::ArrowRight], "Right"),
+    (ControlButton::Reset, &[KeyCode::KeyR], "R"),
+    (ControlButton::Theme, &[KeyCode::KeyT], "T"),
+    (ControlButton::Fit, &[KeyCode::KeyF], "F"),
+    (ControlButton::Inspector, &[KeyCode::KeyI], "I"),
+    (ControlButton::Filter, &[KeyCode::KeyK], "K"),
+    (ControlButton::Panel, &[KeyCode::KeyP], "P"),
+    (
+        ControlButton::Slower,
+        &[KeyCode::Minus, KeyCode::NumpadSubtract],
+        "-",
+    ),
+    (
+        ControlButton::Faster,
+        &[KeyCode::Equal, KeyCode::NumpadAdd],
+        "+",
+    ),
+];
+
+/// The name `button`'s tooltip gives the key it answers to, if it has one.
+fn key_name(button: ControlButton) -> Option<&'static str> {
+    KEYS.iter()
+        .find(|(bound, _, _)| *bound == button)
+        .map(|(_, _, name)| *name)
+}
+
+/// Whether a key `button` answers to was pressed this frame.
+pub(crate) fn key_pressed(keys: &ButtonInput<KeyCode>, button: ControlButton) -> bool {
+    KEYS.iter()
+        .filter(|(bound, _, _)| *bound == button)
+        .any(|(_, codes, _)| keys.any_just_pressed(codes.iter().copied()))
 }
 
 /// The bar itself.
@@ -144,16 +231,29 @@ pub(crate) fn build(app: &mut App) {
                 .chain()
                 .after(MirrorSystems::Refresh)
                 .before(style_buttons),
-            (press_buttons, keyboard)
+            // The keyboard before the speed control's box, so that the
+            // Enter or Escape that ends an edit is not the bar's too; the
+            // buttons after it, so that a click elsewhere sets what was
+            // typed before the click acts.
+            (
+                keyboard.before(speed::edit_number),
+                press_buttons.after(speed::edit_number),
+            )
                 .after(MirrorSystems::Build)
                 .before(MirrorSystems::Step),
-            (style_buttons, update_status, hover).after(MirrorSystems::Refresh),
+            (
+                style_buttons,
+                update_status,
+                (hover, project_tip, key_tip).chain(),
+            )
+                .after(MirrorSystems::Refresh),
         ),
     );
+    speed::build(app);
 }
 
 /// Spawns the bar along the top of the window, and the hidden tooltip.
-fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>) {
+fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>, pace: Res<Pace>) {
     let palette = theme.palette();
     let button = |kind: ControlButton| button_bundle(kind, &palette);
     let label = |text: &str| label_bundle(text, &palette);
@@ -165,6 +265,7 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
                 left: Val::Px(0.0),
                 width: Val::Percent(100.0),
                 height: Val::Px(BAR_HEIGHT),
+                overflow: Overflow::clip(),
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
@@ -182,6 +283,12 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
             if !mode.is_read_only() {
                 spawn_firing_buttons(bar, &palette);
             }
+            // Beside the run controls, since it sets their pace; there
+            // read-only too, since tokens still travel.
+            bar.spawn(button(ControlButton::Speed)).with_children(|b| {
+                b.spawn(label("Speed"));
+                speed::spawn_panel(b, &palette, &pace);
+            });
             bar.spawn(button(ControlButton::Theme)).with_children(|b| {
                 b.spawn((label("Light"), ThemeButtonLabel));
             });
@@ -198,7 +305,11 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
             bar.spawn((
                 StatusText,
                 Text::new(String::new()),
-                TextFont::from_font_size(15.0),
+                TextFont::from_font_size(BAR_FONT_SIZE),
+                TextLayout {
+                    linebreak: LineBreak::NoWrap,
+                    ..default()
+                },
                 TextColor(palette.text),
                 Paint::Text,
                 Node {
@@ -234,22 +345,34 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
         });
 }
 
-fn button_bundle(kind: ControlButton, palette: &Palette) -> impl Bundle + use<> {
+/// The size of the bar's text: its buttons' labels and the status line.
+/// Small enough that every button fits the bar's row on a laptop window;
+/// at 15 `Repeat Step` wrapped and bulged out of the bar.
+pub(crate) const BAR_FONT_SIZE: f32 = 13.0;
+
+/// A button of the bar, unlit.
+pub(crate) fn button_bundle(kind: ControlButton, palette: &Palette) -> impl Bundle + use<> {
     (
         Button,
         kind,
         Node {
-            padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+            padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)),
             ..default()
         },
         BackgroundColor(palette.button_idle),
     )
 }
 
-fn label_bundle(text: &str, palette: &Palette) -> impl Bundle + use<> {
+/// The text on a button of the bar: one line, never wrapped, so that a
+/// button cannot grow taller than the row it sits in.
+pub(crate) fn label_bundle(text: &str, palette: &Palette) -> impl Bundle + use<> {
     (
         Text::new(text),
-        TextFont::from_font_size(15.0),
+        TextFont::from_font_size(BAR_FONT_SIZE),
+        TextLayout {
+            linebreak: LineBreak::NoWrap,
+            ..default()
+        },
         TextColor(palette.button_text),
         Paint::ButtonText,
     )
@@ -276,8 +399,8 @@ fn spawn_firing_buttons(bar: &mut ChildSpawnerCommands, palette: &Palette) {
 
 /// Makes the bar match the [`ViewMode`] when it changes: the four firing
 /// buttons are despawned in [`ReadOnly`](ViewMode::ReadOnly) and put back,
-/// before Theme, in [`Interactive`](ViewMode::Interactive). Does nothing when
-/// the bar already matches, which is the case at start-up.
+/// first in the bar, in [`Interactive`](ViewMode::Interactive). Does nothing
+/// when the bar already matches, which is the case at start-up.
 fn sync_firing_controls(
     mut commands: Commands,
     mode: Res<ViewMode>,
@@ -317,7 +440,7 @@ fn sync_firing_controls(
 fn sync_nest_controls(
     mut commands: Commands,
     theme: Res<Theme>,
-    net: NetReader,
+    inner: InnerNets,
     bar: Query<(Entity, &Children), With<ControlBar>>,
     status: Query<(), Or<(With<StatusText>, With<FilterBanner>)>>,
     shown: Query<(Entity, &ControlButton), With<NestControl>>,
@@ -325,11 +448,13 @@ fn sync_nest_controls(
     let Ok((bar, children)) = bar.single() else {
         return;
     };
-    let net = net.view();
-    let Some(remote) = net.remote() else {
+    let Some(inner) = inner.get() else {
         return;
     };
-    let up = remote.address().is_some();
+    if !inner.offers_views() {
+        return;
+    }
+    let up = inner.shown().is_some();
     let wanted: Vec<(ControlButton, &str)> = [
         (true, ControlButton::Panel, "Panel"),
         (true, ControlButton::Descend, "Descend"),
@@ -373,14 +498,15 @@ fn sync_nest_controls(
 
 /// Whether Descend and Window would act on a token hovered or selected on
 /// the canvas: one that holds nets, which the canvas could descend into.
-fn nest_lit(net: &NetView, selection: Selection, hovered: Selection) -> bool {
-    let Some(remote) = net.remote() else {
+fn nest_lit(inner: Option<Inners>, selection: Selection, hovered: Selection) -> bool {
+    let Some(inner) = inner else {
         return false;
     };
+    let net = inner.canvas();
     [selection, hovered].into_iter().any(|picked| match picked {
         Selection::Token { place, token } => {
             net.inner_count(place, token).is_some()
-                && remote.descend_blocker(place, token).is_none()
+                && inner.descend_blocker(place, token, 0).is_none()
         }
         _ => false,
     })
@@ -416,7 +542,8 @@ fn sync_filter_banner(
         .place_order
         .iter()
         .any(|&place| hidden.is_partial(&net, place));
-    let wanted = banner_text(hidden.total(), partial);
+    let projected = net.remote().is_some_and(RemoteNet::is_projected);
+    let wanted = banner_text(hidden.total(), partial, projected);
     if !banners.is_empty() {
         for mut text in &mut texts {
             if text.0 != wanted {
@@ -442,27 +569,22 @@ fn sync_filter_banner(
     commands.entity(bar).insert_children(at, &[banner]);
 }
 
-/// Shows the selected token's inner net, or says on the status line why
-/// not; a net in process has none to show.
-fn descend_selected(selection: Selection, remote: Option<&mut RemoteNet>) {
-    if let (Selection::Token { place, token }, Some(remote)) = (selection, remote) {
-        remote.descend(place, token);
+/// Shows the selected token's first inner net, one level down, or says on
+/// the status line why not.
+fn descend_selected(selection: Selection, inner: Option<InnersMut>) {
+    if let (Selection::Token { place, token }, Some(mut inner)) = (selection, inner) {
+        inner.descend(place, token, 0);
     }
 }
 
-/// Asks for a window on the selected token's inner net, by the rule
-/// Descend follows, or says on the status line why not.
-fn window_on_selected(
-    selection: Selection,
-    remote: Option<&mut RemoteNet>,
-    windows: &mut MessageWriter<OpenInnerWindow>,
-) {
-    if let (Selection::Token { place, token }, Some(remote)) = (selection, remote) {
-        match remote.descend_blocker(place, token) {
-            Some(reason) => remote.set_notice(reason),
-            None => {
-                windows.write(OpenInnerWindow { place, token });
-            }
+/// Asks for a window on the selected token's first inner net, at whatever
+/// level the canvas is, by the rule Descend follows, or says on the status
+/// line why not.
+fn window_on_selected(selection: Selection, inner: Option<InnersMut>, windows: &mut InnerWindows) {
+    if let (Selection::Token { place, token }, Some(mut inner)) = (selection, inner) {
+        match inner.as_ref().descend_blocker(place, token, 0) {
+            Some(reason) => inner.set_notice(reason),
+            None => windows.ask(place, token, 0),
         }
     }
 }
@@ -476,31 +598,35 @@ fn toggle(mode: &mut RunMode, target: RunMode) {
     };
 }
 
-/// Acts on a button press.
-#[allow(clippy::too_many_arguments)]
-fn press_buttons(
-    buttons: Query<(&Interaction, &ControlButton), Changed<Interaction>>,
-    mut mode: ResMut<RunMode>,
-    mut stepper: ResMut<Stepper>,
-    mut theme: ResMut<Theme>,
-    mut view: ResMut<ViewCamera>,
-    mut inspector: ResMut<Inspector>,
-    mut reset: MessageWriter<ResetNet>,
-    view_mode: Res<ViewMode>,
-    selection: Res<Selection>,
-    mut remote: Option<ResMut<RemoteNet>>,
-    mut filter_bar: ResMut<FilterBar>,
-    mut token_filter: ResMut<TokenFilter>,
-    mut panel: ResMut<SidePanel>,
-    mut windows: MessageWriter<OpenInnerWindow>,
-) {
-    for (interaction, button) in &buttons {
-        if *interaction != Interaction::Pressed {
-            continue;
-        }
-        // A read-only view has none of these buttons; should one be added
-        // by hand, it still does nothing.
-        if view_mode.is_read_only()
+/// What the bar's buttons and keys act on. A press of a button and of its
+/// key both go through [`press`](BarActions::press), so a key does exactly
+/// what its button does.
+#[derive(SystemParam)]
+pub(crate) struct BarActions<'w> {
+    mode: ResMut<'w, RunMode>,
+    stepper: ResMut<'w, Stepper>,
+    theme: ResMut<'w, Theme>,
+    view: ResMut<'w, ViewCamera>,
+    inspector: ResMut<'w, Inspector>,
+    reset: MessageWriter<'w, ResetNet>,
+    view_mode: Res<'w, ViewMode>,
+    selection: ResMut<'w, Selection>,
+    inner: InnerNetsMut<'w>,
+    filter_bar: ResMut<'w, FilterBar>,
+    token_filter: ResMut<'w, TokenFilter>,
+    panel: ResMut<'w, SidePanel>,
+    windows: ResMut<'w, InnerWindows>,
+    pace: ResMut<'w, Pace>,
+    speed: ResMut<'w, SpeedPanel>,
+    draft: ResMut<'w, SpeedDraft>,
+}
+
+impl BarActions<'_> {
+    /// Does what pressing `button`, or its key, does.
+    fn press(&mut self, button: ControlButton) {
+        // A read-only view has none of these buttons, nor their keys;
+        // should one be added by hand, it still does nothing.
+        if self.view_mode.is_read_only()
             && matches!(
                 button,
                 ControlButton::Step
@@ -509,96 +635,88 @@ fn press_buttons(
                     | ControlButton::Reset
             )
         {
-            continue;
+            return;
         }
         match button {
-            // Same as `Right`: only while idle, and a click during a step
-            // is dropped rather than queued (`request_step` ignores it).
-            ControlButton::Step if *mode == RunMode::Idle => stepper.request_step(),
+            // Only while idle, and a press during a step is dropped rather
+            // than queued (`request_step` ignores it).
+            ControlButton::Step if *self.mode == RunMode::Idle => self.stepper.request_step(),
             ControlButton::Step => {}
-            ControlButton::RepeatStep => toggle(&mut mode, RunMode::RepeatStep),
-            ControlButton::Activate => toggle(&mut mode, RunMode::Activate),
+            ControlButton::RepeatStep => toggle(&mut self.mode, RunMode::RepeatStep),
+            ControlButton::Activate => toggle(&mut self.mode, RunMode::Activate),
             // When Reset is off the reset system ignores the request.
             ControlButton::Reset => {
-                reset.write(ResetNet);
+                self.reset.write(ResetNet);
             }
-            ControlButton::Theme => *theme = theme.toggled(),
-            ControlButton::Fit => view.fit(),
-            ControlButton::Inspector => inspector.open = !inspector.open,
-            ControlButton::Descend => descend_selected(*selection, remote.as_deref_mut()),
+            ControlButton::Theme => *self.theme = self.theme.toggled(),
+            ControlButton::Fit => self.view.fit(),
+            ControlButton::Inspector => self.inspector.open = !self.inspector.open,
+            ControlButton::Descend => descend_selected(*self.selection, self.inner.get()),
             ControlButton::Window => {
-                window_on_selected(*selection, remote.as_deref_mut(), &mut windows);
+                window_on_selected(*self.selection, self.inner.get(), &mut self.windows);
             }
-            ControlButton::Panel => panel.open = !panel.open,
+            ControlButton::Panel => self.panel.open = !self.panel.open,
             ControlButton::Up => {
-                if let Some(remote) = remote.as_deref_mut() {
-                    remote.ascend();
+                if let Some(mut inner) = self.inner.get() {
+                    inner.ascend();
                 }
             }
-            ControlButton::Filter => filter_bar.open = !filter_bar.open,
-            ControlButton::ClearFilter => token_filter.clear(),
+            ControlButton::Filter => self.filter_bar.open = !self.filter_bar.open,
+            ControlButton::ClearFilter => self.token_filter.clear(),
+            ControlButton::Speed => self.speed.open = !self.speed.open,
+            ControlButton::Faster => {
+                let step = self.pace.step_tween.saturating_sub(Pace::STEP_TWEEN_NUDGE);
+                self.pace.set_step_tween(step);
+            }
+            ControlButton::Slower => {
+                let step = self.pace.step_tween + Pace::STEP_TWEEN_NUDGE;
+                self.pace.set_step_tween(step);
+            }
+            ControlButton::Millis => self.draft.begin(self.pace.step_tween),
         }
     }
 }
 
-/// `Space` toggles Repeat Step, `Right` takes one animated step while idle,
-/// `R` resets, `T` toggles the theme, `I` shows or hides the inspector, `K`
-/// the filter bar, `P` the side panel, and `Escape` clears the selection. (`F`, which frames the
-/// net, is read by the camera.) Under [`ViewMode::ReadOnly`] the first three
-/// are not read. For a remote net, `Enter` shows the selected token's inner
-/// net and `Backspace` goes back up, read-only or not.
-#[allow(clippy::too_many_arguments)]
+/// Acts on a button press.
+fn press_buttons(
+    buttons: Query<(&Interaction, &ControlButton), Changed<Interaction>>,
+    mut act: BarActions,
+) {
+    for (interaction, button) in &buttons {
+        if *interaction == Interaction::Pressed {
+            act.press(*button);
+        }
+    }
+}
+
+/// Every key of [`KEYS`] does what its button does, and `Escape` clears
+/// the selection: `Space` toggles Repeat Step, `Right` takes one animated
+/// step while idle, `R` resets, `T` toggles the theme, `I` shows or hides
+/// the inspector, `K` the filter bar, `P` the side panel, `Enter` shows the
+/// selected token's first inner net and `Backspace` goes one level back
+/// up, `-` makes a move 100 ms longer and `+` (`=`) 100 ms shorter. (`F`,
+/// which frames the net, is read by the camera.) Under
+/// [`ViewMode::ReadOnly`], `Space`, `Right` and `R` do nothing. Keys
+/// pressed in an inner window are not the bar's, nor are any while the
+/// speed control's box is typed in, where `Enter` sets the time, `Escape`
+/// drops what was typed and `Backspace` takes a digit off
+/// ([`speed::edit_number`], which runs after this, so that the key that
+/// ends an edit is not the bar's either).
 fn keyboard(
     keys: Res<ButtonInput<KeyCode>>,
-    mut mode: ResMut<RunMode>,
-    mut stepper: ResMut<Stepper>,
-    mut theme: ResMut<Theme>,
-    mut inspector: ResMut<Inspector>,
-    mut selection: ResMut<Selection>,
-    mut reset: MessageWriter<ResetNet>,
-    view_mode: Res<ViewMode>,
-    mut remote: Option<ResMut<RemoteNet>>,
-    mut filter_bar: ResMut<FilterBar>,
-    mut panel: ResMut<SidePanel>,
+    mut act: BarActions,
     inner_windows: Query<&Window, With<IsInnerWindow>>,
 ) {
-    // An inner window is read-only: keys pressed in it are not the bar's.
-    if inner_windows.iter().any(|window| window.focused) {
+    if act.draft.editing() || inner_windows.iter().any(|window| window.focused) {
         return;
     }
-    if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
-        descend_selected(*selection, remote.as_deref_mut());
-    }
-    if keys.just_pressed(KeyCode::Backspace)
-        && let Some(remote) = remote.as_deref_mut()
-    {
-        remote.ascend();
-    }
-    if !view_mode.is_read_only() {
-        if keys.just_pressed(KeyCode::Space) {
-            toggle(&mut mode, RunMode::RepeatStep);
+    for &(button, _, _) in &KEYS {
+        if button != ControlButton::Fit && key_pressed(&keys, button) {
+            act.press(button);
         }
-        if keys.just_pressed(KeyCode::ArrowRight) && *mode == RunMode::Idle {
-            stepper.request_step();
-        }
-        if keys.just_pressed(KeyCode::KeyR) {
-            reset.write(ResetNet);
-        }
-    }
-    if keys.just_pressed(KeyCode::KeyT) {
-        *theme = theme.toggled();
-    }
-    if keys.just_pressed(KeyCode::KeyI) {
-        inspector.open = !inspector.open;
-    }
-    if keys.just_pressed(KeyCode::KeyK) {
-        filter_bar.open = !filter_bar.open;
-    }
-    if keys.just_pressed(KeyCode::KeyP) {
-        panel.open = !panel.open;
     }
     if keys.just_pressed(KeyCode::Escape) {
-        selection.set_if_neq(Selection::None);
+        act.selection.set_if_neq(Selection::None);
     }
 }
 
@@ -613,9 +731,11 @@ fn style_buttons(
     inspector: Res<Inspector>,
     filter_bar: Res<FilterBar>,
     panel: Res<SidePanel>,
+    speed: Res<SpeedPanel>,
     selection: Res<Selection>,
     hovered: Res<Hovered>,
     net: NetReader,
+    inner: InnerNets,
     factory: Option<Res<NetFactory>>,
     mut buttons: Query<(&Interaction, &ControlButton, &mut BackgroundColor)>,
     mut theme_label: Query<&mut Text, With<ThemeButtonLabel>>,
@@ -623,7 +743,7 @@ fn style_buttons(
     let palette = theme.palette();
     let net = net.view();
     let reset_off = reset_blocker(factory.is_some(), &net).is_some();
-    let nest_on = nest_lit(&net, *selection, hovered.0);
+    let nest_on = nest_lit(inner.get(), *selection, hovered.0);
     for (interaction, button, mut background) in &mut buttons {
         let on = match button {
             // Lit while a single step is under way.
@@ -635,12 +755,16 @@ fn style_buttons(
             ControlButton::Inspector => inspector.open,
             ControlButton::Filter => filter_bar.open,
             ControlButton::Panel => panel.open,
+            ControlButton::Speed => speed.open,
             // Lit over a token they would act on.
             ControlButton::Descend | ControlButton::Window => nest_on,
             ControlButton::Reset
             | ControlButton::Theme
             | ControlButton::Up
-            | ControlButton::ClearFilter => false,
+            | ControlButton::ClearFilter
+            | ControlButton::Faster
+            | ControlButton::Slower
+            | ControlButton::Millis => false,
         };
         let dim = match button {
             ControlButton::Reset => reset_off,
@@ -674,14 +798,16 @@ fn style_buttons(
 
 /// `fired: N   state: M   mode: ...   in flight: k   F: fit`, or for a
 /// remote net that is not live, its connection's phase in place of the
-/// counts: `loading   mode: idle   F: fit`. While a remote net shows an
-/// inner net, the breadcrumb comes first and `Backspace: up` before
-/// `F: fit` (`transit > Depot/#17/cabin   fired: ...`); the remote net's
-/// [`notice`](RemoteNet::notice), if any, comes next. While the token filter
-/// is active it is named before those last hints:
-/// `filter: class in {Bird, Mammal}`.
+/// counts: `loading   mode: idle   F: fit`. While the canvas shows an inner
+/// net, the breadcrumb comes first and `Backspace: up` before `F: fit`
+/// (`transit > Depot/#17/cabin   fired: ...`); the canvas's notice, if any,
+/// comes next. While the token filter is active it is named before those
+/// last hints: `filter: class in {Bird, Mammal}`, and `, projected` while
+/// the connection projects the net through it.
+#[allow(clippy::too_many_arguments)]
 fn update_status(
     net: NetReader,
+    inner: InnerNets,
     mode: Res<RunMode>,
     view_mode: Res<ViewMode>,
     token_filter: Res<TokenFilter>,
@@ -689,18 +815,30 @@ fn update_status(
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
     let net = net.view();
+    let inner = inner.get();
     let filter = token_filter.is_active().then(|| {
-        filter_text(&token_filter.effective(), |place| {
+        let text = filter_text(&token_filter.effective(), |place| {
             net.place(place)
                 .map(|info| info.name)
                 .unwrap_or_else(|| "<unknown>".to_string())
-        })
+        });
+        if net.remote().is_some_and(RemoteNet::is_projected) {
+            format!("{text}, projected")
+        } else {
+            text
+        }
     });
-    let outer = net
-        .remote()
-        .and_then(RemoteNet::canvas_net)
+    let outer = inner
+        .and_then(Inners::canvas_view)
         .and_then(|view| notes.text(view));
-    let line = status_line(&net, *mode, *view_mode, filter.as_deref(), outer.as_deref());
+    let line = status_line(
+        &net,
+        inner,
+        *mode,
+        *view_mode,
+        filter.as_deref(),
+        outer.as_deref(),
+    );
     for mut text in &mut status {
         if text.0 != line {
             text.0.clone_from(&line);
@@ -714,6 +852,7 @@ fn update_status(
 /// firings are counted inner and outer, `fired: 3 inner | 5 outer`.
 fn status_line(
     net: &NetView,
+    inner: Option<Inners>,
     mode: RunMode,
     view_mode: ViewMode,
     filter: Option<&str>,
@@ -726,11 +865,11 @@ fn status_line(
     };
     let remote = net.remote();
     let mut line = String::new();
-    if let Some(crumb) = remote.and_then(RemoteNet::breadcrumb) {
+    if let Some(crumb) = inner.and_then(|inner| inner.breadcrumb(inner.shown()?)) {
         line.push_str(&crumb);
         line.push_str("   ");
     }
-    if let Some(notice) = remote.and_then(RemoteNet::notice) {
+    if let Some(notice) = inner.and_then(Inners::notice) {
         line.push_str(notice);
         line.push_str("   ");
     }
@@ -738,11 +877,11 @@ fn status_line(
         line.push_str(outer);
         line.push_str("   ");
     }
-    let fired = match remote.and_then(|remote| remote.inner_fired(remote.canvas_net()?)) {
-        Some((inner, outer)) => fired_text(inner, outer),
+    let fired = match inner.and_then(|inner| inner.fired(inner.canvas_view()?)) {
+        Some((own, outer)) => fired_text(own, outer),
         None => format!("fired: {}", net.fired_count()),
     };
-    let up = if remote.is_some_and(|remote| remote.address().is_some()) {
+    let up = if inner.is_some_and(|inner| inner.shown().is_some()) {
         "Backspace: up   "
     } else {
         ""
@@ -777,9 +916,10 @@ type DrawnTokens<'w, 's> = Query<
     ),
 >;
 
-/// Shows what is under the pointer: a token's full label, a transition's
-/// name and state, or a place's name and count — or, over a Reset button
-/// that is off, why it is off. Nothing over the inspector panel.
+/// Shows what is under the pointer on the canvas, at once: a token's full
+/// label, a transition's name and state, or a place's name and count.
+/// Nothing over the bar or any other piece of UI, where [`key_tip`] and
+/// [`project_tip`] have their say.
 ///
 /// Hit-testing is done by hand — the cursor through the camera into the
 /// world, then [`pick`], the same test a click uses — because three shapes
@@ -792,12 +932,11 @@ fn hover(
     layout: Res<Layout>,
     pointer: Res<UiPointer>,
     hidden: Res<HiddenTokens>,
+    inner: InnerNets,
     tokens: DrawnTokens,
     transitions: Query<(&TransitionView, &GlobalTransform), Without<InPane>>,
     places: Query<(&PlaceView, &GlobalTransform), Without<InPane>>,
     ghosts: Query<(&GhostView, &GlobalTransform), Without<InPane>>,
-    buttons: Query<(&Interaction, &ControlButton)>,
-    factory: Option<Res<NetFactory>>,
     mut hovered: ResMut<Hovered>,
     mut tooltip: Query<&mut Node, With<Tooltip>>,
     mut tooltip_text: Query<&mut Text, With<TooltipText>>,
@@ -810,14 +949,7 @@ fn hover(
     let found = (|| {
         let window = windows.single().ok()?;
         let cursor = window.cursor_position()?;
-        if cursor.y < BAR_HEIGHT {
-            let over_reset = buttons.iter().any(|(interaction, button)| {
-                *button == ControlButton::Reset && *interaction != Interaction::None
-            });
-            let why = reset_blocker(factory.is_some(), &net).filter(|_| over_reset)?;
-            return Some((cursor, why.to_string()));
-        }
-        if pointer.over_ui {
+        if cursor.y < BAR_HEIGHT || pointer.over_ui {
             return None;
         }
         let (camera, camera_transform) = cameras.single().ok()?;
@@ -838,7 +970,10 @@ fn hover(
                 .find(|(v, _)| v.id == id)
                 .map_or(TransitionState::Idle, |(v, _)| v.state)
         };
-        Some((cursor, describe(&net, picked, &tokens, &hidden, state)?))
+        Some((
+            cursor,
+            describe(&net, inner.get(), picked, &tokens, &hidden, state)?,
+        ))
     })();
     // Without a window, what the pointer is over is not this system's to say.
     if !windows.is_empty() {
@@ -861,11 +996,136 @@ fn hover(
     }
 }
 
+/// Over a dim Project button in the filter bar, the tooltip says why the
+/// projection would do nothing: a net in process, a transport without
+/// `set_filter`, or no filter to project through (DESIGN §3.6).
+fn project_tip(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    net: NetReader,
+    filter: Res<TokenFilter>,
+    buttons: Query<(&Interaction, &FilterButton)>,
+    mut tooltip: Query<&mut Node, With<Tooltip>>,
+    mut tooltip_text: Query<&mut Text, With<TooltipText>>,
+) {
+    let over = buttons.iter().any(|(interaction, button)| {
+        *button == FilterButton::Project && *interaction != Interaction::None
+    });
+    if !over {
+        return;
+    }
+    let net = net.view();
+    let (Some(why), Ok(window), Ok(mut node)) = (
+        project_blocker(net.remote(), &filter),
+        windows.single(),
+        tooltip.single_mut(),
+    ) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    node.display = Display::Flex;
+    node.left = Val::Px(cursor.x + 14.0);
+    node.top = Val::Px(cursor.y + 14.0);
+    if let Ok(mut shown) = tooltip_text.single_mut()
+        && shown.0 != why
+    {
+        shown.0 = why.to_string();
+    }
+}
+
+/// Over a button of the bar that answers to a key, once the pointer has
+/// rested on it for [`KEY_TIP_DELAY`], the tooltip names the key, and for
+/// a dim Reset says why it is dim on the next lines. Moving off the button
+/// hides it at once: [`hover`] hides what no system shows.
+#[allow(clippy::too_many_arguments)]
+fn key_tip(
+    time: Res<Time>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    net: NetReader,
+    factory: Option<Res<NetFactory>>,
+    buttons: Query<(Entity, &Interaction, &ControlButton)>,
+    mut rested: Local<Option<(Entity, Duration)>>,
+    mut tooltip: Query<&mut Node, With<Tooltip>>,
+    mut tooltip_text: Query<&mut Text, With<TooltipText>>,
+) {
+    let Some((entity, _, &button)) = buttons
+        .iter()
+        .find(|(_, interaction, _)| **interaction != Interaction::None)
+    else {
+        *rested = None;
+        return;
+    };
+    let rest = match *rested {
+        Some((on, rest)) if on == entity => rest + time.delta(),
+        _ => Duration::ZERO,
+    };
+    *rested = Some((entity, rest));
+    if rest < KEY_TIP_DELAY {
+        return;
+    }
+    let dim = match button {
+        ControlButton::Reset => reset_blocker(factory.is_some(), &net.view()),
+        _ => None,
+    };
+    let (Some(text), Ok(window), Ok(mut node)) = (
+        button_tip(button, dim),
+        windows.single(),
+        tooltip.single_mut(),
+    ) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    node.display = Display::Flex;
+    node.left = Val::Px(cursor.x + 14.0);
+    node.top = Val::Px(cursor.y + 14.0);
+    if let Ok(mut shown) = tooltip_text.single_mut()
+        && shown.0 != text
+    {
+        shown.0 = text;
+    }
+}
+
+/// What a button's tooltip says: the key it answers to on the first line
+/// (`slower` and `faster` with what they do, and Speed with both), then, for a dim
+/// button, `dim`, why it is dim. The speed control's box, which has no
+/// key, says how to type in it. `None` for a button with neither:
+/// Activate, Window, the banner.
+pub(crate) fn button_tip(button: ControlButton, dim: Option<&str>) -> Option<String> {
+    let nudge = Pace::STEP_TWEEN_NUDGE.as_millis();
+    let mut lines: Vec<String> = Vec::new();
+    match button {
+        ControlButton::Speed => {
+            let (slower, faster) = (
+                key_name(ControlButton::Slower)?,
+                key_name(ControlButton::Faster)?,
+            );
+            lines.push(format!("{slower} / {faster}"));
+            lines.push(format!("slower / faster: {nudge} ms more / less per move"));
+        }
+        ControlButton::Slower => {
+            lines.extend(key_name(button).map(str::to_string));
+            lines.push(format!("{nudge} ms more per move"));
+        }
+        ControlButton::Faster => {
+            lines.extend(key_name(button).map(str::to_string));
+            lines.push(format!("{nudge} ms less per move"));
+        }
+        ControlButton::Millis => lines.push(speed::NUMBER_TIP.to_string()),
+        _ => lines.extend(key_name(button).map(str::to_string)),
+    }
+    lines.extend(dim.map(str::to_string));
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// What the tooltip says about whatever was picked, if anything. A token
 /// the token filter hides is never picked; a place says how many of its
 /// tokens match and how many are hidden while a filter is active.
 fn describe(
     net: &NetView,
+    inner: Option<Inners>,
     picked: Selection,
     tokens: &DrawnTokens,
     hidden: &HiddenTokens,
@@ -879,24 +1139,22 @@ fn describe(
                 .find(|(view, _)| view.id == token)
                 .map(|(view, _)| {
                     let mut text = truncate(&view.label, TOOLTIP_CHARS);
-                    let remote = net.remote();
-                    for (k, inner) in net
-                        .inner_nets(place, token)
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                    {
+                    let nets = net.inner_nets(place, token).unwrap_or_default();
+                    // A net's counts, when a current peek knows them.
+                    let peeks: Vec<Option<Peek>> = nets
+                        .iter()
+                        .map(|held| {
+                            let inner =
+                                inner.filter(|inner| inner.peek_is_current(&held.nested_id))?;
+                            match inner.peek(place, token, &held.nested_id) {
+                                Peeked::Found(peek) => Some(peek),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    for line in holds_lines(&nets, &peeks) {
                         text.push('\n');
-                        // The first net's counts, when a current peek knows
-                        // them.
-                        let peek = remote
-                            .filter(|_| k == 0)
-                            .filter(|remote| remote.peek_is_current(&inner.nested_id))
-                            .and_then(|remote| remote.peek_answer(&inner.nested_id));
-                        text.push_str(&match peek {
-                            Some(peek) => holds_counts(&inner.name, peek),
-                            None => holds(&inner.name, inner.count),
-                        });
+                        text.push_str(&line);
                     }
                     text
                 })
@@ -933,6 +1191,41 @@ pub(crate) fn holds(name: &str, count: usize) -> String {
     } else {
         format!("holds {name} ({count} {noun})")
     }
+}
+
+/// What the tooltip says of the nets a token holds: for one, `holds cabin
+/// (3 tokens)`, or what a current peek counted inside, `holds cabin: Door 3
+/// | Doors Open 1`; for several, `holds cabin, luggage` and a line for
+/// each, `cabin (3 tokens)` or `cabin: Door 3 | Doors Open 1`.
+pub(crate) fn holds_lines(nets: &[InnerNet], peeks: &[Option<Peek>]) -> Vec<String> {
+    let peek = |k: usize| peeks.get(k).and_then(Option::as_ref);
+    if let [only] = nets {
+        return vec![match peek(0) {
+            Some(peek) => holds_counts(&only.name, peek),
+            None => holds(&only.name, only.count),
+        }];
+    }
+    let name = |net: &InnerNet| {
+        if net.name.is_empty() {
+            "a net".to_string()
+        } else {
+            net.name.clone()
+        }
+    };
+    let mut lines = vec![format!(
+        "holds {}",
+        nets.iter().map(name).collect::<Vec<_>>().join(", ")
+    )];
+    for (k, net) in nets.iter().enumerate() {
+        let noun = if net.count == 1 { "token" } else { "tokens" };
+        lines.push(match peek(k) {
+            Some(peek) => holds_counts(&net.name, peek)
+                .trim_start_matches("holds ")
+                .to_string(),
+            None => format!("{} ({} {noun})", name(net), net.count),
+        });
+    }
+    lines
 }
 
 /// `holds cabin: Door 3 | Doors Open 1`: one net a token holds, with the
@@ -980,10 +1273,11 @@ pub(crate) fn truncate(label: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inner_views::InnerWindows;
     use crate::remote::ScriptedTransport;
     use crate::reset::reset_blocker;
     use bevy::ecs::system::RunSystemOnce;
+    use bevy::input::ButtonState;
+    use bevy::input::keyboard::{Key, KeyboardInput};
     use serde_json::Value;
 
     #[test]
@@ -992,11 +1286,18 @@ mod tests {
         let remote = RemoteNet::connect(transport, None, serde_json::json!({}));
         let view = NetView::of_remote(&remote);
         assert_eq!(
-            status_line(&view, RunMode::Idle, ViewMode::Interactive, None, None),
+            status_line(
+                &view,
+                None,
+                RunMode::Idle,
+                ViewMode::Interactive,
+                None,
+                None
+            ),
             "describing   mode: idle   F: fit"
         );
         assert_eq!(
-            status_line(&view, RunMode::Idle, ViewMode::ReadOnly, None, None),
+            status_line(&view, None, RunMode::Idle, ViewMode::ReadOnly, None, None),
             "describing   mode: read-only   F: fit"
         );
         assert_eq!(
@@ -1014,6 +1315,7 @@ mod tests {
         let line = |remote: &RemoteNet, mode, outer| {
             status_line(
                 &NetView::of_remote(remote),
+                Some(Inners::Remote(remote)),
                 RunMode::Idle,
                 mode,
                 None,
@@ -1038,10 +1340,12 @@ mod tests {
              state: 5   mode: idle   in flight: 0   Backspace: up   F: fit",
             "the outer firing that touched the cabin, named for a moment"
         );
-        assert!(!remote.descend(depot, bus), "one level only");
-        assert!(line(&remote, ViewMode::Interactive, None).starts_with(
-            "transit > Depot/#1/cabin   descend goes one level down for now   fired: 0 inner"
-        ));
+        assert!(!remote.descend(depot, bus), "a passenger holds no nets");
+        assert!(
+            line(&remote, ViewMode::Interactive, None).starts_with(
+                "transit > Depot/#1/cabin   this token holds no nets   fired: 0 inner"
+            )
+        );
         assert!(remote.ascend());
         assert!(
             handle.sent_requests().is_empty(),
@@ -1050,6 +1354,30 @@ mod tests {
         assert_eq!(
             line(&remote, ViewMode::Interactive, None),
             "fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
+        );
+    }
+
+    #[test]
+    fn the_tooltip_names_every_net_a_token_holds() {
+        let net = |name: &str, count| InnerNet {
+            name: name.into(),
+            nested_id: String::new(),
+            path: None,
+            template: None,
+            count,
+        };
+        let cabin = Peek::new(9, vec![("Door".into(), 3), ("Seats".into(), 0)], vec![]);
+        assert_eq!(
+            holds_lines(&[net("cabin", 3)], &[None]),
+            ["holds cabin (3 tokens)"]
+        );
+        assert_eq!(
+            holds_lines(&[net("cabin", 3)], &[Some(cabin.clone())]),
+            ["holds cabin: Door 3"]
+        );
+        assert_eq!(
+            holds_lines(&[net("cabin", 3), net("luggage", 1)], &[Some(cabin), None]),
+            ["holds cabin, luggage", "cabin: Door 3", "luggage (1 token)"]
         );
     }
 
@@ -1125,7 +1453,8 @@ mod tests {
     }
 
     /// The buttons a read-only remote bar has whatever is selected.
-    const READ_ONLY_REMOTE: [ControlButton; 7] = [
+    const READ_ONLY_REMOTE: [ControlButton; 8] = [
+        ControlButton::Speed,
         ControlButton::Theme,
         ControlButton::Fit,
         ControlButton::Inspector,
@@ -1420,6 +1749,7 @@ mod tests {
             })
             .insert_resource(view_mode)
             .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<Theme>()
             .init_resource::<Inspector>()
             .init_resource::<ViewCamera>()
@@ -1481,6 +1811,7 @@ mod tests {
         assert_eq!(
             buttons(&mut app),
             [
+                ControlButton::Speed,
                 ControlButton::Theme,
                 ControlButton::Fit,
                 ControlButton::Inspector,
@@ -1515,7 +1846,7 @@ mod tests {
     #[test]
     fn an_interactive_bar_fires_so_the_read_only_test_means_something() {
         let mut app = bar_app(ViewMode::Interactive);
-        assert_eq!(buttons(&mut app).len(), 8);
+        assert_eq!(buttons(&mut app).len(), 9);
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::ArrowRight);
@@ -1526,11 +1857,11 @@ mod tests {
     }
 
     #[test]
-    fn switching_the_mode_removes_and_restores_the_firing_buttons_before_theme() {
+    fn switching_the_mode_removes_and_restores_the_firing_buttons_first_in_the_bar() {
         let mut app = bar_app(ViewMode::Interactive);
         *app.world_mut().resource_mut::<ViewMode>() = ViewMode::ReadOnly;
         app.update();
-        assert_eq!(buttons(&mut app).len(), 4);
+        assert_eq!(buttons(&mut app).len(), 5);
         *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
         app.update();
         app.update();
@@ -1541,11 +1872,725 @@ mod tests {
                 ControlButton::RepeatStep,
                 ControlButton::Activate,
                 ControlButton::Reset,
+                ControlButton::Speed,
                 ControlButton::Theme,
                 ControlButton::Fit,
                 ControlButton::Inspector,
                 ControlButton::Filter
             ]
         );
+    }
+
+    // ----- the speed control ----------------------------------------------
+
+    /// Presses the first button of `kind`, for one frame.
+    fn click(app: &mut App, kind: ControlButton) {
+        let mut query = app
+            .world_mut()
+            .query::<(&ControlButton, &mut Interaction)>();
+        for (button, mut interaction) in query.iter_mut(app.world_mut()) {
+            if *button == kind {
+                *interaction = Interaction::Pressed;
+                break;
+            }
+        }
+        app.update();
+        for (button, mut interaction) in query.iter_mut(app.world_mut()) {
+            if *button == kind {
+                *interaction = Interaction::None;
+            }
+        }
+    }
+
+    /// The bar on [`one_step_net`] at the default pace.
+    fn speed_app(view_mode: ViewMode) -> App {
+        let mut app = bar_app(view_mode);
+        app.insert_resource(Pace::default());
+        app.update();
+        app
+    }
+
+    fn step_tween(app: &App) -> std::time::Duration {
+        app.world().resource::<Pace>().step_tween
+    }
+
+    fn millis(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
+    /// Whether the speed panel is open, and shown.
+    fn speed_shown(app: &mut App) -> (bool, Display) {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&Node, With<speed::SpeedPanelRoot>>();
+        let display = query.single(app.world()).expect("one panel").display;
+        (app.world().resource::<SpeedPanel>().open, display)
+    }
+
+    #[test]
+    fn speed_opens_its_panel_and_minus_and_plus_change_the_pace_by_100_ms_within_bounds() {
+        use crate::view::{Departing, Tween};
+        let mut app = speed_app(ViewMode::Interactive);
+        assert_eq!(speed_shown(&mut app), (false, Display::None));
+        click(&mut app, ControlButton::Speed);
+        assert_eq!(speed_shown(&mut app), (true, Display::Flex));
+        let palette = app.world().resource::<Theme>().palette();
+        assert_eq!(
+            colour_of(&mut app, ControlButton::Speed),
+            palette.button_active,
+            "lit while open"
+        );
+
+        // A step: its token is on its way in when the pace changes.
+        press(&mut app, KeyCode::ArrowRight);
+        let in_flight = |app: &mut App| {
+            let mut query = app.world_mut().query::<(&Departing, &Tween)>();
+            query
+                .single(app.world())
+                .expect("a token on its way")
+                .1
+                .duration
+        };
+        assert_eq!(in_flight(&mut app), millis(1400));
+
+        click(&mut app, ControlButton::Faster);
+        assert_eq!(step_tween(&app), millis(1300));
+        assert_eq!(
+            app.world().resource::<Pace>().activate_tween,
+            millis(1300) * 2 / 7,
+            "Activate's moves at the same ratio"
+        );
+        assert_eq!(
+            in_flight(&mut app),
+            millis(1400),
+            "the move under way keeps its time"
+        );
+        click(&mut app, ControlButton::Slower);
+        assert_eq!(step_tween(&app), millis(1400));
+
+        // The keys, with the panel closed: `-` slower, `+` (`=`) faster.
+        click(&mut app, ControlButton::Speed);
+        assert_eq!(speed_shown(&mut app), (false, Display::None));
+        press(&mut app, KeyCode::Minus);
+        assert_eq!(step_tween(&app), millis(1500));
+        press(&mut app, KeyCode::NumpadSubtract);
+        assert_eq!(step_tween(&app), millis(1600));
+        press(&mut app, KeyCode::Equal);
+        assert_eq!(step_tween(&app), millis(1500));
+        press(&mut app, KeyCode::NumpadAdd);
+        assert_eq!(step_tween(&app), millis(1400));
+
+        // Clamped at both ends.
+        app.world_mut()
+            .resource_mut::<Pace>()
+            .set_step_tween(Pace::MIN_STEP_TWEEN);
+        press(&mut app, KeyCode::Equal);
+        click(&mut app, ControlButton::Faster);
+        assert_eq!(step_tween(&app), millis(100));
+        app.world_mut()
+            .resource_mut::<Pace>()
+            .set_step_tween(Pace::MAX_STEP_TWEEN);
+        press(&mut app, KeyCode::Minus);
+        click(&mut app, ControlButton::Slower);
+        assert_eq!(step_tween(&app), millis(5000));
+
+        // A read-only view drives nothing, and still sets its pace.
+        let mut app = speed_app(ViewMode::ReadOnly);
+        press(&mut app, KeyCode::Equal);
+        assert_eq!(step_tween(&app), millis(1300));
+    }
+
+    /// How far along the track the thumb is, in per cent.
+    fn thumb(app: &mut App) -> f32 {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&Node, With<speed::SpeedThumb>>();
+        match query.single(app.world()).expect("one thumb").left {
+            Val::Percent(at) => at,
+            other => panic!("the thumb is placed in per cent, not {other:?}"),
+        }
+    }
+
+    /// Whether the thumb is where `n` ms sits on the track.
+    fn thumb_at(app: &mut App, n: u64) -> bool {
+        (thumb(app) - 100.0 * speed::slider_share(millis(n))).abs() < 1e-3
+    }
+
+    /// Presses the track at `x`, from 0 at its left end to 1 at its right,
+    /// or moves the pointer over it there, for one frame.
+    fn set_track(app: &mut App, interaction: Interaction, x: f32) {
+        use bevy::ui::RelativeCursorPosition;
+        let mut query = app.world_mut().query_filtered::<(
+            &mut Interaction,
+            &mut RelativeCursorPosition,
+        ), With<speed::SpeedTrack>>();
+        let (mut pressed, mut cursor) = query.single_mut(app.world_mut()).expect("a track");
+        *pressed = interaction;
+        // Bevy measures it from the node's centre.
+        cursor.normalized = Some(Vec2::new(x - 0.5, 0.0));
+        cursor.cursor_over = (0.0..=1.0).contains(&x);
+        app.update();
+    }
+
+    /// What the speed control's box shows.
+    fn number(app: &mut App) -> String {
+        text_of::<speed::SpeedText>(app).expect("the box's text")
+    }
+
+    #[test]
+    fn the_slider_sets_the_pace_from_the_cursor_and_the_panel_shows_what_the_pace_holds() {
+        let mut app = speed_app(ViewMode::Interactive);
+        click(&mut app, ControlButton::Speed);
+        assert_eq!(number(&mut app), "1400 ms");
+        assert!(thumb_at(&mut app, 1400));
+        assert!(
+            (thumb(&mut app) - 32.5).abs() < 0.1,
+            "a third of the way along, logarithmic: three quarters on a linear track"
+        );
+
+        // A change from code shows in the control.
+        app.world_mut()
+            .resource_mut::<Pace>()
+            .set_step_tween(millis(2550));
+        app.update();
+        assert_eq!(number(&mut app), "2550 ms");
+        assert!(thumb_at(&mut app, 2550));
+
+        // A click halfway along the track: √(100 × 5000) ≈ 707 ms, to the
+        // nearest 10.
+        set_track(&mut app, Interaction::Pressed, 0.5);
+        assert_eq!(step_tween(&app), millis(710));
+        assert_eq!(number(&mut app), "710 ms");
+        assert!(thumb_at(&mut app, 710));
+        // Dragged on to three quarters: 266 ms, to the nearest 10.
+        set_track(&mut app, Interaction::Pressed, 0.75);
+        assert_eq!(step_tween(&app), millis(270));
+        assert_eq!(
+            app.world().resource::<Pace>().activate_tween,
+            millis(270) * 2 / 7
+        );
+        // Released: the pointer moves over it and nothing changes.
+        set_track(&mut app, Interaction::Hovered, 0.25);
+        assert_eq!(step_tween(&app), millis(270));
+        // `slower` and `faster` step 100 ms from wherever the slider left
+        // it, and from a time no slider gives.
+        click(&mut app, ControlButton::Faster);
+        assert_eq!(step_tween(&app), millis(170));
+        click(&mut app, ControlButton::Slower);
+        assert_eq!(step_tween(&app), millis(270));
+        app.world_mut()
+            .resource_mut::<Pace>()
+            .set_step_tween(millis(1325));
+        click(&mut app, ControlButton::Slower);
+        assert_eq!(step_tween(&app), millis(1425));
+        press(&mut app, KeyCode::Equal);
+        assert_eq!(step_tween(&app), millis(1325));
+        // Dragged on past the left end, still pressed: the longest.
+        set_track(&mut app, Interaction::Pressed, 0.6);
+        set_track(&mut app, Interaction::Pressed, -0.4);
+        assert_eq!(step_tween(&app), millis(5000));
+        assert_eq!(
+            app.world().resource::<Pace>().activate_tween,
+            millis(5000) * 2 / 7
+        );
+        // Released: the pointer moves over it and nothing changes.
+        set_track(&mut app, Interaction::Hovered, 0.5);
+        assert_eq!(step_tween(&app), millis(5000));
+    }
+
+    // ----- the speed control's box ----------------------------------------
+
+    /// Types `key` (`code` on the keyboard) as a window does: a
+    /// `KeyboardInput` for the box, and the key pressed for the bar's
+    /// keyboard, for one frame.
+    fn type_key(app: &mut App, code: KeyCode, key: Key) {
+        app.world_mut().write_message(KeyboardInput {
+            key_code: code,
+            logical_key: key,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        press(app, code);
+    }
+
+    /// Types `digits`, one a frame.
+    fn type_digits(app: &mut App, digits: &str) {
+        const CODES: [KeyCode; 10] = [
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        for digit in digits.chars() {
+            let code = CODES[digit.to_digit(10).expect("a digit") as usize];
+            type_key(app, code, Key::Character(digit.to_string().into()));
+        }
+    }
+
+    fn backspace(app: &mut App, times: usize) {
+        for _ in 0..times {
+            type_key(app, KeyCode::Backspace, Key::Backspace);
+        }
+    }
+
+    fn enter(app: &mut App) {
+        type_key(app, KeyCode::Enter, Key::Enter);
+    }
+
+    fn escape(app: &mut App) {
+        type_key(app, KeyCode::Escape, Key::Escape);
+    }
+
+    /// Whether the box is being typed in.
+    fn editing(app: &App) -> bool {
+        app.world().resource::<SpeedDraft>().editing()
+    }
+
+    /// The colour of the box's border.
+    fn number_border(app: &mut App) -> Color {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&BorderColor, With<speed::SpeedBox>>();
+        query.single(app.world()).expect("one box").top
+    }
+
+    /// A press of the left mouse button for one frame, on the first button
+    /// of `on`, or on nothing of the bar's (the canvas, say).
+    fn mouse_click(app: &mut App, on: Option<ControlButton>) {
+        let mut query = app
+            .world_mut()
+            .query::<(&ControlButton, &mut Interaction)>();
+        if let Some((_, mut interaction)) = query
+            .iter_mut(app.world_mut())
+            .find(|(button, _)| Some(**button) == on)
+        {
+            *interaction = Interaction::Pressed;
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        for (_, mut interaction) in query.iter_mut(app.world_mut()) {
+            interaction.set_if_neq(Interaction::None);
+        }
+        let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        mouse.release(MouseButton::Left);
+        mouse.clear();
+    }
+
+    #[test]
+    fn a_click_on_the_time_types_it_enter_sets_it_and_escape_drops_it() {
+        let mut app = speed_app(ViewMode::Interactive);
+        click(&mut app, ControlButton::Speed);
+        let palette = app.world().resource::<Theme>().palette();
+        assert_eq!(number(&mut app), "1400 ms");
+        assert_eq!(number_border(&mut app), palette.button_idle);
+        assert!(!editing(&app));
+
+        click(&mut app, ControlButton::Millis);
+        assert!(editing(&app));
+        assert_eq!(number(&mut app), "1400|", "the digits and a caret");
+        assert_eq!(
+            number_border(&mut app),
+            palette.button_active,
+            "the border in the active colour"
+        );
+        backspace(&mut app, 4);
+        assert_eq!(number(&mut app), "|");
+        backspace(&mut app, 1);
+        assert_eq!(number(&mut app), "|", "nothing left to take off");
+        type_digits(&mut app, "300");
+        assert_eq!(number(&mut app), "300|");
+        assert_eq!(step_tween(&app), millis(1400), "nothing set while typing");
+        enter(&mut app);
+        assert!(!editing(&app));
+        assert_eq!(step_tween(&app), millis(300));
+        assert_eq!(
+            app.world().resource::<Pace>().activate_tween,
+            millis(300) * 2 / 7,
+            "Activate's moves at the same ratio"
+        );
+        assert_eq!(number(&mut app), "300 ms");
+        assert_eq!(number_border(&mut app), palette.button_idle);
+        assert!(thumb_at(&mut app, 300), "the thumb follows a typed time");
+
+        // Clamped at both ends.
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 3);
+        type_digits(&mut app, "50");
+        enter(&mut app);
+        assert_eq!(step_tween(&app), millis(100));
+        click(&mut app, ControlButton::Millis);
+        type_digits(&mut app, "0000");
+        assert_eq!(number(&mut app), "100000|", "six digits at most");
+        enter(&mut app);
+        assert_eq!(step_tween(&app), millis(5000));
+        assert_eq!(number(&mut app), "5000 ms");
+        assert!(thumb_at(&mut app, 5000));
+
+        // An empty draft leaves the time alone.
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 4);
+        enter(&mut app);
+        assert!(!editing(&app));
+        assert_eq!(step_tween(&app), millis(5000));
+        assert_eq!(number(&mut app), "5000 ms");
+
+        // Escape drops what was typed, and the box shows `Pace` again.
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 3);
+        type_digits(&mut app, "9");
+        assert_eq!(number(&mut app), "59|");
+        escape(&mut app);
+        assert!(!editing(&app));
+        assert_eq!(step_tween(&app), millis(5000));
+        assert_eq!(number(&mut app), "5000 ms");
+        assert_eq!(number_border(&mut app), palette.button_idle);
+    }
+
+    #[test]
+    fn while_the_time_is_typed_the_bars_keys_are_off_and_anything_but_a_digit_is_ignored() {
+        use petritype::PlaceId;
+        let mut app = speed_app(ViewMode::Interactive);
+        click(&mut app, ControlButton::Speed);
+        let place = Selection::Place(PlaceId::new(0));
+        *app.world_mut().resource_mut::<Selection>() = place;
+        click(&mut app, ControlButton::Millis);
+        let before = effects(&app);
+        for (code, key) in [
+            (KeyCode::KeyT, Key::Character("t".into())),
+            (KeyCode::KeyI, Key::Character("i".into())),
+            (KeyCode::KeyK, Key::Character("k".into())),
+            (KeyCode::KeyP, Key::Character("p".into())),
+            (KeyCode::KeyR, Key::Character("r".into())),
+            (KeyCode::Space, Key::Space),
+            (KeyCode::ArrowRight, Key::ArrowRight),
+            (KeyCode::Minus, Key::Character("-".into())),
+            (KeyCode::NumpadSubtract, Key::Character("-".into())),
+            (KeyCode::Equal, Key::Character("=".into())),
+            (KeyCode::NumpadAdd, Key::Character("+".into())),
+        ] {
+            type_key(&mut app, code, key);
+            assert_eq!(effects(&app), before, "{code:?} is not the bar's");
+            assert_eq!(number(&mut app), "1400|", "{code:?} is not a digit");
+        }
+        assert_eq!(fired(&app), 0);
+        // Escape ends the edit, and leaves the selection alone.
+        escape(&mut app);
+        assert!(!editing(&app));
+        assert_eq!(*app.world().resource::<Selection>(), place);
+        assert_eq!(effects(&app), before);
+        // The keys are the bar's again.
+        press(&mut app, KeyCode::Escape);
+        assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+        press(&mut app, KeyCode::Minus);
+        assert_eq!(step_tween(&app), millis(1500));
+    }
+
+    #[test]
+    fn while_the_time_is_typed_enter_does_not_descend_and_backspace_does_not_go_up() {
+        use crate::remote::testing::cabin;
+        use petritype::{PlaceId, TokenId};
+        let (mut app, handle) = remote_bar_app(ViewMode::ReadOnly);
+        click(&mut app, ControlButton::Speed);
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: PlaceId::new(0),
+            token: TokenId::new(1),
+        };
+        app.update();
+        handle.take_sent();
+        let descended = |app: &App| app.world().resource::<RemoteNet>().address().is_some();
+
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 1);
+        assert_eq!(number(&mut app), "140|");
+        enter(&mut app);
+        assert_eq!(step_tween(&app), millis(140));
+        assert!(!descended(&app), "Enter set the time, and did not descend");
+        assert!(sent(&handle, "get_state").is_none());
+
+        // Not typing, Enter descends: the bus is still selected.
+        press(&mut app, KeyCode::Enter);
+        assert!(descended(&app));
+        let (id, _) = sent(&handle, "get_state").expect("the inner state is asked for");
+        handle.push(serde_json::json!({ "id": id, "result": cabin(2) }).to_string());
+        app.update();
+        app.update();
+
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 1);
+        assert_eq!(number(&mut app), "14|");
+        assert!(
+            descended(&app),
+            "Backspace took a digit off, and did not go up"
+        );
+        escape(&mut app);
+        assert!(descended(&app));
+        assert_eq!(step_tween(&app), millis(140));
+        // Not typing, Backspace goes up.
+        press(&mut app, KeyCode::Backspace);
+        assert!(!descended(&app));
+    }
+
+    #[test]
+    fn a_click_elsewhere_sets_the_typed_time_and_a_click_on_the_box_does_not() {
+        let mut app = speed_app(ViewMode::Interactive);
+        click(&mut app, ControlButton::Speed);
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 4);
+        type_digits(&mut app, "900");
+        mouse_click(&mut app, Some(ControlButton::Millis));
+        assert!(editing(&app), "a click on the box goes on typing");
+        assert_eq!(number(&mut app), "900|");
+        mouse_click(&mut app, None);
+        assert!(!editing(&app));
+        assert_eq!(step_tween(&app), millis(900));
+        assert_eq!(number(&mut app), "900 ms");
+        assert!(thumb_at(&mut app, 900));
+
+        // A click on `faster` sets what was typed, then goes faster from it.
+        click(&mut app, ControlButton::Millis);
+        backspace(&mut app, 3);
+        type_digits(&mut app, "600");
+        mouse_click(&mut app, Some(ControlButton::Faster));
+        assert!(!editing(&app));
+        assert_eq!(step_tween(&app), millis(500));
+
+        // The panel closed under an edit, by an app: the edit is dropped,
+        // and the keys are the bar's again.
+        click(&mut app, ControlButton::Millis);
+        type_digits(&mut app, "1");
+        assert_eq!(number(&mut app), "5001|");
+        app.world_mut().resource_mut::<SpeedPanel>().open = false;
+        app.update();
+        assert!(!editing(&app));
+        assert_eq!(step_tween(&app), millis(500));
+        assert_eq!(number(&mut app), "500 ms");
+        press(&mut app, KeyCode::Minus);
+        assert_eq!(step_tween(&app), millis(600));
+    }
+
+    // ----- the key tooltips -----------------------------------------------
+
+    /// The bar with a window and a clock: frames of 16 ms, the pointer on
+    /// the bar.
+    fn tip_app(view_mode: ViewMode) -> App {
+        use bevy::time::TimeUpdateStrategy;
+        let mut app = speed_app(view_mode);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(millis(16)));
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(100.0, 20.0)));
+        app.world_mut().spawn((window, PrimaryWindow));
+        app.update();
+        app
+    }
+
+    /// Rests the pointer on the first button of `kind` for `frames` frames,
+    /// every other button left alone.
+    fn rest_on(app: &mut App, kind: Option<ControlButton>, frames: usize) {
+        let mut query = app
+            .world_mut()
+            .query::<(&ControlButton, &mut Interaction)>();
+        let mut found = false;
+        for (button, mut interaction) in query.iter_mut(app.world_mut()) {
+            let wanted = if Some(*button) == kind && !found {
+                found = true;
+                Interaction::Hovered
+            } else {
+                Interaction::None
+            };
+            interaction.set_if_neq(wanted);
+        }
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+
+    /// What the tooltip says, if it is shown.
+    fn tip(app: &mut App) -> Option<String> {
+        let mut query = app.world_mut().query_filtered::<&Node, With<Tooltip>>();
+        let shown = query.single(app.world()).expect("a tooltip").display != Display::None;
+        shown.then(|| text_of::<TooltipText>(app).unwrap_or_default())
+    }
+
+    #[test]
+    fn a_button_names_its_key_after_400_ms_and_a_dim_reset_says_why_after_it() {
+        let mut app = tip_app(ViewMode::Interactive);
+        rest_on(&mut app, Some(ControlButton::Step), 25);
+        assert_eq!(tip(&mut app), None, "384 ms: not yet");
+        rest_on(&mut app, Some(ControlButton::Step), 1);
+        assert_eq!(tip(&mut app).as_deref(), Some("Right"), "400 ms");
+        // Off the button: gone at once.
+        rest_on(&mut app, None, 1);
+        assert_eq!(tip(&mut app), None);
+        // Another button starts the wait again.
+        rest_on(&mut app, Some(ControlButton::Theme), 5);
+        assert_eq!(tip(&mut app), None);
+        rest_on(&mut app, Some(ControlButton::Theme), 25);
+        assert_eq!(tip(&mut app).as_deref(), Some("T"));
+
+        // This net is not resettable: the key, then why Reset is dim.
+        rest_on(&mut app, Some(ControlButton::Reset), 30);
+        let reset = tip(&mut app).expect("a tooltip over Reset");
+        assert!(
+            reset.starts_with("R\nReset is off. "),
+            "the key first, then the reason: {reset}"
+        );
+        // Activate has no key and is never dim.
+        rest_on(&mut app, Some(ControlButton::Activate), 30);
+        assert_eq!(tip(&mut app), None);
+
+        // The speed control's buttons say which way they go.
+        click(&mut app, ControlButton::Speed);
+        rest_on(&mut app, Some(ControlButton::Speed), 30);
+        assert_eq!(
+            tip(&mut app).as_deref(),
+            Some("- / +\nslower / faster: 100 ms more / less per move")
+        );
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<PrimaryWindow>>();
+        query
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(120.0, 60.0)));
+        rest_on(&mut app, Some(ControlButton::Faster), 30);
+        assert_eq!(tip(&mut app).as_deref(), Some("+\n100 ms less per move"));
+        rest_on(&mut app, Some(ControlButton::Slower), 30);
+        assert_eq!(tip(&mut app).as_deref(), Some("-\n100 ms more per move"));
+    }
+
+    #[test]
+    fn the_time_says_how_to_type_it_after_400_ms() {
+        let mut app = tip_app(ViewMode::ReadOnly);
+        click(&mut app, ControlButton::Speed);
+        rest_on(&mut app, Some(ControlButton::Millis), 25);
+        assert_eq!(tip(&mut app), None, "384 ms: not yet");
+        rest_on(&mut app, Some(ControlButton::Millis), 1);
+        assert_eq!(
+            tip(&mut app).as_deref(),
+            Some("type ms per move: Enter sets it, Escape cancels"),
+            "400 ms"
+        );
+        // Typing in it, the tooltip stays.
+        click(&mut app, ControlButton::Millis);
+        rest_on(&mut app, Some(ControlButton::Millis), 26);
+        assert!(editing(&app));
+        assert_eq!(tip(&mut app).as_deref(), Some(speed::NUMBER_TIP));
+        rest_on(&mut app, None, 1);
+        assert_eq!(tip(&mut app), None);
+    }
+
+    /// What pressing a key or a button may change in [`bar_app`].
+    #[derive(Debug, PartialEq)]
+    struct Effects {
+        mode: RunMode,
+        phase: crate::run::StepPhase,
+        theme: Theme,
+        inspector: bool,
+        filter_bar: bool,
+        panel: bool,
+        speed: bool,
+        pace: Pace,
+        resets: usize,
+    }
+
+    fn effects(app: &App) -> Effects {
+        let world = app.world();
+        Effects {
+            mode: *world.resource::<RunMode>(),
+            phase: world.resource::<Stepper>().phase(),
+            theme: *world.resource::<Theme>(),
+            inspector: world.resource::<Inspector>().open,
+            filter_bar: world.resource::<FilterBar>().open,
+            panel: world.resource::<SidePanel>().open,
+            speed: world.resource::<SpeedPanel>().open,
+            pace: *world.resource::<Pace>(),
+            resets: world
+                .resource::<bevy::ecs::message::Messages<ResetNet>>()
+                .len(),
+        }
+    }
+
+    #[test]
+    fn every_bound_key_is_named_in_its_buttons_tooltip_and_does_what_the_button_does() {
+        for (k, (button, _, _)) in KEYS.iter().enumerate() {
+            assert!(
+                KEYS[k + 1..].iter().all(|(other, _, _)| other != button),
+                "one entry per button: {button:?}"
+            );
+        }
+        let codes: Vec<KeyCode> = KEYS
+            .iter()
+            .flat_map(|(_, codes, _)| codes.iter().copied())
+            .collect();
+        let distinct: std::collections::HashSet<KeyCode> = codes.iter().copied().collect();
+        assert_eq!(distinct.len(), codes.len(), "no key bound twice");
+        let names: Vec<(ControlButton, &str)> = KEYS
+            .iter()
+            .map(|(button, _, name)| (*button, *name))
+            .collect();
+        for named in [
+            (ControlButton::Step, "Right"),
+            (ControlButton::RepeatStep, "Space"),
+            (ControlButton::Reset, "R"),
+            (ControlButton::Theme, "T"),
+            (ControlButton::Fit, "F"),
+            (ControlButton::Inspector, "I"),
+            (ControlButton::Filter, "K"),
+            (ControlButton::Descend, "Enter"),
+            (ControlButton::Panel, "P"),
+            (ControlButton::Up, "Backspace"),
+            (ControlButton::Slower, "-"),
+            (ControlButton::Faster, "+"),
+        ] {
+            assert!(names.contains(&named), "{named:?}");
+        }
+        assert_eq!(names.len(), 12);
+        for (button, codes, name) in KEYS {
+            assert!(!codes.is_empty() && !name.is_empty(), "{button:?}");
+            let tip = button_tip(button, None).expect("a tooltip");
+            assert_eq!(tip.lines().next(), Some(name), "{button:?}: the key first");
+        }
+        for button in [
+            ControlButton::Activate,
+            ControlButton::Window,
+            ControlButton::ClearFilter,
+        ] {
+            assert_eq!(button_tip(button, None), None, "{button:?} has no key");
+        }
+        assert_eq!(
+            button_tip(ControlButton::Window, Some("why")).as_deref(),
+            Some("why"),
+            "a dim reason alone"
+        );
+
+        // Each key does what its button does. Fit's is the camera's.
+        for (button, codes, _) in KEYS {
+            if button == ControlButton::Fit {
+                continue;
+            }
+            let mut by_button = speed_app(ViewMode::Interactive);
+            by_button.world_mut().spawn((button, Interaction::Pressed));
+            by_button.update();
+            let before = effects(&speed_app(ViewMode::Interactive));
+            let after = effects(&by_button);
+            if !matches!(button, ControlButton::Descend | ControlButton::Up) {
+                assert_ne!(before, after, "{button:?} does something here");
+            }
+            for &code in codes {
+                let mut by_key = speed_app(ViewMode::Interactive);
+                press(&mut by_key, code);
+                assert_eq!(effects(&by_key), after, "{code:?} as {button:?}");
+            }
+        }
     }
 }

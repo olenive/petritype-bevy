@@ -1,0 +1,504 @@
+//! Where an edge's arrow runs, and the route a token takes along it.
+//!
+//! [`arrow`] is the one place the shape of an edge is worked out: straight
+//! between the two nodes' outlines for a forward edge, a quadratic curve
+//! bowing out to the side for a back-edge the layout set aside, and from a
+//! ghost to its transition for a ghosted place. The renderer draws every
+//! edge, the canvas's and the panes', through the points it returns, and
+//! the mirror moves every token through the same points, so that a token
+//! can never leave the arrow it travels (DESIGN §3.8).
+//!
+//! A consumed token's route ([`route_in`]) runs from where it is to the
+//! arrow's start on its place's outline, along the arrow to its end on the
+//! transition's, and on to the transition's centre, where it is absorbed.
+//! A produced token's ([`route_out`]) is the reverse: from the transition's
+//! centre to the arrow's start on the transition's outline, along it, and
+//! from its end on the place's outline to the token's slot, which the
+//! mirror adds once it knows it. A token that comes through a ghost goes to
+//! the ghost's centre instead, and snaps into its slot from there.
+
+use bevy::prelude::*;
+use petritype::{PlaceId, TransitionId};
+
+use crate::layout::{GhostSide, Layout, LayoutNode};
+use crate::view::Tween;
+
+/// How many straight segments a curved back-edge is drawn with.
+pub(crate) const CURVE_SEGMENTS: usize = 20;
+
+// A route along a back-edge is its arrow and the two ends beyond it.
+const _: () = assert!(CURVE_SEGMENTS + 3 <= Tween::MAX_POINTS);
+
+/// The outline of a node, as far as an arrow is concerned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Shape {
+    /// A place or a ghost, of this radius.
+    Circle(f32),
+    /// A transition.
+    Box,
+}
+
+/// Where a ray from a node's centre toward `toward` leaves the node's
+/// shape, so that an arrow starts and ends on the outline and its head is
+/// not hidden under the node.
+pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2) -> Vec2 {
+    let direction = (toward - centre).normalize_or_zero();
+    if direction == Vec2::ZERO {
+        return centre;
+    }
+    let reach = if let Shape::Circle(radius) = shape {
+        radius
+    } else {
+        let half = layout.transition_size / 2.0;
+        let along_x = if direction.x.abs() > f32::EPSILON {
+            half.x / direction.x.abs()
+        } else {
+            f32::INFINITY
+        };
+        let along_y = if direction.y.abs() > f32::EPSILON {
+            half.y / direction.y.abs()
+        } else {
+            f32::INFINITY
+        };
+        along_x.min(along_y)
+    };
+    centre + direction * (reach + 2.0)
+}
+
+/// The points the arrow of an edge from the node at `from` to the node at
+/// `to` is drawn through, from its start on `from`'s outline to its tip on
+/// `to`'s; the last segment is the one the arrowhead is drawn on.
+///
+/// A forward edge is two points. A back-edge bows out to the side the ranks
+/// do not grow toward, as a quadratic curve through a control point off to
+/// that side: [`CURVE_SEGMENTS`] samples of it and then its end, so
+/// `CURVE_SEGMENTS + 1` points.
+pub(crate) fn arrow(
+    layout: &Layout,
+    from: Vec2,
+    from_shape: Shape,
+    to: Vec2,
+    to_shape: Shape,
+    back: bool,
+) -> Vec<Vec2> {
+    if !back {
+        return vec![
+            boundary(layout, from, from_shape, to),
+            boundary(layout, to, to_shape, from),
+        ];
+    }
+    let control = (from + to) / 2.0 + layout.bow_side() * layout.bow(from, to);
+    let start = boundary(layout, from, from_shape, control);
+    let end = boundary(layout, to, to_shape, control);
+    let at = |t: f32| {
+        let u = 1.0 - t;
+        u * u * start + 2.0 * u * t * control + t * t * end
+    };
+    let mut points: Vec<Vec2> = (0..CURVE_SEGMENTS)
+        .map(|i| at(i as f32 / CURVE_SEGMENTS as f32))
+        .collect();
+    points.push(end);
+    points
+}
+
+/// The arrow of the edge joining `place` and `transition` on `side`, as the
+/// renderer draws it: from the place to the transition for an input edge,
+/// the other way for an output one; through the place's ghost beside the
+/// transition when it has one there; curved when the layout set the edge
+/// aside. `None` when the layout has placed neither the place nor a ghost
+/// of it, or not the transition.
+pub(crate) fn edge_arrow(
+    layout: &Layout,
+    place: PlaceId,
+    transition: TransitionId,
+    side: GhostSide,
+) -> Option<Vec<Vec2>> {
+    let (end, shape) = match layout.ghost_position(place, transition, side) {
+        Some(ghost) => (ghost, Shape::Circle(layout.ghost_radius)),
+        None => (
+            layout.position_of_place(place)?,
+            Shape::Circle(layout.place_radius),
+        ),
+    };
+    let centre = layout.position_of_transition(transition)?;
+    let (place, transition) = (LayoutNode::Place(place), LayoutNode::Transition(transition));
+    Some(match side {
+        GhostSide::Input => arrow(
+            layout,
+            end,
+            shape,
+            centre,
+            Shape::Box,
+            layout.is_back_edge(place, transition),
+        ),
+        GhostSide::Output => arrow(
+            layout,
+            centre,
+            Shape::Box,
+            end,
+            shape,
+            layout.is_back_edge(transition, place),
+        ),
+    })
+}
+
+/// The route a token consumed from `place` takes into `transition`: from
+/// `at`, where it is (its slot, or the ghost it leaves from), along the
+/// input edge's arrow to the transition's centre. Straight from `at` to the
+/// centre when the layout has no arrow for the edge, and `None` when it has
+/// not placed the transition.
+pub(crate) fn route_in(
+    layout: &Layout,
+    at: Vec2,
+    place: PlaceId,
+    transition: TransitionId,
+) -> Option<Vec<Vec2>> {
+    let centre = layout.position_of_transition(transition)?;
+    let mut route = vec![at];
+    route.extend(edge_arrow(layout, place, transition, GhostSide::Input).unwrap_or_default());
+    route.push(centre);
+    Some(route)
+}
+
+/// The route a token takes out of `transition` toward `place`, up to the
+/// place: from the transition's centre along the arrow between them (the
+/// output edge's for a token the transition produced, `side` being
+/// [`GhostSide::Output`]; the input edge's backwards for one a failed
+/// firing gave back, [`GhostSide::Input`]) to where it meets the place's
+/// outline, or on to the centre of the place's ghost when the token comes
+/// through one. The slot it then goes to is the caller's to add. `None`
+/// when the layout has not placed the transition.
+pub(crate) fn route_out(
+    layout: &Layout,
+    transition: TransitionId,
+    place: PlaceId,
+    side: GhostSide,
+) -> Option<Vec<Vec2>> {
+    let centre = layout.position_of_transition(transition)?;
+    let mut arrow = edge_arrow(layout, place, transition, side).unwrap_or_default();
+    if side == GhostSide::Input {
+        arrow.reverse();
+    }
+    let mut route = vec![centre];
+    route.extend(arrow);
+    if let Some(ghost) = layout.ghost_position(place, transition, side) {
+        route.push(ghost);
+    }
+    Some(route)
+}
+
+#[cfg(test)]
+mod tests {
+    use petritype::{EdgeInfo, EdgeKind};
+
+    use super::*;
+    use crate::layout::Ghosting;
+
+    /// `A -> T -> B`, and `T -> A` too, which the layout sets aside to
+    /// break the cycle: a forward input edge, a forward output edge and a
+    /// back-edge. With `ghosted`, `T` reads `Hub` too, ghosted.
+    fn laid_out(ghosted: bool) -> (Layout, PlaceId, PlaceId, PlaceId, TransitionId) {
+        let (a, b, hub, t) = (
+            PlaceId::new(0),
+            PlaceId::new(1),
+            PlaceId::new(2),
+            TransitionId::new(0),
+        );
+        let mut layout = if ghosted {
+            Layout::default().with_ghosting(Ghosting::named(["Hub"]))
+        } else {
+            Layout::default()
+        };
+        let input = |place| EdgeInfo::Input {
+            place,
+            transition: t,
+            kind: EdgeKind::Take,
+            filter: None,
+        };
+        let output = |place, slot| EdgeInfo::Output {
+            transition: t,
+            place,
+            slot,
+        };
+        layout.compute_named(
+            [
+                (a, "A".to_string()),
+                (b, "B".to_string()),
+                (hub, "Hub".to_string()),
+            ],
+            [(t, "T".to_string())],
+            [input(a), output(b, 0), output(a, 1)]
+                .into_iter()
+                .chain(ghosted.then(|| input(hub))),
+        );
+        (layout, a, b, hub, t)
+    }
+
+    /// The distance from `point` to the segment `a`-`b`.
+    fn off_segment(point: Vec2, a: Vec2, b: Vec2) -> f32 {
+        let along = (point - a).dot(b - a) / (b - a).length_squared();
+        point.distance(a + (b - a) * along.clamp(0.0, 1.0))
+    }
+
+    #[test]
+    fn a_forward_edge_is_straight_between_the_two_outlines() {
+        let (layout, a, _, _, t) = laid_out(false);
+        let (place, centre) = (
+            layout.position_of_place(a).unwrap(),
+            layout.position_of_transition(t).unwrap(),
+        );
+        let points = edge_arrow(&layout, a, t, GhostSide::Input).unwrap();
+        assert_eq!(
+            points,
+            [
+                boundary(&layout, place, Shape::Circle(layout.place_radius), centre),
+                boundary(&layout, centre, Shape::Box, place),
+            ]
+        );
+        assert!((points[0].distance(place) - (layout.place_radius + 2.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_back_edge_bows_off_its_chord_by_the_bow() {
+        let (layout, a, _, _, t) = laid_out(false);
+        assert!(layout.is_back_edge(LayoutNode::Transition(t), LayoutNode::Place(a)));
+        let points = edge_arrow(&layout, a, t, GhostSide::Output).unwrap();
+        assert_eq!(points.len(), CURVE_SEGMENTS + 1);
+        let (start, end) = (points[0], points[CURVE_SEGMENTS]);
+        let (from, to) = (
+            layout.position_of_transition(t).unwrap(),
+            layout.position_of_place(a).unwrap(),
+        );
+        // The curve's midpoint is half the control point's offset off the
+        // chord, to the bow's side.
+        let middle = points[CURVE_SEGMENTS / 2];
+        let control = (from + to) / 2.0 + layout.bow_side() * layout.bow(from, to);
+        let expected = 0.25 * start + 0.5 * control + 0.25 * end;
+        assert!(middle.distance(expected) < 1e-3);
+        assert!(off_segment(middle, start, end) > layout.bow(from, to) / 4.0);
+        assert!((middle - (start + end) / 2.0).dot(layout.bow_side()) > 0.0);
+    }
+
+    #[test]
+    fn a_consumed_tokens_route_runs_from_its_slot_along_the_arrow_to_the_centre() {
+        let (layout, a, _, _, t) = laid_out(false);
+        let slot = layout.position_of_token(a, 3).unwrap();
+        let arrow = edge_arrow(&layout, a, t, GhostSide::Input).unwrap();
+        let route = route_in(&layout, slot, a, t).unwrap();
+        assert_eq!(route.first(), Some(&slot));
+        assert_eq!(
+            route[1..route.len() - 1],
+            arrow[..],
+            "the arrow, start to tip"
+        );
+        assert_eq!(route.last(), layout.position_of_transition(t).as_ref());
+    }
+
+    #[test]
+    fn a_produced_tokens_route_is_the_reverse_ending_where_the_arrow_meets_the_place() {
+        let (layout, a, b, _, t) = laid_out(false);
+        let centre = layout.position_of_transition(t).unwrap();
+        // Forward, `T -> B`.
+        let arrow = edge_arrow(&layout, b, t, GhostSide::Output).unwrap();
+        let route = route_out(&layout, t, b, GhostSide::Output).unwrap();
+        assert_eq!(route[0], centre);
+        assert_eq!(route[1..], arrow[..]);
+        let place = layout.position_of_place(b).unwrap();
+        assert!(
+            (route.last().unwrap().distance(place) - (layout.place_radius + 2.0)).abs() < 1e-3,
+            "it stops on the outline; the slot is added later"
+        );
+        // A token a failed firing gives back goes back along its input edge:
+        // the consumed route turned round, slot aside.
+        let slot = layout.position_of_token(a, 0).unwrap();
+        let mut back = route_in(&layout, slot, a, t).unwrap();
+        back.reverse();
+        assert_eq!(
+            route_out(&layout, t, a, GhostSide::Input).unwrap()[..],
+            back[..back.len() - 1]
+        );
+        // And along the back-edge, `T -> A`, the curve.
+        let curved = route_out(&layout, t, a, GhostSide::Output).unwrap();
+        assert_eq!(curved.len(), CURVE_SEGMENTS + 2);
+        assert_eq!(
+            curved[1..],
+            edge_arrow(&layout, a, t, GhostSide::Output).unwrap()[..]
+        );
+    }
+
+    #[test]
+    fn a_ghosted_edge_runs_from_the_ghost_to_the_transition() {
+        let (layout, _, _, hub, t) = laid_out(true);
+        let ghost = layout.ghost_position(hub, t, GhostSide::Input).unwrap();
+        let centre = layout.position_of_transition(t).unwrap();
+        let arrow = edge_arrow(&layout, hub, t, GhostSide::Input).unwrap();
+        assert_eq!(
+            arrow,
+            [
+                boundary(&layout, ghost, Shape::Circle(layout.ghost_radius), centre),
+                boundary(&layout, centre, Shape::Box, ghost),
+            ]
+        );
+        let route = route_in(&layout, ghost, hub, t).unwrap();
+        assert_eq!(route, [ghost, arrow[0], arrow[1], centre]);
+    }
+
+    /// `A -> Go -> B` and `B -> Back -> A`, with `Go` taking from a
+    /// ghosted `Hub` too: `Back -> A` is the back-edge. One token in `B`,
+    /// one in `Hub`.
+    fn looped() -> petritype::Net {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let a = b.place::<u32>("A");
+        let bb = b.place::<u32>("B");
+        let hub = b.place::<u32>("Hub");
+        b.seed(bb, [1]);
+        b.seed(hub, [2]);
+        b.transition(
+            "Go",
+            (TakeEdge(a), TakeEdge(hub)),
+            (bb,),
+            |n: u32, _: u32| (n,),
+        );
+        b.transition("Back", (TakeEdge(bb),), (a,), |n: u32| (n,));
+        b.build().expect("the net builds")
+    }
+
+    /// The mirror on [`looped`], headless, with the default pace and `Hub`
+    /// ghosted, built.
+    fn looped_app() -> App {
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::Executor;
+        use bevy::time::TimeUpdateStrategy;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ))
+            .add_plugins(MirrorPlugin)
+            .insert_resource(Layout::default().with_ghosting(Ghosting::named(["Hub"])))
+            .insert_resource(NetRes(looped()))
+            .insert_resource(Executor::Inline);
+        app.update();
+        app
+    }
+
+    #[test]
+    fn the_renderer_draws_every_edge_through_the_points_the_tokens_move_along() {
+        use crate::render::drawn_arrow;
+        use crate::view::{EdgeView, EdgeViewKind, GhostView, PlaceView, TransitionView};
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = looped_app();
+        let checked = app
+            .world_mut()
+            .run_system_once(
+                |layout: Res<Layout>,
+                 edges: Query<&EdgeView>,
+                 nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
+                 places: Query<&PlaceView>,
+                 ghosts: Query<&GhostView>,
+                 transitions: Query<&TransitionView>| {
+                    let place_of = |entity| {
+                        places
+                            .get(entity)
+                            .map(|view| view.id)
+                            .or_else(|_| ghosts.get(entity).map(|ghost| ghost.place))
+                            .expect("a place or a ghost")
+                    };
+                    let mut back = 0;
+                    for edge in &edges {
+                        let (place, transition, side) = match edge.kind {
+                            EdgeViewKind::Input(_) => (
+                                place_of(edge.from),
+                                transitions.get(edge.to).unwrap().id,
+                                GhostSide::Input,
+                            ),
+                            EdgeViewKind::Output { .. } => (
+                                place_of(edge.to),
+                                transitions.get(edge.from).unwrap().id,
+                                GhostSide::Output,
+                            ),
+                        };
+                        let drawn = drawn_arrow(&layout, edge, &nodes).expect("drawn");
+                        assert_eq!(
+                            drawn,
+                            edge_arrow(&layout, place, transition, side).unwrap(),
+                            "{edge:?}: the same points, to the bit"
+                        );
+                        back += usize::from(edge.back);
+                    }
+                    (edges.iter().count(), back)
+                },
+            )
+            .unwrap();
+        assert_eq!(checked, (5, 1), "every edge, the back-edge among them");
+    }
+
+    #[test]
+    fn a_firing_moves_its_tokens_along_the_arrows_the_canvas_draws() {
+        use crate::mirror::NetRes;
+        use crate::run::Pace;
+        use crate::view::{Departing, TokenView, ViewIndex};
+        let mut app = looped_app();
+        let (a, b, back) = (PlaceId::new(0), PlaceId::new(1), TransitionId::new(1));
+        let layout = app.world().resource::<Layout>().clone();
+        let firing = app
+            .world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .launch(back)
+            .expect("Back can fire");
+        app.update();
+
+        // In: from its slot in `B`, along the straight arrow, into `Back`.
+        let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+        let (_, tween) = departing.single(app.world()).expect("one token departs");
+        let slot = layout.position_of_token(b, 0).unwrap();
+        let points: Vec<Vec2> = tween.points().collect();
+        assert_eq!(points, route_in(&layout, slot, b, back).unwrap());
+        assert_eq!(points.len(), 4, "slot, the arrow's two ends, the centre");
+        assert_eq!(tween.duration, Pace::default().step_tween);
+
+        // Out: from `Back`'s centre along the curve of the back-edge to the
+        // token's slot in `A`.
+        let completed = firing.run();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .distribute(completed)
+            .unwrap();
+        app.update();
+        let token = app
+            .world()
+            .resource::<NetRes>()
+            .0
+            .tokens(a)
+            .next()
+            .expect("a token in A")
+            .0;
+        let entity = app.world().resource::<ViewIndex>().tokens[&token];
+        assert_eq!(app.world().get::<TokenView>(entity).unwrap().place, a);
+        let tween = app.world().get::<Tween>(entity).expect("on its way");
+        let mut expected = route_out(&layout, back, a, GhostSide::Output).unwrap();
+        expected.push(layout.position_of_token(a, 0).unwrap());
+        assert_eq!(tween.points().collect::<Vec<_>>(), expected);
+        assert_eq!(tween.corners().len(), CURVE_SEGMENTS + 1, "the whole curve");
+        assert_eq!(tween.duration, Pace::default().step_tween);
+    }
+
+    #[test]
+    fn an_edge_the_layout_does_not_have_is_crossed_straight() {
+        let (layout, _, _, _, t) = laid_out(false);
+        let stranger = PlaceId::new(9);
+        let centre = layout.position_of_transition(t).unwrap();
+        assert_eq!(
+            route_in(&layout, Vec2::ONE, stranger, t).unwrap(),
+            [Vec2::ONE, centre]
+        );
+        assert_eq!(
+            route_out(&layout, t, stranger, GhostSide::Output).unwrap(),
+            [centre]
+        );
+        assert!(route_in(&layout, Vec2::ONE, stranger, TransitionId::new(9)).is_none());
+    }
+}

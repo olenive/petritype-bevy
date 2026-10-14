@@ -24,17 +24,19 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::controls::BAR_HEIGHT;
+use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
 use crate::filter::FilterBar;
 use crate::filter_bar::FILTER_BAR_WIDTH;
+use crate::inner_nets::InnerNets;
 use crate::inner_views::SidePanel;
 use crate::layout::{Direction, Layout};
 use crate::mirror::MirrorSystems;
 use crate::pane_render::SIDE_PANEL_WIDTH;
-use crate::remote::RemoteNet;
+use crate::remote::InnerViewId;
 use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
 use crate::selection::{CanvasClick, Inspector};
+use crate::speed::SpeedDraft;
 use crate::view::ViewFilter;
 
 /// The width of the inspector panel, in logical pixels.
@@ -58,7 +60,10 @@ const ZOOM_PER_PIXEL: f32 = 0.0025;
 /// it.
 ///
 /// Read it to know whether the user has moved the view; call
-/// [`fit`](ViewCamera::fit) to put the camera back on the whole net.
+/// [`fit`](ViewCamera::fit) to put the camera back on the whole net. Each
+/// pane's camera (the side panel's, an inner window's) keeps one of its
+/// own, which its pans and zooms turn off and `F` over the pane turns back
+/// on (DESIGN §3.5).
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct ViewCamera {
     /// While true, the camera frames the whole net and reframes whenever
@@ -101,6 +106,89 @@ impl ViewCamera {
     pub fn scale_limits(&self) -> (f32, f32) {
         (self.fit_scale / ZOOM_RANGE, self.fit_scale * ZOOM_RANGE)
     }
+
+    /// Records the scale that frames the drawing now, which the zoom
+    /// limits hang off.
+    pub(crate) fn set_fit_scale(&mut self, scale: f32) {
+        if self.fit_scale != scale {
+            self.fit_scale = scale;
+        }
+    }
+
+    /// Takes a fit asked for since the last frame.
+    pub(crate) fn take_refit(&mut self) -> bool {
+        std::mem::take(&mut self.refit)
+    }
+}
+
+/// Which drawing the wheel, a drag and `F` are for: the canvas, the side
+/// panel's drawing, or an inner window's (DESIGN §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Aim {
+    /// The canvas, or nothing in particular.
+    #[default]
+    Canvas,
+    /// The side panel's drawing.
+    Panel,
+    /// The inner window with this `Window` entity.
+    Window(Entity),
+}
+
+/// Where the pointer is, and which window has the keys, as the panes see
+/// them: kept by `RenderPlugin`'s panes each frame, read by the canvas's
+/// camera, which leaves a wheel, a drag or an `F` aimed at a pane alone.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PaneAim {
+    /// What the pointer is over.
+    pub(crate) pointer: Aim,
+    /// Which drawing a key is for: an inner window that has the focus, or
+    /// whatever the pointer is over.
+    pub(crate) keys: Aim,
+}
+
+/// What the pointer is over: the side panel's drawing (`panel`, its
+/// viewport, when unfolded) or the canvas when it is in the main window
+/// at `primary`; otherwise the first inner window it is in.
+pub(crate) fn aim(
+    primary: Option<Vec2>,
+    panel: Option<Rect>,
+    windows: impl IntoIterator<Item = (Entity, bool)>,
+) -> Aim {
+    if let Some(cursor) = primary {
+        return if panel.is_some_and(|rect| rect.contains(cursor)) {
+            Aim::Panel
+        } else {
+            Aim::Canvas
+        };
+    }
+    windows
+        .into_iter()
+        .find_map(|(window, has_cursor)| has_cursor.then_some(Aim::Window(window)))
+        .unwrap_or_default()
+}
+
+/// Zooms a pane's camera, at `camera` with scale `scale`, by `factor`
+/// about the pointer at `cursor` in a viewport of size `size` (both in
+/// logical pixels, the viewport's own, origin top left), within `limits`:
+/// the canvas's [`zoom_about`], in the pane's viewport.
+pub(crate) fn zoom_pane(
+    camera: Vec2,
+    scale: f32,
+    cursor: Vec2,
+    size: Vec2,
+    factor: f32,
+    limits: (f32, f32),
+) -> (Vec2, f32) {
+    let anchor = screen_to_world(cursor, size, camera, scale);
+    zoom_about(camera, scale, anchor, factor, limits)
+}
+
+/// Where a camera at `camera` with scale `scale` goes when the pointer
+/// drags the drawing by `delta` logical pixels: the drawing follows the
+/// pointer, so the camera goes the other way (screen y grows downward,
+/// world y upward).
+pub(crate) fn pan(camera: Vec2, scale: f32, delta: Vec2) -> Vec2 {
+    camera + Vec2::new(-delta.x, delta.y) * scale
 }
 
 /// Where the pointer is, as far as the canvas is concerned: over a piece of
@@ -148,6 +236,7 @@ impl Plugin for CameraPlugin {
         app.init_resource::<ViewCamera>()
             .init_resource::<FitMargin>()
             .init_resource::<UiPointer>()
+            .init_resource::<PaneAim>()
             .add_message::<CanvasClick>()
             .add_message::<ResetNet>()
             .add_message::<MouseWheel>()
@@ -292,7 +381,7 @@ pub fn fit_view(bounds: Rect, window: Vec2, room: Rect) -> (Vec2, f32) {
 
 /// Keeps [`UiPointer`] up to date from the UI's `Interaction`s: anything
 /// hovered or pressed means the pointer belongs to the UI.
-fn track_ui_pointer(
+pub(crate) fn track_ui_pointer(
     nodes: Query<(&Interaction, Has<InspectorRoot>)>,
     mut pointer: ResMut<UiPointer>,
 ) {
@@ -306,20 +395,26 @@ fn track_ui_pointer(
     pointer.set_if_neq(now);
 }
 
-/// `F` and [`ResetNet`] frame the net again.
+/// `F` and [`ResetNet`] frame the net again; an `F` for a pane (pressed in
+/// an inner window, or with the pointer over the side panel) is the pane's,
+/// and one typed into the speed control's box is nobody's.
 fn fit_requests(
     keys: Res<ButtonInput<KeyCode>>,
+    aim: Res<PaneAim>,
+    draft: Option<Res<SpeedDraft>>,
     mut resets: MessageReader<ResetNet>,
     mut camera: ResMut<ViewCamera>,
 ) {
     let reset = resets.read().count() > 0;
-    if keys.just_pressed(KeyCode::KeyF) || reset {
+    let typing = draft.is_some_and(|draft| draft.editing());
+    let fit = key_pressed(&keys, ControlButton::Fit) && aim.keys == Aim::Canvas && !typing;
+    if fit || reset {
         camera.fit();
     }
 }
 
 /// The scale factor a wheel event asks for: below one zooms in.
-fn wheel_factor(unit: MouseScrollUnit, y: f32) -> f32 {
+pub(crate) fn wheel_factor(unit: MouseScrollUnit, y: f32) -> f32 {
     let per = match unit {
         MouseScrollUnit::Line => ZOOM_PER_LINE,
         MouseScrollUnit::Pixel => ZOOM_PER_PIXEL,
@@ -327,24 +422,32 @@ fn wheel_factor(unit: MouseScrollUnit, y: f32) -> f32 {
     (-y * per).exp()
 }
 
-/// The wheel and the pinch zoom about the pointer, unless it is over UI.
+/// The wheel and the pinch zoom about the pointer, unless it is over UI,
+/// a pane, or in another window.
 fn zoom(
     mut wheel: MessageReader<MouseWheel>,
     mut pinch: MessageReader<PinchGesture>,
     pointer: Res<UiPointer>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    aim: Res<PaneAim>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
     mut cameras: Query<(&mut Transform, &mut Projection), ViewCameraFilter>,
 ) {
-    let mut factor: f32 = wheel.read().map(|e| wheel_factor(e.unit, e.y)).product();
-    // A pinch outward is positive and means closer.
-    factor *= pinch.read().map(|p| (-p.0).exp()).product::<f32>();
-    if (factor - 1.0).abs() < 1e-6 || pointer.over_ui {
-        return;
-    }
-    let Ok(window) = windows.single() else {
+    let Ok((primary, window)) = windows.single() else {
+        wheel.clear();
+        pinch.clear();
         return;
     };
+    let mut factor: f32 = wheel
+        .read()
+        .filter(|e| e.window == primary)
+        .map(|e| wheel_factor(e.unit, e.y))
+        .product();
+    // A pinch outward is positive and means closer.
+    factor *= pinch.read().map(|p| (-p.0).exp()).product::<f32>();
+    if (factor - 1.0).abs() < 1e-6 || pointer.over_ui || aim.pointer != Aim::Canvas {
+        return;
+    }
     let Some(cursor) = window.cursor_position() else {
         return;
     };
@@ -365,10 +468,12 @@ fn zoom(
 }
 
 /// A left or middle drag pans; a left press and release in place is a
-/// click on the canvas.
+/// click on the canvas. A press over a pane is the pane's.
+#[allow(clippy::too_many_arguments)]
 fn drag(
     buttons: Res<ButtonInput<MouseButton>>,
     pointer: Res<UiPointer>,
+    aim: Res<PaneAim>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
     mut cameras: Query<(&mut Transform, &Projection), ViewCameraFilter>,
@@ -381,7 +486,7 @@ fn drag(
     let size = Vec2::new(window.width(), window.height());
     let cursor = window.cursor_position();
 
-    if press.is_none() && !pointer.over_ui {
+    if press.is_none() && !pointer.over_ui && aim.pointer == Aim::Canvas {
         for button in [MouseButton::Left, MouseButton::Middle] {
             if buttons.just_pressed(button)
                 && let Some(at) = cursor
@@ -492,19 +597,19 @@ fn refit_on_filter(
     }
 }
 
-/// Frames the net again when a remote net descends into an inner net or
+/// Frames the net again when the canvas descends into an inner net or
 /// ascends from one (DESIGN §3.5): what is shown is a different net. The
 /// fit lands when its state arrives and the view is laid out again, since
 /// the camera keeps framing until the next pan or zoom.
 fn refit_on_address(
-    remote: Option<Res<RemoteNet>>,
+    inner: InnerNets,
     mut view: ResMut<ViewCamera>,
-    mut seen: Local<Option<Option<String>>>,
+    mut seen: Local<Option<Option<InnerViewId>>>,
 ) {
-    let Some(remote) = remote else {
+    let Some(inner) = inner.get() else {
         return;
     };
-    let shown = remote.address().map(|address| address.nested_id.clone());
+    let shown = inner.shown();
     match &*seen {
         None => *seen = Some(shown),
         Some(old) if *old != shown => {
@@ -571,5 +676,89 @@ fn fit_camera(
         }
         transform.translation.x = centre.x;
         transform.translation.y = centre.y;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_picks_the_panel_the_canvas_or_the_window_it_is_in() {
+        let panel = Rect::new(800.0, 84.0, 1220.0, 720.0);
+        let window = Entity::from_raw_u32(7).expect("an entity");
+        let other = Entity::from_raw_u32(8).expect("an entity");
+        // In the main window: the panel's drawing or the canvas.
+        assert_eq!(
+            aim(Some(Vec2::new(900.0, 300.0)), Some(panel), []),
+            Aim::Panel
+        );
+        assert_eq!(
+            aim(Some(Vec2::new(300.0, 300.0)), Some(panel), []),
+            Aim::Canvas
+        );
+        assert_eq!(
+            aim(Some(Vec2::new(900.0, 300.0)), None, []),
+            Aim::Canvas,
+            "a folded panel takes nothing"
+        );
+        // Elsewhere: the inner window it is in, or nothing in particular.
+        assert_eq!(
+            aim(None, Some(panel), [(other, false), (window, true)]),
+            Aim::Window(window)
+        );
+        assert_eq!(aim(None, Some(panel), [(window, false)]), Aim::Canvas);
+    }
+
+    #[test]
+    fn a_pane_zooms_about_the_pointer_within_its_limits_and_pans_with_the_drag() {
+        let size = Vec2::new(420.0, 600.0);
+        let camera = Vec2::new(100_000.0, -100_000.0);
+        let cursor = Vec2::new(300.0, 120.0);
+        let before = screen_to_world(cursor, size, camera, 2.0);
+        let (moved, scale) = zoom_pane(camera, 2.0, cursor, size, 0.5, (0.1, 40.0));
+        assert_eq!(scale, 1.0);
+        let after = screen_to_world(cursor, size, moved, scale);
+        assert!(
+            before.distance(after) < 1e-3,
+            "the point under the pointer stays there: {before} {after}"
+        );
+        // The canvas's limits: no closer than the lower one.
+        let (_, scale) = zoom_pane(camera, 2.0, cursor, size, 0.001, (0.1, 40.0));
+        assert_eq!(scale, 0.1);
+        // The drawing follows a drag: right and down move the camera left
+        // and up, at the scale.
+        assert_eq!(
+            pan(camera, 2.0, Vec2::new(10.0, 5.0)),
+            camera + Vec2::new(-20.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn an_f_typed_into_the_speed_box_frames_nothing() {
+        use bevy::ecs::message::Messages;
+        use bevy::ecs::system::RunSystemOnce;
+        let fits = |typing: bool| {
+            let mut world = World::new();
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyF);
+            let mut draft = SpeedDraft::default();
+            if typing {
+                draft.begin(std::time::Duration::from_millis(1400));
+            }
+            world.insert_resource(keys);
+            world.insert_resource(draft);
+            world.init_resource::<PaneAim>();
+            world.init_resource::<Messages<ResetNet>>();
+            world.insert_resource(ViewCamera {
+                auto_fit: false,
+                fit_scale: 1.0,
+                refit: false,
+            });
+            world.run_system_once(fit_requests).expect("it runs");
+            world.resource_mut::<ViewCamera>().take_refit()
+        };
+        assert!(fits(false), "F frames the net");
+        assert!(!fits(true), "not while the speed box is typed in");
     }
 }

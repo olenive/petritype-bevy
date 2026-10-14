@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use bevy::log::warn;
 use petritype::{
-    Clause, EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, PlaceId, TokenId, TransitionId,
+    Clause, EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, TokenId, TransitionId,
 };
 use serde_json::Value;
 
@@ -43,6 +43,10 @@ pub(crate) struct RemotePlace {
     pub(crate) key_names: Vec<String>,
     /// The true number of tokens, which may exceed `tokens.len()`.
     pub(crate) count: usize,
+    /// How many of them the connection's filter lets through, while the
+    /// net is projected (protocol §13.4): read from the last state, page or
+    /// count, and kept since by the tokens that came and went.
+    pub(crate) matching: Option<usize>,
     /// The tokens the mirror knows, oldest first.
     pub(crate) tokens: VecDeque<TokenId>,
 }
@@ -63,8 +67,8 @@ pub(crate) struct RemoteTransition {
 pub(crate) struct RemoteToken {
     pub(crate) place: PlaceId,
     pub(crate) label: String,
-    /// Kept, not drawn yet.
-    #[allow(dead_code)]
+    /// The colour its runtime gave it, as the wire spells it (`#rrggbb`),
+    /// which the view draws it with when it can read it.
     pub(crate) color: Option<String>,
     /// The nets it holds, as its last full listing (a state, a page, a
     /// `get_token`) gave them, their counts kept since by the `nested`
@@ -173,6 +177,14 @@ pub(crate) struct Mirror {
     pub(crate) last_heartbeat: Option<(Option<String>, Option<String>)>,
     /// What the view has not drained yet.
     pub(crate) events: Vec<Event>,
+    /// Whether the connection projects this net through a filter
+    /// (protocol §13.4), so that a notification may leave hidden tokens out
+    /// and the counts are kept by the rules of DESIGN §3.6.
+    pub(crate) projected: bool,
+    /// Under a projection, a notification left the counts in doubt: a
+    /// token crossed the filter, or a firing moved hidden tokens. Taken by
+    /// `RemoteNet`, which counts again.
+    pub(crate) doubt: bool,
 }
 
 /// Reads a wire token id.
@@ -246,6 +258,7 @@ impl Mirror {
                 passive: place.passive,
                 key_names: place.key_names,
                 count: 0,
+                matching: None,
                 tokens: VecDeque::new(),
             });
         }
@@ -299,14 +312,82 @@ impl Mirror {
                 mirror.put_back(place, id, token.label, token.color, keys);
                 mirror.set_nets(id, token.nets);
             }
-            // The true count, which the listed tokens may fall short of.
+            // The true count, which the listed tokens may fall short of,
+            // and under a projection how many match.
             if let Some(record) = mirror.place_mut(place) {
                 record.count = marking.count;
+                record.matching = marking.matching;
             }
         }
         // A whole state is drawn from scratch: nothing to redraw.
         mirror.touched.clear();
         Ok(mirror)
+    }
+
+    /// A mirror of a net in process, read whole: what an inner view of a
+    /// net in process draws from, kept so that it can still be drawn while
+    /// a body holds the token whose net it is (DESIGN §3.5). Its tokens
+    /// carry no colour, its version is the net's state counter and its
+    /// firings the net's count; `name` is the net's name within its token.
+    pub(crate) fn from_local(net: &Net, name: &str) -> Mirror {
+        let mut mirror = Mirror {
+            generation: 1,
+            marking_version: net.state_counter(),
+            net_name: Some(name.to_string()),
+            template: crate::reader::local_template(net),
+            ..Mirror::default()
+        };
+        mirror.progress.step_count = net.fired_count();
+        for (id, info) in net.places() {
+            mirror.place_ids.insert(info.name.to_string(), id);
+            let tokens: VecDeque<TokenId> = net.tokens(id).map(|(token, _)| token).collect();
+            for &token in &tokens {
+                let nets = net.nested(id, token).map(|nets| {
+                    nets.into_iter()
+                        .map(|(name, inner)| NetRef {
+                            name: name.to_string(),
+                            nested_id: inner.id().to_string(),
+                            path: String::new(),
+                            template: crate::reader::local_template(inner),
+                            count: crate::reader::tokens_in(inner),
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let known = RemoteToken {
+                    place: id,
+                    label: net.label(id, token).unwrap_or_default(),
+                    color: None,
+                    nets: nets.filter(|nets| !nets.is_empty()),
+                    keys: net.keys(id, token),
+                };
+                mirror.index(token, &known);
+                mirror.tokens.insert(token, known);
+            }
+            mirror.places.push(RemotePlace {
+                name: info.name.to_string(),
+                type_name: Some(info.type_name.to_string()),
+                serializable: info.serializable,
+                nested: info.nested,
+                passive: info.passive,
+                key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
+                count: info.count,
+                matching: None,
+                tokens,
+            });
+        }
+        for (id, info) in net.transitions() {
+            mirror.transition_ids.insert(info.name.to_string(), id);
+            mirror.transitions.push(RemoteTransition {
+                name: info.name.to_string(),
+                enabled: info.enabled,
+                in_flight: info.in_flight,
+                priority: Some(net.priority_of(id)),
+                detail: Vec::new(),
+            });
+        }
+        mirror.fireable = net.fireable().into_iter().collect();
+        mirror.edges = net.edges().collect();
+        mirror
     }
 
     /// An edge of the topology as the core's, or `None` if it names a node
@@ -518,6 +599,10 @@ impl Mirror {
         };
         record.tokens.push_back(token);
         record.count += 1;
+        // Under a projection every token the mirror learns of matches.
+        if let Some(matching) = record.matching.as_mut() {
+            *matching += 1;
+        }
         self.tokens.insert(
             token,
             RemoteToken {
@@ -540,6 +625,9 @@ impl Mirror {
         if !known {
             return None;
         }
+        if let Some(matching) = record.matching.as_mut() {
+            *matching = matching.saturating_sub(1);
+        }
         if let Some(at) = record.tokens.iter().position(|t| *t == token) {
             record.tokens.remove(at);
         }
@@ -556,6 +644,9 @@ impl Mirror {
         };
         record.tokens.push_front(token);
         record.count += 1;
+        if let Some(matching) = record.matching.as_mut() {
+            *matching += 1;
+        }
         self.index(token, &known);
         self.tokens.insert(token, known);
     }
@@ -750,6 +841,8 @@ impl Mirror {
                 let t = self.transition_id(&transition)?;
                 let taken = self.resolve(&consumed)?;
                 let made = self.resolve_produced(&produced)?;
+                self.doubt |=
+                    self.projected && self.short_of_edges(t, Some(taken.len()), Some(made.len()));
                 self.take_all(&taken, &consumed, &mut unknown);
                 let produced = self.put_all(made);
                 self.count_firing(&transition);
@@ -766,6 +859,7 @@ impl Mirror {
             } => {
                 let t = self.transition_id(&transition)?;
                 let taken = self.resolve(&consumed)?;
+                self.doubt |= self.projected && self.short_of_edges(t, Some(taken.len()), None);
                 let flying = self.take_all(&taken, &consumed, &mut unknown);
                 self.airborne.insert(t, flying);
                 if let Some(record) = self.transition_mut(t) {
@@ -783,6 +877,7 @@ impl Mirror {
             } => {
                 let t = self.transition_id(&transition)?;
                 let made = self.resolve_produced(&produced)?;
+                self.doubt |= self.projected && self.short_of_edges(t, None, Some(made.len()));
                 let produced = self.put_all(made);
                 self.airborne.remove(&t);
                 if let Some(record) = self.transition_mut(t) {
@@ -803,6 +898,9 @@ impl Mirror {
             } => {
                 let t = self.transition_id(&transition)?;
                 let taken = self.resolve(&consumed)?;
+                // Hidden tokens put back are counted by no list.
+                self.doubt |=
+                    self.projected && restored && self.short_of_edges(t, Some(taken.len()), None);
                 let flying = self.airborne.remove(&t).unwrap_or_default();
                 if restored {
                     self.restore(&taken, &consumed, flying, &mut unknown);
@@ -830,6 +928,9 @@ impl Mirror {
                 let p = self.place_id(&place)?;
                 let token = token_id(&id)?;
                 let keys = self.keys_of(p, keys);
+                // Under a projection, an arrival no firing in flight
+                // explains may be a token coming to match, already counted.
+                self.doubt |= self.projected && !self.is_airborne(token);
                 self.put_back(p, token, label, color, keys);
                 self.note_landed(p, token);
                 self.events.push(Event::Added { place: p, token });
@@ -837,6 +938,8 @@ impl Mirror {
             Notification::Removed { place, id, .. } => {
                 let p = self.place_id(&place)?;
                 let token = token_id(&id)?;
+                // And a departure, one that stopped matching, still there.
+                self.doubt |= self.projected && !self.is_airborne(token);
                 match self.take(p, token) {
                     Some(known) => self.release(&known, true),
                     None => unknown.push((p, id)),
@@ -847,6 +950,7 @@ impl Mirror {
                 place,
                 id,
                 label,
+                color,
                 keys,
                 ..
             } => {
@@ -858,6 +962,11 @@ impl Mirror {
                 } else if let Some(known) = self.tokens.get_mut(&token) {
                     if let Some(label) = label {
                         known.label = label;
+                    }
+                    // A colour, when the line carries one; none said is no
+                    // change.
+                    if color.is_some() {
+                        known.color = color;
                     }
                     // The keys as they stand after the change.
                     if keys.is_some() {
@@ -1042,12 +1151,12 @@ impl Mirror {
             order.push_back(token);
             match self.tokens.get_mut(&token) {
                 Some(known) if known.place == place => {
-                    if known.label != label || known.keys != keys {
+                    if known.label != label || known.keys != keys || known.color != color {
                         known.label = label;
                         known.keys = keys;
+                        known.color = color;
                         self.events.push(Event::Mutated { place, token });
                     }
-                    known.color = color;
                 }
                 _ => {
                     let replaced = self.tokens.insert(
@@ -1072,6 +1181,7 @@ impl Mirror {
         if let Some(record) = self.place_mut(place) {
             record.tokens = order;
             record.count = page.count;
+            record.matching = page.matching;
         }
         Applied {
             queued: self.events.len() - before,
@@ -1104,6 +1214,73 @@ impl Mirror {
             .get(&token)
             .filter(|known| known.place == place)
             .map(|known| known.label.clone())
+    }
+
+    /// A known token's colour as the wire spells it, if it is in `place`
+    /// and its last listing gave one.
+    pub(crate) fn colour(&self, place: PlaceId, token: TokenId) -> Option<&str> {
+        self.tokens
+            .get(&token)
+            .filter(|known| known.place == place)
+            .and_then(|known| known.color.as_deref())
+    }
+
+    /// Takes every place's count, and under a projection how many match,
+    /// from a state read at this mirror's version with no tokens listed
+    /// (`get_state {token_limit: 0}`): what keeps the counts true under a
+    /// projection when a notification could not (DESIGN §3.6). Returns
+    /// whether a count moved.
+    pub(crate) fn reconcile_counts(&mut self, state: &State) -> bool {
+        let mut moved = false;
+        for record in &mut self.places {
+            let marking = state.marking.places.get(&record.name);
+            let count = marking.map_or(0, |marking| marking.count);
+            let matching = marking.and_then(|marking| marking.matching);
+            if record.count != count || record.matching != matching {
+                record.count = count;
+                record.matching = matching;
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Whether a firing of `transition` took or placed tokens its lists do
+    /// not name, which under a projection are the hidden ones: fewer
+    /// `consumed` than its consuming input edges take (any count, for a
+    /// `TakeAll`), or fewer `produced` than its output edges.
+    fn short_of_edges(
+        &self,
+        transition: TransitionId,
+        consumed: Option<usize>,
+        produced: Option<usize>,
+    ) -> bool {
+        let mut takes = 0;
+        let mut outputs = 0;
+        let mut takes_all = false;
+        for edge in &self.edges {
+            match *edge {
+                EdgeInfo::Input {
+                    transition: t,
+                    kind,
+                    ..
+                } if t == transition && kind.consumes() => {
+                    takes += 1;
+                    takes_all |= kind == EdgeKind::TakeAll;
+                }
+                EdgeInfo::Output { transition: t, .. } if t == transition => outputs += 1,
+                _ => {}
+            }
+        }
+        consumed.is_some_and(|consumed| takes_all || consumed < takes)
+            || produced.is_some_and(|produced| produced < outputs)
+    }
+
+    /// Whether a token is among those a firing in flight took.
+    fn is_airborne(&self, token: TokenId) -> bool {
+        self.airborne
+            .values()
+            .any(|flying| flying.iter().any(|(t, _)| *t == token))
     }
 
     /// A known token's keys, if it is in `place` and an entry gave some.

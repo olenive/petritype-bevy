@@ -60,6 +60,17 @@ use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 /// It is separate from [`ViewFilter`], which says which part of the net is
 /// laid out: changing it rebuilds nothing, it only marks tokens
 /// [`FilteredOut`] or not.
+///
+/// # The projection
+///
+/// With [`projected`](TokenFilter::projected) on, a remote net on a pipe is
+/// asked to apply the effective filter itself (`set_filter`, protocol
+/// §13.4, DESIGN §3.6): the process stops sending what the hidden tokens
+/// are, the mirror knows only the matching ones (a hidden token has no
+/// entity at all), and each place's count stays the truth, with how many
+/// match, `N of M`. It is off by default, and does nothing for a net in
+/// process, over HTTP, or while the filter hides nothing; the Project button
+/// of the filter bar says which.
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenFilter {
     /// The clauses, by key and values. Its `places` and `prefix` restrict
@@ -70,6 +81,10 @@ pub struct TokenFilter {
     /// The chosen tab, a value of [`tabs`](TokenFilter::tabs): `None` is
     /// "all". Read only in tabs mode.
     pub tab: Option<KeyValue>,
+    /// Whether a remote net is projected through the effective filter on
+    /// its connection, rather than filtered by the view alone (see above).
+    /// [`clear`](TokenFilter::clear) leaves it as it is.
+    pub projected: bool,
 }
 
 impl TokenFilter {
@@ -148,10 +163,37 @@ impl TokenFilter {
         self.tab = value;
     }
 
-    /// Clears everything: the clauses, the restrictions, tabs mode and the
-    /// tab. Every token is drawn again.
+    /// Clears the clauses, the restrictions, tabs mode and the tab. Every
+    /// token is drawn again. The [`projected`](TokenFilter::projected)
+    /// switch stays: with nothing to project through, a projection ends,
+    /// and the next filter is projected again.
     pub fn clear(&mut self) {
-        *self = TokenFilter::default();
+        *self = TokenFilter {
+            projected: self.projected,
+            ..TokenFilter::default()
+        };
+    }
+
+    /// The filter a remote net is to be projected through, while the
+    /// switch is on and the filter hides something.
+    pub fn projection(&self) -> Option<Filter> {
+        (self.projected && self.is_active()).then(|| self.effective())
+    }
+}
+
+/// Why the projection would do nothing, or `None` if it would project:
+/// the Project button is dim, and its tooltip says why (DESIGN §3.6).
+pub(crate) fn project_blocker(
+    remote: Option<&RemoteNet>,
+    filter: &TokenFilter,
+) -> Option<&'static str> {
+    match remote {
+        None => Some("projecting needs a remote net: a net in process has no connection"),
+        Some(remote) if !remote.can_project() => {
+            Some("projecting needs a direct runner: the server has no set_filter")
+        }
+        Some(_) if !filter.is_active() => Some("set a token filter to project the net through it"),
+        Some(_) => None,
     }
 }
 
@@ -203,15 +245,20 @@ impl HiddenTokens {
     /// How many of `place`'s tokens are known to match: its known tokens
     /// less the hidden ones. Every token for a net in process; for a remote
     /// place holding more than it listed, a lower bound
-    /// ([`is_partial`](HiddenTokens::is_partial)).
+    /// ([`is_partial`](HiddenTokens::is_partial)); under a projection, what
+    /// the process says matches.
     pub fn matching(&self, view: &NetView, place: PlaceId) -> usize {
-        view.known(place).saturating_sub(self.in_place(place))
+        match view.projected_matching(place) {
+            Some(matching) => matching,
+            None => view.known(place).saturating_sub(self.in_place(place)),
+        }
     }
 
     /// Whether `place` holds tokens the view knows nothing of, whose keys
     /// are therefore not known: a remote place holding more than it listed.
+    /// Under a projection the process counts them, and none is.
     pub fn is_partial(&self, view: &NetView, place: PlaceId) -> bool {
-        view.count(place) > view.known(place)
+        view.projected_matching(place).is_none() && view.count(place) > view.known(place)
     }
 }
 
@@ -233,12 +280,14 @@ pub(crate) fn count_label(hidden: &HiddenTokens, view: &NetView, place: PlaceId)
 }
 
 /// What the banner says: `5 tokens hidden by filter | clear`, with `+` when
-/// a shown place holds tokens the view knows nothing of. ASCII, as the
+/// a shown place holds tokens the view knows nothing of, and `, projected`
+/// while the connection projects the net through the filter. ASCII, as the
 /// bundled font has nothing else (DESIGN §10).
-pub(crate) fn banner_text(total: usize, partial: bool) -> String {
+pub(crate) fn banner_text(total: usize, partial: bool, projected: bool) -> String {
     let noun = if total == 1 { "token" } else { "tokens" };
     let plus = if partial { "+" } else { "" };
-    format!("{total}{plus} {noun} hidden by filter | clear")
+    let projected = if projected { ", projected" } else { "" };
+    format!("{total}{plus} {noun} hidden by filter{projected} | clear")
 }
 
 /// A filter as the status line and the inspector write it:
@@ -375,9 +424,12 @@ pub(crate) fn filter_tokens(
 
 /// Counts the hidden tokens of every shown place into [`HiddenTokens`],
 /// when a mark came or went, a token left, the view changed or the filter
-/// did.
+/// did. Under a projection the hidden tokens have no entities: a place's
+/// are its count less what the process says matches, recounted whenever
+/// the net moves.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn count_hidden(
+    net: NetReader,
     filter: Res<TokenFilter>,
     index: Res<ViewIndex>,
     mut counts: ResMut<HiddenTokens>,
@@ -385,29 +437,55 @@ pub(crate) fn count_hidden(
     mut unmarked: RemovedComponents<FilteredOut>,
     mut left: RemovedComponents<TokenView>,
     hidden: Query<&TokenView, (With<FilteredOut>, Without<InPane>)>,
+    mut projected: Local<Option<(u64, u64)>>,
 ) {
     let unmarked = unmarked.read().count() > 0;
     let left = left.read().count() > 0;
     let active = filter.is_active();
+    let net = net.view();
+    let remote = net.remote().filter(|remote| remote.is_projected());
+    let moved = remote.map(|remote| (net.version(), remote.revision()));
     let changed = filter.is_changed()
         || index.is_changed()
         || !marked.is_empty()
         || unmarked
         || left
-        || counts.active != active;
+        || counts.active != active
+        || *projected != moved;
     if !changed {
         return;
     }
+    *projected = moved;
     let mut per_place: HashMap<PlaceId, usize> = HashMap::new();
     for view in &hidden {
         if index.places.contains_key(&view.place) {
             *per_place.entry(view.place).or_default() += 1;
         }
     }
+    if active {
+        for &place in index.places.keys() {
+            if let Some(matching) = net.projected_matching(place) {
+                let unlisted = net.count(place).saturating_sub(matching);
+                if unlisted > 0 {
+                    *per_place.entry(place).or_default() += unlisted;
+                }
+            }
+        }
+    }
     counts.set_if_neq(HiddenTokens {
         active,
         hidden: per_place,
     });
+}
+
+/// Projects a remote net through the token filter on its connection while
+/// [`TokenFilter::projected`] is on, the filter hides something and the
+/// transport can, and ends the projection otherwise
+/// ([`RemoteNet::project`]): every frame, and nothing is sent unless what
+/// is wanted changed.
+pub(crate) fn project(filter: Res<TokenFilter>, mut remote: ResMut<RemoteNet>) {
+    let wanted = filter.projection();
+    remote.project(wanted.as_ref());
 }
 
 /// Asks a remote net for the values of every key of the shown places
@@ -508,8 +586,21 @@ mod tests {
 
     #[test]
     fn the_banner_counts_what_is_hidden() {
-        assert_eq!(banner_text(5, false), "5 tokens hidden by filter | clear");
-        assert_eq!(banner_text(1, false), "1 token hidden by filter | clear");
-        assert_eq!(banner_text(0, true), "0+ tokens hidden by filter | clear");
+        assert_eq!(
+            banner_text(5, false, false),
+            "5 tokens hidden by filter | clear"
+        );
+        assert_eq!(
+            banner_text(1, false, false),
+            "1 token hidden by filter | clear"
+        );
+        assert_eq!(
+            banner_text(0, true, false),
+            "0+ tokens hidden by filter | clear"
+        );
+        assert_eq!(
+            banner_text(3, false, true),
+            "3 tokens hidden by filter, projected | clear"
+        );
     }
 }

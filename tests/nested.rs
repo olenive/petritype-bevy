@@ -8,16 +8,19 @@
 //! `petritype-runner` sends them (transcript `05_nested_nets.json`): a bus
 //! in `Depot` holding a cabin. One drives the Rust runner's own state
 //! machine in process over `transit`, the core's example included by path,
-//! as the runner's example binary includes it. The last uses a net in
-//! process with a nested place. After every update the token entities must
-//! be the mirror's tokens.
+//! as the runner's example binary includes it. Some use a net in process
+//! with nested places: its badges, and its own inner views (the panel, a
+//! window, a descent two levels down, the net moving inside under Repeat
+//! Step). The last play a cabin with a rack holding luggage, two levels
+//! down, and a bus holding a cabin and a hold. After every update the token
+//! entities must be the mirror's tokens.
 
 mod common;
 
 use common::*;
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
-    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, Transport,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, Transport, Tween,
 };
 
 const DEPOT: PlaceId = PlaceId::new(0);
@@ -752,7 +755,7 @@ fn descend_over_a_transport_that_cannot_name_an_inner_net_is_refused() {
 }
 
 #[test]
-fn a_token_without_nets_or_a_second_level_is_not_descended_into() {
+fn a_token_without_nets_is_not_descended_into_at_any_level() {
     let (mut app, handle) = live_city(3, 1);
     take_requests(&handle);
     assert!(!remote_mut(&mut app).descend(PLATFORM, token(2)));
@@ -761,11 +764,9 @@ fn a_token_without_nets_or_a_second_level_is_not_descended_into() {
     assert!(take_requests(&handle).is_empty());
 
     descend(&mut app, &handle, 3);
+    // A passenger in the cabin holds no nets: one level down, the same rule.
     assert!(!remote_mut(&mut app).descend(DOOR, token(1)));
-    assert_eq!(
-        remote(&app).notice(),
-        Some("descend goes one level down for now")
-    );
+    assert_eq!(remote(&app).notice(), Some("this token holds no nets"));
     assert!(take_requests(&handle).is_empty());
     assert_eq!(remote(&app).net_name(), Some("cabin"));
     let _ = (BOARD, DEPART);
@@ -1912,4 +1913,587 @@ fn a_net_in_process_badges_its_nested_tokens_and_follows_them() {
     app.update();
     assert_eq!(badge(&mut app, ship), Some(4));
     assert_eq!(inner_count(&mut app, yard.id(), ship), Some(4));
+}
+
+// ----- inner views of a net in process -------------------------------------------
+
+/// A desk holding a net of work: `Todo` with `1` and `2`, `Work` moving
+/// them to `Done`. The outer net has nothing of its own to fire, so every
+/// step is one inside.
+fn desks() -> Net {
+    let mut inner = NetBuilder::new();
+    let todo = inner.place::<u32>("Todo");
+    let done = inner.place::<u32>("Done");
+    inner.seed(todo, [1, 2]);
+    inner.transition("Work", (TakeEdge(todo),), (done,), |n: u32| (n,));
+    let inner = inner.build().expect("the inner net builds");
+    let mut b = NetBuilder::new();
+    let desk = b.place_nested::<Net>("Desk");
+    b.seed(desk, [inner]);
+    b.build().expect("the net builds")
+}
+
+/// An app on [`desks`] in process, bodies inline and moves instant.
+fn local_desks() -> (App, PlaceId, TokenId) {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+        .add_plugins(MirrorPlugin)
+        .insert_resource(NetRes(desks()))
+        .insert_resource(petritype_bevy::Executor::Inline)
+        .insert_resource(Pace {
+            step_tween: Duration::ZERO,
+            activate_tween: Duration::ZERO,
+        });
+    update(&mut app);
+    let desk = PlaceId::new(0);
+    let token = app
+        .world()
+        .resource::<NetRes>()
+        .0
+        .tokens(desk)
+        .next()
+        .expect("a desk")
+        .0;
+    (app, desk, token)
+}
+
+/// Where each of a pane's tokens is: its place, by the pane's view.
+fn pane_places(app: &mut App, pane: Entity) -> Vec<PlaceId> {
+    let mut query = app.world_mut().query::<(&TokenView, &InPane)>();
+    let mut places: Vec<PlaceId> = query
+        .iter(app.world())
+        .filter(|(_, in_pane)| in_pane.0 == pane)
+        .map(|(view, _)| view.place)
+        .collect();
+    places.sort();
+    places
+}
+
+/// Where each of the canvas's tokens is.
+fn canvas_places(app: &mut App) -> Vec<PlaceId> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&TokenView, Without<InPane>>();
+    let mut places: Vec<PlaceId> = query.iter(app.world()).map(|view| view.place).collect();
+    places.sort();
+    places
+}
+
+#[test]
+fn a_net_in_process_shows_its_inner_nets_and_steps_them_when_it_has_nothing_to_fire() {
+    let (mut app, desk, token) = local_desks();
+    let (todo, done) = (PlaceId::new(0), PlaceId::new(1));
+    assert_eq!(badge(&mut app, token), Some(2));
+
+    // The side panel shows the desk's net, read straight off it.
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, Selection::Token { place: desk, token });
+    update(&mut app);
+    update(&mut app);
+    let pane = panel(&app).pane().expect("the panel's pane");
+    assert!(panel(&app).view().is_some());
+    assert_eq!(pane_places(&mut app, pane), [todo, todo]);
+    // A window on the same net, from the message, as for a remote net.
+    app.world_mut()
+        .write_message(OpenInnerWindow { place: desk, token });
+    update(&mut app);
+    update(&mut app);
+    let window = app
+        .world()
+        .resource::<InnerWindows>()
+        .iter()
+        .next()
+        .cloned()
+        .expect("a window");
+    assert_eq!(Some(window.view), panel(&app).view(), "one view of one net");
+    assert_eq!(pane_places(&mut app, window.pane), [todo, todo]);
+
+    // Repeat Step: the outer net picks nothing, so the net inside moves,
+    // one firing a step, and the panes follow its lifted events.
+    *app.world_mut().resource_mut::<petritype_bevy::RunMode>() =
+        petritype_bevy::RunMode::RepeatStep;
+    for _ in 0..6 {
+        update(&mut app);
+    }
+    assert_eq!(
+        *app.world().resource::<petritype_bevy::RunMode>(),
+        petritype_bevy::RunMode::Idle,
+        "idle once nothing moves inside either"
+    );
+    assert_eq!(pane_places(&mut app, pane), [done, done]);
+    assert_eq!(pane_places(&mut app, window.pane), [done, done]);
+    assert_eq!(badge(&mut app, token), Some(2), "the desk still holds two");
+    {
+        let net = &app.world().resource::<NetRes>().0;
+        let inner = net.nested(desk, token).expect("nested")[0].1;
+        assert_eq!(inner.count(done), 2);
+        assert_eq!(inner.fired_count(), 2);
+    }
+
+    // A double-click descends, as into a remote token: the canvas shows the
+    // inner net, its tokens its own.
+    let at = {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(&TokenView, &Transform), Without<InPane>>();
+        query
+            .iter(app.world())
+            .find(|(view, _)| view.id == token)
+            .map(|(_, at)| at.translation.truncate())
+            .expect("the desk is drawn")
+    };
+    for _ in 0..2 {
+        app.world_mut().write_message(CanvasClick { world: at });
+        update(&mut app);
+    }
+    update(&mut app);
+    assert_eq!(place_names(&mut app), ["Todo", "Done"]);
+    assert_eq!(canvas_places(&mut app), [done, done]);
+}
+
+/// Where a ray from a node's centre toward `toward` leaves its outline, as
+/// the canvas draws it: a circle of `radius`, or a box of `half` extents,
+/// and two units more.
+fn outline_toward(centre: Vec2, toward: Vec2, radius: Option<f32>, half: Vec2) -> Vec2 {
+    let direction = (toward - centre).normalize();
+    let reach = radius.unwrap_or_else(|| {
+        let along = |half: f32, d: f32| {
+            if d.abs() > f32::EPSILON {
+                half / d.abs()
+            } else {
+                f32::INFINITY
+            }
+        };
+        along(half.x, direction.x).min(along(half.y, direction.y))
+    });
+    centre + direction * (reach + 2.0)
+}
+
+#[test]
+fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
+    let (mut app, desk, token) = local_desks();
+    let (todo, done, work) = (PlaceId::new(0), PlaceId::new(1), TransitionId::new(0));
+    app.insert_resource(Pace::default());
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, Selection::Token { place: desk, token });
+    update(&mut app);
+    update(&mut app);
+    let pane = panel(&app).pane().expect("the panel's pane");
+
+    // One step: the desk's net moves inside, and the panel draws it.
+    app.world_mut()
+        .resource_mut::<petritype_bevy::Stepper>()
+        .request_step();
+    update(&mut app);
+    let layout = app.world().get::<Pane>(pane).unwrap().layout().clone();
+    let at = |place| layout.position_of_place(place).unwrap();
+    let centre = layout.position_of_transition(work).unwrap();
+    let half = layout.transition_size / 2.0;
+    let radius = Some(layout.place_radius);
+
+    let mut departing = app.world_mut().query::<(&Departing, &Tween, &InPane)>();
+    let (_, tween, _) = departing
+        .iter(app.world())
+        .find(|(_, _, in_pane)| in_pane.0 == pane)
+        .expect("a token of the pane departs");
+    assert_eq!(tween.from, layout.position_of_token(todo, 0).unwrap());
+    let expected = [
+        outline_toward(at(todo), centre, radius, half),
+        outline_toward(centre, at(todo), None, half),
+    ];
+    assert_eq!(tween.corners().len(), 2);
+    for (corner, expected) in tween.corners().iter().zip(expected) {
+        assert!(
+            corner.distance(expected) < 1e-3,
+            "{corner} on the pane's arrow, not {expected}"
+        );
+    }
+    assert_eq!(tween.to, centre, "absorbed at the pane's transition");
+    assert_eq!(tween.duration, Pace::default().step_tween);
+
+    // Out into `Done`, waiting for the input to arrive first.
+    let mut arriving = app.world_mut().query::<(&TokenView, &Tween, &InPane)>();
+    let (_, tween, _) = arriving
+        .iter(app.world())
+        .find(|(view, _, in_pane)| in_pane.0 == pane && view.place == done)
+        .expect("a token of the pane arrives in Done");
+    assert_eq!(tween.from, centre);
+    let expected = [
+        outline_toward(centre, at(done), None, half),
+        outline_toward(at(done), centre, radius, half),
+    ];
+    for (corner, expected) in tween.corners().iter().zip(expected) {
+        assert!(
+            corner.distance(expected) < 1e-3,
+            "{corner} on the pane's arrow, not {expected}"
+        );
+    }
+    assert_eq!(tween.to, layout.position_of_token(done, 0).unwrap());
+    assert!(
+        !tween.delay.is_zero(),
+        "a firing in one piece plays as in, then out"
+    );
+}
+
+/// Two levels of desks: the desk's net holds a drawer, a net of its own.
+fn drawers() -> (Net, PlaceId) {
+    let mut drawer = NetBuilder::new();
+    let papers = drawer.place::<u32>("Papers");
+    drawer.seed(papers, [7, 8, 9]);
+    let drawer = drawer.build().expect("the drawer builds");
+    let mut inner = NetBuilder::new();
+    let todo = inner.place::<u32>("Todo");
+    let drawers = inner.place_nested::<Net>("Drawers");
+    inner.seed(todo, [1]);
+    inner.seed(drawers, [drawer]);
+    let inner = inner.build().expect("the desk's net builds");
+    let mut b = NetBuilder::new();
+    let desk = b.place_nested::<Net>("Desk");
+    b.seed(desk, [inner]);
+    (b.build().expect("the net builds"), drawers.id())
+}
+
+#[test]
+fn a_net_in_process_is_descended_two_levels_and_its_panel_follows_a_level_down() {
+    let (net, drawers) = drawers();
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+        .add_plugins(MirrorPlugin)
+        .insert_resource(NetRes(net));
+    update(&mut app);
+    let desk = PlaceId::new(0);
+    let token = app
+        .world()
+        .resource::<NetRes>()
+        .0
+        .tokens(desk)
+        .next()
+        .expect("a desk")
+        .0;
+    let double_click = |app: &mut App, place: PlaceId, token: TokenId| {
+        let at = {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<(&TokenView, &Transform), Without<InPane>>();
+            query
+                .iter(app.world())
+                .find(|(view, _)| view.id == token && view.place == place)
+                .map(|(_, at)| at.translation.truncate())
+                .expect("the token is drawn")
+        };
+        for _ in 0..2 {
+            app.world_mut().write_message(CanvasClick { world: at });
+            update(app);
+        }
+        update(app);
+    };
+    double_click(&mut app, desk, token);
+    assert_eq!(place_names(&mut app), ["Todo", "Drawers"]);
+    let drawer = read(&mut app, |view| view.tokens(PlaceId::new(1)))[0];
+    assert_eq!(badge(&mut app, drawer), Some(3), "a badge one level down");
+
+    // The panel follows a token of the net the canvas shows: a level down.
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(
+        &mut app,
+        Selection::Token {
+            place: drawers,
+            token: drawer,
+        },
+    );
+    update(&mut app);
+    update(&mut app);
+    let pane = panel(&app).pane().expect("a pane");
+    assert_eq!(pane_places(&mut app, pane), [PlaceId::new(0); 3]);
+
+    // And the canvas goes a second level down.
+    double_click(&mut app, drawers, drawer);
+    assert_eq!(place_names(&mut app), ["Papers"]);
+    assert_eq!(canvas_places(&mut app), [PlaceId::new(0); 3]);
+}
+
+// ----- deeper than one level, and a token's other nets ----------------------------
+
+/// The luggage net's nested id: a rack in the cabin holds it.
+const LUGGAGE: &str = "l-3";
+/// The cabin's `Racks`, after its four places.
+const RACKS: PlaceId = PlaceId::new(4);
+/// The rack's token id in the cabin.
+const RACK: u64 = 3;
+
+fn luggage_path() -> String {
+    format!("{}/Racks/#{RACK}/luggage", path("Depot", BUS))
+}
+
+/// [`cabin`] with `Racks` (nested), holding the rack, whose luggage net
+/// holds `bags`.
+fn cabin_with_rack(door: u64, bags: usize) -> Value {
+    let mut state = cabin(door);
+    state["topology"]["places"]
+        .as_array_mut()
+        .expect("places")
+        .push(json!({"name": "Racks", "type_name": "transit::Rack", "nested": true}));
+    state["marking"]["places"]["Racks"] = json!({"count": 1, "tokens": [
+        {"id": RACK.to_string(), "label": "Rack",
+         "nets": [{"name": "luggage", "nested_id": LUGGAGE, "path": luggage_path(),
+                   "template": "Luggage", "count": bags}]}]});
+    state
+}
+
+/// The luggage as `get_state {nested_id}` answers it: `Bags` with tokens 1
+/// to `bags`, at version 2.
+fn luggage(bags: u64) -> Value {
+    let tokens: Vec<Value> = (1..=bags)
+        .map(|id| json!({"id": id.to_string(), "label": format!("\"Bag {id}\"")}))
+        .collect();
+    json!({
+        "protocol_version": 1, "runtime": "rust", "net": "luggage", "generation": 1,
+        "marking_version": 2, "running": false,
+        "path": luggage_path(), "nested_id": LUGGAGE, "template": "Luggage",
+        "topology": {"places": [{"name": "Bags"}], "transitions": [], "edges": []},
+        "marking": {"places": {"Bags": {"count": bags, "tokens": tokens}}},
+    })
+}
+
+/// Descends into the bus's cabin with a rack in it.
+fn descend_into_racked_cabin(app: &mut App, handle: &ScriptedHandle) {
+    take_requests(handle);
+    assert!(remote_mut(app).descend(DEPOT, token(BUS)));
+    let (id, _) = one_request(handle, "get_state");
+    respond(handle, &id, cabin_with_rack(2, 2));
+    update(app);
+    assert_eq!(remote(app).net_name(), Some("cabin"));
+}
+
+#[test]
+fn the_canvas_descends_two_levels_and_follows_the_deeper_net_by_its_nested_id() {
+    let (mut app, handle) = live_city(2, 0);
+    descend_into_racked_cabin(&mut app, &handle);
+    let cabin_view = remote(&app).shown_inner().expect("the cabin's view");
+    assert_eq!(
+        badge(&mut app, token(RACK)),
+        Some(2),
+        "a badge one level down"
+    );
+
+    // One level further: the luggage, read by its nested id.
+    assert!(remote_mut(&mut app).descend(RACKS, token(RACK)));
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": LUGGAGE}));
+    assert_eq!(phase(&app), Phase::Syncing, "waiting for the luggage");
+    respond(&handle, &id, luggage(2));
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live);
+    assert_eq!(remote(&app).net_name(), Some("luggage"));
+    assert_eq!(place_names(&mut app), ["Bags"]);
+    let luggage_view = remote(&app).shown_inner().expect("the luggage's view");
+    assert_eq!(remote(&app).inner_parent(luggage_view), Some(cabin_view));
+    assert_eq!(
+        remote(&app).breadcrumb().as_deref(),
+        Some("transit > Depot/#1/cabin > Racks/#3/luggage"),
+        "every level"
+    );
+
+    // Routing at depth: one wrapper, the innermost id, the full path.
+    nested(
+        &handle,
+        LUGGAGE,
+        &luggage_path(),
+        "added",
+        json!({"place": "Bags", "id": "3", "label": "\"Bag 3\"", "marking_version": 3,
+               "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(token_entities(&mut app).len(), 3);
+    assert_eq!(remote(&app).marking_version(), 3);
+    let rack_count = remote(&app)
+        .inner_net_view(cabin_view)
+        .and_then(|net| net.inner_count(RACKS, token(RACK)));
+    assert_eq!(rack_count, Some(3), "the rack's badge, a level up, moved");
+    assert_eq!(
+        remote(&app)
+            .inner_net_view(cabin_view)
+            .map(|net| net.version()),
+        Some(INNER),
+        "the cabin's own version did not"
+    );
+
+    // Up one level, and up again: nothing fetched either time.
+    take_requests(&handle);
+    assert!(remote_mut(&mut app).ascend());
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("cabin"));
+    assert_eq!(
+        remote(&app).breadcrumb().as_deref(),
+        Some("transit > Depot/#1/cabin")
+    );
+    assert_eq!(remote(&app).inner_status(luggage_view), None, "closed");
+    assert!(remote_mut(&mut app).ascend());
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("transit"));
+    assert!(take_requests(&handle).is_empty());
+}
+
+#[test]
+fn a_child_view_closes_with_its_parent() {
+    let (mut app, handle) = live_city(2, 0);
+    descend_into_racked_cabin(&mut app, &handle);
+    let cabin_view = remote(&app).shown_inner().expect("the cabin's view");
+    // The panel follows a rack selected on the canvas: a view a level down.
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(
+        &mut app,
+        Selection::Token {
+            place: RACKS,
+            token: token(RACK),
+        },
+    );
+    update(&mut app);
+    let (id, params) = one_view_read(&handle);
+    assert_eq!(params, json!({"nested_id": LUGGAGE}));
+    respond(&handle, &id, luggage(1));
+    update(&mut app);
+    let luggage_view = panel(&app).view().expect("the panel's view");
+    assert_eq!(
+        remote(&app).inner_status(luggage_view),
+        Some(InnerStatus::Live)
+    );
+    assert_eq!(remote(&app).inner_parent(luggage_view), Some(cabin_view));
+
+    // The bus is removed: the cabin goes, and the luggage with it.
+    notify(
+        &handle,
+        "removed",
+        json!({"place": "Depot", "id": BUS.to_string(), "marking_version": OUTER + 1,
+               "running": false}),
+    );
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(
+        remote(&app).net_name(),
+        Some("transit"),
+        "the canvas went up"
+    );
+    assert_eq!(
+        remote(&app).notice(),
+        Some("inner net gone: its token was removed")
+    );
+    assert!(
+        !matches!(
+            remote(&app).inner_status(luggage_view),
+            Some(InnerStatus::Live | InnerStatus::Opening)
+        ),
+        "the luggage went with its parent"
+    );
+    assert_eq!(remote(&app).inner_status(cabin_view), None);
+}
+
+#[test]
+fn a_child_view_closes_when_its_own_token_goes() {
+    let (mut app, handle) = live_city(2, 0);
+    descend_into_racked_cabin(&mut app, &handle);
+    let cabin_view = remote(&app).shown_inner().expect("the cabin's view");
+    let luggage_view = remote_mut(&mut app)
+        .open_inner_net(Some(cabin_view), RACKS, token(RACK), 0)
+        .expect("the luggage opens");
+    let (id, _) = one_view_read(&handle);
+    respond(&handle, &id, luggage(1));
+    update(&mut app);
+    assert_eq!(
+        remote(&app).inner_status(luggage_view),
+        Some(InnerStatus::Live)
+    );
+    // The cabin's rack is removed: the luggage goes, the cabin stays.
+    nested(
+        &handle,
+        CABIN,
+        &path("Depot", BUS),
+        "removed",
+        json!({"place": "Racks", "id": RACK.to_string(), "marking_version": INNER + 1,
+               "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(
+        remote(&app).inner_status(luggage_view),
+        Some(InnerStatus::Gone(
+            "inner net gone: its token was removed".into()
+        ))
+    );
+    assert_eq!(
+        remote(&app).inner_status(cabin_view),
+        Some(InnerStatus::Live)
+    );
+    assert_eq!(remote(&app).net_name(), Some("cabin"));
+    remote_mut(&mut app).close_inner(luggage_view);
+    assert_eq!(remote(&app).inner_status(luggage_view), None);
+}
+
+/// The city with the bus holding its cabin and a hold, `9`.
+fn city_with_hold() -> Value {
+    let mut state = city(2, 0);
+    state["marking"]["places"]["Depot"]["tokens"][0]["nets"]
+        .as_array_mut()
+        .expect("the bus's nets")
+        .push(json!({"name": "hold", "nested_id": "9", "path": path("Depot", BUS).replace("cabin", "hold"),
+                     "template": "Hold", "count": 4}));
+    state
+}
+
+#[test]
+fn a_tokens_other_nets_are_chosen_for_the_panel_and_descended_into() {
+    let (mut app, handle) = scripted(Some("transit"));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        city_with_hold(),
+    );
+    let nets = inner_nets(&mut app, DEPOT, token(BUS)).expect("the bus holds nets");
+    assert_eq!(
+        nets.iter().map(|net| net.name.as_str()).collect::<Vec<_>>(),
+        ["cabin", "hold"]
+    );
+    assert_eq!(badge(&mut app, token(BUS)), Some(6), "both nets' tokens");
+
+    // The panel shows the first by default.
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, bus_selected());
+    update(&mut app);
+    let (_, params) = one_view_read(&handle);
+    assert_eq!(params, json!({"nested_id": CABIN}));
+    // The inspector chooses the hold: the panel follows it.
+    app.world_mut()
+        .resource_mut::<SidePanel>()
+        .choose(DEPOT, token(BUS), 1);
+    update(&mut app);
+    let (id, params) = one_view_read(&handle);
+    assert_eq!(params, json!({"nested_id": "9"}));
+    let hold_view = panel(&app).view().expect("the hold's view");
+    assert_eq!(
+        remote(&app)
+            .inner_address(hold_view)
+            .map(|a| a.name.as_str()),
+        Some("hold")
+    );
+
+    // The hold, descended into by its number; the panel's view is held, so
+    // the canvas switches once its state is in. There is no third.
+    assert_eq!(
+        remote(&app)
+            .descend_net_blocker(DEPOT, token(BUS), 2)
+            .as_deref(),
+        Some("this token holds 2 nets, not 3")
+    );
+    assert!(remote_mut(&mut app).descend_net(DEPOT, token(BUS), 1));
+    assert!(view_reads(&handle).is_empty(), "the panel's view is held");
+    let mut hold = cabin(0);
+    hold["net"] = json!("hold");
+    hold["nested_id"] = json!("9");
+    respond(&handle, &id, hold);
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("hold"));
+    assert_eq!(remote(&app).shown_inner(), Some(hold_view));
 }

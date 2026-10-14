@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 #[cfg(feature = "http")]
 pub use http::HttpTransport;
 use inner::PeekEntry;
-pub(crate) use inner::{GONE, Inner, ONE_LEVEL};
+pub(crate) use inner::{GONE, GONE_BECAUSE, Inner, holds_not};
 pub use inner::{InnerStatus, InnerViewId, OuterTouch, Peek};
 pub(crate) use mirror::Mirror;
 use mirror::Touch;
@@ -221,6 +221,9 @@ pub(crate) enum Pending {
     /// `get_state {nested_id, token_limit: 0}` asked after the token
     /// holding an inner view's net was taken: does the net live on?
     Probe(InnerViewId),
+    /// `get_state {token_limit: 0}` of one net under a projection, after a
+    /// notification left its counts in doubt (DESIGN §3.6).
+    Recount(Scope),
     /// `step`.
     Step,
     /// `start`.
@@ -260,9 +263,36 @@ pub(crate) struct Followed {
     distinct_fetching: HashSet<String>,
     /// The answer to the last `query` of this generation.
     query_answer: Option<QueryAnswer>,
+    /// Whether the connection projects this net through a filter
+    /// (`set_filter`, DESIGN §3.6); copied into every mirror installed.
+    projected: bool,
+    /// The id of the count read in the air under the projection.
+    recounting: Option<String>,
+    /// The counts fell into doubt again while that read was in the air.
+    recount_again: bool,
 }
 
 impl Followed {
+    /// How many of `place`'s tokens the connection's filter lets through,
+    /// while this net is projected; the tokens the mirror knows when no
+    /// read has said.
+    pub(crate) fn projected_matching(&self, place: PlaceId) -> Option<usize> {
+        if !self.projected {
+            return None;
+        }
+        let record = self.mirror.place(place)?;
+        Some(record.matching.unwrap_or(record.tokens.len()))
+    }
+
+    /// Installs a whole state's mirror, which the projection carries over.
+    fn install(&mut self, mut mirror: Mirror) {
+        mirror.projected = self.projected;
+        self.mirror = mirror;
+        self.paging.clear();
+        self.recounting = None;
+        self.recount_again = false;
+    }
+
     /// A token's full value, once `get_token` has answered for it.
     pub(crate) fn token_value(&self, token: TokenId) -> Option<&TokenValue> {
         self.token_values.get(&token)
@@ -355,9 +385,11 @@ pub struct RemoteNet {
     gone: BTreeMap<InnerViewId, (String, usize)>,
     /// The next inner view's id.
     next_view: u64,
-    /// The inner view the canvas shows in place of the loaded net, after
-    /// [`descend`](RemoteNet::descend).
-    shown: Option<InnerViewId>,
+    /// The inner views the canvas descended through, outermost first: it
+    /// shows the last in place of the loaded net, after
+    /// [`descend`](RemoteNet::descend), and holds every one, so that
+    /// [`ascend`](RemoteNet::ascend) goes one level up.
+    shown: Vec<InnerViewId>,
     /// Which net the canvas read when its epoch last moved (`None` the
     /// loaded net), and that net's generation.
     canvas_key: Option<Option<InnerViewId>>,
@@ -385,6 +417,9 @@ pub struct RemoteNet {
     touch_stamp: u64,
     /// The inspector's peeks into inner nets, by nested id.
     peeks: HashMap<String, PeekEntry>,
+    /// The connection's projection: which net, through which filter, as
+    /// last sent with `set_filter` (DESIGN §3.6).
+    projection: Option<(Scope, Filter)>,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -432,7 +467,7 @@ impl RemoteNet {
             inner: BTreeMap::new(),
             gone: BTreeMap::new(),
             next_view: 1,
-            shown: None,
+            shown: Vec::new(),
             canvas_key: None,
             canvas_generation: 0,
             sync: 0,
@@ -447,6 +482,7 @@ impl RemoteNet {
             firing_serial: 0,
             touch_stamp: 0,
             peeks: HashMap::new(),
+            projection: None,
         }
     }
 
@@ -512,7 +548,8 @@ impl RemoteNet {
     pub fn phase(&self) -> &Phase {
         let waiting = self
             .shown
-            .and_then(|id| self.inner.get(&id))
+            .last()
+            .and_then(|id| self.inner.get(id))
             .is_some_and(|view| !view.live || view.net.is_syncing());
         if self.phase == Phase::Live && waiting {
             SYNCING
@@ -560,7 +597,8 @@ impl RemoteNet {
     /// its state is in.
     pub fn address(&self) -> Option<&Address> {
         self.shown
-            .and_then(|id| self.inner.get(&id))
+            .last()
+            .and_then(|id| self.inner.get(id))
             .map(|view| &view.address)
     }
 
@@ -573,11 +611,11 @@ impl RemoteNet {
     }
 
     /// Where the canvas is, for the status line, while it shows an inner
-    /// net: the outer net's name, then the inner net's path after it,
-    /// `transit > Depot/#17/cabin`. ASCII, since the bundled font has
-    /// nothing else.
+    /// net: the outer net's name, then each level of the inner net's path,
+    /// `transit > Depot/#17/cabin > Door/#3/luggage`. ASCII, since the
+    /// bundled font has nothing else.
     pub fn breadcrumb(&self) -> Option<String> {
-        self.shown.and_then(|id| self.inner_breadcrumb(id))
+        self.shown.last().and_then(|&id| self.inner_breadcrumb(id))
     }
 
     /// What the last [`descend`](RemoteNet::descend) or
@@ -597,45 +635,67 @@ impl RemoteNet {
     }
 
     /// Why [`descend`](RemoteNet::descend) into `token`, in `place` of the
-    /// net shown, would do nothing, or `None` if it would descend.
+    /// net shown, would do nothing, or `None` if it would descend: the
+    /// first net's, as a descend, the panel and a window would take it.
     pub fn descend_blocker(&self, place: PlaceId, token: TokenId) -> Option<String> {
+        self.descend_net_blocker(place, token, 0)
+    }
+
+    /// Why a descend into the net numbered `net` (in the token's own
+    /// order, from 0) of `token`, in `place` of the net shown, would do
+    /// nothing, or `None` if it would descend.
+    pub fn descend_net_blocker(
+        &self,
+        place: PlaceId,
+        token: TokenId,
+        net: usize,
+    ) -> Option<String> {
         if !self.transport.addresses_inner_nets() {
             return Some(inner::NEEDS_A_DIRECT_RUNNER.to_string());
         }
-        if self.shown.is_some() {
-            return Some(inner::ONE_LEVEL.to_string());
+        // A level the canvas asked for and does not show yet.
+        if self.shown.last() != self.canvas_net().as_ref() {
+            return Some(inner::WAITING.to_string());
         }
-        self.inner_blocker(place, token)
+        self.inner_net_blocker(self.canvas_net(), place, token, net)
     }
 
     /// Shows the first net `token` holds (DESIGN §3.5) on the canvas, in
-    /// place of the net shown, and returns whether it will.
+    /// place of the net shown, and returns whether it will: one level
+    /// further down, whatever level the canvas is at.
     ///
-    /// It opens an inner view of that net ([`open_inner`](RemoteNet::open_inner)),
+    /// It opens an inner view of that net ([`open_inner_net`](RemoteNet::open_inner_net)),
     /// or holds the one already open, and the canvas switches to it once
     /// its state is in: at once if another presentation already holds it,
     /// otherwise when the answer to `get_state {nested_id}` arrives. The
     /// view is then rebuilt from that net and kept from its `nested`
     /// notifications; every read the canvas makes of it names it by its
     /// nested id, which stays the same as the outer token moves. The outer
-    /// mirror stays live meanwhile. Driving stays with the outer net: Step,
-    /// Activate and Reset act on the whole net, as the protocol has them
-    /// (§12.3). [`ascend`](RemoteNet::ascend) goes back.
+    /// mirror, and the mirror of every level above, stays live meanwhile.
+    /// Driving stays with the outer net: Step, Activate and Reset act on
+    /// the whole net, as the protocol has them (§12.3).
+    /// [`ascend`](RemoteNet::ascend) goes one level back up.
     ///
     /// It does nothing, and [`notice`](RemoteNet::notice) says why, when
-    /// the transport cannot name an inner net (`HttpTransport`), when the
-    /// canvas already shows an inner net (one level for now), before the
-    /// connection is live, and for a token that holds no nets the mirror
-    /// knows of; [`descend_blocker`](RemoteNet::descend_blocker) asks
-    /// first.
+    /// the transport cannot name an inner net (`HttpTransport`), while the
+    /// canvas waits for the state of the level it asked for last, before
+    /// the connection is live, and for a token that holds no nets the
+    /// mirror knows of; [`descend_blocker`](RemoteNet::descend_blocker)
+    /// asks first.
     pub fn descend(&mut self, place: PlaceId, token: TokenId) -> bool {
-        if let Some(reason) = self.descend_blocker(place, token) {
+        self.descend_net(place, token, 0)
+    }
+
+    /// [`descend`](RemoteNet::descend) into the net numbered `net` of the
+    /// token, in its own order from 0, rather than the first.
+    pub fn descend_net(&mut self, place: PlaceId, token: TokenId, net: usize) -> bool {
+        if let Some(reason) = self.descend_net_blocker(place, token, net) {
             info!("not descending: {reason}");
             self.notice = Some(reason);
             self.revision += 1;
             return false;
         }
-        match self.open_inner(place, token) {
+        match self.open_inner_net(self.canvas_net(), place, token, net) {
             Ok(id) => {
                 info!(
                     "descending into {}",
@@ -643,7 +703,7 @@ impl RemoteNet {
                         .get(&id)
                         .map_or("", |view| view.address.path.as_str())
                 );
-                self.shown = Some(id);
+                self.shown.push(id);
                 self.notice = None;
                 self.revision += 1;
                 if self.inner.get(&id).is_some_and(|view| view.live) {
@@ -659,19 +719,20 @@ impl RemoteNet {
         }
     }
 
-    /// Shows the outer net again, after [`descend`](RemoteNet::descend),
-    /// and returns whether an inner net was shown. The outer mirror was
-    /// kept live, so nothing is fetched: the view is rebuilt from it at
-    /// once. The inner view is closed unless another presentation holds it.
+    /// Goes one level back up after [`descend`](RemoteNet::descend), to the
+    /// net the canvas showed before it, and returns whether an inner net was
+    /// shown. That net's mirror was kept live, so nothing is fetched: the
+    /// view is rebuilt from it at once. The inner view left is closed
+    /// unless another presentation holds it.
     pub fn ascend(&mut self) -> bool {
-        let Some(id) = self.shown.take() else {
+        let before = self.canvas_net();
+        let Some(id) = self.shown.pop() else {
             return false;
         };
         self.notice = None;
         self.revision += 1;
-        let was_live = self.inner.get(&id).is_some_and(|view| view.live);
         self.close_inner(id);
-        if was_live {
+        if self.canvas_net() != before {
             self.bump_canvas();
         }
         true
@@ -806,6 +867,145 @@ impl RemoteNet {
         self.canvas().query_answer.as_ref()
     }
 
+    /// Projects the net the canvas shows through `filter` on the
+    /// connection (`set_filter`, protocol §13.4), so that the process
+    /// stops sending what the tokens it hides are, or ends the projection
+    /// with `None`. The token filter's `projected` switch calls it every
+    /// frame ([`TokenFilter`](crate::TokenFilter), DESIGN §3.6).
+    ///
+    /// A new filter sends `set_filter {filter}`, naming an inner net shown
+    /// by its nested id, then a whole `get_state`, which lists only the
+    /// tokens the filter lets through, each place with its true `count`
+    /// and its `matching`; the mirror is replaced and the view rebuilt, so
+    /// a hidden token has no entity. Ending it sends `set_filter` without a
+    /// filter, then a whole `get_state`, which brings the hidden tokens
+    /// back. When the canvas changes net, the old net's projection ends and
+    /// the new one's begins. The same filter again sends nothing. Nothing
+    /// is projected over a transport that cannot
+    /// ([`Transport::sets_filters`]) or before the net's first state.
+    ///
+    /// While a net is projected the mirror keeps its counts true: a
+    /// `hidden` moves its place's count and the version, and an `added` or
+    /// `removed` no firing in flight explains (a token crossing the
+    /// filter), or a firing whose lists are shorter than its edges (hidden
+    /// tokens taken or placed), is followed by a `get_state {token_limit:
+    /// 0}` whose counts replace the mirror's.
+    pub fn project(&mut self, filter: Option<&Filter>) {
+        let usable = self.transport.sets_filters()
+            && matches!(self.phase, Phase::Live | Phase::Syncing)
+            && self.outer.mirror.generation > 0;
+        let scope = self.canvas_scope();
+        let wanted = filter
+            .filter(|_| usable)
+            .map(|filter| (scope, filter.clone()));
+        if wanted == self.projection {
+            return;
+        }
+        let old = self.projection.take();
+        // The net projected before, if it is not the one to project now and
+        // is still followed, shows every token again: its hidden tokens are
+        // read back. The same net is simply given the new filter.
+        if let Some((was, _)) = old
+            && wanted.as_ref().is_none_or(|(now, _)| *now != was)
+            && self.followed(was).is_some()
+        {
+            let params = self.addressed(was, json!({}));
+            self.send_quietly("set_filter", params, Pending::Other("set_filter".into()));
+            if let Some(net) = self.followed_mut(was) {
+                net.projected = false;
+                net.mirror.projected = false;
+            }
+            self.resync(was);
+        }
+        if let Some((now, filter)) = &wanted
+            && let Some(json) = self
+                .followed(*now)
+                .map(|net| net.mirror.filter_json(filter))
+        {
+            let params = self.addressed(*now, json!({ "filter": json }));
+            self.send_quietly("set_filter", params, Pending::Other("set_filter".into()));
+            if let Some(net) = self.followed_mut(*now) {
+                net.projected = true;
+                net.mirror.projected = true;
+            }
+            self.resync(*now);
+        }
+        self.projection = wanted;
+        self.revision += 1;
+    }
+
+    /// Whether the connection projects the net the canvas shows through a
+    /// filter ([`project`](RemoteNet::project)).
+    pub fn is_projected(&self) -> bool {
+        self.canvas().projected
+    }
+
+    /// Whether this connection can project a net at all: its transport
+    /// takes `set_filter` ([`Transport::sets_filters`]), as a net process
+    /// on pipes does and petritype-server does not.
+    pub fn can_project(&self) -> bool {
+        self.transport.sets_filters()
+    }
+
+    /// Counts one projected net again, with `get_state {token_limit: 0}`,
+    /// unless a whole state is on its way, which will say; one such read in
+    /// the air per net, and another after it if the counts fell into doubt
+    /// meanwhile.
+    fn recount(&mut self, scope: Scope) {
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
+        if net.awaiting_state.is_some() {
+            return;
+        }
+        if net.recounting.is_some() {
+            net.recount_again = true;
+            return;
+        }
+        let params = self.addressed(scope, json!({ "token_limit": 0 }));
+        if let Some(id) = self.send_quietly("get_state", params, Pending::Recount(scope))
+            && let Some(net) = self.followed_mut(scope)
+        {
+            net.recounting = Some(id);
+            net.recount_again = false;
+        }
+    }
+
+    /// A count read answered: every place's count and `matching` are
+    /// taken from it, when it reflects the mirror's version, as on a pipe it
+    /// does (every line before the answer is applied, none after it is). A
+    /// read at another version, or doubt since it was asked, counts again.
+    fn on_recount(&mut self, scope: Scope, id: &str, outcome: Result<Value, wire::ErrorBody>) {
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
+        if net.recounting.as_deref() != Some(id) {
+            return;
+        }
+        net.recounting = None;
+        let again = std::mem::take(&mut net.recount_again);
+        let state = match outcome
+            .map_err(|error| error.to_string())
+            .and_then(|result| wire::decode::<wire::State>("get_state", result))
+        {
+            Ok(state) => state,
+            Err(error) => {
+                warn!("counting a projected net again failed: {error}");
+                return;
+            }
+        };
+        if net.awaiting_state.is_some() {
+            return;
+        }
+        let current = state.marking_version == net.mirror.marking_version;
+        if current && net.mirror.reconcile_counts(&state) {
+            self.revision += 1;
+        }
+        if !current || again {
+            self.recount(scope);
+        }
+    }
+
     /// Sends one request and returns its id.
     ///
     /// The mirror follows what it causes: notifications are applied as
@@ -905,10 +1105,14 @@ impl RemoteNet {
             .map_or(&self.outer, |view| &view.net)
     }
 
-    /// The inner view the canvas reads, if it reads one.
+    /// The inner view the canvas reads, if it reads one: the deepest level
+    /// it descended to whose state is in.
     pub(crate) fn canvas_net(&self) -> Option<InnerViewId> {
         self.shown
-            .filter(|id| self.inner.get(id).is_some_and(|view| view.live))
+            .iter()
+            .rev()
+            .find(|id| self.inner.get(id).is_some_and(|view| view.live))
+            .copied()
     }
 
     /// The scope of the net the canvas reads.
@@ -1201,6 +1405,7 @@ impl RemoteNet {
                 self.on_query(scope, generation, outcome);
             }
             (Pending::Peek(nested_id), outcome) => self.on_peek(&nested_id, outcome),
+            (Pending::Recount(scope), outcome) => self.on_recount(scope, &id, outcome),
             (Pending::Probe(view), outcome) => self.on_probe(view, outcome),
             (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
                 Ok(step) => {
@@ -1327,8 +1532,7 @@ impl RemoteNet {
         if self.outer.mirror.running != mirror.running {
             self.revision += 1;
         }
-        self.outer.mirror = mirror;
-        self.outer.paging.clear();
+        self.outer.install(mirror);
         self.set_phase(Phase::Live);
         if self.canvas_net().is_none() {
             self.bump_canvas();
@@ -1528,6 +1732,13 @@ impl RemoteNet {
             } => {
                 debug!("the net process reloaded (generation {generation}, {reason})");
                 self.inner_nets_gone(format!("{} {reason}", inner::GONE_BECAUSE));
+                // A load or a reset ends the projection (protocol §13.4):
+                // the next frame sets it again on the new net.
+                if self.projection.take().is_some() {
+                    self.outer.projected = false;
+                    self.outer.mirror.projected = false;
+                    self.revision += 1;
+                }
                 if self.phase == Phase::Live {
                     self.set_phase(Phase::Syncing);
                 }
@@ -1615,7 +1826,7 @@ impl RemoteNet {
             Notification::Launched { transition, .. } | Notification::Fired { transition, .. } => {
                 self.firing_serial += 1;
                 self.outer_firing = Some((transition.clone(), self.firing_serial));
-                self.claim_pending_touches(transition, self.firing_serial);
+                self.claim_pending_touches(None, transition, self.firing_serial);
             }
             _ => {}
         }
@@ -1626,10 +1837,10 @@ impl RemoteNet {
                 | Notification::Failed { .. }
         );
         self.apply_state(Scope::Outer, notification);
-        self.follow_released_holders();
+        self.follow_released_holders(Scope::Outer);
         if lands {
             self.outer_firing = None;
-            self.probe_orphans();
+            self.probe_orphans(None);
         }
     }
 
@@ -1648,6 +1859,7 @@ impl RemoteNet {
         }
         let outcome = net.mirror.apply(notification);
         let landed = std::mem::take(&mut net.mirror.landed_nested);
+        let doubt = std::mem::take(&mut net.mirror.doubt);
         match outcome {
             Ok(applied) => debug!("applied a notification, {} events", applied.queued),
             Err(mirror::Gap::UnknownTokens(tokens)) => {
@@ -1669,6 +1881,9 @@ impl RemoteNet {
                 net.unfetchable.remove(&token);
             }
             self.fetch_token_in(scope, token);
+        }
+        if doubt {
+            self.recount(scope);
         }
     }
 
@@ -1851,6 +2066,11 @@ pub(crate) mod testing {
 
     /// A remote net live on [`city`], and the handle playing its process.
     pub(crate) fn live_city(aboard: usize) -> (RemoteNet, ScriptedHandle) {
+        live_on(city(aboard))
+    }
+
+    /// A remote net live on `state`, a net called `transit`.
+    pub(crate) fn live_on(state: Value) -> (RemoteNet, ScriptedHandle) {
         let (transport, handle) = ScriptedTransport::new();
         let mut remote = RemoteNet::connect(transport, None, json!({}));
         remote.pump();
@@ -1864,9 +2084,22 @@ pub(crate) mod testing {
             json!({"status": "loaded", "generation": 1, "marking_version": 3}),
         );
         remote.pump();
-        answer(&handle, city(aboard));
+        answer(&handle, state);
         remote.pump();
         assert!(remote.is_live(), "{:?}", remote.phase());
         (remote, handle)
+    }
+
+    /// [`city`] with the bus holding a second net, its luggage hold.
+    pub(crate) fn city_with_hold(aboard: usize, stowed: usize) -> Value {
+        let mut state = city(aboard);
+        state["marking"]["places"]["Depot"]["tokens"][0]["nets"]
+            .as_array_mut()
+            .expect("the bus's nets")
+            .push(
+                json!({"name": "hold", "nested_id": "9", "path": "transit/Depot/#1/hold",
+                         "template": "Hold", "count": stowed}),
+            );
+        state
     }
 }

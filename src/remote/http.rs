@@ -449,6 +449,12 @@ impl Transport for HttpTransport {
     fn addresses_inner_nets(&self) -> bool {
         false
     }
+
+    /// The server has no `set_filter` route, so a projection is refused:
+    /// the token filter stays the viewer's own.
+    fn sets_filters(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for HttpTransport {

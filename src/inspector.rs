@@ -2,8 +2,11 @@
 //! net, or the place, transition or token in [`Selection`], and a ring
 //! around whatever is selected. After a click in the side panel it
 //! describes the side panel's inner net, or what is selected in it, until
-//! the next click on the canvas; a token that holds nets lists what a peek
-//! into its first net found (DESIGN §3.5, §6).
+//! the next click on the canvas; a token that holds nets lists each of
+//! them, with Descend, Window and Panel buttons of its own, and what a peek
+//! into the one the side panel shows found (DESIGN §3.5, §6). Under a
+//! projection a place's count says how many of its tokens match, `N of M`
+//! (§3.6).
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
@@ -22,12 +25,13 @@ use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, TokenId, TransitionId};
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
 use crate::filter::{TokenFilter, filter_text};
-use crate::inner_views::SidePanel;
+use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked};
+use crate::inner_views::{InnerWindows, SidePanel};
 use crate::layout::Layout;
 use crate::mirror::MirrorSystems;
 use crate::pane::{Pane, fired_text};
 use crate::reader::{Epoch, NetReader, NetView};
-use crate::remote::{GONE, InnerViewId, ONE_LEVEL, RemoteNet, TokenValue};
+use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -55,17 +59,54 @@ impl Plugin for InspectorPlugin {
         app.add_systems(Startup, setup_panel).add_systems(
             Update,
             (
-                (show_panel, refresh_panel, scroll_panel).chain(),
-                draw_selection,
-            )
-                .after(MirrorSystems::Refresh),
+                press_net_buttons
+                    .after(MirrorSystems::Build)
+                    .before(MirrorSystems::Step),
+                (
+                    (show_panel, refresh_panel, scroll_panel).chain(),
+                    style_net_buttons.after(refresh_panel),
+                    draw_selection,
+                )
+                    .after(MirrorSystems::Refresh),
+            ),
         );
     }
 }
 
-/// One row of the panel: a text node from the pool, by position.
+/// One row of the panel, from a pool, by position: a line of text and,
+/// for a net a token holds, the buttons that act on that net.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 struct PanelRow(usize);
+
+/// The text of a [`PanelRow`].
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelText;
+
+/// The buttons of a row about one net a token holds, which they act on
+/// (DESIGN §3.5).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct NetButtons(usize);
+
+/// What a button of a net's row does, to the net numbered by it (in the
+/// token's own order, from 0) of the token selected on the canvas.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NetButton {
+    /// Shows it on the canvas, one level down.
+    Descend(usize),
+    /// Opens it in a window of its own.
+    Window(usize),
+    /// Chooses it for the side panel, and unfolds the panel.
+    Panel(usize),
+}
+
+impl NetButton {
+    /// The net it acts on.
+    fn net(self) -> usize {
+        match self {
+            NetButton::Descend(net) | NetButton::Window(net) | NetButton::Panel(net) => net,
+        }
+    }
+}
 
 /// How a row is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +119,9 @@ enum RowKind {
     Body,
     /// A long block: a label or JSON.
     Block,
+    /// One net a token holds, numbered in the token's own order, with its
+    /// buttons when they can act on it.
+    Net(usize, bool),
 }
 
 impl RowKind {
@@ -85,7 +129,7 @@ impl RowKind {
         match self {
             RowKind::Title => 17.0,
             RowKind::Heading => 14.0,
-            RowKind::Body => 13.0,
+            RowKind::Body | RowKind::Net(..) => 13.0,
             RowKind::Block => 12.0,
         }
     }
@@ -94,8 +138,16 @@ impl RowKind {
         match self {
             RowKind::Title => UiRect::bottom(Val::Px(4.0)),
             RowKind::Heading => UiRect::top(Val::Px(8.0)),
-            RowKind::Body => UiRect::DEFAULT,
+            RowKind::Body | RowKind::Net(..) => UiRect::DEFAULT,
             RowKind::Block => UiRect::left(Val::Px(8.0)),
+        }
+    }
+
+    /// The net whose buttons the row carries.
+    fn buttons(self) -> Option<usize> {
+        match self {
+            RowKind::Net(net, true) => Some(net),
+            _ => None,
         }
     }
 }
@@ -130,9 +182,13 @@ struct PanelKey {
     view_state: Option<TransitionState>,
     mode: RunMode,
     executor: Executor,
-    /// A remote net's [`RemoteNet::revision`]: its phase, heartbeat and
-    /// token values.
+    /// The inner views' revision: for a remote net its phase, heartbeat,
+    /// token values and peeks; for a net in process its views.
     remote: Option<u64>,
+    /// The net the side panel shows for the selected token.
+    chosen: usize,
+    /// For a net in process, which answers peeks on the spot: its state.
+    local: Option<u64>,
 }
 
 /// The panel's root: a scrolling column on the right, below the bar,
@@ -182,7 +238,8 @@ fn show_panel(inspector: Res<Inspector>, mut panel: Query<&mut Node, With<Inspec
 }
 
 /// Rewrites the panel when something it shows may have changed, growing
-/// the row pool if it is too short and hiding the rows it does not use.
+/// the row pool if it is too short and hiding the rows it does not use. A
+/// row about a net a token holds carries that net's buttons.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn refresh_panel(
     mut commands: Commands,
@@ -190,15 +247,15 @@ fn refresh_panel(
     selection: Res<Selection>,
     inspector: Res<Inspector>,
     stats: Res<FiringStats>,
-    mode: Res<RunMode>,
-    executor: Res<Executor>,
-    theme: Res<Theme>,
+    (mode, executor, theme): (Res<RunMode>, Res<Executor>, Res<Theme>),
     index: Res<ViewIndex>,
     token_filter: Res<TokenFilter>,
-    (side_panel, remote, panes): (Res<SidePanel>, Option<Res<RemoteNet>>, Query<&Pane>),
+    (side_panel, inner_nets, panes): (Res<SidePanel>, InnerNets, Query<&Pane>),
     views: Query<&TransitionView>,
     roots: Query<Entity, With<InspectorRoot>>,
-    mut rows: Query<(&PanelRow, &mut Text, &mut TextFont, &mut Node), Without<InspectorRoot>>,
+    mut rows: Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
+    mut texts: Query<(&mut Text, &mut TextFont), With<PanelText>>,
+    buttons: Query<&NetButtons>,
     mut shown: Local<Option<PanelKey>>,
 ) {
     if !inspector.open {
@@ -209,11 +266,12 @@ fn refresh_panel(
     let Ok(root) = roots.single() else {
         return;
     };
+    let inner_views = inner_nets.get();
     // The side panel's net, while the last click was in it.
     let inner = side_panel
         .view()
         .filter(|_| side_panel.inspecting)
-        .and_then(|view| Some((view, remote.as_deref()?.inner_net_view(view)?)));
+        .and_then(|view| Some((view, inner_views?.net_view(view)?)));
     let pane_index = side_panel
         .pane()
         .and_then(|pane| panes.get(pane).ok())
@@ -234,6 +292,10 @@ fn refresh_panel(
         Selection::Transition(t) => state_of(t),
         _ => None,
     };
+    let chosen = match selection {
+        Selection::Token { place, token } => side_panel.chosen(place, token),
+        _ => 0,
+    };
     let key = PanelKey {
         selection,
         inner,
@@ -243,7 +305,11 @@ fn refresh_panel(
         view_state,
         mode: *mode,
         executor: *executor,
-        remote: net.remote().map(RemoteNet::revision),
+        remote: inner_views.map(Inners::revision),
+        chosen,
+        local: inner_views
+            .filter(|views| views.is_local())
+            .map(|_| net.version()),
     };
     if *shown == Some(key) && !stats.is_changed() && !token_filter.is_changed() {
         return;
@@ -266,12 +332,21 @@ fn refresh_panel(
             &token_filter
         },
         inner,
+        inner_views,
+        chosen,
     );
+    let palette = theme.palette();
     let mut used = vec![false; content.len()];
-    for (row, mut text, mut font, mut node) in &mut rows {
-        match content.get(row.0) {
-            Some(wanted) => {
-                used[row.0] = true;
+    for (entity, row, mut node, children) in &mut rows {
+        let Some(wanted) = content.get(row.0) else {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+            continue;
+        };
+        used[row.0] = true;
+        for child in children {
+            if let Ok((mut text, mut font)) = texts.get_mut(*child) {
                 if text.0 != wanted.text {
                     text.0.clone_from(&wanted.text);
                 }
@@ -279,16 +354,26 @@ fn refresh_panel(
                 if font.font_size != size {
                     font.font_size = size;
                 }
-                if node.display != Display::Flex {
-                    node.display = Display::Flex;
-                }
-                if node.margin != wanted.kind.margin() {
-                    node.margin = wanted.kind.margin();
-                }
             }
-            None => {
-                if node.display != Display::None {
-                    node.display = Display::None;
+        }
+        if node.display != Display::Flex {
+            node.display = Display::Flex;
+        }
+        if node.margin != wanted.kind.margin() {
+            node.margin = wanted.kind.margin();
+        }
+        // A net's buttons, for the net the row is about now.
+        let held = children
+            .iter()
+            .find_map(|child| buttons.get(child).ok().map(|net| (child, net.0)));
+        match (held, wanted.kind.buttons()) {
+            (Some((_, had)), Some(net)) if had == net => {}
+            (held, wanted) => {
+                if let Some((child, _)) = held {
+                    commands.entity(child).despawn();
+                }
+                if let Some(net) = wanted {
+                    spawn_net_buttons(&mut commands, entity, net, &palette);
                 }
             }
         }
@@ -297,23 +382,151 @@ fn refresh_panel(
         if used[k] {
             continue;
         }
+        let row = commands
+            .spawn((
+                PanelRow(k),
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_shrink: 0.0,
+                    flex_direction: FlexDirection::Column,
+                    margin: wanted.kind.margin(),
+                    ..default()
+                },
+                ChildOf(root),
+            ))
+            .id();
         commands.spawn((
-            PanelRow(k),
+            PanelText,
             Text::new(wanted.text.clone()),
             TextFont::from_font_size(wanted.kind.font_size()),
             // Wrap at words, and inside a word too long for the panel (a
             // type path, a JSON string), rather than overflow.
             TextLayout::new(Justify::Left, LineBreak::WordOrCharacter),
-            TextColor(theme.palette().text),
+            TextColor(palette.text),
             Paint::Text,
             Node {
                 width: Val::Percent(100.0),
-                flex_shrink: 0.0,
-                margin: wanted.kind.margin(),
                 ..default()
             },
-            ChildOf(root),
+            ChildOf(row),
         ));
+        if let Some(net) = wanted.kind.buttons() {
+            spawn_net_buttons(&mut commands, row, net, &palette);
+        }
+    }
+}
+
+/// The Descend, Window and Panel buttons of a net's row, under its text.
+fn spawn_net_buttons(
+    commands: &mut Commands,
+    row: Entity,
+    net: usize,
+    palette: &crate::theme::Palette,
+) {
+    let strip = commands
+        .spawn((
+            NetButtons(net),
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(4.0),
+                margin: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(row),
+        ))
+        .id();
+    for (button, label) in [
+        (NetButton::Descend(net), "Descend"),
+        (NetButton::Window(net), "Window"),
+        (NetButton::Panel(net), "Panel"),
+    ] {
+        commands
+            .spawn((
+                Button,
+                button,
+                Node {
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                    ..default()
+                },
+                BackgroundColor(palette.button_idle),
+                ChildOf(strip),
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Text::new(label),
+                    TextFont::from_font_size(12.0),
+                    TextColor(palette.button_text),
+                    Paint::ButtonText,
+                ));
+            });
+    }
+}
+
+/// Acts on a net's buttons, for the token selected on the canvas: Descend
+/// shows that net on the canvas, Window opens it in a window of its own,
+/// Panel unfolds the side panel on it; each chooses it for the side panel
+/// (DESIGN §3.5).
+fn press_net_buttons(
+    buttons: Query<(&Interaction, &NetButton), Changed<Interaction>>,
+    selection: Res<Selection>,
+    mut panel: ResMut<SidePanel>,
+    mut windows: ResMut<InnerWindows>,
+    mut inner: InnerNetsMut,
+) {
+    let Selection::Token { place, token } = *selection else {
+        return;
+    };
+    for (interaction, button) in &buttons {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        panel.choose(place, token, button.net());
+        match *button {
+            NetButton::Descend(net) => {
+                if let Some(mut inner) = inner.get() {
+                    inner.descend(place, token, net);
+                }
+            }
+            NetButton::Window(net) => windows.ask(place, token, net),
+            NetButton::Panel(_) => panel.open = true,
+        }
+    }
+}
+
+/// Colours a net's buttons: Panel lit while the side panel shows that net,
+/// Descend and Window dim when they would do nothing.
+fn style_net_buttons(
+    theme: Res<Theme>,
+    selection: Res<Selection>,
+    panel: Res<SidePanel>,
+    inner: InnerNets,
+    mut buttons: Query<(&Interaction, &NetButton, &mut BackgroundColor)>,
+) {
+    let palette = theme.palette();
+    let Selection::Token { place, token } = *selection else {
+        return;
+    };
+    let inner = inner.get();
+    for (interaction, button, mut background) in &mut buttons {
+        let net = button.net();
+        let dim = match button {
+            NetButton::Panel(_) => false,
+            _ => inner.is_none_or(|inner| inner.descend_blocker(place, token, net).is_some()),
+        };
+        let lit = matches!(button, NetButton::Panel(_))
+            && panel.open
+            && panel.chosen(place, token) == net
+            && panel.following() == Some((place, token));
+        let colour = match interaction {
+            _ if dim => palette.button_idle.with_alpha(0.35),
+            Interaction::Pressed => palette.button_active,
+            _ if lit => palette.button_active,
+            Interaction::Hovered => palette.button_hover,
+            Interaction::None => palette.button_idle,
+        };
+        if background.0 != colour {
+            background.0 = colour;
+        }
     }
 }
 
@@ -431,7 +644,9 @@ fn edge_kind_text(
 }
 
 /// Everything the panel says, row by row: about the net `net` views, the
-/// canvas's or, with `inner`, the side panel's inner view's.
+/// canvas's or, with `inner`, the side panel's inner view's. `views` are
+/// the source's inner views, and `chosen` the net of a selected token the
+/// side panel shows.
 #[allow(clippy::too_many_arguments)]
 fn panel_rows(
     net: &NetView,
@@ -442,6 +657,8 @@ fn panel_rows(
     executor: Executor,
     token_filter: &TokenFilter,
     inner: Option<InnerViewId>,
+    views: Option<Inners>,
+    chosen: usize,
 ) -> Vec<Row> {
     let places = net.places();
     let transitions = net.transitions();
@@ -466,8 +683,8 @@ fn panel_rows(
             rows.push(Row::new(RowKind::Title, "Inner net"));
             rows.push(body(format!("places: {}", places.len())));
             rows.push(body(format!("transitions: {}", transitions.len())));
-            if let (Some(remote), Some(view)) = (net.remote(), inner) {
-                rows.extend(inner_rows(remote, view).into_iter().map(body));
+            if let (Some(views), Some(view)) = (views, inner) {
+                rows.extend(inner_rows(views, view).into_iter().map(body));
             }
             rows.push(Row::new(
                 RowKind::Heading,
@@ -498,6 +715,14 @@ fn panel_rows(
             if let Some(remote) = net.remote() {
                 rows.extend(remote_rows(remote).into_iter().map(body));
             }
+            // A net in process's inner net shown on the canvas.
+            if let Some(views) = views.filter(|views| views.is_local())
+                && let Some(view) = views.shown()
+            {
+                rows.push(body("source: in process".to_string()));
+                rows.extend(inner_rows(views, view).into_iter().map(body));
+                rows.push(body("Backspace: up".to_string()));
+            }
             if filtering {
                 rows.push(body(format!(
                     "token filter: {}",
@@ -523,7 +748,15 @@ fn panel_rows(
                 .tokens(place)
                 .into_iter()
                 .partition(|&token| !filtering || net.matches(&effective, place, token));
-            if filtering {
+            // Under a projection, the process says how many match: the
+            // rest are not listed at all (DESIGN §3.6).
+            let projected = net.projected_matching(place);
+            if let Some(matching) = projected {
+                rows.push(body(format!(
+                    "count: {matching} of {} match, projected",
+                    info.count
+                )));
+            } else if filtering {
                 rows.push(body(format!(
                     "count: {} ({} hidden by the token filter)",
                     info.count,
@@ -546,10 +779,14 @@ fn panel_rows(
                 "order: FIFO, the oldest token is taken first".to_string(),
             ));
 
+            let hidden_count = match projected {
+                Some(matching) => info.count.saturating_sub(matching),
+                None => hidden.len(),
+            };
             rows.push(Row::new(
                 RowKind::Heading,
-                if filtering {
-                    format!("Tokens ({} hidden)", hidden.len())
+                if filtering || projected.is_some() {
+                    format!("Tokens ({hidden_count} hidden)")
                 } else {
                     "Tokens".to_string()
                 },
@@ -567,7 +804,7 @@ fn panel_rows(
             }
             // Past what is listed: the matching tokens beyond the rows, and
             // for a remote place, the tokens the mirror does not know.
-            let rest = info.count - hidden.len().min(info.count);
+            let rest = info.count - hidden_count.min(info.count);
             if rest > TOKEN_ROWS.min(matching.len()) {
                 rows.push(body(format!(
                     "... and {} more",
@@ -719,36 +956,62 @@ fn panel_rows(
                     rows.push(body(format!("{name}: {value}")));
                 }
             }
+            // Its colour, which it is drawn in: a remote runtime's; a net in
+            // process gives none, and its tokens keep the theme's.
+            match (net.remote(), net.colour(place, token)) {
+                (Some(_), Some(colour)) => {
+                    let [r, g, b, _] = colour.to_srgba().to_u8_array();
+                    rows.push(body(format!("colour: #{r:02x}{g:02x}{b:02x}")));
+                }
+                (Some(_), None) => {}
+                (None, _) => rows.push(body(
+                    "colour: the theme's, a net in process gives none".to_string(),
+                )),
+            }
             rows.push(Row::new(RowKind::Heading, "Label"));
             rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
             if let Some(nets) = net.inner_nets(place, token) {
                 rows.push(Row::new(RowKind::Heading, "Inner nets"));
-                for inner in &nets {
-                    let name = if inner.name.is_empty() {
+                // The canvas's token: its nets can be descended into, opened
+                // in a window and shown in the panel, each on its own. The
+                // side panel's token is the canvas's to descend from.
+                let blocker = match (views, inner) {
+                    (Some(_), Some(_)) => Some("descend into it from the canvas".to_string()),
+                    (Some(views), None) => views.descend_blocker(place, token, 0),
+                    (None, _) => Some("no inner views here".to_string()),
+                };
+                let several = nets.len() > 1;
+                for (k, held) in nets.iter().enumerate() {
+                    let name = if held.name.is_empty() {
                         "(unnamed)"
                     } else {
-                        inner.name.as_str()
+                        held.name.as_str()
                     };
-                    let noun = if inner.count == 1 { "token" } else { "tokens" };
-                    rows.push(body(match &inner.template {
+                    let noun = if held.count == 1 { "token" } else { "tokens" };
+                    let mut text = match &held.template {
                         Some(template) => {
-                            format!("{name}: {} {noun}, template {template}", inner.count)
+                            format!("{name}: {} {noun}, template {template}", held.count)
                         }
-                        None => format!("{name}: {} {noun}", inner.count),
-                    }));
+                        None => format!("{name}: {} {noun}", held.count),
+                    };
+                    if several && k == chosen {
+                        text.push_str(" (the panel's)");
+                    }
+                    let buttons = views.is_some() && inner.is_none();
+                    rows.push(Row::new(RowKind::Net(k, buttons), text));
                 }
-                let blocker = match (net.remote(), inner) {
-                    // A token of an inner net is one level further down.
-                    (Some(_), Some(_)) => Some(ONE_LEVEL.to_string()),
-                    (Some(remote), None) => remote.descend_blocker(place, token),
-                    (None, _) => Some("descending needs a remote source".to_string()),
-                };
                 rows.push(body(match &blocker {
                     None => "Enter: descend".to_string(),
                     Some(why) => why.clone(),
                 }));
-                if let (Some(remote), None, Some(first)) = (net.remote(), &blocker, nets.first()) {
-                    rows.extend(peek_rows(remote, &first.name, &first.nested_id));
+                if let (Some(views), None, Some(peeked)) = (views, inner, nets.get(chosen)) {
+                    rows.extend(peek_rows(
+                        views,
+                        place,
+                        token,
+                        &peeked.name,
+                        &peeked.nested_id,
+                    ));
                 }
             }
             #[cfg(feature = "serde")]
@@ -784,19 +1047,28 @@ fn panel_rows(
     rows
 }
 
-/// What a peek into a token's first net found, under `Inside cabin`: each
-/// place with its count, and the fireable transitions; `peeking inside...`
-/// until the answer comes.
-fn peek_rows(remote: &RemoteNet, name: &str, nested_id: &str) -> Vec<Row> {
+/// What a peek into the token's net the side panel shows (its first by
+/// default) found, under `Inside cabin`: each place with its count, and the
+/// fireable transitions; `peeking inside...` until a remote answer comes.
+fn peek_rows(
+    views: Inners,
+    place: PlaceId,
+    token: TokenId,
+    name: &str,
+    nested_id: &str,
+) -> Vec<Row> {
     let name = if name.is_empty() { "its net" } else { name };
     let mut rows = vec![Row::new(RowKind::Heading, format!("Inside {name}"))];
-    if remote.peek_gone(nested_id) {
-        rows.push(Row::new(RowKind::Body, GONE));
-        return rows;
-    }
-    let Some(peek) = remote.peek_answer(nested_id) else {
-        rows.push(Row::new(RowKind::Body, "peeking inside..."));
-        return rows;
+    let peek = match views.peek(place, token, nested_id) {
+        Peeked::Gone => {
+            rows.push(Row::new(RowKind::Body, GONE));
+            return rows;
+        }
+        Peeked::Asking => {
+            rows.push(Row::new(RowKind::Body, "peeking inside..."));
+            return rows;
+        }
+        Peeked::Found(peek) => peek,
     };
     for (place, count) in &peek.places {
         rows.push(Row::new(RowKind::Body, format!("{place}: {count}")));
@@ -812,18 +1084,27 @@ fn peek_rows(remote: &RemoteNet, name: &str, nested_id: &str) -> Vec<Row> {
     rows
 }
 
-/// The overview's rows for an inner view's net, in the side panel: where it
-/// is and what has fired.
-fn inner_rows(remote: &RemoteNet, view: InnerViewId) -> Vec<String> {
+/// The overview's rows for an inner view's net: where it is and what has
+/// fired. A net in process's has no address but the levels it is at.
+fn inner_rows(views: Inners, view: InnerViewId) -> Vec<String> {
     let mut rows = Vec::new();
-    if let Some(address) = remote.inner_address(view) {
-        if let Some(outer) = remote.outer_net_name() {
-            rows.push(format!("inside: {outer}"));
+    match views.remote() {
+        Some(remote) => {
+            if let Some(address) = remote.inner_address(view) {
+                if let Some(outer) = remote.outer_net_name() {
+                    rows.push(format!("inside: {outer}"));
+                }
+                rows.push(format!("address: {}", address.path));
+                rows.push(format!("nested id: {}", address.nested_id));
+            }
         }
-        rows.push(format!("address: {}", address.path));
-        rows.push(format!("nested id: {}", address.nested_id));
+        None => {
+            if let Some(crumb) = views.breadcrumb(view) {
+                rows.push(format!("inside: {crumb}"));
+            }
+        }
     }
-    if let Some((inner, outer)) = remote.inner_fired(view) {
+    if let Some((inner, outer)) = views.fired(view) {
         rows.push(fired_text(inner, outer));
     }
     rows
@@ -892,6 +1173,8 @@ mod tests {
             Executor::Threads,
             &TokenFilter::default(),
             None,
+            None,
+            0,
         );
         let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
         assert!(texts.contains(&"connection: describing"), "{texts:?}");
@@ -921,6 +1204,8 @@ mod tests {
             Executor::Threads,
             &TokenFilter::default(),
             None,
+            Some(Inners::Remote(&remote)),
+            0,
         );
         let shown = texts(&rows);
         let at = shown
@@ -930,6 +1215,11 @@ mod tests {
         assert_eq!(
             shown[at + 1..at + 3],
             ["cabin: 3 tokens, template Cabin", "Enter: descend"]
+        );
+        assert_eq!(
+            rows[at + 1].kind,
+            RowKind::Net(0, true),
+            "the net's row carries its buttons"
         );
         // A passenger holds none.
         let rows = panel_rows(
@@ -944,6 +1234,8 @@ mod tests {
             Executor::Threads,
             &TokenFilter::default(),
             None,
+            None,
+            0,
         );
         assert!(!texts(&rows).contains(&"Inner nets"));
     }
@@ -966,18 +1258,19 @@ mod tests {
         ] {
             assert!(rows.iter().any(|r| r == row), "no {row:?} in {rows:?}");
         }
-        // One level only: a nested token in here is not descended into, and
-        // the panel says so.
+        // A level further down is a token of the cabin that holds nets: a
+        // passenger holds none.
         assert_eq!(
             remote
                 .descend_blocker(PlaceId::new(0), TokenId::new(1))
                 .as_deref(),
-            Some("descend goes one level down for now")
+            Some("this token holds no nets")
         );
     }
 
     #[test]
-    fn a_token_in_process_that_holds_nets_lists_them_but_cannot_be_descended() {
+    fn a_token_in_process_that_holds_nets_lists_them_and_peeks_inside() {
+        use crate::local_views::LocalViews;
         use petritype::{Net, NetBuilder};
         let mut inner = NetBuilder::new();
         let cargo = inner.place::<u32>("Cargo");
@@ -988,6 +1281,7 @@ mod tests {
         b.seed(yard, [inner]);
         let net = b.build().expect("the net builds");
         let token = net.tokens(yard.id()).next().expect("a token").0;
+        let views = LocalViews::default();
         let rows = panel_rows(
             &NetView::of_local(&net),
             Selection::Token {
@@ -1000,13 +1294,110 @@ mod tests {
             Executor::Threads,
             &TokenFilter::default(),
             None,
+            Some(Inners::Local {
+                views: &views,
+                net: &net,
+            }),
+            0,
         );
         let shown = texts(&rows);
         assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
+        assert!(shown.contains(&"Enter: descend"), "{shown:?}");
         assert!(
-            shown.contains(&"descending needs a remote source"),
+            shown.contains(&"colour: the theme's, a net in process gives none"),
             "{shown:?}"
         );
+        // A net in process is peeked into on the spot.
+        let at = shown
+            .iter()
+            .position(|t| *t == "Inside its net")
+            .unwrap_or_else(|| panic!("no peek: {shown:?}"));
+        assert_eq!(shown[at + 1..at + 2], ["Cargo: 2"]);
+    }
+
+    #[test]
+    fn a_token_that_holds_several_nets_lists_each_with_its_buttons_and_peeks_the_chosen() {
+        use crate::remote::testing::{city_with_hold, live_on};
+        let (mut remote, _handle) = live_on(city_with_hold(3, 2));
+        let bus = Selection::Token {
+            place: PlaceId::new(0),
+            token: TokenId::new(1),
+        };
+        remote.peek("9");
+        let rows = |remote: &RemoteNet, chosen| {
+            panel_rows(
+                &NetView::of_remote(remote),
+                bus,
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                Some(Inners::Remote(remote)),
+                chosen,
+            )
+        };
+        let first = rows(&remote, 0);
+        let at = texts(&first)
+            .iter()
+            .position(|t| *t == "Inner nets")
+            .expect("inner nets");
+        assert_eq!(
+            texts(&first)[at + 1..at + 4],
+            [
+                "cabin: 3 tokens, template Cabin (the panel's)",
+                "hold: 2 tokens, template Hold",
+                "Enter: descend"
+            ]
+        );
+        assert_eq!(first[at + 1].kind, RowKind::Net(0, true));
+        assert_eq!(first[at + 2].kind, RowKind::Net(1, true));
+        assert!(texts(&first).contains(&"Inside cabin"));
+        // The panel's choice: the hold is the one marked, and peeked.
+        let second = rows(&remote, 1);
+        let shown = texts(&second);
+        assert!(shown.contains(&"hold: 2 tokens, template Hold (the panel's)"));
+        assert!(shown.contains(&"Inside hold"), "{shown:?}");
+        assert!(!shown.contains(&"Inside cabin"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_projected_place_says_how_many_match_of_how_many() {
+        use crate::remote::testing::{answer, live_zoo, zoo};
+        let (mut remote, handle) = live_zoo();
+        let mut mammals = TokenFilter::default();
+        mammals.toggle("class", "Mammal".into());
+        remote.project(Some(&mammals.effective()));
+        // The state under the projection: the fox alone listed, two in all.
+        let mut state = zoo();
+        state["marking_version"] = serde_json::json!(4);
+        state["marking"]["places"]["Forest"] = serde_json::json!({
+            "count": 2, "matching": 1,
+            "tokens": [{"id": "1", "label": "Fox", "keys": {"class": "Mammal", "species": "Fox"}}]
+        });
+        answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_projected());
+        let rows = panel_rows(
+            &NetView::of_remote(&remote),
+            Selection::Place(PlaceId::new(0)),
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &mammals,
+            None,
+            Some(Inners::Remote(&remote)),
+            0,
+        );
+        let shown = texts(&rows);
+        assert!(
+            shown.contains(&"count: 1 of 2 match, projected"),
+            "{shown:?}"
+        );
+        assert!(shown.contains(&"Tokens (1 hidden)"), "{shown:?}");
+        assert!(shown.contains(&"#1 Fox"), "{shown:?}");
     }
 
     #[test]
@@ -1026,6 +1417,8 @@ mod tests {
                 Executor::Threads,
                 filter,
                 None,
+                Some(Inners::Remote(&remote)),
+                0,
             )
         };
 
@@ -1105,6 +1498,8 @@ mod tests {
                 Executor::Threads,
                 &TokenFilter::default(),
                 None,
+                Some(Inners::Remote(remote)),
+                0,
             )
         };
         let before = rows(&remote);
@@ -1157,6 +1552,8 @@ mod tests {
             Executor::Threads,
             &TokenFilter::default(),
             Some(view),
+            Some(Inners::Remote(&remote)),
+            0,
         );
         let shown = texts(&rows);
         for row in [
@@ -1181,6 +1578,8 @@ mod tests {
             Executor::Threads,
             &TokenFilter::default(),
             Some(view),
+            Some(Inners::Remote(&remote)),
+            0,
         );
         let shown = texts(&token);
         assert!(shown.contains(&"place: Door"), "{shown:?}");

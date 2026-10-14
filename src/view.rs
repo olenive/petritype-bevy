@@ -132,6 +132,20 @@ pub struct TokenView {
     pub inner_count: Option<usize>,
 }
 
+/// The colour a token's runtime gave it (`color`, `#rrggbb`, protocol
+/// §5.3), which it is drawn with in place of the theme's token colour,
+/// ringed in the theme's so that it reads on either theme.
+///
+/// Kept by the mirror on the token's entity, from the state, a produced
+/// entry's fourth element, an `added` and a `mutated` that carries one; a
+/// token without one, with one that is not `#rrggbb`, or of a net in
+/// process has none, and is drawn in the theme's colour.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct TokenColour(
+    /// The colour, opaque.
+    pub Color,
+);
+
 /// A token entity whose token has been consumed, travelling to the
 /// transition that consumed it. It is despawned when its [`Tween`] ends:
 /// the transition "absorbs" it.
@@ -173,8 +187,18 @@ pub struct TokenOverflow;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FilteredOut;
 
-/// A straight-line move of an entity's translation, eased in and out, after
-/// an optional wait.
+/// A move of an entity's translation along a path of points, eased in and
+/// out over the whole move, after an optional wait.
+///
+/// The path runs from [`from`](Tween::from) through its corners to
+/// [`to`](Tween::to), and the entity covers it at an even pace: equal
+/// times cover equal lengths of the path, whatever the lengths of its
+/// segments, and the ease (slow away, fast through the middle, slow
+/// arriving) is over the whole move, not each segment. The duration is the
+/// move's whatever its length, so a long path is covered faster. A tween
+/// made with [`new`](Tween::new) has no corners: the straight move it
+/// always was. A token's moves follow the arrows the canvas draws: the
+/// mirror makes them with [`along`](Tween::along) (DESIGN §3.8).
 ///
 /// The mirror puts one on a token entity whenever its target changes, always
 /// starting from where the entity is *now*, so a token retargeted mid-flight
@@ -185,7 +209,10 @@ pub struct FilteredOut;
 /// wait at the transition until its consumed tokens have arrived, so that
 /// the firing plays as in, then out (DESIGN §4.4). `elapsed` counts the
 /// wait too; the entity stays at `from` until it is over.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
+///
+/// The corners are held inline, up to [`Tween::MAX_POINTS`] points in all,
+/// so that a `Tween` stays `Copy`.
+#[derive(Component, Clone, Copy, PartialEq)]
 pub struct Tween {
     /// Where the move starts.
     pub from: Vec2,
@@ -198,10 +225,33 @@ pub struct Tween {
     pub duration: Duration,
     /// How long it waits at `from` before it moves.
     pub delay: Duration,
+    /// The points between `from` and `to`, in order: the first
+    /// `corner_count`, the rest zero.
+    corners: [Vec2; Tween::MAX_POINTS - 2],
+    /// How many of `corners` the path has.
+    corner_count: usize,
+}
+
+impl std::fmt::Debug for Tween {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tween")
+            .field("from", &self.from)
+            .field("corners", &self.corners())
+            .field("to", &self.to)
+            .field("elapsed", &self.elapsed)
+            .field("duration", &self.duration)
+            .field("delay", &self.delay)
+            .finish()
+    }
 }
 
 impl Tween {
-    /// A move that has not started yet and starts without waiting.
+    /// The most points a path holds, its two ends included: more than a
+    /// token's longest route along a drawn arrow needs.
+    pub const MAX_POINTS: usize = 32;
+
+    /// A straight move that has not started yet and starts without
+    /// waiting: the path of two points.
     pub fn new(from: Vec2, to: Vec2, duration: Duration) -> Self {
         Self {
             from,
@@ -209,7 +259,36 @@ impl Tween {
             elapsed: Duration::ZERO,
             duration,
             delay: Duration::ZERO,
+            corners: [Vec2::ZERO; Tween::MAX_POINTS - 2],
+            corner_count: 0,
         }
+    }
+
+    /// A move along `path`, from its first point to its last, taking
+    /// `duration` however long the path is; not started yet, and starting
+    /// without waiting.
+    ///
+    /// One point is a move that stays there, and no points one that stays at
+    /// the origin. A path of more than [`MAX_POINTS`](Tween::MAX_POINTS)
+    /// keeps that many of its points, evenly chosen, its ends among them.
+    pub fn along(path: impl IntoIterator<Item = Vec2>, duration: Duration) -> Self {
+        let points: Vec<Vec2> = path.into_iter().collect();
+        let (Some(&from), Some(&to)) = (points.first(), points.last()) else {
+            return Self::new(Vec2::ZERO, Vec2::ZERO, duration);
+        };
+        let mut tween = Self::new(from, to, duration);
+        let inner: Vec<Vec2> = if points.len() <= 2 {
+            Vec::new()
+        } else if points.len() <= Tween::MAX_POINTS {
+            points[1..points.len() - 1].to_vec()
+        } else {
+            let last = points.len() - 1;
+            let keep = Tween::MAX_POINTS - 1;
+            (1..keep).map(|k| points[k * last / keep]).collect()
+        };
+        tween.corners[..inner.len()].copy_from_slice(&inner);
+        tween.corner_count = inner.len();
+        tween
     }
 
     /// The same move, waiting `delay` at `from` before it starts.
@@ -217,8 +296,41 @@ impl Tween {
         Self { delay, ..self }
     }
 
+    /// The points the path passes through between `from` and `to`: none
+    /// for a straight move.
+    pub fn corners(&self) -> &[Vec2] {
+        &self.corners[..self.corner_count]
+    }
+
+    /// Every point of the path in order, `from` first and `to` last.
+    pub fn points(&self) -> impl Iterator<Item = Vec2> + '_ {
+        std::iter::once(self.from)
+            .chain(self.corners().iter().copied())
+            .chain(std::iter::once(self.to))
+    }
+
+    /// Whether the move is a straight line, with no corners.
+    pub fn is_straight(&self) -> bool {
+        self.corner_count == 0
+    }
+
+    /// How long the path is.
+    pub fn length(&self) -> f32 {
+        let mut points = self.points();
+        let Some(mut at) = points.next() else {
+            return 0.0;
+        };
+        points
+            .map(|next| {
+                let step = at.distance(next);
+                at = next;
+                step
+            })
+            .sum()
+    }
+
     /// How far along the path, from 0 to 1, after easing: 0 throughout the
-    /// wait.
+    /// wait. The share of the path's length covered, not of its points.
     pub fn progress(&self) -> f32 {
         if self.elapsed < self.delay {
             return 0.0;
@@ -232,9 +344,24 @@ impl Tween {
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// Where the entity is right now.
+    /// Where the entity is right now: as far along the path, by length, as
+    /// [`progress`](Tween::progress) says.
     pub fn position(&self) -> Vec2 {
-        self.from.lerp(self.to, self.progress())
+        let progress = self.progress();
+        if self.is_straight() {
+            return self.from.lerp(self.to, progress);
+        }
+        let mut left = progress * self.length();
+        let mut at = self.from;
+        for next in self.corners().iter().copied().chain([self.to]) {
+            let step = at.distance(next);
+            if step > 0.0 && left <= step {
+                return at.lerp(next, left / step);
+            }
+            left -= step;
+            at = next;
+        }
+        self.to
     }
 
     /// Whether the move is still waiting at `from`. A token that waits is
@@ -507,6 +634,99 @@ mod tests {
         assert!(!tween.is_waiting());
         assert!(tween.is_finished());
         assert_eq!(tween.position(), Vec2::X);
+    }
+
+    /// How far along `tween`'s path, by length, the point it is at lies.
+    fn covered(tween: &Tween) -> f32 {
+        let at = tween.position();
+        let points: Vec<Vec2> = tween.points().collect();
+        let mut so_far = 0.0;
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let step = a.distance(b);
+            let along = (at - a).dot(b - a) / step;
+            if (0.0..=step + 1e-3).contains(&along)
+                && (a + (b - a) * along / step).distance(at) < 1e-3
+            {
+                return so_far + along;
+            }
+            so_far += step;
+        }
+        panic!("{at} is not on the path");
+    }
+
+    #[test]
+    fn a_path_is_paced_evenly_by_length_and_eased_over_the_whole_move() {
+        // An L, 10 long then 30: a quarter of the length by the corner.
+        let path = [Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(10.0, 30.0)];
+        let mut tween = Tween::along(path, Duration::from_secs(1));
+        assert_eq!(tween.corners(), [Vec2::new(10.0, 0.0)]);
+        assert_eq!(tween.length(), 40.0);
+        // The same move straight, as long.
+        let mut straight = Tween::new(Vec2::ZERO, Vec2::new(40.0, 0.0), Duration::from_secs(1));
+        for millis in (0..=1000).step_by(50) {
+            tween.elapsed = Duration::from_millis(millis);
+            straight.elapsed = tween.elapsed;
+            let t = millis as f32 / 1000.0;
+            let eased = t * t * (3.0 - 2.0 * t);
+            assert!(
+                (covered(&tween) - eased * 40.0).abs() < 1e-3,
+                "at {millis} ms: equal times, equal lengths, eased once"
+            );
+            assert!((covered(&tween) - straight.position().x).abs() < 1e-3);
+        }
+        tween.elapsed = Duration::from_millis(500);
+        assert!(
+            tween.position().distance(Vec2::new(10.0, 10.0)) < 1e-3,
+            "halfway by length"
+        );
+    }
+
+    #[test]
+    fn two_points_are_the_straight_move_as_before() {
+        let (from, to) = (Vec2::new(1.0, 2.0), Vec2::new(7.0, -3.0));
+        let mut straight = Tween::new(from, to, Duration::from_secs(1));
+        let mut path = Tween::along([from, to], Duration::from_secs(1));
+        assert_eq!(path, straight);
+        assert!(straight.is_straight());
+        for millis in [0, 130, 500, 870, 1000, 1200] {
+            straight.elapsed = Duration::from_millis(millis);
+            path.elapsed = straight.elapsed;
+            assert_eq!(straight.position(), from.lerp(to, straight.progress()));
+            assert_eq!(path.position(), straight.position());
+        }
+    }
+
+    #[test]
+    fn a_move_takes_its_duration_whatever_its_length() {
+        let second = Duration::from_secs(1);
+        let short = Tween::along([Vec2::ZERO, Vec2::X], second);
+        let long = Tween::along(
+            [Vec2::ZERO, Vec2::new(500.0, 0.0), Vec2::new(500.0, 900.0)],
+            second,
+        );
+        for mut tween in [short, long] {
+            tween.elapsed = Duration::from_millis(999);
+            assert!(!tween.is_finished());
+            tween.elapsed = second;
+            assert!(tween.is_finished());
+            assert_eq!(tween.position(), tween.to);
+        }
+    }
+
+    #[test]
+    fn a_path_longer_than_a_tween_holds_keeps_its_ends_and_evenly_chosen_points() {
+        let path: Vec<Vec2> = (0..100).map(|i| Vec2::new(i as f32, 0.0)).collect();
+        let tween = Tween::along(path, Duration::from_secs(1));
+        assert_eq!(tween.points().count(), Tween::MAX_POINTS);
+        assert_eq!((tween.from, tween.to), (Vec2::ZERO, Vec2::new(99.0, 0.0)));
+        let xs: Vec<f32> = tween.points().map(|p| p.x).collect();
+        assert!(xs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(Tween::along([], Duration::ZERO).position(), Vec2::ZERO);
+        assert_eq!(
+            Tween::along([Vec2::ONE], Duration::ZERO).position(),
+            Vec2::ONE
+        );
     }
 
     #[test]

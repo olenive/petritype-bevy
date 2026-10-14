@@ -4,9 +4,9 @@
 //! one per place, transition, edge and token, laid out in ranks the way
 //! Graphviz `dot` would. Systems launch firings when a [`RunMode`] asks for
 //! them, run their bodies off the main thread, drain the event log and apply
-//! the changes to those entities, and animate tokens travelling from place
-//! to transition to place. The event log is what makes this cheap: a frame
-//! costs O(changes), never O(state).
+//! the changes to those entities, and animate tokens travelling along the
+//! drawn edges from place to transition to place. The event log is what
+//! makes this cheap: a frame costs O(changes), never O(state).
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -34,7 +34,10 @@
 //!   [`Layout`], the run modes ([`RunMode`], [`Pace`], [`Executor`],
 //!   [`Stepper`]), and the systems that keep [`ViewIndex`], [`PlaceView`],
 //!   [`TransitionView`], [`TokenView`] and [`EdgeView`] equal to the net.
-//!   It runs under `MinimalPlugins`, which is how it is tested.
+//!   It runs under `MinimalPlugins`, which is how it is tested. A token
+//!   moves along the arrow drawn for its edge, a [`Tween`] through the
+//!   arrow's own points, and every move takes the time [`Pace`] gives it
+//!   whatever its length.
 //! - [`Layout`] positions the nodes in ranks; with [`Clustering`] it groups
 //!   them into framed clusters by name prefix, each laid out on its own, and
 //!   with [`Ghosting`] it draws hub places as small ghosts beside each
@@ -73,16 +76,24 @@
 //!   [`InnerNet`], [`TokenView::inner_count`]), from either source.
 //!   A remote connection follows any number of inner nets beside the
 //!   outer one, each in an inner view of its own ([`RemoteNet::open_inner`],
-//!   [`InnerViewId`], [`InnerStatus`]), named by its nested id so that it
-//!   stays attached as the token moves. [`RemoteNet::descend`] shows one on
-//!   the canvas in place of the whole net and [`RemoteNet::ascend`] goes
-//!   back; [`Address`] says where it is. The [`SidePanel`] shows one beside
-//!   the canvas and [`InnerWindows`] each in a window of its own, both
-//!   drawn as a [`Pane`] whose entities are marked [`InPane`];
-//!   [`RemoteNet::peek`] reads an inner net's counts for the inspector. An
-//!   outer firing that touches an inner net shown anywhere is named on the
-//!   status line ([`OuterNotes`]) and flashes the places it touched
-//!   ([`OuterFlash`]).
+//!   [`RemoteNet::open_inner_net`] for a token's other nets or a token of
+//!   an inner net, [`InnerViewId`], [`InnerStatus`]), named by its nested
+//!   id so that it stays attached as the token moves; the views form a
+//!   tree, at any depth. [`RemoteNet::descend`] shows one on the canvas in
+//!   place of the net shown, one level down, and [`RemoteNet::ascend`] goes
+//!   one level back; [`Address`] says where it is. A net in process has the
+//!   same views, read straight off the nets its tokens hold and kept from
+//!   its log, and its run modes step the nets inside when it has nothing
+//!   of its own to fire. The [`SidePanel`] shows one beside the canvas and
+//!   [`InnerWindows`] each in a window of its own, both drawn as a [`Pane`]
+//!   whose entities are marked [`InPane`], each panned and zoomed by its
+//!   own camera; [`RemoteNet::peek`] reads an inner net's counts for the
+//!   inspector. An outer firing that touches an inner net shown anywhere is
+//!   named on the status line ([`OuterNotes`]) and flashes the places it
+//!   touched ([`OuterFlash`]).
+//! - A remote token with a colour (`#rrggbb`) is drawn in it
+//!   ([`NetView::colour`], [`TokenColour`]), ringed in the theme's token
+//!   colour.
 //! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s
 //!   `key_names`), and the [`TokenFilter`] draws only the tokens of the
 //!   shown places whose keys it accepts, composing with the [`ViewFilter`].
@@ -91,11 +102,17 @@
 //!   and a banner says how many are hidden. The [`FilterBar`] lists the keys
 //!   and their values ([`NetView::distinct`]) as toggles and tabs. Over a
 //!   remote net, [`RemoteNet::fetch_distinct`] and [`RemoteNet::query`] ask
-//!   the process.
+//!   the process, and with [`TokenFilter::projected`] the connection is
+//!   projected through the filter ([`RemoteNet::project`]): the process no
+//!   longer tells of the hidden tokens, and the counts stay true.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
-//!   [`CameraPlugin`].
+//!   [`CameraPlugin`]. The bar's Speed button drops down the speed control
+//!   ([`SpeedPanel`]), which sets [`Pace`] with `slower` and `faster`
+//!   buttons, a logarithmic slider and a box to type the time in; a
+//!   button's tooltip names its key once the pointer has rested on it for
+//!   400 ms.
 //! - [`CameraPlugin`] frames the net, and pans and zooms it: the wheel and
 //!   the trackpad pinch zoom about the pointer (clamped to [`ZOOM_RANGE`]
 //!   times the fitting scale either way), a left or middle drag pans, and a
@@ -124,17 +141,23 @@
 //! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
 //! the inspector, `K` the filter bar, and `Escape` clears the selection.
-//! For a remote net, `Enter` (or a double-click on the token) shows the
-//! selected token's inner net, `Backspace` goes back up, and `P` unfolds
-//! or folds the side panel, read-only or not.
+//! `-` makes a move 100 ms longer (slower) and `+` (or `=`) 100 ms shorter
+//! (faster), as the speed control's buttons do, open or not. While the
+//! speed control's box is typed in, the keys are the box's: digits,
+//! `Backspace`, `Enter` to set the time and `Escape` to drop what was typed.
+//! `Enter` (or a double-click on the token) shows the selected token's
+//! first inner net one level down, `Backspace` goes one level back up, and
+//! `P` unfolds or folds the side panel, read-only or not, for a remote net
+//! and for a net in process alike. Over the side panel or in an inner
+//! window, the wheel and a drag zoom and pan that pane, and `F` fits it.
 //!
 //! # Read-only
 //!
 //! Insert [`ViewMode::ReadOnly`] to make the view a pure viewer, for a net
 //! somebody else drives. The Step, Repeat Step, Activate and Reset buttons
-//! are not spawned and `Space`, `Right` and `R` do nothing; Theme, Fit,
-//! Inspector, Filter, their keys (`T`, `F`, `I`, `K`) and `Escape` and the
-//! status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
+//! are not spawned and `Space`, `Right` and `R` do nothing; Speed, Theme,
+//! Fit, Inspector, Filter, their keys (`-`, `+`, `T`, `F`, `I`, `K`) and
+//! `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
 //! `start`, `stop` or `reset`. See [`ViewMode`] for changing it at run time.
 //!
@@ -153,9 +176,11 @@ mod camera;
 mod controls;
 mod filter;
 mod filter_bar;
+mod inner_nets;
 mod inner_views;
 mod inspector;
 mod layout;
+mod local_views;
 mod mirror;
 mod pane;
 mod pane_render;
@@ -163,8 +188,10 @@ mod reader;
 mod remote;
 mod render;
 mod reset;
+mod route;
 mod run;
 mod selection;
+mod speed;
 mod theme;
 mod view;
 
@@ -202,11 +229,12 @@ pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode}
 pub use selection::{
     CanvasClick, DOUBLE_CLICK, FiringStats, Inspector, Selection, TransitionStats,
 };
+pub use speed::SpeedPanel;
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 pub use view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, FilteredOut, Flash, GhostView,
-    InPane, PlaceFlash, PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState,
-    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
+    InPane, PlaceFlash, PlaceState, PlaceView, TokenColour, TokenOverflow, TokenView,
+    TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.

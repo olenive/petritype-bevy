@@ -2,31 +2,35 @@
 //! (DESIGN §3.5).
 //!
 //! An inner view is opened for a token that holds nets, on the first of
-//! them ([`RemoteNet::open_inner`]). Its state is read once with
+//! them ([`RemoteNet::open_inner`]) or any other
+//! ([`RemoteNet::open_inner_net`]), a token of the loaded net or of an inner
+//! view's net: the views form a tree, a child holding its parent open and
+//! closing with it, at any depth. Its state is read once with
 //! `get_state {nested_id}` and kept from then on by the `nested`
 //! notifications of that net, applied to a mirror of its own by the version
 //! rule, its own `marking_version` driving it; every read made of it names
 //! it by its nested id, which survives the token's moves. Any number may be
 //! open at once, one per inner net: a second open of the same net holds the
 //! view already open, and it closes when the last hold is released
-//! ([`RemoteNet::close_inner`]). The canvas holds one while it is descended
-//! ([`RemoteNet::descend`]), the side panel one for the token it follows,
-//! and each inner window one.
+//! ([`RemoteNet::close_inner`]). The canvas holds every level it descended
+//! through ([`RemoteNet::descend`]), the side panel one for the token it
+//! follows, and each inner window one.
 //!
 //! A view closes by itself when its net is gone: an answer `unknown_net` to
-//! a read of it, an outer `reloaded` (a reset or a load), or an outer
-//! `removed` of the token holding it. A token taken by an outer firing that
-//! is not seen to come back by the landing is asked after with a
+//! a read of it, an outer `reloaded` (a reset or a load), a `removed` of
+//! the token holding it in the net above, or its parent's going. A token
+//! taken by a firing of the net above that is not seen to come back by the
+//! landing is asked after with a
 //! `get_state {nested_id, token_limit: 0}`, whose `unknown_net` closes the
 //! view too. Its status then says why
 //! ([`InnerStatus::Gone`](InnerStatus::Gone)) until its holders let go.
 //!
-//! The runner tells what an outer firing does inside the tokens it holds
-//! between that firing's `launched` and its landing (protocol §12.4): an
-//! inner `added`, `removed`, `mutated` or `param_changed` read in between is
-//! the outer firing touching the inner net, and each view keeps the last
-//! such touch ([`OuterTouch`]) and how many outer firings touched it since
-//! it opened.
+//! The runner tells what a firing does inside the tokens it holds between
+//! that firing's `launched` and its landing (protocol §12.4): an inner
+//! `added`, `removed`, `mutated` or `param_changed` read in between is the
+//! firing of the net above touching the inner net, and each view keeps the
+//! last such touch ([`OuterTouch`]) and how many firings above touched it
+//! since it opened.
 //!
 //! A peek ([`RemoteNet::peek`]) is lighter than a view: the counts of an
 //! inner net's places and its fireable transitions, read with one
@@ -43,8 +47,8 @@ use crate::reader::NetView;
 
 /// Why a transport that cannot name an inner net refuses every inner view.
 pub(crate) const NEEDS_A_DIRECT_RUNNER: &str = "descend needs a direct runner";
-/// Why an inner net of an inner net is not opened.
-pub(crate) const ONE_LEVEL: &str = "descend goes one level down for now";
+/// Why the canvas does not descend while the level it asked for is not in.
+pub(crate) const WAITING: &str = "descend waits for the inner net";
 /// What a view whose net went says.
 pub(crate) const GONE: &str = "inner net gone";
 /// The same, before a reason.
@@ -55,6 +59,14 @@ pub(crate) const GONE_BECAUSE: &str = "inner net gone:";
 /// Ids are never reused within a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InnerViewId(u64);
+
+impl InnerViewId {
+    /// The id numbered `n`: what a source of inner views hands out, in
+    /// the order it opens them.
+    pub(crate) fn new(n: u64) -> Self {
+        Self(n)
+    }
+}
 
 /// How an inner view is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,9 +96,20 @@ pub struct OuterTouch {
     pub stamp: u64,
 }
 
+impl OuterTouch {
+    /// A touch by `transition`, of no place yet, stamped `stamp`.
+    pub(crate) fn new(transition: Option<String>, stamp: u64) -> Self {
+        Self {
+            transition,
+            places: Vec::new(),
+            stamp,
+        }
+    }
+}
+
 /// A look inside an inner net without opening a view of it: its places'
 /// counts and its fireable transitions, from one `get_state {nested_id,
-/// token_limit: 0}` (DESIGN §6).
+/// token_limit: 0}`, or read straight off a net in process (DESIGN §6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Peek {
@@ -96,6 +119,21 @@ pub struct Peek {
     pub places: Vec<(String, usize)>,
     /// The transitions that could fire, in topology order.
     pub fireable: Vec<String>,
+}
+
+impl Peek {
+    /// A peek of a net read whole.
+    pub(crate) fn new(
+        marking_version: u64,
+        places: Vec<(String, usize)>,
+        fireable: Vec<String>,
+    ) -> Self {
+        Self {
+            marking_version,
+            places,
+            fireable,
+        }
+    }
 }
 
 /// What is known of one peek.
@@ -120,23 +158,30 @@ pub(crate) struct Inner {
     pub(crate) net: Followed,
     /// Whether its state is in.
     pub(crate) live: bool,
-    /// How many presentations hold it open.
+    /// How many presentations, and child views, hold it open.
     holds: usize,
     /// Whole states installed, for a presentation's epoch.
     pub(crate) sync: u64,
-    /// The token holding it was taken by an outer firing: asked after at
-    /// the landing unless it came back.
+    /// The view whose net holds this one's in a token, which this view
+    /// holds open; `None` for a net a token of the loaded net holds.
+    pub(crate) parent: Option<InnerViewId>,
+    /// The token holding it was taken by a firing of the net above: asked
+    /// after at the landing unless it came back.
     orphaned: bool,
-    /// Outer firings that touched it since it opened.
+    /// Firings of the net above that touched it since it opened.
     outer_fired: u64,
-    /// The serial of the outer firing that last touched it.
+    /// The serial of the firing above that last touched it.
     touched_by: u64,
-    /// The last outer touch.
+    /// The last touch from above.
     touch: Option<OuterTouch>,
-    /// The last touch came with no outer firing under way, and is put down
+    /// The last touch came with no firing above under way, and is put down
     /// to the next one if it comes before the next answer: a runtime that
     /// reports a firing in one piece writes what its body did inside first.
     pending: bool,
+    /// This net's own firing under way, from its `launched` to its
+    /// landing, with its serial: what a change inside a child view's net in
+    /// between is put down to.
+    firing: Option<(String, u64)>,
 }
 
 impl RemoteNet {
@@ -144,35 +189,60 @@ impl RemoteNet {
     /// of the loaded net, would fail, or `None` if it would open (or hold)
     /// a view.
     pub fn inner_blocker(&self, place: PlaceId, token: TokenId) -> Option<String> {
+        self.inner_net_blocker(None, place, token, 0)
+    }
+
+    /// Why [`open_inner_net`](RemoteNet::open_inner_net) would fail for
+    /// the net numbered `net` (in the token's own order, from 0) of
+    /// `token`, in `place` of the loaded net (`within` `None`) or of an
+    /// inner view's net, or `None` if it would open (or hold) a view.
+    pub fn inner_net_blocker(
+        &self,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+        token: TokenId,
+        net: usize,
+    ) -> Option<String> {
         if !self.transport.addresses_inner_nets() {
             return Some(NEEDS_A_DIRECT_RUNNER.to_string());
         }
+        let scope = within.map_or(Scope::Outer, Scope::Inner);
         if self.phase != Phase::Live {
             return Some("descend waits for the connection to be live".to_string());
         }
-        match self
-            .outer
-            .mirror
-            .inner_nets(place, token)
-            .and_then(<[_]>::first)
-        {
-            Some(net) if !net.nested_id.is_empty() => None,
+        if !self.holds_state(scope) {
+            return Some(match within.and_then(|id| self.inner_status(id)) {
+                Some(InnerStatus::Gone(reason)) => reason,
+                Some(_) => WAITING.to_string(),
+                None => GONE.to_string(),
+            });
+        }
+        let mirror = &self.followed(scope)?.mirror;
+        let nets = mirror.inner_nets(place, token);
+        match nets.and_then(|nets| nets.get(net)) {
+            Some(found) if !found.nested_id.is_empty() => None,
             Some(_) => Some("this token's net has no nested id".to_string()),
-            None if self.nets_unknown(place, token) => {
-                Some("this token's nets are not known yet".to_string())
-            }
-            None => Some("this token holds no nets".to_string()),
+            None => Some(match nets {
+                Some(nets) => holds_not(nets.len(), net),
+                None if self.nets_unknown(scope, place, token) => {
+                    "this token's nets are not known yet".to_string()
+                }
+                None => "this token holds no nets".to_string(),
+            }),
         }
     }
 
-    /// Whether `token` sits in a nested place of the loaded net and its
-    /// nets have not been read yet.
-    fn nets_unknown(&self, place: PlaceId, token: TokenId) -> bool {
-        let mirror = &self.outer.mirror;
+    /// Whether `token` sits in a nested place of one net and its nets have
+    /// not been read yet.
+    fn nets_unknown(&self, scope: Scope, place: PlaceId, token: TokenId) -> bool {
+        let Some(net) = self.followed(scope) else {
+            return false;
+        };
+        let mirror = &net.mirror;
         mirror.place(place).is_some_and(|p| p.nested)
             && mirror.label(place, token).is_some()
             && mirror.inner_nets(place, token).is_none()
-            && (mirror.landed_nested.contains(&token) || self.outer.fetching.contains(&token))
+            && (mirror.landed_nested.contains(&token) || net.fetching.contains(&token))
     }
 
     /// Opens an inner view of the first net `token`, in `place` of the
@@ -188,19 +258,40 @@ impl RemoteNet {
     /// runner`), a connection not live, a token that holds no nets or whose
     /// nets are not known yet.
     pub fn open_inner(&mut self, place: PlaceId, token: TokenId) -> Result<InnerViewId, String> {
-        if let Some(reason) = self.inner_blocker(place, token) {
+        self.open_inner_net(None, place, token, 0)
+    }
+
+    /// Opens an inner view of the net numbered `net` (in the token's own
+    /// order, from 0) of `token`, in `place` of the loaded net (`within`
+    /// `None`) or of the net of the inner view `within`: a view one level
+    /// below that one, at any depth (DESIGN §3.5). The views form a tree: a
+    /// child view holds its parent open, so that its token's comings and
+    /// goings in the parent's net are followed, and closes with it when the
+    /// parent's net is gone. Release it with
+    /// [`close_inner`](RemoteNet::close_inner).
+    ///
+    /// # Errors
+    ///
+    /// Why not, as [`inner_net_blocker`](RemoteNet::inner_net_blocker)
+    /// says.
+    pub fn open_inner_net(
+        &mut self,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+        token: TokenId,
+        net: usize,
+    ) -> Result<InnerViewId, String> {
+        if let Some(reason) = self.inner_net_blocker(within, place, token, net) {
             return Err(reason);
         }
-        // The first: a token holding several is one choice a later version
-        // may offer.
-        let net = self
-            .outer
-            .mirror
-            .inner_nets(place, token)
-            .and_then(<[_]>::first)
+        let scope = within.map_or(Scope::Outer, Scope::Inner);
+        let found = self
+            .followed(scope)
+            .and_then(|followed| followed.mirror.inner_nets(place, token))
+            .and_then(|nets| nets.get(net))
             .cloned()
             .ok_or_else(|| "this token holds no nets".to_string())?;
-        if let Some(id) = self.view_of(&net.nested_id)
+        if let Some(id) = self.view_of(&found.nested_id)
             && let Some(view) = self.inner.get_mut(&id)
         {
             view.holds += 1;
@@ -208,24 +299,34 @@ impl RemoteNet {
         }
         let id = InnerViewId(self.next_view);
         self.next_view += 1;
-        info!("opening an inner view of {} ({})", net.path, net.nested_id);
+        info!(
+            "opening an inner view of {} ({})",
+            found.path, found.nested_id
+        );
+        // A child holds its parent: the parent's mirror is where its token
+        // is followed.
+        if let Some(parent) = within.and_then(|parent| self.inner.get_mut(&parent)) {
+            parent.holds += 1;
+        }
         self.inner.insert(
             id,
             Inner {
                 address: Address {
-                    nested_id: net.nested_id,
-                    path: net.path,
-                    name: net.name,
+                    nested_id: found.nested_id,
+                    path: found.path,
+                    name: found.name,
                 },
                 net: Followed::default(),
                 live: false,
                 holds: 1,
                 sync: 0,
+                parent: within,
                 orphaned: false,
                 outer_fired: 0,
                 touched_by: 0,
                 touch: None,
                 pending: false,
+                firing: None,
             },
         );
         self.revision += 1;
@@ -234,15 +335,20 @@ impl RemoteNet {
     }
 
     /// Releases one hold of an inner view. The view closes with the last,
-    /// and answers asked of it are discarded when they come. A view whose
-    /// net is gone is forgotten with its last hold.
+    /// releasing its parent's in turn, and answers asked of it are
+    /// discarded when they come. A view whose net is gone is forgotten with
+    /// its last hold.
     pub fn close_inner(&mut self, id: InnerViewId) {
         if let Some(view) = self.inner.get_mut(&id) {
             view.holds = view.holds.saturating_sub(1);
             if view.holds == 0 {
                 debug!("closing the inner view of {}", view.address.path);
+                let parent = view.parent;
                 self.inner.remove(&id);
                 self.revision += 1;
+                if let Some(parent) = parent {
+                    self.close_inner(parent);
+                }
             }
         } else if let Some((_, holds)) = self.gone.get_mut(&id) {
             *holds = holds.saturating_sub(1);
@@ -278,40 +384,40 @@ impl RemoteNet {
         self.inner.get(&id).map(|view| &view.address)
     }
 
+    /// The view one level above an open inner view, whose net's token
+    /// holds its net; `None` for a net a token of the loaded net holds.
+    pub fn inner_parent(&self, id: InnerViewId) -> Option<InnerViewId> {
+        self.inner.get(&id).and_then(|view| view.parent)
+    }
+
     /// The inner view the canvas shows, after
-    /// [`descend`](RemoteNet::descend): set as soon as the descend is
-    /// asked.
+    /// [`descend`](RemoteNet::descend): the deepest level asked, set as
+    /// soon as the descend is.
     pub fn shown_inner(&self) -> Option<InnerViewId> {
-        self.shown
+        self.shown.last().copied()
     }
 
     /// Where an inner view is, for a status line or a window's title: the
-    /// outer net's name, then the inner net's path after it, `transit >
-    /// Depot/#17/cabin`.
+    /// outer net's name, then each level of the inner net's path, `transit >
+    /// Depot/#17/cabin > Door/#3/luggage`.
     pub fn inner_breadcrumb(&self, id: InnerViewId) -> Option<String> {
         let address = self.inner_address(id)?;
-        let (first, rest) = address
-            .path
-            .split_once('/')
-            .unwrap_or((address.path.as_str(), ""));
+        let mut segments = address.path.split('/');
+        let first = segments.next().unwrap_or_default();
         let outer = self.outer.mirror.net_name.as_deref().unwrap_or(first);
-        let rest = if rest.is_empty() {
-            address.name.as_str()
-        } else {
-            rest
-        };
-        Some(format!("{outer} > {rest}"))
+        let rest: Vec<&str> = segments.collect();
+        Some(crumb(outer, &rest, &address.name))
     }
 
     /// An inner view's firings, `(inner, outer)`: its own net's firings
-    /// (its runner's count, kept on from its events), and the outer firings
-    /// that touched it since the view opened.
+    /// (its runner's count, kept on from its events), and the firings of the
+    /// net above that touched it since the view opened.
     pub fn inner_fired(&self, id: InnerViewId) -> Option<(u64, u64)> {
         let view = self.inner.get(&id)?;
         Some((view.net.mirror.progress.step_count, view.outer_fired))
     }
 
-    /// The last outer touch of an inner view's net.
+    /// The last touch of an inner view's net by a firing of the net above.
     pub fn outer_touch(&self, id: InnerViewId) -> Option<&OuterTouch> {
         self.inner.get(&id).and_then(|view| view.touch.as_ref())
     }
@@ -356,22 +462,46 @@ impl RemoteNet {
             .map_or(&[][..], |view| &view.net.mirror.touched)
     }
 
-    /// An inner view's net is gone: the view closes, the canvas goes back
-    /// up if it showed it (saying why), and the holders find it
+    /// An inner view's net is gone: the view closes, and with it every view
+    /// below it, whose nets went with it; the canvas goes back up past it
+    /// if it showed it (saying why), and the holders find it
     /// [`Gone`](InnerStatus::Gone).
     pub(crate) fn inner_gone(&mut self, id: InnerViewId, reason: String) {
+        let children: Vec<InnerViewId> = self
+            .inner
+            .iter()
+            .filter(|(_, view)| view.parent == Some(id))
+            .map(|(&child, _)| child)
+            .collect();
+        for child in children {
+            self.inner_gone(child, reason.clone());
+        }
+        let before = self.canvas_net();
         let Some(view) = self.inner.remove(&id) else {
             return;
         };
         info!("the inner view of {} closed: {reason}", view.address.path);
         let mut holds = view.holds;
-        if self.shown == Some(id) {
-            self.shown = None;
-            holds = holds.saturating_sub(1);
-            self.notice = Some(reason.clone());
-            if view.live {
-                self.bump_canvas();
+        if let Some(at) = self.shown.iter().position(|shown| *shown == id) {
+            // The canvas held this level, and the ones below it went first.
+            for _ in self.shown.drain(at..) {
+                holds = holds.saturating_sub(1);
             }
+            self.notice = Some(reason.clone());
+        }
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|(scope, _)| *scope == Scope::Inner(id))
+        {
+            self.projection = None;
+        }
+        // Its hold on the view above goes with it.
+        if let Some(parent) = view.parent {
+            self.close_inner(parent);
+        }
+        if self.canvas_net() != before {
+            self.bump_canvas();
         }
         if holds > 0 {
             self.gone.insert(id, (reason, holds));
@@ -427,6 +557,10 @@ impl RemoteNet {
             Ok(mirror) => mirror,
             Err(error) => return self.inner_gone(id, error),
         };
+        let before = self.canvas_net();
+        let Some(view) = self.inner.get_mut(&id) else {
+            return;
+        };
         if let Some(path) = &mirror.path {
             view.address.path.clone_from(path);
         }
@@ -434,23 +568,25 @@ impl RemoteNet {
             view.net.forget_values();
             view.net.forget_answers();
         }
-        view.net.mirror = mirror;
-        view.net.paging.clear();
+        view.net.install(mirror);
         view.live = true;
         view.sync += 1;
         self.revision += 1;
-        if self.shown == Some(id) {
+        // The canvas reads it now, or reads it afresh.
+        if self.canvas_net() == Some(id) || self.canvas_net() != before {
             self.bump_canvas();
         }
     }
 
-    /// A `nested` notification (protocol §12.4). It moves the badge of the
-    /// token holding that net, in the loaded net or in an inner view's (a
-    /// second level); it says a peek of that net is out of date; and if a
-    /// view of that net is open, it is unwrapped and applied to the view's
-    /// mirror as if it were top-level, its version the inner net's, its
-    /// path the view's address. A change of the inner net between an outer
-    /// firing's `launched` and its landing is that firing touching it.
+    /// A `nested` notification (protocol §12.4), one wrapper whatever the
+    /// depth, naming the innermost net by its nested id. It moves the badge
+    /// of the token holding that net, in the loaded net or in an inner
+    /// view's (a level further down); it says a peek of that net is out of
+    /// date; and if a view of that net is open, at any depth, it is
+    /// unwrapped and applied to the view's mirror as if it were top-level,
+    /// its version the inner net's, its path the view's address. A change
+    /// of the inner net between a firing of the net above and its landing
+    /// is that firing touching it.
     pub(crate) fn on_nested(&mut self, path: String, nested_id: &str, event: Notification) {
         self.touch_holder(Scope::Outer, nested_id, &event);
         let views: Vec<InnerViewId> = self.inner.keys().copied().collect();
@@ -473,7 +609,8 @@ impl RemoteNet {
     }
 
     /// An event of an inner view's net, unwrapped: applied as the loaded
-    /// net's own are.
+    /// net's own are, its firings remembered from `launched` to landing for
+    /// the views below it, and its tokens that leave followed up for them.
     fn on_inner_event(&mut self, id: InnerViewId, event: Notification) {
         let scope = Scope::Inner(id);
         match event {
@@ -485,8 +622,20 @@ impl RemoteNet {
                     view.net.mirror.set_fireable(&transitions);
                 }
             }
-            // Replaced wholesale: its state is read again.
-            Notification::Reloaded { .. } => self.resync(scope),
+            // Replaced wholesale: its state is read again, and the nets its
+            // tokens held went with the old one.
+            Notification::Reloaded { .. } => {
+                let children: Vec<InnerViewId> = self
+                    .inner
+                    .iter()
+                    .filter(|(_, view)| view.parent == Some(id))
+                    .map(|(&child, _)| child)
+                    .collect();
+                for child in children {
+                    self.inner_gone(child, format!("{GONE_BECAUSE} reloaded"));
+                }
+                self.resync(scope);
+            }
             // Nothing a net process sends inside a `nested`.
             Notification::Nested { .. }
             | Notification::Idle { .. }
@@ -495,19 +644,38 @@ impl RemoteNet {
             | Notification::LoadProgress { .. }
             | Notification::StreamGap { .. } => {}
             state => {
+                if let Notification::Launched { transition, .. }
+                | Notification::Fired { transition, .. } = &state
+                {
+                    self.firing_serial += 1;
+                    let serial = self.firing_serial;
+                    if let Some(view) = self.inner.get_mut(&id) {
+                        view.firing = Some((transition.clone(), serial));
+                    }
+                    self.claim_pending_touches(Some(id), transition, serial);
+                }
+                let lands = matches!(
+                    state,
+                    Notification::Fired { .. }
+                        | Notification::Distributed { .. }
+                        | Notification::Failed { .. }
+                );
                 self.apply_state(scope, state);
-                // A token of the inner net leaving holds nothing a view is
-                // open on: one level only.
-                if let Some(view) = self.inner.get_mut(&id) {
-                    view.net.mirror.released.clear();
+                self.follow_released_holders(scope);
+                if lands {
+                    if let Some(view) = self.inner.get_mut(&id) {
+                        view.firing = None;
+                    }
+                    self.probe_orphans(Some(id));
                 }
             }
         }
     }
 
-    /// Notes an outer touch of an inner view's net: a change of it that is
-    /// not one of its own firings, put down to the outer firing under way.
-    /// An `added`, `removed` or `mutated` names the place it touched; a
+    /// Notes a touch of an inner view's net from above: a change of it that
+    /// is not one of its own firings, put down to the firing of the net
+    /// above under way (the loaded net's, or the parent view's). An
+    /// `added`, `removed` or `mutated` names the place it touched; a
     /// `param_changed` touches the net without one.
     fn note_outer_touch(&mut self, id: InnerViewId, event: &Notification) {
         let place = match event {
@@ -519,7 +687,10 @@ impl RemoteNet {
         };
         self.touch_stamp += 1;
         let stamp = self.touch_stamp;
-        let firing = self.outer_firing.clone();
+        let firing = match self.inner.get(&id).and_then(|view| view.parent) {
+            None => self.outer_firing.clone(),
+            Some(parent) => self.inner.get(&parent).and_then(|view| view.firing.clone()),
+        };
         let Some(view) = self.inner.get_mut(&id) else {
             return;
         };
@@ -532,11 +703,9 @@ impl RemoteNet {
                     view.touch = None;
                 }
                 view.pending = false;
-                let touch = view.touch.get_or_insert_with(|| OuterTouch {
-                    transition: Some(transition),
-                    places: Vec::new(),
-                    stamp,
-                });
+                let touch = view
+                    .touch
+                    .get_or_insert_with(|| OuterTouch::new(Some(transition), stamp));
                 touch.stamp = stamp;
                 if let Some(place) = place
                     && !touch.places.contains(&place)
@@ -553,11 +722,9 @@ impl RemoteNet {
                     view.pending = true;
                     view.touch = None;
                 }
-                let touch = view.touch.get_or_insert_with(|| OuterTouch {
-                    transition: None,
-                    places: Vec::new(),
-                    stamp,
-                });
+                let touch = view
+                    .touch
+                    .get_or_insert_with(|| OuterTouch::new(None, stamp));
                 touch.stamp = stamp;
                 if let Some(place) = place
                     && !touch.places.contains(&place)
@@ -569,10 +736,21 @@ impl RemoteNet {
         self.revision += 1;
     }
 
-    /// An outer firing begins (a `launched`, or a `fired` in one piece):
-    /// the touches no firing was under way for are its, written before it.
-    pub(crate) fn claim_pending_touches(&mut self, transition: &str, serial: u64) {
-        for view in self.inner.values_mut().filter(|view| view.pending) {
+    /// A firing of the net above the views whose parent is `parent` (the
+    /// loaded net's for `None`) begins, a `launched` or a `fired` in one
+    /// piece: the touches no firing was under way for are its, written
+    /// before it.
+    pub(crate) fn claim_pending_touches(
+        &mut self,
+        parent: Option<InnerViewId>,
+        transition: &str,
+        serial: u64,
+    ) {
+        for view in self
+            .inner
+            .values_mut()
+            .filter(|view| view.pending && view.parent == parent)
+        {
             view.pending = false;
             if view.touched_by != serial {
                 view.touched_by = serial;
@@ -595,11 +773,16 @@ impl RemoteNet {
         }
     }
 
-    /// After a state notification of the loaded net: a token that held an
-    /// open view's net and was removed from outside took the net with it;
-    /// one a firing took is asked after when the firing lands.
-    pub(crate) fn follow_released_holders(&mut self) {
-        for (nested_id, removed) in std::mem::take(&mut self.outer.mirror.released) {
+    /// After a state notification of one net: a token that held an open
+    /// view's net and was removed from outside took the net with it (and
+    /// the views below it); one a firing took is asked after when the
+    /// firing lands.
+    pub(crate) fn follow_released_holders(&mut self, scope: Scope) {
+        let released = match self.followed_mut(scope) {
+            Some(net) => std::mem::take(&mut net.mirror.released),
+            None => return,
+        };
+        for (nested_id, removed) in released {
             let Some(id) = self.view_of(&nested_id) else {
                 continue;
             };
@@ -611,24 +794,29 @@ impl RemoteNet {
         }
     }
 
-    /// An outer firing landed: every open view whose token it took and did
-    /// not put back where the mirror can see it is asked after, with a
-    /// `get_state {nested_id, token_limit: 0}`. A token put into a nested
-    /// place is read for its nets anyway, but whether this net is among
-    /// them is known only when that answer comes; the probe is the cheaper
-    /// question.
-    pub(crate) fn probe_orphans(&mut self) {
+    /// A firing of the net above the views whose parent is `parent` (the
+    /// loaded net's for `None`) landed: every such view whose token it took
+    /// and did not put back where that net's mirror can see it is asked
+    /// after, with a `get_state {nested_id, token_limit: 0}`. A token put
+    /// into a nested place is read for its nets anyway, but whether this
+    /// net is among them is known only when that answer comes; the probe
+    /// is the cheaper question.
+    pub(crate) fn probe_orphans(&mut self, parent: Option<InnerViewId>) {
         let orphans: Vec<(InnerViewId, String)> = self
             .inner
             .iter_mut()
-            .filter(|(_, view)| view.orphaned)
+            .filter(|(_, view)| view.orphaned && view.parent == parent)
             .map(|(&id, view)| {
                 view.orphaned = false;
                 (id, view.address.nested_id.clone())
             })
             .collect();
+        let scope = parent.map_or(Scope::Outer, Scope::Inner);
         for (id, nested_id) in orphans {
-            if self.outer.mirror.holder(&nested_id).is_some() {
+            let held = self
+                .followed(scope)
+                .is_some_and(|net| net.mirror.holder(&nested_id).is_some());
+            if held {
                 continue;
             }
             self.send_quietly(
@@ -762,6 +950,30 @@ impl RemoteNet {
         }
         self.revision += 1;
     }
+}
+
+/// Why a token's net numbered `index` cannot be opened: it holds `count`,
+/// `this token holds 1 net, not 2`.
+pub(crate) fn holds_not(count: usize, index: usize) -> String {
+    let noun = if count == 1 { "net" } else { "nets" };
+    format!("this token holds {count} {noun}, not {}", index + 1)
+}
+
+/// A breadcrumb: the outer net's name, then the path's levels after it,
+/// each a place, a token and a net's name (`Depot/#17/cabin`), joined with
+/// `>`; with no levels, the net's own name after the outer one.
+pub(crate) fn crumb(outer: &str, levels: &[&str], name: &str) -> String {
+    let mut crumb = outer.to_string();
+    if levels.is_empty() {
+        crumb.push_str(" > ");
+        crumb.push_str(name);
+        return crumb;
+    }
+    for level in levels.chunks(3) {
+        crumb.push_str(" > ");
+        crumb.push_str(&level.join("/"));
+    }
+    crumb
 }
 
 /// A peek from an inner net's state: every place with its count, and the

@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use petritype_bevy::{Clustering, FiringStats, Layout, NetRes};
+use petritype_bevy::{Clustering, FiringStats, Layout, NetRes, TokenColour};
 
 // ----- the handshake -------------------------------------------------------------
 
@@ -633,4 +633,95 @@ fn a_clustered_layout_survives_a_remote_net_whose_view_starts_empty() {
     assert_eq!(index.places.len(), 4);
     // None of the parcel net's names has a prefix: one unnamed cluster.
     assert_eq!(index.clusters.len(), 1);
+}
+
+// ----- token colours ---------------------------------------------------------------
+
+/// The colour on a token's entity, if it has one.
+fn colour_of(app: &mut App, token: TokenId) -> Option<Color> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&TokenView, Option<&TokenColour>), Without<InPane>>();
+    query
+        .iter(app.world())
+        .find(|(view, _)| view.id == token)
+        .and_then(|(_, colour)| colour.map(|colour| colour.0))
+}
+
+#[test]
+fn a_token_keeps_the_colour_its_runtime_gave_it() {
+    let (mut app, handle) = live_python();
+    // The state's: parcel 1 is `#d94f4f`, the rest have none.
+    assert_eq!(
+        colour_of(&mut app, token(1)),
+        Some(Color::srgb_u8(0xd9, 0x4f, 0x4f))
+    );
+    assert_eq!(colour_of(&mut app, token(2)), None);
+    // A produced entry's fourth element.
+    notify(&handle, "fired", sort_fired(1, 2, 20));
+    update(&mut app);
+    assert_eq!(
+        colour_of(&mut app, token(20)),
+        Some(Color::srgb_u8(0x4f, 0x8f, 0xd9))
+    );
+    // An `added`'s, and one that cannot be read is ignored.
+    notify(
+        &handle,
+        "added",
+        json!({"place": "Receiving", "id": "30", "label": parcel(30), "color": "#00ff00",
+               "marking_version": 2, "running": false}),
+    );
+    notify(
+        &handle,
+        "added",
+        json!({"place": "Receiving", "id": "31", "label": parcel(31), "color": "teal",
+               "marking_version": 3, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(
+        colour_of(&mut app, token(30)),
+        Some(Color::srgb_u8(0, 0xff, 0))
+    );
+    assert_eq!(colour_of(&mut app, token(31)), None, "not #rrggbb");
+    // A `mutated` that carries one keeps it current; one that carries none
+    // leaves it.
+    notify(
+        &handle,
+        "mutated",
+        json!({"place": "Receiving", "id": "30", "label": parcel(30), "color": "#0000ff",
+               "marking_version": 4, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(
+        colour_of(&mut app, token(30)),
+        Some(Color::srgb_u8(0, 0, 0xff))
+    );
+    notify(
+        &handle,
+        "mutated",
+        json!({"place": "Receiving", "id": "30", "label": parcel(30),
+               "marking_version": 5, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(
+        colour_of(&mut app, token(30)),
+        Some(Color::srgb_u8(0, 0, 0xff))
+    );
+}
+
+#[test]
+fn a_token_in_process_keeps_the_themes_colour() {
+    let mut b = NetBuilder::new();
+    let a = b.place::<u32>("A");
+    b.seed(a, [1, 2]);
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(MirrorPlugin)
+        .insert_resource(NetRes(b.build().expect("the net builds")));
+    app.update();
+    let tokens: Vec<TokenId> = read(&mut app, |view| view.tokens(PlaceId::new(0)));
+    assert!(!tokens.is_empty());
+    for token in tokens {
+        assert_eq!(colour_of(&mut app, token), None);
+    }
 }

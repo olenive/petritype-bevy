@@ -21,6 +21,8 @@
 //! framed, panned and zoomed by [`CameraPlugin`], and the inspector panel
 //! is [`InspectorPlugin`].
 
+use std::collections::HashMap;
+
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget};
 use bevy::prelude::*;
@@ -36,10 +38,11 @@ use crate::mirror::MirrorSystems;
 use crate::pane::OuterFlash;
 use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
 use crate::reader::NetReader;
+use crate::route::{self, Shape};
 use crate::theme::{Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, InPane, PlaceState,
-    PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    PlaceView, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
 };
 
 /// How long an arrowhead is.
@@ -50,8 +53,6 @@ const GHOST_FILL: f32 = 0.45;
 const CROSS_CLUSTER_ALPHA: f32 = 0.45;
 /// How many dashes a ghost's outline is drawn with.
 const GHOST_DASHES: usize = 10;
-/// How many straight segments a curved back-edge is drawn with.
-const CURVE_SEGMENTS: usize = 20;
 /// How long one dash of a keyed edge is, and the gap after it, in world
 /// units.
 const DASH: f32 = 7.0;
@@ -108,6 +109,11 @@ pub(crate) struct ViewAssets {
     badge_ring_mesh: Handle<Mesh>,
     badge: Handle<ColorMaterial>,
     badge_ring: Handle<ColorMaterial>,
+    /// The ring behind a coloured token, in the theme's token colour.
+    token_ring_mesh: Handle<Mesh>,
+    /// One material per token colour met, by its sRGB bytes: shared by
+    /// every token of that colour, and never repainted by the theme.
+    token_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
 }
 
 impl ViewAssets {
@@ -117,6 +123,24 @@ impl ViewAssets {
             PlaceState::InputSelected => self.place_input.clone(),
             PlaceState::OutputSelected => self.place_output.clone(),
         }
+    }
+}
+
+impl ViewAssets {
+    /// The material a token is drawn with: its own colour's, made the first
+    /// time that colour is met, or the theme's.
+    fn token_material(
+        &mut self,
+        colour: Option<&TokenColour>,
+        materials: &mut Assets<ColorMaterial>,
+    ) -> Handle<ColorMaterial> {
+        let Some(TokenColour(colour)) = colour else {
+            return self.token.clone();
+        };
+        self.token_fills
+            .entry(colour.to_srgba().to_u8_array())
+            .or_insert_with(|| materials.add(ColorMaterial::from_color(*colour)))
+            .clone()
     }
 }
 
@@ -147,6 +171,15 @@ struct TokenBadge;
 /// The count on a [`TokenBadge`].
 #[derive(Component, Debug)]
 struct BadgeText;
+
+/// The ring behind a token drawn in its own colour: the theme's token
+/// colour, a little larger, so that the token reads on either theme
+/// whatever its colour (DESIGN §10).
+#[derive(Component, Debug)]
+struct TokenOutline;
+
+/// How much wider than a token its outline ring is, in world units.
+const OUTLINE_WIDTH: f32 = 1.5;
 
 /// Draws whatever [`MirrorPlugin`](crate::MirrorPlugin) has mirrored, and
 /// adds the control bar, the hover tooltip, the inspector panel, the mouse
@@ -182,6 +215,7 @@ impl Plugin for RenderPlugin {
                     attach_place_visuals,
                     attach_transition_visuals,
                     attach_token_visuals,
+                    restyle_token_colours.after(attach_token_visuals),
                     attach_cluster_visuals,
                     attach_ghost_visuals,
                     restyle_places,
@@ -231,6 +265,8 @@ fn setup_render(
         badge_ring_mesh: meshes.add(Circle::new(badge_radius(&layout) + 1.0)),
         badge: materials.add(ColorMaterial::from_color(palette.badge())),
         badge_ring: materials.add(ColorMaterial::from_color(palette.badge_text())),
+        token_ring_mesh: meshes.add(Circle::new(layout.token_radius + OUTLINE_WIDTH)),
+        token_fills: HashMap::new(),
     });
     if cameras.is_empty() {
         // The UI is the canvas camera's: a pane's camera, drawn after it in
@@ -509,18 +545,87 @@ pub(crate) fn transition_visuals(
 
 /// A small circle, for every token entity that has none yet — including a
 /// token that was produced and consumed within one frame, which never had a
-/// `TokenView` long enough to be seen as added.
+/// `TokenView` long enough to be seen as added. A token with a
+/// [`TokenColour`] is filled with it and ringed in the theme's token colour.
 #[allow(clippy::type_complexity)]
 fn attach_token_visuals(
     mut commands: Commands,
-    assets: Res<ViewAssets>,
-    tokens: Query<Entity, (Or<(With<TokenView>, With<Departing>)>, Without<Mesh2d>)>,
+    mut assets: ResMut<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    tokens: Query<
+        (Entity, Option<&TokenColour>),
+        (Or<(With<TokenView>, With<Departing>)>, Without<Mesh2d>),
+    >,
 ) {
-    for entity in &tokens {
-        commands.entity(entity).insert((
-            Mesh2d(assets.token_mesh.clone()),
-            MeshMaterial2d(assets.token.clone()),
-        ));
+    for (entity, colour) in &tokens {
+        let material = assets.token_material(colour, &mut materials);
+        commands
+            .entity(entity)
+            .insert((Mesh2d(assets.token_mesh.clone()), MeshMaterial2d(material)));
+        if colour.is_some() {
+            spawn_outline(&mut commands, &assets, entity);
+        }
+    }
+}
+
+/// The theme-coloured ring behind a coloured token.
+fn spawn_outline(commands: &mut Commands, assets: &ViewAssets, token: Entity) {
+    commands.spawn((
+        TokenOutline,
+        Mesh2d(assets.token_ring_mesh.clone()),
+        MeshMaterial2d(assets.token.clone()),
+        Transform::from_xyz(0.0, 0.0, -0.05),
+        Visibility::Inherited,
+        ChildOf(token),
+        Name::new("token outline"),
+    ));
+}
+
+/// Keeps a drawn token's fill on its colour as it changes (a `mutated`, an
+/// `added`), and back on the theme's with its ring gone when it has none.
+#[allow(clippy::type_complexity)]
+fn restyle_token_colours(
+    mut commands: Commands,
+    mut assets: ResMut<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut coloured: Query<
+        (
+            Entity,
+            &TokenColour,
+            &mut MeshMaterial2d<ColorMaterial>,
+            Option<&Children>,
+        ),
+        Changed<TokenColour>,
+    >,
+    mut plain: Query<(&mut MeshMaterial2d<ColorMaterial>, Option<&Children>), Without<TokenColour>>,
+    outlines: Query<(), With<TokenOutline>>,
+    mut lost: RemovedComponents<TokenColour>,
+) {
+    for (entity, colour, mut material, children) in &mut coloured {
+        let wanted = assets.token_material(Some(colour), &mut materials);
+        if material.0 != wanted {
+            material.0 = wanted;
+        }
+        let ringed = children
+            .into_iter()
+            .flatten()
+            .any(|child| outlines.contains(*child));
+        if !ringed {
+            spawn_outline(&mut commands, &assets, entity);
+        }
+    }
+    for entity in lost.read() {
+        let Ok((mut material, children)) = plain.get_mut(entity) else {
+            continue;
+        };
+        if material.0 != assets.token {
+            material.0 = assets.token.clone();
+        }
+        for child in children.into_iter().flatten() {
+            if outlines.contains(*child) {
+                commands.entity(*child).despawn();
+            }
+        }
     }
 }
 
@@ -748,42 +853,6 @@ fn update_place_counts(
     }
 }
 
-/// The outline of a node, as far as an arrow is concerned.
-#[derive(Debug, Clone, Copy)]
-enum Shape {
-    /// A place or a ghost.
-    Circle(f32),
-    /// A transition.
-    Box,
-}
-
-/// Where a ray from a node's centre toward `toward` leaves the node's
-/// shape, so that an arrow starts and ends on the outline and its head is
-/// not hidden under the node.
-fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2) -> Vec2 {
-    let direction = (toward - centre).normalize_or_zero();
-    if direction == Vec2::ZERO {
-        return centre;
-    }
-    let reach = if let Shape::Circle(radius) = shape {
-        radius
-    } else {
-        let half = layout.transition_size / 2.0;
-        let along_x = if direction.x.abs() > f32::EPSILON {
-            half.x / direction.x.abs()
-        } else {
-            f32::INFINITY
-        };
-        let along_y = if direction.y.abs() > f32::EPSILON {
-            half.y / direction.y.abs()
-        } else {
-            f32::INFINITY
-        };
-        along_x.min(along_y)
-    };
-    centre + direction * (reach + 2.0)
-}
-
 /// Draws every edge, and the outline of every place, as gizmos: immediate
 /// mode, so a theme change is just a different colour next frame. The
 /// edges go to the [`EdgeCamera`], under the nodes; the outlines stay on
@@ -795,7 +864,7 @@ fn draw_edges(
     layout: Res<Layout>,
     theme: Res<Theme>,
     edges: Query<&EdgeView, Without<InPane>>,
-    nodes: Query<(&GlobalTransform, Has<PlaceView>, Has<GhostView>)>,
+    nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
     places: Query<&GlobalTransform, (With<PlaceView>, Without<InPane>)>,
     ghosts: Query<&GlobalTransform, (With<GhostView>, Without<InPane>)>,
 ) {
@@ -816,6 +885,11 @@ fn draw_edges(
 /// `outlines`) and edges (with `edges_with`), its layout's positions
 /// shifted by `origin`: the canvas's at the world's origin, a pane's at
 /// its own.
+///
+/// Each edge is drawn through the points [`route::arrow`] gives for its
+/// two nodes, read from their own translations, which are their layout
+/// positions: the points a token travelling the edge moves through, so the
+/// two cannot disagree (DESIGN §3.8).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     outlines: &mut Gizmos<A>,
@@ -823,7 +897,7 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     layout: &Layout,
     palette: &Palette,
     edges: impl Iterator<Item = &'a EdgeView>,
-    nodes: &Query<(&GlobalTransform, Has<PlaceView>, Has<GhostView>)>,
+    nodes: &Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
     places: impl Iterator<Item = Vec2>,
     ghosts: impl Iterator<Item = Vec2>,
     origin: Vec2,
@@ -857,24 +931,10 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
             outlines.linestrip_2d(points, outline);
         }
     }
-    let shape_of = |is_place: bool, is_ghost: bool| {
-        if is_ghost {
-            Shape::Circle(layout.ghost_radius)
-        } else if is_place {
-            Shape::Circle(layout.place_radius)
-        } else {
-            Shape::Box
-        }
-    };
     for edge in edges {
-        let (Ok((from, from_place, from_ghost)), Ok((to, to_place, to_ghost))) =
-            (nodes.get(edge.from), nodes.get(edge.to))
-        else {
+        let Some(points) = drawn_arrow(layout, edge, nodes) else {
             continue;
         };
-        let from_shape = shape_of(from_place, from_ghost);
-        let to_shape = shape_of(to_place, to_ghost);
-        let (a, b) = (from.translation().truncate(), to.translation().truncate());
         let colour = match edge.kind {
             EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
             _ => palette.edge,
@@ -884,14 +944,13 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
         } else {
             colour
         };
+        let points: Vec<Vec2> = points.into_iter().map(|point| origin + point).collect();
         // A keyed edge takes or mutates the oldest token its filter
         // accepts: dashed, with its arrowhead.
         let keyed = matches!(edge.kind, EdgeViewKind::Input(kind) if kind.is_keyed());
-        if !edge.back {
-            let start = boundary(layout, a, from_shape, b);
-            let end = boundary(layout, b, to_shape, a);
+        if let [start, end] = points[..] {
             if keyed {
-                dashes(edges_with, &[start, end], colour);
+                dashes(edges_with, &points, colour);
                 let tip = end - (end - start).normalize_or_zero() * TIP_LENGTH;
                 edges_with
                     .arrow_2d(tip, end, colour)
@@ -903,29 +962,52 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
             }
             continue;
         }
-        // A back-edge bows out to the side the ranks do not grow toward, as
-        // a quadratic curve through a control point off to that side.
-        let control = (a + b) / 2.0 + layout.bow_side() * layout.bow(a, b);
-        let start = boundary(layout, a, from_shape, control);
-        let end = boundary(layout, b, to_shape, control);
-        let at = |t: f32| {
-            let u = 1.0 - t;
-            u * u * start + 2.0 * u * t * control + t * t * end
+        // A back-edge's curve, then its arrowhead on the last segment.
+        let Some((&end, curve)) = points.split_last() else {
+            continue;
         };
-        let points: Vec<Vec2> = (0..CURVE_SEGMENTS)
-            .map(|i| at(i as f32 / CURVE_SEGMENTS as f32))
-            .collect();
+        let Some(&last) = curve.last() else {
+            continue;
+        };
         if keyed {
-            dashes(edges_with, &points, colour);
+            dashes(edges_with, curve, colour);
         } else {
-            edges_with.linestrip_2d(points.iter().copied(), colour);
+            edges_with.linestrip_2d(curve.iter().copied(), colour);
         }
-        if let Some(&last) = points.last() {
-            edges_with
-                .arrow_2d(last, end, colour)
-                .with_tip_length(TIP_LENGTH);
-        }
+        edges_with
+            .arrow_2d(last, end, colour)
+            .with_tip_length(TIP_LENGTH);
     }
+}
+
+/// The points an edge is drawn through, in its drawing's own coordinates
+/// (a pane's relative to its root): [`route::arrow`] between its two nodes,
+/// from their own translations, which are their layout positions. `None`
+/// for an edge whose nodes are gone.
+pub(crate) fn drawn_arrow(
+    layout: &Layout,
+    edge: &EdgeView,
+    nodes: &Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
+) -> Option<Vec<Vec2>> {
+    let shape_of = |is_place: bool, is_ghost: bool| {
+        if is_ghost {
+            Shape::Circle(layout.ghost_radius)
+        } else if is_place {
+            Shape::Circle(layout.place_radius)
+        } else {
+            Shape::Box
+        }
+    };
+    let (from, from_place, from_ghost) = nodes.get(edge.from).ok()?;
+    let (to, to_place, to_ghost) = nodes.get(edge.to).ok()?;
+    Some(route::arrow(
+        layout,
+        from.translation.truncate(),
+        shape_of(from_place, from_ghost),
+        to.translation.truncate(),
+        shape_of(to_place, to_ghost),
+        edge.back,
+    ))
 }
 
 /// A ring in the theme's firing colour around every place of the canvas an
@@ -1051,6 +1133,8 @@ mod tests {
             badge_ring_mesh: Handle::default(),
             badge: Handle::default(),
             badge_ring: Handle::default(),
+            token_ring_mesh: Handle::default(),
+            token_fills: HashMap::new(),
         });
         let plain = token(&mut world, None, false);
         let bus = token(&mut world, None, false);
@@ -1066,6 +1150,101 @@ mod tests {
         world.get_mut::<TokenView>(bus).unwrap().inner_count = None;
         world.run_system_once(badge_tokens).unwrap();
         assert_eq!(badge_on(&mut world, bus), None, "no nets, no badge");
+    }
+
+    #[test]
+    fn a_coloured_token_is_filled_with_its_colour_and_ringed_in_the_themes() {
+        let mut world = World::new();
+        world.init_resource::<Assets<ColorMaterial>>();
+        let palette = Theme::default().palette();
+        let token_material = world
+            .resource_mut::<Assets<ColorMaterial>>()
+            .add(ColorMaterial::from_color(palette.token));
+        world.insert_resource(ViewAssets {
+            place_mesh: Handle::default(),
+            token_mesh: Handle::default(),
+            ghost_mesh: Handle::default(),
+            ghost_idle: Handle::default(),
+            ghost_input: Handle::default(),
+            ghost_output: Handle::default(),
+            place_idle: Handle::default(),
+            place_input: Handle::default(),
+            place_output: Handle::default(),
+            token: token_material.clone(),
+            badge_mesh: Handle::default(),
+            badge_ring_mesh: Handle::default(),
+            badge: Handle::default(),
+            badge_ring: Handle::default(),
+            token_ring_mesh: Handle::default(),
+            token_fills: HashMap::new(),
+        });
+        let red = Color::srgb_u8(0xd9, 0x4f, 0x4f);
+        let plain = token(&mut world, None, false);
+        let coloured = token(&mut world, None, false);
+        world.entity_mut(coloured).insert(TokenColour(red));
+        let twin = token(&mut world, None, false);
+        world.entity_mut(twin).insert(TokenColour(red));
+        world.run_system_once(attach_token_visuals).unwrap();
+
+        let fill = |world: &World, entity: Entity| {
+            let handle = world
+                .get::<MeshMaterial2d<ColorMaterial>>(entity)
+                .expect("a material")
+                .0
+                .clone();
+            (
+                handle.clone(),
+                world
+                    .resource::<Assets<ColorMaterial>>()
+                    .get(&handle)
+                    .map(|material| material.color),
+            )
+        };
+        let outlines = |world: &mut World, entity: Entity| {
+            let children: Vec<Entity> = world
+                .get::<Children>(entity)
+                .map(|c| c.iter().collect())
+                .unwrap_or_default();
+            children
+                .into_iter()
+                .filter(|child| world.get::<TokenOutline>(*child).is_some())
+                .map(|child| {
+                    world
+                        .get::<MeshMaterial2d<ColorMaterial>>(child)
+                        .expect("a ring material")
+                        .0
+                        .clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fill(&world, plain),
+            (token_material.clone(), Some(palette.token))
+        );
+        assert!(
+            outlines(&mut world, plain).is_empty(),
+            "no ring on a plain one"
+        );
+        let (handle, colour) = fill(&world, coloured);
+        assert_eq!(colour, Some(red), "filled with its own colour");
+        assert_eq!(fill(&world, twin).0, handle, "one material per colour");
+        assert_eq!(
+            outlines(&mut world, coloured),
+            vec![token_material.clone()],
+            "ringed in the theme's token colour"
+        );
+
+        // Its colour going takes the fill and the ring back to the theme.
+        world.entity_mut(coloured).remove::<TokenColour>();
+        world.run_system_once(restyle_token_colours).unwrap();
+        assert_eq!(fill(&world, coloured).0, token_material);
+        assert!(outlines(&mut world, coloured).is_empty());
+        // And a new colour on a drawn token is taken up, ring and all.
+        let blue = Color::srgb_u8(0, 0, 0xff);
+        world.entity_mut(plain).insert(TokenColour(blue));
+        world.run_system_once(restyle_token_colours).unwrap();
+        assert_eq!(fill(&world, plain).1, Some(blue));
+        assert_eq!(outlines(&mut world, plain).len(), 1);
     }
 
     fn visibility(world: &World, entity: Entity) -> Visibility {

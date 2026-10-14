@@ -16,8 +16,13 @@
 //! the right of the window below the panel's status line; the canvas's
 //! camera is the default UI camera, so the UI keeps its layout. An inner
 //! window's camera renders into that window, its status line a UI node on
-//! that camera. Neither pans nor zooms: each keeps its drawing fitted, and
-//! `F` refits it.
+//! that camera. Each keeps its drawing fitted until it is panned or zoomed,
+//! as the canvas does: the wheel (and in the panel the pinch) zooms about
+//! the pointer and a left or middle drag pans, through that pane's own
+//! camera and [`ViewCamera`], with the canvas's limits; where the pointer
+//! is decides whether the canvas or a pane takes them ([`PaneAim`]). `F`
+//! fits the pane under the pointer, or the inner window that has the
+//! focus.
 
 use bevy::app::{HierarchyPropagatePlugin, Propagate, PropagateSet};
 use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
@@ -25,19 +30,27 @@ use bevy::camera::{RenderTarget, Viewport};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowRef, WindowResolution};
 
-use crate::camera::{CLICK_SLOP, INSPECTOR_WIDTH, fit_view, framed_bounds, screen_to_world};
-use crate::controls::BAR_HEIGHT;
+use bevy::input::gestures::PinchGesture;
+use bevy::input::mouse::MouseWheel;
+
+use crate::camera::{
+    Aim, CLICK_SLOP, INSPECTOR_WIDTH, PaneAim, ViewCamera, fit_view, framed_bounds, pan,
+    screen_to_world, wheel_factor, zoom_pane,
+};
+use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
 use crate::filter::{HiddenTokens, count_label};
+use crate::inner_nets::InnerNets;
 use crate::inner_views::{InnerWindows, PaneClick, SidePanel};
 use crate::layout::LayoutNode;
 use crate::mirror::MirrorSystems;
 use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
-use crate::remote::{InnerViewId, RemoteNet};
+use crate::remote::InnerViewId;
 use crate::render::{
     PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, outer_ring, place_visuals,
     transition_visuals,
 };
 use crate::selection::{Inspector, Selection};
+use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
 use crate::view::{EdgeView, GhostView, InPane, PlaceView, TransitionView};
 
@@ -77,6 +90,11 @@ pub struct PaneCamera(
     /// The pane's root.
     pub Entity,
 );
+
+/// A pane camera's own fit, pans and zooms: a [`ViewCamera`], as the
+/// canvas has as a resource, on the pane's camera.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct PaneView(pub(crate) ViewCamera);
 
 /// An entity drawn for a pane outside its drawing (its camera, its status
 /// line), despawned when the pane is.
@@ -133,12 +151,21 @@ impl Plugin for PaneRenderPlugin {
                         drop_orphan_parts,
                     )
                         .chain(),
-                    fit_pane_cameras,
+                    (pan_zoom_panes, fit_pane_cameras).chain(),
                     draw_panes,
                 )
                     .after(MirrorSystems::Refresh),
             )
-            .add_systems(Update, click_side_panel.before(MirrorSystems::Refresh));
+            .add_systems(
+                Update,
+                (
+                    // Before the canvas's camera reads where the pointer is.
+                    aim_pointer.before(crate::camera::track_ui_pointer),
+                    click_side_panel,
+                )
+                    .chain()
+                    .before(MirrorSystems::Refresh),
+            );
     }
 }
 
@@ -168,8 +195,8 @@ fn setup_panes(
                 border: UiRect::left(Val::Px(2.0)),
                 ..default()
             },
-            BackgroundColor(palette.bar),
-            Paint::Bar,
+            BackgroundColor(palette.panel()),
+            Paint::Panel,
             BorderColor::all(palette.button_idle),
             // So that the pointer over the panel is known to be over UI:
             // the canvas neither pans nor zooms under it.
@@ -177,19 +204,29 @@ fn setup_panes(
             Name::new("petritype side panel"),
         ))
         .with_children(|panel| {
-            panel.spawn((
-                SidePanelText,
-                Text::new(String::new()),
-                TextFont::from_font_size(13.0),
-                TextColor(palette.text),
-                Paint::Text,
-                Node {
-                    height: Val::Px(PANEL_HEADER),
-                    padding: UiRect::all(Val::Px(6.0)),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-            ));
+            // The status line sits on the bar's colour; the drawing below
+            // it on the panel's own backdrop.
+            panel
+                .spawn((
+                    Node {
+                        height: Val::Px(PANEL_HEADER),
+                        padding: UiRect::all(Val::Px(6.0)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(palette.bar),
+                    Paint::Bar,
+                    Name::new("petritype side panel status"),
+                ))
+                .with_children(|bar| {
+                    bar.spawn((
+                        SidePanelText,
+                        Text::new(String::new()),
+                        TextFont::from_font_size(13.0),
+                        TextColor(palette.text),
+                        Paint::Text,
+                    ));
+                });
         });
 }
 
@@ -211,12 +248,12 @@ fn attach_pane_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
     theme: Res<Theme>,
-    remote: Option<Res<RemoteNet>>,
+    inner: InnerNets,
     panes: Query<&Pane>,
     places: Query<(Entity, &PlaceView, &InPane), Added<PlaceView>>,
     transitions: Query<(Entity, &TransitionView, &InPane), Added<TransitionView>>,
 ) {
-    let Some(remote) = remote else {
+    let Some(remote) = inner.get() else {
         return;
     };
     let palette = theme.palette();
@@ -224,7 +261,7 @@ fn attach_pane_visuals(
         let Ok(pane) = panes.get(in_pane.0) else {
             continue;
         };
-        let Some(net) = pane.built().and_then(|id| remote.inner_net_view(id)) else {
+        let Some(net) = pane.built().and_then(|id| remote.net_view(id)) else {
             continue;
         };
         let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
@@ -248,7 +285,7 @@ fn attach_pane_visuals(
         let Ok(pane) = panes.get(in_pane.0) else {
             continue;
         };
-        let Some(net) = pane.built().and_then(|id| remote.inner_net_view(id)) else {
+        let Some(net) = pane.built().and_then(|id| remote.net_view(id)) else {
             continue;
         };
         let name = net
@@ -262,12 +299,12 @@ fn attach_pane_visuals(
 /// Keeps the count beside each pane place equal to what its net holds. The
 /// token filter is the canvas's: a pane counts every token.
 fn update_pane_counts(
-    remote: Option<Res<RemoteNet>>,
+    inner: InnerNets,
     panes: Query<&Pane>,
     places: Query<(&PlaceView, &InPane)>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
 ) {
-    let Some(remote) = remote else {
+    let Some(remote) = inner.get() else {
         return;
     };
     for (parent, mut text) in &mut texts {
@@ -278,7 +315,7 @@ fn update_pane_counts(
             .get(in_pane.0)
             .ok()
             .and_then(|pane| pane.built())
-            .and_then(|id| remote.inner_net_view(id))
+            .and_then(|id| remote.net_view(id))
         else {
             continue;
         };
@@ -389,6 +426,7 @@ fn panel_camera(
         },
         RenderLayers::layer(PANE_LAYER),
         PaneCamera(root),
+        PaneView::default(),
         SidePanelCamera,
         PanePart(root),
         Transform::from_translation(origin.extend(0.0)),
@@ -403,15 +441,15 @@ fn panel_camera(
 fn spawn_inner_windows(
     mut commands: Commands,
     mut windows: ResMut<InnerWindows>,
-    remote: Option<Res<RemoteNet>>,
+    inner: InnerNets,
     theme: Res<Theme>,
 ) {
-    let Some(remote) = remote else {
+    let Some(remote) = inner.get() else {
         return;
     };
     let palette = theme.palette();
     for entry in windows.iter_mut().filter(|entry| entry.window.is_none()) {
-        let title = remote.inner_breadcrumb(entry.view).unwrap_or_default();
+        let title = remote.breadcrumb(entry.view).unwrap_or_default();
         let window = commands
             .spawn((
                 Window {
@@ -434,6 +472,7 @@ fn spawn_inner_windows(
                 RenderTarget::Window(WindowRef::Entity(window)),
                 RenderLayers::layer(PANE_LAYER),
                 PaneCamera(entry.pane),
+                PaneView::default(),
                 PanePart(entry.pane),
                 Name::new("petritype inner window camera"),
             ))
@@ -472,17 +511,17 @@ fn spawn_inner_windows(
 /// it moves, and focuses the one a second ask for its net wanted.
 fn tend_inner_windows(
     mut windows: ResMut<InnerWindows>,
-    remote: Option<Res<RemoteNet>>,
+    inner: InnerNets,
     mut open: Query<&mut Window, With<IsInnerWindow>>,
 ) {
-    let Some(remote) = remote else {
+    let Some(remote) = inner.get() else {
         return;
     };
     for entry in windows.iter_mut() {
         let Some(mut window) = entry.window.and_then(|window| open.get_mut(window).ok()) else {
             continue;
         };
-        if let Some(title) = remote.inner_breadcrumb(entry.view)
+        if let Some(title) = remote.breadcrumb(entry.view)
             && window.title != title
         {
             window.title = title;
@@ -496,23 +535,24 @@ fn tend_inner_windows(
 
 /// Writes the status lines of the side panel and of every inner window.
 fn status_texts(
-    remote: Option<Res<RemoteNet>>,
+    inner: InnerNets,
     panel: Res<SidePanel>,
     notes: Res<OuterNotes>,
     mut panel_text: Query<&mut Text, With<SidePanelText>>,
     mut window_texts: Query<(&InnerWindowText, &mut Text), Without<SidePanelText>>,
 ) {
-    let line = panel.status_line(remote.as_deref(), &notes);
+    let inner = inner.get();
+    let line = panel.line(inner, &notes);
     for mut text in &mut panel_text {
         if text.0 != line {
             text.0.clone_from(&line);
         }
     }
-    let Some(remote) = remote else {
+    let Some(inner) = inner else {
         return;
     };
     for (window, mut text) in &mut window_texts {
-        let line = inner_status_line(&remote, window.0, &notes);
+        let line = inner_status_line(inner, window.0, &notes);
         if text.0 != line {
             text.0 = line;
         }
@@ -532,8 +572,11 @@ fn drop_orphan_parts(
     }
 }
 
-/// Keeps every pane's camera framing its drawing: the side panel's in its
-/// viewport, an inner window's in the window below its status line.
+/// Keeps every pane's camera framing its drawing while it follows it (its
+/// [`PaneView`]'s [`ViewCamera::auto_fit`]): the side panel's in its viewport, an inner
+/// window's in the window below its status line. The fitting scale is kept
+/// either way, for the zoom's limits.
+#[allow(clippy::type_complexity)]
 fn fit_pane_cameras(
     panes: Query<&Pane>,
     windows: Query<&Window>,
@@ -544,9 +587,10 @@ fn fit_pane_cameras(
         Option<&RenderTarget>,
         &mut Transform,
         &mut Projection,
+        Option<&mut PaneView>,
     )>,
 ) {
-    for (pane, camera, target, mut transform, mut projection) in &mut cameras {
+    for (pane, camera, target, mut transform, mut projection, view) in &mut cameras {
         let Ok(pane) = panes.get(pane.0) else {
             continue;
         };
@@ -579,6 +623,13 @@ fn fit_pane_cameras(
             (room.max - Vec2::splat(PANE_MARGIN)).max(room.min + Vec2::splat(PANE_MARGIN + 1.0)),
         );
         let (centre, scale) = fit_view(bounds, size, room);
+        if let Some(mut view) = view {
+            view.0.set_fit_scale(scale);
+            view.0.take_refit();
+            if !view.0.auto_fit {
+                continue;
+            }
+        }
         let at = pane.origin() + centre;
         if transform.translation.truncate() != at {
             transform.translation.x = at.x;
@@ -603,7 +654,7 @@ fn draw_panes(
     panel: Res<SidePanel>,
     panes: Query<(Entity, &Pane)>,
     edges: Query<(&EdgeView, &InPane)>,
-    nodes: Query<(&GlobalTransform, Has<PlaceView>, Has<GhostView>)>,
+    nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
     places: Query<(&GlobalTransform, &InPane, Has<OuterFlash>), With<PlaceView>>,
     drawn: Query<&GlobalTransform>,
 ) {
@@ -678,6 +729,198 @@ fn draw_panes(
             Selection::None => {}
         }
     }
+}
+
+/// Works out what the pointer is over, for the wheel, a drag and `F`: the
+/// side panel's drawing, an inner window, or the canvas ([`PaneAim`]); the
+/// keys go to an inner window that has the focus.
+fn aim_pointer(
+    panel: Res<SidePanel>,
+    inspector: Res<Inspector>,
+    primary: Query<&Window, With<PrimaryWindow>>,
+    inner_windows: Query<(Entity, &Window), With<IsInnerWindow>>,
+    mut aim: ResMut<PaneAim>,
+) {
+    let primary = primary.single().ok();
+    let rect = primary
+        .filter(|_| panel.open && panel.pane().is_some())
+        .map(|window| panel_viewport(window.size(), inspector.open));
+    let pointer = crate::camera::aim(
+        primary.and_then(Window::cursor_position),
+        rect,
+        inner_windows
+            .iter()
+            .map(|(entity, window)| (entity, window.cursor_position().is_some())),
+    );
+    let keys = inner_windows
+        .iter()
+        .find(|(_, window)| window.focused)
+        .map_or(pointer, |(entity, _)| Aim::Window(entity));
+    aim.set_if_neq(PaneAim { pointer, keys });
+}
+
+/// A press in a pane that may become a drag.
+#[derive(Debug, Clone, Copy)]
+struct PanePress {
+    /// The pane's root.
+    pane: Entity,
+    /// The window the drag is in: the main one for the side panel.
+    window: Entity,
+    button: MouseButton,
+    start: Vec2,
+    last: Vec2,
+    dragging: bool,
+}
+
+/// Pans and zooms the panes: the wheel (and, over the side panel, the
+/// pinch) zooms the pane under the pointer about the pointer, a left or
+/// middle drag pans it, each turning its fit off; `F` fits the pane the
+/// keys are for, turning its fit back on. The limits are the canvas's:
+/// [`ZOOM_RANGE`](crate::ZOOM_RANGE) times the pane's fitting scale either
+/// way.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn pan_zoom_panes(
+    mut wheel: MessageReader<MouseWheel>,
+    mut pinch: MessageReader<PinchGesture>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    draft: Option<Res<SpeedDraft>>,
+    aim: Res<PaneAim>,
+    panel: Res<SidePanel>,
+    inspector: Res<Inspector>,
+    registry: Res<InnerWindows>,
+    primary: Query<(Entity, &Window), With<PrimaryWindow>>,
+    all_windows: Query<&Window>,
+    mut cameras: Query<(&PaneCamera, &mut Transform, &mut Projection, &mut PaneView)>,
+    mut press: Local<Option<PanePress>>,
+) {
+    let primary = primary.single().ok();
+    // The pane a window shows, and where in it its drawing is.
+    let place_of = |aim: Aim| -> Option<(Entity, Entity, Rect)> {
+        match aim {
+            Aim::Canvas => None,
+            Aim::Panel => {
+                let (window, size) = primary.map(|(entity, window)| (entity, window.size()))?;
+                Some((panel.pane()?, window, panel_viewport(size, inspector.open)))
+            }
+            Aim::Window(window) => {
+                let entry = registry.iter().find(|entry| entry.window == Some(window))?;
+                let size = all_windows.get(window).ok()?.size();
+                Some((entry.pane, window, Rect::from_corners(Vec2::ZERO, size)))
+            }
+        }
+    };
+    // An `F` typed into the speed control's box is nobody's.
+    if key_pressed(&keys, ControlButton::Fit)
+        && !draft.is_some_and(|draft| draft.editing())
+        && let Some((pane, _, _)) = place_of(aim.keys)
+    {
+        for (camera, _, _, mut view) in &mut cameras {
+            if camera.0 == pane {
+                view.0.fit();
+            }
+        }
+    }
+    // The wheel, from the window the pointer is in.
+    let target = place_of(aim.pointer);
+    let mut factor = 1.0;
+    for event in wheel.read() {
+        if target.is_some_and(|(_, window, _)| window == event.window) {
+            factor *= wheel_factor(event.unit, event.y);
+        }
+    }
+    if aim.pointer == Aim::Panel {
+        factor *= pinch.read().map(|p| (-p.0).exp()).product::<f32>();
+    } else {
+        pinch.clear();
+    }
+    if (factor - 1.0).abs() > 1e-6
+        && let Some((pane, window, rect)) = target
+        && let Some(cursor) = all_windows
+            .get(window)
+            .ok()
+            .and_then(Window::cursor_position)
+    {
+        for (camera, mut transform, mut projection, mut view) in &mut cameras {
+            let Projection::Orthographic(ortho) = &mut *projection else {
+                continue;
+            };
+            if camera.0 != pane {
+                continue;
+            }
+            let at = transform.translation.truncate();
+            let (moved, scale) = zoom_pane(
+                at,
+                ortho.scale,
+                cursor - rect.min,
+                rect.size(),
+                factor,
+                view.0.scale_limits(),
+            );
+            ortho.scale = scale;
+            transform.translation.x = moved.x;
+            transform.translation.y = moved.y;
+            view.0.auto_fit = false;
+        }
+    }
+    // A drag, from the pane it began in.
+    if press.is_none()
+        && let Some((pane, window, _)) = target
+    {
+        for button in [MouseButton::Left, MouseButton::Middle] {
+            if buttons.just_pressed(button)
+                && let Some(at) = all_windows
+                    .get(window)
+                    .ok()
+                    .and_then(Window::cursor_position)
+            {
+                *press = Some(PanePress {
+                    pane,
+                    window,
+                    button,
+                    start: at,
+                    last: at,
+                    dragging: false,
+                });
+                break;
+            }
+        }
+    }
+    let Some(mut held) = *press else {
+        return;
+    };
+    let now = all_windows
+        .get(held.window)
+        .ok()
+        .and_then(Window::cursor_position)
+        .unwrap_or(held.last);
+    if !held.dragging && now.distance(held.start) > CLICK_SLOP {
+        held.dragging = true;
+    }
+    if held.dragging && now != held.last {
+        for (camera, mut transform, projection, mut view) in &mut cameras {
+            let Projection::Orthographic(ortho) = &*projection else {
+                continue;
+            };
+            if camera.0 != held.pane {
+                continue;
+            }
+            let moved = pan(
+                transform.translation.truncate(),
+                ortho.scale,
+                now - held.last,
+            );
+            transform.translation.x = moved.x;
+            transform.translation.y = moved.y;
+            view.0.auto_fit = false;
+        }
+    }
+    held.last = now;
+    *press = if buttons.just_released(held.button) || !buttons.pressed(held.button) {
+        None
+    } else {
+        Some(held)
+    };
 }
 
 /// A left press and release in the side panel's drawing that moved less

@@ -431,7 +431,6 @@ pub(crate) struct PlaceMarking {
     /// How many of them a connection's filter lets through, while one is
     /// set (§13.4); the tokens are then only those.
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) matching: Option<usize>,
 }
 
@@ -523,7 +522,6 @@ pub(crate) struct PlaceTokens {
     /// How many tokens of the place a connection's filter lets through,
     /// while one is set (§13.4).
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) matching: Option<usize>,
     /// Whether tokens follow it.
     #[serde(default)]
@@ -834,6 +832,10 @@ pub(crate) enum Notification {
         /// Its new label.
         #[serde(default)]
         label: Option<String>,
+        /// Its colour after the change, should a runtime send one: the
+        /// protocol's `mutated` has none, and a reader is lenient (§10).
+        #[serde(default)]
+        color: Option<String>,
         /// Its keys after the change, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,

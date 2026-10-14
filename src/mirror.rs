@@ -14,18 +14,20 @@ use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId
 use crate::filter;
 use crate::inner_views;
 use crate::layout::{Clustering, GhostSide, Layout, LayoutNode};
+use crate::local_views::{self, LocalViews};
 use crate::pane;
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
+use crate::route;
 use crate::run::{
     self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode,
 };
 use crate::selection;
 use crate::view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, Flash, GhostView, InPane,
-    PlaceFlash, PlaceState, PlaceView, TokenOverflow, TokenView, TransitionState, TransitionView,
-    Tween, ViaGhost, ViewFilter, ViewIndex,
+    PlaceFlash, PlaceState, PlaceView, TokenColour, TokenOverflow, TokenView, TransitionState,
+    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -86,6 +88,13 @@ pub(crate) struct Unplaced;
 /// plays as in, then out (DESIGN §4.4).
 #[derive(Component, Debug)]
 pub(crate) struct Held(Duration);
+
+/// A token entity that has just come out of a transition, with the route it
+/// takes from there along the drawn arrow ([`route::route_out`]): its first
+/// move follows it, on to its slot once the layout pass knows the slot
+/// (DESIGN §3.8).
+#[derive(Component, Debug)]
+pub(crate) struct Inbound(Vec<Vec2>);
 
 /// One drained [`petritype::Event`], re-emitted so that other systems can
 /// react to the same change the mirror did.
@@ -152,6 +161,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<ViewFilter>()
             .init_resource::<ViewMode>()
             .init_resource::<DirtyPlaces>()
+            .init_resource::<LocalViews>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
             .add_systems(
@@ -168,6 +178,7 @@ impl Plugin for MirrorPlugin {
                 (
                     (
                         remote::pump.run_if(resource_exists::<RemoteNet>),
+                        local_views::new_frame.run_if(resource_exists::<NetRes>),
                         // Before the canvas drains the events of the net it
                         // shows, which a pane may draw too.
                         (pane::build_panes, pane::mirror_panes)
@@ -197,7 +208,20 @@ impl Plugin for MirrorPlugin {
                         run::discard_step_requests.run_if(run::read_only),
                     )
                         .in_set(MirrorSystems::Step),
-                    mirror_events.in_set(MirrorSystems::Mirror),
+                    (
+                        // Again, for a canvas that changed net since: a
+                        // descend or an ascend asked by the controls.
+                        build_view,
+                        mirror_events,
+                        // A net in process logs as it is driven, and the
+                        // canvas's drain routes its inner nets' events to
+                        // their views: the panes follow it.
+                        (local_views::follow, pane::build_panes, pane::mirror_panes)
+                            .chain()
+                            .run_if(resource_exists::<NetRes>),
+                    )
+                        .chain()
+                        .in_set(MirrorSystems::Mirror),
                     (
                         filter::filter_tokens,
                         filter::count_hidden,
@@ -214,24 +238,25 @@ impl Plugin for MirrorPlugin {
                         selection::refuse_filtered_selection,
                         selection::select_at,
                         remote::drive::fetch_selected_token.run_if(resource_exists::<RemoteNet>),
-                        filter::ask_distinct.run_if(resource_exists::<RemoteNet>),
+                        (filter::ask_distinct, filter::project)
+                            .run_if(resource_exists::<RemoteNet>),
                         (
                             inner_views::select_in_panes,
                             inner_views::follow_selection,
                             inner_views::open_inner_windows,
                             inner_views::close_inner_windows,
-                            (
-                                pane::refresh_pane_labels,
-                                pane::layout_pane_tokens,
-                                pane::derive_pane_states,
-                                pane::note_outer_touches,
-                                inner_views::fetch_panel_token,
-                                inner_views::peek_selected,
-                            )
+                            pane::refresh_pane_labels,
+                            pane::layout_pane_tokens,
+                            pane::derive_pane_states,
+                            pane::note_outer_touches,
+                            (inner_views::fetch_panel_token, inner_views::peek_selected)
                                 .chain()
                                 .run_if(resource_exists::<RemoteNet>),
                         )
                             .chain(),
+                        // Once more, for a double-click that descended: the
+                        // canvas is the net it shows at the end of a frame.
+                        build_view,
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),
@@ -261,12 +286,17 @@ fn build_view(
     filter: Res<ViewFilter>,
     mut out: MessageWriter<PetritypeEvent>,
 ) {
-    let view = net.view();
-    let epoch = view.epoch();
+    let epoch = net.view().epoch();
     let same_net = index.epoch == Some(epoch);
     if same_net && index.filter == *filter {
         return;
     }
+    // Drained first: for a net in process whose canvas shows an inner net,
+    // draining is what reads that net's mirror again, and the view is built
+    // from the state the pending events led to.
+    let events = net.drain();
+    let view = net.view();
+    let epoch = view.epoch();
 
     for entity in index
         .places
@@ -289,7 +319,6 @@ fn build_view(
     // The view was read from the state these events produced, so replaying
     // them would double-count. For the same net they are still news to
     // whoever counts firings, so they are passed on without being applied.
-    let events = net.drain();
     if same_net {
         for event in events {
             out.write(PetritypeEvent(event));
@@ -404,6 +433,9 @@ pub(crate) fn spawn_view(
             ));
             if slot.is_none() {
                 entity.insert(TokenOverflow);
+            }
+            if let Some(colour) = view.colour(*place, token) {
+                entity.insert(TokenColour(colour));
             }
             in_pane(&mut entity);
             index.tokens.insert(token, entity.id());
@@ -610,13 +642,17 @@ pub(crate) struct Apply<'a, 'w, 's> {
 
 impl Apply<'_, '_, '_> {
     /// Spawns the entity for a token that is now in `place`, unless it
-    /// already has one. It starts at `origin` and travels to its slot, or —
-    /// with no origin — snaps into its slot. One that travels waits
-    /// [`hold`](Apply::hold) before it moves.
+    /// already has one. With `from`, it comes out of that transition along
+    /// the arrow of the edge on that side ([`route::route_out`]): the output
+    /// edge for a token the transition produced, the input edge backwards
+    /// for one a failed firing gave back. It starts at the transition's
+    /// centre and travels the arrow to its slot, after waiting
+    /// [`hold`](Apply::hold). Without, or from a transition the view does
+    /// not show, it snaps into its slot.
     ///
-    /// With `via`, the token comes in through a ghost of the place: it
-    /// travels from `origin` to the ghost, and only then belongs to its slot.
-    fn arrive(&mut self, place: PlaceId, token: TokenId, origin: Option<Vec2>, via: Option<Vec2>) {
+    /// Through a ghost of the place, the token travels the arrow to the
+    /// ghost, and only then belongs to its slot.
+    fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<(TransitionId, GhostSide)>) {
         // A place the view does not show has no tokens to draw.
         if !self.index.places.contains_key(&place) {
             return;
@@ -625,6 +661,11 @@ impl Apply<'_, '_, '_> {
         if self.index.tokens.contains_key(&token) {
             return;
         }
+        let route = from
+            .and_then(|(transition, side)| route::route_out(self.layout, transition, place, side));
+        let origin = route.as_ref().and_then(|route| route.first().copied());
+        let via =
+            from.and_then(|(transition, side)| self.layout.ghost_position(place, transition, side));
         let label = self.view.label(place, token).unwrap_or_default();
         let start = origin
             .or_else(|| self.layout.position_of_place(place))
@@ -639,14 +680,21 @@ impl Apply<'_, '_, '_> {
             Name::new(format!("token {label}")),
             Transform::from_translation(start.extend(TOKEN_Z)),
         ));
-        if origin.is_none() {
-            entity.insert(Unplaced);
-        } else {
-            if !self.hold.is_zero() {
-                entity.insert(Held(self.hold));
+        if let Some(colour) = self.view.colour(place, token) {
+            entity.insert(TokenColour(colour));
+        }
+        match route {
+            None => {
+                entity.insert(Unplaced);
             }
-            if let Some(ghost) = via {
-                entity.insert(ViaGhost(ghost));
+            Some(route) => {
+                if !self.hold.is_zero() {
+                    entity.insert(Held(self.hold));
+                }
+                if let Some(ghost) = via {
+                    entity.insert(ViaGhost(ghost));
+                }
+                entity.insert(Inbound(route));
             }
         }
         if let Some(root) = self.root {
@@ -658,7 +706,8 @@ impl Apply<'_, '_, '_> {
     }
 
     /// Turns the entity for a consumed token into a [`Departing`] one,
-    /// travelling from wherever it is now to the transition that took it.
+    /// travelling from wherever it is now along the arrow of its input edge
+    /// to the centre of the transition that took it ([`route::route_in`]).
     ///
     /// Through a ghost of the place it starts at the ghost, not at its slot,
     /// and a transition the view does not show (it is filtered out) takes
@@ -668,10 +717,10 @@ impl Apply<'_, '_, '_> {
         let Some(entity) = self.index.tokens.remove(&token) else {
             return;
         };
-        let Some(to) = self.layout.position_of_transition(transition) else {
+        if self.layout.position_of_transition(transition).is_none() {
             self.commands.entity(entity).despawn();
             return;
-        };
+        }
         let ghost = self
             .layout
             .ghost_position(place, transition, GhostSide::Input);
@@ -684,6 +733,7 @@ impl Apply<'_, '_, '_> {
             })
             .or_else(|| self.spawned.get(&entity).copied())
             .unwrap_or_default();
+        let route = route::route_in(self.layout, from, place, transition).unwrap_or_default();
         let mut entity = self.commands.entity(entity);
         entity
             .remove::<(
@@ -693,10 +743,11 @@ impl Apply<'_, '_, '_> {
                 StaleLabel,
                 ViaGhost,
                 Held,
+                Inbound,
             )>()
             .insert((
                 Departing { transition, token },
-                Tween::new(from, to, self.tween),
+                Tween::along(route, self.tween),
             ));
         if ghost.is_some() {
             entity.insert(Transform::from_translation(from.extend(TOKEN_Z)));
@@ -717,11 +768,6 @@ impl Apply<'_, '_, '_> {
         self.highlights.push((place, state));
     }
 
-    /// Where a transition sits, which is where its outputs start from.
-    fn centre_of(&self, transition: TransitionId) -> Option<Vec2> {
-        self.layout.position_of_transition(transition)
-    }
-
     fn consumed(&mut self, transition: TransitionId, consumed: &[(PlaceId, TokenId)]) {
         for &(place, token) in consumed {
             self.depart(place, token, transition);
@@ -730,12 +776,8 @@ impl Apply<'_, '_, '_> {
     }
 
     fn produced(&mut self, transition: TransitionId, produced: &[(PlaceId, TokenId)]) {
-        let origin = self.centre_of(transition);
         for &(place, token) in produced {
-            let via = self
-                .layout
-                .ghost_position(place, transition, GhostSide::Output);
-            self.arrive(place, token, origin, via);
+            self.arrive(place, token, Some((transition, GhostSide::Output)));
             self.highlight(place, PlaceState::OutputSelected);
         }
     }
@@ -839,13 +881,10 @@ impl Apply<'_, '_, '_> {
                 for &(place, token) in consumed {
                     if *restored {
                         // Back at the front of their places with the ids
-                        // they had: travel back from the transition, or stay
-                        // put if a sequential `step` never moved them.
-                        let origin = self.centre_of(*transition);
-                        let via = self
-                            .layout
-                            .ghost_position(place, *transition, GhostSide::Input);
-                        self.arrive(place, token, origin, via);
+                        // they had: travel back from the transition along
+                        // their input edge, or stay put if a sequential
+                        // `step` never moved them.
+                        self.arrive(place, token, Some((*transition, GhostSide::Input)));
                     } else {
                         self.depart(place, token, *transition);
                     }
@@ -854,7 +893,7 @@ impl Apply<'_, '_, '_> {
                     self.commands.entity(entity).insert(Flash::default());
                 }
             }
-            NetEvent::Added { place, token } => self.arrive(*place, *token, None, None),
+            NetEvent::Added { place, token } => self.arrive(*place, *token, None),
             NetEvent::Removed { place, token } => self.vanish(*place, *token),
             // Something happened inside a token's net (a net in process
             // says so as it happens): its badge is read again.
@@ -906,7 +945,7 @@ fn refresh_labels(
     }
 }
 
-/// Re-reads one token's label and inner count from `net`.
+/// Re-reads one token's label, inner count and colour from `net`.
 pub(crate) fn refresh_label(
     commands: &mut Commands,
     net: &NetView,
@@ -922,7 +961,16 @@ pub(crate) fn refresh_label(
     if view.inner_count != inner_count {
         view.inner_count = inner_count;
     }
-    commands.entity(entity).remove::<StaleLabel>();
+    let mut entity = commands.entity(entity);
+    entity.remove::<StaleLabel>();
+    match net.colour(view.place, view.id) {
+        Some(colour) => {
+            entity.insert(TokenColour(colour));
+        }
+        None => {
+            entity.remove::<TokenColour>();
+        }
+    }
 }
 
 /// Sends every token of every place whose contents changed this frame to
@@ -933,12 +981,13 @@ pub(crate) type SlottedTokens<'w, 's> = Query<
     's,
     (
         &'static mut Transform,
-        Option<&'static Tween>,
+        Option<&'static mut Tween>,
         Option<&'static Held>,
         Has<Unplaced>,
         Has<TokenOverflow>,
         Option<&'static ViaGhost>,
         Has<FilteredOut>,
+        Option<&'static Inbound>,
     ),
     With<TokenView>,
 >;
@@ -972,6 +1021,12 @@ fn layout_tokens(
 /// the drawn tokens take slots: a token the token filter hides
 /// ([`FilteredOut`]) waits at the place's centre, as one past the place's
 /// capacity does.
+///
+/// A token that has just come out of a transition takes its [`Inbound`]
+/// route along the arrow and on to its slot. One already on such a route
+/// whose slot moves (another token left the place) keeps its route and
+/// its time, and only the route's end moves; a straight move is made
+/// again from where the token is.
 pub(crate) fn place_tokens(
     commands: &mut Commands,
     net: &NetView,
@@ -989,7 +1044,7 @@ pub(crate) fn place_tokens(
             let Some(&entity) = index.tokens.get(&token) else {
                 continue;
             };
-            let Ok((mut transform, tween, held, unplaced, overflow, via, filtered)) =
+            let Ok((mut transform, tween, held, unplaced, overflow, via, filtered, inbound)) =
                 tokens.get_mut(entity)
             else {
                 continue;
@@ -998,13 +1053,26 @@ pub(crate) fn place_tokens(
             if held.is_some() {
                 entity.remove::<Held>();
             }
+            let delay = held.map_or(Duration::ZERO, |Held(delay)| *delay);
+            let here = transform.translation.truncate();
+            // The route out of the transition, from where the token is.
+            let route = |end: Option<Vec2>| {
+                let rest = inbound.map_or(&[][..], |Inbound(route)| route.get(1..).unwrap_or(&[]));
+                Tween::along(
+                    [here].into_iter().chain(rest.iter().copied()).chain(end),
+                    duration,
+                )
+                .delayed(delay)
+            };
             if let Some(&ViaGhost(ghost)) = via {
                 // On its way through a ghost: leave it to travel there. It
                 // goes to its slot once it arrives (see `tick_tweens`).
                 if tween.is_none() {
-                    let delay = held.map_or(Duration::ZERO, |Held(delay)| *delay);
-                    let here = transform.translation.truncate();
-                    entity.insert(Tween::new(here, ghost, duration).delayed(delay));
+                    let tween = match inbound {
+                        Some(_) => route(None),
+                        None => Tween::new(here, ghost, duration).delayed(delay),
+                    };
+                    entity.insert(tween).remove::<Inbound>();
                 }
                 continue;
             }
@@ -1012,7 +1080,7 @@ pub(crate) fn place_tokens(
                 // Hidden by the token filter: parked at the centre, without
                 // a slot, until it is shown again and snaps into one.
                 transform.translation = centre.extend(TOKEN_Z);
-                entity.remove::<(Tween, Unplaced, TokenOverflow)>();
+                entity.remove::<(Tween, Unplaced, TokenOverflow, Inbound)>();
                 continue;
             }
             let slot = layout.position_of_token(place, k);
@@ -1020,7 +1088,7 @@ pub(crate) fn place_tokens(
             let Some(slot) = slot else {
                 // Not drawn: park it at the centre, out of everyone's way.
                 transform.translation = centre.extend(TOKEN_Z);
-                entity.remove::<(Tween, Unplaced)>();
+                entity.remove::<(Tween, Unplaced, Inbound)>();
                 if !overflow {
                     entity.insert(TokenOverflow);
                 }
@@ -1031,14 +1099,28 @@ pub(crate) fn place_tokens(
             }
             if unplaced {
                 transform.translation = slot.extend(TOKEN_Z);
-                entity.remove::<(Tween, Unplaced)>();
+                entity.remove::<(Tween, Unplaced, Inbound)>();
                 continue;
             }
-            let here = transform.translation.truncate();
-            let heading = tween.map_or(here, |t| t.to);
-            if heading.distance(slot) > 0.01 {
-                let delay = held.map_or(Duration::ZERO, |Held(delay)| *delay);
-                entity.insert(Tween::new(here, slot, duration).delayed(delay));
+            if inbound.is_some() {
+                entity.insert(route(Some(slot))).remove::<Inbound>();
+                continue;
+            }
+            match tween {
+                Some(mut tween) if tween.to.distance(slot) > 0.01 => {
+                    if tween.is_straight() || tween.is_finished() {
+                        *tween = Tween::new(here, slot, duration).delayed(delay);
+                    } else {
+                        // On its way along an arrow: the same route, ending
+                        // at the new slot.
+                        tween.to = slot;
+                    }
+                }
+                Some(_) => {}
+                None if here.distance(slot) > 0.01 => {
+                    entity.insert(Tween::new(here, slot, duration).delayed(delay));
+                }
+                None => {}
             }
         }
     }

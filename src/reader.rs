@@ -17,6 +17,7 @@ use petritype::{
     TransitionId, TransitionInfo,
 };
 
+use crate::local_views::LocalViews;
 use crate::mirror::NetRes;
 use crate::remote::{Followed, RemoteNet, TokenValue};
 
@@ -128,14 +129,21 @@ pub struct TransitionSummary {
 enum Source<'a> {
     /// A net in process.
     Local(&'a Net),
-    /// A net in another process, through one of the mirrors its connection
-    /// keeps: the net the canvas shows, or an inner view's (DESIGN §3.5),
-    /// with the count of whole states that net has been given, for the
-    /// epoch.
-    Remote {
-        remote: &'a RemoteNet,
+    /// A mirror: of a net in another process, one of the mirrors its
+    /// connection keeps (the net the canvas shows, or an inner view's,
+    /// DESIGN §3.5), with `remote` the connection; or of an inner net of a
+    /// net in process, kept from the outer log, with no connection.
+    Mirror {
+        /// The connection, for a remote net.
+        remote: Option<&'a RemoteNet>,
         net: &'a Followed,
-        sync: u64,
+        /// Which net its ids belong to: for a remote net, its generation
+        /// and the whole states that net has been given; for an inner net
+        /// in process, its own id and topology counter.
+        epoch: Epoch,
+        /// Whether Reset may rebuild the net: the connection is live, or
+        /// the net in process holding this inner net is resettable.
+        resettable: bool,
     },
 }
 
@@ -158,27 +166,44 @@ impl<'a> NetView<'a> {
 
     /// A view of a net in another process: the net its canvas shows.
     pub(crate) fn of_remote(remote: &'a RemoteNet) -> Self {
+        Self::of_inner(remote, remote.canvas(), remote.sync())
+    }
+
+    /// A view of one of a connection's mirrors, given whole `sync` times:
+    /// the canvas's, or an inner view's.
+    pub(crate) fn of_inner(remote: &'a RemoteNet, net: &'a Followed, sync: u64) -> Self {
         Self {
-            source: Source::Remote {
-                remote,
-                net: remote.canvas(),
-                sync: remote.sync(),
+            source: Source::Mirror {
+                remote: Some(remote),
+                net,
+                epoch: Epoch::Remote {
+                    generation: net.mirror.generation,
+                    sync,
+                },
+                resettable: remote.is_live(),
             },
         }
     }
 
-    /// A view of an inner view's net, given whole `sync` times.
-    pub(crate) fn of_inner(remote: &'a RemoteNet, net: &'a Followed, sync: u64) -> Self {
+    /// A view of the mirror of an inner net of a net in process, its ids
+    /// those of `epoch`, Reset following the outer net's `resettable`
+    /// (DESIGN §3.5).
+    pub(crate) fn of_mirror(net: &'a Followed, epoch: Epoch, resettable: bool) -> Self {
         Self {
-            source: Source::Remote { remote, net, sync },
+            source: Source::Mirror {
+                remote: None,
+                net,
+                epoch,
+                resettable,
+            },
         }
     }
 
-    /// The mirror a remote view reads.
+    /// The mirror a mirrored view reads.
     fn followed(&self) -> Option<&'a Followed> {
         match self.source {
             Source::Local(_) => None,
-            Source::Remote { net, .. } => Some(net),
+            Source::Mirror { net, .. } => Some(net),
         }
     }
 
@@ -189,10 +214,7 @@ impl<'a> NetView<'a> {
                 net: net.id(),
                 topology: net.topology_counter(),
             },
-            Source::Remote { net, sync, .. } => Epoch::Remote {
-                generation: net.mirror.generation,
-                sync,
-            },
+            Source::Mirror { epoch, .. } => epoch,
         }
     }
 
@@ -202,7 +224,7 @@ impl<'a> NetView<'a> {
     pub fn version(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.state_counter(),
-            Source::Remote { net, .. } => net.mirror.marking_version,
+            Source::Mirror { net, .. } => net.mirror.marking_version,
         }
     }
 
@@ -213,7 +235,7 @@ impl<'a> NetView<'a> {
     pub(crate) fn fireable_key(&self) -> (u64, u64) {
         match self.source {
             Source::Local(net) => (net.state_counter(), 0),
-            Source::Remote { net, .. } => (net.mirror.marking_version, net.mirror.fireable_stamp),
+            Source::Mirror { net, .. } => (net.mirror.marking_version, net.mirror.fireable_stamp),
         }
     }
 
@@ -221,7 +243,7 @@ impl<'a> NetView<'a> {
     pub fn fired_count(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.fired_count(),
-            Source::Remote { net, .. } => net.mirror.progress.step_count,
+            Source::Mirror { net, .. } => net.mirror.progress.step_count,
         }
     }
 
@@ -229,7 +251,7 @@ impl<'a> NetView<'a> {
     pub fn in_flight_count(&self) -> usize {
         match self.source {
             Source::Local(net) => net.in_flight().len(),
-            Source::Remote { net, .. } => net.mirror.in_flight_count(),
+            Source::Mirror { net, .. } => net.mirror.in_flight_count(),
         }
     }
 
@@ -240,7 +262,7 @@ impl<'a> NetView<'a> {
                 .places()
                 .map(|(id, info)| place_summary(id, info))
                 .collect(),
-            Source::Remote { net, .. } => net.mirror.place_summaries(),
+            Source::Mirror { net, .. } => net.mirror.place_summaries(),
         }
     }
 
@@ -251,7 +273,7 @@ impl<'a> NetView<'a> {
                 .places()
                 .find(|(p, _)| *p == id)
                 .map(|(id, info)| place_summary(id, info)),
-            Source::Remote { net, .. } => net.mirror.place_summary(id),
+            Source::Mirror { net, .. } => net.mirror.place_summary(id),
         }
     }
 
@@ -262,7 +284,7 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .map(|(id, info)| transition_summary(id, info))
                 .collect(),
-            Source::Remote { net, .. } => net.mirror.transition_summaries(),
+            Source::Mirror { net, .. } => net.mirror.transition_summaries(),
         }
     }
 
@@ -273,7 +295,7 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .find(|(t, _)| *t == id)
                 .map(|(id, info)| transition_summary(id, info)),
-            Source::Remote { net, .. } => net.mirror.transition_summary(id),
+            Source::Mirror { net, .. } => net.mirror.transition_summary(id),
         }
     }
 
@@ -283,7 +305,7 @@ impl<'a> NetView<'a> {
     pub fn edges(&self) -> Vec<EdgeInfo> {
         match self.source {
             Source::Local(net) => net.edges().collect(),
-            Source::Remote { net, .. } => net.mirror.edges.clone(),
+            Source::Mirror { net, .. } => net.mirror.edges.clone(),
         }
     }
 
@@ -291,7 +313,7 @@ impl<'a> NetView<'a> {
     pub fn count(&self, place: PlaceId) -> usize {
         match self.source {
             Source::Local(net) => net.count(place),
-            Source::Remote { net, .. } => net.mirror.place(place).map_or(0, |p| p.count),
+            Source::Mirror { net, .. } => net.mirror.place(place).map_or(0, |p| p.count),
         }
     }
 
@@ -301,7 +323,7 @@ impl<'a> NetView<'a> {
     pub fn tokens(&self, place: PlaceId) -> Vec<TokenId> {
         match self.source {
             Source::Local(net) => net.tokens(place).map(|(token, _)| token).collect(),
-            Source::Remote { net, .. } => net.mirror.tokens_of(place),
+            Source::Mirror { net, .. } => net.mirror.tokens_of(place),
         }
     }
 
@@ -309,7 +331,29 @@ impl<'a> NetView<'a> {
     pub fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
         match self.source {
             Source::Local(net) => net.label(place, token),
-            Source::Remote { net, .. } => net.mirror.label(place, token),
+            Source::Mirror { net, .. } => net.mirror.label(place, token),
+        }
+    }
+
+    /// The colour a token's runtime gave it (`color`, protocol §5.3), when
+    /// it is `#rrggbb`; `None` for a token without one, one whose colour
+    /// cannot be read, and every token of a net in process, which keeps
+    /// the theme's colour.
+    pub fn colour(&self, place: PlaceId, token: TokenId) -> Option<Color> {
+        match self.source {
+            Source::Local(_) => None,
+            Source::Mirror { net, .. } => net.mirror.colour(place, token).and_then(parse_colour),
+        }
+    }
+
+    /// How many of `place`'s tokens the connection's filter lets through,
+    /// while the net shown is projected through one (`set_filter`, DESIGN
+    /// §3.6): read from the last state or count and kept since by the
+    /// tokens that came and went. `None` when the net is not projected.
+    pub fn projected_matching(&self, place: PlaceId) -> Option<usize> {
+        match self.source {
+            Source::Local(_) => None,
+            Source::Mirror { net, .. } => net.projected_matching(place),
         }
     }
 
@@ -320,7 +364,7 @@ impl<'a> NetView<'a> {
     pub(crate) fn known(&self, place: PlaceId) -> usize {
         match self.source {
             Source::Local(net) => net.count(place),
-            Source::Remote { net, .. } => net.mirror.known(place),
+            Source::Mirror { net, .. } => net.mirror.known(place),
         }
     }
 
@@ -331,7 +375,7 @@ impl<'a> NetView<'a> {
     pub fn keys(&self, place: PlaceId, token: TokenId) -> Option<Keys> {
         match self.source {
             Source::Local(net) => net.keys(place, token),
-            Source::Remote { net, .. } => net.mirror.keys(place, token).cloned(),
+            Source::Mirror { net, .. } => net.mirror.keys(place, token).cloned(),
         }
     }
 
@@ -348,7 +392,7 @@ impl<'a> NetView<'a> {
     pub fn distinct(&self, key: &str) -> Vec<KeyValue> {
         match self.source {
             Source::Local(net) => net.distinct_values(key, None),
-            Source::Remote { net, .. } => {
+            Source::Mirror { net, .. } => {
                 let mut values: Vec<KeyValue> =
                     net.distinct_answer(key).unwrap_or_default().to_vec();
                 for value in net.mirror.distinct(key) {
@@ -403,14 +447,15 @@ impl<'a> NetView<'a> {
                     count: tokens_in(inner),
                 })
                 .collect(),
-            Source::Remote { net, .. } => net
+            Source::Mirror { net, remote, .. } => net
                 .mirror
                 .inner_nets(place, token)?
                 .iter()
                 .map(|net| InnerNet {
                     name: net.name.clone(),
                     nested_id: net.nested_id.clone(),
-                    path: Some(net.path.clone()),
+                    // A net in process has no paths.
+                    path: remote.map(|_| net.path.clone()),
                     template: net.template.clone(),
                     count: net.count,
                 })
@@ -428,7 +473,7 @@ impl<'a> NetView<'a> {
                 let nets = net.nested(place, token)?;
                 (!nets.is_empty()).then(|| nets.iter().map(|(_, inner)| tokens_in(inner)).sum())
             }
-            Source::Remote { net, .. } => net.mirror.inner_count(place, token),
+            Source::Mirror { net, .. } => net.mirror.inner_count(place, token),
         }
     }
 
@@ -436,7 +481,7 @@ impl<'a> NetView<'a> {
     pub fn is_enabled(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_enabled(transition),
-            Source::Remote { net, .. } => {
+            Source::Mirror { net, .. } => {
                 net.mirror.transition(transition).is_some_and(|t| t.enabled)
             }
         }
@@ -446,7 +491,7 @@ impl<'a> NetView<'a> {
     pub fn is_in_flight(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_in_flight(transition),
-            Source::Remote { net, .. } => net
+            Source::Mirror { net, .. } => net
                 .mirror
                 .transition(transition)
                 .is_some_and(|t| t.in_flight),
@@ -457,7 +502,7 @@ impl<'a> NetView<'a> {
     pub fn fireable(&self) -> Vec<TransitionId> {
         match self.source {
             Source::Local(net) => net.fireable(),
-            Source::Remote { net, .. } => net.mirror.fireable(),
+            Source::Mirror { net, .. } => net.mirror.fireable(),
         }
     }
 
@@ -469,7 +514,7 @@ impl<'a> NetView<'a> {
                 .transitions()
                 .any(|(t, _)| t == transition)
                 .then(|| net.priority_of(transition)),
-            Source::Remote { net, .. } => {
+            Source::Mirror { net, .. } => {
                 net.mirror.transition(transition).and_then(|t| t.priority)
             }
         }
@@ -481,7 +526,7 @@ impl<'a> NetView<'a> {
     pub fn is_resettable(&self) -> bool {
         match self.source {
             Source::Local(net) => net.is_resettable(),
-            Source::Remote { remote, .. } => remote.is_live(),
+            Source::Mirror { resettable, .. } => resettable,
         }
     }
 
@@ -490,7 +535,7 @@ impl<'a> NetView<'a> {
     pub fn local(&self) -> Option<&'a Net> {
         match self.source {
             Source::Local(net) => Some(net),
-            Source::Remote { .. } => None,
+            Source::Mirror { .. } => None,
         }
     }
 
@@ -501,7 +546,7 @@ impl<'a> NetView<'a> {
     pub fn remote(&self) -> Option<&'a RemoteNet> {
         match self.source {
             Source::Local(_) => None,
-            Source::Remote { remote, .. } => Some(remote),
+            Source::Mirror { remote, .. } => remote,
         }
     }
 
@@ -518,14 +563,32 @@ impl<'a> NetView<'a> {
     }
 }
 
-/// A view of whichever source is present.
+/// A CSS hex colour, `#rrggbb` (protocol §5.3), as a colour to draw with;
+/// `None` for anything else, which is ignored.
+pub(crate) fn parse_colour(text: &str) -> Option<Color> {
+    let hex = text.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+    Some(Color::srgb_u8(byte(0)?, byte(2)?, byte(4)?))
+}
+
+/// A view of whichever source is present: for a net in process, of the
+/// inner net the canvas descended into, if it did (DESIGN §3.5).
 ///
 /// # Panics
 ///
 /// If neither or both are.
-fn pick<'a>(local: Option<&'a NetRes>, remote: Option<&'a RemoteNet>) -> NetView<'a> {
+fn pick<'a>(
+    local: Option<&'a NetRes>,
+    remote: Option<&'a RemoteNet>,
+    views: Option<&'a LocalViews>,
+) -> NetView<'a> {
     match (local, remote) {
-        (Some(local), None) => NetView::of_local(&local.0),
+        (Some(local), None) => views
+            .and_then(|views| views.canvas_net_view(&local.0))
+            .unwrap_or_else(|| NetView::of_local(&local.0)),
         (None, Some(remote)) => NetView::of_remote(remote),
         (None, None) => panic!("{NO_SOURCE}"),
         (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
@@ -557,20 +620,20 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
 }
 
 /// How many tokens a net in process holds, over all its places.
-fn tokens_in(net: &Net) -> usize {
+pub(crate) fn tokens_in(net: &Net) -> usize {
     net.places().map(|(_, info)| info.count).sum()
 }
 
 /// The template that built a net in process, which the core keeps only
 /// with its `serde` feature.
 #[cfg(feature = "serde")]
-fn local_template(net: &Net) -> Option<String> {
+pub(crate) fn local_template(net: &Net) -> Option<String> {
     net.template().map(str::to_string)
 }
 
 /// Without the `serde` feature the core keeps no templates.
 #[cfg(not(feature = "serde"))]
-fn local_template(_net: &Net) -> Option<String> {
+pub(crate) fn local_template(_net: &Net) -> Option<String> {
     None
 }
 
@@ -601,6 +664,7 @@ fn transition_summary(id: TransitionId, info: TransitionInfo<'_>) -> TransitionS
 pub struct NetReader<'w> {
     local: Option<Res<'w, NetRes>>,
     remote: Option<Res<'w, RemoteNet>>,
+    views: Option<Res<'w, LocalViews>>,
 }
 
 impl NetReader<'_> {
@@ -611,7 +675,11 @@ impl NetReader<'_> {
     /// If there is no source, or two: neither or both of [`NetRes`] and
     /// [`RemoteNet`] have been inserted.
     pub fn view(&self) -> NetView<'_> {
-        pick(self.local.as_deref(), self.remote.as_deref())
+        pick(
+            self.local.as_deref(),
+            self.remote.as_deref(),
+            self.views.as_deref(),
+        )
     }
 }
 
@@ -626,19 +694,29 @@ impl NetReader<'_> {
 pub struct NetEvents<'w> {
     local: Option<ResMut<'w, NetRes>>,
     remote: Option<ResMut<'w, RemoteNet>>,
+    views: Option<ResMut<'w, LocalViews>>,
 }
 
 impl NetEvents<'_> {
     /// Every event the source has logged since the last drain, oldest
     /// first: the net's own log for a net in process, the events the
-    /// mirror translated from notifications for a remote one.
+    /// mirror translated from notifications for a remote one. For a net in
+    /// process whose canvas shows an inner net, that net's events, from the
+    /// `Nested` ones of the log (DESIGN §3.5); every event of the log is
+    /// routed to the inner views open, whatever the canvas shows.
     ///
     /// # Panics
     ///
     /// If there is no source, or two.
     pub fn drain(&mut self) -> Vec<Event> {
         match (self.local.as_mut(), self.remote.as_mut()) {
-            (Some(local), None) => local.0.drain_events().collect(),
+            (Some(local), None) => {
+                let events: Vec<Event> = local.0.drain_events().collect();
+                match self.views.as_mut() {
+                    Some(views) => views.route(&local.0, &events).unwrap_or(events),
+                    None => events,
+                }
+            }
             (None, Some(remote)) => remote.drain_events(),
             (None, None) => panic!("{NO_SOURCE}"),
             (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
@@ -651,7 +729,11 @@ impl NetEvents<'_> {
     ///
     /// If there is no source, or two.
     pub fn view(&self) -> NetView<'_> {
-        pick(self.local.as_deref(), self.remote.as_deref())
+        pick(
+            self.local.as_deref(),
+            self.remote.as_deref(),
+            self.views.as_deref(),
+        )
     }
 
     /// The tokens whose badges changed with no event of their own since the
@@ -661,6 +743,25 @@ impl NetEvents<'_> {
         match self.remote.as_mut() {
             Some(remote) => remote.drain_touched(),
             None => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_colour_is_read_as_rrggbb_and_anything_else_is_ignored() {
+        assert_eq!(
+            parse_colour("#d94f4f"),
+            Some(Color::srgb_u8(0xd9, 0x4f, 0x4f))
+        );
+        assert_eq!(parse_colour("#00FF7f"), Some(Color::srgb_u8(0, 0xff, 0x7f)));
+        for unreadable in [
+            "d94f4f", "#d94f4", "#d94f4f0", "#+f0000", "#gg0000", "red", "", "#",
+        ] {
+            assert_eq!(parse_colour(unreadable), None, "{unreadable:?}");
         }
     }
 }

@@ -18,6 +18,11 @@
 //!   distributes completions as they arrive. Animation is cosmetic and
 //!   nothing waits for it.
 //!
+//! When the net itself has nothing to fire, both step its inner nets, the
+//! nets its tokens hold (`Net::step_inside`): one firing inside, in the
+//! core's order, as its drivers do, so that a net whose tokens carry nets
+//! runs to the end inside as well as out (DESIGN §5).
+//!
 //! The systems here drive a net in process. A remote net is driven by
 //! their counterparts in `remote::drive`, which ask the net process to do
 //! the same through the protocol and move the same [`Stepper`] through the
@@ -69,9 +74,9 @@ impl RunMode {
 /// runs it: the net is another process's, or the app's own code fires it.
 ///
 /// - The Step, Repeat Step, Activate and Reset buttons are not spawned, and
-///   `Space`, `Right` and `R` do nothing. Theme, Fit, Inspector (and the keys
-///   `T`, `F`, `I`, `Escape`) stay, and so does the status line, which reads
-///   `mode: read-only`.
+///   `Space`, `Right` and `R` do nothing. Speed, Theme, Fit, Inspector (and
+///   the keys `-`, `+`, `T`, `F`, `I`, `Escape`) stay, and so does the status
+///   line, which reads `mode: read-only`.
 /// - [`RunMode`] is never changed by the view. An app that sets it anyway is
 ///   ignored: nothing launches, and for a remote net nothing is sent.
 /// - [`Stepper::request_step`] is dropped, not kept for later, so a request
@@ -120,7 +125,14 @@ pub(crate) fn discard_step_requests(mut stepper: ResMut<Stepper>) {
     stepper.take_single();
 }
 
-/// How long a token takes to travel, in each mode.
+/// How long a token takes to travel, in each mode: one move, from a place
+/// to a transition or from a transition to a place, takes this long
+/// whatever its length (DESIGN §3.8).
+///
+/// The speed control in the bar sets it, through
+/// [`set_step_tween`](Pace::set_step_tween), and shows what it holds, so a
+/// change made here by an app shows there too. A change applies to the
+/// moves started after it; a move under way keeps its time.
 ///
 /// Set both to [`Duration::ZERO`] and every move completes on the frame it
 /// starts, which is how the tests run a whole Repeat Step in a handful of
@@ -128,27 +140,60 @@ pub(crate) fn discard_step_requests(mut stepper: ResMut<Stepper>) {
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pace {
     /// A move under Repeat Step, or while idle: slow enough to follow.
+    /// 1400 ms by default.
     pub step_tween: Duration,
-    /// A move under Activate: quick, because nothing waits for it.
+    /// A move under Activate: quick, because nothing waits for it. 400 ms
+    /// by default.
     pub activate_tween: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
         Self {
-            step_tween: Duration::from_millis(700),
-            activate_tween: Duration::from_millis(200),
+            step_tween: Self::DEFAULT_STEP_TWEEN,
+            activate_tween: Self::DEFAULT_ACTIVATE_TWEEN,
         }
     }
 }
 
 impl Pace {
+    /// [`step_tween`](Pace::step_tween) by default.
+    pub const DEFAULT_STEP_TWEEN: Duration = Duration::from_millis(1400);
+    /// [`activate_tween`](Pace::activate_tween) by default: 2 to the step's
+    /// 7, the ratio [`set_step_tween`](Pace::set_step_tween) keeps.
+    pub const DEFAULT_ACTIVATE_TWEEN: Duration = Duration::from_millis(400);
+    /// The shortest step move [`set_step_tween`](Pace::set_step_tween)
+    /// sets.
+    pub const MIN_STEP_TWEEN: Duration = Duration::from_millis(100);
+    /// The longest step move [`set_step_tween`](Pace::set_step_tween) sets.
+    pub const MAX_STEP_TWEEN: Duration = Duration::from_millis(5000);
+    /// How much the speed control's `slower` and `faster` buttons, and the
+    /// `-` and `+` keys, change the step move: 100 ms. (Its slider snaps to
+    /// 10 ms.)
+    pub const STEP_TWEEN_NUDGE: Duration = Duration::from_millis(100);
+
     /// How long a move started now takes.
     pub fn tween_for(&self, mode: RunMode) -> Duration {
         match mode {
             RunMode::Activate => self.activate_tween,
             RunMode::Idle | RunMode::RepeatStep => self.step_tween,
         }
+    }
+
+    /// Sets how long a step's move takes, clamped to
+    /// [`MIN_STEP_TWEEN`](Pace::MIN_STEP_TWEEN) ..=
+    /// [`MAX_STEP_TWEEN`](Pace::MAX_STEP_TWEEN), and Activate's move with
+    /// it, at the defaults' ratio (2 : 7): one factor for both.
+    pub fn set_step_tween(&mut self, step: Duration) {
+        let step = step.clamp(Self::MIN_STEP_TWEEN, Self::MAX_STEP_TWEEN);
+        let (activate, default) = (
+            Self::DEFAULT_ACTIVATE_TWEEN.as_millis(),
+            Self::DEFAULT_STEP_TWEEN.as_millis(),
+        );
+        self.step_tween = step;
+        self.activate_tween = Duration::from_nanos(
+            u64::try_from(step.as_nanos() * activate / default).unwrap_or(u64::MAX),
+        );
     }
 }
 
@@ -216,6 +261,9 @@ pub struct Stepper {
     /// while its inputs were still travelling. Cleared whenever the phase
     /// returns to [`Ready`](StepPhase::Ready).
     landed: bool,
+    /// How long Repeat Step rests after a firing inside an inner net, which
+    /// happens in one piece and may have nothing on the canvas to wait for.
+    rest: Duration,
 }
 
 impl Stepper {
@@ -236,6 +284,7 @@ impl Stepper {
         self.phase = StepPhase::Ready;
         self.single = false;
         self.landed = false;
+        self.rest = Duration::ZERO;
         *self
             .firing
             .get_mut()
@@ -391,8 +440,13 @@ pub(crate) fn activate(
     }
     let fireable = net.0.fireable();
     if fireable.is_empty() {
-        if net.0.in_flight().is_empty() {
-            *mode = RunMode::Idle;
+        // Nothing out here: an inner net moves, one firing a frame, and the
+        // mode goes idle only when nothing does inside either.
+        match net.0.step_inside() {
+            Ok(Some(_)) => {}
+            Err(failed) => debug!("{failed}"),
+            Ok(None) if net.0.in_flight().is_empty() => *mode = RunMode::Idle,
+            Ok(None) => {}
         }
         return;
     }
@@ -412,7 +466,7 @@ pub(crate) fn step(
     mut commands: Commands,
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
-    executor: Res<Executor>,
+    (executor, pace, time): (Res<Executor>, Res<Pace>, Res<Time>),
     completions: Res<Completions>,
     generation: Res<Generation>,
     mut net: ResMut<NetRes>,
@@ -430,14 +484,29 @@ pub(crate) fn step(
             if !animating.is_empty() || !net.0.in_flight().is_empty() {
                 return;
             }
+            if !stepper.rest.is_zero() {
+                stepper.rest = stepper.rest.saturating_sub(time.delta());
+                return;
+            }
             stepper.take_single();
             // The net's own choice — its installed selector, or the default
             // rule — so a step here is the firing `Net::step` would make.
             // `None` means nothing is fireable or the selector declined;
-            // either way, as for `step`, there is nothing to do.
+            // then an inner net steps, as the core's drivers step one
+            // (DESIGN §5), in one piece; with nothing inside either, as for
+            // `step`, there is nothing to do.
             let Some(transition) = net.0.select() else {
-                if *mode == RunMode::RepeatStep {
-                    *mode = RunMode::Idle;
+                match net.0.step_inside() {
+                    Ok(Some(_)) => stepper.rest = pace.step_tween,
+                    Err(failed) => {
+                        debug!("{failed}");
+                        stepper.rest = pace.step_tween;
+                    }
+                    Ok(None) => {
+                        if *mode == RunMode::RepeatStep {
+                            *mode = RunMode::Idle;
+                        }
+                    }
                 }
                 return;
             };
@@ -496,5 +565,38 @@ pub(crate) fn clear_highlights(
             place.state = PlaceState::Idle;
         }
         commands.entity(entity).remove::<PlaceFlash>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_the_step_move_keeps_activates_at_the_default_ratio_and_clamps() {
+        let mut pace = Pace::default();
+        assert_eq!(
+            (pace.step_tween, pace.activate_tween),
+            (Duration::from_millis(1400), Duration::from_millis(400))
+        );
+        pace.set_step_tween(Duration::from_millis(700));
+        assert_eq!(
+            (pace.step_tween, pace.activate_tween),
+            (Duration::from_millis(700), Duration::from_millis(200))
+        );
+        pace.set_step_tween(Duration::from_millis(3500));
+        assert_eq!(pace.activate_tween, Duration::from_millis(1000));
+        pace.set_step_tween(Duration::from_millis(30));
+        assert_eq!(pace.step_tween, Pace::MIN_STEP_TWEEN);
+        assert_eq!(
+            pace.activate_tween,
+            Duration::from_nanos(28_571_428),
+            "100 ms * 2 / 7"
+        );
+        pace.set_step_tween(Duration::from_secs(60));
+        assert_eq!(pace.step_tween, Pace::MAX_STEP_TWEEN);
+        assert_eq!(pace.activate_tween, Duration::from_nanos(1_428_571_428));
+        assert_eq!(pace.tween_for(RunMode::Activate), pace.activate_tween);
+        assert_eq!(pace.tween_for(RunMode::RepeatStep), pace.step_tween);
     }
 }

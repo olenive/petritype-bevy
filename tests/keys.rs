@@ -9,7 +9,10 @@
 //! as the runner's example binary includes it; the last runs the same net in
 //! process. After every update the token entities must be the mirror's
 //! tokens, hidden ones included: the filter marks entities, it never
-//! despawns them.
+//! despawns them. The tests at the end project the connection through the
+//! filter (`set_filter`), on the scripted runner and on the Rust runner's
+//! own lines: then the hidden tokens are not the mirror's at all, and the
+//! counts are kept true.
 
 mod common;
 
@@ -784,6 +787,7 @@ fn the_rust_runners_wildlife_through_the_mammal_tab() {
             filter: Filter::new(),
             tabs: Some("class".into()),
             tab: Some("Mammal".into()),
+            projected: false,
         }
     );
 }
@@ -851,4 +855,287 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
         fox_at.distance(first_slot) < 0.01,
         "{fox_at} vs {first_slot}"
     );
+}
+
+// ----- the projection ------------------------------------------------------------
+
+/// The seed as a connection projected through `class in {classes}` reads
+/// it at `version`: only the matching tokens listed, each place with its
+/// true `count` and its `matching` (protocol §13.4).
+fn projected_state(version: u64, classes: &[&str]) -> Value {
+    let mut state = wildlife_state(version, usize::MAX, plain);
+    for habitat in HABITATS {
+        let place = &mut state["marking"]["places"][habitat];
+        let kept: Vec<Value> = place["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .filter(|token| {
+                classes
+                    .iter()
+                    .any(|class| token["keys"]["class"] == json!(class))
+            })
+            .cloned()
+            .collect();
+        place["matching"] = json!(kept.len());
+        place["tokens"] = json!(kept);
+    }
+    state
+}
+
+/// Every request sent since the last call, as `(method, params)`.
+fn sent(handle: &ScriptedHandle) -> Vec<(String, Value)> {
+    take_requests(handle)
+        .into_iter()
+        .map(|(_, method, params)| (method, params))
+        .collect()
+}
+
+/// The `get_state` among the requests just sent, answered with `state`.
+#[track_caller]
+fn answer_state(handle: &ScriptedHandle, requests: &[(String, String, Value)], state: Value) {
+    let (id, _, _) = requests
+        .iter()
+        .rfind(|(_, method, _)| method == "get_state")
+        .expect("a get_state was sent");
+    respond(handle, id, state);
+}
+
+/// Projects the scripted seed through the Mammal toggle: returns the app
+/// with the projected state in.
+fn projected_mammals() -> (App, ScriptedHandle) {
+    let (mut app, handle) = live();
+    filter(&mut app).toggle("class", "Mammal".into());
+    update(&mut app);
+    take_requests(&handle);
+    filter(&mut app).projected = true;
+    update(&mut app);
+    let requests = take_requests(&handle);
+    answer_state(&handle, &requests, projected_state(0, &["Mammal"]));
+    update(&mut app);
+    assert!(remote(&app).is_projected());
+    (app, handle)
+}
+
+#[test]
+fn the_projection_sends_set_filter_on_toggle_and_on_every_change() {
+    let (mut app, handle) = live();
+    take_requests(&handle);
+    // Off by default: the filter is the view's alone.
+    filter(&mut app).toggle("class", "Mammal".into());
+    update(&mut app);
+    assert!(sent(&handle).is_empty(), "no projection asked");
+
+    filter(&mut app).projected = true;
+    update(&mut app);
+    let requests = take_requests(&handle);
+    let methods: Vec<(&str, &Value)> = requests
+        .iter()
+        .map(|(_, method, params)| (method.as_str(), params))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            (
+                "set_filter",
+                &json!({"filter": {"clauses": [{"key": "class", "values": ["Mammal"]}]}})
+            ),
+            ("get_state", &json!({})),
+        ],
+        "the effective filter, then the whole state again"
+    );
+    answer_state(&handle, &requests, projected_state(0, &["Mammal"]));
+    update(&mut app);
+    // Hidden tokens have no entities, and the counts are the truth.
+    assert_eq!(token_entities(&mut app).len(), 4);
+    assert_eq!(drawn(&mut app), mammals());
+    assert_eq!(
+        counts(&mut app, &ALL),
+        [(1, 2), (0, 2), (1, 2), (0, 1), (2, 2), (0, 0)]
+    );
+    assert_eq!(hidden(&app).total(), 5);
+    assert!(remote(&app).is_projected());
+
+    // A change is sent again, with the state.
+    filter(&mut app).toggle("class", "Bird".into());
+    update(&mut app);
+    let requests = take_requests(&handle);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(
+        (requests[0].1.as_str(), &requests[0].2),
+        (
+            "set_filter",
+            &json!({"filter": {"clauses": [{"key": "class", "values": ["Mammal", "Bird"]}]}})
+        )
+    );
+    assert_eq!(requests[1].1, "get_state");
+    answer_state(&handle, &requests, projected_state(0, &["Mammal", "Bird"]));
+    update(&mut app);
+    assert_eq!(token_entities(&mut app).len(), 7);
+    // The same filter again sends nothing.
+    update(&mut app);
+    assert!(sent(&handle).is_empty());
+
+    // Off: `set_filter` without a filter, then the hidden tokens read back.
+    filter(&mut app).projected = false;
+    update(&mut app);
+    let requests = take_requests(&handle);
+    let methods: Vec<(&str, &Value)> = requests
+        .iter()
+        .map(|(_, method, params)| (method.as_str(), params))
+        .collect();
+    assert_eq!(
+        methods,
+        [("set_filter", &json!({})), ("get_state", &json!({}))]
+    );
+    answer_state(&handle, &requests, wildlife_state(0, usize::MAX, plain));
+    update(&mut app);
+    assert_eq!(token_entities(&mut app).len(), 9);
+    assert!(!remote(&app).is_projected());
+    assert_eq!(
+        counts(&mut app, &ALL),
+        [(2, 2), (2, 2), (1, 2), (0, 1), (2, 2), (0, 0)],
+        "the view filters again: birds and mammals"
+    );
+
+    // Clearing the filter ends a projection; the switch stays on.
+    filter(&mut app).projected = true;
+    update(&mut app);
+    let requests = take_requests(&handle);
+    answer_state(&handle, &requests, projected_state(0, &["Mammal", "Bird"]));
+    update(&mut app);
+    filter(&mut app).clear();
+    update(&mut app);
+    let methods: Vec<String> = sent(&handle).into_iter().map(|(m, _)| m).collect();
+    assert_eq!(methods, ["set_filter", "get_state"]);
+    assert!(app.world().resource::<TokenFilter>().projected);
+}
+
+#[test]
+fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
+    let (mut app, handle) = projected_mammals();
+    // A hidden arrival: the count moves, the version too, nothing is asked.
+    notify(
+        &handle,
+        "hidden",
+        json!({"kind": "added", "place": "Forest", "marking_version": 1, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(read(&mut app, |view| view.version()), 1);
+    assert_eq!(counts(&mut app, &[FOREST]), [(1, 3)]);
+    assert_eq!(
+        read(&mut app, |view| view.projected_matching(FOREST)),
+        Some(1)
+    );
+    assert!(sent(&handle).is_empty());
+
+    // The fox stops matching, a `removed` no firing explains: it is still
+    // in the forest, so the counts are read again.
+    notify(
+        &handle,
+        "removed",
+        json!({"place": "Forest", "id": "1", "marking_version": 2, "running": false}),
+    );
+    update(&mut app);
+    let requests = take_requests(&handle);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let (id, method, params) = &requests[0];
+    assert_eq!(
+        (method.as_str(), params),
+        ("get_state", &json!({"token_limit": 0}))
+    );
+    assert_eq!(counts(&mut app, &[FOREST]), [(0, 2)], "drifted, for now");
+    let mut counted = projected_state(2, &[]);
+    counted["marking"]["places"]["Forest"]["count"] = json!(3);
+    respond(&handle, id, counted);
+    update(&mut app);
+    assert_eq!(counts(&mut app, &[FOREST]), [(0, 3)], "the truth");
+    assert_eq!(hidden(&app).total(), 3 + 2 + 2 + 1 + 2);
+
+    // A firing that takes and places hidden tokens names none: its lists
+    // fall short of its edges, and the counts are read again.
+    notify(
+        &handle,
+        "launched",
+        json!({"transition": "Migrate", "consumed": [], "marking_version": 3, "running": true}),
+    );
+    notify(
+        &handle,
+        "distributed",
+        json!({"transition": "Migrate", "produced": [], "duration_ms": 0.1,
+               "marking_version": 4, "running": false}),
+    );
+    update(&mut app);
+    let requests = take_requests(&handle);
+    assert_eq!(requests.len(), 1, "one count read in the air: {requests:?}");
+    let mut counted = projected_state(4, &[]);
+    counted["marking"]["places"]["Forest"]["count"] = json!(3);
+    respond(&handle, &requests[0].0, counted.clone());
+    update(&mut app);
+    // The doubt that came while the read was in the air reads again.
+    let requests = take_requests(&handle);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    counted["marking"]["places"]["Forest"]["count"] = json!(2);
+    counted["marking"]["places"]["Migrating"]["count"] = json!(1);
+    respond(&handle, &requests[0].0, counted);
+    update(&mut app);
+    assert_eq!(counts(&mut app, &[FOREST, MIGRATING]), [(0, 2), (0, 1)]);
+    assert!(sent(&handle).is_empty());
+}
+
+/// The projection on the runner's own lines: the Mammal tab projected,
+/// only mammals mirrored, the counts true through a migration of the
+/// hidden robin, and every token back when the projection ends.
+#[test]
+fn the_rust_runner_projects_wildlife_through_the_mammal_tab() {
+    let mut app = headless(RemoteNet::connect(
+        OwnerTransport::carrying(vec![NetEntry::new("wildlife", wildlife)]),
+        Some("wildlife"),
+        json!({}),
+    ));
+    for _ in 0..4 {
+        update(&mut app);
+    }
+    {
+        let mut filter = filter(&mut app);
+        filter.set_tabs(Some("class".into()));
+        filter.select_tab(Some("Mammal".into()));
+        filter.projected = true;
+    }
+    for _ in 0..3 {
+        update(&mut app);
+    }
+    assert!(remote(&app).is_projected());
+    assert_eq!(marking(&mut app).len(), 4, "only the mammals are told of");
+    assert_eq!(drawn(&mut app), mammals());
+    assert_eq!(
+        counts(&mut app, &ALL),
+        [(1, 2), (0, 2), (1, 2), (0, 1), (2, 2), (0, 0)]
+    );
+    assert_eq!(hidden(&app).total(), 5);
+
+    app.world_mut()
+        .resource_mut::<RemoteNet>()
+        .request("set_param", json!({"param": "season", "value": "Autumn"}))
+        .expect("sent");
+    update(&mut app);
+    step(&mut app);
+    for _ in 0..3 {
+        update(&mut app);
+    }
+    assert_eq!(
+        counts(&mut app, &ALL),
+        [(1, 1), (0, 2), (1, 2), (0, 1), (2, 2), (0, 1)],
+        "the hidden robin migrated, and the counts say so"
+    );
+    assert_eq!(hidden(&app).total(), 5);
+    assert_eq!(marking(&mut app).len(), 4);
+
+    filter(&mut app).projected = false;
+    for _ in 0..3 {
+        update(&mut app);
+    }
+    assert!(!remote(&app).is_projected());
+    assert_eq!(marking(&mut app).len(), 9, "the hidden tokens are back");
+    assert_eq!(drawn(&mut app), mammals(), "the view filters them again");
 }

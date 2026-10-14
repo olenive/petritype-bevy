@@ -24,7 +24,7 @@ use control_plane::{
 };
 use petritype_bevy::{
     HttpTransport, InnerWindows, OpenInnerWindow, OuterNotes, ResetNet, RunMode, SidePanel,
-    StepPhase, Stepper,
+    StepPhase, Stepper, TokenFilter,
 };
 
 const NET: &str = "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e";
@@ -155,6 +155,10 @@ impl<T: Transport> Transport for Recording<T> {
 
     fn addresses_inner_nets(&self) -> bool {
         self.inner.addresses_inner_nets()
+    }
+
+    fn sets_filters(&self) -> bool {
+        self.inner.sets_filters()
     }
 }
 
@@ -1059,6 +1063,26 @@ fn a_token_that_holds_nets_is_badged_and_descending_into_it_is_refused() {
         "still nothing asked of the inner net"
     );
     assert_eq!(badge(&mut rig.app), Some(2));
+}
+
+#[test]
+fn the_projection_is_refused_and_the_filter_stays_the_viewers() {
+    // The server has no `set_filter` route, which the transport says
+    // without being started.
+    assert!(!HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).sets_filters());
+
+    let mut rig = Rig::live(python_state(1));
+    assert!(!remote(&rig.app).can_project());
+    let before = rig.cp.requests().len();
+    {
+        let mut filter = rig.app.world_mut().resource_mut::<TokenFilter>();
+        filter.toggle("class", "Bird".into());
+        filter.projected = true;
+    }
+    idle(&mut rig.app, 5);
+    assert!(!remote(&rig.app).is_projected());
+    assert_eq!(rig.cp.requests().len(), before, "nothing is asked");
+    assert_eq!(phase(&rig.app), Phase::Live);
 }
 
 #[test]

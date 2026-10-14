@@ -27,13 +27,14 @@ use std::time::Duration;
 use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TransitionId};
 
+use crate::inner_nets::{InnerNets, Inners};
 use crate::layout::Layout;
 use crate::mirror::{
     Apply, DirtyPlaces, SlottedTokens, StaleLabel, light_up, place_tokens, refresh_label,
     spawn_view, transition_state,
 };
 use crate::reader::Epoch;
-use crate::remote::{InnerStatus, InnerViewId, RemoteNet};
+use crate::remote::{InnerStatus, InnerViewId};
 use crate::run::{Pace, RunMode};
 use crate::view::{Flash, InPane, PlaceView, TokenView, TransitionView, ViewFilter, ViewIndex};
 
@@ -196,30 +197,22 @@ impl OuterNotes {
 /// Depot   fired: 3 inner | 5 outer   state: 9`); `syncing` before its
 /// state is in, and why it went once it is gone. ASCII: `|` stands for the
 /// `·` the bundled font does not have.
-pub(crate) fn inner_status_line(
-    remote: &RemoteNet,
-    view: InnerViewId,
-    notes: &OuterNotes,
-) -> String {
-    match remote.inner_status(view) {
+pub(crate) fn inner_status_line(inner: Inners, view: InnerViewId, notes: &OuterNotes) -> String {
+    match inner.status(view) {
         None => String::new(),
         Some(InnerStatus::Gone(reason)) => reason,
-        Some(InnerStatus::Opening) => format!(
-            "{}   syncing",
-            remote.inner_breadcrumb(view).unwrap_or_default()
-        ),
+        Some(InnerStatus::Opening) => {
+            format!("{}   syncing", inner.breadcrumb(view).unwrap_or_default())
+        }
         Some(InnerStatus::Live) => {
-            let mut line = remote.inner_breadcrumb(view).unwrap_or_default();
+            let mut line = inner.breadcrumb(view).unwrap_or_default();
             if let Some(note) = notes.text(view) {
                 line.push_str("   ");
                 line.push_str(&note);
             }
-            let (inner, outer) = remote.inner_fired(view).unwrap_or_default();
-            let version = remote.inner_net_view(view).map_or(0, |net| net.version());
-            line.push_str(&format!(
-                "   {}   state: {version}",
-                fired_text(inner, outer)
-            ));
+            let (own, outer) = inner.fired(view).unwrap_or_default();
+            let version = inner.net_view(view).map_or(0, |net| net.version());
+            line.push_str(&format!("   {}   state: {version}", fired_text(own, outer)));
             line
         }
     }
@@ -238,13 +231,16 @@ pub(crate) fn fired_text(inner: u64, outer: u64) -> String {
 /// `build_view` does. A pane whose view is not live draws nothing.
 pub(crate) fn build_panes(
     mut commands: Commands,
-    remote: Res<RemoteNet>,
+    inner: InnerNets,
     mut panes: Query<(Entity, &mut Pane, Option<&Children>)>,
 ) {
+    let Some(remote) = inner.get() else {
+        return;
+    };
     for (root, mut pane, children) in &mut panes {
         let wanted = pane
             .view
-            .and_then(|id| remote.inner_net_view(id).map(|net| (id, net.epoch())));
+            .and_then(|id| remote.net_view(id).map(|net| (id, net.epoch())));
         if wanted == pane.built {
             continue;
         }
@@ -255,7 +251,7 @@ pub(crate) fn build_panes(
         pane.index = ViewIndex::default();
         pane.dirty.0.clear();
         if let Some((id, epoch)) = wanted
-            && let Some(net) = remote.inner_net_view(id)
+            && let Some(net) = remote.net_view(id)
         {
             pane.index = spawn_view(
                 &mut commands,
@@ -279,27 +275,30 @@ pub(crate) fn build_panes(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mirror_panes(
     mut commands: Commands,
-    remote: Res<RemoteNet>,
+    inner: InnerNets,
     mode: Res<RunMode>,
     pace: Res<Pace>,
     transforms: Query<&'static Transform>,
     mut places: Query<&mut PlaceView>,
     mut panes: Query<(Entity, &mut Pane)>,
 ) {
+    let Some(remote) = inner.get() else {
+        return;
+    };
     let tween = pace.tween_for(*mode);
     for (root, mut pane) in &mut panes {
         let Some((id, epoch)) = pane.built else {
             continue;
         };
-        let Some(net) = remote.inner_net_view(id) else {
+        let Some(net) = remote.net_view(id) else {
             continue;
         };
         // Rebuilt next frame from the state these events led to.
         if net.epoch() != epoch {
             continue;
         }
-        let events = remote.inner_events(id);
-        let touched = remote.inner_touched(id);
+        let events = remote.events(id);
+        let touched = remote.touched(id);
         if events.is_empty() && touched.is_empty() {
             continue;
         }
@@ -339,16 +338,19 @@ pub(crate) fn mirror_panes(
 /// changed under it.
 pub(crate) fn refresh_pane_labels(
     mut commands: Commands,
-    remote: Res<RemoteNet>,
+    inner: InnerNets,
     panes: Query<&Pane>,
     mut tokens: Query<(Entity, &mut TokenView, &InPane), With<StaleLabel>>,
 ) {
+    let Some(remote) = inner.get() else {
+        return;
+    };
     for (entity, mut view, in_pane) in &mut tokens {
         let net = panes
             .get(in_pane.0)
             .ok()
             .and_then(|pane| pane.view)
-            .and_then(|id| remote.inner_net_view(id));
+            .and_then(|id| remote.net_view(id));
         match net {
             Some(net) => refresh_label(&mut commands, &net, entity, &mut view),
             None => {
@@ -362,18 +364,21 @@ pub(crate) fn refresh_pane_labels(
 /// slot, as the canvas's `layout_tokens` does.
 pub(crate) fn layout_pane_tokens(
     mut commands: Commands,
-    remote: Res<RemoteNet>,
+    inner: InnerNets,
     mode: Res<RunMode>,
     pace: Res<Pace>,
     mut panes: Query<&mut Pane>,
     mut tokens: SlottedTokens,
 ) {
+    let Some(remote) = inner.get() else {
+        return;
+    };
     for mut pane in &mut panes {
         if pane.dirty.0.is_empty() {
             continue;
         }
         let places: Vec<PlaceId> = pane.dirty.0.drain().collect();
-        let Some(net) = pane.built.and_then(|(id, _)| remote.inner_net_view(id)) else {
+        let Some(net) = pane.built.and_then(|(id, _)| remote.net_view(id)) else {
             continue;
         };
         place_tokens(
@@ -392,17 +397,20 @@ pub(crate) fn layout_pane_tokens(
 /// failure flash, in flight, its switch, fireability. The step a pane's
 /// transition was chosen by is the canvas's to show.
 pub(crate) fn derive_pane_states(
-    remote: Res<RemoteNet>,
+    inner: InnerNets,
     panes: Query<&Pane>,
     mut transitions: Query<(&mut TransitionView, Has<Flash>, &InPane)>,
 ) {
+    let Some(remote) = inner.get() else {
+        return;
+    };
     let mut fireable: HashMap<Entity, HashSet<TransitionId>> = HashMap::new();
     for (mut view, failed, in_pane) in &mut transitions {
         let Some(net) = panes
             .get(in_pane.0)
             .ok()
             .and_then(|pane| pane.built)
-            .and_then(|(id, _)| remote.inner_net_view(id))
+            .and_then(|(id, _)| remote.net_view(id))
         else {
             continue;
         };
@@ -424,7 +432,7 @@ pub(crate) fn derive_pane_states(
 pub(crate) fn note_outer_touches(
     mut commands: Commands,
     time: Res<Time>,
-    remote: Res<RemoteNet>,
+    inner: InnerNets,
     index: Res<ViewIndex>,
     mut notes: ResMut<OuterNotes>,
     panes: Query<&Pane>,
@@ -436,14 +444,17 @@ pub(crate) fn note_outer_touches(
             commands.entity(entity).remove::<OuterFlash>();
         }
     }
+    let Some(remote) = inner.get() else {
+        return;
+    };
     let notes = &mut *notes;
     // A note is kept, run out, while its view is open: its stamp says which
     // touch was noted last.
     notes.notes.retain(|view, note| {
         note.left.tick(time.delta());
-        remote.inner_status(*view).is_some()
+        remote.status(*view).is_some()
     });
-    for view in remote.inner_views() {
+    for view in remote.views() {
         let Some(touch) = remote.outer_touch(view) else {
             continue;
         };
@@ -464,7 +475,7 @@ pub(crate) fn note_outer_touches(
             .filter(|pane| pane.built() == Some(view))
             .map(|pane| &pane.index)
             .collect();
-        if remote.canvas_net() == Some(view) {
+        if remote.canvas_view() == Some(view) {
             indexes.push(&index);
         }
         for index in indexes {

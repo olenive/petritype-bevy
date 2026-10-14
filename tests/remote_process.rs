@@ -18,9 +18,12 @@
 //! cabin while the city steps, a peek into the bus, and a window on the
 //! ferry while the canvas shows the bus.
 //! Another runs only under the Rust runner too, on `wildlife`: the token
-//! filter's `Mammal` tab, and a migration while it stands; it skips with a
-//! message when the example binary predates the keys and has no
-//! `wildlife`. The tests at the end need no runner.
+//! filter's `Mammal` tab, and a migration while it stands; a second one
+//! projects the connection through that tab, through the same migration;
+//! both skip with a message when the example binary predates the keys and
+//! has no `wildlife`. One more looks for a token of a cabin that holds a
+//! net, to descend a second level, and says there is none in `transit`.
+//! The tests at the end need no runner.
 
 mod common;
 
@@ -216,6 +219,29 @@ fn rust_filters_wildlife_through_the_mammal_tab() {
         rust_runner(),
         "filters_wildlife_through_the_mammal_tab",
         filters_wildlife_through_the_mammal_tab,
+    );
+}
+
+/// Rust only, on `wildlife`: the Mammal tab projected on the connection
+/// (DESIGN §3.6): only mammals told of, the counts true through a migration
+/// of the hidden robin.
+#[test]
+fn rust_projects_wildlife_through_the_mammal_tab() {
+    run(
+        rust_runner(),
+        "projects_wildlife_through_the_mammal_tab",
+        projects_wildlife_through_the_mammal_tab,
+    );
+}
+
+/// Rust only, on `transit`: a second level down, if a cabin holds a token
+/// that holds a net; none does as `transit` is built, which it says.
+#[test]
+fn rust_descends_a_second_level_where_a_cabin_holds_a_net() {
+    run(
+        rust_runner(),
+        "descends_a_second_level_where_a_cabin_holds_a_net",
+        descends_a_second_level_where_a_cabin_holds_a_net,
     );
 }
 
@@ -954,10 +980,10 @@ fn matching_of(app: &mut App, name: &'static str) -> (usize, usize) {
 }
 
 /// The spec's done-when (`TOKEN_QUERYING_AND_FILTERING.md` R4) against the
-/// real process: the `Mammal` tab shows fox, zebra and hare only, the counts
-/// read `matching / count`, the banner's count is the five hidden, and with
-/// `season` set to `Autumn` a step migrates the robin while the filter
-/// stands, the robin hidden throughout.
+/// real process: the `Mammal` tab shows the eight mammals only, the counts
+/// read `matching / count`, the banner's count is the twelve hidden, and
+/// with `season` at its Autumn default a step migrates the robin while the
+/// filter stands, the robin hidden throughout.
 fn filters_wildlife_through_the_mammal_tab(runner: &Runner) {
     let mut app = spawn_net(runner, "wildlife", json!({}));
     let started = Instant::now();
@@ -979,6 +1005,9 @@ fn filters_wildlife_through_the_mammal_tab(runner: &Runner) {
         assert!(started.elapsed() < PATIENCE, "timed out going live");
         std::thread::sleep(NAP);
     }
+    if !wildlife_second_edition(&mut app) {
+        return;
+    }
     {
         let mut filter = app.world_mut().resource_mut::<TokenFilter>();
         filter.set_tabs(Some("class".into()));
@@ -986,42 +1015,194 @@ fn filters_wildlife_through_the_mammal_tab(runner: &Runner) {
     }
     update(&mut app);
     let mammals: Vec<(String, String)> = [
+        ("Forest", "Deer"),
         ("Forest", "Fox"),
+        ("Savanna", "Lion"),
         ("Savanna", "Zebra"),
         ("Tundra", "Arctic Hare"),
         ("Tundra", "Fox"),
+        ("Tundra", "Lemming"),
+        ("Wetland", "Otter"),
     ]
     .map(|(place, species)| (place.to_string(), species.to_string()))
     .to_vec();
     assert_eq!(drawn_species(&mut app), mammals);
     for (place, counts) in [
-        ("Forest", (1, 2)),
-        ("Wetland", (0, 2)),
-        ("Savanna", (1, 2)),
-        ("Reef", (0, 1)),
-        ("Tundra", (2, 2)),
+        ("Forest", (2, 4)),
+        ("Wetland", (1, 4)),
+        ("Savanna", (2, 4)),
+        ("Reef", (0, 4)),
+        ("Tundra", (3, 4)),
         ("Migrating", (0, 0)),
     ] {
         assert_eq!(matching_of(&mut app, place), counts, "{place}");
     }
-    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
 
-    app.world_mut()
-        .resource_mut::<RemoteNet>()
-        .request("set_param", json!({"param": "season", "value": "Autumn"}))
-        .expect("the request is sent");
     let migrating = place_named(&mut app, "Migrating");
     step_until(&mut app, "the robin to migrate", move |app| {
         count_in(app, migrating) == 1
     });
     assert_eq!(drawn_species(&mut app), mammals, "the filter stands");
-    assert_eq!(matching_of(&mut app, "Forest"), (1, 1));
+    assert_eq!(matching_of(&mut app, "Forest"), (2, 3));
     assert_eq!(matching_of(&mut app, "Migrating"), (0, 1));
-    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
     assert_eq!(
         app.world().resource::<TokenFilter>().tab,
         Some("Mammal".into())
     );
+    assert_mirror_exact(&mut app);
+}
+
+/// Waits for `wildlife` to go live, or says the example binary predates
+/// the keys; `false` when it does.
+fn wildlife_live(app: &mut App) -> bool {
+    let started = Instant::now();
+    loop {
+        update(app);
+        match phase(app) {
+            Phase::Live => return true,
+            Phase::Closed(reason) if reason.contains("no net named") => {
+                eprintln!(
+                    "skipping: {reason}; the runner's example binary predates the keys, rebuild \
+                     it with `cargo build --manifest-path ../petritype-rs/Cargo.toml -p \
+                     petritype-runner --example parcel_runner`"
+                );
+                return false;
+            }
+            Phase::Closed(reason) => panic!("closed: {reason}"),
+            _ => {}
+        }
+        assert!(started.elapsed() < PATIENCE, "timed out going live");
+        std::thread::sleep(NAP);
+    }
+}
+
+/// Whether the live `wildlife` is its second edition (twenty species, the
+/// Forest holding four; petritype-rs `cd9475d`), which these tests expect.
+/// A binary carrying the first edition says so and `false` comes back, so
+/// a main checkout from before it still passes.
+fn wildlife_second_edition(app: &mut App) -> bool {
+    if matching_of(app, "Forest").1 == 4 {
+        return true;
+    }
+    eprintln!(
+        "skipping: the runner's example binary carries the first edition of wildlife; \
+         rebuild it from petritype-rs at or after cd9475d, or set PETRITYPE_RUNNER_BIN"
+    );
+    false
+}
+
+/// The projection against the real process: the Mammal tab projected, the
+/// mirror holds the eight mammals alone with every count true, a migration
+/// of the hidden robin keeps them true, and ending the projection brings
+/// the hidden tokens back.
+fn projects_wildlife_through_the_mammal_tab(runner: &Runner) {
+    let mut app = spawn_net(runner, "wildlife", json!({}));
+    if !wildlife_live(&mut app) || !wildlife_second_edition(&mut app) {
+        return;
+    }
+    {
+        let mut filter = app.world_mut().resource_mut::<TokenFilter>();
+        filter.set_tabs(Some("class".into()));
+        filter.select_tab(Some("Mammal".into()));
+        filter.projected = true;
+    }
+    wait_for(&mut app, "the projected state", |app| {
+        remote(app).is_projected() && phase(app) == Phase::Live && marking(app).len() == 8
+    });
+    let mammals: Vec<(String, String)> = [
+        ("Forest", "Deer"),
+        ("Forest", "Fox"),
+        ("Savanna", "Lion"),
+        ("Savanna", "Zebra"),
+        ("Tundra", "Arctic Hare"),
+        ("Tundra", "Fox"),
+        ("Tundra", "Lemming"),
+        ("Wetland", "Otter"),
+    ]
+    .map(|(place, species)| (place.to_string(), species.to_string()))
+    .to_vec();
+    assert_eq!(drawn_species(&mut app), mammals);
+    for (place, counts) in [
+        ("Forest", (2, 4)),
+        ("Wetland", (1, 4)),
+        ("Savanna", (2, 4)),
+        ("Reef", (0, 4)),
+        ("Tundra", (3, 4)),
+        ("Migrating", (0, 0)),
+    ] {
+        assert_eq!(matching_of(&mut app, place), counts, "{place}");
+    }
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
+
+    let migrating = place_named(&mut app, "Migrating");
+    step_until(&mut app, "the hidden robin to migrate", move |app| {
+        count_in(app, migrating) == 1
+    });
+    wait_for(&mut app, "the forest's count", |app| {
+        matching_of(app, "Forest") == (2, 3)
+    });
+    assert_eq!(matching_of(&mut app, "Migrating"), (0, 1));
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
+    assert_eq!(drawn_species(&mut app), mammals, "no hidden token drawn");
+    assert_eq!(marking(&mut app).len(), 8);
+
+    app.world_mut().resource_mut::<TokenFilter>().projected = false;
+    wait_for(&mut app, "the hidden tokens back", |app| {
+        !remote(app).is_projected() && phase(app) == Phase::Live && marking(app).len() == 20
+    });
+    assert_eq!(drawn_species(&mut app), mammals, "the view filters them");
+    assert_mirror_exact(&mut app);
+}
+
+/// A second level against the real process: into the bus's cabin, then
+/// into a token of the cabin that holds a net, if any does. As `transit`
+/// is built (petritype-rs `79a7778`) no cabin place is nested: it says so,
+/// and the depth is tested headless (`tests/nested.rs`).
+fn descends_a_second_level_where_a_cabin_holds_a_net(runner: &Runner) {
+    let mut app = spawn_net(runner, "transit", json!({}));
+    wait_live(&mut app);
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(depot, bus)
+    );
+    wait_for(&mut app, "the cabin", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("cabin")
+    });
+    let holder = app
+        .world_mut()
+        .run_system_once(|net: NetReader| {
+            let view = net.view();
+            view.places()
+                .into_iter()
+                .filter(|place| place.nested)
+                .find_map(|place| {
+                    view.tokens(place.id)
+                        .into_iter()
+                        .find(|&token| view.inner_count(place.id, token).is_some())
+                        .map(|token| (place.id, token))
+                })
+        })
+        .expect("the reader runs");
+    let Some((place, token)) = holder else {
+        eprintln!("no token of transit's cabins holds a net: the second level is tested headless");
+        return;
+    };
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(place, token)
+    );
+    wait_for(&mut app, "the second level", |app| {
+        phase(app) == Phase::Live
+            && remote(app)
+                .breadcrumb()
+                .is_some_and(|crumb| crumb.matches(" > ").count() == 2)
+    });
     assert_mirror_exact(&mut app);
 }
 

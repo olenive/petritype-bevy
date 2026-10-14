@@ -18,7 +18,7 @@ use bevy::prelude::*;
 use petritype::KeyValue;
 
 use crate::controls::{BAR_HEIGHT, truncate};
-use crate::filter::{FilterBar, TokenFilter, filter_text, shown_key_names};
+use crate::filter::{FilterBar, TokenFilter, filter_text, project_blocker, shown_key_names};
 use crate::mirror::MirrorSystems;
 use crate::reader::{Epoch, NetReader};
 use crate::remote::RemoteNet;
@@ -33,6 +33,8 @@ const MAX_VALUES: usize = 40;
 const VALUE_CHARS: usize = 24;
 /// How far one line of the wheel scrolls the bar, in logical pixels.
 const SCROLL_LINE: f32 = 24.0;
+/// How much of a button's colour a button that would do nothing keeps.
+const DIM: f32 = 0.35;
 
 /// The bar, its buttons and its scrolling.
 #[derive(Debug, Default, Clone, Copy)]
@@ -69,6 +71,10 @@ pub(crate) enum FilterButton {
     Tab(Option<KeyValue>),
     /// Clears the filter: [`TokenFilter::clear`].
     Clear,
+    /// Turns the projection on or off: [`TokenFilter::projected`]. Dim, with
+    /// a tooltip saying why, unless the net is remote, on a pipe, and the
+    /// filter hides something.
+    Project,
 }
 
 impl FilterButton {
@@ -80,6 +86,7 @@ impl FilterButton {
             FilterButton::Tabs(key) => filter.tabs.as_deref() == Some(key.as_str()),
             FilterButton::Tab(value) => filter.tabs.is_some() && filter.tab == *value,
             FilterButton::Clear => false,
+            FilterButton::Project => filter.projected,
         }
     }
 }
@@ -295,7 +302,22 @@ fn spawn_rows(commands: &mut Commands, root: Entity, listing: &Listing, palette:
             text(format!("showing {filter}"), 12.0),
             ChildOf(root),
         ));
-        let row = commands.spawn((Node::default(), ChildOf(root))).id();
+    }
+    // The projection, offered whatever the filter: dim when it would do
+    // nothing, and the tooltip says why.
+    let row = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(4.0),
+                margin: UiRect::top(Val::Px(6.0)),
+                ..default()
+            },
+            ChildOf(root),
+        ))
+        .id();
+    spawn_button(commands, row, FilterButton::Project, "Project", palette);
+    if listing.filter.is_some() {
         spawn_button(commands, row, FilterButton::Clear, "clear", palette);
     }
 }
@@ -329,9 +351,11 @@ fn spawn_button(
         });
 }
 
-/// Acts on a press of one of the bar's buttons.
+/// Acts on a press of one of the bar's buttons. A dim Project does
+/// nothing.
 fn press_filter_buttons(
     buttons: Query<(&Interaction, &FilterButton), Changed<Interaction>>,
+    net: NetReader,
     mut filter: ResMut<TokenFilter>,
 ) {
     for (interaction, button) in &buttons {
@@ -339,6 +363,12 @@ fn press_filter_buttons(
             continue;
         }
         match button {
+            FilterButton::Project => {
+                // Off is always allowed; on only when it would do something.
+                if filter.projected || project_blocker(net.view().remote(), &filter).is_none() {
+                    filter.projected = !filter.projected;
+                }
+            }
             FilterButton::Value { key, value } => filter.toggle(key, value.clone()),
             FilterButton::Tabs(key) => {
                 let off = filter.tabs.as_deref() == Some(key.as_str());
@@ -351,15 +381,19 @@ fn press_filter_buttons(
 }
 
 /// Colours each of the bar's buttons by whether it is lit and where the
-/// pointer is.
+/// pointer is; Project is dim while the projection would do nothing.
 fn style_filter_buttons(
     filter: Res<TokenFilter>,
     theme: Res<Theme>,
+    net: NetReader,
     mut buttons: Query<(&Interaction, &FilterButton, &mut BackgroundColor)>,
 ) {
     let palette = theme.palette();
+    let project_off = project_blocker(net.view().remote(), &filter).is_some();
     for (interaction, button, mut background) in &mut buttons {
+        let dim = *button == FilterButton::Project && project_off;
         let colour = match interaction {
+            _ if dim => palette.button_idle.with_alpha(DIM),
             Interaction::Pressed => palette.button_active,
             _ if button.lit(&filter) => palette.button_active,
             Interaction::Hovered => palette.button_hover,
@@ -445,6 +479,97 @@ mod tests {
 
     fn filter(app: &App) -> TokenFilter {
         app.world().resource::<TokenFilter>().clone()
+    }
+
+    /// The colour of the bar's Project button.
+    fn project_colour(app: &mut App) -> Color {
+        let mut query = app.world_mut().query::<(&FilterButton, &BackgroundColor)>();
+        query
+            .iter(app.world())
+            .find(|(button, _)| **button == FilterButton::Project)
+            .map(|(_, colour)| colour.0)
+            .expect("a Project button")
+    }
+
+    #[test]
+    fn project_is_lit_only_over_a_pipe_with_a_filter_set_and_projects_when_pressed() {
+        use crate::remote::testing::live_zoo;
+        let (remote, handle) = live_zoo();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote)
+            .init_resource::<Theme>()
+            .add_message::<MouseWheel>()
+            .add_plugins(FilterBarPlugin);
+        app.update();
+        app.world_mut().resource_mut::<FilterBar>().open = true;
+        app.update();
+        app.update();
+        let palette = app.world().resource::<Theme>().palette();
+        let dim = palette.button_idle.with_alpha(DIM);
+        assert!(filter_buttons(&mut app).contains(&FilterButton::Project));
+        assert_eq!(project_colour(&mut app), dim, "no filter to project");
+        press(&mut app, &FilterButton::Project);
+        assert!(!filter(&app).projected, "a dim Project does nothing");
+
+        press(&mut app, &value("class", "Mammal"));
+        app.update();
+        assert_ne!(project_colour(&mut app), dim, "a filter over a pipe");
+        handle.take_sent();
+        press(&mut app, &FilterButton::Project);
+        assert!(filter(&app).projected);
+        app.update();
+        let methods: Vec<String> = handle
+            .sent_requests()
+            .into_iter()
+            .map(|(_, method, _)| method)
+            .collect();
+        assert_eq!(methods, ["set_filter", "get_state"]);
+        assert_eq!(
+            project_colour(&mut app),
+            palette.button_active,
+            "on, lit in the active colour"
+        );
+    }
+
+    #[test]
+    fn project_says_why_not_for_a_net_in_process_over_http_and_without_a_filter() {
+        use crate::remote::testing::live_zoo;
+        use crate::remote::{RemoteNet, ScriptedTransport, Transport, TransportError};
+
+        /// A pipe that takes no `set_filter`, as the HTTP transport does.
+        struct NoFilters(ScriptedTransport);
+        impl Transport for NoFilters {
+            fn send(&mut self, line: &str) -> Result<(), TransportError> {
+                self.0.send(line)
+            }
+            fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+                self.0.receive()
+            }
+            fn sets_filters(&self) -> bool {
+                false
+            }
+        }
+
+        let mut mammals = TokenFilter::default();
+        mammals.toggle("class", "Mammal".into());
+        assert_eq!(
+            project_blocker(None, &mammals),
+            Some("projecting needs a remote net: a net in process has no connection")
+        );
+        let (transport, _handle) = ScriptedTransport::new();
+        let http_like = RemoteNet::connect(NoFilters(transport), None, serde_json::json!({}));
+        assert_eq!(
+            project_blocker(Some(&http_like), &mammals),
+            Some("projecting needs a direct runner: the server has no set_filter")
+        );
+        let (zoo, _handle) = live_zoo();
+        assert_eq!(
+            project_blocker(Some(&zoo), &TokenFilter::default()),
+            Some("set a token filter to project the net through it")
+        );
+        assert_eq!(project_blocker(Some(&zoo), &mammals), None);
     }
 
     #[test]

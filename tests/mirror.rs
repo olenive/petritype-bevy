@@ -958,6 +958,126 @@ fn a_token_consumed_mid_move_turns_from_where_it_is() {
     update(&mut app);
 }
 
+/// `A -> Go -> B`, and `B -> Back -> A`, which the layout sets aside as a
+/// back-edge and draws curved; seeded into `B`.
+fn looped() -> (Net, PlaceRef<u32>, PlaceRef<u32>, TransitionId) {
+    let mut builder = NetBuilder::new();
+    let a = builder.place::<u32>("A");
+    let b = builder.place::<u32>("B");
+    builder.seed(b, [1]);
+    builder.transition("Go", (TakeEdge(a),), (b,), |n: u32| (n,));
+    let back = builder
+        .transition("Back", (TakeEdge(b),), (a,), |n: u32| (n,))
+        .id();
+    (builder.build().expect("the net builds"), a, b, back)
+}
+
+/// How many updates it takes until `done` holds.
+fn frames_until(app: &mut App, mut done: impl FnMut(&mut App) -> bool) -> usize {
+    run_until(app, 200, None, |app| done(app))
+}
+
+#[test]
+fn a_move_takes_the_pace_whatever_its_length() {
+    let (looped, a, _, back) = looped();
+    let mut app = headless(looped);
+    app.insert_resource(Pace {
+        step_tween: FRAME * 10,
+        activate_tween: Duration::ZERO,
+    });
+    update(&mut app);
+
+    // In along the short straight arrow from `B`...
+    let firing = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(back)
+        .unwrap();
+    update(&mut app);
+    let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+    let tween_in = *departing.single(app.world()).expect("one departs").1;
+    let frames_in = 1 + frames_until(&mut app, |app| count_of::<Departing>(app) == 0);
+
+    // ... and out along the long curve of the back-edge into `A`.
+    let completed = firing.run();
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .distribute(completed)
+        .unwrap();
+    update(&mut app);
+    let token = net(&app).tokens(a.id()).next().unwrap().0;
+    let entity = app.world().resource::<ViewIndex>().tokens[&token];
+    let tween_out = *app.world().get::<Tween>(entity).expect("on its way");
+    let frames_out = 1 + frames_until(&mut app, |app| count_of::<Tween>(app) == 0);
+
+    assert!(tween_out.corners().len() > 10, "the curve, point by point");
+    assert!(
+        tween_out.length() > 2.0 * tween_in.length(),
+        "{} against {}",
+        tween_out.length(),
+        tween_in.length()
+    );
+    assert_eq!(
+        (tween_in.duration, tween_out.duration),
+        (FRAME * 10, FRAME * 10)
+    );
+    assert_eq!((frames_in, frames_out), (10, 10), "the same time each");
+}
+
+#[test]
+fn a_change_of_pace_applies_to_the_moves_started_after_it() {
+    let chain = chain([1, 2]);
+    let mut app = headless(chain.net);
+    let first = Duration::from_millis(320);
+    app.world_mut().resource_mut::<Pace>().set_step_tween(first);
+    update(&mut app);
+    let fire_move = |app: &mut App| {
+        let mut net = app.world_mut().resource_mut::<NetRes>();
+        let completed = net.0.launch(chain.t1).unwrap().run();
+        net.0.distribute(completed).unwrap();
+    };
+    let moving = |app: &mut App| -> Vec<Duration> {
+        let mut query = app.world_mut().query::<(&TokenView, &Tween)>();
+        query
+            .iter(app.world())
+            .filter(|(view, _)| view.place == chain.b.id())
+            .map(|(_, tween)| tween.duration)
+            .collect()
+    };
+
+    fire_move(&mut app);
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(moving(&mut app), [first]);
+
+    // Slower from now on: the move under way keeps its time.
+    let second = Duration::from_millis(1000);
+    app.world_mut()
+        .resource_mut::<Pace>()
+        .set_step_tween(second);
+    update(&mut app);
+    assert_eq!(moving(&mut app), [first]);
+
+    fire_move(&mut app);
+    update(&mut app);
+    let mut durations = moving(&mut app);
+    durations.sort();
+    assert_eq!(
+        durations,
+        [first, second],
+        "the new move takes the new time"
+    );
+    // Four frames of it went by above.
+    let frames = frames_until(&mut app, |app| moving(app).len() == 1);
+    assert_eq!(
+        FRAME * (frames as u32 + 4),
+        first,
+        "the first landed on time"
+    );
+}
+
 // ----- the theme ----------------------------------------------------------
 
 #[test]
@@ -971,6 +1091,10 @@ fn changing_the_theme_repaints_painted_entities() {
     let bar = app
         .world_mut()
         .spawn((Paint::Bar, BackgroundColor(Color::BLACK)))
+        .id();
+    let panel = app
+        .world_mut()
+        .spawn((Paint::Panel, BackgroundColor(Color::BLACK)))
         .id();
     // A UI text node has a background too; painting its text must leave
     // the background alone, or the text becomes a solid block.
@@ -993,6 +1117,10 @@ fn changing_the_theme_repaints_painted_entities() {
         app.world().get::<BackgroundColor>(bar).unwrap().0,
         Palette::DARK.bar
     );
+    assert_eq!(
+        app.world().get::<BackgroundColor>(panel).unwrap().0,
+        Palette::DARK.panel()
+    );
     assert_eq!(app.world().resource::<ClearColor>().0, Palette::DARK.page);
 
     assert_eq!(
@@ -1011,7 +1139,32 @@ fn changing_the_theme_repaints_painted_entities() {
         app.world().get::<BackgroundColor>(bar).unwrap().0,
         Palette::LIGHT.bar
     );
+    assert_eq!(
+        app.world().get::<BackgroundColor>(panel).unwrap().0,
+        Palette::LIGHT.panel()
+    );
     assert_eq!(app.world().resource::<ClearColor>().0, Palette::LIGHT.page);
+}
+
+/// The side panel's backdrop is a shade below the page in either theme, and
+/// never the idle transition's fill, which is what hid the boxes in the
+/// panel when it wore the bar's colour.
+#[test]
+fn the_panel_backdrop_sits_below_the_page_and_off_the_idle_fill() {
+    for (name, palette) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
+        let page = palette.page.to_srgba();
+        let panel = palette.panel().to_srgba();
+        assert!(
+            panel.red < page.red && panel.green < page.green && panel.blue < page.blue,
+            "{name}: the panel {panel:?} is darker than the page {page:?}"
+        );
+        assert_eq!(panel.alpha, 1.0, "{name}: opaque");
+        assert_ne!(
+            panel.to_u8_array_no_alpha(),
+            palette.transition_idle.to_srgba().to_u8_array_no_alpha(),
+            "{name}: not the idle fill"
+        );
+    }
 }
 
 // ----- reset --------------------------------------------------------------

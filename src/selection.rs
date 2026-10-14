@@ -15,10 +15,10 @@ use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
 
 use crate::filter::TokenFilter;
+use crate::inner_nets::InnerNetsMut;
 use crate::layout::Layout;
 use crate::mirror::PetritypeEvent;
-use crate::reader::{Epoch, NetReader, NetView};
-use crate::remote::RemoteNet;
+use crate::reader::{Epoch, NetReader};
 use crate::view::{
     FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex,
 };
@@ -237,7 +237,7 @@ pub(crate) fn select_at(
     time: Res<Time>,
     mut selection: ResMut<Selection>,
     mut inspector: ResMut<Inspector>,
-    mut remote: Option<ResMut<RemoteNet>>,
+    mut inner: InnerNetsMut,
     mut last: Local<Option<(Duration, Selection)>>,
     tokens: Query<
         (&TokenView, &Transform),
@@ -276,13 +276,12 @@ pub(crate) fn select_at(
         let double = last
             .is_some_and(|(at, before)| before == picked && now.saturating_sub(at) <= DOUBLE_CLICK);
         *last = Some((now, picked));
-        if let (true, Selection::Token { place, token }, Some(remote)) =
-            (double, picked, remote.as_deref_mut())
-            && NetView::of_remote(remote)
-                .inner_count(place, token)
-                .is_some()
+        if let (true, Selection::Token { place, token }, Some(mut inner)) =
+            (double, picked, inner.get())
+            && inner.as_ref().canvas().inner_count(place, token).is_some()
         {
-            remote.descend(place, token);
+            // The first of its nets, as `Enter` takes.
+            inner.descend(place, token, 0);
             *last = None;
         }
     }
