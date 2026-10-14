@@ -23,6 +23,10 @@
 //! both skip with a message when the example binary predates the keys and
 //! has no `wildlife`. One more looks for a token of a cabin that holds a
 //! net, to descend a second level, and says there is none in `transit`.
+//! Another, Rust only, loads `shop`, whose transitions read a place that
+//! may be empty through a drain and a survey, and drives the script of its
+//! proposal through `inject` and Step; it skips with a message when the
+//! example binary predates slice 22 and has no `shop`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -242,6 +246,18 @@ fn rust_descends_a_second_level_where_a_cabin_holds_a_net() {
         rust_runner(),
         "descends_a_second_level_where_a_cabin_holds_a_net",
         descends_a_second_level_where_a_cabin_holds_a_net,
+    );
+}
+
+/// Rust only, on `shop`, which the Rust runner's example binary carries
+/// since slice 22: a drain and a survey read over the wire, and the
+/// proposal's script driven through them.
+#[test]
+fn rust_drains_and_surveys_the_shop() {
+    run(
+        rust_runner(),
+        "drains_and_surveys_the_shop",
+        drains_and_surveys_the_shop,
     );
 }
 
@@ -1153,6 +1169,70 @@ fn projects_wildlife_through_the_mammal_tab(runner: &Runner) {
         !remote(app).is_projected() && phase(app) == Phase::Live && marking(app).len() == 20
     });
     assert_eq!(drawn_species(&mut app), mammals, "the view filters them");
+    assert_mirror_exact(&mut app);
+}
+
+/// Waits for `shop` to go live, or says the example binary predates slice
+/// 22; `false` when it does.
+fn shop_live(app: &mut App) -> bool {
+    let started = Instant::now();
+    loop {
+        update(app);
+        match phase(app) {
+            Phase::Live => return true,
+            Phase::Closed(reason) if reason.contains("no net named") => {
+                eprintln!(
+                    "skipping: {reason}; the runner's example binary predates the drain and \
+                     survey edges (slice 22), rebuild it with `cargo build --manifest-path \
+                     ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner`"
+                );
+                return false;
+            }
+            Phase::Closed(reason) => panic!("closed: {reason}"),
+            _ => {}
+        }
+        assert!(started.elapsed() < PATIENCE, "timed out going live");
+        std::thread::sleep(NAP);
+    }
+}
+
+/// Edges on empty places against the real process (petritype-rs
+/// `dev-docs/EDGES_ON_EMPTY_PLACES.md`): `Price Order` surveys
+/// `Promotions` and `Close Day` drains it, both read as the core's kinds,
+/// and the §2 script, injected and stepped over the pipe, leaves the §6
+/// table after every step: an order priced with no promotion running, the
+/// survey leaving `Promotions` as it was, the drain taking both, and a
+/// close with nothing to drain taking its marker alone.
+fn drains_and_surveys_the_shop(runner: &Runner) {
+    let mut app = spawn_net(runner, "shop", json!({}));
+    if !shop_live(&mut app) {
+        return;
+    }
+    let mut fired = 0;
+    the_shop_script(
+        &mut app,
+        |app, place, value| {
+            let before = count_in(app, place);
+            app.world_mut()
+                .resource_mut::<RemoteNet>()
+                .request(
+                    "inject",
+                    json!({"place": SHOP_PLACES[place.index() as usize], "token": value}),
+                )
+                .expect("sent");
+            wait_for(app, "the injected token", move |app| {
+                count_in(app, place) == before + 1
+            });
+        },
+        |app| {
+            fired += 1;
+            let fired = fired;
+            step_until(app, "the step", move |app| {
+                read(app, |view| view.fired_count()) == fired
+            });
+        },
+        |app, what, holds| wait_for(app, what, holds),
+    );
     assert_mirror_exact(&mut app);
 }
 

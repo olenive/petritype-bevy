@@ -630,8 +630,10 @@ fn token_number(token: TokenId) -> String {
     format!("#{token}")
 }
 
-/// How an input edge reads its place, as the panel says it: `Take`, or for
-/// a keyed edge its filter too, `TakeWhere class in {Bird}`.
+/// How an input edge reads its place, as the panel says it: its kind's
+/// name (`Take`, or `Drain` and `Survey` for the two that accept an empty
+/// place), and for a keyed edge its filter too, `TakeWhere class in
+/// {Bird}`.
 fn edge_kind_text(
     kind: EdgeKind,
     filter: Option<&Filter>,
@@ -1398,6 +1400,77 @@ mod tests {
         );
         assert!(shown.contains(&"Tokens (1 hidden)"), "{shown:?}");
         assert!(shown.contains(&"#1 Fox"), "{shown:?}");
+    }
+
+    #[test]
+    fn drain_and_survey_edges_are_named_by_their_kinds_with_no_filter() {
+        use crate::remote::testing::live_on;
+        use petritype::{DrainEdge, NetBuilder, SurveyEdge, TakeEdge};
+        // The shop's two readers of `Promotions`, in process and remote.
+        let mut b = NetBuilder::new();
+        let orders = b.place::<String>("Orders");
+        let promotions = b.place::<String>("Promotions");
+        let day_end = b.place::<String>("Day End");
+        let priced = b.place::<String>("Priced");
+        let expired = b.place::<String>("Expired");
+        b.transition(
+            "Price Order",
+            (TakeEdge(orders), SurveyEdge(promotions)),
+            (priced,),
+            |order: String, _: Vec<String>| (order,),
+        );
+        b.transition(
+            "Close Day",
+            (TakeEdge(day_end), DrainEdge(promotions)),
+            (expired,),
+            |_: String, ended: Vec<String>| (ended,),
+        );
+        let net = b.build().expect("the net builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 1, "runtime": "rust", "net": "shop", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Day End"},
+                           {"name": "Priced"}, {"name": "Expired"}],
+                "transitions": [{"name": "Price Order"}, {"name": "Close Day"}],
+                "edges": [
+                    {"place": "Orders", "transition": "Price Order", "direction": "in", "kind": "take"},
+                    {"place": "Promotions", "transition": "Price Order", "direction": "in",
+                     "kind": "survey"},
+                    {"place": "Priced", "transition": "Price Order", "direction": "out"},
+                    {"place": "Day End", "transition": "Close Day", "direction": "in", "kind": "take"},
+                    {"place": "Promotions", "transition": "Close Day", "direction": "in",
+                     "kind": "drain", "filter": {"clauses": [{"key": "k", "values": ["v"]}]}},
+                    {"place": "Expired", "transition": "Close Day", "direction": "out"},
+                ],
+            },
+        }));
+        for net in [NetView::of_local(&net), NetView::of_remote(&remote)] {
+            let rows = |selection| {
+                panel_rows(
+                    &net,
+                    selection,
+                    &FiringStats::default(),
+                    None,
+                    RunMode::Idle,
+                    Executor::Threads,
+                    &TokenFilter::default(),
+                    None,
+                    None,
+                    0,
+                )
+            };
+            let place = rows(Selection::Place(promotions.id()));
+            let shown = texts(&place);
+            for row in ["Price Order (Survey)", "Close Day (Drain)"] {
+                assert!(shown.contains(&row), "no {row:?} in {shown:?}");
+            }
+            let transition = rows(Selection::Transition(TransitionId::new(1)));
+            let shown = texts(&transition);
+            for row in ["Day End (Take)", "Promotions (Drain)"] {
+                assert!(shown.contains(&row), "no {row:?} in {shown:?}");
+            }
+        }
     }
 
     #[test]

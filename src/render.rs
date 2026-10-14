@@ -8,8 +8,9 @@
 //! filter hides is not drawn, and its place's count reads `matching /
 //! count`), and edges are gizmo arrows — straight for forward edges, curved
 //! for the back-edges the layout set aside, dashed for a keyed edge, which
-//! takes or mutates the oldest token its filter accepts. Every colour comes
-//! from the [`Theme`]'s palette.
+//! takes or mutates the oldest token its filter accepts, and with a hollow
+//! head for an edge that accepts an empty place, a drain or a survey
+//! ([`Arrowhead`]). Every colour comes from the [`Theme`]'s palette.
 //!
 //! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget};
+use bevy::gizmos::gizmos::GizmoBuffer;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
@@ -935,48 +937,111 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
         let Some(points) = drawn_arrow(layout, edge, nodes) else {
             continue;
         };
-        let colour = match edge.kind {
-            EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
-            _ => palette.edge,
-        };
-        let colour = if edge.cross_cluster {
-            colour.with_alpha(colour.alpha() * CROSS_CLUSTER_ALPHA)
-        } else {
-            colour
-        };
         let points: Vec<Vec2> = points.into_iter().map(|point| origin + point).collect();
-        // A keyed edge takes or mutates the oldest token its filter
-        // accepts: dashed, with its arrowhead.
-        let keyed = matches!(edge.kind, EdgeViewKind::Input(kind) if kind.is_keyed());
-        if let [start, end] = points[..] {
-            if keyed {
-                dashes(edges_with, &points, colour);
-                let tip = end - (end - start).normalize_or_zero() * TIP_LENGTH;
-                edges_with
-                    .arrow_2d(tip, end, colour)
-                    .with_tip_length(TIP_LENGTH);
-            } else {
-                edges_with
-                    .arrow_2d(start, end, colour)
-                    .with_tip_length(TIP_LENGTH);
-            }
-            continue;
+        draw_edge(edges_with, edge.kind, &points, edge_colour(palette, edge));
+    }
+}
+
+/// The colour `edge` is drawn in: the palette's edge colour for one that
+/// moves tokens, its read colour for an input edge that leaves them where
+/// they are (a snapshot, a mutation, a survey), and either fainter for an
+/// edge between clusters.
+pub(crate) fn edge_colour(palette: &Palette, edge: &EdgeView) -> Color {
+    let colour = match edge.kind {
+        EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
+        _ => palette.edge,
+    };
+    if edge.cross_cluster {
+        colour.with_alpha(colour.alpha() * CROSS_CLUSTER_ALPHA)
+    } else {
+        colour
+    }
+}
+
+/// How an edge's arrowhead is drawn, by its kind ([`Arrowhead::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrowhead {
+    /// Two strokes back from the tip, the line running into it: every edge
+    /// whose transition waits for its place to hold something, and every
+    /// output edge.
+    Open,
+    /// The same two strokes closed into a triangle by a third across their
+    /// ends, the line stopping at that one, and nothing drawn inside: an
+    /// input edge that accepts an empty place (`Drain`, `Survey`), which
+    /// never holds its transition back. With nothing inside, the triangle
+    /// shows whatever the edge is drawn on, the page, the side panel's
+    /// backdrop or an inner window's, in either theme; so a drain reads
+    /// apart from a `TakeAll` and a survey from a `Snapshot`.
+    Hollow,
+}
+
+impl Arrowhead {
+    /// The head an edge of `kind` is drawn with: hollow for an input edge
+    /// that does not require presence, open for every other. Independent of
+    /// the dashes of a keyed edge, so a kind could have both.
+    pub(crate) fn of(kind: EdgeViewKind) -> Self {
+        match kind {
+            EdgeViewKind::Input(kind) if !kind.requires_presence() => Arrowhead::Hollow,
+            _ => Arrowhead::Open,
         }
-        // A back-edge's curve, then its arrowhead on the last segment.
-        let Some((&end, curve)) = points.split_last() else {
-            continue;
-        };
-        let Some(&last) = curve.last() else {
-            continue;
-        };
-        if keyed {
-            dashes(edges_with, curve, colour);
-        } else {
-            edges_with.linestrip_2d(curve.iter().copied(), colour);
+    }
+
+    /// The head at `tip` of a segment arriving from `from`: where the line
+    /// stops, and the head's strokes. Each stroke is [`TIP_LENGTH`] long,
+    /// back from the tip at 45 degrees either side, as Bevy's `arrow_2d`
+    /// draws them; a hollow head closes them with a stroke across their
+    /// ends, at which its line stops.
+    pub(crate) fn at(self, from: Vec2, tip: Vec2) -> (Vec2, Vec<[Vec2; 2]>) {
+        let back = (from - tip).normalize_or_zero();
+        let side = back.perp();
+        let reach = TIP_LENGTH * std::f32::consts::FRAC_1_SQRT_2;
+        let (left, right) = (tip + (back + side) * reach, tip + (back - side) * reach);
+        match self {
+            Arrowhead::Open => (tip, vec![[tip, left], [tip, right]]),
+            Arrowhead::Hollow => (
+                tip + back * reach,
+                vec![[tip, left], [tip, right], [left, right]],
+            ),
         }
-        edges_with
-            .arrow_2d(last, end, colour)
-            .with_tip_length(TIP_LENGTH);
+    }
+}
+
+/// Draws one edge through `points`, its arrow's (two for a forward edge,
+/// more for a back-edge's curve), in `colour`: its line, solid or for a
+/// keyed edge dashed, then its head on the last segment, open or hollow
+/// ([`Arrowhead::of`]). The line into the head is solid: a curve's last
+/// segment, and a dashed straight line's last [`TIP_LENGTH`], so that a
+/// head never hangs off a gap.
+pub(crate) fn draw_edge<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    kind: EdgeViewKind,
+    points: &[Vec2],
+    colour: Color,
+) {
+    let [.., last, tip] = points[..] else {
+        return;
+    };
+    // A keyed edge takes or mutates the oldest token its filter accepts.
+    let keyed = matches!(kind, EdgeViewKind::Input(kind) if kind.is_keyed());
+    // The line before the solid stretch into the head, and where that
+    // stretch starts.
+    let (body, neck) = match *points {
+        [start, _] if !keyed => (Vec::new(), start),
+        [start, _] => {
+            let neck = tip - (tip - start).normalize_or_zero() * TIP_LENGTH;
+            (vec![start, neck], neck)
+        }
+        _ => (points[..points.len() - 1].to_vec(), last),
+    };
+    if keyed {
+        dashes(gizmos, &body, colour);
+    } else if !body.is_empty() {
+        gizmos.linestrip_2d(body, colour);
+    }
+    let (stop, strokes) = Arrowhead::of(kind).at(neck, tip);
+    gizmos.line_2d(neck, stop, colour);
+    for [from, to] in strokes {
+        gizmos.line_2d(from, to, colour);
     }
 }
 
@@ -1041,7 +1106,7 @@ pub(crate) fn outer_ring<G: GizmoConfigGroup>(
 
 /// Draws the polyline through `points` dashed: [`DASH`] on, [`DASH`] off,
 /// carried across its corners.
-fn dashes<G: GizmoConfigGroup>(gizmos: &mut Gizmos<G>, points: &[Vec2], colour: Color) {
+fn dashes<G: GizmoConfigGroup>(gizmos: &mut GizmoBuffer<G, ()>, points: &[Vec2], colour: Color) {
     // How far into the current dash or gap the pen is, and whether it is
     // drawing.
     let mut into = 0.0;
@@ -1072,7 +1137,7 @@ mod tests {
     use std::time::Duration;
 
     use bevy::ecs::system::RunSystemOnce;
-    use petritype::{PlaceId, TokenId};
+    use petritype::{EdgeKind, PlaceId, TokenId};
 
     use super::*;
 
@@ -1245,6 +1310,153 @@ mod tests {
         world.run_system_once(restyle_token_colours).unwrap();
         assert_eq!(fill(&world, plain).1, Some(blue));
         assert_eq!(outlines(&mut world, plain).len(), 1);
+    }
+
+    /// Every line `draw_edge` draws for an edge of `kind` through `points`
+    /// in `colour`, as its two ends, and the colours it drew them in.
+    fn drawn_lines(
+        kind: EdgeViewKind,
+        points: &[Vec2],
+        colour: Color,
+    ) -> (Vec<[Vec2; 2]>, Vec<LinearRgba>) {
+        let mut gizmos = GizmoBuffer::<EdgeGizmos, ()>::new();
+        draw_edge(&mut gizmos, kind, points, colour);
+        let mut lines: Vec<[Vec2; 2]> = gizmos
+            .list_positions
+            .chunks(2)
+            .map(|ends| [ends[0].truncate(), ends[1].truncate()])
+            .collect();
+        // A strip's points, one strip from the next parted by a NaN.
+        lines.extend(
+            gizmos
+                .strip_positions
+                .windows(2)
+                .filter(|ends| !ends[0].is_nan() && !ends[1].is_nan())
+                .map(|ends| [ends[0].truncate(), ends[1].truncate()]),
+        );
+        let colours = gizmos
+            .list_colors
+            .iter()
+            .chain(gizmos.strip_colors.iter().filter(|c| !c.red.is_nan()))
+            .copied()
+            .collect();
+        (lines, colours)
+    }
+
+    /// Whether `lines` has a line from `a` to `b`, either way round.
+    fn has_line(lines: &[[Vec2; 2]], a: Vec2, b: Vec2) -> bool {
+        let near = |p: Vec2, q: Vec2| p.abs_diff_eq(q, 1e-3);
+        lines
+            .iter()
+            .any(|&[p, q]| (near(p, a) && near(q, b)) || (near(p, b) && near(q, a)))
+    }
+
+    /// Whether any of `lines` passes inside the triangle with corners `a`,
+    /// `b` and `c`, off its sides.
+    fn crosses_inside(lines: &[[Vec2; 2]], [a, b, c]: [Vec2; 3]) -> bool {
+        let inside = |point: Vec2| {
+            let side = |p: Vec2, q: Vec2| (q - p).perp_dot(point - p);
+            let sides = [side(a, b), side(b, c), side(c, a)];
+            sides.iter().all(|s| *s > 1e-2) || sides.iter().all(|s| *s < -1e-2)
+        };
+        lines
+            .iter()
+            .any(|&[p, q]| (1..100).any(|i| inside(p.lerp(q, i as f32 / 100.0))))
+    }
+
+    #[test]
+    fn an_edge_that_accepts_an_empty_place_has_a_hollow_head() {
+        // An edge straight down onto its tip at the origin, and the corners
+        // of its head: back from the tip at 45 degrees either side.
+        let (start, tip) = (Vec2::new(0.0, 100.0), Vec2::ZERO);
+        let reach = TIP_LENGTH / 2f32.sqrt();
+        let (left, right) = (Vec2::new(-reach, reach), Vec2::new(reach, reach));
+        let head = [tip, left, right];
+        let base = Vec2::new(0.0, reach);
+        let input = EdgeViewKind::Input;
+
+        for kind in [EdgeKind::Drain, EdgeKind::Survey] {
+            assert_eq!(Arrowhead::of(input(kind)), Arrowhead::Hollow, "{kind:?}");
+            let (lines, _) = drawn_lines(input(kind), &[start, tip], Color::WHITE);
+            for (a, b) in [(tip, left), (tip, right), (left, right)] {
+                assert!(
+                    has_line(&lines, a, b),
+                    "{kind:?}: no {a} to {b} in {lines:?}"
+                );
+            }
+            assert!(
+                has_line(&lines, start, base),
+                "{kind:?}: the line stops at the base"
+            );
+            assert!(!crosses_inside(&lines, head), "{kind:?}: nothing inside");
+            // Along a back-edge's curve too.
+            let curve = [Vec2::new(-40.0, 140.0), Vec2::new(-20.0, 60.0), start, tip];
+            let (lines, _) = drawn_lines(input(kind), &curve, Color::WHITE);
+            assert!(
+                has_line(&lines, left, right),
+                "{kind:?}: closed on the curve"
+            );
+            assert!(
+                !crosses_inside(&lines, head),
+                "{kind:?}: empty on the curve"
+            );
+        }
+
+        // Every other edge, the take-all and the snapshot among them, has
+        // the open head, its line running into the tip.
+        let open = [
+            EdgeKind::TakeAll,
+            EdgeKind::Snapshot,
+            EdgeKind::Take,
+            EdgeKind::Mutate,
+            EdgeKind::TakeWhere,
+            EdgeKind::MutateWhere,
+        ]
+        .map(input)
+        .into_iter()
+        .chain([EdgeViewKind::Output { slot: 0 }]);
+        for kind in open {
+            assert_eq!(Arrowhead::of(kind), Arrowhead::Open, "{kind:?}");
+            let (lines, _) = drawn_lines(kind, &[start, tip], Color::WHITE);
+            assert!(has_line(&lines, tip, left) && has_line(&lines, tip, right));
+            assert!(!has_line(&lines, left, right), "{kind:?}: no base");
+            assert!(crosses_inside(&lines, head), "{kind:?}: the line runs in");
+        }
+        // A keyed edge is still dashed, its head open: dashes, then the
+        // solid stretch and the two strokes.
+        let (lines, _) = drawn_lines(input(EdgeKind::TakeWhere), &[start, tip], Color::WHITE);
+        assert!(lines.len() > 6, "{lines:?}");
+        assert!(has_line(&lines, Vec2::new(0.0, TIP_LENGTH), tip));
+    }
+
+    #[test]
+    fn a_hollow_head_is_drawn_in_its_edges_colour_in_either_theme() {
+        let edge = |kind| EdgeView {
+            from: Entity::PLACEHOLDER,
+            to: Entity::PLACEHOLDER,
+            kind: EdgeViewKind::Input(kind),
+            back: false,
+            cross_cluster: false,
+        };
+        let points = [Vec2::new(0.0, 100.0), Vec2::ZERO];
+        for theme in [Theme::Light, Theme::Dark] {
+            let palette = theme.palette();
+            for (kind, expected) in [
+                (EdgeKind::Drain, palette.edge),
+                (EdgeKind::TakeAll, palette.edge),
+                (EdgeKind::Survey, palette.edge_read),
+                (EdgeKind::Snapshot, palette.edge_read),
+            ] {
+                let colour = edge_colour(&palette, &edge(kind));
+                assert_eq!(colour, expected, "{theme:?} {kind:?}");
+                let (_, colours) = drawn_lines(edge(kind).kind, &points, colour);
+                assert!(!colours.is_empty());
+                assert!(
+                    colours.iter().all(|c| *c == LinearRgba::from(expected)),
+                    "{theme:?} {kind:?}: every stroke in the edge's colour, none in the page's"
+                );
+            }
+        }
     }
 
     fn visibility(world: &World, entity: Entity) -> Visibility {

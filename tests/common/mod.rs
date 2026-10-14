@@ -1,6 +1,7 @@
 //! What the remote tests share: the headless app, the scripted net
-//! process and its handshake, the Python-shaped lines, and the Rust
-//! runner's state machine in process behind the transport trait.
+//! process and its handshake, the Python-shaped lines, the Rust runner's
+//! state machine in process behind the transport trait, and the script of
+//! the conformance net `shop`, whatever runs it.
 //!
 //! Each test binary uses a part of it, so the rest is dead code, and some
 //! of the re-exports unused, there.
@@ -473,4 +474,206 @@ pub fn live_rust() -> App {
     }
     assert_eq!(phase(&app), Phase::Live);
     app
+}
+
+// ----- the shop ------------------------------------------------------------------
+
+/// The places of the conformance net `shop` (protocol §11; petritype-rs
+/// `dev-docs/EDGES_ON_EMPTY_PLACES.md` §2), in declaration order, which is
+/// the order of their ids.
+pub const SHOP_PLACES: [&str; 6] = [
+    "Orders",
+    "Promotions",
+    "Day End",
+    "Priced",
+    "Discounts Applied",
+    "Expired",
+];
+pub const ORDERS: PlaceId = PlaceId::new(0);
+pub const PROMOTIONS: PlaceId = PlaceId::new(1);
+pub const DAY_END: PlaceId = PlaceId::new(2);
+pub const PRICED: PlaceId = PlaceId::new(3);
+pub const DISCOUNTS_APPLIED: PlaceId = PlaceId::new(4);
+pub const EXPIRED: PlaceId = PlaceId::new(5);
+/// Takes an order and surveys `Promotions`.
+pub const PRICE_ORDER: TransitionId = TransitionId::new(0);
+/// Takes the day's end and drains `Promotions`.
+pub const CLOSE_DAY: TransitionId = TransitionId::new(1);
+
+/// A place's tokens, oldest first, as the view lists them.
+pub fn tokens_in(app: &mut App, place: PlaceId) -> Vec<TokenId> {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().tokens(place))
+        .expect("the reader runs")
+}
+
+/// The values of a place's string tokens, oldest first, read back from
+/// their labels: a string's label is its `Debug`, quoted, in process and
+/// from the Rust runner alike.
+pub fn values(app: &mut App, place: PlaceId) -> Vec<String> {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| {
+            let view = net.view();
+            view.tokens(place)
+                .into_iter()
+                .map(|token| {
+                    let label = view.label(place, token).unwrap_or_default();
+                    serde_json::from_str(&label).unwrap_or(label)
+                })
+                .collect::<Vec<String>>()
+        })
+        .expect("the reader runs")
+}
+
+/// The columns of the table of `EDGES_ON_EMPTY_PLACES.md` §6 as the view
+/// reads them: `Priced`, `Discounts Applied`, `Expired` and `Promotions`.
+pub fn shop_table(app: &mut App) -> [Vec<String>; 4] {
+    [PRICED, DISCOUNTS_APPLIED, EXPIRED, PROMOTIONS].map(|place| values(app, place))
+}
+
+/// The tokens the last firing the view was told of took, and where from.
+pub fn last_consumed(app: &App) -> Vec<(PlaceId, TokenId)> {
+    app.world()
+        .resource::<Seen>()
+        .0
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Launched { consumed, .. } => Some(consumed.clone()),
+            _ => None,
+        })
+        .expect("a firing was launched")
+}
+
+/// The script of `EDGES_ON_EMPTY_PLACES.md` §2 on the shop, through the
+/// view, checking the §6 table after each step. `inject` puts a string at
+/// the back of a place and returns once the view lists it; `step` fires
+/// one transition through the [`Stepper`](petritype_bevy::Stepper) and
+/// returns once the view has the firing; `until` returns once its check
+/// holds, or fails, which for a net that answers in the frame is at once.
+#[track_caller]
+pub fn the_shop_script(
+    app: &mut App,
+    mut inject: impl FnMut(&mut App, PlaceId, &str),
+    mut step: impl FnMut(&mut App),
+    until: impl Fn(&mut App, &str, &dyn Fn(&mut App) -> bool),
+) {
+    use petritype::{EdgeInfo, EdgeKind};
+    use petritype_bevy::{EdgeView, EdgeViewKind};
+
+    // The two edges that accept an empty place, read as the core's kinds,
+    // with no filter, and drawn with them.
+    let edges = read(app, |view| view.edges());
+    for (transition, kind) in [
+        (PRICE_ORDER, EdgeKind::Survey),
+        (CLOSE_DAY, EdgeKind::Drain),
+    ] {
+        let edge = EdgeInfo::Input {
+            place: PROMOTIONS,
+            transition,
+            kind,
+            filter: None,
+        };
+        assert!(edges.contains(&edge), "no {edge:?} in {edges:?}");
+    }
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&EdgeView, Without<InPane>>();
+    let kinds: Vec<EdgeViewKind> = query.iter(app.world()).map(|edge| edge.kind).collect();
+    for kind in [EdgeKind::Survey, EdgeKind::Drain] {
+        assert!(kinds.contains(&EdgeViewKind::Input(kind)), "{kinds:?}");
+    }
+
+    let row = |app: &mut App, after: &str, expected: [&[&str]; 4]| {
+        let expected: [Vec<String>; 4] =
+            expected.map(|column| column.iter().map(|value| value.to_string()).collect());
+        until(app, after, &|app| shop_table(app) == expected);
+        assert_eq!(shop_table(app), expected, "after {after}");
+    };
+
+    // An order, no promotion running: Price Order fires all the same.
+    inject(app, ORDERS, "Order 1");
+    until(app, "Price Order fireable on an empty Promotions", &|app| {
+        read(app, |view| view.fireable()) == [PRICE_ORDER]
+    });
+    step(app);
+    row(
+        app,
+        "Price Order (no promotions)",
+        [&["Order 1"], &[], &[], &[]],
+    );
+    assert_eq!(last_consumed(app).len(), 1, "the order alone");
+
+    // Two promotions running and no order: Price Order waits for one.
+    inject(app, PROMOTIONS, "10% off");
+    inject(app, PROMOTIONS, "Free shipping");
+    until(app, "nothing fireable without an order", &|app| {
+        read(app, |view| view.fireable()).is_empty()
+    });
+    let running = tokens_in(app, PROMOTIONS);
+    inject(app, ORDERS, "Order 2");
+    step(app);
+    row(
+        app,
+        "Price Order (two running)",
+        [
+            &["Order 1", "Order 2"],
+            &["10% off on Order 2", "Free shipping on Order 2"],
+            &[],
+            &["10% off", "Free shipping"],
+        ],
+    );
+    assert_eq!(
+        tokens_in(app, PROMOTIONS),
+        running,
+        "the survey leaves Promotions as it was, ids and all"
+    );
+    assert!(
+        last_consumed(app).iter().all(|(place, _)| *place == ORDERS),
+        "a survey consumes nothing"
+    );
+
+    // The day closes: Close Day drains both, oldest first.
+    inject(app, DAY_END, "close");
+    let marker = tokens_in(app, DAY_END);
+    step(app);
+    row(
+        app,
+        "Close Day",
+        [
+            &["Order 1", "Order 2"],
+            &["10% off on Order 2", "Free shipping on Order 2"],
+            &["10% off expired", "Free shipping expired"],
+            &[],
+        ],
+    );
+    let mut drained = marker
+        .iter()
+        .map(|token| (DAY_END, *token))
+        .collect::<Vec<_>>();
+    drained.extend(running.iter().map(|token| (PROMOTIONS, *token)));
+    assert_eq!(last_consumed(app), drained);
+
+    // Again, with nothing to expire: the marker is consumed, nothing is
+    // drained from the empty place, and nothing is produced.
+    inject(app, DAY_END, "close");
+    let marker = tokens_in(app, DAY_END);
+    let expired = tokens_in(app, EXPIRED);
+    step(app);
+    row(
+        app,
+        "Close Day (none running)",
+        [
+            &["Order 1", "Order 2"],
+            &["10% off on Order 2", "Free shipping on Order 2"],
+            &["10% off expired", "Free shipping expired"],
+            &[],
+        ],
+    );
+    assert_eq!(last_consumed(app), [(DAY_END, marker[0])]);
+    assert_eq!(tokens_in(app, EXPIRED), expired, "Expired unchanged");
+    assert!(tokens_in(app, DAY_END).is_empty(), "the marker consumed");
+    until(app, "the shop quiescent", &|app| {
+        read(app, |view| view.fireable()).is_empty()
+    });
 }

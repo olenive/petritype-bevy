@@ -18,7 +18,8 @@ that touch them shown from inside) on 2026-10-10. Slice 9, six follow-ups
 process, deeper than one level and of a token's other nets (§3.5), panning
 and zooming the panes, and token colours. Slice 10 (§9), on 2026-10-13:
 tokens moving along the drawn edges (§3.8), and a speed control and key
-tooltips (§3.9).** This document covers one change:
+tooltips (§3.9). Slice 11 (§9), on 2026-10-14: the input edges that accept
+an empty place, drawn with a hollow arrowhead (§3.10).** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -223,7 +224,8 @@ What the net process last said, kept equal to it by applying notifications:
   {restored: true}` can put them back at the front with their labels;
 - `edges` as `EdgeInfo` (an input `kind` this version does not know draws
   as `Take`, the plain edge the protocol asks for; a `take_where` or
-  `mutate_where` carries its `filter`, places by id, §3.6);
+  `mutate_where` carries its `filter`, places by id, §3.6; a `drain` or
+  `survey` is the core's `Drain` or `Survey`, §3.10);
 - `generation`, `marking_version`, `running`, `progress` (its
   `step_count` and `fired_counts` counted on from each `fired` and
   `distributed`, since no notification carries them), `runtime`, the loaded
@@ -799,8 +801,9 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   `removed` for one that stopped, although it did not move: its place's
   count is now one off. A firing whose lists are shorter than its edges
   (fewer `consumed` than its consuming input edges take, any count for a
-  `take_all`, fewer `produced` than its output edges, or a restoring
-  `failed` short likewise) took or placed hidden tokens the lists leave out.
+  `take_all` or a `drain`, §3.10, fewer `produced` than its output edges,
+  or a restoring `failed` short likewise) took or placed hidden tokens the
+  lists leave out.
   Either leaves the counts in doubt, and the viewer reads them again with
   `get_state {token_limit: 0}` (of the inner net by its nested id): one
   read in the air per net, another after it if doubt came meanwhile, none
@@ -958,6 +961,48 @@ As built (slice 10, 2026-10-13).
   Activate and Window have no key and show nothing; the dim Project shows
   its reason at once, as before; a node's tooltip on the canvas comes at
   once, as before.
+
+### 3.10 Edges on empty places
+
+As built (slice 11, 2026-10-14), on petritype-rs slice 22
+(`../petritype-rs/dev-docs/EDGES_ON_EMPTY_PLACES.md`, R7 and D5): the two
+input edge kinds that read every token of their place, zero or more, and so
+never hold their transition back. `Drain` takes them all, `Survey` reads
+them all and leaves them where they are.
+
+- **What the wire carries.** `edges[].kind` `"drain"` and `"survey"`
+  (protocol §5.1, transcript `07_empty_place_edges.json`); nothing else
+  changed. The mirror reads them as `EdgeKind::Drain` and
+  `EdgeKind::Survey`, with no filter, as every kind that is not keyed; a
+  kind this version does not know is still a plain `Take`, which is how a
+  viewer from before draws these two. A net in process gives the kinds
+  itself. Nothing in the viewer reasons about presence: what can fire is
+  the source's to say (`Net::fireable`, the `fireable` notification), so a
+  transition whose drained or surveyed place is empty is lit as fireable
+  when the source says it is.
+- **Drawing.** Colour and dashes keep their rules: an input edge that does
+  not consume is drawn in the palette's read colour, so a survey reads as a
+  snapshot does and a drain as a take, and a keyed edge is dashed. New: an
+  input edge that accepts an empty place, `!kind.requires_presence()`, has
+  a hollow arrowhead (`render::Arrowhead`). It is the open head's two
+  strokes, `TIP_LENGTH` back from the tip at 45 degrees either side, closed
+  by a third across their ends; the line stops at that third stroke, and
+  nothing is drawn inside. Gizmos fill nothing, so the inside of the head is
+  whatever the edge is drawn on, the page, the side panel's backdrop or an
+  inner window's, in either theme, without the renderer knowing which.
+  That is D5's outline in the edge's colour filled with its backdrop, and
+  it tells a drain from a `TakeAll` and a survey from a `Snapshot` at a
+  glance. The head and the dashes are decided apart (`render::draw_edge`):
+  a kind both keyed and accepting an empty place would be dashed with a
+  hollow head, though none is (the proposal's D4). A dashed line still
+  ends in a solid stretch into its head, as a curve's last segment does.
+- **The projection.** A firing whose `consumed` is shorter than its edges
+  take leaves the counts in doubt (§3.6). A drain takes any number, so,
+  like a `take_all`, a firing with one always does: under a projection it
+  may have taken hidden tokens its list leaves out.
+- **The inspector** names the kind where it names the others, `Promotions
+  (Drain)` among a transition's inputs and `Price Order (Survey)` among a
+  place's readers, with no filter beside it.
 
 ## 4. Applying the protocol
 
@@ -1168,7 +1213,8 @@ line shows `mode: read-only`.
 - **Transition.** State, enabled, in flight, times fired (`FiringStats`,
   built from `PetritypeEvent`, which both sources emit), last failure,
   inputs (a keyed one with its filter, `Forest (TakeWhere class in
-  {Bird})`), outputs; `priority` when known; `detachable` and `params` when
+  {Bird})`; one that accepts an empty place by its kind alone,
+  `Promotions (Drain)`, §3.10), outputs; `priority` when known; `detachable` and `params` when
   the source has them; the `detail` rows (Python's `function_name`,
   `signature`, `docstring`; Rust's `params`, `detachable`) as plain key
   and value rows, which the viewer shows and never depends on (protocol
@@ -1292,6 +1338,7 @@ carries each of them; the last two rows are what it does not.
 | a token's keys (inspector), the token filter, the filter bar's keys and values | `topology.places[].key_names`, `keys` on token entries, `added`, `mutated` and the fifth element of `produced` (§3.6) |
 | a key's values over the whole net, when the mirror knows only some tokens | `distinct {key}` (§3.6) |
 | a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
+| an edge that accepts an empty place (hollow arrowhead) and its kind (inspector) | `kind: "drain"` / `"survey"` (§3.10) |
 | a projection: only the matching tokens told of, and every count true | `set_filter {filter}` and `set_filter` without one, each followed by `get_state`; `matching` on a place's marking and a page; `hidden {kind, place}`; `get_state {token_limit: 0}` when an `added`, a `removed` or a firing's lists leave the counts in doubt (§3.6) |
 | tie-break, resettable, executor (overview) | local only |
 | the chosen transition before its body runs | local and Rust only (§5) |
@@ -1568,6 +1615,32 @@ Slices, each with tests, each approved before it starts:
    route kept when its slot moves; Speed after Reset; right is faster; the
    slider rounding to 100 ms; one press path; Speed's tooltip naming both
    keys; the dim Reset's reason waiting with its key (below).
+
+11. **Edges on empty places** (§3.10), on petritype-rs slice 22,
+   2026-10-14. The mirror's `drain` and `survey`, a drain doubting the
+   counts under a projection as a `take_all` does, the hollow arrowhead
+   (`render::Arrowhead`, `draw_edge` and `edge_colour`, drawing into a
+   `GizmoBuffer` so that a test can read the lines back), and the
+   inspector's kind names. In-crate tests: the mirror reading both kinds,
+   dropping a filter sent with a drain and reading an unknown kind as a
+   plain edge; the head of a drain and of a survey closed with nothing
+   inside, straight and along a curve, and every other kind's open, a
+   take-all's and a snapshot's among them, the keyed edge still dashed; the
+   head in its edge's colour in both themes; the inspector's rows for a
+   place and a transition, in process and remote. `tests/empty_places.rs`
+   runs the proposal's shop through its §2 script, checking its §6 table
+   after every step, on the Rust runner's state machine in process and as a
+   net in process: the kinds read and drawn, an order priced with no
+   promotion running, `Price Order` waiting for an order however many run,
+   the survey leaving `Promotions` as it was, ids and all, the drain taking
+   both oldest first, and a close with nothing to drain taking its marker
+   alone. A process test runs the same script against the Rust runner's
+   `shop` over the pipe, and skips when the example binary predates slice
+   22. Settled on the way: the head left empty rather than filled with a
+   backdrop colour; the shop built in the tests with the builder rather
+   than included by path, since the sibling checkout carries it only from
+   slice 22 on; one script for the three tests (`the_shop_script`, in
+   `tests/common`).
 
 ## 10. Decisions of this pass
 

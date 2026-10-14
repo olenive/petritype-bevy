@@ -351,6 +351,32 @@ crossings. To change it, insert a `Layout` before the app runs: set
 `direction`, `rank_sep` or `node_sep` on a `Layout::default()`, or use
 `Layout::default().with_direction(Direction::LeftRight)`.
 
+### Edges
+
+An edge is drawn by what it does to its place, and the styles combine:
+
+| Drawn | Edge |
+|---|---|
+| in the theme's edge colour | one that moves tokens: an input edge that takes them (`TakeEdge`, `TakeAllEdge`, `TakeWhereEdge`, `DrainEdge`), and every output edge |
+| in the theme's fainter read colour | an input edge that leaves its tokens where they are (`SnapshotEdge`, `MutateEdge`, `MutateWhereEdge`, `SurveyEdge`) |
+| dashed | a keyed edge, which takes or mutates the oldest token its filter accepts (`TakeWhereEdge`, `MutateWhereEdge`) |
+| with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` reads them all) |
+| curved | a back-edge, set aside to break a cycle |
+| at under half its opacity | an edge between two clusters |
+
+So a drain is a take-all's colour with a hollow head, and a survey a
+snapshot's. The inspector names each input edge's kind, `Promotions
+(Drain)`, and a keyed one's filter.
+
+```
+cargo run --example remote -- --net shop -- ../petritype-rs/target/debug/examples/parcel_runner
+```
+
+shows the conformance net of the two: `Price Order` surveys the
+promotions running and `Close Day` drains them. It starts empty, and
+tokens reach it through the protocol's `inject`, which the viewer's
+controls do not send.
+
 ### Clusters
 
 A net with several subsystems is unreadable as one layered drawing: each
@@ -528,8 +554,9 @@ the camera (with a window and a camera spawned by hand), and
 `tests/nested.rs` for tokens that hold nets and the inner views (the side
 panel, the windows' registry, the peek, the outer firings seen from inside,
 two levels down, a token's other nets, and a net in process's views and its
-steps inside), and `tests/keys.rs` for keys, the token filter and the
-projection. A pane's entities (the
+steps inside), `tests/keys.rs` for keys, the token filter and the
+projection, and `tests/empty_places.rs` for the drain and survey edges,
+through the shop's script. A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
@@ -541,7 +568,7 @@ such as `uv run --directory ../petritype python -m petritype.runner
 derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`. A test whose runner is
 not there says what to set and passes, as do the token filter's and the
-projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`). `tests/remote_http.rs`, with
+projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the drain and survey edges', on `shop`, under one built before slice 22. `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
 on a local socket, and against a real server when `PETRITYPE_SERVER_URL`,
 `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.

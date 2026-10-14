@@ -203,6 +203,8 @@ fn edge_kind(kind: Option<&str>) -> EdgeKind {
         Some("mutate") => EdgeKind::Mutate,
         Some("take_where") => EdgeKind::TakeWhere,
         Some("mutate_where") => EdgeKind::MutateWhere,
+        Some("drain") => EdgeKind::Drain,
+        Some("survey") => EdgeKind::Survey,
         _ => EdgeKind::Take,
     }
 }
@@ -1248,7 +1250,8 @@ impl Mirror {
     /// Whether a firing of `transition` took or placed tokens its lists do
     /// not name, which under a projection are the hidden ones: fewer
     /// `consumed` than its consuming input edges take (any count, for a
-    /// `TakeAll`), or fewer `produced` than its output edges.
+    /// `TakeAll` or a `Drain`, which take every token, zero or more), or
+    /// fewer `produced` than its output edges.
     fn short_of_edges(
         &self,
         transition: TransitionId,
@@ -1266,7 +1269,7 @@ impl Mirror {
                     ..
                 } if t == transition && kind.consumes() => {
                     takes += 1;
-                    takes_all |= kind == EdgeKind::TakeAll;
+                    takes_all |= matches!(kind, EdgeKind::TakeAll | EdgeKind::Drain);
                 }
                 EdgeInfo::Output { transition: t, .. } if t == transition => outputs += 1,
                 _ => {}
@@ -1469,6 +1472,53 @@ mod tests {
         )
         .expect("the state reads");
         Mirror::from_state(state).expect("the mirror builds")
+    }
+
+    /// The wire's `drain` and `survey` (protocol §5.1, transcript
+    /// `07_empty_place_edges.json`) are the core's `Drain` and `Survey`,
+    /// with no filter even when one is sent; a kind this version does not
+    /// know is still a plain edge.
+    #[test]
+    fn drain_and_survey_edges_are_read_as_the_cores_kinds() {
+        let state: State = wire::decode(
+            "get_state",
+            json!({
+                "protocol_version": 1, "runtime": "rust", "net": "shop", "generation": 1,
+                "marking_version": 0, "running": false,
+                "topology": {
+                    "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Day End"}],
+                    "transitions": [{"name": "Price Order"}, {"name": "Close Day"}],
+                    "edges": [
+                        {"place": "Orders", "transition": "Price Order", "direction": "in",
+                         "kind": "take"},
+                        {"place": "Promotions", "transition": "Price Order", "direction": "in",
+                         "kind": "survey"},
+                        {"place": "Promotions", "transition": "Close Day", "direction": "in",
+                         "kind": "drain",
+                         "filter": {"clauses": [{"key": "kind", "values": ["seasonal"]}]}},
+                        {"place": "Day End", "transition": "Close Day", "direction": "in",
+                         "kind": "drain_where"},
+                    ],
+                },
+            }),
+        )
+        .expect("the state reads");
+        let mirror = Mirror::from_state(state).expect("the mirror builds");
+        let input = |place: u32, transition: u32, kind| EdgeInfo::Input {
+            place: PlaceId::new(place),
+            transition: TransitionId::new(transition),
+            kind,
+            filter: None,
+        };
+        assert_eq!(
+            mirror.edges,
+            [
+                input(0, 0, EdgeKind::Take),
+                input(1, 0, EdgeKind::Survey),
+                input(1, 1, EdgeKind::Drain),
+                input(2, 1, EdgeKind::Take),
+            ]
+        );
     }
 
     fn launched(version: u64, token: &str) -> Notification {
