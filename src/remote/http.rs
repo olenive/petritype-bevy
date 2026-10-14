@@ -96,11 +96,11 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 /// the filter route that `set_filter` becomes. The server refuses a
 /// `{key, param}` clause, which it cannot evaluate, with `invalid_params`,
 /// and that is the answer `set_filter` gets. A stream opened with the id
-/// first says which of the client's filters stand, one `projection` line
-/// per net, which this transport hands over as a notification like any
-/// other; [`RemoteNet`](crate::RemoteNet) sets again a projection the
-/// server no longer holds. So [`sets_filters`](Transport::sets_filters) is
-/// true.
+/// first lists the client's filters that stand, one `projection` line per
+/// net, which this transport hands over as a notification like any other;
+/// [`RemoteNet`](crate::RemoteNet) sets again a projection the server no
+/// longer holds, and clears a filter it holds that the connection does not
+/// project. So [`sets_filters`](Transport::sets_filters) is true.
 ///
 /// **Order.** A net process writes a request's notifications before its
 /// response (protocol §3), and the mirror and the stepper depend on it

@@ -886,17 +886,24 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   lose a filter: it keeps them in memory, so a restart drops them, and it
   drops one an hour after its last use, a stream open with the client
   counting as a use. A stream opened with the client id therefore begins
-  with one `projection` line per net of the user on that worker
-  (`{net_id, nested_id?, filter}`, the filter held, or `filter: null`
-  without a `nested_id` when it holds none on the net), seq 0, which the
-  transport hands over as a notification of the net. `RemoteNet` compares
-  the line for its net with the projection it holds: the same filter for
-  the address it projects means it stands; none on the net, or another
-  filter at that address, means the server lost it, and it is set again
-  at once and the state read again through it (`projection set again: the
-  relay no longer held it` in the log), superseding the read the stream's
-  reopen asked for. A line about another address says nothing of this one
-  and is ignored.
+  with exactly one `projection` line per net of the user on that worker,
+  `{net_id, filters}`, listing every filter the server holds for the
+  client on that net (`{filter}` for the net itself, first, and `{nested_id,
+  filter}` for an inner net; `[]` when it holds none), seq 0, which the
+  transport hands over as a notification of the net. `RemoteNet` reads the
+  line for its net against the projection it holds. A filter at an address
+  it does not project, which a restart or a lapse left there, or a clear
+  that never arrived, is cleared at once, `set_filter {nested_id}` or
+  `set_filter {}`, whether or not it projects anything (`projection
+  cleared: the relay still held one on ...` in the log); a net it follows
+  at that address is read again whole after it, the stream's reopen having
+  read it before the line came and so perhaps through that filter. Then
+  the same filter at the address it projects means the projection stands;
+  none there, or another, means the server lost it, and it is set again at
+  once and the state read again through it (`projection set again: the
+  relay no longer held it`), superseding the read the stream's reopen
+  asked for. The clears go first, so that the reads after them, which the
+  filter gate holds, see the right filters.
 - **A refused projection** (slice 12). A `set_filter` the far end refuses
   (over HTTP, a `{key, param}` clause; on either, a filter the far end
   cannot read, or an inner net gone meanwhile) ends the projection on the
@@ -1460,7 +1467,7 @@ carries each of them; the last two rows are what it does not.
 | a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
 | an edge that accepts an empty place (hollow arrowhead) and its kind (inspector) | `kind: "drain"` / `"survey"` (§3.10) |
 | a projection: only the matching tokens told of, and every count true | `set_filter {filter}` and `set_filter` without one, each followed by `get_state`; `matching` on a place's marking and a page; `hidden {kind, place}`; `get_state {token_limit: 0}` when an `added`, a `removed` or a firing's lists leave the counts in doubt (§3.6) |
-| over HTTP: inner nets, and this viewer's projection | `path` and `nested_id` on the server's routes; `client=` on the stream, the projected reads and `POST /filter`; the stream's `projection {net_id, nested_id?, filter}` (§3.4, §3.6) |
+| over HTTP: inner nets, and this viewer's projection | `path` and `nested_id` on the server's routes; `client=` on the stream, the projected reads and `POST /filter`; the stream's `projection {net_id, filters}`, each `{nested_id?, filter}` (§3.4, §3.6) |
 | tie-break, resettable, executor (overview) | local only |
 | the chosen transition before its body runs | local and Rust only (§5) |
 
@@ -1813,7 +1820,16 @@ Slices, each with tests, each approved before it starts:
    net still followed, and the far end kept the filter of a closed view's
    net, through which a later unprojected view of that net was read
    (`a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it`
-   in `tests/nested.rs` and `tests/remote_http.rs`).
+   in `tests/nested.rs` and `tests/remote_http.rs`). A second follow-up on
+   the branch, with the server: the `projection` line lists every filter
+   the server holds for the client on a net (`{net_id, filters}`), and
+   `RemoteNet` clears each one at an address it does not project, reading
+   again a net it follows there, before setting again one the server lost;
+   until then a line named one filter, and one held at an address not
+   projected was ignored
+   (`a_lost_inner_filter_beside_a_stale_outer_one_is_set_again_and_the_outer_one_cleared`
+   and `a_filter_the_relay_holds_for_a_connection_that_projects_nothing_is_cleared`
+   in `tests/remote_http.rs`).
 
 ## 10. Decisions of this pass
 
@@ -2191,10 +2207,18 @@ Slices, each with tests, each approved before it starts:
   (2026-10-14, slice 12): the projection is `RemoteNet`'s, which knows what
   it set and on which net, and setting it again is its own `set_filter`
   then `get_state`, as after a load or a reset (§3.6). The transport
-  passes the line on as it passes `stream_gap`. Only a line that says the
-  net holds no filter, or another at the address projected, is acted on:
-  the server lists the filters it holds, so a missing one could only be
-  told by the end of the list, which the stream does not mark.
+  passes the line on as it passes `stream_gap`. Since the follow-up on the
+  branch the line lists every filter held on the net, so a filter missing
+  from it is one the server lost, set again, and one at an address not
+  projected is stale, cleared; until then the server sent a line per
+  filter, and a missing one could only be told by the end of the list,
+  which the stream did not mark.
+- **A stale filter's net is read again after the clear** (2026-10-14,
+  slice 12 follow-up), when the connection follows it, unlike the clear
+  of a closed view, which nothing follows: the transport hands over the
+  reopen's `stream_gap` before the stream's first line, so the read the
+  gap asks for is sent before the clear and may come back through the
+  stale filter.
 - **A refused projection ends on the viewer's side** (2026-10-14, slice 12).
   The relay refuses a `{key, param}` clause it cannot evaluate; left as it
   was, the mirror would call its net projected and read every count as

@@ -1004,21 +1004,29 @@ pub(crate) enum Notification {
         #[serde(default = "unknown")]
         reason: String,
     },
-    /// A relay's word, as a stream opened with a client id begins, on a
-    /// filter of that client's (protocol §13.4; petritype-server's
-    /// `projection {net_id, nested_id?, filter}`): the filter it holds for
-    /// the inner net `nested_id`, or for the loaded net without one, or
-    /// `filter: null` without a `nested_id` when it holds none on the net.
-    /// Never sent by a net process; the HTTP transport passes it on. It
-    /// carries no version and says nothing of `running`.
+    /// A relay's word, as a stream opened with a client id begins, on the
+    /// filters it holds for that client on the net (protocol §13.4;
+    /// petritype-server's `projection {net_id, filters}`): every one, the
+    /// loaded net's first, an inner net's with its `nested_id`; none when
+    /// the list is empty or missing. One line per net. Never sent by a net
+    /// process; the HTTP transport passes it on. It carries no version and
+    /// says nothing of `running`.
     Projection {
-        /// The inner net the filter is on; none for the loaded net.
+        /// The filters held, by address.
         #[serde(default)]
-        nested_id: Option<String>,
-        /// The filter as the relay writes it, or none.
-        #[serde(default)]
-        filter: Option<Value>,
+        filters: Vec<HeldFilter>,
     },
+}
+
+/// One filter a relay holds for a client (`projection`): on the inner net
+/// `nested_id`, or on the loaded net without one.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct HeldFilter {
+    /// The inner net the filter is on; none for the loaded net.
+    #[serde(default)]
+    pub(crate) nested_id: Option<String>,
+    /// The filter as the relay writes it.
+    pub(crate) filter: Value,
 }
 
 /// The reason a `stream_gap` that gives none reads as.
@@ -1247,28 +1255,33 @@ mod tests {
     }
 
     #[test]
-    fn a_relays_projection_is_read_with_or_without_a_filter() {
+    fn a_relays_projection_lists_every_filter_held_on_the_net_or_none() {
         let held = notification(
-            r#"{"method":"projection","params":{"net_id":"n-1","nested_id":"4",
-                "filter":{"clauses":[{"key":"class","values":["Bird"]}]}}}"#,
+            r#"{"method":"projection","params":{"net_id":"n-1","filters":[
+                {"filter":{"clauses":[{"key":"class","values":["Mammal"]}]}},
+                {"nested_id":"4","filter":{"clauses":[{"key":"class","values":["Bird"]}]}}]}}"#,
         );
         assert_eq!(
             held,
             Notification::Projection {
-                nested_id: Some("4".into()),
-                filter: Some(json!({"clauses": [{"key": "class", "values": ["Bird"]}]})),
+                filters: vec![
+                    HeldFilter {
+                        nested_id: None,
+                        filter: json!({"clauses": [{"key": "class", "values": ["Mammal"]}]}),
+                    },
+                    HeldFilter {
+                        nested_id: Some("4".into()),
+                        filter: json!({"clauses": [{"key": "class", "values": ["Bird"]}]}),
+                    },
+                ],
             }
         );
         assert_eq!((held.state_version(), held.running()), (None, None));
         let none =
-            notification(r#"{"method":"projection","params":{"net_id":"n-1","filter":null}}"#);
-        assert_eq!(
-            none,
-            Notification::Projection {
-                nested_id: None,
-                filter: None
-            }
-        );
+            notification(r#"{"method":"projection","params":{"net_id":"n-1","filters":[]}}"#);
+        assert_eq!(none, Notification::Projection { filters: vec![] });
+        let unsaid = notification(r#"{"method":"projection","params":{"net_id":"n-1"}}"#);
+        assert_eq!(unsaid, Notification::Projection { filters: vec![] });
     }
 
     #[test]

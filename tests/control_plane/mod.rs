@@ -505,17 +505,22 @@ pub fn nested_event(
 }
 
 /// The control plane's `projection` announcement, which a stream opened
-/// with `?client=` begins with (`projected_stream.projection_event`): seq
-/// 0, no versions, `filter` the client's on the net or inner net, or
-/// `null` (without a `nested_id`) when it holds none on the net.
-pub fn projection_event(net_id: &str, nested_id: Option<&str>, filter: Value) -> Value {
-    let mut data = json!({"net_id": net_id, "filter": filter});
-    if let Some(nested_id) = nested_id {
-        data["nested_id"] = json!(nested_id);
-    }
+/// with `?client=` begins with, one per net
+/// (`projected_stream.announcements`): seq 0, no versions, `filters` every
+/// filter the relay holds for the client on the net, `{filter}` for the
+/// net itself and `{nested_id, filter}` for an inner net, the net's own
+/// first; empty when it holds none.
+pub fn projection_event(net_id: &str, filters: &[(Option<&str>, Value)]) -> Value {
+    let filters: Vec<Value> = filters
+        .iter()
+        .map(|(nested_id, filter)| match nested_id {
+            Some(nested_id) => json!({"nested_id": nested_id, "filter": filter}),
+            None => json!({"filter": filter}),
+        })
+        .collect();
     json!({
         "seq": 0, "scope": "net", "net_id": net_id, "notebook_id": null, "kind": "projection",
-        "ts": "2026-10-14T12:00:00+00:00", "data": data,
+        "ts": "2026-10-14T12:00:00+00:00", "data": {"net_id": net_id, "filters": filters},
         "marking_version": null, "running": null,
     })
 }

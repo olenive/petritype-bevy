@@ -58,7 +58,7 @@ pub use inner::{InnerStatus, InnerViewId, OuterTouch, Peek};
 pub(crate) use mirror::Mirror;
 use mirror::Touch;
 pub use transport::{ChildTransport, ScriptedHandle, ScriptedTransport, Transport, TransportError};
-use wire::{Line, Notification};
+use wire::{HeldFilter, Line, Notification};
 
 /// The protocol version this viewer speaks.
 const PROTOCOL_VERSION: u64 = 1;
@@ -922,7 +922,8 @@ impl RemoteNet {
     /// ([`notice`](RemoteNet::notice)) and in the [`log`](RemoteNet::log);
     /// the same filter is not sent again, a change of it is. A relay's
     /// word that it no longer holds the projection (its stream's
-    /// `projection`, DESIGN §3.6) sets it again.
+    /// `projection`, DESIGN §3.6) sets it again, and a filter it still
+    /// holds at an address not projected is cleared.
     pub fn project(&mut self, filter: Option<&Filter>) {
         let usable = self.transport.sets_filters()
             && matches!(self.phase, Phase::Live | Phase::Syncing)
@@ -1114,43 +1115,89 @@ impl RemoteNet {
     }
 
     /// A relay's word, as a stream opened with this connection's client id
-    /// begins, on a filter of this client's (`projection`, DESIGN §3.6).
-    /// When the net this connection projects has no filter there, or
-    /// another, the relay has lost it (it restarted, or let the filter
-    /// lapse while the stream was closed): it is set again at once, and the
-    /// net's state read again through it, superseding the read the
-    /// stream's reopen asked for. A word about another net says nothing of
-    /// this one, and with no projection standing there is nothing to set.
-    fn on_projection(&mut self, nested_id: Option<&str>, filter: Option<&Value>) {
-        let Some(ConnectionFilter {
-            scope,
-            nested_id: ours,
-            filter: wanted,
-        }) = self.projection.clone()
-        else {
-            return;
-        };
-        let Some(net) = self.followed(scope).filter(|net| net.projected) else {
-            return;
-        };
-        let json = net.mirror.filter_json(&wanted);
-        let stands = match (nested_id, filter) {
-            (named, Some(held)) if named == ours.as_deref() => *held == json,
-            // None held on the net at all.
-            (None, None) => false,
-            _ => return,
-        };
-        if stands {
-            return;
+    /// begins, on every filter it holds for this client on the net
+    /// (`projection`, DESIGN §3.6). A filter at an address this connection
+    /// does not project is stale (a restart or a lapse while the stream was
+    /// closed left it there, or a clear never arrived) and is cleared at
+    /// once ([`clear_held`](RemoteNet::clear_held)), whether or not the
+    /// connection projects anything. Then, when the address it projects has
+    /// no filter, or another, the relay has lost the projection: it is set
+    /// again, and the net's state read again through it, superseding the
+    /// read the stream's reopen asked for. The clears go first, so that
+    /// every read after them, which waits for them, sees the right filters.
+    fn on_projection(&mut self, held: &[HeldFilter]) {
+        // The projection standing on this connection, if any: its net, its
+        // address and its filter as sent. One refused is not standing.
+        let ours = self.projection.clone().and_then(|projection| {
+            let net = self
+                .followed(projection.scope)
+                .filter(|net| net.projected)?;
+            let json = net.mirror.filter_json(&projection.filter);
+            Some((projection.scope, projection.nested_id, json))
+        });
+        let address = ours.as_ref().map(|(_, nested_id, _)| nested_id.as_deref());
+        let mut stale: Vec<Option<&str>> = Vec::new();
+        for entry in held {
+            let at = entry.nested_id.as_deref();
+            if Some(at) != address && !stale.contains(&at) {
+                stale.push(at);
+            }
         }
-        info!("the relay no longer holds the projection: setting it again");
-        self.log_line("projection set again: the relay no longer held it".to_string());
-        let params = self.addressed(scope, json!({ "filter": json }));
-        let sent = self.send_quietly("set_filter", params, Pending::SetFilter(scope, true));
-        if let Some(net) = self.followed_mut(scope) {
-            net.filter_request = sent;
+        let reread: Vec<Scope> = stale
+            .into_iter()
+            .flat_map(|at| self.clear_held(at))
+            .collect();
+        if let Some((scope, nested_id, json)) = ours
+            && !held
+                .iter()
+                .any(|entry| entry.nested_id == nested_id && entry.filter == json)
+        {
+            info!("the relay no longer holds the projection: setting it again");
+            self.log_line("projection set again: the relay no longer held it".to_string());
+            let params = self.addressed(scope, json!({ "filter": json }));
+            let sent = self.send_quietly("set_filter", params, Pending::SetFilter(scope, true));
+            if let Some(net) = self.followed_mut(scope) {
+                net.filter_request = sent;
+            }
+            self.resync(scope);
         }
-        self.resync(scope);
+        for scope in reread {
+            if scope != Scope::Outer || matches!(self.phase, Phase::Live | Phase::Syncing) {
+                self.resync(scope);
+            }
+        }
+    }
+
+    /// Tells the relay to drop a filter it holds for this client at an
+    /// address this connection does not project: `set_filter {nested_id}`
+    /// for an inner net, `set_filter {}` for the loaded net, sent quietly,
+    /// as [`drop_filter`](RemoteNet::drop_filter) sends one. Returns the
+    /// nets this connection follows at that address, to be read again
+    /// whole once every filter is sent: the stream's reopen asked for their
+    /// state before the relay's word came, and so perhaps through the
+    /// filter. A net not followed is not read.
+    fn clear_held(&mut self, nested_id: Option<&str>) -> Vec<Scope> {
+        let (params, named, scopes) = match nested_id {
+            None => (json!({}), "the loaded net".to_string(), vec![Scope::Outer]),
+            Some(id) => (
+                json!({ "nested_id": id }),
+                format!("inner net {id}"),
+                self.inner
+                    .iter()
+                    .filter(|(_, view)| view.address.nested_id == id)
+                    .map(|(&view, _)| Scope::Inner(view))
+                    .collect(),
+            ),
+        };
+        info!("the relay holds a filter on {named} this connection does not project: clearing it");
+        self.log_line(format!(
+            "projection cleared: the relay still held one on {named}"
+        ));
+        // Filed under a net followed there, or the loaded net: the answer
+        // to a clear is only logged.
+        let scope = scopes.first().copied().unwrap_or(Scope::Outer);
+        self.send_quietly("set_filter", params, Pending::SetFilter(scope, false));
+        scopes
     }
 
     /// Sends one request and returns its id.
@@ -1956,9 +2003,7 @@ impl RemoteNet {
                 event,
                 ..
             } => self.on_nested(path, &nested_id, *event),
-            Notification::Projection { nested_id, filter } => {
-                self.on_projection(nested_id.as_deref(), filter.as_ref());
-            }
+            Notification::Projection { filters } => self.on_projection(&filters),
             state => self.on_outer_state_notification(state),
         }
         if let Some(running) = running {

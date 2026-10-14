@@ -355,8 +355,9 @@ parameter (`{key, param}`, which only the net process can evaluate): it
 refuses one, and the status line says `projection refused:` and why, the
 filter staying the view's own. If the server forgets a filter (it
 restarted, or the stream was closed for an hour), its event stream says so
-when it reopens, and the viewer sets it again. DESIGN.md §3.4 to §3.6 have
-the routes and the rules.
+when it reopens, and the viewer sets it again; a filter it still holds that
+the viewer does not project is cleared. DESIGN.md §3.4 to §3.6 have the
+routes and the rules.
 
 ## Layout
 

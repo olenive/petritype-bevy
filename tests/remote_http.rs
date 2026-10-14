@@ -1381,6 +1381,21 @@ impl InnerRelay {
             .get(&Some(nested_id.to_string()))
             .cloned()
     }
+
+    /// Every filter held, by address.
+    fn all(&self) -> HashMap<Option<String>, Value> {
+        self.filters.lock().expect("not poisoned").clone()
+    }
+
+    /// The relay holds these filters and no others, as after a restart
+    /// that lost some and a clear that never reached it.
+    fn hold_only(&self, held: &[(Option<&str>, Value)]) {
+        let mut filters = self.filters.lock().expect("not poisoned");
+        filters.clear();
+        for (address, filter) in held {
+            filters.insert(address.map(str::to_string), filter.clone());
+        }
+    }
 }
 
 /// The cabin with keys: `Door` holding an adult (1) and a child (2), each
@@ -1460,6 +1475,96 @@ fn a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it()
     assert_eq!(net.tokens(DOOR), [token(1), token(2)]);
     assert_eq!(net.projected_matching(DOOR), None);
     assert_eq!(rig.cp.count("POST", &route), 2);
+}
+
+#[test]
+fn a_lost_inner_filter_beside_a_stale_outer_one_is_set_again_and_the_outer_one_cleared() {
+    let mut rig = Rig::live(city(2));
+    let relay = InnerRelay::serve(&rig.cp);
+    let route = net_path("/filter");
+    assert!(remote_mut(&mut rig.app).descend(DEPOT, token(1)));
+    rig.wait("the cabin on the canvas", |app| {
+        remote(app).net_name() == Some("cabin")
+    });
+    {
+        let mut filter = token_filter(&mut rig.app);
+        filter.toggle("fare", "child".into());
+        filter.projected = true;
+    }
+    let children = json!({"clauses": [{"key": "fare", "values": ["child"]}]});
+    rig.wait("the cabin projected", |app| {
+        remote(app).is_projected() && tokens_of(app, DOOR) == [token(2)]
+    });
+    assert_eq!(relay.held(CABIN), Some(children.clone()));
+
+    // While the stream is closed the relay loses the cabin's filter, and
+    // holds one on the city that this connection does not project (a
+    // clear that never reached it). The reopened stream says so, in one
+    // line for the net.
+    let stale = json!({"clauses": [{"key": "line", "values": ["9"]}]});
+    relay.hold_only(&[(None, stale.clone())]);
+    rig.stream.close();
+    rig.stream = rig.cp.wait_stream(1);
+    let reopened = rig.cp.wait_request("the reconnect", |r| {
+        r.path() == events_path() && r.param("after") == Some(START_SEQ.to_string())
+    });
+    rig.stream
+        .send_unnumbered(&projection_event(NET, &[(None, stale)]));
+
+    // The cabin's filter set again by its nested id, the city's cleared,
+    // in either order.
+    let again = json!({"filter": children, "nested_id": CABIN});
+    let set = rig.wait_request("the cabin's filter set again", |r| {
+        r.is("POST", &route) && r.at > reopened.at && r.json() == again
+    });
+    let cleared = rig.wait_request("the city's filter cleared", |r| {
+        r.is("POST", &route) && r.at > reopened.at && r.json() == json!({})
+    });
+    assert_eq!(set.param("client"), Some(rig.client.clone()));
+    assert_eq!(cleared.param("client"), Some(rig.client.clone()));
+
+    // The cabin read again through the filter set again, and taken.
+    let set = rig.cp.wait_request("the cabin's filter answered", |r| {
+        r.is("POST", &route) && r.at > reopened.at && r.json() == again && r.answered
+    });
+    let read = rig
+        .lines
+        .sent
+        .lock()
+        .expect("not poisoned")
+        .iter()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+        .find(|request| request["method"] == "get_state" && request["params"]["nested_id"] == CABIN)
+        .and_then(|request| request["id"].as_str().map(str::to_string))
+        .expect("the cabin read again");
+    let lines = rig.lines.clone();
+    let only_the_cabins = HashMap::from([(Some(CABIN.to_string()), children.clone())]);
+    rig.wait("the cabin projected again, the city's filter gone", |app| {
+        lines.answer_at(&read).is_some()
+            && relay.all() == only_the_cabins
+            && remote(app).is_projected()
+            && tokens_of(app, DOOR) == [token(2)]
+    });
+    let cabin_read = rig.cabin_reads().pop().expect("the cabin's read");
+    assert!(cabin_read.at >= set.answered_at.expect("answered"));
+    assert_eq!(cabin_read.param("client"), Some(rig.client.clone()));
+    let net = remote(&rig.app).inner_net_view(remote(&rig.app).shown_inner().expect("shown"));
+    assert_eq!(
+        net.expect("the cabin is in").projected_matching(DOOR),
+        Some(1)
+    );
+    assert!(logged(
+        &rig.app,
+        "projection set again: the relay no longer held it"
+    ));
+    assert!(logged(
+        &rig.app,
+        "projection cleared: the relay still held one on the loaded net"
+    ));
+    idle(&mut rig.app, 10);
+    assert_eq!(rig.cp.count("POST", &route), 3);
+    assert_eq!(relay.all(), only_the_cabins);
 }
 
 // ----- the projection ---------------------------------------------------------------------
@@ -1574,6 +1679,12 @@ impl Relay {
     /// The relay loses the filter, as when the control plane restarts.
     fn forget(&self) {
         *self.filter.lock().expect("not poisoned") = None;
+    }
+
+    /// The relay holds `filter` for the client, as when a clear never
+    /// reached it.
+    fn hold(&self, filter: Value) {
+        *self.filter.lock().expect("not poisoned") = Some(filter);
     }
 }
 
@@ -1778,9 +1889,9 @@ fn a_stream_that_says_the_filter_stands_is_believed_and_one_that_lost_it_gets_it
     });
     assert_eq!(reopened.param("client"), Some(rig.client.clone()));
     rig.stream
-        .send_unnumbered(&projection_event(OTHER_NET, None, Value::Null));
+        .send_unnumbered(&projection_event(OTHER_NET, &[]));
     rig.stream
-        .send_unnumbered(&projection_event(NET, None, mammals()));
+        .send_unnumbered(&projection_event(NET, &[(None, mammals())]));
     rig.wait("the refetch after the reopen", |app| {
         sync(app) == 3 && phase(app) == Phase::Live
     });
@@ -1794,8 +1905,7 @@ fn a_stream_that_says_the_filter_stands_is_believed_and_one_that_lost_it_gets_it
     relay.forget();
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(2);
-    rig.stream
-        .send_unnumbered(&projection_event(NET, None, Value::Null));
+    rig.stream.send_unnumbered(&projection_event(NET, &[]));
     let again = rig.wait_request("the filter set again", |r| {
         r.is("POST", &net_path("/filter")) && r.at > reopened.at
     });
@@ -1836,6 +1946,54 @@ fn a_stream_that_says_the_filter_stands_is_believed_and_one_that_lost_it_gets_it
             Some(START_SEQ.to_string())
         ]
     );
+}
+
+#[test]
+fn a_filter_the_relay_holds_for_a_connection_that_projects_nothing_is_cleared() {
+    let mut rig = Rig::live(zoo(0, None));
+    let relay = Relay::serve(&rig.cp, 0, Duration::ZERO);
+    let route = net_path("/filter");
+    rig.wait("every token", |app| token_entities(app).len() == 3);
+    assert!(!remote(&rig.app).is_projected());
+
+    // The relay holds a filter on the zoo for this client, which projects
+    // nothing (a clear that never reached it); the stream drops, and its
+    // reopen says so. Another net's filters are not this connection's.
+    relay.hold(mammals());
+    rig.stream.close();
+    rig.stream = rig.cp.wait_stream(1);
+    rig.stream
+        .send_unnumbered(&projection_event(OTHER_NET, &[(None, mammals())]));
+    rig.stream
+        .send_unnumbered(&projection_event(NET, &[(None, mammals())]));
+    let cleared = rig.wait_request("the clear", |r| r.is("POST", &route));
+    assert_eq!(cleared.json(), json!({}));
+    assert_eq!(cleared.param("client"), Some(rig.client.clone()));
+
+    // The zoo read again after it, whole.
+    rig.wait("every token read back", |app| {
+        relay.classes().is_none()
+            && phase(app) == Phase::Live
+            && token_entities(app).len() == 3
+            && counted(app, FOREST) == (2, None)
+    });
+    let cleared = rig.cp.wait_answered("POST", &route, 1);
+    let last_read = rig
+        .cp
+        .requests()
+        .into_iter()
+        .rfind(|r| r.is("GET", &net_path("/execution/state")))
+        .expect("a read");
+    assert!(last_read.at >= cleared.answered_at.expect("answered"));
+    assert!(logged(
+        &rig.app,
+        "projection cleared: the relay still held one on the loaded net"
+    ));
+    idle(&mut rig.app, 10);
+    assert_eq!(rig.cp.count("POST", &route), 1);
+    assert!(!remote(&rig.app).is_projected());
+    assert_eq!(counted(&mut rig.app, WETLAND), (1, None));
+    assert_mirror_exact(&mut rig.app);
 }
 
 // ----- a real server -----------------------------------------------------------------------
