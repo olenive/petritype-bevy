@@ -218,6 +218,23 @@ fn mammals() -> Vec<(PlaceId, String)> {
     ]
 }
 
+/// The core example's own mammals, for the tests that run that net in
+/// process: twenty species since its second edition, eight of them mammals,
+/// in place order. The scripted seed above is a nine-token sketch of the
+/// first edition and keeps [`mammals`].
+fn core_mammals() -> Vec<(PlaceId, String)> {
+    vec![
+        (FOREST, "Deer".into()),
+        (FOREST, "Fox".into()),
+        (WETLAND, "Otter".into()),
+        (SAVANNA, "Lion".into()),
+        (SAVANNA, "Zebra".into()),
+        (TUNDRA, "Arctic Hare".into()),
+        (TUNDRA, "Fox".into()),
+        (TUNDRA, "Lemming".into()),
+    ]
+}
+
 // ----- keys on the wire ----------------------------------------------------------
 
 #[test]
@@ -757,12 +774,12 @@ fn the_rust_runners_wildlife_through_the_mammal_tab() {
         filter.select_tab(Some("Mammal".into()));
     }
     update(&mut app);
-    assert_eq!(drawn(&mut app), mammals());
+    assert_eq!(drawn(&mut app), core_mammals());
     assert_eq!(
         counts(&mut app, &ALL),
-        [(1, 2), (0, 2), (1, 2), (0, 1), (2, 2), (0, 0)]
+        [(2, 4), (1, 4), (2, 4), (0, 4), (3, 4), (0, 0)]
     );
-    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
 
     app.world_mut()
         .resource_mut::<RemoteNet>()
@@ -775,12 +792,12 @@ fn the_rust_runners_wildlife_through_the_mammal_tab() {
         1,
         "the robin is migrating"
     );
-    assert_eq!(drawn(&mut app), mammals(), "the filter stands");
+    assert_eq!(drawn(&mut app), core_mammals(), "the filter stands");
     assert_eq!(
         counts(&mut app, &ALL),
-        [(1, 1), (0, 2), (1, 2), (0, 1), (2, 2), (0, 1)]
+        [(2, 3), (1, 4), (2, 4), (0, 4), (3, 4), (0, 1)]
     );
-    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
     assert_eq!(
         *app.world().resource::<TokenFilter>(),
         TokenFilter {
@@ -808,7 +825,7 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
     app.update();
     assert_eq!(
         read(&mut app, |view| view.distinct("class")),
-        ["Bird", "Mammal", "Reptile", "Fish"].map(KeyValue::from)
+        ["Bird", "Mammal", "Fish", "Reptile"].map(KeyValue::from)
     );
     assert_eq!(read(&mut app, |view| view.places())[4].key_names.len(), 3);
     {
@@ -817,10 +834,10 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
         filter.select_tab(Some("Mammal".into()));
     }
     app.update();
-    assert_eq!(drawn(&mut app), mammals());
+    assert_eq!(drawn(&mut app), core_mammals());
     assert_eq!(
         counts(&mut app, &ALL),
-        [(1, 2), (0, 2), (1, 2), (0, 1), (2, 2), (0, 0)]
+        [(2, 4), (1, 4), (2, 4), (0, 4), (3, 4), (0, 0)]
     );
 
     app.world_mut()
@@ -833,8 +850,8 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
         app.update();
     }
     assert_eq!(read(&mut app, |view| view.count(MIGRATING)), 1);
-    assert_eq!(drawn(&mut app), mammals());
-    assert_eq!(app.world().resource::<HiddenTokens>().total(), 5);
+    assert_eq!(drawn(&mut app), core_mammals());
+    assert_eq!(app.world().resource::<HiddenTokens>().total(), 12);
     // The hidden robin takes no slot: the fox has Forest's first.
     let fox_at = {
         let mut query = app
@@ -1106,13 +1123,13 @@ fn the_rust_runner_projects_wildlife_through_the_mammal_tab() {
         update(&mut app);
     }
     assert!(remote(&app).is_projected());
-    assert_eq!(marking(&mut app).len(), 4, "only the mammals are told of");
-    assert_eq!(drawn(&mut app), mammals());
+    assert_eq!(marking(&mut app).len(), 8, "only the mammals are told of");
+    assert_eq!(drawn(&mut app), core_mammals());
     assert_eq!(
         counts(&mut app, &ALL),
-        [(1, 2), (0, 2), (1, 2), (0, 1), (2, 2), (0, 0)]
+        [(2, 4), (1, 4), (2, 4), (0, 4), (3, 4), (0, 0)]
     );
-    assert_eq!(hidden(&app).total(), 5);
+    assert_eq!(hidden(&app).total(), 12);
 
     app.world_mut()
         .resource_mut::<RemoteNet>()
@@ -1125,17 +1142,21 @@ fn the_rust_runner_projects_wildlife_through_the_mammal_tab() {
     }
     assert_eq!(
         counts(&mut app, &ALL),
-        [(1, 1), (0, 2), (1, 2), (0, 1), (2, 2), (0, 1)],
+        [(2, 3), (1, 4), (2, 4), (0, 4), (3, 4), (0, 1)],
         "the hidden robin migrated, and the counts say so"
     );
-    assert_eq!(hidden(&app).total(), 5);
-    assert_eq!(marking(&mut app).len(), 4);
+    assert_eq!(hidden(&app).total(), 12);
+    assert_eq!(marking(&mut app).len(), 8);
 
     filter(&mut app).projected = false;
     for _ in 0..3 {
         update(&mut app);
     }
     assert!(!remote(&app).is_projected());
-    assert_eq!(marking(&mut app).len(), 9, "the hidden tokens are back");
-    assert_eq!(drawn(&mut app), mammals(), "the view filters them again");
+    assert_eq!(marking(&mut app).len(), 20, "the hidden tokens are back");
+    assert_eq!(
+        drawn(&mut app),
+        core_mammals(),
+        "the view filters them again"
+    );
 }
