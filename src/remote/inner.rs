@@ -45,8 +45,12 @@ use super::wire::{self, Notification};
 use super::{Address, Followed, Mirror, Pending, Phase, RemoteNet, Scope};
 use crate::reader::NetView;
 
-/// Why a transport that cannot name an inner net refuses every inner view.
-pub(crate) const NEEDS_A_DIRECT_RUNNER: &str = "descend needs a direct runner";
+/// Why a transport that cannot name an inner net
+/// ([`Transport::addresses_inner_nets`](super::Transport::addresses_inner_nets))
+/// refuses every inner view. Every transport of this crate can since slice
+/// 12; the capability stays for one that cannot.
+pub(crate) const CANNOT_NAME_INNER_NETS: &str =
+    "descend needs a connection that can name an inner net";
 /// Why the canvas does not descend while the level it asked for is not in.
 pub(crate) const WAITING: &str = "descend waits for the inner net";
 /// What a view whose net went says.
@@ -204,7 +208,7 @@ impl RemoteNet {
         net: usize,
     ) -> Option<String> {
         if !self.transport.addresses_inner_nets() {
-            return Some(NEEDS_A_DIRECT_RUNNER.to_string());
+            return Some(CANNOT_NAME_INNER_NETS.to_string());
         }
         let scope = within.map_or(Scope::Outer, Scope::Inner);
         if self.phase != Phase::Live {
@@ -254,9 +258,9 @@ impl RemoteNet {
     /// # Errors
     ///
     /// Why not, as [`inner_blocker`](RemoteNet::inner_blocker) says: a
-    /// transport that cannot name an inner net (`descend needs a direct
-    /// runner`), a connection not live, a token that holds no nets or whose
-    /// nets are not known yet.
+    /// transport that cannot name an inner net (`descend needs a connection
+    /// that can name an inner net`), a connection not live, a token that
+    /// holds no nets or whose nets are not known yet.
     pub fn open_inner(&mut self, place: PlaceId, token: TokenId) -> Result<InnerViewId, String> {
         self.open_inner_net(None, place, token, 0)
     }
@@ -337,7 +341,9 @@ impl RemoteNet {
     /// Releases one hold of an inner view. The view closes with the last,
     /// releasing its parent's in turn, and answers asked of it are
     /// discarded when they come. A view whose net is gone is forgotten with
-    /// its last hold.
+    /// its last hold. A view closing while the connection projects its net
+    /// (the canvas ascended from it) takes the projection with it: the far
+    /// end is told to drop the filter, by the net's nested id (DESIGN §3.6).
     pub fn close_inner(&mut self, id: InnerViewId) {
         if let Some(view) = self.inner.get_mut(&id) {
             view.holds = view.holds.saturating_sub(1);
@@ -346,6 +352,12 @@ impl RemoteNet {
                 let parent = view.parent;
                 self.inner.remove(&id);
                 self.revision += 1;
+                if let Some(projection) = self
+                    .projection
+                    .take_if(|projection| projection.scope == Scope::Inner(id))
+                {
+                    self.drop_filter(&projection);
+                }
                 if let Some(parent) = parent {
                     self.close_inner(parent);
                 }
@@ -489,10 +501,11 @@ impl RemoteNet {
             }
             self.notice = Some(reason.clone());
         }
+        // Its net is gone, and the far end's filter with it.
         if self
             .projection
             .as_ref()
-            .is_some_and(|(scope, _)| *scope == Scope::Inner(id))
+            .is_some_and(|projection| projection.scope == Scope::Inner(id))
         {
             self.projection = None;
         }
@@ -642,7 +655,8 @@ impl RemoteNet {
             | Notification::ExecutionStopped { .. }
             | Notification::Heartbeat { .. }
             | Notification::LoadProgress { .. }
-            | Notification::StreamGap { .. } => {}
+            | Notification::StreamGap { .. }
+            | Notification::Projection { .. } => {}
             state => {
                 if let Notification::Launched { transition, .. }
                 | Notification::Fired { transition, .. } = &state

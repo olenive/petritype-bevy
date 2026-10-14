@@ -51,7 +51,7 @@ under the Python or the Rust runner ([Try it](#try-it)).
 | **Inspector** button, or `I` | Show or hide the inspector panel. |
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
 | **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides (`, projected` while the net is projected through it). One click clears it. |
-| **Project** button, in the filter bar | Remote nets on a pipe only: project the net shown through the token filter on the connection, so that the process stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over HTTP, or while no filter is set ([below](#keys-and-the-token-filter)). |
+| **Project** button, in the filter bar | Remote nets only, on a pipe or on petritype-server: project the net shown through the token filter on the connection, so that the far end stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over a connection that takes no `set_filter`, or while no filter is set ([below](#keys-and-the-token-filter)). |
 | Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. In the side panel, select within the inner net it shows. |
 | Double-click | On a token that holds nets: descend into its first net, as `Enter` does. |
 | `Escape` | Clear the selection. |
@@ -245,11 +245,11 @@ and opening its doors), the status line of whatever shows it names that
 firing for a moment (`outer: Board Depot`) and the inner places it touched
 flash. If the token is consumed, removed or the net is reset, whatever
 showed its inner net says the inner net is gone, and the nets below it go
-with it: the canvas goes back up, the panel says so, a window closes. Over
-HTTP none of this is offered yet: petritype-server does not relay the inner
-net's address (the badge is shown all the same). `RemoteNet::descend`,
-`descend_net`, `ascend`, `open_inner`, `open_inner_net`, `close_inner` and
-`peek` do the same from code; DESIGN.md §3.5 has the rules.
+with it: the canvas goes back up, the panel says so, a window closes. All
+of it works over HTTP as over a pipe ([below](#a-net-on-petritype-server)).
+`RemoteNet::descend`, `descend_net`, `ascend`, `open_inner`,
+`open_inner_net`, `close_inner` and `peek` do the same from code; DESIGN.md
+§3.5 has the rules.
 
 A token whose runtime gives it a colour (`color`, `#rrggbb`, protocol
 §5.3; Python's `.color`) is drawn in it, ringed in the theme's token colour
@@ -339,8 +339,24 @@ server relays it. In code:
 reopened, and the state fetched again since what was missed is unknown; a
 refused token, a net that is not on a worker, or a refused event stream
 closes the connection and the status line says why. A place holding more
-tokens than the state lists is not paged yet: the server does not relay
-that request.
+tokens than the state lists is paged through the server as through a pipe.
+
+Tokens that hold nets work over HTTP as over a pipe: descend, the side
+panel, a window and the peek, at any depth. The server relays an inner
+net's address, and the viewer names each inner net by its nested id on the
+server's routes, so a view stays attached as its token moves. So does the
+token filter's **Project**: the server keeps a filter for each viewer, not
+the net process, which every viewer shares, and applies it to that
+viewer's reads and event stream. The transport mints an id for the
+connection, a UUID, and sends it with every request the server projects;
+a `read` token is enough, since a filter changes only what this viewer is
+shown. The server cannot apply a filter with a clause that reads a net
+parameter (`{key, param}`, which only the net process can evaluate): it
+refuses one, and the status line says `projection refused:` and why, the
+filter staying the view's own. If the server forgets a filter (it
+restarted, or the stream was closed for an hour), its event stream says so
+when it reopens, and the viewer sets it again. DESIGN.md §3.4 to §3.6 have
+the routes and the rules.
 
 ## Layout
 
@@ -500,16 +516,19 @@ process is asked for each key's values over the whole net (`distinct`).
 with its data. A keyed edge, which takes the oldest token its filter
 accepts, is drawn dashed, and the inspector shows its filter.
 
-For a remote net on a pipe, **Project** in the filter bar (or
-`TokenFilter::projected`) has the process apply the filter itself
-(`set_filter`, protocol §13.4): it stops telling of the hidden tokens, which
-then have no entities at all, and the view is read afresh. Each place's
-count stays the truth: the process says how many match, the inspector reads
-`count: 1 of 2 match, projected`, and when a token crosses the filter, or a
-firing moves tokens the projection hides, the viewer reads the counts again
-(`get_state {token_limit: 0}`). Off, the hidden tokens are read back.
-Project is dim, and its tooltip says why, for a net in process, over HTTP
-(the server has no route for it), or while no filter is set.
+For a remote net, on a pipe or on petritype-server, **Project** in the
+filter bar (or `TokenFilter::projected`) has the far end apply the filter
+itself (`set_filter`, protocol §13.4; the server keeps it for this viewer
+alone): it stops telling of the hidden tokens, which then have no entities
+at all, and the view is read afresh. Each place's count stays the truth:
+the far end says how many match, the inspector reads `count: 1 of 2 match,
+projected`, and when a token crosses the filter, or a firing moves tokens
+the projection hides, the viewer reads the counts again (`get_state
+{token_limit: 0}`). Off, the hidden tokens are read back. Project is dim,
+and its tooltip says why, for a net in process, over a connection that
+takes no `set_filter`, or while no filter is set. A filter refused by the
+far end (over HTTP, one with a `{key, param}` clause) is said on the status
+line, and the filter stays the view's own.
 
 ```
 cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
@@ -570,7 +589,8 @@ derives its module from the same variable, swapping the value after
 not there says what to set and passes, as do the token filter's and the
 projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the drain and survey edges', on `shop`, under one built before slice 22. `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
-on a local socket, and against a real server when `PETRITYPE_SERVER_URL`,
+on a local socket (inner views and the projection through the relay
+among it), and against a real server when `PETRITYPE_SERVER_URL`,
 `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.
 
 ## Not here yet

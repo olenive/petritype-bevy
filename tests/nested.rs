@@ -20,7 +20,8 @@ mod common;
 use common::*;
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
-    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, Transport, Tween,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, TokenFilter, Transport,
+    Tween,
 };
 
 const DEPOT: PlaceId = PlaceId::new(0);
@@ -730,6 +731,99 @@ impl Transport for NoInnerNets {
     }
 }
 
+/// The cabin with keys: `Door` holding an adult (1) and a child (2), each
+/// keyed by its `fare`. Through a filter of `fares`, as a process projects
+/// a read, `Door` lists only the matching ones and says how many match.
+fn keyed_cabin(fares: Option<&[&str]>) -> Value {
+    let mut state = cabin(2);
+    for place in state["topology"]["places"].as_array_mut().expect("places") {
+        place["key_names"] = json!(["fare"]);
+    }
+    let tokens = [
+        json!({"id": "1", "label": "\"P1\"", "keys": {"fare": "adult"}}),
+        json!({"id": "2", "label": "\"P2\"", "keys": {"fare": "child"}}),
+    ];
+    state["marking"]["places"]["Door"] = match fares {
+        None => json!({"count": 2, "tokens": tokens}),
+        Some(fares) => {
+            let kept: Vec<&Value> = tokens
+                .iter()
+                .filter(|token| fares.iter().any(|fare| token["keys"]["fare"] == *fare))
+                .collect();
+            json!({"count": 2, "matching": kept.len(), "tokens": kept})
+        }
+    };
+    state
+}
+
+#[test]
+fn a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it() {
+    let (mut app, handle) = live_city(2, 0);
+    take_requests(&handle);
+    assert!(remote_mut(&mut app).descend(DEPOT, token(BUS)));
+    let (id, _) = one_request(&handle, "get_state");
+    respond(&handle, &id, keyed_cabin(None));
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("cabin"));
+
+    // The cabin projected through its children, by its nested id.
+    {
+        let mut filter = app.world_mut().resource_mut::<TokenFilter>();
+        filter.toggle("fare", "child".into());
+        filter.projected = true;
+    }
+    update(&mut app);
+    let requests = take_requests(&handle);
+    let sent: Vec<(&str, &Value)> = requests
+        .iter()
+        .map(|(_, method, params)| (method.as_str(), params))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (
+                "set_filter",
+                &json!({"filter": {"clauses": [{"key": "fare", "values": ["child"]}]},
+                        "nested_id": CABIN})
+            ),
+            ("get_state", &json!({"nested_id": CABIN})),
+        ]
+    );
+    respond(&handle, &requests[1].0, keyed_cabin(Some(&["child"])));
+    update(&mut app);
+    assert!(remote(&app).is_projected());
+    assert_eq!(read(&mut app, |view| view.tokens(DOOR)), [token(2)]);
+
+    // Up, and the switch off: the cabin's view closes, and the process is
+    // told to drop the cabin's filter by its nested id. Nothing follows
+    // the cabin, so nothing is read back.
+    assert!(remote_mut(&mut app).ascend());
+    app.world_mut().resource_mut::<TokenFilter>().projected = false;
+    update(&mut app);
+    let requests = take_requests(&handle);
+    let sent: Vec<(&str, &Value)> = requests
+        .iter()
+        .map(|(_, method, params)| (method.as_str(), params))
+        .collect();
+    assert_eq!(sent, [("set_filter", &json!({"nested_id": CABIN}))]);
+    respond(&handle, &requests[0].0, json!({"marking_version": INNER}));
+    update(&mut app);
+    assert!(!remote(&app).is_projected());
+
+    // A later view of the cabin, unprojected, reads it whole.
+    let view = remote_mut(&mut app)
+        .open_inner(DEPOT, token(BUS))
+        .expect("a view of the cabin");
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": CABIN}));
+    respond(&handle, &id, keyed_cabin(None));
+    update(&mut app);
+    let net = remote(&app).inner_net_view(view).expect("the cabin is in");
+    assert_eq!(net.tokens(DOOR), [token(1), token(2)]);
+    assert_eq!(net.projected_matching(DOOR), None);
+    assert!(take_requests(&handle).is_empty());
+}
+
 #[test]
 fn descend_over_a_transport_that_cannot_name_an_inner_net_is_refused() {
     let (transport, handle) = ScriptedTransport::new();
@@ -748,7 +842,10 @@ fn descend_over_a_transport_that_cannot_name_an_inner_net_is_refused() {
     assert_eq!(badge(&mut app, token(BUS)), Some(3), "the badge is shown");
     take_requests(&handle);
     assert!(!remote_mut(&mut app).descend(DEPOT, token(BUS)));
-    assert_eq!(remote(&app).notice(), Some("descend needs a direct runner"));
+    assert_eq!(
+        remote(&app).notice(),
+        Some("descend needs a connection that can name an inner net")
+    );
     assert!(remote(&app).address().is_none());
     assert_eq!(phase(&app), Phase::Live);
     assert!(take_requests(&handle).is_empty(), "nothing is asked");
@@ -1674,7 +1771,7 @@ fn over_a_transport_that_cannot_name_an_inner_net_every_inner_view_is_refused() 
     // Opened by hand.
     assert_eq!(
         remote_mut(&mut app).open_inner(DEPOT, token(BUS)),
-        Err("descend needs a direct runner".to_string())
+        Err("descend needs a connection that can name an inner net".to_string())
     );
     // The side panel.
     app.world_mut().resource_mut::<SidePanel>().open = true;
@@ -1684,7 +1781,7 @@ fn over_a_transport_that_cannot_name_an_inner_net_every_inner_view_is_refused() 
     let notes = app.world().resource::<OuterNotes>();
     assert_eq!(
         panel(&app).status_line(Some(remote(&app)), notes),
-        "descend needs a direct runner"
+        "descend needs a connection that can name an inner net"
     );
     // A window.
     app.world_mut().write_message(OpenInnerWindow {
@@ -1693,7 +1790,10 @@ fn over_a_transport_that_cannot_name_an_inner_net_every_inner_view_is_refused() 
     });
     update(&mut app);
     assert!(app.world().resource::<InnerWindows>().is_empty());
-    assert_eq!(remote(&app).notice(), Some("descend needs a direct runner"));
+    assert_eq!(
+        remote(&app).notice(),
+        Some("descend needs a connection that can name an inner net")
+    );
     // A double-click.
     let mut query = app
         .world_mut()

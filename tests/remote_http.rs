@@ -6,9 +6,12 @@
 //! stepped by hand as in `tests/remote.rs`, while the transport's threads
 //! talk to the fake over real sockets; so every wait polls `update` with a
 //! short nap, for ten seconds at most. The states and notifications are the
-//! Python-shaped ones of `tests/common`, carried in the worker's envelope.
-//! After every update the token entities must be the mirror's tokens. The
-//! last test runs against a real server, and only when
+//! Python-shaped ones of `tests/common`, carried in the worker's envelope,
+//! but for the inner nets' (a Rust-shaped transit city whose bus holds a
+//! cabin, as in `tests/nested.rs`) and the projection's (a small keyed zoo,
+//! as in `tests/keys.rs`, through a filter the fake keeps per client as the
+//! relay does). After every update the token entities must be the mirror's
+//! tokens. The last test runs against a real server, and only when
 //! `PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.
 
 #![cfg(feature = "http")]
@@ -16,15 +19,18 @@
 mod common;
 mod control_plane;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use common::*;
 use control_plane::{
-    Answer, ControlPlane, EventStream, Recorded, gap_marker, net_event, worker_event,
+    Answer, ControlPlane, EventStream, Recorded, filter_route, gap_marker, nested_event, net_event,
+    projection_event, worker_event,
 };
+use petritype::Filter;
 use petritype_bevy::{
-    HttpTransport, InnerWindows, OpenInnerWindow, OuterNotes, ResetNet, RunMode, SidePanel,
-    StepPhase, Stepper, TokenFilter,
+    HttpTransport, InnerStatus, InnerWindows, OpenInnerWindow, OuterNotes, ResetNet, RunMode,
+    SidePanel, StepPhase, Stepper, TokenFilter,
 };
 
 const NET: &str = "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e";
@@ -263,6 +269,18 @@ fn gaps_logged(app: &App) -> Vec<String> {
         .collect()
 }
 
+/// A client id is a UUID's form, version 4.
+#[track_caller]
+fn assert_uuid(id: &str) {
+    let lengths: Vec<usize> = id.split('-').map(str::len).collect();
+    assert_eq!(lengths, [8, 4, 4, 4, 12], "{id}");
+    assert!(
+        id.chars().all(|c| c == '-' || c.is_ascii_hexdigit()),
+        "{id}"
+    );
+    assert_eq!(id.as_bytes()[14], b'4', "{id}");
+}
+
 /// A fake serving `state` and an app gone live on it, its event stream
 /// open and its cursor seeded at [`START_SEQ`] by the worker's marker.
 struct Rig {
@@ -270,6 +288,8 @@ struct Rig {
     app: App,
     lines: Lines,
     stream: EventStream,
+    /// The client id the transport minted, from its event stream.
+    client: String,
     /// The last sequence number sent.
     seq: u64,
     /// The last marking version sent.
@@ -287,6 +307,10 @@ impl Rig {
             phase(app) == Phase::Live
         });
         let stream = cp.wait_stream(0);
+        let client = cp
+            .wait_request("the event stream", |r| r.path() == events_path())
+            .param("client")
+            .expect("a client id");
         // The first connection asks to skip the replay, and the worker's
         // answer is a marker saying where its sequence is.
         stream.send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
@@ -295,6 +319,7 @@ impl Rig {
             app,
             lines,
             stream,
+            client,
             seq: START_SEQ,
             version,
         }
@@ -375,14 +400,22 @@ fn going_live_reads_the_net_row_opens_the_stream_and_fetches_the_state() {
     });
     assert_eq!(row.header("authorization"), Some(bearer().as_str()));
     let stream = cp.wait_request("the event stream", |r| r.path() == events_path());
+    // The stream carries the client id the transport minted, under which
+    // the server keeps this connection's filters.
+    let client = stream.param("client").expect("a client id");
+    assert_uuid(&client);
     assert_eq!(
         stream.target,
-        format!("{}?after={SKIP_REPLAY}", events_path())
+        format!("{}?after={SKIP_REPLAY}&client={client}", events_path())
     );
     assert_eq!(stream.header("authorization"), Some(bearer().as_str()));
     assert_eq!(stream.header("accept"), Some("text/event-stream"));
     let state = cp.wait_request("the state", |r| r.is("GET", &net_path("/execution/state")));
-    assert_eq!(state.target, net_path("/execution/state"), "no query");
+    assert_eq!(
+        state.target,
+        net_path(&format!("/execution/state?client={client}")),
+        "no token limit, the client id alone"
+    );
     assert_eq!(state.header("authorization"), Some(bearer().as_str()));
 
     // No describe, no load: three routes and nothing else.
@@ -837,9 +870,11 @@ fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
     // alone is a gap: what was missed is unknown.
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(1);
-    let reopened = rig.cp.wait_request("the reconnect", |r| {
-        r.target == format!("{}?after={}", events_path(), START_SEQ + 1)
-    });
+    let after = |n: u64| {
+        move |r: &Recorded| r.path() == events_path() && r.param("after") == Some(n.to_string())
+    };
+    let reopened = rig.cp.wait_request("the reconnect", after(START_SEQ + 1));
+    assert_eq!(reopened.param("client"), Some(rig.client.clone()));
     assert_eq!(reopened.header("authorization"), Some(bearer().as_str()));
     rig.wait("the refetch after the reopen", |app| {
         sync(app) == 2 && phase(app) == Phase::Live
@@ -864,9 +899,8 @@ fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
     );
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(2);
-    rig.cp.wait_request("the reconnect from the marker", |r| {
-        r.target == format!("{}?after=140", events_path())
-    });
+    rig.cp
+        .wait_request("the reconnect from the marker", after(140));
     rig.wait("the refetch after the outage", |app| {
         sync(app) == 4 && phase(app) == Phase::Live
     });
@@ -892,10 +926,14 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
     assert_eq!(page.method, "GET");
     assert_eq!(
         page.target,
-        net_path("/places/Receiving/tokens?offset=0&limit=200")
+        net_path(&format!(
+            "/places/Receiving/tokens?offset=0&limit=200&client={}",
+            rig.client
+        ))
     );
-    // The control plane does not relay this route yet: its plain 404 stops
-    // the paging and nothing else.
+    // A control plane that does not relay this route (one from before 6
+    // October 2026) answers a plain 404, which stops the paging and nothing
+    // else.
     let lines = rig.lines.clone();
     let id = lines.id_of("get_place_tokens");
     rig.wait("the 404", |_| lines.error_for(&id).is_some());
@@ -932,7 +970,10 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
     let fetch = rig.cp.wait_request("the token", |r| {
         r.method == "GET" && r.path().contains("/tokens/7")
     });
-    assert_eq!(fetch.target, net_path("/tokens/7%2F8%20x"));
+    assert_eq!(
+        fetch.target,
+        net_path(&format!("/tokens/7%2F8%20x?client={}", rig.client))
+    );
     let inject = rig
         .cp
         .wait_request("the injection", |r| r.is("POST", &net_path("/inject")));
@@ -986,105 +1027,823 @@ fn a_slow_step_does_not_hold_up_a_token_fetched_after_it() {
     assert!(fetched < step, "the token at {fetched}, the step at {step}");
 }
 
+// ----- inner nets ------------------------------------------------------------------------
+
+const DEPOT: PlaceId = PlaceId::new(0);
+const PLATFORM: PlaceId = PlaceId::new(1);
+const DOOR: PlaceId = PlaceId::new(0);
+const SEATS: PlaceId = PlaceId::new(1);
+/// The cabin's nested id, opaque on the wire.
+const CABIN: &str = "c-17";
+/// The cabin's path while its bus, token 1, is in `Depot`.
+const CABIN_PATH: &str = "transit/Depot/#1/cabin";
+/// The city's version when a test connects.
+const CITY: u64 = 10;
+/// The cabin's version in [`cabin`].
+const INNER: u64 = 4;
+
+/// A small transit city, Rust-shaped: `Depot` (nested) holding the bus,
+/// token 1, whose cabin holds `aboard` passengers; `Platform@Depot` with
+/// one waiting, token 2.
+fn city(aboard: usize) -> Value {
+    json!({
+        "protocol_version": 1, "runtime": "rust", "net": "transit", "generation": 1,
+        "marking_version": CITY, "running": false,
+        "topology": {
+            "places": [
+                {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true, "nested": true},
+                {"name": "Platform@Depot", "type_name": "alloc::string::String", "serializable": true},
+            ],
+            "transitions": [{"name": "Board Depot"}],
+            "edges": [
+                {"place": "Platform@Depot", "transition": "Board Depot", "direction": "in", "kind": "take"},
+                {"place": "Depot", "transition": "Board Depot", "direction": "in", "kind": "mutate"},
+            ],
+        },
+        "transitions": {"Board Depot": {"enabled": true, "fireable": true, "in_flight": false}},
+        "marking": {"places": {
+            "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1",
+                "nets": [{"name": "cabin", "nested_id": CABIN, "path": CABIN_PATH,
+                          "template": "Cabin", "count": aboard}]}]},
+            "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"P9\""}]},
+        }},
+        "progress": {"step_count": 3, "last_fired": "Board Depot", "fired_counts": {"Board Depot": 3}},
+    })
+}
+
+/// The cabin as `get_state {nested_id}` answers it at `version`: `Door`
+/// and `Seats` holding these tokens, its own ids.
+fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
+    let listed = |ids: &[u64]| -> Value {
+        let tokens: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
+            .collect();
+        json!({"count": ids.len(), "tokens": tokens})
+    };
+    json!({
+        "protocol_version": 1, "runtime": "rust", "net": "cabin", "generation": 1,
+        "marking_version": version, "running": false,
+        "path": CABIN_PATH, "nested_id": CABIN, "template": "Cabin",
+        "topology": {
+            "places": [
+                {"name": "Door", "type_name": "alloc::string::String", "serializable": true},
+                {"name": "Seats", "type_name": "alloc::string::String", "serializable": true},
+            ],
+            "transitions": [{"name": "Sit"}],
+            "edges": [
+                {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
+                {"place": "Seats", "transition": "Sit", "direction": "out"},
+            ],
+        },
+        "transitions": {"Sit": {"enabled": true, "fireable": !door.is_empty(), "in_flight": false}},
+        "marking": {"places": {"Door": listed(door), "Seats": listed(seats)}},
+        "progress": {"step_count": 0, "last_fired": null, "fired_counts": {}},
+    })
+}
+
+impl Rig {
+    /// A city whose cabin the fake answers by its nested id.
+    fn city() -> Rig {
+        let rig = Rig::live(city(2));
+        rig.serve_cabin(cabin(INNER, &[1, 2], &[]));
+        rig
+    }
+
+    /// The fake answers a read of the cabin with `state` from now on.
+    fn serve_cabin(&self, state: Value) {
+        self.cp.on_where(
+            "GET",
+            &net_path("/execution/state"),
+            &[("nested_id", CABIN)],
+            Answer::ok(state),
+        );
+    }
+
+    /// One of the cabin's events, in a `nested` wrapper at the city's
+    /// version.
+    fn nested(&mut self, method: &str, params: Value) {
+        self.seq += 1;
+        let event = nested_event(
+            self.seq,
+            NET,
+            (CABIN_PATH, CABIN),
+            (method, params),
+            self.version,
+        );
+        self.stream.send(self.seq, &event);
+    }
+
+    /// Every read of the cabin's state so far.
+    fn cabin_reads(&self) -> Vec<Recorded> {
+        self.cp
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.is("GET", &net_path("/execution/state"))
+                    && r.param("nested_id").as_deref() == Some(CABIN)
+            })
+            .collect()
+    }
+}
+
+fn badge(app: &mut App) -> Option<usize> {
+    app.world_mut()
+        .run_system_once(|net: NetReader| net.view().inner_count(DEPOT, token(1)))
+        .expect("the reader runs")
+}
+
+#[test]
+fn a_descent_reads_the_inner_net_by_its_nested_id_and_its_events_reach_the_view() {
+    // The transport says it can name an inner net without being started.
+    assert!(HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).addresses_inner_nets());
+    let mut rig = Rig::city();
+    assert_eq!(badge(&mut rig.app), Some(2));
+
+    assert!(remote_mut(&mut rig.app).descend(DEPOT, token(1)));
+    rig.wait("the cabin on the canvas", |app| {
+        remote(app).net_name() == Some("cabin")
+    });
+    let reads = rig.cabin_reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        reads[0].target,
+        net_path(&format!(
+            "/execution/state?nested_id={CABIN}&client={}",
+            rig.client
+        )),
+        "named by its nested id, never its path"
+    );
+    assert_eq!(phase(&rig.app), Phase::Live);
+    assert_eq!(remote(&rig.app).notice(), None);
+    assert_eq!(
+        remote(&rig.app).breadcrumb().as_deref(),
+        Some("transit > Depot/#1/cabin")
+    );
+    assert_eq!(tokens_of(&mut rig.app, DOOR), [token(1), token(2)]);
+    assert_eq!(version(&mut rig.app), INNER);
+
+    // A firing inside, over the stream: applied to the view at the cabin's
+    // own versions, while the city's own events still reach the city.
+    rig.nested(
+        "launched",
+        json!({"transition": "Sit", "consumed": [["Door", "1"]],
+               "marking_version": INNER + 1, "running": false}),
+    );
+    rig.nested(
+        "distributed",
+        json!({"transition": "Sit", "produced": [["Seats", "3", "\"P1\""]],
+               "duration_ms": 0.2, "marking_version": INNER + 2, "running": false}),
+    );
+    rig.event(
+        "added",
+        json!({"place": "Platform@Depot", "id": "4", "label": "\"P10\"",
+               "marking_version": CITY + 1, "running": false}),
+    );
+    rig.wait("the firing inside", |app| version(app) == INNER + 2);
+    assert_eq!(tokens_of(&mut rig.app, DOOR), [token(2)]);
+    assert_eq!(tokens_of(&mut rig.app, SEATS), [token(3)]);
+    assert_mirror_exact(&mut rig.app);
+    assert_eq!(rig.cabin_reads().len(), 1, "no gap, no read");
+    assert!(gaps_logged(&rig.app).is_empty());
+
+    // Back up: the city, kept live meanwhile, with nothing fetched.
+    let reads = rig.cp.requests().len();
+    assert!(remote_mut(&mut rig.app).ascend());
+    rig.wait("the city on the canvas", |app| {
+        remote(app).net_name() == Some("transit")
+    });
+    assert_eq!(version(&mut rig.app), CITY + 1);
+    assert_eq!(tokens_of(&mut rig.app, PLATFORM), [token(2), token(4)]);
+    assert_eq!(badge(&mut rig.app), Some(2), "one off, one on");
+    assert_eq!(rig.cp.requests().len(), reads);
+    rig.serve_cabin(cabin(INNER + 2, &[2], &[3]));
+
+    // The peek: the cabin's counts, from one read with no tokens.
+    remote_mut(&mut rig.app).peek(CABIN);
+    rig.wait("the peek", |app| remote(app).peek_answer(CABIN).is_some());
+    let peek = rig.cabin_reads().pop().expect("the peek's read");
+    assert_eq!(peek.param("token_limit").as_deref(), Some("0"));
+    let answer = remote(&rig.app).peek_answer(CABIN).expect("a peek").clone();
+    assert_eq!(answer.places, [("Door".into(), 1), ("Seats".into(), 1)]);
+
+    // The side panel and a window share one view of the cabin.
+    rig.app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(
+        &mut rig.app,
+        Selection::Token {
+            place: DEPOT,
+            token: token(1),
+        },
+    );
+    rig.wait("the panel's view", |app| {
+        let panel = app.world().resource::<SidePanel>();
+        panel
+            .view()
+            .is_some_and(|view| remote(app).inner_status(view) == Some(InnerStatus::Live))
+    });
+    let panel = rig.app.world().resource::<SidePanel>();
+    let view = panel.view().expect("a view");
+    let line = panel.status_line(
+        Some(remote(&rig.app)),
+        rig.app.world().resource::<OuterNotes>(),
+    );
+    assert!(line.starts_with("transit > Depot/#1/cabin"), "{line}");
+    rig.app.world_mut().write_message(OpenInnerWindow {
+        place: DEPOT,
+        token: token(1),
+    });
+    idle(&mut rig.app, 5);
+    let windows = rig.app.world().resource::<InnerWindows>();
+    assert_eq!(windows.len(), 1);
+    assert!(
+        windows.of_view(view).is_some(),
+        "the panel's view, held again"
+    );
+    assert_eq!(remote(&rig.app).inner_views(), [view]);
+    assert_mirror_exact(&mut rig.app);
+}
+
+#[test]
+fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event() {
+    let mut rig = Rig::city();
+    let view = remote_mut(&mut rig.app)
+        .open_inner(DEPOT, token(1))
+        .expect("a view of the cabin");
+    rig.wait("the cabin's state", |app| {
+        remote(app).inner_status(view) == Some(InnerStatus::Live)
+    });
+    rig.cp.on(
+        "POST",
+        &net_path("/inject"),
+        Answer::ok(
+            json!({"status": "injected", "id": "9", "marking_version": INNER + 1,
+                          "path": CABIN_PATH, "nested_id": CABIN}),
+        ),
+    );
+    let id = remote_mut(&mut rig.app)
+        .request(
+            "inject",
+            json!({"place": "Door", "token": "Zed", "nested_id": CABIN}),
+        )
+        .expect("sent");
+    let inject = rig.cp.wait_answered("POST", &net_path("/inject"), 1);
+    assert_eq!(inject.target, net_path("/inject"));
+    assert_eq!(
+        inject.json(),
+        json!({"place": "Door", "token": "Zed", "nested_id": CABIN})
+    );
+
+    // The answer is in at the cabin's version, which no event of the
+    // cabin has reached: it waits, whatever the city's own version says.
+    idle(&mut rig.app, 30);
+    assert_eq!(rig.lines.answer_at(&id), None, "the answer is held");
+    rig.nested(
+        "added",
+        json!({"place": "Door", "id": "9", "label": "\"Zed\"",
+               "marking_version": INNER + 1, "running": false}),
+    );
+    let lines = rig.lines.clone();
+    rig.wait("the answer", |_| lines.answer_at(&id).is_some());
+    let added = rig
+        .lines
+        .notification_at("nested")
+        .expect("the cabin's line");
+    let answer = rig.lines.answer_at(&id).expect("the answer");
+    assert!(added < answer, "the order a pipe gives: {added} {answer}");
+    let door = |app: &mut App| remote(app).inner_net_view(view).map(|net| net.count(DOOR));
+    rig.wait("the token inside", |app| door(app) == Some(3));
+
+    // So the change is known to have come from outside any firing, and
+    // the next firing of the city does not claim it.
+    rig.event(
+        "launched",
+        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", "2"]],
+               "marking_version": CITY + 1, "running": true}),
+    );
+    rig.wait("the city's firing", |app| version(app) == CITY + 1);
+    let touch = remote(&rig.app).outer_touch(view).expect("a touch").clone();
+    assert_eq!(touch.transition, None);
+    assert_eq!(touch.places, [DOOR]);
+}
+
+/// What the fake keeps of the relay's filters for the cabin's client, by
+/// inner-net address (`None` the city): set and cleared by the filter
+/// route's body, as the relay keeps one per address, and read through by
+/// the cabin's state reads.
+#[derive(Clone, Default)]
+struct InnerRelay {
+    filters: Arc<Mutex<HashMap<Option<String>, Value>>>,
+}
+
+impl InnerRelay {
+    /// Serves the city, and the keyed cabin through the filter held for
+    /// it.
+    fn serve(cp: &ControlPlane) -> InnerRelay {
+        let relay = InnerRelay::default();
+        let held = relay.clone();
+        cp.on_with("POST", &net_path("/filter"), move |request| {
+            let answer = filter_route(request, INNER);
+            if answer.status == 200 {
+                let body = request.json();
+                let address = body["nested_id"].as_str().map(str::to_string);
+                let mut filters = held.filters.lock().expect("not poisoned");
+                match body.get("filter").filter(|filter| !filter.is_null()) {
+                    Some(filter) => filters.insert(address, filter.clone()),
+                    None => filters.remove(&address),
+                };
+            }
+            answer
+        });
+        let held = relay.clone();
+        cp.on_with("GET", &net_path("/execution/state"), move |request| {
+            if request.param("nested_id").as_deref() != Some(CABIN) {
+                return Answer::ok(city(2));
+            }
+            let fares: Option<Vec<String>> = held.held(CABIN).map(|filter| {
+                filter["clauses"][0]["values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str().map(str::to_string))
+                    .collect()
+            });
+            Answer::ok(keyed_cabin(fares.as_deref()))
+        });
+        relay
+    }
+
+    /// The filter held for an inner net.
+    fn held(&self, nested_id: &str) -> Option<Value> {
+        self.filters
+            .lock()
+            .expect("not poisoned")
+            .get(&Some(nested_id.to_string()))
+            .cloned()
+    }
+}
+
+/// The cabin with keys: `Door` holding an adult (1) and a child (2), each
+/// keyed by its `fare`; through a filter of `fares`, only the matching
+/// listed, with `matching`.
+fn keyed_cabin(fares: Option<&[String]>) -> Value {
+    let mut state = cabin(INNER, &[], &[]);
+    for place in state["topology"]["places"].as_array_mut().expect("places") {
+        place["key_names"] = json!(["fare"]);
+    }
+    let tokens = [
+        json!({"id": "1", "label": "\"P1\"", "keys": {"fare": "adult"}}),
+        json!({"id": "2", "label": "\"P2\"", "keys": {"fare": "child"}}),
+    ];
+    state["marking"]["places"]["Door"] = match fares {
+        None => json!({"count": 2, "tokens": tokens}),
+        Some(fares) => {
+            let kept: Vec<&Value> = tokens
+                .iter()
+                .filter(|token| fares.iter().any(|fare| token["keys"]["fare"] == *fare))
+                .collect();
+            json!({"count": 2, "matching": kept.len(), "tokens": kept})
+        }
+    };
+    state
+}
+
+#[test]
+fn a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it() {
+    let mut rig = Rig::live(city(2));
+    let relay = InnerRelay::serve(&rig.cp);
+    let route = net_path("/filter");
+    assert!(remote_mut(&mut rig.app).descend(DEPOT, token(1)));
+    rig.wait("the cabin on the canvas", |app| {
+        remote(app).net_name() == Some("cabin")
+    });
+
+    // The cabin projected through its children, by its nested id.
+    {
+        let mut filter = token_filter(&mut rig.app);
+        filter.toggle("fare", "child".into());
+        filter.projected = true;
+    }
+    let children = json!({"clauses": [{"key": "fare", "values": ["child"]}]});
+    let set = rig.wait_request("the cabin's filter", |r| r.is("POST", &route));
+    assert_eq!(set.json(), json!({"filter": children, "nested_id": CABIN}));
+    rig.wait("the cabin projected", |app| {
+        remote(app).is_projected() && tokens_of(app, DOOR) == [token(2)]
+    });
+    assert_eq!(relay.held(CABIN), Some(children));
+
+    // Up, and the switch off: the cabin's view closes, and the relay is
+    // told to drop this client's filter on the cabin, by its nested id.
+    assert!(remote_mut(&mut rig.app).ascend());
+    token_filter(&mut rig.app).projected = false;
+    let clear = rig.wait_request("the clear", |r| {
+        r.is("POST", &route) && r.json() == json!({"nested_id": CABIN})
+    });
+    assert_eq!(clear.param("client"), Some(rig.client.clone()));
+    let clear = rig.cp.wait_answered("POST", &route, 2);
+    assert_eq!(relay.held(CABIN), None);
+    assert!(!remote(&rig.app).is_projected());
+
+    // A later view of the cabin, unprojected, reads it whole: the relay
+    // holds no filter for it any more.
+    let view = remote_mut(&mut rig.app)
+        .open_inner(DEPOT, token(1))
+        .expect("a view of the cabin");
+    rig.wait("the cabin's view", |app| {
+        remote(app).inner_status(view) == Some(InnerStatus::Live)
+    });
+    let read = rig.cabin_reads().pop().expect("the view's read");
+    assert!(read.at >= clear.answered_at.expect("answered"));
+    let net = remote(&rig.app)
+        .inner_net_view(view)
+        .expect("the cabin is in");
+    assert_eq!(net.tokens(DOOR), [token(1), token(2)]);
+    assert_eq!(net.projected_matching(DOOR), None);
+    assert_eq!(rig.cp.count("POST", &route), 2);
+}
+
+// ----- the projection ---------------------------------------------------------------------
+
+const FOREST: PlaceId = PlaceId::new(0);
+const WETLAND: PlaceId = PlaceId::new(1);
+
+fn animal(id: u64, species: &str, class: &str) -> Value {
+    json!({"id": id.to_string(), "label": species,
+           "keys": {"species": species, "class": class}})
+}
+
+/// A keyed net at `version`: `Forest` with a robin (0) and a fox (1),
+/// `Wetland` with a heron (2). Through a filter of `classes`, as the relay
+/// projects a read, each place lists only the matching tokens and says
+/// how many match beside its true count.
+fn zoo(version: u64, classes: Option<&[String]>) -> Value {
+    let habitats = [
+        (
+            "Forest",
+            vec![animal(0, "Robin", "Bird"), animal(1, "Fox", "Mammal")],
+        ),
+        ("Wetland", vec![animal(2, "Heron", "Bird")]),
+    ];
+    let mut marking = serde_json::Map::new();
+    for (habitat, tokens) in habitats {
+        let count = tokens.len();
+        let place = match classes {
+            None => json!({"count": count, "tokens": tokens}),
+            Some(classes) => {
+                let kept: Vec<Value> = tokens
+                    .into_iter()
+                    .filter(|token| {
+                        classes
+                            .iter()
+                            .any(|class| token["keys"]["class"] == json!(class))
+                    })
+                    .collect();
+                json!({"count": count, "matching": kept.len(), "tokens": kept})
+            }
+        };
+        marking.insert(habitat.to_string(), place);
+    }
+    json!({
+        "protocol_version": 1, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "marking_version": version, "running": false,
+        "topology": {
+            "places": [
+                {"name": "Forest", "type_name": "wildlife::Species", "serializable": true,
+                 "key_names": ["species", "class"]},
+                {"name": "Wetland", "type_name": "wildlife::Species", "serializable": true,
+                 "key_names": ["species", "class"]},
+            ],
+            "transitions": [{"name": "Migrate"}],
+            "edges": [
+                {"place": "Forest", "transition": "Migrate", "direction": "in",
+                 "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
+                {"place": "Wetland", "transition": "Migrate", "direction": "out"},
+            ],
+        },
+        "transitions": {"Migrate": {"enabled": true, "fireable": true, "in_flight": false}},
+        "marking": {"places": marking},
+        "progress": {"step_count": 0, "fired_counts": {}},
+    })
+}
+
+/// What the fake keeps of the relay's projection: the client's filter on
+/// the zoo, set and cleared by the filter route, through which its state
+/// reads are answered.
+#[derive(Clone, Default)]
+struct Relay {
+    filter: Arc<Mutex<Option<Value>>>,
+}
+
+impl Relay {
+    /// Serves the zoo at `version` through the filter route and the state
+    /// read; the filter's answer comes `delay` late.
+    fn serve(cp: &ControlPlane, version: u64, delay: Duration) -> Relay {
+        let relay = Relay::default();
+        let held = relay.clone();
+        cp.on_with("POST", &net_path("/filter"), move |request| {
+            let answer = filter_route(request, version);
+            if answer.status == 200 {
+                *held.filter.lock().expect("not poisoned") = request
+                    .json()
+                    .get("filter")
+                    .filter(|filter| !filter.is_null())
+                    .cloned();
+            }
+            answer.after(delay)
+        });
+        let held = relay.clone();
+        cp.on_with("GET", &net_path("/execution/state"), move |_| {
+            let classes = held.classes();
+            Answer::ok(zoo(version, classes.as_deref()))
+        });
+        relay
+    }
+
+    /// The classes the held filter lets through, if one is held.
+    fn classes(&self) -> Option<Vec<String>> {
+        let filter = self.filter.lock().expect("not poisoned").clone()?;
+        let values = filter["clauses"][0]["values"].as_array()?.clone();
+        Some(
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect(),
+        )
+    }
+
+    /// The relay loses the filter, as when the control plane restarts.
+    fn forget(&self) {
+        *self.filter.lock().expect("not poisoned") = None;
+    }
+}
+
+fn token_filter(app: &mut App) -> Mut<'_, TokenFilter> {
+    app.world_mut().resource_mut::<TokenFilter>()
+}
+
+/// `(count, matching)` of a place of the net shown.
+fn counted(app: &mut App, place: PlaceId) -> (usize, Option<usize>) {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| {
+            let view = net.view();
+            (view.count(place), view.projected_matching(place))
+        })
+        .expect("the reader runs")
+}
+
+fn mammals() -> Value {
+    json!({"clauses": [{"key": "class", "values": ["Mammal"]}]})
+}
+
+/// The zoo live, projected through the Mammal toggle over the relay, its
+/// projected state in.
+fn projected_zoo() -> (Rig, Relay) {
+    let mut rig = Rig::live(zoo(0, None));
+    let relay = Relay::serve(&rig.cp, 0, Duration::ZERO);
+    {
+        let mut filter = token_filter(&mut rig.app);
+        filter.toggle("class", "Mammal".into());
+        filter.projected = true;
+    }
+    rig.wait("the projected state", |app| {
+        counted(app, FOREST) == (2, Some(1)) && token_entities(app).len() == 1
+    });
+    (rig, relay)
+}
+
+#[test]
+fn a_projection_goes_through_the_filter_route_and_its_counts_are_kept_true() {
+    // The transport says it takes `set_filter` without being started.
+    assert!(HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).sets_filters());
+    let mut rig = Rig::live(zoo(0, None));
+    assert!(remote(&rig.app).can_project());
+    // The filter's answer comes late, and the state read after it waits.
+    let relay = Relay::serve(&rig.cp, 0, Duration::from_millis(300));
+    {
+        let mut filter = token_filter(&mut rig.app);
+        filter.toggle("class", "Mammal".into());
+        filter.projected = true;
+    }
+    let filter = rig.wait_request("the filter", |r| r.is("POST", &net_path("/filter")));
+    assert_eq!(
+        filter.target,
+        net_path(&format!("/filter?client={}", rig.client))
+    );
+    assert_eq!(filter.json(), json!({"filter": mammals()}));
+    rig.wait("the projected state", |app| {
+        counted(app, FOREST) == (2, Some(1)) && token_entities(app).len() == 1
+    });
+    let filter = rig.cp.wait_answered("POST", &net_path("/filter"), 1);
+    let read = rig
+        .cp
+        .requests()
+        .into_iter()
+        .find(|r| r.is("GET", &net_path("/execution/state")) && r.at > filter.at)
+        .expect("the state read after the filter");
+    assert_eq!(
+        read.target,
+        net_path(&format!("/execution/state?client={}", rig.client))
+    );
+    assert!(
+        read.at >= filter.answered_at.expect("answered"),
+        "the read reached the relay only once the filter was set"
+    );
+    assert!(remote(&rig.app).is_projected());
+    assert_eq!(token_entities(&mut rig.app), HashSet::from([token(1)]));
+    assert_eq!(counted(&mut rig.app, WETLAND), (1, Some(0)));
+    assert_mirror_exact(&mut rig.app);
+
+    // A hidden arrival over the stream moves the count and the version.
+    rig.event(
+        "hidden",
+        json!({"kind": "added", "place": "Forest", "marking_version": 1, "running": false}),
+    );
+    rig.wait("the hidden arrival", |app| {
+        counted(app, FOREST) == (3, Some(1))
+    });
+
+    // The fox stops matching: a `removed` no firing explains leaves the
+    // counts in doubt, and they are read again. The answer comes ahead of
+    // the stream, at a version whose event has not arrived: it waits for
+    // it, and is taken then, with no second read.
+    let counts = || {
+        let mut state = zoo(3, Some(&["Mammal".to_string()]));
+        state["marking"]["places"]["Forest"] = json!({"count": 3, "matching": 0, "tokens": []});
+        state["marking"]["places"]["Wetland"] = json!({"count": 2, "matching": 0, "tokens": []});
+        state
+    };
+    rig.cp.once_where(
+        "GET",
+        &net_path("/execution/state"),
+        &[("token_limit", "0")],
+        Answer::ok(counts()),
+    );
+    rig.event(
+        "removed",
+        json!({"place": "Forest", "id": "1", "marking_version": 2, "running": false}),
+    );
+    let recount = rig.wait_request("the count read", |r| {
+        r.param("token_limit").as_deref() == Some("0")
+    });
+    assert_eq!(recount.param("client"), Some(rig.client.clone()));
+    rig.cp
+        .wait_answered("GET", &net_path("/execution/state"), 3);
+    idle(&mut rig.app, 10);
+    assert_eq!(
+        counted(&mut rig.app, FOREST),
+        (2, Some(0)),
+        "drifted, for now"
+    );
+    rig.event(
+        "hidden",
+        json!({"kind": "added", "place": "Wetland", "marking_version": 3, "running": false}),
+    );
+    rig.wait("the counts read", |app| {
+        counted(app, FOREST) == (3, Some(0)) && version(app) == 3
+    });
+    assert_eq!(counted(&mut rig.app, WETLAND), (2, Some(0)));
+    idle(&mut rig.app, 10);
+    let count_reads = rig
+        .cp
+        .requests()
+        .iter()
+        .filter(|r| r.param("token_limit").as_deref() == Some("0"))
+        .count();
+    assert_eq!(count_reads, 1);
+
+    // Off: the filter cleared on the relay, and every token read back.
+    token_filter(&mut rig.app).projected = false;
+    let cleared = rig.wait_request("the clear", |r| {
+        r.is("POST", &net_path("/filter")) && r.json() == json!({})
+    });
+    assert_eq!(cleared.param("client"), Some(rig.client.clone()));
+    rig.wait("every token back", |app| {
+        !remote(app).is_projected() && token_entities(app).len() == 3
+    });
+    assert_eq!(relay.classes(), None);
+    assert_eq!(counted(&mut rig.app, FOREST), (2, None));
+    assert_mirror_exact(&mut rig.app);
+}
+
+#[test]
+fn a_param_clause_is_refused_by_the_relay_and_said_on_the_status_line() {
+    let mut rig = Rig::live(zoo(0, None));
+    Relay::serve(&rig.cp, 0, Duration::ZERO);
+    {
+        let mut filter = token_filter(&mut rig.app);
+        filter.filter = Filter::default().key_is_param("class", "season");
+        filter.projected = true;
+    }
+    let filter = rig.wait_request("the filter", |r| r.is("POST", &net_path("/filter")));
+    assert_eq!(
+        filter.json(),
+        json!({"filter": {"clauses": [{"key": "class", "param": "season"}]}})
+    );
+    let id = rig.lines.id_of("set_filter");
+    let lines = rig.lines.clone();
+    rig.wait("the refusal", |_| lines.error_for(&id).is_some());
+    let error = rig.lines.error_for(&id).expect("an error");
+    assert_eq!(error["code"], "invalid_params");
+    let message = error["message"].as_str().expect("a message").to_string();
+    assert!(message.contains("projects by values only"), "{message}");
+    assert!(message.contains("'class'"), "{message}");
+
+    // Shown: on the status line and in the log; the net is not projected,
+    // and the filter is not sent again.
+    let refused = format!("projection refused: {message}");
+    rig.wait("the notice", |app| {
+        remote(app).notice() == Some(refused.as_str())
+    });
+    assert!(logged(&rig.app, &refused));
+    idle(&mut rig.app, 10);
+    assert!(!remote(&rig.app).is_projected());
+    assert_eq!(rig.cp.count("POST", &net_path("/filter")), 1);
+    assert_eq!(phase(&rig.app), Phase::Live);
+    assert_eq!(counted(&mut rig.app, FOREST), (2, None));
+    assert_eq!(token_entities(&mut rig.app).len(), 3);
+}
+
+#[test]
+fn a_stream_that_says_the_filter_stands_is_believed_and_one_that_lost_it_gets_it_again() {
+    let (mut rig, relay) = projected_zoo();
+    let filters = |cp: &ControlPlane| cp.count("POST", &net_path("/filter"));
+    assert_eq!(filters(&rig.cp), 1);
+
+    // The stream drops and reopens with the client id, and says first that
+    // the filter stands: the reopen's read is all that is asked.
+    rig.stream.close();
+    rig.stream = rig.cp.wait_stream(1);
+    let reopened = rig.cp.wait_request("the reconnect", |r| {
+        r.path() == events_path() && r.param("after") == Some(START_SEQ.to_string())
+    });
+    assert_eq!(reopened.param("client"), Some(rig.client.clone()));
+    rig.stream
+        .send_unnumbered(&projection_event(OTHER_NET, None, Value::Null));
+    rig.stream
+        .send_unnumbered(&projection_event(NET, None, mammals()));
+    rig.wait("the refetch after the reopen", |app| {
+        sync(app) == 3 && phase(app) == Phase::Live
+    });
+    idle(&mut rig.app, 10);
+    assert_eq!(filters(&rig.cp), 1, "it stands: nothing is sent");
+    assert!(remote(&rig.app).is_projected());
+    assert_eq!(counted(&mut rig.app, FOREST), (2, Some(1)));
+
+    // Reopened again, the relay has lost it (it restarted): it is set again
+    // at once, and the state read again through it.
+    relay.forget();
+    rig.stream.close();
+    rig.stream = rig.cp.wait_stream(2);
+    rig.stream
+        .send_unnumbered(&projection_event(NET, None, Value::Null));
+    let again = rig.wait_request("the filter set again", |r| {
+        r.is("POST", &net_path("/filter")) && r.at > reopened.at
+    });
+    assert_eq!(again.json(), json!({"filter": mammals()}));
+    assert_eq!(again.param("client"), Some(rig.client.clone()));
+    rig.wait("projected again", |app| {
+        relay.classes().is_some()
+            && phase(app) == Phase::Live
+            && counted(app, FOREST) == (2, Some(1))
+            && token_entities(app).len() == 1
+    });
+    assert!(logged(
+        &rig.app,
+        "projection set again: the relay no longer held it"
+    ));
+    let again = rig.cp.wait_answered("POST", &net_path("/filter"), 2);
+    let last_read = rig
+        .cp
+        .requests()
+        .into_iter()
+        .rfind(|r| r.is("GET", &net_path("/execution/state")))
+        .expect("a read");
+    assert!(last_read.at >= again.answered_at.expect("answered"));
+    // The announcements moved no cursor: every reopen asked after the
+    // worker's last event.
+    let afters: Vec<Option<String>> = rig
+        .cp
+        .requests()
+        .iter()
+        .filter(|r| r.path() == events_path())
+        .map(|r| r.param("after"))
+        .collect();
+    assert_eq!(
+        afters,
+        [
+            Some(SKIP_REPLAY.to_string()),
+            Some(START_SEQ.to_string()),
+            Some(START_SEQ.to_string())
+        ]
+    );
+}
+
 // ----- a real server -----------------------------------------------------------------------
 
 /// Goes live on a real server's net, takes one step, resets it, and says
 /// what it saw. Skips unless `PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID`
 /// and `PETRITYPE_TOKEN` (of scope `operate`) are set and the net is
 /// loaded.
-#[test]
-fn a_token_that_holds_nets_is_badged_and_descending_into_it_is_refused() {
-    // The server relays no `nested_id` yet, which the transport says
-    // without being started.
-    assert!(!HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).addresses_inner_nets());
-
-    let mut state = python_state(1);
-    state["topology"]["places"][0]["nested"] = json!(true);
-    state["marking"]["places"]["Receiving"]["tokens"][0]["nets"] = json!([
-        {"name": "contents", "nested_id": "5", "path": "parcel-distribution/Receiving/#1/contents",
-         "count": 2}
-    ]);
-    let mut rig = Rig::live(state);
-    let badge = |app: &mut App| {
-        app.world_mut()
-            .run_system_once(|net: NetReader| net.view().inner_count(RECEIVING, token(1)))
-            .expect("the reader runs")
-    };
-    assert_eq!(badge(&mut rig.app), Some(2), "the badge needs no address");
-    let states = |cp: &ControlPlane| {
-        cp.requests()
-            .iter()
-            .filter(|r| r.target.contains("/execution/state"))
-            .count()
-    };
-    let before = states(&rig.cp);
-    assert!(!remote_mut(&mut rig.app).descend(RECEIVING, token(1)));
-    assert_eq!(
-        remote(&rig.app).notice(),
-        Some("descend needs a direct runner")
-    );
-    idle(&mut rig.app, 5);
-    assert_eq!(states(&rig.cp), before, "nothing is asked");
-    assert_eq!(phase(&rig.app), Phase::Live);
-    assert!(remote(&rig.app).address().is_none());
-
-    // Every other inner view is refused the same way: one opened by hand,
-    // the side panel's, a window's, and the inspector's peek; the token
-    // stays selected and badged.
-    assert_eq!(
-        remote_mut(&mut rig.app).open_inner(RECEIVING, token(1)),
-        Err("descend needs a direct runner".to_string())
-    );
-    rig.app.world_mut().resource_mut::<SidePanel>().open = true;
-    *rig.app.world_mut().resource_mut::<Selection>() = Selection::Token {
-        place: RECEIVING,
-        token: token(1),
-    };
-    rig.app.world_mut().write_message(OpenInnerWindow {
-        place: RECEIVING,
-        token: token(1),
-    });
-    idle(&mut rig.app, 5);
-    let panel = rig.app.world().resource::<SidePanel>();
-    assert_eq!(panel.view(), None);
-    assert_eq!(
-        panel.status_line(
-            Some(remote(&rig.app)),
-            rig.app.world().resource::<OuterNotes>()
-        ),
-        "descend needs a direct runner"
-    );
-    assert!(rig.app.world().resource::<InnerWindows>().is_empty());
-    assert_eq!(remote(&rig.app).peek_answer("5"), None);
-    assert!(remote(&rig.app).inner_views().is_empty());
-    assert_eq!(
-        states(&rig.cp),
-        before,
-        "still nothing asked of the inner net"
-    );
-    assert_eq!(badge(&mut rig.app), Some(2));
-}
-
-#[test]
-fn the_projection_is_refused_and_the_filter_stays_the_viewers() {
-    // The server has no `set_filter` route, which the transport says
-    // without being started.
-    assert!(!HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).sets_filters());
-
-    let mut rig = Rig::live(python_state(1));
-    assert!(!remote(&rig.app).can_project());
-    let before = rig.cp.requests().len();
-    {
-        let mut filter = rig.app.world_mut().resource_mut::<TokenFilter>();
-        filter.toggle("class", "Bird".into());
-        filter.projected = true;
-    }
-    idle(&mut rig.app, 5);
-    assert!(!remote(&rig.app).is_projected());
-    assert_eq!(rig.cp.requests().len(), before, "nothing is asked");
-    assert_eq!(phase(&rig.app), Phase::Live);
-}
-
 #[test]
 fn a_real_server_goes_live_steps_and_resets() {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());

@@ -195,6 +195,18 @@ pub(crate) enum Scope {
     Inner(InnerViewId),
 }
 
+/// The connection's projection (DESIGN §3.6): the net it is on, the nested
+/// id of that net when it is an inner one, and the filter, as last sent with
+/// `set_filter`. The nested id is kept so that the far end can be told to
+/// drop the filter by it when the view it was set on goes, after which the
+/// view, and so its address, is no longer at hand.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConnectionFilter {
+    pub(crate) scope: Scope,
+    pub(crate) nested_id: Option<String>,
+    pub(crate) filter: Filter,
+}
+
 /// What a request in the air was for, so that its answer is read with the
 /// right shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +236,8 @@ pub(crate) enum Pending {
     /// `get_state {token_limit: 0}` of one net under a projection, after a
     /// notification left its counts in doubt (DESIGN §3.6).
     Recount(Scope),
+    /// `set_filter` for one net: with a filter (`true`), or clearing it.
+    SetFilter(Scope, bool),
     /// `step`.
     Step,
     /// `start`.
@@ -270,6 +284,12 @@ pub(crate) struct Followed {
     recounting: Option<String>,
     /// The counts fell into doubt again while that read was in the air.
     recount_again: bool,
+    /// A count read that came ahead of the mirror, as an answer over a
+    /// relay can: taken when the mirror reaches its version.
+    parked: Option<wire::State>,
+    /// The id of the latest `set_filter` that gave this net a filter, so
+    /// that only its refusal ends the projection.
+    filter_request: Option<String>,
 }
 
 impl Followed {
@@ -291,6 +311,7 @@ impl Followed {
         self.paging.clear();
         self.recounting = None;
         self.recount_again = false;
+        self.parked = None;
     }
 
     /// A token's full value, once `get_token` has answered for it.
@@ -419,7 +440,7 @@ pub struct RemoteNet {
     peeks: HashMap<String, PeekEntry>,
     /// The connection's projection: which net, through which filter, as
     /// last sent with `set_filter` (DESIGN §3.6).
-    projection: Option<(Scope, Filter)>,
+    projection: Option<ConnectionFilter>,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -531,7 +552,9 @@ impl RemoteNet {
     /// server refuses, a net that is not on a worker, or an event stream the
     /// server will not open closes the connection instead:
     /// [`phase`](RemoteNet::phase) says why. A token of scope `read` is
-    /// enough to watch; Step, Activate and Reset need `operate`.
+    /// enough to watch, to look inside inner nets and to project the net
+    /// (the server keeps the filter for this connection alone); Step,
+    /// Activate and Reset need `operate`.
     #[cfg(feature = "http")]
     pub fn connect_http(server: &str, net_id: &str, token: &str) -> Self {
         Self::connect(
@@ -620,9 +643,10 @@ impl RemoteNet {
 
     /// What the last [`descend`](RemoteNet::descend) or
     /// [`ascend`](RemoteNet::ascend) came to, when there is something to
-    /// say: why a descend did nothing (`descend needs a direct runner`), or
-    /// why the canvas went back up by itself (`inner net gone: reset`).
-    /// Kept until the next descend or ascend.
+    /// say: why a descend did nothing (`descend waits for the inner net`),
+    /// or why the canvas went back up by itself (`inner net gone: reset`);
+    /// or why a projection was refused (`projection refused: ...`, DESIGN
+    /// §3.6). Kept until the next descend or ascend.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
@@ -651,7 +675,7 @@ impl RemoteNet {
         net: usize,
     ) -> Option<String> {
         if !self.transport.addresses_inner_nets() {
-            return Some(inner::NEEDS_A_DIRECT_RUNNER.to_string());
+            return Some(inner::CANNOT_NAME_INNER_NETS.to_string());
         }
         // A level the canvas asked for and does not show yet.
         if self.shown.last() != self.canvas_net().as_ref() {
@@ -677,7 +701,8 @@ impl RemoteNet {
     /// [`ascend`](RemoteNet::ascend) goes one level back up.
     ///
     /// It does nothing, and [`notice`](RemoteNet::notice) says why, when
-    /// the transport cannot name an inner net (`HttpTransport`), while the
+    /// the transport cannot name an inner net
+    /// ([`Transport::addresses_inner_nets`]), while the
     /// canvas waits for the state of the level it asked for last, before
     /// the connection is live, and for a token that holds no nets the
     /// mirror knows of; [`descend_blocker`](RemoteNet::descend_blocker)
@@ -890,48 +915,96 @@ impl RemoteNet {
     /// filter), or a firing whose lists are shorter than its edges (hidden
     /// tokens taken or placed), is followed by a `get_state {token_limit:
     /// 0}` whose counts replace the mirror's.
+    ///
+    /// A `set_filter` the far end refuses (a relay refuses a `{key, param}`
+    /// clause, which it cannot evaluate) leaves the net unprojected, its
+    /// counts the view filter's, and says why on the status line
+    /// ([`notice`](RemoteNet::notice)) and in the [`log`](RemoteNet::log);
+    /// the same filter is not sent again, a change of it is. A relay's
+    /// word that it no longer holds the projection (its stream's
+    /// `projection`, DESIGN §3.6) sets it again.
     pub fn project(&mut self, filter: Option<&Filter>) {
         let usable = self.transport.sets_filters()
             && matches!(self.phase, Phase::Live | Phase::Syncing)
             && self.outer.mirror.generation > 0;
         let scope = self.canvas_scope();
-        let wanted = filter
-            .filter(|_| usable)
-            .map(|filter| (scope, filter.clone()));
+        let wanted = filter.filter(|_| usable).map(|filter| ConnectionFilter {
+            scope,
+            nested_id: self.nested_id_of(scope),
+            filter: filter.clone(),
+        });
         if wanted == self.projection {
             return;
         }
         let old = self.projection.take();
-        // The net projected before, if it is not the one to project now and
-        // is still followed, shows every token again: its hidden tokens are
-        // read back. The same net is simply given the new filter.
-        if let Some((was, _)) = old
-            && wanted.as_ref().is_none_or(|(now, _)| *now != was)
-            && self.followed(was).is_some()
+        // The net projected before, if it is not the one to project now,
+        // drops the filter: if it is still followed it shows every token
+        // again, its hidden tokens read back; if its view went without
+        // saying so, the far end is told by its nested id. The same net is
+        // simply given the new filter.
+        if let Some(was) = old
+            && wanted.as_ref().is_none_or(|now| now.scope != was.scope)
         {
-            let params = self.addressed(was, json!({}));
-            self.send_quietly("set_filter", params, Pending::Other("set_filter".into()));
-            if let Some(net) = self.followed_mut(was) {
-                net.projected = false;
-                net.mirror.projected = false;
+            if self.followed(was.scope).is_some() {
+                let params = self.addressed(was.scope, json!({}));
+                self.send_quietly("set_filter", params, Pending::SetFilter(was.scope, false));
+                if let Some(net) = self.followed_mut(was.scope) {
+                    net.projected = false;
+                    net.mirror.projected = false;
+                    net.filter_request = None;
+                }
+                self.resync(was.scope);
+            } else {
+                self.drop_filter(&was);
             }
-            self.resync(was);
         }
-        if let Some((now, filter)) = &wanted
+        if let Some(ConnectionFilter {
+            scope: now, filter, ..
+        }) = &wanted
             && let Some(json) = self
                 .followed(*now)
                 .map(|net| net.mirror.filter_json(filter))
         {
             let params = self.addressed(*now, json!({ "filter": json }));
-            self.send_quietly("set_filter", params, Pending::Other("set_filter".into()));
+            let sent = self.send_quietly("set_filter", params, Pending::SetFilter(*now, true));
             if let Some(net) = self.followed_mut(*now) {
                 net.projected = true;
                 net.mirror.projected = true;
+                net.filter_request = sent;
             }
             self.resync(*now);
         }
         self.projection = wanted;
         self.revision += 1;
+    }
+
+    /// The nested id of a net the connection follows: none for the loaded
+    /// net, or for an inner view that is gone.
+    fn nested_id_of(&self, scope: Scope) -> Option<String> {
+        match scope {
+            Scope::Outer => None,
+            Scope::Inner(id) => self
+                .inner
+                .get(&id)
+                .map(|view| view.address.nested_id.clone()),
+        }
+    }
+
+    /// Tells the far end to drop the filter of a projection whose inner
+    /// view has gone, by the nested id it was set with: `set_filter
+    /// {nested_id}` without a filter. Without it a net process keeps the
+    /// filter for the life of the connection, and a relay for as long as
+    /// the stream is open and an hour more, so a later view of the same
+    /// net, unprojected, would be read through it. Nothing is read back:
+    /// nothing follows that net.
+    pub(crate) fn drop_filter(&mut self, was: &ConnectionFilter) {
+        if let Some(nested_id) = &was.nested_id {
+            self.send_quietly(
+                "set_filter",
+                json!({ "nested_id": nested_id }),
+                Pending::SetFilter(was.scope, false),
+            );
+        }
     }
 
     /// Whether the connection projects the net the canvas shows through a
@@ -942,7 +1015,8 @@ impl RemoteNet {
 
     /// Whether this connection can project a net at all: its transport
     /// takes `set_filter` ([`Transport::sets_filters`]), as a net process
-    /// on pipes does and petritype-server does not.
+    /// on pipes does, and petritype-server, which keeps a filter per
+    /// client.
     pub fn can_project(&self) -> bool {
         self.transport.sets_filters()
     }
@@ -974,7 +1048,10 @@ impl RemoteNet {
     /// A count read answered: every place's count and `matching` are
     /// taken from it, when it reflects the mirror's version, as on a pipe it
     /// does (every line before the answer is applied, none after it is). A
-    /// read at another version, or doubt since it was asked, counts again.
+    /// read ahead of the mirror, as over a relay, whose answer can overtake
+    /// the stream, is kept until the mirror reaches its version and taken
+    /// then (`apply_state`). A read behind it, or doubt since it was asked,
+    /// counts again.
     fn on_recount(&mut self, scope: Scope, id: &str, outcome: Result<Value, wire::ErrorBody>) {
         let Some(net) = self.followed_mut(scope) else {
             return;
@@ -997,6 +1074,13 @@ impl RemoteNet {
         if net.awaiting_state.is_some() {
             return;
         }
+        if state.marking_version > net.mirror.marking_version {
+            // Over a relay the answer can overtake the stream: it waits for
+            // the mirror to reach its version. Every doubt so far came at a
+            // version it reflects.
+            net.parked = Some(state);
+            return;
+        }
         let current = state.marking_version == net.mirror.marking_version;
         if current && net.mirror.reconcile_counts(&state) {
             self.revision += 1;
@@ -1004,6 +1088,69 @@ impl RemoteNet {
         if !current || again {
             self.recount(scope);
         }
+    }
+
+    /// A `set_filter` that gave a net a filter was refused. If it was the
+    /// latest for that net, the net is not projected: its counts are the
+    /// view filter's, the whole state read after it comes back unfiltered
+    /// (it was sent after the `set_filter`, and over HTTP waits for its
+    /// answer), and the status line and the log say why. The projection
+    /// stays asked for, so that the same filter is not sent again every
+    /// frame; a change of it is sent, and stands or falls on its own.
+    fn on_filter_refused(&mut self, scope: Scope, id: &str, error: &wire::ErrorBody) {
+        warn!("`set_filter` failed: {error}");
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
+        if net.filter_request.as_deref() != Some(id) {
+            return;
+        }
+        net.filter_request = None;
+        net.projected = false;
+        net.mirror.projected = false;
+        let reason = format!("projection refused: {}", error.message);
+        self.log_line(reason.clone());
+        self.set_notice(reason);
+    }
+
+    /// A relay's word, as a stream opened with this connection's client id
+    /// begins, on a filter of this client's (`projection`, DESIGN §3.6).
+    /// When the net this connection projects has no filter there, or
+    /// another, the relay has lost it (it restarted, or let the filter
+    /// lapse while the stream was closed): it is set again at once, and the
+    /// net's state read again through it, superseding the read the
+    /// stream's reopen asked for. A word about another net says nothing of
+    /// this one, and with no projection standing there is nothing to set.
+    fn on_projection(&mut self, nested_id: Option<&str>, filter: Option<&Value>) {
+        let Some(ConnectionFilter {
+            scope,
+            nested_id: ours,
+            filter: wanted,
+        }) = self.projection.clone()
+        else {
+            return;
+        };
+        let Some(net) = self.followed(scope).filter(|net| net.projected) else {
+            return;
+        };
+        let json = net.mirror.filter_json(&wanted);
+        let stands = match (nested_id, filter) {
+            (named, Some(held)) if named == ours.as_deref() => *held == json,
+            // None held on the net at all.
+            (None, None) => false,
+            _ => return,
+        };
+        if stands {
+            return;
+        }
+        info!("the relay no longer holds the projection: setting it again");
+        self.log_line("projection set again: the relay no longer held it".to_string());
+        let params = self.addressed(scope, json!({ "filter": json }));
+        let sent = self.send_quietly("set_filter", params, Pending::SetFilter(scope, true));
+        if let Some(net) = self.followed_mut(scope) {
+            net.filter_request = sent;
+        }
+        self.resync(scope);
     }
 
     /// Sends one request and returns its id.
@@ -1406,6 +1553,11 @@ impl RemoteNet {
             }
             (Pending::Peek(nested_id), outcome) => self.on_peek(&nested_id, outcome),
             (Pending::Recount(scope), outcome) => self.on_recount(scope, &id, outcome),
+            (Pending::SetFilter(_, _), Ok(result)) => debug!("`set_filter` answered: {result}"),
+            (Pending::SetFilter(scope, true), Err(error)) => {
+                self.on_filter_refused(scope, &id, &error);
+            }
+            (Pending::SetFilter(_, false), Err(error)) => warn!("`set_filter` failed: {error}"),
             (Pending::Probe(view), outcome) => self.on_probe(view, outcome),
             (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
                 Ok(step) => {
@@ -1804,6 +1956,9 @@ impl RemoteNet {
                 event,
                 ..
             } => self.on_nested(path, &nested_id, *event),
+            Notification::Projection { nested_id, filter } => {
+                self.on_projection(nested_id.as_deref(), filter.as_ref());
+            }
             state => self.on_outer_state_notification(state),
         }
         if let Some(running) = running {
@@ -1859,7 +2014,27 @@ impl RemoteNet {
         }
         let outcome = net.mirror.apply(notification);
         let landed = std::mem::take(&mut net.mirror.landed_nested);
-        let doubt = std::mem::take(&mut net.mirror.doubt);
+        let mut doubt = std::mem::take(&mut net.mirror.doubt);
+        // A count read that came ahead of the stream is taken once the
+        // mirror is at its version, and settles every doubt up to it.
+        let mut counted = false;
+        if let Some(parked) = net.parked.take() {
+            let version = net.mirror.marking_version;
+            if version == parked.marking_version {
+                counted = net.mirror.reconcile_counts(&parked);
+                doubt = false;
+            } else if version < parked.marking_version {
+                net.parked = Some(parked);
+                doubt = false;
+            } else {
+                // Passed without stopping at it, which the version rule
+                // does not allow: count again.
+                doubt = true;
+            }
+        }
+        if counted {
+            self.revision += 1;
+        }
         match outcome {
             Ok(applied) => debug!("applied a notification, {} events", applied.queued),
             Err(mirror::Gap::UnknownTokens(tokens)) => {

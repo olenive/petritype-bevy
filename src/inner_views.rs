@@ -39,8 +39,8 @@ pub(crate) const NOTHING_TO_SHOW: &str = "Select a token that holds nets to see 
 /// the first by default, at whatever level the canvas is. While the token
 /// stays selected the panel stays on its net, which the view follows as the
 /// token moves. With no such token selected it says so in one line; when
-/// the view cannot be opened (over HTTP) it says why, and when its net is
-/// gone, that it is gone.
+/// the view cannot be opened (over a transport that cannot name an inner
+/// net) it says why, and when its net is gone, that it is gone.
 ///
 /// Its drawing has its own layout and its own fit: the cluster filter
 /// ([`ViewFilter`](crate::ViewFilter)) and the token filter

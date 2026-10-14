@@ -1004,6 +1004,21 @@ pub(crate) enum Notification {
         #[serde(default = "unknown")]
         reason: String,
     },
+    /// A relay's word, as a stream opened with a client id begins, on a
+    /// filter of that client's (protocol §13.4; petritype-server's
+    /// `projection {net_id, nested_id?, filter}`): the filter it holds for
+    /// the inner net `nested_id`, or for the loaded net without one, or
+    /// `filter: null` without a `nested_id` when it holds none on the net.
+    /// Never sent by a net process; the HTTP transport passes it on. It
+    /// carries no version and says nothing of `running`.
+    Projection {
+        /// The inner net the filter is on; none for the loaded net.
+        #[serde(default)]
+        nested_id: Option<String>,
+        /// The filter as the relay writes it, or none.
+        #[serde(default)]
+        filter: Option<Value>,
+    },
 }
 
 /// The reason a `stream_gap` that gives none reads as.
@@ -1013,7 +1028,7 @@ fn unknown() -> String {
 
 impl Notification {
     /// Every method this version reads; any other is skipped.
-    pub(crate) const METHODS: [&'static str; 18] = [
+    pub(crate) const METHODS: [&'static str; 19] = [
         "fired",
         "launched",
         "distributed",
@@ -1032,6 +1047,7 @@ impl Notification {
         "load_progress",
         "nested",
         "stream_gap",
+        "projection",
     ];
 
     /// The version a state notification moves the marking to, or `None`
@@ -1073,7 +1089,7 @@ impl Notification {
     }
 
     /// Whether the net process said it is running, or `None` for a
-    /// `stream_gap`, which does not say.
+    /// relay's `stream_gap` or `projection`, which do not say.
     pub(crate) fn running(&self) -> Option<bool> {
         match self {
             Notification::Fired { running, .. }
@@ -1093,7 +1109,7 @@ impl Notification {
             | Notification::Heartbeat { running, .. }
             | Notification::LoadProgress { running, .. }
             | Notification::Nested { running, .. } => Some(*running),
-            Notification::StreamGap { .. } => None,
+            Notification::StreamGap { .. } | Notification::Projection { .. } => None,
         }
     }
 }
@@ -1226,6 +1242,31 @@ mod tests {
             gap,
             Notification::StreamGap {
                 reason: "unknown".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_relays_projection_is_read_with_or_without_a_filter() {
+        let held = notification(
+            r#"{"method":"projection","params":{"net_id":"n-1","nested_id":"4",
+                "filter":{"clauses":[{"key":"class","values":["Bird"]}]}}}"#,
+        );
+        assert_eq!(
+            held,
+            Notification::Projection {
+                nested_id: Some("4".into()),
+                filter: Some(json!({"clauses": [{"key": "class", "values": ["Bird"]}]})),
+            }
+        );
+        assert_eq!((held.state_version(), held.running()), (None, None));
+        let none =
+            notification(r#"{"method":"projection","params":{"net_id":"n-1","filter":null}}"#);
+        assert_eq!(
+            none,
+            Notification::Projection {
+                nested_id: None,
+                filter: None
             }
         );
     }

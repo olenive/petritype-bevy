@@ -63,14 +63,15 @@ use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 ///
 /// # The projection
 ///
-/// With [`projected`](TokenFilter::projected) on, a remote net on a pipe is
-/// asked to apply the effective filter itself (`set_filter`, protocol
-/// §13.4, DESIGN §3.6): the process stops sending what the hidden tokens
-/// are, the mirror knows only the matching ones (a hidden token has no
-/// entity at all), and each place's count stays the truth, with how many
-/// match, `N of M`. It is off by default, and does nothing for a net in
-/// process, over HTTP, or while the filter hides nothing; the Project button
-/// of the filter bar says which.
+/// With [`projected`](TokenFilter::projected) on, a remote net is asked to
+/// apply the effective filter itself (`set_filter`, protocol §13.4, DESIGN
+/// §3.6), the net process on a pipe or petritype-server for this client
+/// over HTTP: the far end stops sending what the hidden tokens are, the
+/// mirror knows only the matching ones (a hidden token has no entity at
+/// all), and each place's count stays the truth, with how many match, `N of
+/// M`. It is off by default, and does nothing for a net in process, over a
+/// connection that takes no `set_filter`, or while the filter hides
+/// nothing; the Project button of the filter bar says which.
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenFilter {
     /// The clauses, by key and values. Its `places` and `prefix` restrict
@@ -190,7 +191,7 @@ pub(crate) fn project_blocker(
     match remote {
         None => Some("projecting needs a remote net: a net in process has no connection"),
         Some(remote) if !remote.can_project() => {
-            Some("projecting needs a direct runner: the server has no set_filter")
+            Some("projecting needs a connection that takes set_filter")
         }
         Some(_) if !filter.is_active() => Some("set a token filter to project the net through it"),
         Some(_) => None,

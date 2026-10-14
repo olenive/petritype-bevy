@@ -534,11 +534,11 @@ mod tests {
     }
 
     #[test]
-    fn project_says_why_not_for_a_net_in_process_over_http_and_without_a_filter() {
+    fn project_says_why_not_for_a_net_in_process_a_connection_without_set_filter_and_no_filter() {
         use crate::remote::testing::live_zoo;
         use crate::remote::{RemoteNet, ScriptedTransport, Transport, TransportError};
 
-        /// A pipe that takes no `set_filter`, as the HTTP transport does.
+        /// A pipe that takes no `set_filter`, as a transport may say.
         struct NoFilters(ScriptedTransport);
         impl Transport for NoFilters {
             fn send(&mut self, line: &str) -> Result<(), TransportError> {
@@ -559,10 +559,10 @@ mod tests {
             Some("projecting needs a remote net: a net in process has no connection")
         );
         let (transport, _handle) = ScriptedTransport::new();
-        let http_like = RemoteNet::connect(NoFilters(transport), None, serde_json::json!({}));
+        let no_filters = RemoteNet::connect(NoFilters(transport), None, serde_json::json!({}));
         assert_eq!(
-            project_blocker(Some(&http_like), &mammals),
-            Some("projecting needs a direct runner: the server has no set_filter")
+            project_blocker(Some(&no_filters), &mammals),
+            Some("projecting needs a connection that takes set_filter")
         );
         let (zoo, _handle) = live_zoo();
         assert_eq!(

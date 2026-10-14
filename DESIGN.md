@@ -19,7 +19,9 @@ process, deeper than one level and of a token's other nets (§3.5), panning
 and zooming the panes, and token colours. Slice 10 (§9), on 2026-10-13:
 tokens moving along the drawn edges (§3.8), and a speed control and key
 tooltips (§3.9). Slice 11 (§9), on 2026-10-14: the input edges that accept
-an empty place, drawn with a hollow arrowhead (§3.10).** This document covers one change:
+an empty place, drawn with a hollow arrowhead (§3.10). Slice 12 (§9), the
+same day: inner views and the projection over HTTP, petritype-server
+relaying both (§3.4 to §3.6).** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -127,10 +129,10 @@ pub trait Transport: Send + Sync + 'static {
     /// The far end already holds a loaded net and does not speak
     /// `describe` or `load` (§3.4).
     fn skips_handshake(&self) -> bool { false }
-    /// A request can name an inner net by `nested_id` (§3.5); false for
-    /// `HttpTransport`.
+    /// A request can name an inner net by `nested_id` (§3.5); true for
+    /// every transport here, `HttpTransport` included since slice 12.
     fn addresses_inner_nets(&self) -> bool { true }
-    /// The far end takes `set_filter` (§3.6); false for `HttpTransport`.
+    /// The far end takes `set_filter` (§3.6); likewise.
     fn sets_filters(&self) -> bool { true }
 }
 ```
@@ -155,7 +157,14 @@ pub trait Transport: Send + Sync + 'static {
   test pushed. Public, because it is how a user tests their own app too.
 - **`HttpTransport`**, with the cargo feature `http`: a net already loaded
   on a petritype-server worker, requests as the server's HTTP routes and
-  notifications as server-sent events. As built (slice 5), §3.4.
+  notifications as server-sent events. As built (slice 5), §3.4; inner nets
+  and the projection over it since slice 12.
+
+The two capabilities stay the mechanism by which a transport says no: one
+that cannot name an inner net refuses every inner view (`descend needs a
+connection that can name an inner net`, §3.5), and one that takes no
+`set_filter` refuses the projection (`projecting needs a connection that
+takes set_filter`, §3.6). Every transport of this crate says yes.
 - Tests also drive the Rust runner's `Owner` in process, behind the same
   trait, as a dev-dependency on `petritype-runner`: every request line goes
   to `Owner::handle` and its lines come back. That gives real Rust-shaped
@@ -260,12 +269,26 @@ blocking, on `std` threads.
   `get_place_tokens` `GET /places/{place}/tokens?offset=&limit=`, `step`,
   `start`, `stop` and `reset` `POST /execution/...`, `inject` `POST
   /inject` with `{place, token}`, `enable` and `disable` `POST
-  /transitions/{name}/enable` or `/disable`. A query parameter the params
-  lack is left out, and a path segment is percent-encoded as the server's
-  `quote(text, safe='')` does. Each request runs on a thread of its own
-  (connect timeout 10 s; read timeout 60 s for `start` and `reset`, 30 s
-  otherwise), so a slow `step` does not hold up a `get_token` sent after
-  it, and `send` never blocks. A 2xx body is the `result`. An error status
+  /transitions/{name}/enable` or `/disable`; since slice 12, `query` `POST
+  /query` with `{filter?, token_limit?}`, `distinct` `GET
+  /distinct?key=&places=` (`places` repeated, one parameter a place), and
+  `set_filter` `POST /filter` with `{filter?}`. An inner net's `path` and
+  `nested_id` (§3.5) ride the reads as query parameters, after the
+  method's own (`get_state`, `get_log`, `get_token`, `get_place_tokens`,
+  `distinct`), and the bodies of `inject`, `query` and `set_filter` as
+  fields; `step`, `start`, `stop`, `reset`, `enable` and `disable` act on
+  the outer net only, and one that names an inner net is answered
+  `invalid_params` without a request, as a net process answers it, where
+  the server would drop the address and drive the outer net. The client
+  id (§3.6) rides last, as `client=`, on the reads the server projects
+  (`get_state`, `get_place_tokens`, `get_token`, `query`) and on `POST
+  /filter`. A query parameter or body field the params lack, or give as
+  `null`, is left out; a query value is percent-encoded, and so is a path
+  segment, as the server's `quote(text, safe='')` does, so a path's `#` is
+  `%23`. Each request runs on a thread of its own (connect timeout 10 s;
+  read timeout 60 s for `start` and `reset`, 30 s otherwise), so a slow
+  `step` does not hold up a `get_token` sent after it, and `send` never
+  blocks. A 2xx body is the `result`. An error status
   whose body carries a string `reason` (a protocol error, or one of the
   control plane's own refusals: `worker_unreachable`, `not_loaded`,
   `not_assigned`, `net_not_found`, `timeout`) is an error with that code
@@ -282,16 +305,25 @@ blocking, on `std` threads.
   `None`.
 - **The stream.** One thread reads `GET /api/nets/{net}` for the net's
   `worker_id`, then the worker's stream, `GET
-  /api/workers/{worker}/events?after=N` with `Accept: text/event-stream`
-  and no read timeout, line by line. Each event's `data` is the worker's
-  envelope `{seq, scope, net_id, kind, ts, data, marking_version,
-  running}`. The net's own events (`scope: "net"` and its `net_id`) become
-  notification lines `{method: kind, params: data}`, except
-  `subprocess_output`, whose `text` goes to `Transport::stderr` and so to
-  `RemoteNet::log`, and `memory_stats` and `log`, which are dropped. Other
-  nets' events and the worker's own are dropped. The thread keeps
-  `stream_version`, the envelope `marking_version` of the net's latest
-  event, moved under the same lock as the line it came with.
+  /api/workers/{worker}/events?after=N&client=C` with `Accept:
+  text/event-stream` and no read timeout, line by line. Each event's
+  `data` is the worker's envelope `{seq, scope, net_id, kind, ts, data,
+  marking_version, running}`. The net's own events (`scope: "net"` and its
+  `net_id`) become notification lines `{method: kind, params: data}`,
+  `nested` and `hidden` among them, except `subprocess_output`, whose
+  `text` goes to `Transport::stderr` and so to `RemoteNet::log`, and
+  `memory_stats` and `log`, which are dropped. Other nets' events and the
+  worker's own are dropped. The thread keeps `stream_version`, the
+  envelope `marking_version` of the net's latest event (a `nested`
+  envelope carries the loaded net's, which an inner event does not move),
+  and since slice 12, per nested id, the inner `marking_version` of that
+  net's latest `nested` event, each moved under the same lock as the line
+  it came with; an outer `reloaded` forgets the inner ones, every inner net
+  being minted afresh (protocol §12.6). An event with `seq` 0 that is not
+  a `stream_gap` is the control plane's own word to this connection (the
+  `projection` announcement, §3.6): it is handed over if it is the net's,
+  and moves neither the cursor nor the reconnect wait, since it says
+  nothing of the worker.
 - **Cursor rules**, petrivelte's (`openCursor` and `advanceCursor` in
   `frontend/src/lib/workerStream.ts`). The first connection asks
   `after=1000000000000`, so the worker replays nothing and sends one
@@ -332,10 +364,28 @@ blocking, on `std` threads.
   answer are applied when they come, the stepper having moved on; if they
   never come, the stream's reopen or the next notification's version is a
   gap, and the whole state is fetched again. Reads, errors and answers
-  without a version are handed over at once.
+  without a version are handed over at once. Versions are per net
+  (protocol §12.3): since slice 12 an answer about an inner net, known by
+  the `nested_id` its request named (or its answer gave, for a request by
+  `path`), is weighed against that net's own baselines, the inner version
+  of its latest `nested` event and of the latest answer about it, and
+  moves neither of the loaded net's. So an `inject` into an inner net,
+  answered at the inner net's version, waits for its `nested` `added`, and
+  the change is seen as from outside any firing (§3.5) rather than claimed
+  by the next outer `launched`. An inner net known by path alone, its
+  answer not naming its nested id, cannot be matched to its events, and
+  its answer is handed over at once.
 - **The stale rule.** Over a relay a `get_state` answer can overtake the
   notifications it already reflects, so a state notification at or below
   the mirror's version applies nothing and is not a gap (§4.1).
+- **The filter gate** (slice 12). On a pipe every request after
+  `set_filter` is read through the new filter, and the viewer sends a
+  whole `get_state` right after it (§3.6). Over HTTP each request runs on
+  a thread of its own and could reach the server first, so every request
+  waits on its thread, before it is made, until every `set_filter` sent
+  before it has been answered, and a `set_filter` until the ones before
+  it have. `send` still never blocks; a filter answered slowly delays the
+  requests sent after it, never the ones before.
 - **A dead transport.** A token the server refuses (401 on any route), a
   net row that cannot be read or has no `worker_id`, or an event stream
   answered with an error status (401, 403, 404, the control plane's 400
@@ -346,15 +396,14 @@ blocking, on `std` threads.
   fails the same way. `RemoteNet` closes as it does for a pipe. A 403 on a
   route that changes the net (a `read` token driving it) is only that
   request's error.
-- **Not yet.** The control plane does not relay `get_place_tokens` (the
-  worker has the route; a server follow-up). Its plain 404 reaches
-  `RemoteNet` as `http_404` and ends that place's paging, so a capped place
-  knows only what the notifications tell it until the next resync. A
-  transient worker outage is met only by the stream's reconnect: a
-  `get_state` refused `worker_unreachable` meanwhile closes the connection,
-  as any refused `get_state` does (§9, slice 2); riding out an outage is
-  for a later slice. The worker is looked up once, so a net moved to
-  another worker while connected is not followed.
+- **Not yet.** A transient worker outage is met only by the stream's
+  reconnect: a `get_state` refused `worker_unreachable` meanwhile closes
+  the connection, as any refused `get_state` does (§9, slice 2); riding
+  out an outage is for a later slice. The worker is looked up once, so a net moved to
+  another worker while connected is not followed. (`get_place_tokens`,
+  listed here until slice 12, is relayed by the control plane since 6
+  October 2026; an older one's plain 404 reaches `RemoteNet` as
+  `http_404` and ends that place's paging, as a test still checks.)
 
 ### 3.5 Nested nets: the badge, and inner nets four ways
 
@@ -550,16 +599,25 @@ the cabin meant losing it.
   ring in the theme's firing colour (`Palette::firing`, the colour of the
   transition a step chose). The fired count of an inner view reads `fired:
   3 inner | 5 outer`: its own firings, and the outer ones that touched it.
-- **The HTTP limit.** petritype-server does not relay `nested_id` yet.
-  `Transport::addresses_inner_nets`, true by default, is false for
-  `HttpTransport`, and every inner view is refused with `descend needs a
-  direct runner`: `descend` and `open_inner`, the side panel (which says
-  so), a window (the canvas's notice says so) and a peek (nothing is asked).
-  Badges work over HTTP: they need no address.
+- **Over HTTP** (slice 12, 2026-10-14; until then refused with `descend
+  needs a direct runner`). petritype-server relays an inner net's address
+  since 12 October 2026, so every inner view works over `HttpTransport` as
+  over a pipe: the reads that name a view by `nested_id` carry it as a
+  query parameter, an `inject` into an inner net carries it in its body
+  (§3.4), and the `nested` notifications come on the event stream like any
+  other, to be routed above. What a relay does not give, the transport
+  restores: the answer to an `inject` into an inner net, at that net's
+  version, waits for that net's `nested` event (the hold rule, §3.4). A
+  transport that cannot name an inner net
+  (`Transport::addresses_inner_nets` false) still refuses every inner view,
+  with `descend needs a connection that can name an inner net`: `descend`
+  and `open_inner`, the side panel (which says so), a window (the canvas's
+  notice says so) and a peek (nothing is asked); badges work without, as
+  they need no address.
 - **Controls and status.** The status line begins with the breadcrumb
   while the canvas shows an inner net, `transit > Depot/#17/cabin`, then
-  the notice if there is one (`inner net gone: reset`, `descend needs a
-  direct runner`), then the outer note, and says `fired: 0 inner | 1 outer`
+  the notice if there is one (`inner net gone: reset`, `descend waits for
+  the inner net`), then the outer note, and says `fired: 0 inner | 1 outer`
   and `Backspace: up` before `F: fit`. The notice (`RemoteNet::notice`)
   stays until the next descend or ascend. `descend_blocker(place, token)`
   says why a descend, a window or the panel would do nothing; the inspector
@@ -588,8 +646,7 @@ the cabin meant losing it.
   into place, token and net. A touch is put down to the firing of the net
   just above (the loaded net's, or the parent view's, each remembered from
   its `launched` to its landing). The panel, a window and the peek work on
-  a token of whatever net the canvas shows. Over HTTP every view is still
-  refused.
+  a token of whatever net the canvas shows, over a pipe or HTTP alike.
 - **A token's other nets** (slice 9). `descend_net`, `descend_net_blocker`
   and `open_inner_net` take the net's number in the token's own order;
   `Enter`, a double-click, Descend and Window take the first. The inspector
@@ -646,9 +703,8 @@ the cabin meant losing it.
   `F` fits the pane under the pointer, or the inner window that has the
   focus, and the canvas otherwise. A click in the panel that moved less than
   `CLICK_SLOP` is still a `PaneClick`.
-- **Not yet.** Inner views over HTTP, until the server relays `nested_id`.
-  Keys of inner tokens by path. The projection of a net a pane shows (the
-  token filter is the canvas's).
+- **Not yet.** Keys of inner tokens by path. The projection of a net a
+  pane shows (the token filter is the canvas's).
 
 ### 3.7 Token colours
 
@@ -772,8 +828,10 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   the net shown, as `RemoteNet::query_answer`. The viewer does not use it
   itself; it is there for an app that wants the matching tokens' data. Both
   requests name the inner net shown by its nested id (§3.5). Over HTTP
-  petritype-server has no route for either yet: the transport answers
-  `unsupported`, which is logged, and the mirror's own values stand in.
+  they are the server's `POST /query` and `GET /distinct` (§3.4) since
+  slice 12; until then the transport answered `unsupported` and the
+  mirror's own values stood in. `distinct` is not projected; `query`
+  without a filter is answered through the connection's.
 - **The projection** (built 2026-10-12, slice 9; deferred on 2026-10-09,
   §10). `TokenFilter::projected`, off by default, has the connection
   project the net the canvas shows through the effective filter
@@ -788,9 +846,67 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   a whole `get_state`, which brings the hidden tokens back. When the canvas
   changes net, the old net's projection ends and the new one's begins; a
   load or a reset ends it in the process (protocol §13.4), and the next
-  frame sets it again. It needs a pipe: `Transport::sets_filters` is false
-  for `HttpTransport`, and a net in process has no connection. The filter
-  stays the canvas's: a pane draws its net whole.
+  frame sets it again. A projection follows the view it was set on and is
+  cleared when that view goes (slice 12): when the canvas ascends from a
+  projected inner net and the net's view closes, the far end is told to
+  drop the filter by the nested id the projection keeps (`set_filter
+  {nested_id}`, nothing read back, since nothing follows that net any
+  more), over a pipe and over HTTP alike, so that a later view of the same
+  net, unprojected, reads it whole. A view held by another presentation
+  stays open, and its net is cleared and read back as above; a view whose
+  net is gone needs no clear, its filter having gone with it. A net in process has no connection, and a transport
+  that says `Transport::sets_filters` false refuses it; every transport of
+  this crate takes it. The filter stays the canvas's: a pane draws its net
+  whole.
+- **Over HTTP** (slice 12, 2026-10-14; until then refused). petritype-server
+  never passes `set_filter` to the net process, whose one connection the
+  worker's mirror, the notebook SDK and every viewer share; it keeps a
+  filter per client and projects that client's reads and stream itself,
+  as the protocol asks of a relay (§13.4; the server's
+  `RUNTIMES_AND_PROTOCOL.md`, "Nested nets, keys and the projection through
+  the relay"). The client is an opaque id: `HttpTransport` mints one at
+  construction, a UUID, and sends it as `client=` on the event stream, on
+  the reads the server projects (`get_state`, `get_place_tokens`,
+  `get_token`, `query`) and on `POST /filter`, which `set_filter` becomes,
+  `{filter?, path?, nested_id?}` in its body (§3.4). It sends it on every
+  such read whether or not a filter is set, which the server answers as
+  it would without (one id per connection, so two viewers of one net, or
+  one viewer's two connections, are projected apart). The viewer's traffic
+  is the pipe's: `set_filter`, then the whole `get_state`, which the
+  filter gate (§3.4) keeps from reaching the server first. The projected
+  reads answer as a process under a connection filter does, each place's
+  `count` true and `matching` exact (the server pages the rest of a large
+  place to count it), and the stream brings `hidden` in place of what the
+  filter hides, so the counting rules below hold unchanged. What the
+  server refuses: a filter with a `{key, param}` clause, `422
+  invalid_params` (`a client's filter is applied by the relay, which
+  projects by values only; ...`), since only the net process knows a
+  parameter's value; a place the net does not have, `404 unknown_place`;
+  past 256 filters a user, `429 too_many_filters`. The server may also
+  lose a filter: it keeps them in memory, so a restart drops them, and it
+  drops one an hour after its last use, a stream open with the client
+  counting as a use. A stream opened with the client id therefore begins
+  with one `projection` line per net of the user on that worker
+  (`{net_id, nested_id?, filter}`, the filter held, or `filter: null`
+  without a `nested_id` when it holds none on the net), seq 0, which the
+  transport hands over as a notification of the net. `RemoteNet` compares
+  the line for its net with the projection it holds: the same filter for
+  the address it projects means it stands; none on the net, or another
+  filter at that address, means the server lost it, and it is set again
+  at once and the state read again through it (`projection set again: the
+  relay no longer held it` in the log), superseding the read the stream's
+  reopen asked for. A line about another address says nothing of this one
+  and is ignored.
+- **A refused projection** (slice 12). A `set_filter` the far end refuses
+  (over HTTP, a `{key, param}` clause; on either, a filter the far end
+  cannot read, or an inner net gone meanwhile) ends the projection on the
+  viewer's side: the net is not projected, so its counts are the view
+  filter's again and the whole state read after it, which comes back
+  unfiltered, is installed as such; the status line's notice and the log
+  say `projection refused:` and the far end's message. The projection stays asked for, so that the same
+  filter is not sent again every frame; a change of it is sent, and stands
+  or falls on its own. Only the refusal of the latest `set_filter` for that
+  net counts, so a refusal overtaken by a change does not undo it.
 - **Counts under the projection.** The mirror keeps them true. A `hidden
   {kind, place}` moves the version by one and the place's `count` by its
   kind, `added` up, `removed` down, `mutated` neither, as before; `matching`
@@ -810,7 +926,11 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   while a whole state is on its way. The answer reflects every line read
   before it and none after (protocol §3), so on a pipe it is at the
   mirror's version, and each place's `count` and `matching` are taken from
-  it; at another version it is asked again. `NetView::projected_matching`
+  it. Over HTTP an answer can overtake the stream (slice 12): one ahead of
+  the mirror is kept until the mirror reaches its version, taken then,
+  and covers every doubt up to that version meanwhile, so a busy net is
+  not asked again and again while the stream catches up; one behind the
+  mirror is asked again, as before. `NetView::projected_matching`
   gives the matching count, `HiddenTokens` counts a projected place's
   hidden tokens as its count less its matching (there are no entities to
   count), recounted whenever the version or the connection's revision moves,
@@ -818,9 +938,9 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
 - **What it shows.** The filter bar has a Project button beside clear,
   always there: lit in the theme's active colour while projecting, dim when
   it would do nothing, with a tooltip saying why (`projecting needs a remote
-  net: a net in process has no connection`, `projecting needs a direct
-  runner: the server has no set_filter`, `set a token filter to project the
-  net through it`); a dim one does nothing. The banner reads `5 tokens
+  net: a net in process has no connection`, `projecting needs a connection
+  that takes set_filter`, `set a token filter to project the net through
+  it`); a dim one does nothing. The banner reads `5 tokens
   hidden by filter, projected | clear`, the status line `filter: class in
   {Mammal}, projected`, and the inspector's place panel `count: 1 of 2
   match, projected` and `Tokens (1 hidden)`.
@@ -1237,7 +1357,7 @@ line shows `mode: read-only`.
   The phase is named without the net, which the overview shows. While an
   inner net is shown (§3.5) the line begins with the breadcrumb,
   `transit > Depot/#17/cabin`, then the notice if there is one (`inner net
-  gone: reset`, `descend needs a direct runner`), then for a moment the
+  gone: reset`, `projection refused: ...`), then for a moment the
   outer firing that touched the inner net (`outer: Board Depot`), counts
   its firings `fired: 0 inner | 1 outer`, and says `Backspace: up` before
   `F: fit`. Since slice 9 the breadcrumb lists every level, `transit >
@@ -1256,9 +1376,9 @@ line shows `mode: read-only`.
   with Descend, Window and Panel buttons of its own (slice 9: Descend shows
   that net on the canvas, Window opens it in a window, Panel unfolds the
   side panel on it; each chooses it for the panel; Descend and Window dim
-  when they would do nothing), then `Enter: descend`, or why not: HTTP that
-  it needs a direct runner, a token of the panel's net that it is
-  descended into from the canvas. A token of an inner net the canvas shows
+  when they would do nothing), then `Enter: descend`, or why not: a
+  transport that cannot name an inner net that it needs one that can, a
+  token of the panel's net that it is descended into from the canvas. A token of an inner net the canvas shows
   is a token like any other, at any depth.
 - **Peek** (§3.5). Under that, for a token the canvas could descend
   into, what the peek into the net the side panel shows for it (its first
@@ -1340,6 +1460,7 @@ carries each of them; the last two rows are what it does not.
 | a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
 | an edge that accepts an empty place (hollow arrowhead) and its kind (inspector) | `kind: "drain"` / `"survey"` (§3.10) |
 | a projection: only the matching tokens told of, and every count true | `set_filter {filter}` and `set_filter` without one, each followed by `get_state`; `matching` on a place's marking and a page; `hidden {kind, place}`; `get_state {token_limit: 0}` when an `added`, a `removed` or a firing's lists leave the counts in doubt (§3.6) |
+| over HTTP: inner nets, and this viewer's projection | `path` and `nested_id` on the server's routes; `client=` on the stream, the projected reads and `POST /filter`; the stream's `projection {net_id, nested_id?, filter}` (§3.4, §3.6) |
 | tie-break, resettable, executor (overview) | local only |
 | the chosen transition before its body runs | local and Rust only (§5) |
 
@@ -1641,6 +1762,58 @@ Slices, each with tests, each approved before it starts:
    than included by path, since the sibling checkout carries it only from
    slice 22 on; one script for the three tests (`the_shop_script`, in
    `tests/common`).
+
+12. **Inner views and the projection over HTTP** (§3.4, §3.5, §3.6), on
+   petritype-server's relay of both ("Relay inner nets, keys and queries;
+   project per client", 14 October 2026), 2026-10-14. `HttpTransport`
+   names an inner net on every route that takes one (`path` and
+   `nested_id` as query parameters of the reads, fields of the `inject`,
+   `query` and `set_filter` bodies), refuses one named to a method that
+   acts on the outer net only, and gains `query` (`POST /query`),
+   `distinct` (`GET /distinct`) and `set_filter` (`POST /filter`); it
+   mints a client id and sends it on the event stream, the projected reads
+   and the filter route; it holds an inner net's answers against that
+   net's own versions; it keeps every request behind the `set_filter`s
+   sent before it (the filter gate); and it hands over the stream's
+   `projection` announcement, which moves no cursor. Both capabilities are
+   true for it, and the refusal texts name the capability, not the
+   transport. `RemoteNet` reads the `projection` line
+   (`Notification::Projection`) and sets again a projection the server
+   lost, ends a projection the far end refused (`projection refused: ...`
+   on the status line and in the log), and keeps a count read that came
+   ahead of the stream until the mirror reaches its version. In-crate
+   tests of the routes (every address, the outer-only refusals, `query`,
+   `distinct` and `set_filter`), the client id, the gate, the per-net hold
+   and the `projection` line; the fake control plane (`tests/control_plane`)
+   grows query-aware routes (`on_where`, `once_where`), routes answered from
+   the request (`on_with`), arrival and answer times, the server's filter
+   route and its refusal (`filter_route`), and the `nested` and
+   `projection` envelopes; and `tests/remote_http.rs` covers a descent over
+   HTTP with the cabin's events routed to its view, the peek, the side
+   panel and a window sharing one view, an inject into the cabin by its
+   nested id whose answer waits for the cabin's event, a projection set
+   through the filter route with the state read after it, its exact counts,
+   a hidden arrival, a crossing whose count read comes ahead of the stream
+   and is taken when the stream catches up, and the projection cleared, a
+   `{key, param}` clause refused and shown, and a stream that says the
+   filter stands and one that lost it; `tests/keys.rs` adds, on the
+   scripted runner, that only the latest `set_filter`'s refusal ends the
+   projection. The two tests that checked the
+   refusals over HTTP (slices 6, 8 and 9) gave way to these, and three
+   tests of routes and reconnects now expect the client id. Settled on the way: the client id on
+   every projected read, not only once a filter is set; the gate covering
+   every request after a `set_filter`, not the reads alone; the
+   announcement handled by `RemoteNet`, which owns the projection, rather
+   than by the transport; a refused projection ending on the viewer's
+   side; the parked count read; the outer-only methods refused by the
+   transport rather than sent and dropped by the server. A follow-up on
+   the branch: a projection keeps the nested id of the net it is on, and
+   the view's closing (the canvas ascending from it) clears the filter by
+   that id, on both transports; until then the clear was sent only for a
+   net still followed, and the far end kept the filter of a closed view's
+   net, through which a later unprojected view of that net was read
+   (`a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it`
+   in `tests/nested.rs` and `tests/remote_http.rs`).
 
 ## 10. Decisions of this pass
 
@@ -1999,9 +2172,48 @@ Slices, each with tests, each approved before it starts:
   `-`, `+`, the letters) would otherwise be a command too. It takes six
   digits at most, more than any time needs, so that it cannot grow
   without end; whatever is typed is clamped by `Pace::set_step_tween`.
+- **One client id per connection, on every projected read** (2026-10-14,
+  slice 12). The server keeps a filter per (user, net, inner net, client),
+  so the id is what keeps two viewers of one net, or two connections of
+  one viewer, from projecting each other. It is minted by the transport at
+  construction and lives as long as it does: a reconnect of the stream is
+  the same client, which is why the stream's `projection` line can say
+  whether a filter still stands. It rides every read the server projects,
+  filter or none: the server answers a client without a filter as it
+  answers no client, and one rule needs no record in the transport of
+  which nets, outer or inner, hold a filter.
+- **The filter gate holds every request, not the reads alone** (2026-10-14,
+  slice 12): a `set_filter` is a click, its answer is quick (the server
+  reads the net's state with no tokens), and one rule (nothing overtakes a
+  filter change) is simpler to hold than a list of the routes a filter
+  projects.
+- **`RemoteNet` reacts to the stream's `projection` line, not the transport**
+  (2026-10-14, slice 12): the projection is `RemoteNet`'s, which knows what
+  it set and on which net, and setting it again is its own `set_filter`
+  then `get_state`, as after a load or a reset (§3.6). The transport
+  passes the line on as it passes `stream_gap`. Only a line that says the
+  net holds no filter, or another at the address projected, is acted on:
+  the server lists the filters it holds, so a missing one could only be
+  told by the end of the list, which the stream does not mark.
+- **A refused projection ends on the viewer's side** (2026-10-14, slice 12).
+  The relay refuses a `{key, param}` clause it cannot evaluate; left as it
+  was, the mirror would call its net projected and read every count as
+  matching, while the reads came back whole. The net goes back to the view
+  filter, and the status line says why. The same `set_filter` is not sent
+  again; a change of the filter is.
+- **A projection is cleared with the view it was set on** (2026-10-14,
+  slice 12), in `close_inner`, when the view closes, rather than at the
+  next frame's `project`: the view's address goes with it, so the
+  projection keeps the nested id, and the clear does not depend on the
+  token filter's system running again. `project` still clears a projected
+  net no longer followed by that id, should a view go another way.
+- **A count read ahead of the mirror waits for it** (2026-10-14, slice 12),
+  rather than being asked again: over HTTP the answer often overtakes the
+  stream on a running net, and asking again until the two met would poll
+  for as long as the net ran. On a pipe an answer is never ahead.
 - **Not in these slices:** enable and disable from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
-  richer local token view (`local()` is where it would go); inner views
-  over HTTP (§3.5); the projection of a net a pane shows; keys of inner
-  tokens by path (`NETS_AS_TOKENS.md` R8); a search over labels (keys are
-  the searchable surface, spec R7).
+  richer local token view (`local()` is where it would go); the
+  projection of a net a pane shows; keys of inner tokens by path
+  (`NETS_AS_TOKENS.md` R8); a search over labels (keys are the searchable
+  surface, spec R7).

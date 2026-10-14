@@ -6,21 +6,24 @@
 //! event stream, `/api/workers/{worker}/events`, read on one more thread.
 //! Both write lines in the protocol's shapes into one queue that
 //! [`receive`](Transport::receive) drains, so [`RemoteNet`](crate::RemoteNet)
-//! reads them as it reads a pipe. Two things a pipe gives and a relay does
+//! reads them as it reads a pipe. Three things a pipe gives and a relay does
 //! not are restored here: a request's notifications come before its
-//! response (the hold rule, in `receive`), and a stretch of the stream that
-//! was lost is said out loud, as a `stream_gap` notification.
+//! response (the hold rule, in `receive`), a request sent after `set_filter`
+//! is read through the new filter (the filter gate, in `send`), and a
+//! stretch of the stream that was lost is said out loud, as a `stream_gap`
+//! notification.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Write as _};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::log::{debug, warn};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use ureq::config::Config;
 use ureq::http::{Response, StatusCode};
 use ureq::{Agent, Body};
@@ -59,19 +62,45 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 ///
 /// Each request line becomes one of the server's routes under
 /// `/api/nets/{net_id}` (`get_state` is `GET /execution/state`, `step` is
-/// `POST /execution/step`, and so on), sent with `Authorization: Bearer
-/// <token>` on a thread of its own, so a slow `step` does not hold up a
-/// `get_token` sent after it. Its answer becomes the response line:
-/// `{id, result}` for a 2xx, `{id, error: {code, message}}` otherwise, with
-/// the protocol's code from the body's `reason` when it carries one,
-/// `http_<status>` when it does not, `unreachable` when the request did not
-/// get an answer at all, and `unsupported` for `describe`, `load`,
-/// `set_param` and anything else the server has no route for (no request is
-/// made for those). Notifications arrive on the event stream of the net's
-/// worker, read on one more thread: the net's own events become notification
-/// lines, a `subprocess_output` line goes to [`stderr`](Transport::stderr),
-/// and everything else on the stream (other nets, the worker's own events,
+/// `POST /execution/step`, `set_filter` is `POST /filter`, and so on), sent
+/// with `Authorization: Bearer <token>` on a thread of its own, so a slow
+/// `step` does not hold up a `get_token` sent after it. Its answer becomes
+/// the response line: `{id, result}` for a 2xx, `{id, error: {code,
+/// message}}` otherwise, with the protocol's code from the body's `reason`
+/// when it carries one, `http_<status>` when it does not, `unreachable`
+/// when the request did not get an answer at all, and `unsupported` for
+/// `describe`, `load`, `set_param` and anything else the server has no
+/// route for (no request is made for those). Notifications arrive on the
+/// event stream of the net's worker, read on one more thread: the net's own
+/// events become notification lines, `nested` and `hidden` among them, a
+/// `subprocess_output` line goes to [`stderr`](Transport::stderr), and
+/// everything else on the stream (other nets, the worker's own events,
 /// `memory_stats` and `log`) is dropped.
+///
+/// **Inner nets.** A request that names an inner net, by `nested_id` or
+/// `path` (protocol §12.1), names it on the route as the server takes it:
+/// as query parameters of `get_state`, `get_place_tokens`, `get_token`,
+/// `get_log` and `distinct`, and as fields of the body of `inject`, `query`
+/// and `set_filter`. `step`, `start`, `stop`, `reset`, `enable` and
+/// `disable` act on the outer net only, and one that names an inner net is
+/// answered `invalid_params` without a request, as a net process answers
+/// it. So [`addresses_inner_nets`](Transport::addresses_inner_nets) is true,
+/// and every inner view works as over a pipe (DESIGN §3.5).
+///
+/// **A filter per client.** The server never passes `set_filter` to the net
+/// process, whose one connection every viewer shares; it keeps a filter per
+/// client and projects that client's reads and stream itself (protocol
+/// §13.4). The transport mints a client id at construction, an opaque UUID,
+/// and sends it as `?client=` on the event stream, on the reads the server
+/// projects (`get_state`, `get_place_tokens`, `get_token`, `query`) and on
+/// the filter route that `set_filter` becomes. The server refuses a
+/// `{key, param}` clause, which it cannot evaluate, with `invalid_params`,
+/// and that is the answer `set_filter` gets. A stream opened with the id
+/// first says which of the client's filters stand, one `projection` line
+/// per net, which this transport hands over as a notification like any
+/// other; [`RemoteNet`](crate::RemoteNet) sets again a projection the
+/// server no longer holds. So [`sets_filters`](Transport::sets_filters) is
+/// true.
 ///
 /// **Order.** A net process writes a request's notifications before its
 /// response (protocol §3), and the mirror and the stepper depend on it
@@ -80,8 +109,11 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 /// held back when its `marking_version` is above two baselines: the version
 /// of the net's latest event on the stream, and the version of the latest
 /// answer handed over that carried one (a `get_state` answer among them).
-/// It is handed over, after the notification lines, once the stream reaches
-/// its version. An answer that changed nothing is not held, even on a quiet
+/// Versions are per net (protocol §12.3), so an answer about an inner net,
+/// an `inject` into one, is weighed against that net's own: the version of
+/// its latest `nested` event, and of the latest answer about it. It is
+/// handed over, after the notification lines, once the stream reaches its
+/// version. An answer that changed nothing is not held, even on a quiet
 /// stream, since the last answer already said where the net is; and both
 /// baselines are the latest, not the highest, so they follow a net whose
 /// versions start over after a reload or a worker restart. An answer is
@@ -89,6 +121,9 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 /// wedge the controls. Notifications that come later than that are applied
 /// when they come; if they never come, the stream's reopen, or the next
 /// notification's version, is a gap that fetches the whole state again.
+/// And every request sent after a `set_filter` waits on its thread until
+/// the server has answered the filter, so that the state read that follows
+/// it is read through it, as on a pipe.
 ///
 /// **Gaps.** The stream is reopened when it ends, after a second, or after
 /// a wait that doubles up to thirty seconds while the server reports the
@@ -102,16 +137,14 @@ const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 /// or an event stream the server refuses with an error status ends the
 /// transport: once the lines already queued are handed over,
 /// [`receive`](Transport::receive) and [`send`](Transport::send) fail with
-/// the reason. A token of scope `read` is enough to watch; the routes that
+/// the reason. A token of scope `read` is enough to watch, and to set a
+/// filter, which changes only what this client is shown; the routes that
 /// change the net need `operate`, and refuse a `read` token with a 403
 /// that comes back as that request's error.
 ///
 /// There is no `describe` or `load` over HTTP: the net is loaded on the
 /// server's page, and [`skips_handshake`](Transport::skips_handshake) is
-/// true. Nor can a request name an inner net yet, since the server relays
-/// no `nested_id`: [`addresses_inner_nets`](Transport::addresses_inner_nets)
-/// is false, and a token's badge is shown but no inner view of it is opened
-/// (no descent, side panel, window or peek). [`RemoteNet::connect_http`](crate::RemoteNet::connect_http) makes
+/// true. [`RemoteNet::connect_http`](crate::RemoteNet::connect_http) makes
 /// one and connects to it:
 ///
 /// ```no_run
@@ -138,13 +171,25 @@ pub struct HttpTransport {
     net_id: String,
     /// `Bearer <token>`.
     authorization: String,
+    /// The id this connection minted for itself, under which the server
+    /// keeps its filters: sent on the event stream, on the reads the server
+    /// projects and on the filter route.
+    client: String,
     /// Whether the stream thread has been started.
     started: bool,
     /// State-changing answers not yet handed over, oldest first.
     held: Vec<Answer>,
-    /// The `marking_version` of the latest answer handed over that carried
-    /// one: the hold rule's second baseline.
+    /// The `marking_version` of the latest answer about the loaded net
+    /// handed over that carried one: the hold rule's second baseline.
     answered_version: u64,
+    /// The same for each inner net, by nested id.
+    answered_inner: HashMap<String, u64>,
+    /// How many reloads of the loaded net the stream had brought when
+    /// `answered_inner` was last emptied.
+    reloads: u64,
+    /// How many `set_filter` requests have been sent: every request waits
+    /// for the ones sent before it to be answered (the filter gate).
+    filters_sent: u64,
     /// Set once `receive` has failed; every later call repeats it.
     receive_error: Option<TransportError>,
 }
@@ -155,6 +200,7 @@ impl fmt::Debug for HttpTransport {
         f.debug_struct("HttpTransport")
             .field("server", &self.server)
             .field("net_id", &self.net_id)
+            .field("client", &self.client)
             .field("started", &self.started)
             .field("held", &self.held.len())
             .finish_non_exhaustive()
@@ -167,6 +213,9 @@ struct Shared {
     inbox: Mutex<Inbox>,
     /// Set when the transport is dropped; the stream thread checks it.
     stop: AtomicBool,
+    /// Holds each request until the `set_filter` requests sent before it
+    /// have been answered.
+    gate: Gate,
 }
 
 /// What the threads have written and the transport has not yet handed over.
@@ -179,8 +228,15 @@ struct Inbox {
     /// The envelope `marking_version` of the net's latest event (the latest,
     /// not the highest, so that it follows versions that start over),
     /// moved under the same lock as the line it came with: the hold rule's
-    /// first baseline.
+    /// first baseline. A `nested` event's envelope carries the loaded net's
+    /// version, which an inner event does not move.
     stream_version: u64,
+    /// The same for each inner net, by nested id: the inner version of its
+    /// latest `nested` event that carried one.
+    inner_versions: HashMap<String, u64>,
+    /// How many times the loaded net has reloaded, each of which mints
+    /// every inner net afresh (protocol §12.6).
+    reloads: u64,
     /// Why the transport has ended, once it has.
     dead: Option<String>,
 }
@@ -195,6 +251,20 @@ enum Incoming {
     Answer(Answer),
 }
 
+/// Which net a request names, for the hold rule's baselines: each net has
+/// versions of its own (protocol §12.3), so an answer about an inner net is
+/// weighed against that net's events and answers, never the loaded net's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Addressed {
+    /// The loaded net: the request named no inner net.
+    Outer,
+    /// An inner net, by its nested id when the request or its answer gives
+    /// one. One named by `path` alone, in an answer that does not say its
+    /// nested id, cannot be matched to its events, and its answers are
+    /// handed over as they come.
+    Inner(Option<String>),
+}
+
 /// An answer whose result carries a `marking_version`, with that version,
 /// so that `receive` need not read the line again.
 #[derive(Debug)]
@@ -202,6 +272,8 @@ struct Answer {
     line: String,
     /// The `marking_version` its result reflects.
     version: u64,
+    /// The net it is about, whose version that is.
+    net: Addressed,
     /// Whether it answers a state-changing request, which the hold rule
     /// applies to.
     changes_state: bool,
@@ -210,6 +282,51 @@ struct Answer {
     waits: bool,
     /// When it arrived, for the hold limit.
     since: Instant,
+}
+
+/// The order a pipe gives `set_filter`: on a pipe every request after it
+/// is read through the new filter. Over HTTP each request runs on a thread
+/// of its own, so each waits here until every `set_filter` sent before it
+/// has been answered (and a `set_filter` until the ones before it have).
+#[derive(Debug, Default)]
+struct Gate {
+    /// How many `set_filter` requests have been answered, in the order they
+    /// were sent.
+    answered: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl Gate {
+    /// Waits until the first `n` `set_filter` requests have been answered.
+    fn wait(&self, n: u64) {
+        let mut answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
+        while *answered < n {
+            answered = self
+                .moved
+                .wait(answered)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The `n`th `set_filter` request has been answered.
+    fn pass(&self, n: u64) {
+        let mut answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
+        *answered = (*answered).max(n);
+        self.moved.notify_all();
+    }
+}
+
+/// Passes the gate for one `set_filter` when dropped: once its answer is
+/// queued, or if its thread ends any other way.
+struct Passing<'a> {
+    gate: &'a Gate,
+    ticket: u64,
+}
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        self.gate.pass(self.ticket);
+    }
 }
 
 /// The shared state, whatever a panicking holder left it as.
@@ -228,6 +345,21 @@ impl Shared {
         let mut inbox = lock(&self.inbox);
         if let Some(version) = version {
             inbox.stream_version = version;
+        }
+        match kind {
+            "nested" => {
+                let nested_id = data.get("nested_id").and_then(Value::as_str);
+                let inner = data["event"]["params"]["marking_version"].as_u64();
+                if let (Some(nested_id), Some(inner)) = (nested_id, inner) {
+                    inbox.inner_versions.insert(nested_id.to_string(), inner);
+                }
+            }
+            // Every inner net is minted afresh, its versions from the start.
+            "reloaded" => {
+                inbox.inner_versions.clear();
+                inbox.reloads += 1;
+            }
+            _ => {}
         }
         match kind {
             "subprocess_output" => match data.get("text").and_then(Value::as_str) {
@@ -268,10 +400,55 @@ impl Shared {
     }
 }
 
+/// The version the stream has brought `net` to: the envelope version of
+/// the loaded net's latest event, or the inner version of an inner net's
+/// latest `nested` event (none yet is 0); `None` for a net no event can be
+/// matched to.
+fn stream_version(inbox: &Inbox, net: &Addressed) -> Option<u64> {
+    match net {
+        Addressed::Outer => Some(inbox.stream_version),
+        Addressed::Inner(Some(nested_id)) => {
+            Some(inbox.inner_versions.get(nested_id).copied().unwrap_or(0))
+        }
+        Addressed::Inner(None) => None,
+    }
+}
+
+/// A fresh client id, in a UUID's form (version 4): random bits from the
+/// standard library's per-process random keys, mixed with the clock, the
+/// process id and a counter, so that no two transports share one.
+fn mint_client() -> String {
+    static MINTED: AtomicU64 = AtomicU64::new(0);
+    let count = MINTED.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let half = |salt: u64| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(salt);
+        hasher.write_u64(count);
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    // The version's four bits and the variant's two, as RFC 9562 sets them.
+    let high = (half(0) & !0xf000) | 0x4000;
+    let low = (half(1) & !(0b11 << 62)) | (0b10 << 62);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        high >> 32,
+        (high >> 16) & 0xffff,
+        high & 0xffff,
+        low >> 48,
+        low & 0xffff_ffff_ffff
+    )
+}
+
 impl HttpTransport {
     /// A transport to the net `net_id` on the server at `server` (for
     /// example `https://petritype.example`; a trailing slash is ignored),
-    /// with the personal access token `token` (`petri_pat_...`).
+    /// with the personal access token `token` (`petri_pat_...`). It mints
+    /// its client id, under which the server will keep its filters.
     ///
     /// Nothing is sent until the first `send` or `receive`, and nothing
     /// blocks then either: the requests and the event stream run on threads
@@ -289,9 +466,13 @@ impl HttpTransport {
             server: server.trim_end_matches('/').to_string(),
             net_id: net_id.to_string(),
             authorization: format!("Bearer {token}"),
+            client: mint_client(),
             started: false,
             held: Vec::new(),
             answered_version: 0,
+            answered_inner: HashMap::new(),
+            reloads: 0,
+            filters_sent: 0,
             receive_error: None,
         }
     }
@@ -308,6 +489,7 @@ impl HttpTransport {
             server: self.server.clone(),
             net_id: self.net_id.clone(),
             authorization: self.authorization.clone(),
+            client: self.client.clone(),
             cursor: None,
             skipped: false,
             opened: false,
@@ -323,6 +505,31 @@ impl HttpTransport {
             ));
         }
     }
+
+    /// The version of the latest answer about `net` handed over, the hold
+    /// rule's second baseline; `None` for a net no event can be matched to.
+    fn answered(&self, net: &Addressed) -> Option<u64> {
+        match net {
+            Addressed::Outer => Some(self.answered_version),
+            Addressed::Inner(Some(nested_id)) => {
+                Some(self.answered_inner.get(nested_id).copied().unwrap_or(0))
+            }
+            Addressed::Inner(None) => None,
+        }
+    }
+
+    /// An answer with a version is handed over: it is the latest about its
+    /// net.
+    fn hand_over(&mut self, answer: Answer, lines: &mut Vec<String>) {
+        match answer.net {
+            Addressed::Outer => self.answered_version = answer.version,
+            Addressed::Inner(Some(nested_id)) => {
+                self.answered_inner.insert(nested_id, answer.version);
+            }
+            Addressed::Inner(None) => {}
+        }
+        lines.push(answer.line);
+    }
 }
 
 impl Transport for HttpTransport {
@@ -334,7 +541,7 @@ impl Transport for HttpTransport {
         let request: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         let id = request["id"].as_str().unwrap_or_default().to_string();
         let method = request["method"].as_str().unwrap_or_default().to_string();
-        let call = match route(&method, &request["params"]) {
+        let call = match route(&method, &request["params"], &self.client) {
             Ok(call) => call,
             Err((code, message)) => {
                 self.shared
@@ -348,6 +555,10 @@ impl Transport for HttpTransport {
             segment(&self.net_id),
             call.path
         );
+        // The filters sent before it are answered first; a filter is the
+        // next one through the gate.
+        let after = self.filters_sent;
+        let ticket = call.sets_filter.then_some(after + 1);
         let agent = self.agent.clone();
         let authorization = self.authorization.clone();
         let shared = Arc::clone(&self.shared);
@@ -356,6 +567,11 @@ impl Transport for HttpTransport {
             .spawn({
                 let id = id.clone();
                 move || {
+                    let _passing = ticket.map(|ticket| Passing {
+                        gate: &shared.gate,
+                        ticket,
+                    });
+                    shared.gate.wait(after);
                     let (incoming, refused) = perform(&agent, &url, &authorization, &id, &call);
                     if let Some(reason) = refused {
                         shared.die(reason);
@@ -363,10 +579,17 @@ impl Transport for HttpTransport {
                     shared.push(incoming);
                 }
             });
-        if let Err(error) = started {
-            let message = format!("could not start a thread for `{method}`: {error}");
-            self.shared
-                .push(Incoming::Line(error_line(&id, "unreachable", &message)));
+        match started {
+            Ok(_) => {
+                if let Some(ticket) = ticket {
+                    self.filters_sent = ticket;
+                }
+            }
+            Err(error) => {
+                let message = format!("could not start a thread for `{method}`: {error}");
+                self.shared
+                    .push(Incoming::Line(error_line(&id, "unreachable", &message)));
+            }
         }
         Ok(())
     }
@@ -376,11 +599,16 @@ impl Transport for HttpTransport {
             return Err(error.clone());
         }
         self.start();
-        let (incoming, stream, dead) = {
-            let mut inbox = lock(&self.shared.inbox);
-            let incoming: Vec<Incoming> = inbox.lines.drain(..).collect();
-            (incoming, inbox.stream_version, inbox.dead.clone())
-        };
+        let shared = Arc::clone(&self.shared);
+        let mut inbox = lock(&shared.inbox);
+        if inbox.reloads != self.reloads {
+            // The inner nets answered before are gone, and their ids may
+            // come again for new ones.
+            self.reloads = inbox.reloads;
+            self.answered_inner.clear();
+        }
+        let incoming: Vec<Incoming> = inbox.lines.drain(..).collect();
+        let dead = inbox.dead.clone();
         let mut lines = Vec::new();
         for item in incoming {
             match item {
@@ -388,15 +616,15 @@ impl Transport for HttpTransport {
                 Incoming::Answer(mut answer) if answer.changes_state => {
                     // The hold rule: it waits only when its version is
                     // beyond both what the stream and what the answers so
-                    // far have said.
-                    answer.waits =
-                        answer.version > stream && answer.version > self.answered_version;
+                    // far have said of its net.
+                    answer.waits = stream_version(&inbox, &answer.net)
+                        .zip(self.answered(&answer.net))
+                        .is_some_and(|(stream, answered)| {
+                            answer.version > stream && answer.version > answered
+                        });
                     self.held.push(answer);
                 }
-                Incoming::Answer(answer) => {
-                    self.answered_version = answer.version;
-                    lines.push(answer.line);
-                }
+                Incoming::Answer(answer) => self.hand_over(answer, &mut lines),
             }
         }
         // Every state-changing answer goes after the notifications read so
@@ -409,20 +637,22 @@ impl Transport for HttpTransport {
             .partition(|answer| {
                 !answer.waits
                     || dead.is_some()
-                    || answer.version <= stream
+                    || stream_version(&inbox, &answer.net)
+                        .is_none_or(|stream| answer.version <= stream)
                     || now.duration_since(answer.since) >= HOLD_LIMIT
             });
         self.held = waiting;
         for answer in ready {
+            let stream = stream_version(&inbox, &answer.net).unwrap_or_default();
             if answer.waits && answer.version > stream && dead.is_none() {
                 debug!(
                     "handed over an answer at version {} after {HOLD_LIMIT:?}; the stream is at {stream}",
                     answer.version
                 );
             }
-            self.answered_version = answer.version;
-            lines.push(answer.line);
+            self.hand_over(answer, &mut lines);
         }
+        drop(inbox);
         match dead {
             Some(reason) if lines.is_empty() => {
                 // Every line that came before the end has been handed over.
@@ -442,19 +672,9 @@ impl Transport for HttpTransport {
         true
     }
 
-    /// The server relays no `nested_id` yet, so an inner net cannot be
-    /// read through it: [`RemoteNet::descend`](crate::RemoteNet::descend),
-    /// [`RemoteNet::open_inner`](crate::RemoteNet::open_inner) and
-    /// [`RemoteNet::peek`](crate::RemoteNet::peek) say so and do nothing.
-    fn addresses_inner_nets(&self) -> bool {
-        false
-    }
-
-    /// The server has no `set_filter` route, so a projection is refused:
-    /// the token filter stays the viewer's own.
-    fn sets_filters(&self) -> bool {
-        false
-    }
+    // `addresses_inner_nets` and `sets_filters` keep their defaults, true:
+    // the server relays inner nets' addresses and keeps a filter per client
+    // (DESIGN §3.5, §3.6).
 }
 
 impl Drop for HttpTransport {
@@ -479,28 +699,64 @@ struct Call {
     timeout: Duration,
     /// Whether the answer waits for the stream (the hold rule).
     changes_state: bool,
+    /// The net it names, whose version its answer carries.
+    net: Addressed,
+    /// Whether it is `set_filter`, which every request sent after it waits
+    /// for (the filter gate).
+    sets_filter: bool,
 }
 
-/// The route for `method` with `params`, or the error to answer without a
-/// request: `unsupported` for a method the server has no route for,
-/// `invalid_params` for a name a path needs and the params lack.
-fn route(method: &str, params: &Value) -> Result<Call, (&'static str, String)> {
-    let get = |path: String| Call {
+/// The methods that act on the outer net only (protocol §12.3).
+const OUTER_ONLY: [&str; 6] = ["step", "start", "stop", "reset", "enable", "disable"];
+
+/// The route for `method` with `params`, from the connection whose client
+/// id is `client`, or the error to answer without a request: `unsupported`
+/// for a method the server has no route for, `invalid_params` for a name a
+/// path needs and the params lack, an address that is not a string, or an
+/// inner net named to a method that acts on the outer net only.
+///
+/// A query parameter or body field the params lack, or give as `null`, is
+/// left out. An inner net's `path` and `nested_id` go where the server
+/// takes them, after the method's own parameters; `client` goes on the
+/// reads the server projects and on the filter route, last.
+fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static str, String)> {
+    let mut address: Vec<(&'static str, Option<String>)> = Vec::new();
+    for key in ["path", "nested_id"] {
+        match params.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => address.push((key, Some(text.clone()))),
+            Some(_) => {
+                return Err((
+                    "invalid_params",
+                    format!("`{key}` names an inner net and must be a string"),
+                ));
+            }
+        }
+    }
+    let net = match params.get("nested_id").and_then(Value::as_str) {
+        Some(nested_id) => Addressed::Inner(Some(nested_id.to_string())),
+        None if !address.is_empty() => Addressed::Inner(None),
+        None => Addressed::Outer,
+    };
+    if OUTER_ONLY.contains(&method) && net != Addressed::Outer {
+        return Err((
+            "invalid_params",
+            format!("`{method}` acts on the outer net only, and takes no `path` or `nested_id`"),
+        ));
+    }
+    let client = ("client", Some(client.to_string()));
+    let call = |post: bool, path: String, body: Option<Value>, changes_state: bool| Call {
         method: method.to_string(),
-        post: false,
+        post,
         path,
-        body: None,
+        body,
         timeout: READ_TIMEOUT,
-        changes_state: false,
+        changes_state,
+        net: net.clone(),
+        sets_filter: false,
     };
-    let post = |path: &str| Call {
-        method: method.to_string(),
-        post: true,
-        path: path.to_string(),
-        body: None,
-        timeout: READ_TIMEOUT,
-        changes_state: true,
-    };
+    let get = |path: String| call(false, path, None, false);
+    let post = |path: &str| call(true, path.to_string(), None, true);
     let name = |key: &str| {
         params.get(key).and_then(Value::as_str).ok_or_else(|| {
             (
@@ -509,32 +765,98 @@ fn route(method: &str, params: &Value) -> Result<Call, (&'static str, String)> {
             )
         })
     };
-    let number = |key: &str| params.get(key).and_then(Value::as_u64);
+    let number = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+    };
+    // The JSON body: these fields of the params, those present.
+    let body = |keys: &[&str]| {
+        let fields: Map<String, Value> = keys
+            .iter()
+            .filter_map(|&key| {
+                params
+                    .get(key)
+                    .filter(|value| !value.is_null())
+                    .map(|value| (key.to_string(), value.clone()))
+            })
+            .collect();
+        Value::Object(fields)
+    };
+    let query = |own: Vec<(&'static str, Option<String>)>, projected: bool| {
+        let mut query = own;
+        query.extend(address.iter().cloned());
+        if projected {
+            query.push(client.clone());
+        }
+        query
+    };
     Ok(match method {
         "get_state" => get(with_query(
             "/execution/state",
-            &[("token_limit", number("token_limit"))],
+            &query(vec![("token_limit", number("token_limit"))], true),
         )),
         "get_log" => get(with_query(
             "/execution/history",
-            &[("after", number("after")), ("limit", number("limit"))],
+            &query(
+                vec![("after", number("after")), ("limit", number("limit"))],
+                false,
+            ),
         )),
-        "get_token" => get(format!("/tokens/{}", segment(name("id")?))),
-        // The worker has this route; the control plane does not relay it
-        // yet, and answers a plain 404 until it does.
+        "get_token" => get(with_query(
+            &format!("/tokens/{}", segment(name("id")?)),
+            &query(Vec::new(), true),
+        )),
         "get_place_tokens" => get(with_query(
             &format!("/places/{}/tokens", segment(name("place")?)),
-            &[("offset", number("offset")), ("limit", number("limit"))],
+            &query(
+                vec![("offset", number("offset")), ("limit", number("limit"))],
+                true,
+            ),
         )),
+        // `places` repeated, one parameter each.
+        "distinct" => {
+            let mut own = vec![("key", Some(name("key")?.to_string()))];
+            let places = params.get("places").and_then(Value::as_array);
+            for place in places.into_iter().flatten().filter_map(Value::as_str) {
+                own.push(("places", Some(place.to_string())));
+            }
+            get(with_query("/distinct", &query(own, false)))
+        }
+        // A read, though a POST: a filter is a JSON object.
+        "query" => call(
+            true,
+            with_query("/query", std::slice::from_ref(&client)),
+            Some(body(&["filter", "token_limit", "path", "nested_id"])),
+            false,
+        ),
+        // The server keeps the filter for this client; without `filter`
+        // it clears it. It changes only what this client is shown.
+        "set_filter" => Call {
+            sets_filter: true,
+            ..call(
+                true,
+                with_query("/filter", std::slice::from_ref(&client)),
+                Some(body(&["filter", "path", "nested_id"])),
+                false,
+            )
+        },
         "step" | "stop" => post(&format!("/execution/{method}")),
         "start" | "reset" => Call {
             timeout: SLOW_READ_TIMEOUT,
             ..post(&format!("/execution/{method}"))
         },
-        "inject" => Call {
-            body: Some(json!({ "place": params.get("place"), "token": params.get("token") })),
-            ..post("/inject")
-        },
+        "inject" => {
+            let mut fields = json!({ "place": params.get("place"), "token": params.get("token") });
+            for (key, value) in &address {
+                fields[*key] = json!(value);
+            }
+            Call {
+                body: Some(fields),
+                ..post("/inject")
+            }
+        }
         "enable" | "disable" => post(&format!(
             "/transitions/{}/{method}",
             segment(name("transition")?)
@@ -606,11 +928,23 @@ fn perform(
             }
         };
         let version = result.get("marking_version").and_then(Value::as_u64);
+        // An inner net named by path is known by the nested id its answer
+        // carries.
+        let net = match &call.net {
+            Addressed::Inner(None) => Addressed::Inner(
+                result
+                    .get("nested_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            ),
+            net => net.clone(),
+        };
         let line = json!({ "id": id, "result": result }).to_string();
         let incoming = match version {
             Some(version) => Incoming::Answer(Answer {
                 line,
                 version,
+                net,
                 changes_state: call.changes_state,
                 waits: false,
                 since: Instant::now(),
@@ -674,13 +1008,15 @@ fn token_refused(status: StatusCode, body: &str) -> String {
     )
 }
 
-/// `path` with the query parameters that are present.
-fn with_query(path: &str, query: &[(&str, Option<u64>)]) -> String {
+/// `path` with the query parameters that are present, each value
+/// percent-encoded; a key given more than once is repeated, as the server
+/// reads `places`.
+fn with_query(path: &str, query: &[(&str, Option<String>)]) -> String {
     let mut out = path.to_string();
     let mut separator = '?';
     for (key, value) in query {
         if let Some(value) = value {
-            let _ = write!(out, "{separator}{key}={value}");
+            let _ = write!(out, "{separator}{key}={}", segment(value));
             separator = '&';
         }
     }
@@ -711,6 +1047,8 @@ struct Stream {
     server: String,
     net_id: String,
     authorization: String,
+    /// The connection's client id, which the stream is opened with.
+    client: String,
     /// The last sequence number heard, `None` until something has been.
     cursor: Option<u64>,
     /// Whether the current connection asked to skip the replay, which
@@ -796,10 +1134,13 @@ impl Stream {
     fn connect(&mut self, worker: &str) -> Result<(), String> {
         self.skipped = self.cursor.is_none();
         let after = self.cursor.unwrap_or(SKIP_REPLAY_AFTER);
+        // The client id makes the stream this client's: it opens saying
+        // which of its filters stand, and comes through them.
         let url = format!(
-            "{}/api/workers/{}/events?after={after}",
+            "{}/api/workers/{}/events?after={after}&client={}",
             self.server,
-            segment(worker)
+            segment(worker),
+            segment(&self.client)
         );
         // No read timeout: the stream is quiet between events, apart from
         // the server's keepalive comments.
@@ -914,15 +1255,28 @@ impl Stream {
             debug!("skipped an event on the stream that is not a JSON object: {data}");
             return Flow::Go;
         };
-        // The worker is answering: the next reconnect, if any, waits the
-        // shortest time.
-        self.delay = FIRST_RETRY;
         let kind = envelope
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
         let payload = envelope.remove("data").unwrap_or(Value::Null);
+        let seq = envelope.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let ours = envelope.get("scope").and_then(Value::as_str) == Some("net")
+            && envelope.get("net_id").and_then(Value::as_str) == Some(self.net_id.as_str());
+        if seq == 0 && kind != "stream_gap" {
+            // The control plane's own word to this connection, a
+            // `projection` saying which filters stand: no worker sequence,
+            // so no cursor moves, and nothing said of whether the worker
+            // answers.
+            if ours {
+                self.shared.deliver(&kind, payload, None);
+            }
+            return Flow::Go;
+        }
+        // The worker is answering: the next reconnect, if any, waits the
+        // shortest time.
+        self.delay = FIRST_RETRY;
         if kind == "stream_gap" {
             let reason = payload["reason"].as_str().unwrap_or("unknown").to_string();
             let current = payload["current_seq"].as_u64();
@@ -937,7 +1291,6 @@ impl Stream {
             }
             return Flow::Go;
         }
-        let seq = envelope.get("seq").and_then(Value::as_u64).unwrap_or(0);
         let last = self.cursor.unwrap_or(0);
         if seq > 0 && seq <= last {
             // The sequence started over: the worker restarted between two
@@ -947,8 +1300,6 @@ impl Stream {
         } else {
             self.cursor = Some(last.max(seq));
         }
-        let ours = envelope.get("scope").and_then(Value::as_str) == Some("net")
-            && envelope.get("net_id").and_then(Value::as_str) == Some(self.net_id.as_str());
         if ours {
             let version = envelope.get("marking_version").and_then(Value::as_u64);
             self.shared.deliver(&kind, payload, version);
@@ -972,6 +1323,8 @@ impl Stream {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -982,24 +1335,42 @@ mod tests {
         assert_eq!(segment("é"), "%C3%A9");
     }
 
+    const CLIENT: &str = "c0ffee00-0000-4000-8000-000000000001";
+
+    fn route_of(method: &str, params: &Value) -> Call {
+        route(method, params, CLIENT).expect("a route")
+    }
+
     #[test]
     fn each_method_has_its_route_or_an_error() {
-        let call = route("get_state", &json!({})).expect("a route");
-        assert_eq!((call.post, call.path.as_str()), (false, "/execution/state"));
-        let call = route("get_state", &json!({"token_limit": 5})).expect("a route");
-        assert_eq!(call.path, "/execution/state?token_limit=5");
-        let call = route("get_log", &json!({"limit": 10})).expect("a route");
-        assert_eq!(call.path, "/execution/history?limit=10");
-        let call = route(
-            "get_place_tokens",
-            &json!({"place": "Staging Area", "offset": 0, "limit": 200}),
-        )
-        .expect("a route");
+        let call = route_of("get_state", &json!({}));
+        assert_eq!(
+            (call.post, call.path.as_str(), &call.net),
+            (
+                false,
+                "/execution/state?client=c0ffee00-0000-4000-8000-000000000001",
+                &Addressed::Outer
+            )
+        );
+        let call = route_of("get_state", &json!({"token_limit": 5}));
         assert_eq!(
             call.path,
-            "/places/Staging%20Area/tokens?offset=0&limit=200"
+            format!("/execution/state?token_limit=5&client={CLIENT}")
         );
-        let call = route("reset", &json!({})).expect("a route");
+        let call = route_of("get_log", &json!({"limit": 10}));
+        assert_eq!(
+            call.path, "/execution/history?limit=10",
+            "the log is not projected"
+        );
+        let call = route_of(
+            "get_place_tokens",
+            &json!({"place": "Staging Area", "offset": 0, "limit": 200}),
+        );
+        assert_eq!(
+            call.path,
+            format!("/places/Staging%20Area/tokens?offset=0&limit=200&client={CLIENT}")
+        );
+        let call = route_of("reset", &json!({}));
         assert_eq!(
             (
                 call.post,
@@ -1009,18 +1380,278 @@ mod tests {
             ),
             (true, "/execution/reset", SLOW_READ_TIMEOUT, true)
         );
-        let call = route("inject", &json!({"place": "A", "token": {"id": 1}})).expect("a route");
+        let call = route_of("inject", &json!({"place": "A", "token": {"id": 1}}));
         assert_eq!(call.body, Some(json!({"place": "A", "token": {"id": 1}})));
-        let call = route("disable", &json!({"transition": "Sort"})).expect("a route");
+        let call = route_of("disable", &json!({"transition": "Sort"}));
         assert_eq!(call.path, "/transitions/Sort/disable");
 
         for method in ["describe", "load", "set_param", "shutdown"] {
-            let (code, _) = route(method, &json!({})).expect_err("no route");
+            let (code, _) = route(method, &json!({}), CLIENT).expect_err("no route");
             assert_eq!(code, "unsupported", "{method}");
         }
-        let (code, message) = route("get_token", &json!({})).expect_err("no id");
+        let (code, message) = route("get_token", &json!({}), CLIENT).expect_err("no id");
         assert_eq!(code, "invalid_params");
         assert!(message.contains("`id`"), "{message}");
+        let (code, message) = route("distinct", &json!({}), CLIENT).expect_err("no key");
+        assert_eq!(code, "invalid_params");
+        assert!(message.contains("`key`"), "{message}");
+    }
+
+    #[test]
+    fn an_inner_net_is_named_where_the_server_takes_it() {
+        let path = "transit/Depot/#17/cabin";
+        // On the reads, as query parameters, the path's `#` encoded.
+        let call = route_of("get_state", &json!({"nested_id": "c-17", "token_limit": 0}));
+        assert_eq!(
+            call.path,
+            format!("/execution/state?token_limit=0&nested_id=c-17&client={CLIENT}")
+        );
+        assert_eq!(call.net, Addressed::Inner(Some("c-17".into())));
+        let call = route_of("get_state", &json!({"path": path}));
+        assert_eq!(
+            call.path,
+            format!("/execution/state?path=transit%2FDepot%2F%2317%2Fcabin&client={CLIENT}")
+        );
+        assert_eq!(call.net, Addressed::Inner(None), "known by path alone");
+        let call = route_of(
+            "get_place_tokens",
+            &json!({"place": "Door", "offset": 0, "limit": 200, "nested_id": "c-17"}),
+        );
+        assert_eq!(
+            call.path,
+            format!("/places/Door/tokens?offset=0&limit=200&nested_id=c-17&client={CLIENT}")
+        );
+        let call = route_of("get_token", &json!({"id": "3", "nested_id": "c-17"}));
+        assert_eq!(
+            call.path,
+            format!("/tokens/3?nested_id=c-17&client={CLIENT}")
+        );
+        let call = route_of("get_log", &json!({"after": 3, "nested_id": "c-17"}));
+        assert_eq!(call.path, "/execution/history?after=3&nested_id=c-17");
+        // Both are passed on, for the net process to refuse.
+        let call = route_of("get_state", &json!({"path": path, "nested_id": "c-17"}));
+        assert!(
+            call.path.contains("path=") && call.path.contains("nested_id=c-17"),
+            "{}",
+            call.path
+        );
+        // `null` is absent.
+        let call = route_of("get_state", &json!({"path": null, "nested_id": null}));
+        assert_eq!(call.path, format!("/execution/state?client={CLIENT}"));
+        assert_eq!(call.net, Addressed::Outer);
+
+        // In the body of an inject, which then waits on the inner net's
+        // events.
+        let call = route_of(
+            "inject",
+            &json!({"place": "Door", "token": "Zed", "nested_id": "c-17", "path": null}),
+        );
+        assert_eq!(
+            call.body,
+            Some(json!({"place": "Door", "token": "Zed", "nested_id": "c-17"}))
+        );
+        assert_eq!(
+            (call.path.as_str(), call.changes_state, call.net),
+            ("/inject", true, Addressed::Inner(Some("c-17".into())))
+        );
+
+        // Never on a method that acts on the outer net only.
+        for method in OUTER_ONLY {
+            let params = json!({"transition": "Sit", "nested_id": "c-17"});
+            let (code, message) = route(method, &params, CLIENT).expect_err("outer only");
+            assert_eq!(code, "invalid_params", "{method}");
+            assert!(message.contains("outer net only"), "{message}");
+        }
+        let (code, _) =
+            route("get_state", &json!({"nested_id": 17}), CLIENT).expect_err("not a string");
+        assert_eq!(code, "invalid_params");
+    }
+
+    #[test]
+    fn query_distinct_and_set_filter_have_routes_of_their_own() {
+        let filter = json!({"clauses": [{"key": "class", "values": ["Bird"]}]});
+        let call = route_of(
+            "query",
+            &json!({"filter": filter, "token_limit": 10, "nested_id": "c-17"}),
+        );
+        assert_eq!(
+            (
+                call.post,
+                call.path.clone(),
+                call.changes_state,
+                call.sets_filter
+            ),
+            (true, format!("/query?client={CLIENT}"), false, false)
+        );
+        assert_eq!(
+            call.body,
+            Some(json!({"filter": filter, "token_limit": 10, "nested_id": "c-17"}))
+        );
+        let call = route_of("query", &json!({"filter": null}));
+        assert_eq!(call.body, Some(json!({})), "a null filter is absent");
+
+        let call = route_of(
+            "distinct",
+            &json!({"key": "class", "places": ["Forest", "Wet Land"], "path": "w/A/#1/b"}),
+        );
+        assert_eq!(
+            (call.post, call.path.as_str()),
+            (
+                false,
+                "/distinct?key=class&places=Forest&places=Wet%20Land&path=w%2FA%2F%231%2Fb"
+            ),
+            "places repeated, not projected"
+        );
+
+        let call = route_of(
+            "set_filter",
+            &json!({"filter": filter, "nested_id": "c-17"}),
+        );
+        assert_eq!(
+            (
+                call.post,
+                call.path.clone(),
+                call.changes_state,
+                call.sets_filter
+            ),
+            (true, format!("/filter?client={CLIENT}"), false, true)
+        );
+        assert_eq!(
+            call.body,
+            Some(json!({"filter": filter, "nested_id": "c-17"}))
+        );
+        assert_eq!(call.net, Addressed::Inner(Some("c-17".into())));
+        let call = route_of("set_filter", &json!({}));
+        assert_eq!(call.body, Some(json!({})), "without a filter, a clear");
+        assert_eq!(call.net, Addressed::Outer);
+    }
+
+    #[test]
+    fn each_transport_mints_a_client_id_of_its_own() {
+        let ids: HashSet<String> = (0..64).map(|_| mint_client()).collect();
+        assert_eq!(ids.len(), 64);
+        for id in &ids {
+            let parts: Vec<&str> = id.split('-').collect();
+            let lengths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
+            assert_eq!(lengths, [8, 4, 4, 4, 12], "{id}");
+            assert!(
+                id.chars().all(|c| c == '-' || c.is_ascii_hexdigit()),
+                "{id}"
+            );
+            assert!(parts[2].starts_with('4'), "version 4: {id}");
+            assert!(
+                matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+                "{id}"
+            );
+        }
+        let one = HttpTransport::connect("http://127.0.0.1:9", "n", "t");
+        let other = HttpTransport::connect("http://127.0.0.1:9", "n", "t");
+        assert_ne!(one.client, other.client);
+        assert!(format!("{one:?}").contains(&one.client));
+        assert!(!format!("{one:?}").contains("Bearer"), "never the token");
+    }
+
+    #[test]
+    fn the_gate_holds_a_request_until_the_filters_before_it_are_answered() {
+        let gate = Arc::new(Gate::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // A read sent after two filters, and the second filter, start
+        // first; the first filter last.
+        let spawn = |after: u64, ticket: Option<u64>, name: &'static str| {
+            let gate = Arc::clone(&gate);
+            let order = Arc::clone(&order);
+            thread::spawn(move || {
+                let _passing = ticket.map(|ticket| Passing {
+                    gate: &gate,
+                    ticket,
+                });
+                gate.wait(after);
+                order.lock().expect("not poisoned").push(name);
+            })
+        };
+        let read = spawn(2, None, "read");
+        let second = spawn(1, Some(2), "second filter");
+        thread::sleep(Duration::from_millis(50));
+        assert!(order.lock().expect("not poisoned").is_empty());
+        let first = spawn(0, Some(1), "first filter");
+        for handle in [first, second, read] {
+            handle.join().expect("the thread ends");
+        }
+        assert_eq!(
+            *order.lock().expect("not poisoned"),
+            ["first filter", "second filter", "read"]
+        );
+    }
+
+    #[test]
+    fn an_inner_answer_is_held_against_its_own_net_and_moves_no_outer_baseline() {
+        let mut transport = HttpTransport::connect("http://127.0.0.1:9", "n", "t");
+        // No stream thread: the inbox is fed by hand.
+        transport.started = true;
+        let answer = |id: &str, version: u64, net: Addressed, changes_state: bool| {
+            Incoming::Answer(Answer {
+                line: json!({"id": id, "result": {"marking_version": version}}).to_string(),
+                version,
+                net,
+                changes_state,
+                waits: false,
+                since: Instant::now(),
+            })
+        };
+        let cabin = || Addressed::Inner(Some("c-17".into()));
+        {
+            let mut inbox = lock(&transport.shared.inbox);
+            inbox.stream_version = 30;
+            inbox.inner_versions.insert("c-17".into(), 4);
+            // A read of the cabin at its own version 4, and an inject into
+            // it that its `nested` event has not reached yet.
+            inbox.lines.push_back(answer("1", 4, cabin(), false));
+            inbox.lines.push_back(answer("2", 5, cabin(), true));
+            // An inject into a net known by path alone is not held.
+            inbox
+                .lines
+                .push_back(answer("3", 9, Addressed::Inner(None), true));
+        }
+        let ids = |lines: Vec<String>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| serde_json::from_str::<Value>(line).expect("JSON")["id"].to_string())
+                .collect()
+        };
+        assert_eq!(ids(transport.receive().expect("lines")), ["\"1\"", "\"3\""]);
+        assert_eq!(transport.answered_version, 0, "no inner answer moves it");
+        assert_eq!(transport.answered_inner.get("c-17"), Some(&4));
+        assert_eq!(transport.held.len(), 1);
+        // The outer stream moving says nothing of the cabin.
+        lock(&transport.shared.inbox).stream_version = 31;
+        assert!(transport.receive().expect("lines").is_empty());
+        // Its `nested` event does.
+        transport.shared.deliver(
+            "nested",
+            json!({"path": "t/Depot/#1/cabin", "nested_id": "c-17",
+                   "event": {"method": "added", "params": {"place": "Door", "id": "9",
+                                                           "label": "Zed", "marking_version": 5}},
+                   "marking_version": 31, "running": false}),
+            Some(31),
+        );
+        let lines = transport.receive().expect("lines");
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("\"nested\""),
+            "the event first: {lines:?}"
+        );
+        assert_eq!(ids(vec![lines[1].clone()]), ["\"2\""]);
+        assert_eq!(transport.answered_inner.get("c-17"), Some(&5));
+
+        // A reload of the loaded net mints the inner nets afresh.
+        transport.shared.deliver(
+            "reloaded",
+            json!({"generation": 2, "reason": "reset"}),
+            Some(0),
+        );
+        transport.receive().expect("lines");
+        assert!(transport.answered_inner.is_empty());
+        assert!(lock(&transport.shared.inbox).inner_versions.is_empty());
     }
 
     #[test]

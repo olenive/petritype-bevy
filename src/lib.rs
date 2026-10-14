@@ -70,7 +70,10 @@
 //!   the `http` feature, `RemoteNet::connect_http` reaches a net already
 //!   loaded on a petritype-server worker over `HttpTransport`: requests
 //!   become the server's HTTP routes, notifications arrive as server-sent
-//!   events, and there is no `describe` or `load`.
+//!   events, and there is no `describe` or `load`. Inner views and the
+//!   projection work over it as over a pipe: the server relays inner nets'
+//!   addresses, and keeps the connection's filter under a client id the
+//!   transport mints.
 //! - A token that holds nets of its own is drawn with a badge counting the
 //!   tokens inside ([`NetView::inner_count`], [`NetView::inner_nets`],
 //!   [`InnerNet`], [`TokenView::inner_count`]), from either source.

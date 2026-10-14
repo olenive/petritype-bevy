@@ -59,19 +59,20 @@ pub trait Transport: Send + Sync + 'static {
     /// ([`RemoteNet::descend`](crate::RemoteNet::descend),
     /// [`RemoteNet::open_inner`](crate::RemoteNet::open_inner),
     /// [`RemoteNet::peek`](crate::RemoteNet::peek)): true for a net process
-    /// on pipes, false for `HttpTransport`,
-    /// since petritype-server does not relay `nested_id` yet. True by
-    /// default; a transport that wraps another says what the inner one
-    /// says.
+    /// on pipes, and for `HttpTransport`, since petritype-server relays
+    /// inner nets' addresses. True by default; a transport that cannot says
+    /// false, and every inner view is refused over it; a transport that
+    /// wraps another says what the inner one says.
     fn addresses_inner_nets(&self) -> bool {
         true
     }
 
     /// Whether the far end takes `set_filter` (protocol §13.4), which a
     /// projection needs ([`RemoteNet::project`](crate::RemoteNet::project)):
-    /// true for a net process on pipes, false for `HttpTransport`, since
-    /// petritype-server has no route for it. True by default; a transport
-    /// that wraps another says what the inner one says.
+    /// true for a net process on pipes, and for `HttpTransport`, since
+    /// petritype-server keeps a filter per client. True by default; a
+    /// transport that cannot says false, and the projection is refused over
+    /// it; a transport that wraps another says what the inner one says.
     fn sets_filters(&self) -> bool {
         true
     }

@@ -1,8 +1,20 @@
 //! A fake petritype-server control plane for `tests/remote_http.rs`: a
 //! `TcpListener` on `127.0.0.1`, a minimal HTTP/1.1 reader, a router the
-//! test scripts per method and path, a record of every request, and
+//! test scripts per method and path (and, where one path serves several
+//! nets, per query parameter, or by a function of the request), a record of
+//! every request with when it came and when it was answered, and
 //! server-sent event streams the test writes events into, closes, or has
 //! refused.
+//!
+//! The shapes are the server's (`petritype_server/execution/proxy.py`,
+//! `projected_reads.py`, `projected_stream.py`, and its tests
+//! `test_relay_inner_nets.py` and `test_relay_projection.py`): an inner
+//! net's `path` and `nested_id` as query parameters of the reads and fields
+//! of the `inject` body, `POST .../query`, `GET .../distinct`, the filter
+//! route `POST .../filter?client=` and its refusals ([`filter_route`]), the
+//! `nested` envelope ([`nested_event`]) and the stream's `projection`
+//! announcement, sent with no SSE id ([`projection_event`],
+//! [`EventStream::send_unnumbered`]).
 //!
 //! Every answer closes its connection (`Connection: close`), so each
 //! request arrives on a connection of its own and is served on a thread of
@@ -39,6 +51,10 @@ pub struct Recorded {
     pub body: String,
     /// Whether its answer has been written.
     pub answered: bool,
+    /// When it arrived.
+    pub at: Instant,
+    /// When its answer was written.
+    pub answered_at: Option<Instant>,
 }
 
 impl Recorded {
@@ -64,6 +80,66 @@ impl Recorded {
     pub fn is(&self, method: &str, path: &str) -> bool {
         self.method == method && self.path() == path
     }
+
+    /// The query's parameters in order, percent-decoded.
+    pub fn query(&self) -> Vec<(String, String)> {
+        let Some((_, query)) = self.target.split_once('?') else {
+            return Vec::new();
+        };
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (decode(key), decode(value))
+            })
+            .collect()
+    }
+
+    /// The first value of a query parameter, decoded.
+    pub fn param(&self, name: &str) -> Option<String> {
+        self.query()
+            .into_iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+
+    /// Every value of a repeated query parameter, decoded, in order.
+    pub fn params(&self, name: &str) -> Vec<String> {
+        self.query()
+            .into_iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value)
+            .collect()
+    }
+}
+
+/// `%XX` decoded, as a query parameter is read.
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b'+', _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// How the fake answers.
@@ -98,6 +174,21 @@ impl Answer {
     }
 }
 
+/// An answer made from the request, for a route whose answer depends on
+/// its query or body.
+pub type Responder = Arc<dyn Fn(&Recorded) -> Answer + Send + Sync>;
+
+/// A route's answer for requests whose query holds certain parameters.
+struct Where {
+    method: String,
+    path: String,
+    /// Every one of these must be in the query, decoded.
+    query: Vec<(String, String)>,
+    answer: Answer,
+    /// Whether it is given once and then forgotten.
+    once: bool,
+}
+
 /// What the listener's threads and the test share.
 #[derive(Default)]
 struct State {
@@ -105,6 +196,12 @@ struct State {
     always: HashMap<(String, String), Answer>,
     /// Answers a route gets once each, before `always`.
     once: HashMap<(String, String), VecDeque<Answer>>,
+    /// Answers for requests whose query holds certain parameters, before
+    /// the others; the one naming the most parameters wins, and of those
+    /// the last given, as a later `on` replaces an earlier.
+    wheres: Vec<Where>,
+    /// Answers made from the request, after `wheres`, before `always`.
+    responders: HashMap<(String, String), Responder>,
     requests: Vec<Recorded>,
     /// Every event stream opened, oldest first.
     streams: Vec<TcpStream>,
@@ -200,6 +297,52 @@ impl ControlPlane {
             .entry((method.to_string(), path.to_string()))
             .or_default()
             .push_back(answer);
+    }
+
+    /// Answers `method` on `path` with `answer` from now on when the query
+    /// holds every one of `query`'s parameters: an inner net's state by its
+    /// `nested_id`, a count read by `token_limit=0`.
+    pub fn on_where(&self, method: &str, path: &str, query: &[(&str, &str)], answer: Answer) {
+        self.add_where(method, path, query, answer, false);
+    }
+
+    /// The same, once.
+    pub fn once_where(&self, method: &str, path: &str, query: &[(&str, &str)], answer: Answer) {
+        self.add_where(method, path, query, answer, true);
+    }
+
+    fn add_where(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        answer: Answer,
+        once: bool,
+    ) {
+        self.shared.lock().wheres.push(Where {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            answer,
+            once,
+        });
+    }
+
+    /// Answers `method` on `path` with what `respond` makes of each
+    /// request, from now on.
+    pub fn on_with(
+        &self,
+        method: &str,
+        path: &str,
+        respond: impl Fn(&Recorded) -> Answer + Send + Sync + 'static,
+    ) {
+        self.shared
+            .lock()
+            .responders
+            .insert((method.to_string(), path.to_string()), Arc::new(respond));
     }
 
     /// Answers every event stream opened from now on with `answer`.
@@ -302,6 +445,12 @@ impl EventStream {
         self.write(&format!("event: {event}\ndata: {data}\n\n"));
     }
 
+    /// An event with no `id:` line, as the control plane sends its own
+    /// `projection` announcement: it moves no viewer's cursor.
+    pub fn send_unnumbered(&self, data: &Value) {
+        self.write(&format!("data: {data}\n\n"));
+    }
+
     /// A comment line, as a keepalive is.
     pub fn comment(&self, text: &str) {
         self.write(&format!(": {text}\n\n"));
@@ -334,6 +483,81 @@ pub fn worker_event(seq: u64, kind: &str, data: Value) -> Value {
     })
 }
 
+/// The worker's envelope around a `nested` notification (protocol §12.4):
+/// the inner net's `method` and `params` whole inside `event`, the wrapper
+/// and the envelope at the loaded net's `version`, which it does not move.
+pub fn nested_event(
+    seq: u64,
+    net_id: &str,
+    (path, nested_id): (&str, &str),
+    (method, params): (&str, Value),
+    version: u64,
+) -> Value {
+    net_event(
+        seq,
+        net_id,
+        "nested",
+        json!({"path": path, "nested_id": nested_id,
+               "event": {"method": method, "params": params},
+               "marking_version": version, "running": false}),
+        version,
+    )
+}
+
+/// The control plane's `projection` announcement, which a stream opened
+/// with `?client=` begins with (`projected_stream.projection_event`): seq
+/// 0, no versions, `filter` the client's on the net or inner net, or
+/// `null` (without a `nested_id`) when it holds none on the net.
+pub fn projection_event(net_id: &str, nested_id: Option<&str>, filter: Value) -> Value {
+    let mut data = json!({"net_id": net_id, "filter": filter});
+    if let Some(nested_id) = nested_id {
+        data["nested_id"] = json!(nested_id);
+    }
+    json!({
+        "seq": 0, "scope": "net", "net_id": net_id, "notebook_id": null, "kind": "projection",
+        "ts": "2026-10-14T12:00:00+00:00", "data": data,
+        "marking_version": null, "running": null,
+    })
+}
+
+/// The filter route as the control plane answers it
+/// (`projected_reads.set_client_filter`, `proxy.filter_for_client`):
+/// without `?client=`, or with a filter that is not one or has a
+/// `{key, param}` clause, `422 invalid_params`, in the server's words;
+/// otherwise `{marking_version}` of the net, `version`.
+pub fn filter_route(request: &Recorded, version: u64) -> Answer {
+    let refuse =
+        |detail: String| Answer::status(422, json!({"detail": detail, "reason": "invalid_params"}));
+    if request
+        .param("client")
+        .is_none_or(|client| client.is_empty())
+    {
+        return refuse(
+            "a filter belongs to a client: give ?client= with the id the client sends on its \
+             stream and its reads"
+                .to_string(),
+        );
+    }
+    let body = request.json();
+    let clauses = body["filter"]["clauses"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let named: Vec<String> = clauses
+        .iter()
+        .filter(|clause| clause.get("param").is_some_and(|param| !param.is_null()))
+        .filter_map(|clause| clause["key"].as_str().map(|key| format!("'{key}'")))
+        .collect();
+    if !named.is_empty() {
+        return refuse(format!(
+            "a client's filter is applied by the relay, which projects by values only; the \
+             clause on {} names a net parameter",
+            named.join(", ")
+        ));
+    }
+    Answer::ok(json!({"marking_version": version}))
+}
+
 /// The worker's `stream_gap` marker (`event_buffer.gap_marker`).
 pub fn gap_marker(reason: &str, after: u64, current_seq: u64) -> Value {
     let seq = if reason == "restarted" { 0 } else { after };
@@ -359,6 +583,7 @@ fn serve(shared: &Shared, connection: TcpStream) {
     if is_stream {
         if let Some(refusal) = state.stream_refusal.clone() {
             request.answered = true;
+            request.answered_at = Some(Instant::now());
             state.requests.push(request);
             shared.changed.notify_all();
             drop(state);
@@ -376,6 +601,7 @@ fn serve(shared: &Shared, connection: TcpStream) {
             return;
         }
         request.answered = true;
+        request.answered_at = Some(Instant::now());
         state.requests.push(request);
         state.streams.push(connection);
         shared.changed.notify_all();
@@ -386,6 +612,8 @@ fn serve(shared: &Shared, connection: TcpStream) {
         .once
         .get_mut(&key)
         .and_then(VecDeque::pop_front)
+        .or_else(|| take_where(&mut state, &request))
+        .or_else(|| state.responders.get(&key).map(|respond| respond(&request)))
         .or_else(|| state.always.get(&key).cloned())
         .unwrap_or_else(|| Answer::status(404, json!({"detail": "Not Found"})));
     let index = state.requests.len();
@@ -394,8 +622,34 @@ fn serve(shared: &Shared, connection: TcpStream) {
     drop(state);
     thread::sleep(answer.delay);
     write_answer(&connection, &answer);
-    shared.lock().requests[index].answered = true;
+    let mut state = shared.lock();
+    state.requests[index].answered = true;
+    state.requests[index].answered_at = Some(Instant::now());
+    drop(state);
     shared.changed.notify_all();
+}
+
+/// The answer of the most specific `on_where` or `once_where` the request
+/// matches, forgetting one given once.
+fn take_where(state: &mut State, request: &Recorded) -> Option<Answer> {
+    let query = request.query();
+    let path = request.path();
+    let best = state
+        .wheres
+        .iter()
+        .enumerate()
+        .filter(|(_, route)| {
+            route.method == request.method
+                && route.path == path
+                && route.query.iter().all(|pair| query.contains(pair))
+        })
+        .max_by_key(|(index, route)| (route.query.len(), *index))
+        .map(|(index, _)| index)?;
+    let answer = state.wheres[best].answer.clone();
+    if state.wheres[best].once {
+        state.wheres.remove(best);
+    }
+    Some(answer)
 }
 
 /// The request line, the headers and a body by `Content-Length`.
@@ -430,6 +684,8 @@ fn read_request(connection: &TcpStream) -> Option<Recorded> {
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
         answered: false,
+        at: Instant::now(),
+        answered_at: None,
     })
 }
 
@@ -443,6 +699,8 @@ fn write_answer(connection: &TcpStream, answer: &Answer) {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",

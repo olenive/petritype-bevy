@@ -1029,6 +1029,60 @@ fn the_projection_sends_set_filter_on_toggle_and_on_every_change() {
 }
 
 #[test]
+fn a_refused_set_filter_ends_the_projection_only_when_it_was_the_latest() {
+    let (mut app, handle) = live();
+    filter(&mut app).toggle("class", "Mammal".into());
+    filter(&mut app).projected = true;
+    update(&mut app);
+    let first = take_requests(&handle);
+    // The filter changes before the far end has answered the first.
+    filter(&mut app).toggle("class", "Bird".into());
+    update(&mut app);
+    let second = take_requests(&handle);
+    assert_eq!(second[0].1, "set_filter");
+
+    // The first refused: the second stands, and so does the projection.
+    respond_error(&handle, &first[0].0, "invalid_params", "not that one");
+    update(&mut app);
+    assert!(remote(&app).is_projected());
+    assert_eq!(remote(&app).notice(), None);
+
+    // The second refused: the net is not projected, its counts are the
+    // view filter's, and the status line says why.
+    respond_error(
+        &handle,
+        &second[0].0,
+        "invalid_params",
+        "no parameter named season",
+    );
+    answer_state(&handle, &second, wildlife_state(0, usize::MAX, plain));
+    update(&mut app);
+    assert!(!remote(&app).is_projected());
+    assert_eq!(
+        remote(&app).notice(),
+        Some("projection refused: no parameter named season")
+    );
+    assert!(
+        remote(&app)
+            .log()
+            .any(|line| line == "projection refused: no parameter named season")
+    );
+    assert_eq!(
+        token_entities(&mut app).len(),
+        9,
+        "every token, unprojected"
+    );
+    assert_eq!(
+        counts(&mut app, &ALL),
+        [(2, 2), (2, 2), (1, 2), (0, 1), (2, 2), (0, 0)],
+        "the view filters: birds and mammals"
+    );
+    // The same filter is not sent again.
+    update(&mut app);
+    assert!(sent(&handle).is_empty());
+}
+
+#[test]
 fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     let (mut app, handle) = projected_mammals();
     // A hidden arrival: the count moves, the version too, nothing is asked.
