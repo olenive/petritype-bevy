@@ -34,6 +34,11 @@
 //! skips with a message when its runner predates the split: an example
 //! binary or a Python checkout with no `traffic-light`, or one whose `shop`
 //! still has `Close Day`.
+//! Two more, under both runners, press the traffic light's controls
+//! over the pipe (protocol §6.6): `change` and `car`, the marking and the
+//! light's colour read through the view, and refusals answered with their
+//! codes; each skips with a message under a runner whose traffic light
+//! declares no controls.
 //! The tests at the end need no runner.
 
 mod common;
@@ -42,10 +47,12 @@ use std::process::Command;
 use std::time::Instant;
 
 use common::*;
+use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
+use petritype::style::PlaceStyle;
 use petritype_bevy::{
     CanvasClick, ChildTransport, FilteredOut, HiddenTokens, InnerStatus, InnerViewId, InnerWindows,
-    OpenInnerWindow, OuterNotes, Pane, ResetNet, RunMode, SidePanel, StepPhase, Stepper,
-    TokenFilter,
+    NetEvents, OpenInnerWindow, OuterNotes, Pane, PressAnswer, PressStatus, ResetNet, RunMode,
+    SidePanel, StepPhase, Stepper, TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -298,6 +305,28 @@ fn python_drains_the_traffic_light() {
         python_runner_for(TRAFFIC_LIGHT_MODULE),
         "drains_the_traffic_light",
         drains_the_traffic_light,
+    );
+}
+
+/// On `traffic-light` again, its two controls (protocol §6.6): `press`
+/// over the wire, answered by the process that owns the net.
+#[test]
+fn rust_presses_the_traffic_light() {
+    run(
+        rust_runner(),
+        "presses_the_traffic_light",
+        presses_the_traffic_light,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.traffic_light`.
+#[test]
+fn python_presses_the_traffic_light() {
+    run(
+        python_runner_for(TRAFFIC_LIGHT_MODULE),
+        "presses_the_traffic_light",
+        presses_the_traffic_light,
     );
 }
 
@@ -1338,6 +1367,198 @@ fn drains_the_traffic_light(runner: &Runner) {
         inject_over_the_pipe(&TRAFFIC_LIGHT_PLACES),
         step_over_the_pipe(),
         |app, what, holds| wait_for(app, what, holds),
+    );
+    assert_mirror_exact(&mut app);
+}
+
+/// Whether the live traffic light declares its controls (protocol §5.1,
+/// since 2026-10-16), which the presses expect. A runner from before says
+/// so and `false` comes back.
+fn declares_controls(app: &mut App) -> bool {
+    if !read(app, |view| view.controls()).is_empty() {
+        return true;
+    }
+    eprintln!(
+        "skipping: the runner's traffic light declares no controls; rebuild it from \
+         petritype-rs, or point PETRITYPE_PYTHON_RUNNER at petritype, at or after the \
+         net-declared controls (2026-10-16)"
+    );
+    false
+}
+
+/// Presses `control` with `value` through `NetEvents::press`, as the legend
+/// does, and waits for the process's answer.
+#[track_caller]
+fn press_over_the_pipe(app: &mut App, control: &'static str, value: ControlValue) -> PressAnswer {
+    let at_once = app
+        .world_mut()
+        .run_system_once(move |mut net: NetEvents| net.press(control, value.clone()))
+        .expect("the press runs");
+    assert_eq!(at_once, None, "a remote net answers later");
+    let started = Instant::now();
+    loop {
+        update(app);
+        let answers = app
+            .world_mut()
+            .run_system_once(|mut net: NetEvents| net.press_answers())
+            .expect("the answers are read");
+        if let Some(answer) = answers.into_iter().next() {
+            assert_eq!(answer.control, control);
+            return answer;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "no answer to the press of {control}"
+        );
+        std::thread::sleep(NAP);
+    }
+}
+
+/// The light's colour, as the view reads it from its one token.
+fn light_colour(app: &mut App) -> Option<Color> {
+    read(app, |view| {
+        let token = *view.tokens(LIGHT).first()?;
+        view.colour(LIGHT, token)
+    })
+}
+
+/// The traffic light's controls against the real process (protocol §6.6,
+/// the end of transcript `08_traffic_light.json`): both read as declared,
+/// `Light` filled by its token, and the light's colour read from its
+/// token; `change` fires `Change`, red to green, and the view follows;
+/// `car` with nothing typed adds `Car 1`, and with `"Taxi"` adds `Taxi`;
+/// `change` again, with both waiting at green, fires `Change` and not `Go`,
+/// green to amber; a control the net does not declare is `unknown_control`,
+/// and values of the wrong kind `invalid_params`, nothing run.
+fn presses_the_traffic_light(runner: &Runner) {
+    let mut app = spawn_net(runner, "traffic-light", json!({}));
+    if !live_or_skip(&mut app, "traffic-light") || !declares_controls(&mut app) {
+        return;
+    }
+    let controls = read(&mut app, |view| view.controls());
+    let names: Vec<(&str, &str)> = controls
+        .iter()
+        .map(|c| (c.name.as_str(), c.label.as_str()))
+        .collect();
+    assert_eq!(names, [("car", "+ Car"), ("change", "Change")]);
+    assert_eq!(
+        (&controls[0].kind, controls[0].node, controls[0].action),
+        (
+            &ControlKind::Text {
+                placeholder: Some("name".into())
+            },
+            Some(ControlNode::Place(WAITING)),
+            Some(Action::Inject)
+        )
+    );
+    assert_eq!(
+        (&controls[1].kind, controls[1].node, controls[1].action),
+        (
+            &ControlKind::Button,
+            Some(ControlNode::Transition(CHANGE)),
+            Some(Action::Fire)
+        )
+    );
+    assert_eq!(
+        read(&mut app, |view| view.place_style(LIGHT)),
+        Some(PlaceStyle::fill_token())
+    );
+    assert_eq!(read(&mut app, |view| view.place_style(WAITING)), None);
+    let row = |app: &mut App, what: &str, expected: [&[&str]; 3]| {
+        let expected: [Vec<String>; 3] =
+            expected.map(|column| column.iter().map(|value| value.to_string()).collect());
+        wait_for(app, what, |app| traffic_light_table(app) == expected);
+    };
+    row(&mut app, "the seed", [&["red"], &[], &[]]);
+    assert_eq!(
+        light_colour(&mut app),
+        Some(Color::srgb_u8(0xff, 0x63, 0x47))
+    );
+
+    let pressed = |answer: PressAnswer| (answer.status, answer.reason);
+    assert_eq!(
+        pressed(press_over_the_pipe(&mut app, "change", ControlValue::None)),
+        (PressStatus::Pressed, None)
+    );
+    row(&mut app, "Change pressed", [&["green"], &[], &[]]);
+    assert_eq!(
+        light_colour(&mut app),
+        Some(Color::srgb_u8(0x32, 0xcd, 0x32))
+    );
+
+    assert_eq!(
+        pressed(press_over_the_pipe(
+            &mut app,
+            "car",
+            ControlValue::Text(String::new())
+        )),
+        (PressStatus::Pressed, None)
+    );
+    row(
+        &mut app,
+        "a car with no name",
+        [&["green"], &["Car 1"], &[]],
+    );
+    assert_eq!(
+        pressed(press_over_the_pipe(
+            &mut app,
+            "car",
+            ControlValue::Text("Taxi".into())
+        )),
+        (PressStatus::Pressed, None)
+    );
+    row(&mut app, "the taxi", [&["green"], &["Car 1", "Taxi"], &[]]);
+    wait_for(&mut app, "Go and Change fireable", |app| {
+        read(app, |view| view.fireable()) == [GO, CHANGE]
+    });
+
+    // `change` fires Change, whatever the net's own choice would be.
+    assert_eq!(
+        pressed(press_over_the_pipe(&mut app, "change", ControlValue::None)),
+        (PressStatus::Pressed, None)
+    );
+    row(
+        &mut app,
+        "Change pressed with two waiting",
+        [&["amber"], &["Car 1", "Taxi"], &[]],
+    );
+    assert_eq!(
+        light_colour(&mut app),
+        Some(Color::srgb_u8(0xff, 0xa5, 0x00))
+    );
+
+    // Refused, and nothing run.
+    let refused = |answer: PressAnswer| match answer.status {
+        PressStatus::Error(code) => code,
+        other => panic!("not refused: {other:?} {:?}", answer.reason),
+    };
+    assert_eq!(
+        refused(press_over_the_pipe(&mut app, "nope", ControlValue::None)),
+        "unknown_control"
+    );
+    assert_eq!(
+        refused(press_over_the_pipe(
+            &mut app,
+            "car",
+            ControlValue::Number(7.0)
+        )),
+        "invalid_params"
+    );
+    assert_eq!(
+        refused(press_over_the_pipe(
+            &mut app,
+            "change",
+            ControlValue::Bool(true)
+        )),
+        "invalid_params"
+    );
+    assert_eq!(
+        traffic_light_table(&mut app),
+        [
+            vec!["amber".to_string()],
+            vec!["Car 1".to_string(), "Taxi".to_string()],
+            vec![]
+        ]
     );
     assert_mirror_exact(&mut app);
 }
