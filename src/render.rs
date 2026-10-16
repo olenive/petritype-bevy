@@ -22,13 +22,15 @@
 //! framed, panned and zoomed by [`CameraPlugin`], and the inspector panel
 //! is [`InspectorPlugin`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget};
 use bevy::gizmos::gizmos::GizmoBuffer;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
+use petritype::PlaceId;
+use petritype::style::Fill;
 
 use crate::camera::CameraPlugin;
 use crate::controls;
@@ -39,9 +41,9 @@ use crate::layout::{Direction, Layout, LayoutNode};
 use crate::mirror::MirrorSystems;
 use crate::pane::OuterFlash;
 use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
-use crate::reader::NetReader;
+use crate::reader::{Epoch, NetReader, NetView};
 use crate::route::{self, Shape};
-use crate::theme::{Paint, Palette, Theme, ThemePlugin};
+use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, InPane, PlaceState,
     PlaceView, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
@@ -116,6 +118,10 @@ pub(crate) struct ViewAssets {
     /// One material per token colour met, by its sRGB bytes: shared by
     /// every token of that colour, and never repainted by the theme.
     token_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
+    /// One material per colour a place is tinted with (`Fill::Token`,
+    /// DESIGN §3.7), by its sRGB bytes, at the place fill's opacity:
+    /// shared, and never repainted by the theme.
+    place_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
 }
 
 impl ViewAssets {
@@ -142,6 +148,23 @@ impl ViewAssets {
         self.token_fills
             .entry(colour.to_srgba().to_u8_array())
             .or_insert_with(|| materials.add(ColorMaterial::from_color(*colour)))
+            .clone()
+    }
+}
+
+impl ViewAssets {
+    /// The material a place tinted with its token's `colour` is filled
+    /// with, as see-through as the theme's place fill: made the first time
+    /// that colour is met.
+    fn place_fill(
+        &mut self,
+        colour: Color,
+        materials: &mut Assets<ColorMaterial>,
+    ) -> Handle<ColorMaterial> {
+        let colour = colour.with_alpha(f32::from(NODE_ALPHA) / 255.0);
+        self.place_fills
+            .entry(colour.to_srgba().to_u8_array())
+            .or_insert_with(|| materials.add(ColorMaterial::from_color(colour)))
             .clone()
     }
 }
@@ -269,6 +292,7 @@ fn setup_render(
         badge_ring: materials.add(ColorMaterial::from_color(palette.badge_text())),
         token_ring_mesh: meshes.add(Circle::new(layout.token_radius + OUTLINE_WIDTH)),
         token_fills: HashMap::new(),
+        place_fills: HashMap::new(),
     });
     if cameras.is_empty() {
         // The UI is the canvas camera's: a pane's camera, drawn after it in
@@ -631,17 +655,61 @@ fn restyle_token_colours(
     }
 }
 
-/// Swaps a place's material when its highlight changes.
+/// Swaps a place's material when its highlight changes, and keeps a place
+/// whose style fills it with its token's colour ([`Fill::Token`], protocol
+/// §5.1, DESIGN §3.7) in that colour while it holds exactly one token that
+/// has one: a material per colour, shared, as the tokens' are. A firing's
+/// input or output highlight wins while it lasts; otherwise, and for every
+/// other place, the theme's fill. The places so styled are found once per
+/// net and looked at every frame, the others only when their highlight
+/// changes.
 fn restyle_places(
-    assets: Res<ViewAssets>,
-    mut places: Query<(&PlaceView, &mut MeshMaterial2d<ColorMaterial>), Changed<PlaceView>>,
+    mut assets: ResMut<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    net: NetReader,
+    mut styled: Local<(Option<Epoch>, HashSet<PlaceId>)>,
+    mut places: Query<(Ref<PlaceView>, &mut MeshMaterial2d<ColorMaterial>), Without<InPane>>,
 ) {
+    let net = net.view();
+    let epoch = net.epoch();
+    if styled.0 != Some(epoch) {
+        styled.1 = net
+            .places()
+            .into_iter()
+            .filter(|place| {
+                net.place_style(place.id)
+                    .is_some_and(|style| style.fill == Fill::Token)
+            })
+            .map(|place| place.id)
+            .collect();
+        styled.0 = Some(epoch);
+    }
     for (view, mut material) in &mut places {
-        let wanted = assets.place_material(view.state);
+        let tinted = styled.1.contains(&view.id);
+        if !tinted && !view.is_changed() {
+            continue;
+        }
+        let wanted = match view.state {
+            PlaceState::Idle if tinted => match token_fill(&net, view.id) {
+                Some(colour) => assets.place_fill(colour, &mut materials),
+                None => assets.place_material(PlaceState::Idle),
+            },
+            state => assets.place_material(state),
+        };
         if material.0 != wanted {
             material.0 = wanted;
         }
     }
+}
+
+/// The colour a place filled by its token is tinted with: its one token's,
+/// while it holds exactly one that has a colour.
+fn token_fill(net: &NetView, place: PlaceId) -> Option<Color> {
+    if net.count(place) != 1 {
+        return None;
+    }
+    let token = *net.tokens(place).first()?;
+    net.colour(place, token)
 }
 
 /// Recolours a transition whose state changed, or every one when the theme
@@ -1200,6 +1268,7 @@ mod tests {
             badge_ring: Handle::default(),
             token_ring_mesh: Handle::default(),
             token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
         });
         let plain = token(&mut world, None, false);
         let bus = token(&mut world, None, false);
@@ -1242,6 +1311,7 @@ mod tests {
             badge_ring: Handle::default(),
             token_ring_mesh: Handle::default(),
             token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
         });
         let red = Color::srgb_u8(0xd9, 0x4f, 0x4f);
         let plain = token(&mut world, None, false);
@@ -1495,5 +1565,180 @@ mod tests {
         world.get_mut::<Tween>(waiting).unwrap().elapsed = second;
         world.run_system_once(token_visibility).unwrap();
         assert_eq!(visibility(&world, waiting), Visibility::Inherited);
+    }
+
+    /// Gives a place without a material the theme's idle fill, as
+    /// `attach_place_visuals` does with its mesh.
+    fn fill_places(
+        mut commands: Commands,
+        assets: Res<ViewAssets>,
+        places: Query<Entity, (With<PlaceView>, Without<MeshMaterial2d<ColorMaterial>>)>,
+    ) {
+        for place in &places {
+            commands
+                .entity(place)
+                .insert(MeshMaterial2d(assets.place_idle.clone()));
+        }
+    }
+
+    #[test]
+    fn a_place_filled_by_its_token_takes_its_one_tokens_colour_and_loses_it_with_two_or_none() {
+        use crate::mirror::MirrorPlugin;
+        use crate::remote::testing::live_on;
+        use crate::view::ViewIndex;
+        use serde_json::json;
+        let state = json!({
+            "protocol_version": 1, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Light", "type_name": "Colour", "style": {"fill": "token"}},
+                    {"name": "Waiting", "type_name": "String"},
+                ],
+                "transitions": [{"name": "Change"}],
+                "edges": [
+                    {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
+                    {"place": "Light", "transition": "Change", "direction": "out"},
+                ],
+            },
+            "marking": {"places": {
+                "Light": {"count": 1, "tokens": [{"id": "1", "label": "\"red\"", "color": "#ff6347"}]},
+                "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "\"Car 1\"", "color": "#ff6347"}]},
+            }},
+        });
+        let (remote, handle) = live_on(state);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote)
+            .init_resource::<Assets<ColorMaterial>>();
+        let palette = Theme::default().palette();
+        let mut material = |colour: Color| {
+            app.world_mut()
+                .resource_mut::<Assets<ColorMaterial>>()
+                .add(ColorMaterial::from_color(colour))
+        };
+        let (idle, input, output) = (
+            material(palette.place_fill),
+            material(palette.place_input),
+            material(palette.place_output),
+        );
+        app.insert_resource(ViewAssets {
+            place_mesh: Handle::default(),
+            token_mesh: Handle::default(),
+            ghost_mesh: Handle::default(),
+            ghost_idle: Handle::default(),
+            ghost_input: Handle::default(),
+            ghost_output: Handle::default(),
+            place_idle: idle.clone(),
+            place_input: input.clone(),
+            place_output: output,
+            token: Handle::default(),
+            badge_mesh: Handle::default(),
+            badge_ring_mesh: Handle::default(),
+            badge: Handle::default(),
+            badge_ring: Handle::default(),
+            token_ring_mesh: Handle::default(),
+            token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
+        })
+        .add_systems(
+            Update,
+            (fill_places, restyle_places)
+                .chain()
+                .after(MirrorSystems::Refresh),
+        );
+        app.update();
+        app.update();
+        let (light, waiting) = (PlaceId::new(0), PlaceId::new(1));
+        let fill = |app: &mut App, place: PlaceId| {
+            let entity = app.world().resource::<ViewIndex>().places[&place];
+            let handle = app
+                .world()
+                .get::<MeshMaterial2d<ColorMaterial>>(entity)
+                .expect("a material")
+                .0
+                .clone();
+            let colour = app
+                .world()
+                .resource::<Assets<ColorMaterial>>()
+                .get(&handle)
+                .map(|material| material.color);
+            (handle, colour)
+        };
+        let tint = |r, g, b| Color::srgba_u8(r, g, b, NODE_ALPHA);
+        let notify = |app: &mut App, method: &str, params: serde_json::Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+            app.update();
+            app.update();
+        };
+
+        assert_eq!(
+            fill(&mut app, light).1,
+            Some(tint(0xff, 0x63, 0x47)),
+            "red, as see-through as the theme's fill"
+        );
+        assert_eq!(
+            fill(&mut app, waiting).0,
+            idle,
+            "a place without the style keeps the theme's fill, whatever its token"
+        );
+        let red = fill(&mut app, light).0;
+
+        // Two tokens: the theme's fill.
+        notify(
+            &mut app,
+            "added",
+            json!({"place": "Light", "id": "3", "label": "\"green\"", "color": "#32cd32",
+                   "marking_version": 4, "running": false}),
+        );
+        assert_eq!(fill(&mut app, light).0, idle, "two tokens");
+        // One again, green.
+        notify(
+            &mut app,
+            "removed",
+            json!({"place": "Light", "id": "1", "marking_version": 5, "running": false}),
+        );
+        assert_eq!(fill(&mut app, light).1, Some(tint(0x32, 0xcd, 0x32)));
+        // None: the theme's fill.
+        notify(
+            &mut app,
+            "removed",
+            json!({"place": "Light", "id": "3", "marking_version": 6, "running": false}),
+        );
+        assert_eq!(fill(&mut app, light).0, idle, "empty");
+        // One without a colour: the theme's fill.
+        notify(
+            &mut app,
+            "added",
+            json!({"place": "Light", "id": "4", "label": "\"off\"",
+                   "marking_version": 7, "running": false}),
+        );
+        assert_eq!(fill(&mut app, light).0, idle, "a token without a colour");
+        // Red again, the material it had: one per colour.
+        notify(
+            &mut app,
+            "removed",
+            json!({"place": "Light", "id": "4", "marking_version": 8, "running": false}),
+        );
+        notify(
+            &mut app,
+            "added",
+            json!({"place": "Light", "id": "5", "label": "\"red\"", "color": "#ff6347",
+                   "marking_version": 9, "running": false}),
+        );
+        assert_eq!(fill(&mut app, light).0, red, "one material per colour");
+
+        // A firing's highlight wins while it lasts.
+        let entity = app.world().resource::<ViewIndex>().places[&light];
+        app.world_mut().get_mut::<PlaceView>(entity).unwrap().state = PlaceState::InputSelected;
+        app.world_mut()
+            .entity_mut(entity)
+            .remove::<crate::view::PlaceFlash>();
+        app.update();
+        assert_eq!(fill(&mut app, light).0, input, "the input highlight");
+        app.world_mut().get_mut::<PlaceView>(entity).unwrap().state = PlaceState::Idle;
+        app.update();
+        assert_eq!(fill(&mut app, light).0, red, "and the colour after it");
     }
 }
