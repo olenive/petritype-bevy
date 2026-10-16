@@ -1985,34 +1985,34 @@ mod tests {
                 .1
                 .duration
         };
-        assert_eq!(in_flight(&mut app), millis(1400));
+        assert_eq!(in_flight(&mut app), millis(700));
 
         click(&mut app, ControlButton::Faster);
-        assert_eq!(step_tween(&app), millis(1300));
+        assert_eq!(step_tween(&app), millis(600));
         assert_eq!(
             app.world().resource::<Pace>().activate_tween,
-            millis(1300) * 2 / 7,
+            millis(600) * 2 / 7,
             "Activate's moves at the same ratio"
         );
         assert_eq!(
             in_flight(&mut app),
-            millis(1400),
+            millis(700),
             "the move under way keeps its time"
         );
         click(&mut app, ControlButton::Slower);
-        assert_eq!(step_tween(&app), millis(1400));
+        assert_eq!(step_tween(&app), millis(700));
 
         // The keys, with the panel closed: `-` slower, `+` (`=`) faster.
         click(&mut app, ControlButton::Speed);
         assert_eq!(speed_shown(&mut app), (false, Display::None));
         press(&mut app, KeyCode::Minus);
-        assert_eq!(step_tween(&app), millis(1500));
+        assert_eq!(step_tween(&app), millis(800));
         press(&mut app, KeyCode::NumpadSubtract);
-        assert_eq!(step_tween(&app), millis(1600));
+        assert_eq!(step_tween(&app), millis(900));
         press(&mut app, KeyCode::Equal);
-        assert_eq!(step_tween(&app), millis(1500));
+        assert_eq!(step_tween(&app), millis(800));
         press(&mut app, KeyCode::NumpadAdd);
-        assert_eq!(step_tween(&app), millis(1400));
+        assert_eq!(step_tween(&app), millis(700));
 
         // Clamped at both ends.
         app.world_mut()
@@ -2031,7 +2031,7 @@ mod tests {
         // A read-only view drives nothing, and still sets its pace.
         let mut app = speed_app(ViewMode::ReadOnly);
         press(&mut app, KeyCode::Equal);
-        assert_eq!(step_tween(&app), millis(1300));
+        assert_eq!(step_tween(&app), millis(600));
     }
 
     /// How far along the track the thumb is, in per cent.
@@ -2075,11 +2075,11 @@ mod tests {
     fn the_slider_sets_the_pace_from_the_cursor_and_the_panel_shows_what_the_pace_holds() {
         let mut app = speed_app(ViewMode::Interactive);
         click(&mut app, ControlButton::Speed);
-        assert_eq!(number(&mut app), "1400 ms");
-        assert!(thumb_at(&mut app, 1400));
+        assert_eq!(number(&mut app), "700 ms");
+        assert!(thumb_at(&mut app, 700));
         assert!(
-            (thumb(&mut app) - 32.5).abs() < 0.1,
-            "a third of the way along, logarithmic: three quarters on a linear track"
+            (thumb(&mut app) - 50.26).abs() < 0.1,
+            "just past the middle, logarithmic: seven eighths on a linear track"
         );
 
         // A change from code shows in the control.
@@ -2225,13 +2225,13 @@ mod tests {
         let mut app = speed_app(ViewMode::Interactive);
         click(&mut app, ControlButton::Speed);
         let palette = app.world().resource::<Theme>().palette();
-        assert_eq!(number(&mut app), "1400 ms");
+        assert_eq!(number(&mut app), "700 ms");
         assert_eq!(number_border(&mut app), palette.button_idle);
         assert!(!editing(&app));
 
         click(&mut app, ControlButton::Millis);
         assert!(editing(&app));
-        assert_eq!(number(&mut app), "1400|", "the digits and a caret");
+        assert_eq!(number(&mut app), "700|", "the digits and a caret");
         assert_eq!(
             number_border(&mut app),
             palette.button_active,
@@ -2243,7 +2243,7 @@ mod tests {
         assert_eq!(number(&mut app), "|", "nothing left to take off");
         type_digits(&mut app, "300");
         assert_eq!(number(&mut app), "300|");
-        assert_eq!(step_tween(&app), millis(1400), "nothing set while typing");
+        assert_eq!(step_tween(&app), millis(700), "nothing set while typing");
         enter(&mut app);
         assert!(!editing(&app));
         assert_eq!(step_tween(&app), millis(300));
@@ -2314,7 +2314,7 @@ mod tests {
         ] {
             type_key(&mut app, code, key);
             assert_eq!(effects(&app), before, "{code:?} is not the bar's");
-            assert_eq!(number(&mut app), "1400|", "{code:?} is not a digit");
+            assert_eq!(number(&mut app), "700|", "{code:?} is not a digit");
         }
         assert_eq!(fired(&app), 0);
         // Escape ends the edit, and leaves the selection alone.
@@ -2326,7 +2326,7 @@ mod tests {
         press(&mut app, KeyCode::Escape);
         assert_eq!(*app.world().resource::<Selection>(), Selection::None);
         press(&mut app, KeyCode::Minus);
-        assert_eq!(step_tween(&app), millis(1500));
+        assert_eq!(step_tween(&app), millis(800));
     }
 
     #[test]
@@ -2345,9 +2345,10 @@ mod tests {
 
         click(&mut app, ControlButton::Millis);
         backspace(&mut app, 1);
-        assert_eq!(number(&mut app), "140|");
+        assert_eq!(number(&mut app), "70|");
+        type_digits(&mut app, "5");
         enter(&mut app);
-        assert_eq!(step_tween(&app), millis(140));
+        assert_eq!(step_tween(&app), millis(705));
         assert!(!descended(&app), "Enter set the time, and did not descend");
         assert!(sent(&handle, "get_state").is_none());
 
@@ -2361,14 +2362,14 @@ mod tests {
 
         click(&mut app, ControlButton::Millis);
         backspace(&mut app, 1);
-        assert_eq!(number(&mut app), "14|");
+        assert_eq!(number(&mut app), "70|");
         assert!(
             descended(&app),
             "Backspace took a digit off, and did not go up"
         );
         escape(&mut app);
         assert!(descended(&app));
-        assert_eq!(step_tween(&app), millis(140));
+        assert_eq!(step_tween(&app), millis(705));
         // Not typing, Backspace goes up.
         press(&mut app, KeyCode::Backspace);
         assert!(!descended(&app));

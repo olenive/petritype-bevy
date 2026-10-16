@@ -140,10 +140,10 @@ pub(crate) fn discard_step_requests(mut stepper: ResMut<Stepper>) {
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pace {
     /// A move under Repeat Step, or while idle: slow enough to follow.
-    /// 1400 ms by default.
+    /// 700 ms by default (1400 until 2026-10-16).
     pub step_tween: Duration,
-    /// A move under Activate: quick, because nothing waits for it. 400 ms
-    /// by default.
+    /// A move under Activate: quick, because nothing waits for it. 200 ms
+    /// by default (400 until 2026-10-16).
     pub activate_tween: Duration,
 }
 
@@ -158,10 +158,10 @@ impl Default for Pace {
 
 impl Pace {
     /// [`step_tween`](Pace::step_tween) by default.
-    pub const DEFAULT_STEP_TWEEN: Duration = Duration::from_millis(1400);
+    pub const DEFAULT_STEP_TWEEN: Duration = Duration::from_millis(700);
     /// [`activate_tween`](Pace::activate_tween) by default: 2 to the step's
     /// 7, the ratio [`set_step_tween`](Pace::set_step_tween) keeps.
-    pub const DEFAULT_ACTIVATE_TWEEN: Duration = Duration::from_millis(400);
+    pub const DEFAULT_ACTIVATE_TWEEN: Duration = Duration::from_millis(200);
     /// The shortest step move [`set_step_tween`](Pace::set_step_tween)
     /// sets.
     pub const MIN_STEP_TWEEN: Duration = Duration::from_millis(100);
@@ -577,12 +577,12 @@ mod tests {
         let mut pace = Pace::default();
         assert_eq!(
             (pace.step_tween, pace.activate_tween),
-            (Duration::from_millis(1400), Duration::from_millis(400))
+            (Duration::from_millis(700), Duration::from_millis(200))
         );
-        pace.set_step_tween(Duration::from_millis(700));
+        pace.set_step_tween(Duration::from_millis(1400));
         assert_eq!(
             (pace.step_tween, pace.activate_tween),
-            (Duration::from_millis(700), Duration::from_millis(200))
+            (Duration::from_millis(1400), Duration::from_millis(400))
         );
         pace.set_step_tween(Duration::from_millis(3500));
         assert_eq!(pace.activate_tween, Duration::from_millis(1000));

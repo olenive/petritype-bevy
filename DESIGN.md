@@ -1017,7 +1017,8 @@ on a back-edge cut across empty canvas.
   the arrows of its own drawing, not the canvas's.
 - **Defaults doubled**: 1400 ms a move under Repeat Step and while idle,
   400 ms under Activate (`Pace::DEFAULT_STEP_TWEEN`,
-  `DEFAULT_ACTIVATE_TWEEN`).
+  `DEFAULT_ACTIVATE_TWEEN`). Halved on 2026-10-16: 700 ms and 200 ms, the
+  ratio kept (§10).
 
 ### 3.9 The speed control and the key tooltips
 
@@ -1028,7 +1029,7 @@ As built (slice 10, 2026-10-13).
   travel. It opens and closes a panel dropped down under it
   (`SpeedPanel::open`; an absolutely placed child of the button, above the
   rest of the UI but the tooltip): `ms per move`, a `slower` button, a
-  slider, a `faster` button and the time, `1400 ms`. The slider is a track with a
+  slider, a `faster` button and the time, `700 ms` by default. The slider is a track with a
   thumb, hand-rolled on `Interaction` and `RelativeCursorPosition` like
   the rest of the bar: a press on the track sets the time from the
   pointer, and the track stays pressed through a drag, wherever the
@@ -1054,7 +1055,7 @@ As built (slice 10, 2026-10-13).
   (`ControlButton::Millis`), hand-rolled on `Interaction` and Bevy's
   `KeyboardInput` messages, read by their `logical_key`. A press on it
   goes through `BarActions::press`, like any button's, and starts an edit
-  (`speed::SpeedDraft`): the box shows the digits with a caret, `1400|`,
+  (`speed::SpeedDraft`): the box shows the digits with a caret, `700|`,
   its border in the theme's active colour. A digit typed is added (six at
   most), `Backspace` takes the last one off, `Enter` sets the time through
   `Pace::set_step_tween` (so clamped to 100–5000, and Activate's with it;
@@ -1064,7 +1065,7 @@ As built (slice 10, 2026-10-13).
   the typed time and then goes 100 ms faster from it. Anything else typed
   is ignored. The panel closed under an edit, which only an app can do (a
   press on Speed is a press elsewhere), drops it. Not being edited, the
-  box shows what `Pace` holds, `1400 ms`, its border in the idle colour.
+  box shows what `Pace` holds, `700 ms`, its border in the idle colour.
 - **The keys are off while typing.** While the box is edited the bar's
   keyboard does nothing: `Backspace` does not go up, `Enter` does not
   descend, `Escape` does not clear the selection, `-` and `+` do not nudge
@@ -2341,6 +2342,11 @@ Slices, each with tests, each approved before it starts:
   2026-10-13). The number says exactly what is set, the slider gets there
   in one gesture, and `-`, `+` and their keys adjust it while watching
   without reaching for the panel.
+- **The default pace halved** (2026-10-16): 700 ms a move under Repeat
+  Step and while idle, 200 ms under Activate, from 1400 and 400, so the
+  ratio, 2 : 7, and the one factor below stay as they were; the slider's
+  range, 100 to 5000 ms, is unchanged, and 700 ms sits just past its
+  middle (707 ms). An app that wants the old pace sets `Pace` at start-up.
 - **One factor** (Oleg, 2026-10-13): Activate's quick moves scale with a
   step's, at the defaults' ratio, 2 : 7. One control with one meaning;
   Activate stays the quicker by the same proportion.

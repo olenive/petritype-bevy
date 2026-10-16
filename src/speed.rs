@@ -5,14 +5,14 @@
 //! bar by [`RenderPlugin`](crate::RenderPlugin). The panel reads `ms per
 //! move`, then a `slower` button, a slider (a track with a thumb: a click
 //! or a drag on it sets the time; further right is faster), a `faster`
-//! button and the time itself, `1400 ms`. The track is logarithmic, so that
+//! button and the time itself, `700 ms` by default. The track is logarithmic, so that
 //! halving the time is the same slide wherever the thumb is, and it snaps
 //! to 10 ms. `slower` is 100 ms more per move and `faster` 100 ms less; the
 //! `-` and `+` keys do the same, slower and faster, whether the panel is
 //! open or not.
 //!
 //! The time is a box to type in: a click on it shows its digits with a
-//! caret, `1400|`, a digit is added, `Backspace` takes one off, `Enter`
+//! caret, `700|`, a digit is added, `Backspace` takes one off, `Enter`
 //! sets the time and `Escape` drops what was typed; a click anywhere else
 //! sets it as `Enter` does. While it is typed in, the bar's keys are off
 //! ([`SpeedDraft::editing`]).
@@ -82,7 +82,7 @@ impl SpeedDraft {
     }
 
     /// What the box shows while it is edited: the digits and a caret,
-    /// `1400|`.
+    /// `700|`.
     fn shown(&self) -> Option<String> {
         self.0.as_ref().map(|digits| format!("{digits}|"))
     }
@@ -108,8 +108,8 @@ pub(crate) struct SpeedThumb;
 #[derive(Component, Debug)]
 pub(crate) struct SpeedBox;
 
-/// The text in the [`SpeedBox`]: the time [`Pace`] holds, `1400 ms`, or
-/// while it is edited what has been typed, `1400|`.
+/// The text in the [`SpeedBox`]: the time [`Pace`] holds, `700 ms`, or
+/// while it is edited what has been typed, `700|`.
 #[derive(Component, Debug)]
 pub(crate) struct SpeedText;
 
@@ -251,7 +251,7 @@ pub(crate) fn spawn_panel(button: &mut ChildSpawnerCommands, palette: &Palette, 
         });
 }
 
-/// `1400 ms`: a step's move as the panel shows it.
+/// `700 ms`: a step's move as the panel shows it.
 pub(crate) fn millis_text(step: Duration) -> String {
     format!("{} ms", step.as_millis())
 }
@@ -501,7 +501,7 @@ mod tests {
                 "{n} ms there and back"
             );
         }
-        assert_eq!(millis_text(Pace::default().step_tween), "1400 ms");
+        assert_eq!(millis_text(Pace::default().step_tween), "700 ms");
     }
 
     #[test]
@@ -509,9 +509,9 @@ mod tests {
         let mut draft = SpeedDraft::default();
         assert!(!draft.editing());
         assert_eq!(draft.shown(), None);
-        draft.begin(millis(1400));
+        draft.begin(millis(700));
         assert!(draft.editing());
-        assert_eq!(draft.shown().as_deref(), Some("1400|"));
+        assert_eq!(draft.shown().as_deref(), Some("700|"));
         draft.0 = Some("25".into());
         draft.begin(millis(900));
         assert_eq!(

@@ -54,7 +54,7 @@ its lamp's colour, and its place filled with it.
 | **Repeat Step** button, or `Space` | Toggle Repeat Step mode. |
 | **Activate** button | Toggle Activate mode. |
 | **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out unless the net is resettable and a factory is present, its tooltip then saying why under its key. For a remote net, sends `reset` to its process, and is on whenever the connection is live. |
-| **Speed** button | Drop down the speed control under it, or fold it away: `ms per move`, a **slower** button, a slider (click or drag along it; further right is faster), a **faster** button, and the time, `1400 ms` by default. From 100 to 5000 ms. The slider is logarithmic, so that halving the time is the same slide anywhere along it (707 ms in the middle), in steps of 10 ms. Click the time to type it: it shows the digits with a caret (`1400\|`), digits and `Backspace` edit them, `Enter` or a click anywhere else sets the time, `Escape` cancels; while you type, the bar's keys are off. Activate's moves follow at 2 to 7 of it (400 ms by default). A change applies to the moves started afterwards: one under way keeps its time. Lasts for the session. Lit while open. Works in a read-only view. |
+| **Speed** button | Drop down the speed control under it, or fold it away: `ms per move`, a **slower** button, a slider (click or drag along it; further right is faster), a **faster** button, and the time, `700 ms` by default (halved on 2026-10-16, from 1400). From 100 to 5000 ms. The slider is logarithmic, so that halving the time is the same slide anywhere along it (707 ms in the middle), in steps of 10 ms. Click the time to type it: it shows the digits with a caret (`700\|`), digits and `Backspace` edit them, `Enter` or a click anywhere else sets the time, `Escape` cancels; while you type, the bar's keys are off. Activate's moves follow at 2 to 7 of it (200 ms by default). A change applies to the moves started afterwards: one under way keeps its time. Lasts for the session. Lit while open. Works in a read-only view. |
 | **slower** button, or `-` | 100 ms more per move. The key works whether the speed control is open or not, read-only too. |
 | **faster** button, or `+` (`=`) | 100 ms less per move. |
 | **Light** / **Dark** button, or `T` | Switch the theme (dark by default). |
@@ -139,8 +139,8 @@ back-edge too: from its slot to where the arrow leaves its place, along the
 arrow, and into the transition's centre; a produced token the same way out,
 to its slot (through a ghost, to the ghost and then into its slot). Every
 move takes the same time whatever its length, so a long curve is covered
-faster than a short arrow: 1400 ms under Repeat Step and while idle, 400 ms
-under Activate. The speed control sets both (`Pace::set_step_tween`, which
+faster than a short arrow: 700 ms under Repeat Step and while idle, 200 ms
+under Activate, by default since 2026-10-16 (1400 and 400 before). The speed control sets both (`Pace::set_step_tween`, which
 keeps that ratio); an app can set `Pace` itself, and the control shows it.
 
 ## Reset

@@ -748,7 +748,7 @@ mod tests {
             keys.press(KeyCode::KeyF);
             let mut draft = SpeedDraft::default();
             if typing {
-                draft.begin(std::time::Duration::from_millis(1400));
+                draft.begin(crate::run::Pace::DEFAULT_STEP_TWEEN);
             }
             world.insert_resource(keys);
             world.insert_resource(draft);
