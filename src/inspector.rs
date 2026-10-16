@@ -1468,26 +1468,21 @@ mod tests {
             );
         }
 
-        // The traffic light's readers of `Waiting` and `Light`: the drain,
-        // sent with a filter that is not shown, and the plain read beside
-        // it, in process and remote. The light is one place whose token is
-        // its colour; the guards that hold its transitions are not on the
-        // wire and play no part in the rows.
+        // The traffic light's readers of `Waiting` and `Light`: `Go`'s
+        // drain, sent with a filter that is not shown, and its plain read
+        // beside it, in process and remote. The light is one place whose
+        // token is its colour, and `Change` takes it and writes it back;
+        // the guard that holds `Go` is not on the wire and plays no part in
+        // the rows.
         let mut b = NetBuilder::new();
         let light = b.place::<String>("Light");
         let waiting = b.place::<String>("Waiting");
         let passed = b.place::<String>("Passed");
         b.transition(
-            "Turn Green",
-            (TakeEdge(light), DrainEdge(waiting)),
-            (light, passed),
-            |_: String, cars: Vec<String>| ("green".to_owned(), cars),
-        );
-        b.transition(
-            "Pass on Green",
-            (TakeEdge(waiting), SnapshotEdge(light)),
+            "Go",
+            (DrainEdge(waiting), SnapshotEdge(light)),
             (passed,),
-            |car: String, _: String| (car,),
+            |cars: Vec<String>, _: String| (cars,),
         );
         b.transition("Change", (TakeEdge(light),), (light,), |light: String| {
             (light,)
@@ -1498,20 +1493,13 @@ mod tests {
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Light"}, {"name": "Waiting"}, {"name": "Passed"}],
-                "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"},
-                                {"name": "Change"}],
+                "transitions": [{"name": "Go"}, {"name": "Change"}],
                 "edges": [
-                    {"place": "Light", "transition": "Turn Green", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Waiting", "transition": "Turn Green", "direction": "in",
+                    {"place": "Waiting", "transition": "Go", "direction": "in",
                      "kind": "drain", "filter": {"clauses": [{"key": "k", "values": ["v"]}]}},
-                    {"place": "Light", "transition": "Turn Green", "direction": "out", "slot": 0},
-                    {"place": "Passed", "transition": "Turn Green", "direction": "out", "slot": 1},
-                    {"place": "Waiting", "transition": "Pass on Green", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Light", "transition": "Pass on Green", "direction": "in",
+                    {"place": "Light", "transition": "Go", "direction": "in",
                      "kind": "snapshot"},
-                    {"place": "Passed", "transition": "Pass on Green", "direction": "out"},
+                    {"place": "Passed", "transition": "Go", "direction": "out"},
                     {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
                     {"place": "Light", "transition": "Change", "direction": "out"},
                 ],
@@ -1521,33 +1509,22 @@ mod tests {
             NetView::of_local(&traffic_light),
             NetView::of_remote(&remote),
         ] {
-            assert_rows(
-                &net,
-                Selection::Place(waiting.id()),
-                &["Turn Green (Drain)", "Pass on Green (Take)"],
-            );
-            // Taken and filled by the same two transitions, read by the
-            // third.
+            assert_rows(&net, Selection::Place(waiting.id()), &["Go (Drain)"]);
+            // Read by the one transition, taken and filled by the other.
             assert_rows(
                 &net,
                 Selection::Place(light.id()),
-                &[
-                    "Turn Green (Take)",
-                    "Pass on Green (Snapshot)",
-                    "Change (Take)",
-                    "Turn Green (output 0)",
-                    "Change (output 0)",
-                ],
+                &["Go (Snapshot)", "Change (Take)", "Change (output 0)"],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(0)),
-                &["Light (Take)", "Waiting (Drain)"],
+                &["Waiting (Drain)", "Light (Snapshot)"],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(1)),
-                &["Waiting (Take)", "Light (Snapshot)"],
+                &["Light (Take)"],
             );
         }
     }

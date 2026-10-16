@@ -648,24 +648,21 @@ pub fn the_shop_script(
 // ----- the traffic light -------------------------------------------------------------
 
 /// The places of the conformance net `traffic-light` (protocol §11, since
-/// 2026-10-16, the light one place since later that day; petritype-rs
-/// `petritype/examples/traffic_light/net.rs`), in declaration order, which
-/// is the order of their ids.
+/// 2026-10-16, the light one place and two transitions in all since later
+/// that day; petritype-rs `petritype/examples/traffic_light/net.rs`), in
+/// declaration order, which is the order of their ids.
 pub const TRAFFIC_LIGHT_PLACES: [&str; 3] = ["Light", "Waiting", "Passed"];
 /// The light: one token, whose value is the colour, `"red"`, `"green"` or
 /// `"amber"`.
 pub const LIGHT: PlaceId = PlaceId::new(0);
 pub const WAITING: PlaceId = PlaceId::new(1);
 pub const PASSED: PlaceId = PlaceId::new(2);
-/// Guarded on red: takes the light, drains `Waiting`, and writes green
-/// back to `Light`.
-pub const TURN_GREEN: TransitionId = TransitionId::new(0);
-/// Guarded on green: takes the front car of `Waiting` and reads `Light` (a
-/// snapshot).
-pub const PASS_ON_GREEN: TransitionId = TransitionId::new(1);
-/// Guarded on anything but red: takes the light and writes the next colour
-/// back, green to amber, amber to red.
-pub const CHANGE: TransitionId = TransitionId::new(2);
+/// Guarded on green and someone waiting: drains `Waiting`, reads `Light`
+/// (a snapshot), and writes the cars to `Passed`.
+pub const GO: TransitionId = TransitionId::new(0);
+/// Unguarded: takes the light and writes the next colour back, red to
+/// green, green to amber, amber to red.
+pub const CHANGE: TransitionId = TransitionId::new(1);
 
 /// Every place of the traffic light, as the view reads it, in declaration
 /// order: `Light`, `Waiting` and `Passed`.
@@ -677,8 +674,8 @@ pub fn traffic_light_table(app: &mut App) -> [Vec<String>; 3] {
 /// (protocol §11), from its seed, through the view, checking every place
 /// and what is fireable after each step and arrival; `inject`, `step` and
 /// `until` as for [`the_shop_script`]. `Light` always holds one token, its
-/// colour: a new one after every `Turn Green` and `Change`, the same one,
-/// id and all, after `Pass on Green`.
+/// colour: a new one after every `Change`, the same one, id and all, after
+/// `Go`, which only reads it.
 #[track_caller]
 pub fn the_traffic_light_script(
     app: &mut App,
@@ -689,11 +686,11 @@ pub fn the_traffic_light_script(
     use petritype::{EdgeInfo, EdgeKind};
 
     // The drain, an edge that accepts an empty place, and the plain read
-    // beside it, read as the core's kinds, with no filter, and drawn with
-    // them.
+    // beside it, both `Go`'s, read as the core's kinds, with no filter,
+    // and drawn with them.
     for (place, transition, kind) in [
-        (WAITING, TURN_GREEN, EdgeKind::Drain),
-        (LIGHT, PASS_ON_GREEN, EdgeKind::Snapshot),
+        (WAITING, GO, EdgeKind::Drain),
+        (LIGHT, GO, EdgeKind::Snapshot),
     ] {
         assert_edge_read_and_drawn(
             app,
@@ -717,45 +714,38 @@ pub fn the_traffic_light_script(
             read(app, |view| view.fireable()) == expected
         });
     };
+    // One step that fires `Change`: the light alone taken, and a new token
+    // for the new colour.
+    let change =
+        |app: &mut App, step: &mut dyn FnMut(&mut App), after: &str, expected: [&[&str]; 3]| {
+            let light = tokens_in(app, LIGHT);
+            step(app);
+            row(app, after, expected);
+            assert_eq!(last_consumed(app), [(LIGHT, light[0])], "the light alone");
+            assert_ne!(
+                tokens_in(app, LIGHT),
+                light,
+                "a new token for the new colour"
+            );
+        };
 
-    // The seed: the light at red, nobody waiting, and Turn Green fireable
-    // all the same, since the drain does not hold it back.
+    // The seed: the light at red, nobody waiting, and `Change` alone
+    // fireable, `Go` held by its guard.
     row(app, "the seed", [&["red"], &[], &[]]);
-    fireable(
-        app,
-        "Turn Green fireable on an empty Waiting",
-        &[TURN_GREEN],
-    );
-    let light = tokens_in(app, LIGHT);
-    step(app);
-    row(app, "Turn Green (nobody waiting)", [&["green"], &[], &[]]);
-    assert_eq!(
-        last_consumed(app),
-        [(LIGHT, light[0])],
-        "the light alone: the drain took nothing"
-    );
-    assert_ne!(
-        tokens_in(app, LIGHT),
-        light,
-        "a new token for the new colour"
-    );
+    fireable(app, "Change alone fireable at red", &[CHANGE]);
+    change(app, &mut step, "Change (to green)", [&["green"], &[], &[]]);
+    // Green with nobody waiting: `Go` is held by the other half of its
+    // guard, so the drain never fires on an empty queue and the light
+    // goes on.
     fireable(
         app,
         "Change alone fireable at green, nobody waiting",
         &[CHANGE],
     );
-    let light = tokens_in(app, LIGHT);
-    step(app);
-    row(app, "Change (to amber)", [&["amber"], &[], &[]]);
-    assert_ne!(
-        tokens_in(app, LIGHT),
-        light,
-        "a new token for the new colour"
-    );
+    change(app, &mut step, "Change (to amber)", [&["amber"], &[], &[]]);
     fireable(app, "Change fireable at amber", &[CHANGE]);
 
-    // Two cars arrive at amber: only Change is fireable, and they wait,
-    // Pass on Green held by its guard as Turn Green is.
+    // Two cars arrive at amber: only Change is fireable, and they wait.
     inject(app, WAITING, "Car 1");
     inject(app, WAITING, "Car 2");
     row(
@@ -763,24 +753,54 @@ pub fn the_traffic_light_script(
         "two cars arriving at amber",
         [&["amber"], &["Car 1", "Car 2"], &[]],
     );
-    fireable(app, "Change alone fireable at amber", &[CHANGE]);
+    fireable(
+        app,
+        "Change alone fireable at amber, two waiting",
+        &[CHANGE],
+    );
     let cars = tokens_in(app, WAITING);
-    step(app);
-    row(app, "Change (to red)", [&["red"], &["Car 1", "Car 2"], &[]]);
+    change(
+        app,
+        &mut step,
+        "Change (to red)",
+        [&["red"], &["Car 1", "Car 2"], &[]],
+    );
+    assert_eq!(tokens_in(app, WAITING), cars, "the cars still waiting");
+    fireable(app, "Change alone fireable at red, two waiting", &[CHANGE]);
+    change(
+        app,
+        &mut step,
+        "Change (to green, two waiting)",
+        [&["green"], &["Car 1", "Car 2"], &[]],
+    );
     assert_eq!(tokens_in(app, WAITING), cars, "the cars still waiting");
 
-    // Green: everyone who waited at red goes, oldest first.
-    fireable(app, "Turn Green alone fireable at red", &[TURN_GREEN]);
+    // Green with cars waiting: both fireable, and `Go`, declared first,
+    // fires. Everyone who waited goes, oldest first; the light is only
+    // read.
+    fireable(
+        app,
+        "Go and Change fireable at green, two waiting",
+        &[GO, CHANGE],
+    );
     let light = tokens_in(app, LIGHT);
     step(app);
     row(
         app,
-        "Turn Green (two waiting)",
+        "Go (two waiting)",
         [&["green"], &[], &["Car 1", "Car 2"]],
     );
-    let mut drained = vec![(LIGHT, light[0])];
-    drained.extend(cars.iter().map(|car| (WAITING, *car)));
-    assert_eq!(last_consumed(app), drained, "the light, then the cars");
+    let drained: Vec<(PlaceId, TokenId)> = cars.iter().map(|car| (WAITING, *car)).collect();
+    assert_eq!(
+        last_consumed(app),
+        drained,
+        "the cars alone, oldest first: the light only read"
+    );
+    assert_eq!(
+        tokens_in(app, LIGHT),
+        light,
+        "the snapshot leaves the light in Light, id and all"
+    );
     fireable(
         app,
         "Change alone fireable at green, nobody waiting",
@@ -791,15 +811,14 @@ pub fn the_traffic_light_script(
     inject(app, WAITING, "Car 3");
     fireable(
         app,
-        "Pass on Green and Change fireable at green",
-        &[PASS_ON_GREEN, CHANGE],
+        "Go and Change fireable at green, one waiting",
+        &[GO, CHANGE],
     );
-    let light = tokens_in(app, LIGHT);
     let car = tokens_in(app, WAITING);
     step(app);
     row(
         app,
-        "Pass on Green",
+        "Go (one waiting)",
         [&["green"], &[], &["Car 1", "Car 2", "Car 3"]],
     );
     assert_eq!(last_consumed(app), [(WAITING, car[0])], "the car alone");
@@ -809,9 +828,9 @@ pub fn the_traffic_light_script(
         "the snapshot leaves the light in Light, id and all"
     );
     fireable(app, "Change alone fireable after the car", &[CHANGE]);
-    step(app);
-    row(
+    change(
         app,
+        &mut step,
         "Change (to amber, at the end)",
         [&["amber"], &[], &["Car 1", "Car 2", "Car 3"]],
     );

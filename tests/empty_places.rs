@@ -10,7 +10,11 @@
 //! ([`the_traffic_light_script`]), each checking the net's places after
 //! every step through the view. Each net is run twice: on the Rust runner's
 //! own state machine in process, injecting and stepping over the wire as
-//! the transcript does, and as a net in process. The nets are built here
+//! the transcript does, and as a net in process. The light's `Go` never
+//! fires its drain on an empty queue, its guard holding it to green and
+//! someone waiting; the light built with `Go` guarded on green alone shows
+//! what that prevents, under both: the drain firing on an empty `Waiting`,
+//! taking nothing, at every green. The nets are built here
 //! with the builder, as the runners build them, rather than included by
 //! path from the core's examples as `tests/keys.rs` includes `wildlife`:
 //! the sibling checkout carries them as they are only from the split on.
@@ -61,14 +65,19 @@ fn build_shop() -> Built {
 /// as petritype-rs `petritype/examples/traffic_light/net.rs` builds it.
 /// Every place holds strings, every one serializable. The light is one
 /// place, `Light`, holding one token whose value is the colour; it starts
-/// `"red"`. `Turn Green`, guarded on red, takes the light and drains
-/// `Waiting`, writing green back to `Light` and the cars to `Passed`;
-/// `Pass on Green`, guarded on green, takes the front car and reads `Light`
-/// through a snapshot, writing the car to `Passed`; `Change`, guarded on
-/// anything but red, moves the colour on, green to amber and amber to red.
-/// The guards read the front token of `Light`. Declared in that order: the
-/// first declared wins a tie.
+/// `"red"`. `Go`, guarded on green and someone waiting, drains `Waiting`
+/// and reads `Light` through a snapshot, writing the cars to `Passed`;
+/// `Change`, unguarded, moves the colour on, red to green, green to amber
+/// and amber to red. The guard reads the front token of `Light` and the
+/// count of `Waiting`. Declared in that order: the first declared wins a
+/// tie, as at green with cars waiting.
 fn build_traffic_light() -> Built {
+    build_light(true)
+}
+
+/// The traffic light with `Go` guarded on green alone when
+/// `go_waits_for_a_car` is false: what the guard's other half prevents.
+fn build_light(go_waits_for_a_car: bool) -> Built {
     let mut b = NetBuilder::new();
     let places = TRAFFIC_LIGHT_PLACES.map(|name| b.place::<String>(name));
     for place in places {
@@ -77,23 +86,17 @@ fn build_traffic_light() -> Built {
     let [light, waiting, passed] = places;
     b.seed(light, ["red".to_owned()]);
     b.transition(
-        "Turn Green",
-        (TakeEdge(light), DrainEdge(waiting)),
-        (light, passed),
-        |light: String, cars: Vec<String>| (next_colour(&light).to_owned(), cars),
-    )
-    .guard(move |net| colour(net, light) == Some("red"));
-    b.transition(
-        "Pass on Green",
-        (TakeEdge(waiting), SnapshotEdge(light)),
+        "Go",
+        (DrainEdge(waiting), SnapshotEdge(light)),
         (passed,),
-        |car: String, _light: String| (car,),
+        |cars: Vec<String>, _light: String| (cars,),
     )
-    .guard(move |net| colour(net, light) == Some("green"));
+    .guard(move |net| {
+        colour(net, light) == Some("green") && (!go_waits_for_a_car || net.count(waiting.id()) > 0)
+    });
     b.transition("Change", (TakeEdge(light),), (light,), |light: String| {
         (next_colour(&light).to_owned(),)
-    })
-    .guard(move |net| colour(net, light).is_some_and(|colour| colour != "red"));
+    });
     Built {
         net: b.build().expect("the traffic light builds"),
         places: places.to_vec(),
@@ -109,8 +112,8 @@ fn next_colour(colour: &str) -> &'static str {
     }
 }
 
-/// The light's colour as the guards read it: the front token of `light`,
-/// or `None` while the place is empty.
+/// The light's colour as `Go`'s guard reads it: the front token of
+/// `light`, or `None` while the place is empty.
 fn colour(net: &Net, light: PlaceRef<String>) -> Option<&str> {
     let (token, _) = net.tokens(light.id()).next()?;
     net.token::<String>(light.id(), token).map(String::as_str)
@@ -124,6 +127,11 @@ fn shop(_: &Params) -> Result<Net, LoadError> {
 /// The runner's entry for the traffic light, which takes no parameters.
 fn traffic_light(_: &Params) -> Result<Net, LoadError> {
     Ok(build_traffic_light().net)
+}
+
+/// The runner's entry for the light whose `Go` is guarded on green alone.
+fn light_without_its_queue_guard(_: &Params) -> Result<Net, LoadError> {
+    Ok(build_light(false).net)
 }
 
 /// One step, run until the stepper is ready again.
@@ -230,4 +238,71 @@ fn the_traffic_light_in_process_drains_and_reads() {
     let Built { net, places } = build_traffic_light();
     let mut app = in_process(net);
     the_traffic_light_script(&mut app, put_in_process(places), step, now);
+}
+
+/// What `Go`'s guard on someone waiting prevents (protocol §11): with `Go`
+/// guarded on green alone, the light turns green with nobody waiting and
+/// `Go`, declared first and its drain never holding it back, is fireable
+/// beside `Change`; it fires taking nothing, the light only read, and puts
+/// nothing in `Passed`, and wins the next step too, so the light sticks on
+/// green.
+#[track_caller]
+fn the_drain_fires_on_an_empty_queue_without_the_guard(app: &mut App) {
+    let fireable = |app: &mut App, what: &str, expected: &[TransitionId]| {
+        now(app, what, &|app| {
+            read(app, |view| view.fireable()) == expected
+        });
+    };
+    let at_green = || [vec!["green".to_owned()], vec![], vec![]];
+    let launched = |app: &App| {
+        app.world()
+            .resource::<Seen>()
+            .0
+            .iter()
+            .filter_map(|event| match event {
+                Event::Launched { transition, .. } => Some(*transition),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    fireable(app, "Change alone fireable at red", &[CHANGE]);
+    step(app);
+    assert_eq!(traffic_light_table(app), at_green(), "Change (to green)");
+    fireable(
+        app,
+        "Go and Change fireable at green, nobody waiting",
+        &[GO, CHANGE],
+    );
+    let light = tokens_in(app, LIGHT);
+    for firing in 1..=2 {
+        step(app);
+        let mut fired = vec![CHANGE];
+        fired.extend(std::iter::repeat_n(GO, firing));
+        assert_eq!(launched(app), fired, "Go fired, not Change");
+        assert!(last_consumed(app).is_empty(), "the drain took nothing");
+        assert_eq!(
+            traffic_light_table(app),
+            at_green(),
+            "the light stuck on green, nothing passed"
+        );
+        assert_eq!(tokens_in(app, LIGHT), light, "the light only read");
+        fireable(app, "Go and Change fireable still", &[GO, CHANGE]);
+    }
+}
+
+#[test]
+fn the_rust_runners_light_without_the_guard_drains_an_empty_queue_over_the_wire() {
+    let mut app = over_the_wire(
+        NetEntry::new("traffic-light", light_without_its_queue_guard),
+        "traffic-light",
+    );
+    the_drain_fires_on_an_empty_queue_without_the_guard(&mut app);
+}
+
+#[test]
+fn the_light_without_the_guard_in_process_drains_an_empty_queue() {
+    let Built { net, .. } = build_light(false);
+    let mut app = in_process(net);
+    the_drain_fires_on_an_empty_queue_without_the_guard(&mut app);
 }

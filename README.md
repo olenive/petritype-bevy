@@ -393,17 +393,20 @@ cargo run --example remote -- --net traffic-light -- ../petritype-rs/target/debu
 
 In the shop, `Price Order` surveys the promotions running and leaves them
 running; it starts empty. In the traffic light, the light is one place,
-`Light`, whose one token is its colour, `"red"`, `"green"` or `"amber"`.
-`Turn Green` drains the cars waiting at red, however many, none included,
-and writes green back to `Light`; `Pass on Green` reads the light through
-a plain snapshot, an open head in the read colour, so a car arriving at
-green goes straight through; and `Change` moves the colour on from green
-and from amber. Guards on the colour hold each transition to its colour;
-they are not on the wire, and the viewer lights what the runner says is
-fireable. It starts with the light at red and nobody waiting, and the
+`Light`, whose one token is its colour, `"red"`, `"green"` or `"amber"`,
+and there are two transitions. `Go` drains the cars waiting, every one in
+one firing, and reads the light through a plain snapshot, an open head in
+the read colour, leaving its token where it is; `Change` takes the light
+and writes the next colour back. `Go` is guarded on green and someone
+waiting, so its drain never fires on an empty queue here (the shop's
+survey shows the zero case); `Change` is not guarded. The guard is not on
+the wire, and the viewer lights what the runner says is fireable: `Change`
+alone, except at green with cars waiting, when `Go` is fireable beside it
+and, declared first, fires. It starts with the light at red and nobody waiting, and the
 light cycles by itself, so Repeat Step and Activate run on until stopped.
 Tokens, orders and promotions and cars, reach both through the protocol's
-`inject`, which the viewer's controls do not send.
+`inject`, which the viewer's controls do not send. (On 2026-10-16 the
+light went from three places to one place, and then to two transitions.)
 
 ### Clusters
 
@@ -588,7 +591,8 @@ two levels down, a token's other nets, and a net in process's views and its
 steps inside), `tests/keys.rs` for keys, the token filter and the
 projection, and `tests/empty_places.rs` for the drain and survey edges,
 through the shop's script (the survey) and the traffic light's (the
-drain). A pane's entities (the
+drain), and on a light with `Go` guarded on green alone, whose drain fires
+on an empty `Waiting`. A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real

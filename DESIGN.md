@@ -1099,12 +1099,14 @@ them all and leaves them where they are.
 
 Each has a conformance net of its own since 2026-10-16 (protocol §11,
 slice 13 below): the `shop`'s `Price Order` surveys the promotions
-running, and the `traffic-light`'s `Turn Green` drains the cars waiting at
-red, beside `Pass on Green`, which reads the light through a plain
-snapshot. The light is one place, `Light`, whose one token is its colour,
-and `Change` moves it on from green and from amber; guards on the colour,
-which the wire does not carry, hold each transition to its colour. Until
-then the shop did both, its `Close Day` draining the promotions.
+running, and the `traffic-light`'s `Go` drains the cars waiting and,
+beside the drain, reads the light through a plain snapshot. The light is
+one place, `Light`, whose one token is its colour, and `Change`,
+unguarded, moves it on. `Go` is guarded on green and someone waiting,
+which the wire does not carry: a drain never holds its transition back,
+so without the second half `Go`, declared first, would fire at every
+green taking nothing. Until then the shop did both, its `Close Day`
+draining the promotions.
 
 - **What the wire carries.** `edges[].kind` `"drain"` and `"survey"`
   (protocol §5.1; transcripts `07_empty_place_edges.json`, the shop's
@@ -1136,10 +1138,10 @@ then the shop did both, its `Close Day` draining the promotions.
 - **The projection.** A firing whose `consumed` is shorter than its edges
   take leaves the counts in doubt (§3.6). A drain takes any number, so,
   like a `take_all`, a firing with one always does: under a projection it
-  may have taken hidden tokens its list leaves out: `Turn Green` naming
-  every car the projection shows still leaves the counts in doubt, where
-  `Pass on Green`, whose one take is listed and whose snapshot takes
-  nothing, does not.
+  may have taken hidden tokens its list leaves out: `Go` naming every car
+  the projection shows still leaves the counts in doubt, its snapshot of
+  the light taking nothing, where `Change`, whose one take is listed, does
+  not.
 - **The inspector** names the kind where it names the others, `Waiting
   (Drain)` among a transition's inputs and `Price Order (Survey)` among a
   place's readers, with no filter beside it.
@@ -1854,48 +1856,52 @@ Slices, each with tests, each approved before it starts:
    running, nothing fireable without an order however many run, and the
    survey leaving `Promotions` as it was, ids and all. The drain moved to
    `the_traffic_light_script`, transcript 08's from the seed: the drain
-   and the snapshot read and drawn; `Turn Green` fireable and firing with
-   nobody waiting, consuming the light alone; two cars waiting at amber
-   with `Change` alone fireable; `Turn Green` draining both, the light
-   first and the cars oldest first; a car arriving at green passing alone,
-   the light left in `Light`, id and all; and the light still fireable at
-   the end, since the net never quiesces. `tests/empty_places.rs` runs each
-   script on the Rust runner's state machine in process and as a net in
-   process, both nets built with the builder; `tests/remote_process.rs`
-   runs each over the pipe under both runners (until now the shop's ran
+   and the snapshot read and drawn, both `Go`'s; `Change` alone fireable
+   round the colours with nobody waiting, and with two cars waiting at
+   amber and red; `Go` fireable beside it at green with cars waiting, and
+   firing first, draining both, oldest first, the light only read, id and
+   all; a car arriving at green going through alone; and the light still
+   fireable at the end, since the net never quiesces.
+   `tests/empty_places.rs` runs each script on the Rust runner's state
+   machine in process and as a net in process, both nets built with the
+   builder; `tests/remote_process.rs` runs each over the pipe under both
+   runners (until now the shop's ran
    under the Rust runner alone), the Python one on
    `tests.protocol_nets.shop` and `tests.protocol_nets.traffic_light`, and
    skips with a message under a runner from before the split. A string's
    label is read back from either runner (`unquote`: the Rust runner's
    `"Car 1"`, the Python runner's `'Car 1'`). In-crate tests: the
-   inspector's rows (`Price Order (Survey)` on the shop; `Turn Green
-   (Drain)`, `Waiting (Drain)` and `Pass on Green (Snapshot)` on the
-   traffic light, in process and remote), the mirror's reading of the
-   kinds (the survey on the shop; the drain with its filter dropped, the
-   snapshot and an unknown kind on the traffic light), and, new, the
-   drain's doubt under a projection, on the traffic light. Gone with
-   `Close Day`: a close with nothing to drain consuming its marker alone,
-   which `Turn Green` with nobody waiting now covers.
+   inspector's rows (`Price Order (Survey)` on the shop; `Go (Drain)`,
+   `Waiting (Drain)` and `Go (Snapshot)` on the traffic light, in process
+   and remote), the mirror's reading of the kinds (the survey on the shop;
+   the drain with its filter dropped, the snapshot and an unknown kind on
+   the traffic light), and, new, the drain's doubt under a projection, on
+   the traffic light. Gone with `Close Day`: a close with nothing to drain
+   consuming its marker alone, which the light built with `Go` guarded on
+   green alone now covers in `tests/empty_places.rs`, its drain firing on
+   an empty `Waiting` and taking nothing, in process and on the Rust
+   runner's state machine.
 
    **2026-10-16, later: the traffic light is one place** (protocol §11,
    `08_traffic_light.json` recorded again). Its three places for the light,
-   `Red`, `Green` and `Amber`, and `Turn Amber` and `Turn Red` became one
-   place, `Light`, whose token is its colour, and `Change`; each of `Turn
-   Green` (on red), `Pass on Green` (on green) and `Change` (on green or
-   amber) is guarded on the colour. The viewer's code did not change
-   again: guards are not on the wire, the edge kinds are the same, and the
-   two loops through `Light` are laid out as any cycle is, a back-edge
-   curved. The tests follow: `TRAFFIC_LIGHT_PLACES` is `Light`, `Waiting`
-   and `Passed`, and the script's table reads the colour in `Light`. The
-   script checks what is fireable after every step and arrival, as the
-   transcript does (`Change` alone at amber with two cars waiting, `Pass
-   on Green` and `Change` at green with one), and that the light's token
-   is a new one after `Turn Green` and the same one after `Pass on Green`.
-   The light built in process in `tests/empty_places.rs` carries the three
-   guards, reading the front token of `Light` as petritype-rs's example
-   does. The in-crate tests' hand-written topologies are the new shape,
-   and the inspector's rows name `Light` as taken and filled by `Turn
-   Green` and `Change` and read by `Pass on Green`.
+   `Red`, `Green` and `Amber`, became one place, `Light`, whose token is
+   its colour, and `Change` takes from and writes back to it. The viewer's
+   code did not change again: guards are not on the wire, the edge kinds
+   are the same, and the loop through `Light` is laid out as any cycle is,
+   a back-edge curved. The tests follow: `TRAFFIC_LIGHT_PLACES` is
+   `Light`, `Waiting` and `Passed`, and the script's table reads the colour
+   in `Light`. The script checks what is fireable after every step and
+   arrival, as the transcript does, and that the light's token is a new
+   one after every `Change` and the same one after `Go` reads it. The
+   light built in process in `tests/empty_places.rs` carries the guard,
+   reading the front token of `Light` as petritype-rs's example does. The
+   in-crate tests' hand-written topologies are the new shape.
+
+   **2026-10-16, later still: two transitions** (`08_traffic_light.json`
+   recorded again): the shape went three places → one place → two
+   transitions, `Go` (guarded on green and someone waiting, the drain
+   beside the read) and `Change` (unguarded), and the viewer's code did
+   not change.
 
 ## 10. Decisions of this pass
 
