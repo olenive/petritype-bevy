@@ -31,7 +31,7 @@ use std::time::Duration;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use bevy::ui::{FocusPolicy, OverrideClip, RelativeCursorPosition};
 
 use crate::controls::{BAR_FONT_SIZE, ControlButton, button_bundle, label_bundle};
 use crate::mirror::MirrorSystems;
@@ -159,6 +159,10 @@ pub(crate) fn spawn_panel(button: &mut ChildSpawnerCommands, palette: &Palette, 
             Interaction::None,
             FocusPolicy::Block,
             GlobalZIndex(9),
+            // It hangs below the bar, which clips what does not fit in it
+            // (DESIGN §10): without this the bar's clip inherited from its
+            // ancestors cuts it away whole.
+            OverrideClip,
             Name::new("petritype speed panel"),
         ))
         .with_children(|panel| {

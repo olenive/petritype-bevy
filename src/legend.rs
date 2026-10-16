@@ -2207,4 +2207,187 @@ mod tests {
         assert_eq!(header_text(true, 2), "v Controls (2)");
         assert_eq!(header_text(false, 2), "> Controls (2)");
     }
+
+    // ----- what Bevy UI makes of the panels -----------------------------------
+
+    /// Bevy UI's layout and clipping, headless, on a 1280 by 720 target, as
+    /// `bevy_ui`'s own layout tests set it up: where each node is, how big,
+    /// and what clips it. (No text is measured: a text node has no size.)
+    fn with_ui_layout(app: &mut App) {
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
+        use bevy::ui::update::{propagate_ui_target_cameras, update_clipping_system};
+        use bevy::ui::{
+            ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale, ui_layout_system,
+        };
+        app.add_plugins(HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(
+            PostUpdate,
+        ))
+        .add_plugins(HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(
+            PostUpdate,
+        ))
+        .init_resource::<UiScale>()
+        .init_resource::<bevy::ui::ui_surface::UiSurface>()
+        .init_resource::<bevy::text::TextPipeline>()
+        .init_resource::<bevy::text::FontCx>()
+        .init_resource::<bevy::text::ScaleCx>()
+        .add_systems(
+            PostUpdate,
+            (
+                ApplyDeferred,
+                propagate_ui_target_cameras,
+                ui_layout_system,
+                update_clipping_system,
+            )
+                .chain(),
+        )
+        .configure_sets(
+            PostUpdate,
+            PropagateSet::<ComputedUiTargetCamera>::default()
+                .after(propagate_ui_target_cameras)
+                .before(ui_layout_system),
+        )
+        .configure_sets(
+            PostUpdate,
+            PropagateSet::<ComputedUiRenderTargetInfo>::default()
+                .after(propagate_ui_target_cameras)
+                .before(ui_layout_system),
+        );
+        let size = UVec2::new(1280, 720);
+        app.world_mut().spawn((
+            Camera2d,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: size,
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                viewport: Some(Viewport {
+                    physical_size: size,
+                    ..default()
+                }),
+                ..default()
+            },
+        ));
+    }
+
+    /// Whether `entity` and every ancestor are displayed.
+    fn displayed(world: &World, entity: Entity) -> bool {
+        std::iter::successors(Some(entity), |e| {
+            world.get::<ChildOf>(*e).map(ChildOf::parent)
+        })
+        .all(|e| {
+            world
+                .get::<Node>(e)
+                .is_none_or(|node| node.display != Display::None)
+        })
+    }
+
+    /// The global stacking context a node is drawn in: its own or its
+    /// nearest ancestor's `GlobalZIndex`, 0 without one.
+    fn global_z(world: &World, entity: Entity) -> i32 {
+        std::iter::successors(Some(entity), |e| {
+            world.get::<ChildOf>(*e).map(ChildOf::parent)
+        })
+        .find_map(|e| world.get::<GlobalZIndex>(e).map(|z| z.0))
+        .unwrap_or(0)
+    }
+
+    /// Where a node is laid out, in the target's pixels.
+    fn laid_out(world: &World, entity: Entity) -> Option<Rect> {
+        let computed = world.get::<bevy::ui::ComputedNode>(entity)?;
+        let at = world.get::<bevy::ui::UiGlobalTransform>(entity)?;
+        Some(Rect::from_center_size(at.translation, computed.size))
+    }
+
+    /// Whether a node is shown whole: displayed, laid out at a size, cut by
+    /// no clip it inherits, and with nothing displayed over it, that is, no
+    /// node outside it, overlapping it, drawn in a higher global stacking
+    /// context. Says what is wrong otherwise.
+    fn shown_whole(app: &mut App, entity: Entity) -> Result<Rect, String> {
+        let world = app.world_mut();
+        if !displayed(world, entity) {
+            return Err("not displayed".into());
+        }
+        let rect = laid_out(world, entity).ok_or("not laid out")?;
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return Err(format!("laid out at no size: {rect:?}"));
+        }
+        if let Some(clip) = world.get::<bevy::ui::CalculatedClip>(entity)
+            && clip.clip.intersect(rect) != rect
+        {
+            return Err(format!("{rect:?} clipped to {:?}", clip.clip));
+        }
+        let z = global_z(world, entity);
+        let mut nodes = world.query_filtered::<Entity, With<Node>>();
+        let others: Vec<Entity> = nodes.iter(world).collect();
+        let over: Vec<String> = others
+            .into_iter()
+            .filter(|&other| {
+                !std::iter::successors(Some(other), |e| {
+                    world.get::<ChildOf>(*e).map(ChildOf::parent)
+                })
+                .any(|e| e == entity)
+                    && displayed(world, other)
+                    && global_z(world, other) > z
+                    && laid_out(world, other).is_some_and(|r| !r.intersect(rect).is_empty())
+            })
+            .map(|other| {
+                world
+                    .get::<Name>(other)
+                    .map_or(format!("{other:?}"), Name::to_string)
+            })
+            .collect();
+        if over.is_empty() {
+            Ok(rect)
+        } else {
+            Err(format!("covered by {over:?}"))
+        }
+    }
+
+    #[test]
+    fn the_speed_panel_drops_down_whole_below_the_bar_with_the_legend_there() {
+        use crate::speed::{SpeedPanel, SpeedPanelRoot};
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        app.update();
+        let legend = app
+            .world_mut()
+            .query_filtered::<Entity, With<LegendRoot>>()
+            .single(app.world())
+            .expect("one legend");
+        shown_whole(&mut app, legend).expect("the legend is there");
+
+        let mut buttons = app
+            .world_mut()
+            .query::<(&ControlButton, &mut Interaction)>();
+        for (button, mut interaction) in buttons.iter_mut(app.world_mut()) {
+            if *button == ControlButton::Speed {
+                *interaction = Interaction::Pressed;
+            }
+        }
+        app.update();
+        app.update();
+        assert!(app.world().resource::<SpeedPanel>().open);
+        let panel = app
+            .world_mut()
+            .query_filtered::<Entity, With<SpeedPanelRoot>>()
+            .single(app.world())
+            .expect("one speed panel");
+        let rect = shown_whole(&mut app, panel).unwrap_or_else(|why| panic!("the panel: {why}"));
+        let speed = app
+            .world_mut()
+            .query::<(Entity, &ControlButton)>()
+            .iter(app.world())
+            .find(|(_, button)| **button == ControlButton::Speed)
+            .map(|(entity, _)| entity)
+            .expect("the Speed button");
+        let button = laid_out(app.world(), speed).expect("the button is laid out");
+        assert!(
+            rect.min.y >= button.max.y,
+            "under the Speed button: {rect:?}, the button {button:?}"
+        );
+    }
 }

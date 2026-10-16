@@ -2068,7 +2068,14 @@ Slices, each with tests, each approved before it starts:
   bar, and the status line wrapped after it. Labels and the status line
   are one line each (`LineBreak::NoWrap`), the buttons' padding
   is a touch smaller, and the bar clips what still does not fit rather
-  than letting it spill (`BAR_FONT_SIZE`).
+  than letting it spill (`BAR_FONT_SIZE`). Bevy hands a node's clip to
+  every descendant, whatever its `GlobalZIndex`, so from that day the
+  speed control's panel, a child of the Speed button hanging below the
+  bar, was laid out and shown but cut away whole: Speed lit and nothing
+  dropped down. Found 2026-10-16 (slice 14); the panel now ignores the
+  clip it inherits (`OverrideClip`), and a test lays the bar out with
+  Bevy UI's own layout and clipping, headless, and checks the panel is
+  shown whole under the button, not clipped and not covered.
 
 - **Own wire types, not `petritype_runner::protocol`.** The runner's types
   are the server's and strict where a client must be lenient: they would
