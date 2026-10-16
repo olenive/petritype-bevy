@@ -31,3 +31,9 @@ serde = ["petritype/serde"]
 # server-sent events: `HttpTransport` and `RemoteNet::connect_http`. Pulls in
 # ureq and rustls, which the pipe path does not need.
 http = ["dep:ureq"]
+
+# The in-process traffic light: petritype-rs's example net, included by
+# path, whose places are serializable.
+[[example]]
+name = "traffic_light"
+required-features = ["serde"]
