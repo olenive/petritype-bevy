@@ -255,6 +255,101 @@ pub(crate) struct Topology {
     /// Every edge.
     #[serde(default)]
     pub(crate) edges: Vec<Edge>,
+    /// The controls the net declares, in declaration order (§5.1); absent
+    /// when it declares none. Each is read on its own, so that one this
+    /// version cannot read is dropped with a warning and the rest kept.
+    #[serde(default, deserialize_with = "controls")]
+    pub(crate) controls: Vec<Control>,
+}
+
+/// A control in [`Topology`] (protocol §5.1): what the net asks the viewer
+/// to draw, and what `press` names. The strings are read as the core's
+/// kinds by the mirror, which drops a kind or an action it does not know.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct Control {
+    /// Unique within the net: what `press` names.
+    pub(crate) name: String,
+    /// What is shown; the name when absent.
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    /// The widget: `"button"`, `"toggle"`, `"slider"`, `"select"` or
+    /// `"text"`.
+    pub(crate) kind: String,
+    /// The place or transition it acts on, by name.
+    #[serde(default)]
+    pub(crate) node: Option<String>,
+    /// What kind of thing a press does: `"inject"`, `"fire"` or `"enable"`.
+    #[serde(default)]
+    pub(crate) action: Option<String>,
+    /// The kind's settings; keys this version does not know are ignored.
+    #[serde(default)]
+    pub(crate) config: Option<ControlConfig>,
+}
+
+/// A control's `config` (protocol §5.1): each key by kind.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub(crate) struct ControlConfig {
+    /// The initial value of a toggle, a slider or a select.
+    #[serde(default)]
+    pub(crate) value: Option<Value>,
+    /// A select's options; anything but a string among them is dropped.
+    #[serde(default)]
+    pub(crate) options: Option<Vec<Value>>,
+    /// A slider's smallest value.
+    #[serde(default)]
+    pub(crate) start: Option<f64>,
+    /// A slider's largest value.
+    #[serde(default)]
+    pub(crate) stop: Option<f64>,
+    /// A slider's increment.
+    #[serde(default)]
+    pub(crate) step: Option<f64>,
+    /// A text box's hint while it is empty.
+    #[serde(default)]
+    pub(crate) placeholder: Option<String>,
+}
+
+/// Reads `controls` one by one, dropping with a warning any that does not
+/// read, so that a control this version cannot read never fails the state.
+fn controls<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Control>, D::Error> {
+    let values = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(values
+        .into_iter()
+        .filter_map(
+            |value| match serde_json::from_value::<Control>(value.clone()) {
+                Ok(control) => Some(control),
+                Err(error) => {
+                    warn!("skipped a control that could not be read ({error}): {value}");
+                    None
+                }
+            },
+        )
+        .collect())
+}
+
+/// A place's `style` (protocol §5.1): `{"fill": "token"}`, the one style so
+/// far. A fill this version does not know is read as no style by the
+/// mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub(crate) struct PlaceStyle {
+    /// How the place is filled.
+    #[serde(default)]
+    pub(crate) fill: Option<String>,
+}
+
+/// Reads a place's `style` leniently: anything that is not a style object
+/// is no style, with a warning, rather than a state that cannot be read.
+fn place_style<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<PlaceStyle>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<PlaceStyle>(value.clone()) {
+        Ok(style) => Ok(Some(style)),
+        Err(error) => {
+            warn!("ignored a place style that could not be read ({error}): {value}");
+            Ok(None)
+        }
+    }
 }
 
 /// A place in [`Topology`].
@@ -278,6 +373,10 @@ pub(crate) struct Place {
     /// absent for a place that declares none.
     #[serde(default)]
     pub(crate) key_names: Vec<String>,
+    /// How a viewer draws the place (§5.1), absent when the net declares
+    /// nothing.
+    #[serde(default, deserialize_with = "place_style")]
+    pub(crate) style: Option<PlaceStyle>,
 }
 
 /// A transition in [`Topology`].
@@ -594,6 +693,22 @@ pub(crate) struct StepResult {
     #[serde(default)]
     #[allow(dead_code)]
     pub(crate) nested_id: Option<String>,
+}
+
+/// The answer to `press` (protocol §6.6).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PressResult {
+    /// `"pressed"` when the control applied something, `"nothing"` when it
+    /// chose not to.
+    #[serde(default)]
+    pub(crate) status: String,
+    /// Why nothing was done.
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    /// The version after whatever it did.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(crate) marking_version: u64,
 }
 
 /// The answer to `query` (protocol §13.3).
@@ -1482,5 +1597,79 @@ mod tests {
         };
         assert_eq!(id, "2");
         assert_eq!(error.to_string(), "unknown_net: no such net");
+    }
+
+    #[test]
+    fn controls_and_a_place_style_are_read_one_by_one_and_leniently() {
+        let topology: Topology = serde_json::from_value(json!({
+            "places": [
+                {"name": "Light", "style": {"fill": "token", "border": "thick"}},
+                {"name": "Waiting", "style": "token"},
+                {"name": "Passed"},
+            ],
+            "controls": [
+                {"name": "car", "label": "+ Car", "kind": "text", "node": "Waiting",
+                 "action": "inject", "config": {"placeholder": "name", "kind": "success"}},
+                {"label": "no name", "kind": "button"},
+                {"name": "change", "label": "Change", "kind": "button", "node": "Change",
+                 "action": "fire"},
+                {"name": "speed", "kind": "slider", "config": {"start": 0, "stop": 10,
+                 "step": 0.5, "value": 2}},
+                {"name": "mode", "kind": "select", "config": {"options": ["a", 3, "b"],
+                 "value": "b"}, "extra": true},
+                {"name": "dial", "kind": "dial", "config": null},
+            ],
+        }))
+        .expect("a topology with a control it cannot read still reads");
+        assert_eq!(
+            topology.places[0].style,
+            Some(PlaceStyle {
+                fill: Some("token".into())
+            }),
+            "unknown keys of a style ignored"
+        );
+        assert_eq!(topology.places[1].style, None, "a style that is no object");
+        assert_eq!(topology.places[2].style, None);
+        let names: Vec<&str> = topology.controls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["car", "change", "speed", "mode", "dial"],
+            "the control with no name dropped, the rest in order; the unknown kind is \
+             the mirror's to drop"
+        );
+        let car = &topology.controls[0];
+        assert_eq!(
+            (
+                car.label.as_deref(),
+                car.kind.as_str(),
+                car.node.as_deref(),
+                car.action.as_deref()
+            ),
+            (Some("+ Car"), "text", Some("Waiting"), Some("inject"))
+        );
+        let config = car.config.clone().expect("a config");
+        assert_eq!(config.placeholder.as_deref(), Some("name"));
+        let speed = topology.controls[2].config.clone().expect("a config");
+        assert_eq!(
+            (speed.start, speed.stop, speed.step, speed.value),
+            (Some(0.0), Some(10.0), Some(0.5), Some(json!(2)))
+        );
+        assert_eq!(topology.controls[2].label, None);
+        assert_eq!(topology.controls[4].config, None);
+
+        let bare: Topology = serde_json::from_value(json!({"places": []})).unwrap();
+        assert!(
+            bare.controls.is_empty(),
+            "absent when the net declares none"
+        );
+
+        let pressed: PressResult =
+            serde_json::from_value(json!({"status": "pressed", "marking_version": 9})).unwrap();
+        assert_eq!((pressed.status.as_str(), pressed.reason), ("pressed", None));
+        let nothing: PressResult = serde_json::from_value(
+            json!({"status": "nothing", "reason": "Change is not fireable", "marking_version": 9}),
+        )
+        .unwrap();
+        assert_eq!(nothing.reason.as_deref(), Some("Change is not fireable"));
     }
 }

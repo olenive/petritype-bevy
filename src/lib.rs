@@ -218,7 +218,10 @@ pub use pane::{
 pub use pane_render::{
     PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
 };
-pub use reader::{Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, TransitionSummary};
+pub use reader::{
+    ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
+    PressStatus, TransitionSummary,
+};
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{

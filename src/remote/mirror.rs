@@ -26,8 +26,11 @@ use petritype::{
 };
 use serde_json::Value;
 
+use petritype::control::{Action, ControlKind, Node, Value as ControlValue};
+use petritype::style::PlaceStyle;
+
 use super::wire::{self, NetRef, Notification, PlaceTokens, State};
-use crate::reader::{PlaceSummary, TransitionSummary};
+use crate::reader::{ControlInfo, PlaceSummary, TransitionSummary};
 
 /// One place as the mirror knows it.
 #[derive(Debug, Clone)]
@@ -41,6 +44,8 @@ pub(crate) struct RemotePlace {
     pub(crate) passive: bool,
     /// The keys it derives from its tokens, in declaration order.
     pub(crate) key_names: Vec<String>,
+    /// How the viewer draws it, as the net declares it.
+    pub(crate) style: Option<PlaceStyle>,
     /// The true number of tokens, which may exceed `tokens.len()`.
     pub(crate) count: usize,
     /// How many of them the connection's filter lets through, while the
@@ -148,6 +153,9 @@ pub(crate) struct Mirror {
     /// not say: a `fireable` notification leaves the version where it is.
     pub(crate) fireable_stamp: u64,
     pub(crate) edges: Vec<EdgeInfo>,
+    /// The controls the net declares, in declaration order, read as the
+    /// core's kinds (DESIGN §3.11).
+    pub(crate) controls: Vec<ControlInfo>,
     pub(crate) generation: u64,
     pub(crate) marking_version: u64,
     pub(crate) running: bool,
@@ -185,6 +193,20 @@ pub(crate) struct Mirror {
     /// token crossed the filter, or a firing moved hidden tokens. Taken by
     /// `RemoteNet`, which counts again.
     pub(crate) doubt: bool,
+}
+
+/// A place's style as the core's (protocol §5.1), or `None`, with a
+/// warning, for a fill this version does not know.
+fn place_style(place: &str, style: &wire::PlaceStyle) -> Option<PlaceStyle> {
+    match style.fill.as_deref() {
+        Some("token") => Some(PlaceStyle::fill_token()),
+        other => {
+            warn!(
+                "ignored the style of place {place:?}: its fill {other:?} is not one this viewer knows"
+            );
+            None
+        }
+    }
 }
 
 /// Reads a wire token id.
@@ -252,6 +274,10 @@ impl Mirror {
             if mirror.place_ids.insert(place.name.clone(), id).is_some() {
                 return Err(format!("the state names two places {:?}", place.name));
             }
+            let style = place
+                .style
+                .as_ref()
+                .and_then(|style| place_style(&place.name, style));
             mirror.places.push(RemotePlace {
                 name: place.name,
                 type_name: place.type_name,
@@ -259,6 +285,7 @@ impl Mirror {
                 nested: place.nested,
                 passive: place.passive,
                 key_names: place.key_names,
+                style,
                 count: 0,
                 matching: None,
                 tokens: VecDeque::new(),
@@ -288,6 +315,12 @@ impl Mirror {
                 priority: live.and_then(|t| t.priority),
             });
         }
+        mirror.controls = state
+            .topology
+            .controls
+            .into_iter()
+            .filter_map(|control| mirror.control(control))
+            .collect();
         for edge in &state.topology.edges {
             match mirror.edge(edge) {
                 Some(edge) => mirror.edges.push(edge),
@@ -329,8 +362,9 @@ impl Mirror {
     /// A mirror of a net in process, read whole: what an inner view of a
     /// net in process draws from, kept so that it can still be drawn while
     /// a body holds the token whose net it is (DESIGN §3.5). Its tokens
-    /// carry no colour, its version is the net's state counter and its
-    /// firings the net's count; `name` is the net's name within its token.
+    /// carry the colours their places' styles give them, its version is
+    /// the net's state counter and its firings the net's count; `name` is
+    /// the net's name within its token.
     pub(crate) fn from_local(net: &Net, name: &str) -> Mirror {
         let mut mirror = Mirror {
             generation: 1,
@@ -358,7 +392,10 @@ impl Mirror {
                 let known = RemoteToken {
                     place: id,
                     label: net.label(id, token).unwrap_or_default(),
-                    color: None,
+                    color: net
+                        .style(id, token)
+                        .and_then(|style| style.colour)
+                        .map(|colour| colour.to_string()),
                     nets: nets.filter(|nets| !nets.is_empty()),
                     keys: net.keys(id, token),
                 };
@@ -372,6 +409,7 @@ impl Mirror {
                 nested: info.nested,
                 passive: info.passive,
                 key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
+                style: info.style,
                 count: info.count,
                 matching: None,
                 tokens,
@@ -389,7 +427,95 @@ impl Mirror {
         }
         mirror.fireable = net.fireable().into_iter().collect();
         mirror.edges = net.edges().collect();
+        mirror.controls = ControlInfo::of_net(net);
         mirror
+    }
+
+    /// A control of the topology as the core's kinds (protocol §5.1), or
+    /// `None`, with a warning, for a kind or an action this version does
+    /// not know: the control is dropped, the net loads. A node the net does
+    /// not have is no node; a name both a place and a transition have is
+    /// read by the action, a transition for `fire` and `enable`, a place
+    /// otherwise.
+    fn control(&self, control: wire::Control) -> Option<ControlInfo> {
+        let config = control.config.unwrap_or_default();
+        let kind = match control.kind.as_str() {
+            "button" => ControlKind::Button,
+            "toggle" => ControlKind::Toggle,
+            "slider" => {
+                let start = config.start.unwrap_or(0.0);
+                let stop = config.stop.unwrap_or(100.0).max(start);
+                let step = config
+                    .step
+                    .filter(|step| step.is_finite() && *step > 0.0)
+                    .unwrap_or_else(|| ((stop - start) / 100.0).max(f64::EPSILON));
+                ControlKind::Slider { start, stop, step }
+            }
+            "select" => ControlKind::Select {
+                options: config
+                    .options
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|option| option.as_str().map(str::to_string))
+                    .collect(),
+            },
+            "text" => ControlKind::Text {
+                placeholder: config.placeholder.clone(),
+            },
+            other => {
+                warn!(
+                    "skipped control {:?}: its kind {other:?} is not one this viewer knows",
+                    control.name
+                );
+                return None;
+            }
+        };
+        let action = match control.action.as_deref() {
+            None => None,
+            Some("inject") => Some(Action::Inject),
+            Some("fire") => Some(Action::Fire),
+            Some("enable") => Some(Action::Enable),
+            Some(other) => {
+                warn!(
+                    "skipped control {:?}: its action {other:?} is not one this viewer knows",
+                    control.name
+                );
+                return None;
+            }
+        };
+        let node = control.node.as_deref().and_then(|name| {
+            let place = self.place_ids.get(name).copied().map(Node::Place);
+            let transition = self.transition_ids.get(name).copied().map(Node::Transition);
+            let found = match action {
+                Some(Action::Fire | Action::Enable) => transition.or(place),
+                _ => place.or(transition),
+            };
+            if found.is_none() {
+                warn!(
+                    "control {:?} names {name:?}, which is not a place or a transition of the net",
+                    control.name
+                );
+            }
+            found
+        });
+        let initial = match (&kind, config.value) {
+            (ControlKind::Toggle, Some(serde_json::Value::Bool(on))) => {
+                Some(ControlValue::Bool(on))
+            }
+            (ControlKind::Slider { .. }, Some(value)) => value.as_f64().map(ControlValue::Number),
+            (ControlKind::Select { .. }, Some(serde_json::Value::String(option))) => {
+                Some(ControlValue::Text(option))
+            }
+            _ => None,
+        };
+        Some(ControlInfo {
+            label: control.label.unwrap_or_else(|| control.name.clone()),
+            name: control.name,
+            kind,
+            node,
+            action,
+            initial,
+        })
     }
 
     /// An edge of the topology as the core's, or `None` if it names a node

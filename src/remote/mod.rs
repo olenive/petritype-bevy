@@ -50,6 +50,8 @@ use bevy::prelude::*;
 use petritype::{Filter, KeyValue, Keys, PlaceId, TokenId};
 use serde_json::{Value, json};
 
+use crate::reader::PressStatus;
+
 #[cfg(feature = "http")]
 pub use http::HttpTransport;
 use inner::PeekEntry;
@@ -182,6 +184,13 @@ pub(crate) enum Outcome {
     ResetError(String),
     /// The net process stopped running on its own.
     ExecutionStopped { reason: String },
+    /// `press` answered (protocol §6.6): `pressed`, `nothing` with its
+    /// reason, or an error, its code the status and its message the reason.
+    Press {
+        control: String,
+        status: PressStatus,
+        reason: Option<String>,
+    },
 }
 
 /// Which net a request was about, so that its answer is read into the
@@ -246,6 +255,8 @@ pub(crate) enum Pending {
     Stop,
     /// `reset`.
     Reset,
+    /// `press` of the control named.
+    Press(String),
     /// Anything else, by method.
     Other(String),
 }
@@ -1205,8 +1216,9 @@ impl RemoteNet {
     /// The mirror follows what it causes: notifications are applied as
     /// they come, whoever asked. The answer to `get_state`,
     /// `get_place_tokens` (for a place of the net) and `get_token` is read
-    /// as the mirror's own, and the answer to `step`, `start`, `stop` and
-    /// `reset` as the controls' own, exactly as if they had sent it; any
+    /// as the mirror's own, and the answer to `step`, `start`, `stop`,
+    /// `reset` and `press` as the controls' own, exactly as if they had
+    /// sent it; any
     /// other answer is logged at debug level, and an error at warning
     /// level.
     ///
@@ -1257,6 +1269,7 @@ impl RemoteNet {
             "start" => Pending::Start,
             "stop" => Pending::Stop,
             "reset" => Pending::Reset,
+            "press" => Pending::Press(params["control"].as_str().unwrap_or_default().to_string()),
             other => Pending::Other(other.to_string()),
         };
         let is_state = matches!(pending, Pending::GetState(_));
@@ -1289,6 +1302,11 @@ impl RemoteNet {
         self.outcomes
             .extract_if(.., |outcome| wanted(outcome))
             .collect()
+    }
+
+    /// The loaded net, followed whatever the canvas shows.
+    pub(crate) fn outer(&self) -> &Followed {
+        &self.outer
     }
 
     /// What the canvas reads: the inner view it shows once that view's
@@ -1634,6 +1652,33 @@ impl RemoteNet {
             (Pending::Reset, Ok(result)) => debug!("`reset` answered: {result}"),
             (Pending::Reset, Err(error)) => {
                 self.outcomes.push(Outcome::ResetError(error.to_string()));
+            }
+            (Pending::Press(control), Ok(result)) => {
+                let (status, reason) = match wire::decode::<wire::PressResult>("press", result) {
+                    Ok(press) if press.status == "nothing" => (PressStatus::Nothing, press.reason),
+                    Ok(press) if press.status == "pressed" => (PressStatus::Pressed, None),
+                    Ok(press) => (
+                        PressStatus::Error("internal".to_string()),
+                        Some(format!(
+                            "the answer to `press` has status {:?}",
+                            press.status
+                        )),
+                    ),
+                    Err(error) => (PressStatus::Error("internal".to_string()), Some(error)),
+                };
+                self.outcomes.push(Outcome::Press {
+                    control,
+                    status,
+                    reason,
+                });
+            }
+            (Pending::Press(control), Err(error)) => {
+                debug!("`press` of {control:?} refused: {error}");
+                self.outcomes.push(Outcome::Press {
+                    control,
+                    status: PressStatus::Error(error.code),
+                    reason: Some(error.message),
+                });
             }
             (Pending::Other(method), Ok(result)) => debug!("`{method}` answered: {result}"),
             (Pending::Other(method), Err(error)) => warn!("`{method}` failed: {error}"),

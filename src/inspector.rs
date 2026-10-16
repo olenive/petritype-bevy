@@ -958,17 +958,12 @@ fn panel_rows(
                     rows.push(body(format!("{name}: {value}")));
                 }
             }
-            // Its colour, which it is drawn in: a remote runtime's; a net in
-            // process gives none, and its tokens keep the theme's.
-            match (net.remote(), net.colour(place, token)) {
-                (Some(_), Some(colour)) => {
-                    let [r, g, b, _] = colour.to_srgba().to_u8_array();
-                    rows.push(body(format!("colour: #{r:02x}{g:02x}{b:02x}")));
-                }
-                (Some(_), None) => {}
-                (None, _) => rows.push(body(
-                    "colour: the theme's, a net in process gives none".to_string(),
-                )),
+            // Its colour, which it is drawn in: a remote runtime's, or the
+            // style its place is declared with in process; a token without
+            // one keeps the theme's, and says nothing.
+            if let Some(colour) = net.colour(place, token) {
+                let [r, g, b, _] = colour.to_srgba().to_u8_array();
+                rows.push(body(format!("colour: #{r:02x}{g:02x}{b:02x}")));
             }
             rows.push(Row::new(RowKind::Heading, "Label"));
             rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
@@ -1306,8 +1301,8 @@ mod tests {
         assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
         assert!(shown.contains(&"Enter: descend"), "{shown:?}");
         assert!(
-            shown.contains(&"colour: the theme's, a net in process gives none"),
-            "{shown:?}"
+            !shown.iter().any(|row| row.starts_with("colour:")),
+            "a token of a place without a style keeps the theme's colour: {shown:?}"
         );
         // A net in process is peeked into on the spot.
         let at = shown

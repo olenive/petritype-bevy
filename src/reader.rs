@@ -12,14 +12,17 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use petritype::control::{Action, ControlKind, Node, Pressed, Value};
+use petritype::style::{PlaceStyle, Rgb};
 use petritype::{
-    EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, TokenId,
-    TransitionId, TransitionInfo,
+    EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, PressError,
+    TokenId, TransitionId, TransitionInfo,
 };
+use serde_json::json;
 
 use crate::local_views::LocalViews;
 use crate::mirror::NetRes;
-use crate::remote::{Followed, RemoteNet, TokenValue};
+use crate::remote::{Followed, Outcome, RemoteNet, TokenValue};
 
 /// What a system that needs the net but finds no source says.
 const NO_SOURCE: &str = "petritype-bevy has no net to show: insert a NetRes or a RemoteNet \
@@ -96,6 +99,134 @@ pub struct InnerNet {
     pub count: usize,
 }
 
+/// One control a net declares (DESIGN §3.11): a widget the legend draws,
+/// the node it acts on, and what kind of thing a press does, as every
+/// source can describe it. The kinds, actions and values are the core's
+/// own ([`petritype::control`]): a net in process hands them over as they
+/// are, and a remote net's strings are read as them, a control of a kind or
+/// an action this viewer does not know dropped with a warning.
+///
+/// The viewer never executes a control: [`NetEvents::press`] asks the net
+/// to, by name, with the value its widget gave.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ControlInfo {
+    /// Unique within the net: what a press names.
+    pub name: String,
+    /// What the legend shows.
+    pub label: String,
+    /// The widget, and so the value a press carries.
+    pub kind: ControlKind,
+    /// The place or transition it acts on, if it names one the net has.
+    pub node: Option<Node>,
+    /// What kind of thing a press does, for the legend's lighting only.
+    pub action: Option<Action>,
+    /// The widget's value before anyone touches it, for the kinds that have
+    /// one: a toggle's state, a slider's number, a select's option.
+    pub initial: Option<Value>,
+}
+
+impl ControlInfo {
+    /// A control of a net in process, as the net declares it.
+    fn of(control: &petritype::control::Control) -> Self {
+        Self {
+            name: control.name.clone(),
+            label: control.label.clone(),
+            kind: control.kind.clone(),
+            node: control.node,
+            action: control.action,
+            initial: control.initial.clone(),
+        }
+    }
+
+    /// The controls a net in process declares, in declaration order.
+    pub(crate) fn of_net(net: &Net) -> Vec<Self> {
+        net.controls().iter().map(Self::of).collect()
+    }
+}
+
+/// What a press came to, by the protocol's answer (§6.6): the control
+/// applied something, chose to do nothing, or the press was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PressStatus {
+    /// The control applied something; its effects are in the log.
+    Pressed,
+    /// The control chose to do nothing, and the answer says why.
+    Nothing,
+    /// The press was refused, with the protocol's error code:
+    /// `unknown_control`, `invalid_params` or `internal`, the same for a
+    /// net in process.
+    Error(String),
+}
+
+/// The answer to one press of a control ([`NetEvents::press`]): which
+/// control, how it went, and why, for `nothing` and for an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PressAnswer {
+    /// The control pressed.
+    pub control: String,
+    /// How it went.
+    pub status: PressStatus,
+    /// Why nothing was done, or the error's message.
+    pub reason: Option<String>,
+}
+
+impl PressAnswer {
+    /// The answer a net in process gave: [`Net::press`]'s result, with
+    /// its errors named by the protocol's codes, so that both sources
+    /// answer alike.
+    pub(crate) fn of_local(control: &str, result: Result<Pressed, PressError>) -> Self {
+        let (status, reason) = match result {
+            Ok(Pressed::Applied) => (PressStatus::Pressed, None),
+            Ok(Pressed::Nothing(reason)) => (PressStatus::Nothing, Some(reason)),
+            Err(error) => {
+                let code = match error {
+                    PressError::UnknownControl { .. } => "unknown_control",
+                    PressError::WrongKind { .. } => "invalid_params",
+                    _ => "internal",
+                };
+                (
+                    PressStatus::Error(code.to_string()),
+                    Some(error.to_string()),
+                )
+            }
+        };
+        Self {
+            control: control.to_string(),
+            status,
+            reason,
+        }
+    }
+
+    /// An answer the viewer gives itself, for a press it could not send.
+    pub(crate) fn refused(control: &str, code: &str, reason: String) -> Self {
+        Self {
+            control: control.to_string(),
+            status: PressStatus::Error(code.to_string()),
+            reason: Some(reason),
+        }
+    }
+}
+
+/// A press's value as the protocol carries it (§6.6): absent for a button,
+/// a boolean, a number (an integer when it is a whole one, which a runtime
+/// that tells them apart reads as either), or a string.
+pub(crate) fn value_json(value: &Value) -> Option<serde_json::Value> {
+    match value {
+        Value::Bool(flag) => Some(serde_json::Value::Bool(*flag)),
+        Value::Number(number) => Some(
+            if number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0 {
+                json!(*number as i64)
+            } else {
+                json!(*number)
+            },
+        ),
+        Value::Text(text) => Some(serde_json::Value::String(text.clone())),
+        _ => None,
+    }
+}
+
 /// One transition, as every source can describe it.
 ///
 /// `detachable` and `params` are `None` where the source does not know them
@@ -167,6 +298,12 @@ impl<'a> NetView<'a> {
     /// A view of a net in another process: the net its canvas shows.
     pub(crate) fn of_remote(remote: &'a RemoteNet) -> Self {
         Self::of_inner(remote, remote.canvas(), remote.sync())
+    }
+
+    /// A view of a remote connection's loaded net, whatever its canvas
+    /// shows.
+    pub(crate) fn of_outer(remote: &'a RemoteNet) -> Self {
+        Self::of_inner(remote, remote.outer(), remote.sync())
     }
 
     /// A view of one of a connection's mirrors, given whole `sync` times:
@@ -335,14 +472,42 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// The colour a token's runtime gave it (`color`, protocol §5.3), when
-    /// it is `#rrggbb`; `None` for a token without one, one whose colour
-    /// cannot be read, and every token of a net in process, which keeps
-    /// the theme's colour.
+    /// The colour a token's runtime gave it: for a remote net its `color`
+    /// (protocol §5.3), when it is `#rrggbb`; for a net in process the
+    /// colour of the style its place is declared with (`Net::style`,
+    /// DESIGN §3.7). `None` for a token without one, one whose colour
+    /// cannot be read, and one that is not in `place`, which keeps the
+    /// theme's colour.
     pub fn colour(&self, place: PlaceId, token: TokenId) -> Option<Color> {
         match self.source {
-            Source::Local(_) => None,
+            Source::Local(net) => net
+                .style(place, token)
+                .and_then(|style| style.colour)
+                .map(rgb_colour),
             Source::Mirror { net, .. } => net.mirror.colour(place, token).and_then(parse_colour),
+        }
+    }
+
+    /// How a place is drawn, as the net declares it (protocol §5.1,
+    /// `places[].style`): a rule the viewer evaluates, the one so far
+    /// filling the place with the colour of the one token it holds. `None`
+    /// for a place drawn as any other, or one the net does not have.
+    pub fn place_style(&self, place: PlaceId) -> Option<PlaceStyle> {
+        match self.source {
+            Source::Local(net) => net
+                .places()
+                .find(|(id, _)| *id == place)
+                .and_then(|(_, info)| info.style),
+            Source::Mirror { net, .. } => net.mirror.place(place).and_then(|record| record.style),
+        }
+    }
+
+    /// The controls the net declares, in declaration order (DESIGN
+    /// §3.11): what the legend draws. Empty for a net that declares none.
+    pub fn controls(&self) -> Vec<ControlInfo> {
+        match self.source {
+            Source::Local(net) => ControlInfo::of_net(net),
+            Source::Mirror { net, .. } => net.mirror.controls.clone(),
         }
     }
 
@@ -563,6 +728,11 @@ impl<'a> NetView<'a> {
     }
 }
 
+/// A style's colour as a colour to draw with.
+pub(crate) fn rgb_colour(Rgb(red, green, blue): Rgb) -> Color {
+    Color::srgb_u8(red, green, blue)
+}
+
 /// A CSS hex colour, `#rrggbb` (protocol §5.3), as a colour to draw with;
 /// `None` for anything else, which is ignored.
 pub(crate) fn parse_colour(text: &str) -> Option<Color> {
@@ -681,6 +851,47 @@ impl NetReader<'_> {
             self.views.as_deref(),
         )
     }
+
+    /// A view of the outer net, whatever the canvas shows: the loaded net,
+    /// or the net in process, never an inner net the canvas descended
+    /// into. What the legend reads, since controls are the outer net's
+    /// (DESIGN §3.11).
+    ///
+    /// # Panics
+    ///
+    /// If there is no source, or two.
+    pub fn outer(&self) -> NetView<'_> {
+        pick_outer(self.local.as_deref(), self.remote.as_deref())
+    }
+
+    /// Whether the canvas shows the outer net, so that the outer net's ids
+    /// are the canvas's: not descended into an inner net.
+    pub(crate) fn shows_outer(&self) -> bool {
+        shows_outer(self.remote.as_deref(), self.views.as_deref())
+    }
+}
+
+/// A view of the outer net of whichever source is present.
+///
+/// # Panics
+///
+/// If neither or both are.
+fn pick_outer<'a>(local: Option<&'a NetRes>, remote: Option<&'a RemoteNet>) -> NetView<'a> {
+    match (local, remote) {
+        (Some(local), None) => NetView::of_local(&local.0),
+        (None, Some(remote)) => NetView::of_outer(remote),
+        (None, None) => panic!("{NO_SOURCE}"),
+        (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
+    }
+}
+
+/// Whether the canvas shows the outer net: a remote connection's canvas
+/// reads no inner view, a net in process's has descended into none.
+fn shows_outer(remote: Option<&RemoteNet>, views: Option<&LocalViews>) -> bool {
+    match remote {
+        Some(remote) => remote.canvas_net().is_none(),
+        None => views.is_none_or(|views| views.canvas_view().is_none()),
+    }
 }
 
 /// The source's event log, for the mirror to drain, and a view of the
@@ -734,6 +945,77 @@ impl NetEvents<'_> {
             self.remote.as_deref(),
             self.views.as_deref(),
         )
+    }
+
+    /// A view of the outer net, whatever the canvas shows, as
+    /// [`NetReader::outer`] gives it.
+    ///
+    /// # Panics
+    ///
+    /// If there is no source, or two.
+    pub fn outer(&self) -> NetView<'_> {
+        pick_outer(self.local.as_deref(), self.remote.as_deref())
+    }
+
+    /// Presses the outer net's control named `control` with `value`, the
+    /// value its widget gave (DESIGN §3.11): the net runs it, and its
+    /// effects come back as events, as a step's do.
+    ///
+    /// For a net in process this is [`Net::press`], answered at once: the
+    /// answer is `Some`, and the events are in the log for the next drain.
+    /// For a remote net it sends `press {control, value?}` (no `value` for
+    /// [`Value::None`], a button's) and returns `None`: the answer comes
+    /// with a later pump, and [`press_answers`](NetEvents::press_answers)
+    /// hands it over. A press the connection cannot send is answered at
+    /// once, as an error.
+    ///
+    /// # Panics
+    ///
+    /// If there is no source, or two.
+    pub fn press(&mut self, control: &str, value: Value) -> Option<PressAnswer> {
+        match (self.local.as_mut(), self.remote.as_mut()) {
+            (Some(local), None) => Some(PressAnswer::of_local(
+                control,
+                local.0.press(control, value),
+            )),
+            (None, Some(remote)) => {
+                let mut params = json!({ "control": control });
+                if let Some(value) = value_json(&value) {
+                    params["value"] = value;
+                }
+                match remote.request("press", params) {
+                    Ok(_) => None,
+                    Err(error) => Some(PressAnswer::refused(control, "internal", error.0)),
+                }
+            }
+            (None, None) => panic!("{NO_SOURCE}"),
+            (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
+        }
+    }
+
+    /// The answers to remote presses that have come since the last call,
+    /// oldest first; always empty for a net in process, whose presses are
+    /// answered at once.
+    pub fn press_answers(&mut self) -> Vec<PressAnswer> {
+        let Some(remote) = self.remote.as_mut() else {
+            return Vec::new();
+        };
+        remote
+            .take_outcomes(|outcome| matches!(outcome, Outcome::Press { .. }))
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Press {
+                    control,
+                    status,
+                    reason,
+                } => Some(PressAnswer {
+                    control,
+                    status,
+                    reason,
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The tokens whose badges changed with no event of their own since the
