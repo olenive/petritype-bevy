@@ -1300,8 +1300,8 @@ mod tests {
     use crate::camera::{UiPointer, ViewCamera};
     use crate::controls::StatusText;
     use crate::mirror::{MirrorPlugin, NetRes};
-    use crate::remote::ScriptedHandle;
     use crate::remote::testing::{answer, live_city, live_on};
+    use crate::remote::{RemoteNet, ScriptedHandle};
     use crate::run::{Executor, Pace};
     use crate::selection::Inspector;
 
@@ -1890,6 +1890,48 @@ mod tests {
             Selection::Place(WAITING),
             "the canvas's hover is the canvas's"
         );
+    }
+
+    #[test]
+    fn the_legend_keeps_the_outer_nets_controls_while_the_canvas_shows_an_inner_net() {
+        use crate::remote::testing::{CABIN, cabin, city};
+        let mut state = city(3);
+        state["topology"]["controls"] = json!([
+            {"name": "board", "label": "Board", "kind": "button", "node": "Board Depot",
+             "action": "fire"},
+        ]);
+        let (mut app, handle) = remote_legend(state, ViewMode::Interactive);
+        assert_eq!(panel(&mut app).3, "v Controls (1)");
+        let (depot, bus) = (PlaceId::new(0), petritype::TokenId::new(1));
+        assert!(
+            app.world_mut()
+                .resource_mut::<RemoteNet>()
+                .descend(depot, bus)
+        );
+        app.update();
+        let (id, _, params) = handle.sent_requests().pop().expect("the cabin asked for");
+        assert_eq!(params, json!({"nested_id": CABIN}));
+        handle.take_sent();
+        handle.push(json!({"id": id, "result": cabin(2)}).to_string());
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<RemoteNet>().net_name(),
+            Some("cabin")
+        );
+        assert_eq!(
+            panel(&mut app).3,
+            "v Controls (1)",
+            "the outer net's, as the bar stays"
+        );
+        // Its node is the outer net's: nothing on the inner canvas is lit.
+        set_widget(&mut app, LegendWidget::Press(0), Interaction::Hovered);
+        app.update();
+        assert_eq!(app.world().resource::<Hovered>().0, Selection::None);
+        assert_eq!(app.world().resource::<LegendRows>().lit(), None);
+        // And a press goes to the outer net, which `press` always names.
+        press(&mut app, LegendWidget::Press(0));
+        assert_eq!(presses(&handle), [json!({"control": "board"})]);
     }
 
     #[test]
