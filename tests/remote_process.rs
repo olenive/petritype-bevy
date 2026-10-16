@@ -23,10 +23,17 @@
 //! both skip with a message when the example binary predates the keys and
 //! has no `wildlife`. One more looks for a token of a cabin that holds a
 //! net, to descend a second level, and says there is none in `transit`.
-//! Another, Rust only, loads `shop`, whose transitions read a place that
-//! may be empty through a drain and a survey, and drives the script of its
-//! proposal through `inject` and Step; it skips with a message when the
-//! example binary predates slice 22 and has no `shop`.
+//! Two more run under both runners on the conformance nets of the edges
+//! that accept an empty place (protocol §11, split so on 2026-10-16): one
+//! loads `shop`, whose one transition surveys a place that may be empty,
+//! and the other `traffic-light`, whose light drains the cars waiting, none
+//! or more, and whose cars read the light through a plain snapshot; each
+//! drives its transcript's script through `inject` and Step. Under the
+//! Python runner their command line is `PETRITYPE_PYTHON_RUNNER` with the
+//! module swapped for `tests.protocol_nets.shop` or
+//! `tests.protocol_nets.traffic_light`. Each skips with a message when its
+//! runner predates the split: an example binary or a Python checkout with
+//! no `traffic-light`, or one whose `shop` still has `Close Day`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -53,6 +60,10 @@ const NET: &str = "parcel-distribution";
 /// The Python module carrying the `slow-body` net, and its body's sleep.
 const SLOW_MODULE: &str = "tests.protocol_nets.slow_body";
 const SLOW_DELAY: Duration = Duration::from_secs(1);
+/// The Python modules carrying the conformance nets `shop` and
+/// `traffic-light`, each alone.
+const SHOP_MODULE: &str = "tests.protocol_nets.shop";
+const TRAFFIC_LIGHT_MODULE: &str = "tests.protocol_nets.traffic_light";
 
 // ----- the runners -----------------------------------------------------------------
 
@@ -249,15 +260,44 @@ fn rust_descends_a_second_level_where_a_cabin_holds_a_net() {
     );
 }
 
-/// Rust only, on `shop`, which the Rust runner's example binary carries
-/// since slice 22: a drain and a survey read over the wire, and the
-/// proposal's script driven through them.
+/// On `shop`, which the Rust runner's example binary carries since slice
+/// 22, reduced to the survey since the split: a survey read over the wire,
+/// and transcript 07's script driven through it.
 #[test]
-fn rust_drains_and_surveys_the_shop() {
+fn rust_surveys_the_shop() {
+    run(rust_runner(), "surveys_the_shop", surveys_the_shop);
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.shop`.
+#[test]
+fn python_surveys_the_shop() {
+    run(
+        python_runner_for(SHOP_MODULE),
+        "surveys_the_shop",
+        surveys_the_shop,
+    );
+}
+
+/// On `traffic-light`, which both runners carry since the split: a drain
+/// and a snapshot read over the wire, and transcript 08's script driven
+/// through them.
+#[test]
+fn rust_drains_the_traffic_light() {
     run(
         rust_runner(),
-        "drains_and_surveys_the_shop",
-        drains_and_surveys_the_shop,
+        "drains_the_traffic_light",
+        drains_the_traffic_light,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.traffic_light`.
+#[test]
+fn python_drains_the_traffic_light() {
+    run(
+        python_runner_for(TRAFFIC_LIGHT_MODULE),
+        "drains_the_traffic_light",
+        drains_the_traffic_light,
     );
 }
 
@@ -1172,9 +1212,11 @@ fn projects_wildlife_through_the_mammal_tab(runner: &Runner) {
     assert_mirror_exact(&mut app);
 }
 
-/// Waits for `shop` to go live, or says the example binary predates slice
-/// 22; `false` when it does.
-fn shop_live(app: &mut App) -> bool {
+/// Waits for `net` to go live, or says that the runner predates it: an
+/// example binary with no such net, or a Python checkout with no such
+/// module, which is how either reads from before the split of 2026-10-16
+/// for `traffic-light`; `false` when it does.
+fn live_or_skip(app: &mut App, net: &str) -> bool {
     let started = Instant::now();
     loop {
         update(app);
@@ -1182,9 +1224,21 @@ fn shop_live(app: &mut App) -> bool {
             Phase::Live => return true,
             Phase::Closed(reason) if reason.contains("no net named") => {
                 eprintln!(
-                    "skipping: {reason}; the runner's example binary predates the drain and \
-                     survey edges (slice 22), rebuild it with `cargo build --manifest-path \
-                     ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner`"
+                    "skipping: {reason}; the runner's example binary predates `{net}`, rebuild \
+                     it from petritype-rs at or after the traffic light with `cargo build \
+                     --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example \
+                     parcel_runner`, or set PETRITYPE_RUNNER_BIN"
+                );
+                return false;
+            }
+            Phase::Closed(reason)
+                if remote(app)
+                    .log()
+                    .any(|line| line.contains("No module named")) =>
+            {
+                eprintln!(
+                    "skipping: {reason}; the Python checkout has no module carrying `{net}`, \
+                     which petritype has from the traffic light on"
                 );
                 return false;
             }
@@ -1196,41 +1250,92 @@ fn shop_live(app: &mut App) -> bool {
     }
 }
 
-/// Edges on empty places against the real process (petritype-rs
-/// `dev-docs/EDGES_ON_EMPTY_PLACES.md`): `Price Order` surveys
-/// `Promotions` and `Close Day` drains it, both read as the core's kinds,
-/// and the §2 script, injected and stepped over the pipe, leaves the §6
-/// table after every step: an order priced with no promotion running, the
-/// survey leaving `Promotions` as it was, the drain taking both, and a
-/// close with nothing to drain taking its marker alone.
-fn drains_and_surveys_the_shop(runner: &Runner) {
+/// Whether the live `shop` is the one reduced to the survey (protocol §11,
+/// 2026-10-16), which the script expects. A runner carrying the shop from
+/// before, with `Day End`, `Expired` and `Close Day`, says so and `false`
+/// comes back, so a main checkout from before the split still passes.
+fn shop_reduced(app: &mut App) -> bool {
+    let names: Vec<String> = read(app, |view| {
+        view.places().into_iter().map(|place| place.name).collect()
+    });
+    if names == SHOP_PLACES {
+        return true;
+    }
+    eprintln!(
+        "skipping: the runner carries the shop from before the traffic light took its drain \
+         (places {names:?}); rebuild it from petritype-rs, or point PETRITYPE_PYTHON_RUNNER at \
+         petritype, at or after the split"
+    );
+    false
+}
+
+/// `inject` over the pipe, the place named from `places`, waiting until
+/// the view lists the token.
+fn inject_over_the_pipe(places: &'static [&'static str]) -> impl FnMut(&mut App, PlaceId, &str) {
+    move |app, place, value| {
+        let before = count_in(app, place);
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(
+                "inject",
+                json!({"place": places[place.index() as usize], "token": value}),
+            )
+            .expect("sent");
+        wait_for(app, "the injected token", move |app| {
+            count_in(app, place) == before + 1
+        });
+    }
+}
+
+/// One step over the pipe, waiting until the view has the firing.
+fn step_over_the_pipe() -> impl FnMut(&mut App) {
+    let mut fired = 0;
+    move |app| {
+        fired += 1;
+        let fired = fired;
+        step_until(app, "the step", move |app| {
+            read(app, |view| view.fired_count()) == fired
+        });
+    }
+}
+
+/// The survey against the real process (protocol §11, transcript
+/// `07_empty_place_edges.json`): `Price Order` surveys `Promotions`, read as
+/// the core's kind, and the transcript's script, injected and stepped over
+/// the pipe, leaves the shop's table after every step: an order priced with
+/// no promotion running, nothing fireable without an order, and the survey
+/// leaving `Promotions` as it was.
+fn surveys_the_shop(runner: &Runner) {
     let mut app = spawn_net(runner, "shop", json!({}));
-    if !shop_live(&mut app) {
+    if !live_or_skip(&mut app, "shop") || !shop_reduced(&mut app) {
         return;
     }
-    let mut fired = 0;
     the_shop_script(
         &mut app,
-        |app, place, value| {
-            let before = count_in(app, place);
-            app.world_mut()
-                .resource_mut::<RemoteNet>()
-                .request(
-                    "inject",
-                    json!({"place": SHOP_PLACES[place.index() as usize], "token": value}),
-                )
-                .expect("sent");
-            wait_for(app, "the injected token", move |app| {
-                count_in(app, place) == before + 1
-            });
-        },
-        |app| {
-            fired += 1;
-            let fired = fired;
-            step_until(app, "the step", move |app| {
-                read(app, |view| view.fired_count()) == fired
-            });
-        },
+        inject_over_the_pipe(&SHOP_PLACES),
+        step_over_the_pipe(),
+        |app, what, holds| wait_for(app, what, holds),
+    );
+    assert_mirror_exact(&mut app);
+}
+
+/// The drain against the real process (protocol §11, transcript
+/// `08_traffic_light.json`): `Turn Green` drains `Waiting` and `Pass on
+/// Green` reads `Green` through a snapshot, both read as the core's kinds,
+/// and the transcript's script leaves every place as it pins it after every
+/// step: the light turning green with nobody waiting, two cars waiting at
+/// amber and red, the drain taking both, the light first, a car arriving
+/// at green passing through alone with the light left in place, and the
+/// light still cycling at the end.
+fn drains_the_traffic_light(runner: &Runner) {
+    let mut app = spawn_net(runner, "traffic-light", json!({}));
+    if !live_or_skip(&mut app, "traffic-light") {
+        return;
+    }
+    the_traffic_light_script(
+        &mut app,
+        inject_over_the_pipe(&TRAFFIC_LIGHT_PLACES),
+        step_over_the_pipe(),
         |app, what, holds| wait_for(app, what, holds),
     );
     assert_mirror_exact(&mut app);

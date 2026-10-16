@@ -1474,50 +1474,178 @@ mod tests {
         Mirror::from_state(state).expect("the mirror builds")
     }
 
-    /// The wire's `drain` and `survey` (protocol §5.1, transcript
-    /// `07_empty_place_edges.json`) are the core's `Drain` and `Survey`,
-    /// with no filter even when one is sent; a kind this version does not
-    /// know is still a plain edge.
-    #[test]
-    fn drain_and_survey_edges_are_read_as_the_cores_kinds() {
+    /// A mirror of `net` with `topology` and `marking`, at `version`.
+    fn mirror_of(net: &str, version: u64, topology: Value, marking: Value) -> Mirror {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 1, "runtime": "rust", "net": "shop", "generation": 1,
-                "marking_version": 0, "running": false,
-                "topology": {
-                    "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Day End"}],
-                    "transitions": [{"name": "Price Order"}, {"name": "Close Day"}],
-                    "edges": [
-                        {"place": "Orders", "transition": "Price Order", "direction": "in",
-                         "kind": "take"},
-                        {"place": "Promotions", "transition": "Price Order", "direction": "in",
-                         "kind": "survey"},
-                        {"place": "Promotions", "transition": "Close Day", "direction": "in",
-                         "kind": "drain",
-                         "filter": {"clauses": [{"key": "kind", "values": ["seasonal"]}]}},
-                        {"place": "Day End", "transition": "Close Day", "direction": "in",
-                         "kind": "drain_where"},
-                    ],
-                },
+                "protocol_version": 1, "runtime": "rust", "net": net, "generation": 1,
+                "marking_version": version, "running": false,
+                "topology": topology, "marking": {"places": marking},
             }),
         )
         .expect("the state reads");
-        let mirror = Mirror::from_state(state).expect("the mirror builds");
+        Mirror::from_state(state).expect("the mirror builds")
+    }
+
+    /// The wire's `drain` and `survey` (protocol §5.1; transcripts
+    /// `07_empty_place_edges.json`, the shop's survey, and
+    /// `08_traffic_light.json`, the traffic light's drain beside a plain
+    /// read) are the core's `Drain` and `Survey`, with no filter even when
+    /// one is sent; a kind this version does not know is still a plain
+    /// edge.
+    #[test]
+    fn drain_and_survey_edges_are_read_as_the_cores_kinds() {
         let input = |place: u32, transition: u32, kind| EdgeInfo::Input {
             place: PlaceId::new(place),
             transition: TransitionId::new(transition),
             kind,
             filter: None,
         };
+        let shop = mirror_of(
+            "shop",
+            0,
+            json!({
+                "places": [{"name": "Orders"}, {"name": "Promotions"}],
+                "transitions": [{"name": "Price Order"}],
+                "edges": [
+                    {"place": "Orders", "transition": "Price Order", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Promotions", "transition": "Price Order", "direction": "in",
+                     "kind": "survey"},
+                ],
+            }),
+            json!({}),
+        );
         assert_eq!(
-            mirror.edges,
+            shop.edges,
+            [input(0, 0, EdgeKind::Take), input(1, 0, EdgeKind::Survey)]
+        );
+        // The light's take of `Red` sent as a kind this version does not
+        // know, and the drain with a filter.
+        let light = mirror_of(
+            "traffic-light",
+            0,
+            json!({
+                "places": [{"name": "Red"}, {"name": "Green"}, {"name": "Waiting"}],
+                "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"}],
+                "edges": [
+                    {"place": "Red", "transition": "Turn Green", "direction": "in",
+                     "kind": "drain_where"},
+                    {"place": "Waiting", "transition": "Turn Green", "direction": "in",
+                     "kind": "drain",
+                     "filter": {"clauses": [{"key": "kind", "values": ["lorry"]}]}},
+                    {"place": "Waiting", "transition": "Pass on Green", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Green", "transition": "Pass on Green", "direction": "in",
+                     "kind": "snapshot"},
+                ],
+            }),
+            json!({}),
+        );
+        assert_eq!(
+            light.edges,
             [
                 input(0, 0, EdgeKind::Take),
-                input(1, 0, EdgeKind::Survey),
-                input(1, 1, EdgeKind::Drain),
+                input(2, 0, EdgeKind::Drain),
                 input(2, 1, EdgeKind::Take),
+                input(1, 1, EdgeKind::Snapshot),
             ]
+        );
+    }
+
+    /// The traffic light (protocol §11) at `version`, every place, every
+    /// edge, with `marking`.
+    fn traffic_light_at(version: u64, marking: Value) -> Mirror {
+        mirror_of(
+            "traffic-light",
+            version,
+            json!({
+                "places": [{"name": "Red"}, {"name": "Green"}, {"name": "Amber"},
+                           {"name": "Waiting"}, {"name": "Passed"}],
+                "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"},
+                                {"name": "Turn Amber"}, {"name": "Turn Red"}],
+                "edges": [
+                    {"place": "Red", "transition": "Turn Green", "direction": "in", "kind": "take"},
+                    {"place": "Waiting", "transition": "Turn Green", "direction": "in",
+                     "kind": "drain"},
+                    {"place": "Green", "transition": "Turn Green", "direction": "out", "slot": 0},
+                    {"place": "Passed", "transition": "Turn Green", "direction": "out", "slot": 1},
+                    {"place": "Waiting", "transition": "Pass on Green", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Green", "transition": "Pass on Green", "direction": "in",
+                     "kind": "snapshot"},
+                    {"place": "Passed", "transition": "Pass on Green", "direction": "out"},
+                    {"place": "Green", "transition": "Turn Amber", "direction": "in", "kind": "take"},
+                    {"place": "Amber", "transition": "Turn Amber", "direction": "out"},
+                    {"place": "Amber", "transition": "Turn Red", "direction": "in", "kind": "take"},
+                    {"place": "Red", "transition": "Turn Red", "direction": "out"},
+                ],
+            }),
+            marking,
+        )
+    }
+
+    /// The projection's counts (DESIGN §3.6, §3.10), on the traffic light:
+    /// under a projection a firing through a drain leaves the counts in
+    /// doubt however many tokens its `consumed` lists, as a `take_all`'s
+    /// does, since the drain may have taken hidden cars the list leaves
+    /// out; a firing whose list names every take, the snapshot taking
+    /// nothing, does not; and without a projection nothing is in doubt.
+    #[test]
+    fn a_drain_leaves_the_projected_counts_in_doubt_and_a_snapshot_does_not() {
+        let at_red = || {
+            traffic_light_at(
+                4,
+                json!({
+                    "Red": {"count": 1, "tokens": [{"id": "1", "label": "light"}]},
+                    "Waiting": {"count": 2, "matching": 1,
+                                "tokens": [{"id": "2", "label": "Car 1"}]},
+                }),
+            )
+        };
+        let turn_green = || -> Notification {
+            serde_json::from_value(json!({
+                "method": "launched",
+                "params": {"transition": "Turn Green",
+                           "consumed": [["Red", "1"], ["Waiting", "2"]],
+                           "marking_version": 5, "running": false},
+            }))
+            .expect("the notification reads")
+        };
+
+        let mut projected = at_red();
+        projected.projected = true;
+        assert_eq!(projected.apply(turn_green()), Ok(Applied { queued: 1 }));
+        assert!(projected.doubt, "the drain may have taken a hidden car");
+
+        let mut plain = at_red();
+        assert_eq!(plain.apply(turn_green()), Ok(Applied { queued: 1 }));
+        assert!(!plain.doubt, "nothing is hidden without a projection");
+
+        let mut at_green = traffic_light_at(
+            4,
+            json!({
+                "Green": {"count": 1, "tokens": [{"id": "1", "label": "light"}]},
+                "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "Car 3"}]},
+            }),
+        );
+        at_green.projected = true;
+        let pass_on_green: Notification = serde_json::from_value(json!({
+            "method": "launched",
+            "params": {"transition": "Pass on Green", "consumed": [["Waiting", "2"]],
+                       "marking_version": 5, "running": false},
+        }))
+        .expect("the notification reads");
+        assert_eq!(at_green.apply(pass_on_green), Ok(Applied { queued: 1 }));
+        assert!(
+            !at_green.doubt,
+            "the car, its one take, listed; the light only read"
+        );
+        assert_eq!(
+            at_green.tokens_of(PlaceId::new(1)),
+            [TokenId::new(1)],
+            "the light left in Green"
         );
     }
 

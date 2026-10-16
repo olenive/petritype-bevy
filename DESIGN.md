@@ -1097,8 +1097,16 @@ input edge kinds that read every token of their place, zero or more, and so
 never hold their transition back. `Drain` takes them all, `Survey` reads
 them all and leaves them where they are.
 
+Each has a conformance net of its own since 2026-10-16 (protocol §11,
+slice 13 below): the `shop`'s `Price Order` surveys the promotions
+running, and the `traffic-light`'s `Turn Green` drains the cars waiting at
+red, beside `Pass on Green`, which reads the light through a plain
+snapshot. Until then the shop did both, its `Close Day` draining the
+promotions.
+
 - **What the wire carries.** `edges[].kind` `"drain"` and `"survey"`
-  (protocol §5.1, transcript `07_empty_place_edges.json`); nothing else
+  (protocol §5.1; transcripts `07_empty_place_edges.json`, the shop's
+  survey, and `08_traffic_light.json`, the traffic light's drain); nothing else
   changed. The mirror reads them as `EdgeKind::Drain` and
   `EdgeKind::Survey`, with no filter, as every kind that is not keyed; a
   kind this version does not know is still a plain `Take`, which is how a
@@ -1126,8 +1134,11 @@ them all and leaves them where they are.
 - **The projection.** A firing whose `consumed` is shorter than its edges
   take leaves the counts in doubt (§3.6). A drain takes any number, so,
   like a `take_all`, a firing with one always does: under a projection it
-  may have taken hidden tokens its list leaves out.
-- **The inspector** names the kind where it names the others, `Promotions
+  may have taken hidden tokens its list leaves out: `Turn Green` naming
+  every car the projection shows still leaves the counts in doubt, where
+  `Pass on Green`, whose one take is listed and whose snapshot takes
+  nothing, does not.
+- **The inspector** names the kind where it names the others, `Waiting
   (Drain)` among a transition's inputs and `Price Order (Survey)` among a
   place's readers, with no filter beside it.
 
@@ -1830,6 +1841,39 @@ Slices, each with tests, each approved before it starts:
    (`a_lost_inner_filter_beside_a_stale_outer_one_is_set_again_and_the_outer_one_cleared`
    and `a_filter_the_relay_holds_for_a_connection_that_projects_nothing_is_cleared`
    in `tests/remote_http.rs`).
+
+13. **The shop reads, the traffic light drains** (§3.10), on the protocol's
+   split of the shop's example (protocol §11; petritype and petritype-rs
+   branches `traffic-light`), 2026-10-16. The viewer's code did not
+   change: it already read, drew and named `drain`, `survey` and
+   `snapshot`. Its tests follow the two conformance nets.
+   `the_shop_script` (`tests/common`) is transcript 07's on the reduced
+   shop: the survey read and drawn, an order priced with no promotion
+   running, nothing fireable without an order however many run, and the
+   survey leaving `Promotions` as it was, ids and all. The drain moved to
+   `the_traffic_light_script`, transcript 08's from the seed: the drain
+   and the snapshot read and drawn; `Turn Green` fireable and firing with
+   nobody waiting, consuming the light alone; two cars waiting at amber
+   with `Turn Red` alone fireable; `Turn Green` draining both, the light
+   first and the cars oldest first; a car arriving at green passing alone,
+   the light left in `Green`, id and all; and the light still fireable at
+   the end, since the net never quiesces. `tests/empty_places.rs` runs each
+   script on the Rust runner's state machine in process and as a net in
+   process, both nets built with the builder; `tests/remote_process.rs`
+   runs each over the pipe under both runners (until now the shop's ran
+   under the Rust runner alone), the Python one on
+   `tests.protocol_nets.shop` and `tests.protocol_nets.traffic_light`, and
+   skips with a message under a runner from before the split. A string's
+   label is read back from either runner (`unquote`: the Rust runner's
+   `"Car 1"`, the Python runner's `'Car 1'`). In-crate tests: the
+   inspector's rows (`Price Order (Survey)` on the shop; `Turn Green
+   (Drain)`, `Waiting (Drain)` and `Pass on Green (Snapshot)` on the
+   traffic light, in process and remote), the mirror's reading of the
+   kinds (the survey on the shop; the drain with its filter dropped, the
+   snapshot and an unknown kind on the traffic light), and, new, the
+   drain's doubt under a projection, on the traffic light. Gone with
+   `Close Day`: a close with nothing to drain consuming its marker alone,
+   which `Turn Green` with nobody waiting now covers.
 
 ## 10. Decisions of this pass
 

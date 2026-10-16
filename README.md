@@ -382,17 +382,24 @@ An edge is drawn by what it does to its place, and the styles combine:
 | at under half its opacity | an edge between two clusters |
 
 So a drain is a take-all's colour with a hollow head, and a survey a
-snapshot's. The inspector names each input edge's kind, `Promotions
-(Drain)`, and a keyed one's filter.
+snapshot's. The inspector names each input edge's kind, `Waiting
+(Drain)`, and a keyed one's filter. The protocol has a conformance net for
+each:
 
 ```
 cargo run --example remote -- --net shop -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net traffic-light -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
-shows the conformance net of the two: `Price Order` surveys the
-promotions running and `Close Day` drains them. It starts empty, and
-tokens reach it through the protocol's `inject`, which the viewer's
-controls do not send.
+In the shop, `Price Order` surveys the promotions running and leaves them
+running; it starts empty. In the traffic light, `Turn Green` drains the
+cars waiting at red, however many, none included, and `Pass on Green`
+reads the light through a plain snapshot, an open head in the read
+colour, so a car arriving at green goes straight through; it starts with
+the light at red and nobody waiting, and the light cycles by itself, so
+Repeat Step and Activate run on until stopped. Tokens, orders and
+promotions and cars, reach both through the protocol's `inject`, which the
+viewer's controls do not send.
 
 ### Clusters
 
@@ -576,7 +583,8 @@ panel, the windows' registry, the peek, the outer firings seen from inside,
 two levels down, a token's other nets, and a net in process's views and its
 steps inside), `tests/keys.rs` for keys, the token filter and the
 projection, and `tests/empty_places.rs` for the drain and survey edges,
-through the shop's script. A pane's entities (the
+through the shop's script (the survey) and the traffic light's (the
+drain). A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
@@ -586,9 +594,11 @@ and the Python runner from `PETRITYPE_PYTHON_RUNNER`, a whole command line
 such as `uv run --directory ../petritype python -m petritype.runner
 --module tests.protocol_nets.parcel_distribution`. The slow-body test
 derives its module from the same variable, swapping the value after
-`--module` for `tests.protocol_nets.slow_body`. A test whose runner is
+`--module` for `tests.protocol_nets.slow_body`, and the shop's and the
+traffic light's, under both runners, for `tests.protocol_nets.shop` and
+`tests.protocol_nets.traffic_light`. A test whose runner is
 not there says what to set and passes, as do the token filter's and the
-projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the drain and survey edges', on `shop`, under one built before slice 22. `tests/remote_http.rs`, with
+projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the survey's and the drain's, on `shop` and `traffic-light`, under a runner from before the traffic light took the shop's drain (2026-10-16). `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
 on a local socket (inner views and the projection through the relay
 among it), and against a real server when `PETRITYPE_SERVER_URL`,

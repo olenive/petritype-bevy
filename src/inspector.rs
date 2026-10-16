@@ -1402,74 +1402,135 @@ mod tests {
         assert!(shown.contains(&"#1 Fox"), "{shown:?}");
     }
 
+    /// Whether the panel shows every one of `expected` for `selection`.
+    #[track_caller]
+    fn assert_rows(net: &NetView, selection: Selection, expected: &[&str]) {
+        let rows = panel_rows(
+            net,
+            selection,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        let shown = texts(&rows);
+        for row in expected {
+            assert!(shown.contains(row), "no {row:?} in {shown:?}");
+        }
+    }
+
     #[test]
     fn drain_and_survey_edges_are_named_by_their_kinds_with_no_filter() {
         use crate::remote::testing::live_on;
-        use petritype::{DrainEdge, NetBuilder, SurveyEdge, TakeEdge};
-        // The shop's two readers of `Promotions`, in process and remote.
+        use petritype::{DrainEdge, NetBuilder, SnapshotEdge, SurveyEdge, TakeEdge};
+
+        // The shop's reader of `Promotions`, the survey, in process and
+        // remote.
         let mut b = NetBuilder::new();
         let orders = b.place::<String>("Orders");
         let promotions = b.place::<String>("Promotions");
-        let day_end = b.place::<String>("Day End");
         let priced = b.place::<String>("Priced");
-        let expired = b.place::<String>("Expired");
         b.transition(
             "Price Order",
             (TakeEdge(orders), SurveyEdge(promotions)),
             (priced,),
             |order: String, _: Vec<String>| (order,),
         );
-        b.transition(
-            "Close Day",
-            (TakeEdge(day_end), DrainEdge(promotions)),
-            (expired,),
-            |_: String, ended: Vec<String>| (ended,),
-        );
-        let net = b.build().expect("the net builds");
+        let shop = b.build().expect("the shop builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 1, "runtime": "rust", "net": "shop", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
-                "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Day End"},
-                           {"name": "Priced"}, {"name": "Expired"}],
-                "transitions": [{"name": "Price Order"}, {"name": "Close Day"}],
+                "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Priced"}],
+                "transitions": [{"name": "Price Order"}],
                 "edges": [
                     {"place": "Orders", "transition": "Price Order", "direction": "in", "kind": "take"},
                     {"place": "Promotions", "transition": "Price Order", "direction": "in",
                      "kind": "survey"},
                     {"place": "Priced", "transition": "Price Order", "direction": "out"},
-                    {"place": "Day End", "transition": "Close Day", "direction": "in", "kind": "take"},
-                    {"place": "Promotions", "transition": "Close Day", "direction": "in",
-                     "kind": "drain", "filter": {"clauses": [{"key": "k", "values": ["v"]}]}},
-                    {"place": "Expired", "transition": "Close Day", "direction": "out"},
                 ],
             },
         }));
-        for net in [NetView::of_local(&net), NetView::of_remote(&remote)] {
-            let rows = |selection| {
-                panel_rows(
-                    &net,
-                    selection,
-                    &FiringStats::default(),
-                    None,
-                    RunMode::Idle,
-                    Executor::Threads,
-                    &TokenFilter::default(),
-                    None,
-                    None,
-                    0,
-                )
-            };
-            let place = rows(Selection::Place(promotions.id()));
-            let shown = texts(&place);
-            for row in ["Price Order (Survey)", "Close Day (Drain)"] {
-                assert!(shown.contains(&row), "no {row:?} in {shown:?}");
-            }
-            let transition = rows(Selection::Transition(TransitionId::new(1)));
-            let shown = texts(&transition);
-            for row in ["Day End (Take)", "Promotions (Drain)"] {
-                assert!(shown.contains(&row), "no {row:?} in {shown:?}");
-            }
+        for net in [NetView::of_local(&shop), NetView::of_remote(&remote)] {
+            assert_rows(
+                &net,
+                Selection::Place(promotions.id()),
+                &["Price Order (Survey)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &["Orders (Take)", "Promotions (Survey)"],
+            );
+        }
+
+        // The traffic light's readers of `Waiting` and `Green`: the drain,
+        // sent with a filter that is not shown, and the plain read beside
+        // it, in process and remote.
+        let mut b = NetBuilder::new();
+        let red = b.place::<String>("Red");
+        let green = b.place::<String>("Green");
+        let waiting = b.place::<String>("Waiting");
+        let passed = b.place::<String>("Passed");
+        b.transition(
+            "Turn Green",
+            (TakeEdge(red), DrainEdge(waiting)),
+            (green, passed),
+            |light: String, cars: Vec<String>| (light, cars),
+        );
+        b.transition(
+            "Pass on Green",
+            (TakeEdge(waiting), SnapshotEdge(green)),
+            (passed,),
+            |car: String, _: String| (car,),
+        );
+        let light = b.build().expect("the traffic light builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 1, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [{"name": "Red"}, {"name": "Green"}, {"name": "Waiting"},
+                           {"name": "Passed"}],
+                "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"}],
+                "edges": [
+                    {"place": "Red", "transition": "Turn Green", "direction": "in", "kind": "take"},
+                    {"place": "Waiting", "transition": "Turn Green", "direction": "in",
+                     "kind": "drain", "filter": {"clauses": [{"key": "k", "values": ["v"]}]}},
+                    {"place": "Green", "transition": "Turn Green", "direction": "out", "slot": 0},
+                    {"place": "Passed", "transition": "Turn Green", "direction": "out", "slot": 1},
+                    {"place": "Waiting", "transition": "Pass on Green", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Green", "transition": "Pass on Green", "direction": "in",
+                     "kind": "snapshot"},
+                    {"place": "Passed", "transition": "Pass on Green", "direction": "out"},
+                ],
+            },
+        }));
+        for net in [NetView::of_local(&light), NetView::of_remote(&remote)] {
+            assert_rows(
+                &net,
+                Selection::Place(waiting.id()),
+                &["Turn Green (Drain)", "Pass on Green (Take)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Place(green.id()),
+                &["Pass on Green (Snapshot)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &["Red (Take)", "Waiting (Drain)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(1)),
+                &["Waiting (Take)", "Green (Snapshot)"],
+            );
         }
     }
 
