@@ -94,9 +94,18 @@
 //!   inspector. An outer firing that touches an inner net shown anywhere is
 //!   named on the status line ([`OuterNotes`]) and flashes the places it
 //!   touched ([`OuterFlash`]).
-//! - A remote token with a colour (`#rrggbb`) is drawn in it
-//!   ([`NetView::colour`], [`TokenColour`]), ringed in the theme's token
-//!   colour.
+//! - A token with a colour, a remote one's `#rrggbb` or the style its place
+//!   is declared with in process, is drawn in it ([`NetView::colour`],
+//!   [`TokenColour`]), ringed in the theme's token colour; a place whose
+//!   style asks for it ([`NetView::place_style`]) is filled with the colour
+//!   of the one token it holds.
+//! - The controls a net declares ([`NetView::controls`], [`ControlInfo`])
+//!   are drawn in the legend, a panel at the canvas's top-left ([`Legend`]),
+//!   one row each with its digit key and a widget by kind. A press names the
+//!   control and carries the value ([`NetEvents::press`]): the net runs it,
+//!   in process or over the wire, and an answer of `nothing` or an error
+//!   ([`PressAnswer`]) is a note on the status line
+//!   ([`OuterNotes::press_note`]). The viewer never executes a control.
 //! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s
 //!   `key_names`), and the [`TokenFilter`] draws only the tokens of the
 //!   shown places whose keys it accepts, composing with the [`ViewFilter`].
@@ -148,6 +157,9 @@
 //! (faster), as the speed control's buttons do, open or not. While the
 //! speed control's box is typed in, the keys are the box's: digits,
 //! `Backspace`, `Enter` to set the time and `Escape` to drop what was typed.
+//! `L` folds and unfolds the legend, and `1` to `9` press its rows; while
+//! a row's box is typed in, the keys are the box's, as the speed
+//! control's.
 //! `Enter` (or a double-click on the token) shows the selected token's
 //! first inner net one level down, `Backspace` goes one level back up, and
 //! `P` unfolds or folds the side panel, read-only or not, for a remote net
@@ -162,15 +174,17 @@
 //! Fit, Inspector, Filter, their keys (`-`, `+`, `T`, `F`, `I`, `K`) and
 //! `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
-//! `start`, `stop` or `reset`. See [`ViewMode`] for changing it at run time.
+//! `start`, `stop` or `reset`. The legend stays, and folds with `L`, but
+//! every row is dim and nothing is pressed. See [`ViewMode`] for changing
+//! it at run time.
 //!
 //! # Not here yet
 //!
-//! A way for net authors to register their own controls in the bar (a
-//! drop-down or fold-out menu of net-specific options). The view writes to
-//! the net only through `launch` and `distribute`, and only when a
-//! [`RunMode`] or [`Stepper::request_step`] asks it to; the inspector never
-//! writes to it.
+//! A control's button mirrored at the node it acts on: the legend is where
+//! the controls live. The view writes to the net only through `launch` and
+//! `distribute`, when a [`RunMode`] or [`Stepper::request_step`] asks it
+//! to, and through `press`, when a control of the legend is pressed; the
+//! inspector never writes to it.
 
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![forbid(unsafe_code)]

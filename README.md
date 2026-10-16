@@ -35,6 +35,17 @@ idle, so the seeded parcels are visible before anything moves.
 `cargo run --example remote` shows the same net running in another process,
 under the Python or the Rust runner ([Try it](#try-it)).
 
+```
+cargo run --example traffic_light --features serde
+```
+
+The traffic light, petritype-rs's own example net, in process and laid out
+left to right: cars wait at a light that cycles red, green and amber, and
+all go when it turns green. The net declares two controls, which the legend
+at the top-left draws ([below](#a-nets-own-controls)): `+ Car` adds a car,
+named as typed, and `Change` turns the light. The light's token is drawn in
+its lamp's colour, and its place filled with it.
+
 ## Controls
 
 | Control | What it does |
@@ -59,10 +70,12 @@ under the Python or the Rust runner ([Try it](#try-it)).
 | **Window** button | Open the selected token's first inner net in a window of its own, titled with its path and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
 | **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default) and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. |
 | **Up** button, or `Backspace` | One level back up after a descend. The button is there only while descended. Works in a read-only view. |
+| Legend header, **`v Controls (2)`**, or `L` | Fold or unfold the legend: the controls the net declares, in a panel under the bar at the left (right of the filter bar while that is open). There only while the net declares a control; open at first. Works in a read-only view. |
+| `1` to `9` | Press the legend's rows, in order: a button is pressed, a toggle flipped, a select moved on to its next option, and a slider's or a text control's box typed in ([below](#a-nets-own-controls)). Off while a box is typed in, and in a read-only view. |
 | Inspector's **Descend**, **Window**, **Panel** | Under each net a selected token holds: show that net on the canvas, in a window, or in the side panel. Each chooses it for the panel. |
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
-| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
+| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
 | Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
@@ -156,6 +169,47 @@ recognised as belonging to the old net and thrown away.
 A remote net needs neither the flag nor a factory: Reset asks its process,
 which rebuilds the net from its own factory with the same parameters
 ([below](#a-net-in-another-process)).
+
+## A net's own controls
+
+A net may declare, as data, the buttons it wants and how its tokens and
+places look (protocol §5.1, §6.6; `petritype::control` and
+`petritype::style` for a net in process). The viewer draws them with the
+widgets it already has and never names a net: a press names the control and
+carries the value, and the runtime that owns the net runs it, with code
+written beside the net. In process that is `Net::press`; over the wire, the
+`press` request. Either way, what the control did comes back as the net's
+own events, drawn as a step's are.
+
+- **The legend**, a panel at the top-left under the bar, lists the controls
+  in the order the net declares them, each with its key (`1` to `9`), its
+  label and its widget: a button; a toggle, lit while on; a slider, the
+  speed control's track and box; a select, one tab button per option; a
+  text box with a `send` button. Click a widget or press its digit. A
+  slider's or a text control's box takes typing, `Enter` sends, `Escape`
+  goes back to the last value sent, and while you type the bar's keys are
+  off. A control that fires a transition is dim while it cannot fire (a
+  press is still sent, and the net says it did nothing); a switch shows the
+  transition's switch; a read-only view dims every row and sends nothing.
+  Resting on a row rings the place or transition it acts on, and resting on
+  a node lights its rows. When the net does nothing for a press, or refuses
+  it, the status line says so for three seconds with the control's label,
+  `Change: Change is not fireable`. The legend stays while an inner net is
+  shown: the controls are the outer net's.
+- **Token colours.** A token whose place declares a style is drawn in its
+  colour, ringed in the theme's token colour, as a remote token with a
+  `color` is.
+- **A place filled by its token.** A place styled `fill: token` is filled
+  with the colour of the one token it holds, while it holds exactly one
+  that has a colour; a firing's highlight wins while it lasts.
+
+The traffic light (`examples/traffic_light.rs`, and the conformance net
+`traffic-light` under either runner) declares `+ Car`, a text box that adds
+a car to `Waiting` named as typed, or `Car N` when nothing is, and
+`Change`, a button that fires `Change`; its light is coloured as its lamp,
+and `Light` is filled with it. In the example the controls are the only
+input: cars arrive by `+ Car`, and the light changes by `Change` or by
+Step.
 
 ## A net in another process
 
@@ -570,7 +624,7 @@ firings, and the zebra never leaves the grass.
   present: `NetRes` for a net in process, `RemoteNet` for one in another
   process.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
-  (as gizmos), the control bar, the tooltip and the inspector panel, and
+  (as gizmos), the control bar, the legend, the tooltip and the inspector panel, and
   reads the mouse and the keyboard. The edges are drawn under the nodes, by
   an `EdgeCamera` it adds as a child of each `Camera2d` (filter it out of
   your own camera queries with `Without<EdgeCamera>`); node fills and labels
@@ -592,7 +646,8 @@ steps inside), `tests/keys.rs` for keys, the token filter and the
 projection, and `tests/empty_places.rs` for the drain and survey edges,
 through the shop's script (the survey) and the traffic light's (the
 drain), and on a light with `Go` guarded on green alone, whose drain fires
-on an empty `Waiting`. A pane's entities (the
+on an empty `Waiting`. The legend's tests are in the crate (`src/legend.rs`),
+on a scripted remote net and on a net in process. A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
@@ -604,7 +659,8 @@ such as `uv run --directory ../petritype python -m petritype.runner
 derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`, and the shop's and the
 traffic light's, under both runners, for `tests.protocol_nets.shop` and
-`tests.protocol_nets.traffic_light`. A test whose runner is
+`tests.protocol_nets.traffic_light` (the traffic light's drained by Step,
+and its controls pressed). A test whose runner is
 not there says what to set and passes, as do the token filter's and the
 projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the survey's and the drain's, on `shop` and `traffic-light`, under a runner from before the traffic light took the shop's drain (2026-10-16). `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
@@ -614,8 +670,8 @@ among it), and against a real server when `PETRITYPE_SERVER_URL`,
 
 ## Not here yet
 
-A way for net authors to register their own controls in the bar: a
-drop-down or fold-out menu of net-specific options.
+A control's button mirrored at the node it acts on, a badge on the canvas
+that unfolds its rows there: the legend stays where the controls live.
 
 ## Licence
 

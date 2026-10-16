@@ -120,7 +120,7 @@ pub(crate) struct ViewAssets {
     /// every token of that colour, and never repainted by the theme.
     token_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
     /// One material per colour a place is tinted with (`Fill::Token`,
-    /// DESIGN §3.7), by its sRGB bytes, at the place fill's opacity:
+    /// DESIGN §3.11), by its sRGB bytes, at the place fill's opacity:
     /// shared, and never repainted by the theme.
     place_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
 }
@@ -664,7 +664,7 @@ fn restyle_token_colours(
 
 /// Swaps a place's material when its highlight changes, and keeps a place
 /// whose style fills it with its token's colour ([`Fill::Token`], protocol
-/// §5.1, DESIGN §3.7) in that colour while it holds exactly one token that
+/// §5.1, DESIGN §3.11) in that colour while it holds exactly one token that
 /// has one: a material per colour, shared, as the tokens' are. A firing's
 /// input or output highlight wins while it lasts; otherwise, and for every
 /// other place, the theme's fill. The places so styled are found once per

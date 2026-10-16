@@ -21,7 +21,10 @@ tokens moving along the drawn edges (§3.8), and a speed control and key
 tooltips (§3.9). Slice 11 (§9), on 2026-10-14: the input edges that accept
 an empty place, drawn with a hollow arrowhead (§3.10). Slice 12 (§9), the
 same day: inner views and the projection over HTTP, petritype-server
-relaying both (§3.4 to §3.6).** This document covers one change:
+relaying both (§3.4 to §3.6). Slice 13 (§9), on 2026-10-16: the shop's
+survey and the traffic light's drain. Slice 14 (§9), the same day: the
+controls a net declares, in a legend, and the styles of its tokens and
+places (§3.11).** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -71,6 +74,7 @@ files: `mirror.rs`, `run.rs`, `render.rs`, `inspector.rs`, `selection.rs`,
 | `fired_count()`, `in_flight_count()` | `Net::fired_count`, `in_flight().len()` | `progress.step_count`, the `in_flight` flags |
 | `is_resettable()` | the builder's flag | always true: the net process rebuilds from its own factory |
 | `keys`, `distinct`, `matches` (§3.6) | `Net::keys`, `Net::distinct_values` | the keys the mirror keeps, and the `distinct` answers |
+| `controls()`, `place_style()`, `colour()` (§3.7, §3.11) | `Net::controls`, `PlaceInfo::style`, `Net::style` | `topology.controls`, `places[].style`, the tokens' `color` |
 | `local()` | `Some(&Net)` | `None` |
 
 `places()` and `transitions()` return crate-owned summaries (`PlaceSummary`,
@@ -713,7 +717,11 @@ protocol §5.3), a produced entry's fourth element and an `added`'s are kept
 by the mirror (§3.3), and so is a `mutated`'s should a runtime send one (the
 protocol's has none; the reading is lenient). `NetView::colour` reads it as
 a colour when it is six hex digits after `#`, and as nothing otherwise, so an
-unreadable colour is ignored; a net in process gives none. The mirror puts a
+unreadable colour is ignored. A net in process gave none until 2026-10-16
+(slice 14, §3.11); since then `NetView::colour` reads its token's style,
+`Net::style(place, token)`, whose `Rgb` becomes `Color::srgb_u8`, for a
+place declared with one (`NetBuilder::style` or `styled`), and an inner
+view of a net in process carries the same colours. The mirror puts a
 `TokenColour` on the token's entity as it spawns it and again whenever it
 reads its label (`StaleLabel`), and takes it off when the colour goes.
 `RenderPlugin` fills such a token with its colour (one material per colour,
@@ -1146,6 +1154,85 @@ draining the promotions.
   (Drain)` among a transition's inputs and `Price Order (Survey)` among a
   place's readers, with no filter beside it.
 
+### 3.11 Controls a net declares, and its styles
+
+As built (slice 14, 2026-10-16), on the protocol's controls and styles
+(protocol §5.1, §6.6; petritype and petritype-rs branches
+`net-controls`). A net declares, as data, the buttons it wants and how its
+tokens and places look; the viewer draws that with widgets it already has
+and never names a net. A press names the control and carries the value its
+widget gave, and the runtime that owns the net runs it, with code written
+beside the net: the viewer never executes a control.
+
+- **Reading.** `NetView::controls()` lists the controls, in declaration
+  order, as `ControlInfo` (name, label, kind, node, action, initial), with
+  the core's own `ControlKind`, `Action`, `Value` and `Node` for both
+  sources. A net in process hands over `Net::controls`. A remote net's
+  `topology.controls` is read one control at a time and its strings are
+  mapped to the core's kinds: a control that does not read, or of a kind or
+  an action this viewer does not know, is dropped with a warning, never a
+  failed load, and a node the net does not have is no node (a name both a
+  place and a transition have is read by the action: a transition for
+  `fire` and `enable`). A slider without bounds runs from 0 to 100, and
+  without a step takes a hundredth of its length. `NetView::place_style`
+  reads `places[].style` (`{"fill": "token"}`, any other fill no style)
+  or `PlaceInfo::style`. Colours, §3.7.
+- **Pressing.** `NetEvents::press(name, value)`. In process it is
+  `Net::press`, answered at once; whatever the control did is in the log,
+  which the mirror drains as it drains a step's, so a press that fires
+  plays as a firing does. Remote, it sends `press {control, value?}` (no
+  `value` for a button; a slider's whole number as an integer), whose
+  answer, `Pending::Press`, becomes `Outcome::Press { control, status,
+  reason }` (an error's code the status, its message the reason), handed
+  over by `NetEvents::press_answers`. A press in process that the net
+  refuses takes the protocol's codes (`unknown_control`, `invalid_params`,
+  `internal`), so a `PressAnswer` reads alike from either source. Controls
+  are the outer net's: `NetReader::outer` reads them whatever the canvas
+  shows, and a press is never addressed to an inner net.
+- **The place tint.** A place styled `fill: token` gets its own material,
+  one per colour and shared as the tokens' are (`token_fills`), at the
+  theme's place-fill opacity, while it holds exactly one token that has a
+  colour, read from the source (`NetView::count`, `tokens`, `colour`); a
+  firing's input or output highlight wins while it lasts; otherwise the
+  theme's fill. The styled places are found once per epoch and looked at
+  every frame; the others only when their highlight changes. The outline
+  gizmo and the tokens are unchanged.
+- **The legend** (`src/legend.rs`, `Legend { open }`), added by
+  `RenderPlugin` with the bar. A floating panel under the bar at the
+  canvas's left (`top: BAR_HEIGHT`, as the filter bar), shifted right by
+  `FILTER_BAR_WIDTH` while the filter bar is open, above the canvas and
+  below the speed control and the tooltip, there only while the net
+  declares a control. Its header, `v Controls (2)` (`> Controls (2)`
+  folded: the bundled font has no triangle), folds it, as `L` does; it is
+  open at first. One row per control in declaration order: its key, `1` to
+  `9` for the first nine, its label, its widget. A button is a bar
+  button, and a toggle a button lit while on, each carrying the label; a
+  slider is the speed control's track and box, linear, snapped to its
+  steps, sent when the track is released or `Enter` is pressed in the box;
+  a select is the filter bar's tab buttons, the option chosen lit; a text
+  control is a box with its placeholder, faint, while empty, and a `send`
+  button. A digit presses its row's button, flips its toggle, moves its
+  select on to the next option, or starts typing in its box. While a box
+  is typed in the keys are the box's and the bar's are off, `F` and the
+  digits included (the speed box's rule): `Enter` sends (a text box keeps
+  its text), `Escape` goes back to the last value sent, and a click
+  elsewhere stops typing, a text box keeping what was typed for `send`, a
+  slider's box dropping it. A `fire` row is lit while its transition is
+  fireable and dim otherwise, and a press while dim is still sent; an
+  `enable` row's toggle shows the transition's switch, read from the net,
+  not the last value sent; every other row is lit; in a read-only view
+  every row is dim and nothing is sent or typed. Resting on a row sets
+  `Hovered` to its node and the canvas rings it (`legend::draw_lit_node`,
+  in the theme's active colour); resting on a node lights the rows that act
+  on it. Both only while the canvas shows the outer net, whose ids they
+  are; descended, the legend stays and its presses still go to the outer
+  net, as the bar's do.
+- **The note.** An answer of `nothing`, and an error, is put on the status
+  line for `OUTER_NOTE_DURATION`, with the control's label, `Change: Change
+  is not fireable` (`OuterNotes::press_note`), after the breadcrumb and
+  the notice, before the counts. A `pressed` says nothing: the net's events
+  show what it did.
+
 ## 4. Applying the protocol
 
 ### 4.1 Order and the version rule
@@ -1364,7 +1451,9 @@ line shows `mode: read-only`.
 - **Token.** Place, its keys (`species: Robin`, one row each, in
   declaration order, above the label), its colour (`colour: #d94f4f`; for a
   net in process, inner nets included, `colour: the theme's, a net in
-  process gives none`, slice 9) and label for both. A token the
+  process gives none` from slice 9 until 2026-10-16, when a net in process
+  gained token styles: a token with a colour from either source says it,
+  one without says nothing, slice 14) and label for both. A token the
   token filter hides is never shown: the selection refuses it, and the
   panel says `This token is hidden by the token filter.` in the frame
   before it does. Then: locally, the JSON through
@@ -1387,7 +1476,9 @@ line shows `mode: read-only`.
   first level, `Desk/#0/`. While the token filter is active the line says
   `filter: class in {Mammal}` before those last hints, with `, projected`
   while the connection projects the net, and the banner stands just before
-  it (§3.6).
+  it (§3.6). For three seconds after a press the net did nothing for or
+  refused, the line says so after the notice, `Change: Change is not
+  fireable` (§3.11, slice 14).
 - **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
   outer net, `address:` its path, `nested id:`, `template:` and
   `Backspace: up`; a net in process's, `source: in process` and `inside:`
@@ -1436,7 +1527,11 @@ line shows `mode: read-only`.
   {Mammal}`.
 - The inspector stays read-only. Enable and disable, `inject` and
   `set_param` are the same two requests or `Command`s on either source and
-  are a separate change.
+  are a separate change. Corrected 2026-10-16 (slice 14): a press of a
+  control the net declares is the way a net is driven from the viewer
+  beyond the bar (§3.11), the net's own code deciding what it does;
+  `inject`, `enable`, `disable` and `set_param` from the inspector stay
+  future.
 
 ## 7. What stays
 
@@ -1902,6 +1997,69 @@ Slices, each with tests, each approved before it starts:
    transitions, `Go` (guarded on green and someone waiting, the drain
    beside the read) and `Change` (unguarded), and the viewer's code did
    not change.
+
+14. **Controls a net declares, and its styles** (§3.11, §3.7), on the
+   protocol's `topology.controls`, `places[].style` and `press` (protocol
+   §5.1, §6.6) and the core's `control` and `style` modules (petritype and
+   petritype-rs branches `net-controls`), 2026-10-16. The wire's
+   `controls` and place `style`, read leniently; `Pending::Press` and
+   `Outcome::Press`; `ControlInfo`, `NetView::controls`,
+   `NetView::place_style`, `NetView::colour` for a net in process,
+   `NetReader::outer`, `NetEvents::press` and `press_answers`,
+   `PressAnswer`; the place tint (`restyle_places`, `place_fills`); the
+   legend (`src/legend.rs`, `Legend`, `ControlButton::Legend` and `L` in
+   `controls::KEYS`, the digits its own); the press note
+   (`OuterNotes::press_note`); and `examples/traffic_light.rs`, the
+   traffic light in process from petritype-rs's own file, laid out left to
+   right, resettable (petritype-rs `a12e13c` declares it so), cars arriving
+   by `+ Car` and the light changed by `Change` or by Step: no arrival
+   timer, the controls are the input. Tests: in-crate under
+   `MinimalPlugins` with `ScriptedTransport` (`legend.rs`: the controls and
+   the place style read from `get_state` in order, an unknown kind and an
+   unknown action dropped; every kind's `press` line by its widget and its
+   key, with and without a value; a `nothing` and an error in the note, and
+   gone after three seconds; a `fire` row lit from `fireable`, an `enable`
+   toggle from `toggled`, read-only dimming every row and sending nothing;
+   a row lighting its node and a node its rows; the legend staying while
+   descended; no legend for a net without controls; `render.rs`: the tint
+   following the light's one token and going with two or none, one
+   material per colour, the highlight winning; `wire.rs`: controls read one
+   by one), in process (`legend.rs`: a lamp declaring the five kinds
+   pressed through the widgets and the digits, the view following, a
+   `nothing` noted, a local token's colour, `L` and the header folding, the
+   filter bar's shift), and over the pipe under both runners
+   (`tests/remote_process.rs`, `presses_the_traffic_light`). Decisions:
+   - **The viewer never executes a control.** It names the control and
+     carries the value; the runtime that owns the net runs the code written
+     beside it. `ControlInfo` keeps no handler, and the legend's lighting
+     reads `action` for the lighting rule alone.
+   - **The place tint is a viewer rule.** The net says only `fill:
+     token`; which token, when and in what colour the place is filled is
+     evaluated here from the marking the viewer already has, and no
+     notification carries it.
+   - **The legend is the single source**; the mirrors of the next slice,
+     buttons at the nodes they act on, will be shortcuts to its rows, not a
+     second place a control lives.
+   - **Colour from a net in process.** `NetView::colour` reads the token's
+     style, so a net in process colours its tokens, and fills its places,
+     exactly as a remote one does; an inner view of a net in process
+     carries the colours too.
+   - **The status note.** An answer of `nothing` and an error go to the
+     status line for three seconds with the control's label, through
+     `OuterNotes`: the first general note from a request. The drive's step
+     and reset refusals, logged only, may adopt it later.
+   Settled on the way: the legend is added by `RenderPlugin`, as the filter
+   bar and the inspector are, which `PetritypePlugin` adds, so an app
+   changes nothing and `PetritypePlugin` stays `MirrorPlugin` +
+   `RenderPlugin`; the bar owns `Legend` (its header is a `ControlButton`,
+   so `L` is named in its tooltip after the rest, as every key is); a
+   button and a toggle carry their label rather than a label beside them;
+   the fold marks are `v` and `>`, the bundled font having no triangle; a
+   click away from a text box keeps what was typed, for `send`, rather than
+   sending it (a stray click must not press a control); a slider's whole
+   number goes as an integer, which either runtime reads as a number; the
+   rows start again from their initial values when the outer net is a new
+   one, a reset, but not on a resync.
 
 ## 10. Decisions of this pass
 
