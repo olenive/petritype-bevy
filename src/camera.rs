@@ -30,6 +30,7 @@ use crate::filter_bar::FILTER_BAR_WIDTH;
 use crate::inner_nets::InnerNets;
 use crate::inner_views::SidePanel;
 use crate::layout::{Direction, Layout};
+use crate::legend::LegendDraft;
 use crate::mirror::MirrorSystems;
 use crate::pane_render::SIDE_PANEL_WIDTH;
 use crate::remote::InnerViewId;
@@ -397,16 +398,19 @@ pub(crate) fn track_ui_pointer(
 
 /// `F` and [`ResetNet`] frame the net again; an `F` for a pane (pressed in
 /// an inner window, or with the pointer over the side panel) is the pane's,
-/// and one typed into the speed control's box is nobody's.
+/// and one typed into the speed control's box or a legend row's is
+/// nobody's.
 fn fit_requests(
     keys: Res<ButtonInput<KeyCode>>,
     aim: Res<PaneAim>,
     draft: Option<Res<SpeedDraft>>,
+    legend: Option<Res<LegendDraft>>,
     mut resets: MessageReader<ResetNet>,
     mut camera: ResMut<ViewCamera>,
 ) {
     let reset = resets.read().count() > 0;
-    let typing = draft.is_some_and(|draft| draft.editing());
+    let typing =
+        draft.is_some_and(|draft| draft.editing()) || legend.is_some_and(|draft| draft.editing());
     let fit = key_pressed(&keys, ControlButton::Fit) && aim.keys == Aim::Canvas && !typing;
     if fit || reset {
         camera.fit();

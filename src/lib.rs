@@ -183,6 +183,7 @@ mod inner_nets;
 mod inner_views;
 mod inspector;
 mod layout;
+mod legend;
 mod local_views;
 mod mirror;
 mod pane;
@@ -211,6 +212,7 @@ pub use inner_views::{Hovered, InnerWindow, InnerWindows, OpenInnerWindow, PaneC
 pub use layout::{
     Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, TOKEN_CAPACITY,
 };
+pub use legend::Legend;
 pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use pane::{
     OUTER_FLASH_DURATION, OUTER_NOTE_DURATION, OuterFlash, OuterNotes, PANE_SPACING, Pane,

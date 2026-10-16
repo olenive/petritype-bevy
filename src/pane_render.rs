@@ -42,6 +42,7 @@ use crate::filter::{HiddenTokens, count_label};
 use crate::inner_nets::InnerNets;
 use crate::inner_views::{InnerWindows, PaneClick, SidePanel};
 use crate::layout::LayoutNode;
+use crate::legend::LegendDraft;
 use crate::mirror::MirrorSystems;
 use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
 use crate::remote::InnerViewId;
@@ -785,6 +786,7 @@ fn pan_zoom_panes(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     draft: Option<Res<SpeedDraft>>,
+    legend: Option<Res<LegendDraft>>,
     aim: Res<PaneAim>,
     panel: Res<SidePanel>,
     inspector: Res<Inspector>,
@@ -813,6 +815,7 @@ fn pan_zoom_panes(
     // An `F` typed into the speed control's box is nobody's.
     if key_pressed(&keys, ControlButton::Fit)
         && !draft.is_some_and(|draft| draft.editing())
+        && !legend.is_some_and(|draft| draft.editing())
         && let Some((pane, _, _)) = place_of(aim.keys)
     {
         for (camera, _, _, mut view) in &mut cameras {

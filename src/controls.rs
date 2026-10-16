@@ -59,6 +59,7 @@ use crate::filter_bar::FilterButton;
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
 use crate::inner_views::{Hovered, InnerWindows, SidePanel};
 use crate::layout::Layout;
+use crate::legend::{Legend, LegendDraft};
 use crate::mirror::MirrorSystems;
 use crate::pane::{OuterNotes, fired_text};
 use crate::pane_render::IsInnerWindow;
@@ -132,6 +133,10 @@ pub(crate) enum ControlButton {
     /// starts the edit ([`SpeedDraft::begin`]). It has no key, and no
     /// background of its own.
     Millis,
+    /// The legend's header, `v Controls (2)`, or `L`: folds and unfolds
+    /// the legend ([`Legend::open`]). Not in the bar: at the top of the
+    /// legend, which is there only while the net declares a control.
+    Legend,
 }
 
 /// The keys the bar's buttons answer to, by button, with the name each
@@ -140,7 +145,7 @@ pub(crate) enum ControlButton {
 /// the pane under the pointer with it too), so that a tooltip cannot name
 /// a key that does not do what its button does. `Escape`, which clears the
 /// selection, has no button.
-pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 12] = [
+pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 13] = [
     (
         ControlButton::Descend,
         &[KeyCode::Enter, KeyCode::NumpadEnter],
@@ -155,6 +160,7 @@ pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 12] = [
     (ControlButton::Inspector, &[KeyCode::KeyI], "I"),
     (ControlButton::Filter, &[KeyCode::KeyK], "K"),
     (ControlButton::Panel, &[KeyCode::KeyP], "P"),
+    (ControlButton::Legend, &[KeyCode::KeyL], "L"),
     (
         ControlButton::Slower,
         &[KeyCode::Minus, KeyCode::NumpadSubtract],
@@ -205,7 +211,7 @@ struct BannerText;
 
 /// The status line in the bar.
 #[derive(Component, Debug)]
-struct StatusText;
+pub(crate) struct StatusText;
 
 /// The text on the theme button, which names the theme it switches to.
 #[derive(Component, Debug)]
@@ -213,14 +219,16 @@ struct ThemeButtonLabel;
 
 /// The tooltip box.
 #[derive(Component, Debug)]
-struct Tooltip;
+pub(crate) struct Tooltip;
 
 /// The text in the tooltip box.
 #[derive(Component, Debug)]
-struct TooltipText;
+pub(crate) struct TooltipText;
 
 /// Adds the bar, the keyboard and the tooltip to an app.
 pub(crate) fn build(app: &mut App) {
+    // The legend's fold is the bar's to press, by its header or `L`.
+    app.init_resource::<Legend>();
     app.add_systems(Startup, setup_controls).add_systems(
         Update,
         (
@@ -619,6 +627,7 @@ pub(crate) struct BarActions<'w> {
     pace: ResMut<'w, Pace>,
     speed: ResMut<'w, SpeedPanel>,
     draft: ResMut<'w, SpeedDraft>,
+    legend: ResMut<'w, Legend>,
 }
 
 impl BarActions<'_> {
@@ -673,6 +682,7 @@ impl BarActions<'_> {
                 self.pace.set_step_tween(step);
             }
             ControlButton::Millis => self.draft.begin(self.pace.step_tween),
+            ControlButton::Legend => self.legend.open = !self.legend.open,
         }
     }
 }
@@ -692,22 +702,26 @@ fn press_buttons(
 /// Every key of [`KEYS`] does what its button does, and `Escape` clears
 /// the selection: `Space` toggles Repeat Step, `Right` takes one animated
 /// step while idle, `R` resets, `T` toggles the theme, `I` shows or hides
-/// the inspector, `K` the filter bar, `P` the side panel, `Enter` shows the
+/// the inspector, `K` the filter bar, `P` the side panel, `L` folds and
+/// unfolds the legend, `Enter` shows the
 /// selected token's first inner net and `Backspace` goes one level back
 /// up, `-` makes a move 100 ms longer and `+` (`=`) 100 ms shorter. (`F`,
 /// which frames the net, is read by the camera.) Under
 /// [`ViewMode::ReadOnly`], `Space`, `Right` and `R` do nothing. Keys
 /// pressed in an inner window are not the bar's, nor are any while the
-/// speed control's box is typed in, where `Enter` sets the time, `Escape`
-/// drops what was typed and `Backspace` takes a digit off
-/// ([`speed::edit_number`], which runs after this, so that the key that
-/// ends an edit is not the bar's either).
-fn keyboard(
+/// speed control's box or a legend row's box is typed in, where `Enter`
+/// sets the time or sends, `Escape` drops what was typed and `Backspace`
+/// takes a character off ([`speed::edit_number`] and the legend's, which
+/// run after this, so that the key that ends an edit is not the bar's
+/// either).
+pub(crate) fn keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut act: BarActions,
+    legend: Option<Res<LegendDraft>>,
     inner_windows: Query<&Window, With<IsInnerWindow>>,
 ) {
-    if act.draft.editing() || inner_windows.iter().any(|window| window.focused) {
+    let typing = act.draft.editing() || legend.is_some_and(|draft| draft.editing());
+    if typing || inner_windows.iter().any(|window| window.focused) {
         return;
     }
     for &(button, _, _) in &KEYS {
@@ -732,6 +746,7 @@ fn style_buttons(
     filter_bar: Res<FilterBar>,
     panel: Res<SidePanel>,
     speed: Res<SpeedPanel>,
+    legend: Res<Legend>,
     selection: Res<Selection>,
     hovered: Res<Hovered>,
     net: NetReader,
@@ -756,6 +771,7 @@ fn style_buttons(
             ControlButton::Filter => filter_bar.open,
             ControlButton::Panel => panel.open,
             ControlButton::Speed => speed.open,
+            ControlButton::Legend => legend.open,
             // Lit over a token they would act on.
             ControlButton::Descend | ControlButton::Window => nest_on,
             ControlButton::Reset
@@ -838,6 +854,7 @@ fn update_status(
         *view_mode,
         filter.as_deref(),
         outer.as_deref(),
+        notes.press_note(),
     );
     for mut text in &mut status {
         if text.0 != line {
@@ -848,8 +865,10 @@ fn update_status(
 
 /// What the status line says, `filter` the token filter's text while one
 /// is active, `outer` the note of the outer firing that just touched the
-/// inner net the canvas shows. While the canvas shows an inner net its
-/// firings are counted inner and outer, `fired: 3 inner | 5 outer`.
+/// inner net the canvas shows, `press` the note of a press of a control
+/// the net did nothing for or refused (`Change: Change is not fireable`,
+/// DESIGN §3.11). While the canvas shows an inner net its firings are
+/// counted inner and outer, `fired: 3 inner | 5 outer`.
 fn status_line(
     net: &NetView,
     inner: Option<Inners>,
@@ -857,6 +876,7 @@ fn status_line(
     view_mode: ViewMode,
     filter: Option<&str>,
     outer: Option<&str>,
+    press: Option<&str>,
 ) -> String {
     // A read-only view has no run mode to report.
     let mode = match view_mode {
@@ -875,6 +895,10 @@ fn status_line(
     }
     if let Some(outer) = outer {
         line.push_str(outer);
+        line.push_str("   ");
+    }
+    if let Some(press) = press {
+        line.push_str(press);
         line.push_str("   ");
     }
     let fired = match inner.and_then(|inner| inner.fired(inner.canvas_view()?)) {
@@ -925,7 +949,7 @@ type DrawnTokens<'w, 's> = Query<
 /// world, then [`pick`], the same test a click uses — because three shapes
 /// do not need the picking plugins.
 #[allow(clippy::too_many_arguments)]
-fn hover(
+pub(crate) fn hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), ViewCameraFilter>,
     net: NetReader,
@@ -1292,12 +1316,21 @@ mod tests {
                 RunMode::Idle,
                 ViewMode::Interactive,
                 None,
+                None,
                 None
             ),
             "describing   mode: idle   F: fit"
         );
         assert_eq!(
-            status_line(&view, None, RunMode::Idle, ViewMode::ReadOnly, None, None),
+            status_line(
+                &view,
+                None,
+                RunMode::Idle,
+                ViewMode::ReadOnly,
+                None,
+                None,
+                None
+            ),
             "describing   mode: read-only   F: fit"
         );
         assert_eq!(
@@ -1320,6 +1353,7 @@ mod tests {
                 mode,
                 None,
                 outer,
+                None,
             )
         };
         assert!(remote.descend(depot, bus));
@@ -2499,6 +2533,7 @@ mod tests {
         filter_bar: bool,
         panel: bool,
         speed: bool,
+        legend: bool,
         pace: Pace,
         resets: usize,
     }
@@ -2513,6 +2548,7 @@ mod tests {
             filter_bar: world.resource::<FilterBar>().open,
             panel: world.resource::<SidePanel>().open,
             speed: world.resource::<SpeedPanel>().open,
+            legend: world.resource::<Legend>().open,
             pace: *world.resource::<Pace>(),
             resets: world
                 .resource::<bevy::ecs::message::Messages<ResetNet>>()
@@ -2551,10 +2587,11 @@ mod tests {
             (ControlButton::Up, "Backspace"),
             (ControlButton::Slower, "-"),
             (ControlButton::Faster, "+"),
+            (ControlButton::Legend, "L"),
         ] {
             assert!(names.contains(&named), "{named:?}");
         }
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
         for (button, codes, name) in KEYS {
             assert!(!codes.is_empty() && !name.is_empty(), "{button:?}");
             let tip = button_tip(button, None).expect("a tooltip");

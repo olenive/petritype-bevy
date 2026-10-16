@@ -159,9 +159,16 @@ impl Default for OuterFlash {
 /// The outer firings that touched the inner views lately, for the status
 /// lines of whatever shows them: each view's last touch, named for
 /// [`OUTER_NOTE_DURATION`].
+///
+/// It keeps one more note, of no inner view: the answer to the last press
+/// of a control the net did nothing for or refused, with the control's
+/// label (`Change: Change is not fireable`, DESIGN §3.11), on the canvas's
+/// status line for as long.
 #[derive(Resource, Debug, Default)]
 pub struct OuterNotes {
     notes: HashMap<InnerViewId, OuterNote>,
+    /// The last press's note, while it lasts.
+    press: Option<(String, Timer)>,
 }
 
 /// One view's last outer touch, while it lasts.
@@ -188,6 +195,22 @@ impl OuterNotes {
             Some(transition) => format!("outer: {transition}"),
             None => "outer: from outside".to_string(),
         })
+    }
+
+    /// What the status line says of the last press of a control the net
+    /// did nothing for or refused, for [`OUTER_NOTE_DURATION`] after it
+    /// was answered: the control's label and the reason, `Change: Change
+    /// is not fireable`.
+    pub fn press_note(&self) -> Option<&str> {
+        self.press
+            .as_ref()
+            .filter(|(_, left)| !left.is_finished())
+            .map(|(text, _)| text.as_str())
+    }
+
+    /// Notes an answer to a press, replacing the last.
+    pub(crate) fn note_press(&mut self, text: String) {
+        self.press = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
     }
 }
 
@@ -443,6 +466,9 @@ pub(crate) fn note_outer_touches(
         if flash.0.is_finished() {
             commands.entity(entity).remove::<OuterFlash>();
         }
+    }
+    if let Some((_, left)) = notes.press.as_mut() {
+        left.tick(time.delta());
     }
     let Some(remote) = inner.get() else {
         return;

@@ -38,6 +38,7 @@ use crate::filter::{HiddenTokens, count_label};
 use crate::filter_bar::FilterBarPlugin;
 use crate::inspector::InspectorPlugin;
 use crate::layout::{Direction, Layout, LayoutNode};
+use crate::legend::{self, LegendPlugin};
 use crate::mirror::MirrorSystems;
 use crate::pane::OuterFlash;
 use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
@@ -225,7 +226,12 @@ impl Plugin for RenderPlugin {
         if !app.is_plugin_added::<CameraPlugin>() {
             app.add_plugins(CameraPlugin);
         }
-        app.add_plugins((InspectorPlugin, FilterBarPlugin, PaneRenderPlugin));
+        app.add_plugins((
+            InspectorPlugin,
+            FilterBarPlugin,
+            PaneRenderPlugin,
+            LegendPlugin,
+        ));
         app.init_gizmo_group::<EdgeGizmos>();
         app.add_systems(Startup, setup_render)
             .add_systems(
@@ -255,6 +261,7 @@ impl Plugin for RenderPlugin {
                     badge_tokens.after(attach_token_visuals),
                     draw_edges,
                     draw_outer_flashes,
+                    legend::draw_lit_node,
                 )
                     .after(MirrorSystems::Refresh),
             );
