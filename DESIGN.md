@@ -1101,8 +1101,10 @@ Each has a conformance net of its own since 2026-10-16 (protocol §11,
 slice 13 below): the `shop`'s `Price Order` surveys the promotions
 running, and the `traffic-light`'s `Turn Green` drains the cars waiting at
 red, beside `Pass on Green`, which reads the light through a plain
-snapshot. Until then the shop did both, its `Close Day` draining the
-promotions.
+snapshot. The light is one place, `Light`, whose one token is its colour,
+and `Change` moves it on from green and from amber; guards on the colour,
+which the wire does not carry, hold each transition to its colour. Until
+then the shop did both, its `Close Day` draining the promotions.
 
 - **What the wire carries.** `edges[].kind` `"drain"` and `"survey"`
   (protocol §5.1; transcripts `07_empty_place_edges.json`, the shop's
@@ -1854,9 +1856,9 @@ Slices, each with tests, each approved before it starts:
    `the_traffic_light_script`, transcript 08's from the seed: the drain
    and the snapshot read and drawn; `Turn Green` fireable and firing with
    nobody waiting, consuming the light alone; two cars waiting at amber
-   with `Turn Red` alone fireable; `Turn Green` draining both, the light
+   with `Change` alone fireable; `Turn Green` draining both, the light
    first and the cars oldest first; a car arriving at green passing alone,
-   the light left in `Green`, id and all; and the light still fireable at
+   the light left in `Light`, id and all; and the light still fireable at
    the end, since the net never quiesces. `tests/empty_places.rs` runs each
    script on the Rust runner's state machine in process and as a net in
    process, both nets built with the builder; `tests/remote_process.rs`
@@ -1874,6 +1876,26 @@ Slices, each with tests, each approved before it starts:
    drain's doubt under a projection, on the traffic light. Gone with
    `Close Day`: a close with nothing to drain consuming its marker alone,
    which `Turn Green` with nobody waiting now covers.
+
+   **2026-10-16, later: the traffic light is one place** (protocol §11,
+   `08_traffic_light.json` recorded again). Its three places for the light,
+   `Red`, `Green` and `Amber`, and `Turn Amber` and `Turn Red` became one
+   place, `Light`, whose token is its colour, and `Change`; each of `Turn
+   Green` (on red), `Pass on Green` (on green) and `Change` (on green or
+   amber) is guarded on the colour. The viewer's code did not change
+   again: guards are not on the wire, the edge kinds are the same, and the
+   two loops through `Light` are laid out as any cycle is, a back-edge
+   curved. The tests follow: `TRAFFIC_LIGHT_PLACES` is `Light`, `Waiting`
+   and `Passed`, and the script's table reads the colour in `Light`. The
+   script checks what is fireable after every step and arrival, as the
+   transcript does (`Change` alone at amber with two cars waiting, `Pass
+   on Green` and `Change` at green with one), and that the light's token
+   is a new one after `Turn Green` and the same one after `Pass on Green`.
+   The light built in process in `tests/empty_places.rs` carries the three
+   guards, reading the front token of `Light` as petritype-rs's example
+   does. The in-crate tests' hand-written topologies are the new shape,
+   and the inspector's rows name `Light` as taken and filled by `Turn
+   Green` and `Change` and read by `Pass on Green`.
 
 ## 10. Decisions of this pass
 

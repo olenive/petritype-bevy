@@ -392,14 +392,18 @@ cargo run --example remote -- --net traffic-light -- ../petritype-rs/target/debu
 ```
 
 In the shop, `Price Order` surveys the promotions running and leaves them
-running; it starts empty. In the traffic light, `Turn Green` drains the
-cars waiting at red, however many, none included, and `Pass on Green`
-reads the light through a plain snapshot, an open head in the read
-colour, so a car arriving at green goes straight through; it starts with
-the light at red and nobody waiting, and the light cycles by itself, so
-Repeat Step and Activate run on until stopped. Tokens, orders and
-promotions and cars, reach both through the protocol's `inject`, which the
-viewer's controls do not send.
+running; it starts empty. In the traffic light, the light is one place,
+`Light`, whose one token is its colour, `"red"`, `"green"` or `"amber"`.
+`Turn Green` drains the cars waiting at red, however many, none included,
+and writes green back to `Light`; `Pass on Green` reads the light through
+a plain snapshot, an open head in the read colour, so a car arriving at
+green goes straight through; and `Change` moves the colour on from green
+and from amber. Guards on the colour hold each transition to its colour;
+they are not on the wire, and the viewer lights what the runner says is
+fireable. It starts with the light at red and nobody waiting, and the
+light cycles by itself, so Repeat Step and Activate run on until stopped.
+Tokens, orders and promotions and cars, reach both through the protocol's
+`inject`, which the viewer's controls do not send.
 
 ### Clusters
 

@@ -1521,24 +1521,27 @@ mod tests {
             shop.edges,
             [input(0, 0, EdgeKind::Take), input(1, 0, EdgeKind::Survey)]
         );
-        // The light's take of `Red` sent as a kind this version does not
+        // The light's take of `Light` sent as a kind this version does not
         // know, and the drain with a filter.
         let light = mirror_of(
             "traffic-light",
             0,
             json!({
-                "places": [{"name": "Red"}, {"name": "Green"}, {"name": "Waiting"}],
-                "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"}],
+                "places": [{"name": "Light"}, {"name": "Waiting"}],
+                "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"},
+                                {"name": "Change"}],
                 "edges": [
-                    {"place": "Red", "transition": "Turn Green", "direction": "in",
+                    {"place": "Light", "transition": "Turn Green", "direction": "in",
                      "kind": "drain_where"},
                     {"place": "Waiting", "transition": "Turn Green", "direction": "in",
                      "kind": "drain",
                      "filter": {"clauses": [{"key": "kind", "values": ["lorry"]}]}},
                     {"place": "Waiting", "transition": "Pass on Green", "direction": "in",
                      "kind": "take"},
-                    {"place": "Green", "transition": "Pass on Green", "direction": "in",
+                    {"place": "Light", "transition": "Pass on Green", "direction": "in",
                      "kind": "snapshot"},
+                    {"place": "Light", "transition": "Change", "direction": "in",
+                     "kind": "take"},
                 ],
             }),
             json!({}),
@@ -1547,39 +1550,39 @@ mod tests {
             light.edges,
             [
                 input(0, 0, EdgeKind::Take),
-                input(2, 0, EdgeKind::Drain),
-                input(2, 1, EdgeKind::Take),
-                input(1, 1, EdgeKind::Snapshot),
+                input(1, 0, EdgeKind::Drain),
+                input(1, 1, EdgeKind::Take),
+                input(0, 1, EdgeKind::Snapshot),
+                input(0, 2, EdgeKind::Take),
             ]
         );
     }
 
     /// The traffic light (protocol §11) at `version`, every place, every
-    /// edge, with `marking`.
+    /// edge, with `marking`: the light one place, `Light`, whose token is
+    /// its colour.
     fn traffic_light_at(version: u64, marking: Value) -> Mirror {
         mirror_of(
             "traffic-light",
             version,
             json!({
-                "places": [{"name": "Red"}, {"name": "Green"}, {"name": "Amber"},
-                           {"name": "Waiting"}, {"name": "Passed"}],
+                "places": [{"name": "Light"}, {"name": "Waiting"}, {"name": "Passed"}],
                 "transitions": [{"name": "Turn Green"}, {"name": "Pass on Green"},
-                                {"name": "Turn Amber"}, {"name": "Turn Red"}],
+                                {"name": "Change"}],
                 "edges": [
-                    {"place": "Red", "transition": "Turn Green", "direction": "in", "kind": "take"},
+                    {"place": "Light", "transition": "Turn Green", "direction": "in",
+                     "kind": "take"},
                     {"place": "Waiting", "transition": "Turn Green", "direction": "in",
                      "kind": "drain"},
-                    {"place": "Green", "transition": "Turn Green", "direction": "out", "slot": 0},
+                    {"place": "Light", "transition": "Turn Green", "direction": "out", "slot": 0},
                     {"place": "Passed", "transition": "Turn Green", "direction": "out", "slot": 1},
                     {"place": "Waiting", "transition": "Pass on Green", "direction": "in",
                      "kind": "take"},
-                    {"place": "Green", "transition": "Pass on Green", "direction": "in",
+                    {"place": "Light", "transition": "Pass on Green", "direction": "in",
                      "kind": "snapshot"},
                     {"place": "Passed", "transition": "Pass on Green", "direction": "out"},
-                    {"place": "Green", "transition": "Turn Amber", "direction": "in", "kind": "take"},
-                    {"place": "Amber", "transition": "Turn Amber", "direction": "out"},
-                    {"place": "Amber", "transition": "Turn Red", "direction": "in", "kind": "take"},
-                    {"place": "Red", "transition": "Turn Red", "direction": "out"},
+                    {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
+                    {"place": "Light", "transition": "Change", "direction": "out"},
                 ],
             }),
             marking,
@@ -1598,7 +1601,7 @@ mod tests {
             traffic_light_at(
                 4,
                 json!({
-                    "Red": {"count": 1, "tokens": [{"id": "1", "label": "light"}]},
+                    "Light": {"count": 1, "tokens": [{"id": "1", "label": "red"}]},
                     "Waiting": {"count": 2, "matching": 1,
                                 "tokens": [{"id": "2", "label": "Car 1"}]},
                 }),
@@ -1608,7 +1611,7 @@ mod tests {
             serde_json::from_value(json!({
                 "method": "launched",
                 "params": {"transition": "Turn Green",
-                           "consumed": [["Red", "1"], ["Waiting", "2"]],
+                           "consumed": [["Light", "1"], ["Waiting", "2"]],
                            "marking_version": 5, "running": false},
             }))
             .expect("the notification reads")
@@ -1626,7 +1629,7 @@ mod tests {
         let mut at_green = traffic_light_at(
             4,
             json!({
-                "Green": {"count": 1, "tokens": [{"id": "1", "label": "light"}]},
+                "Light": {"count": 1, "tokens": [{"id": "1", "label": "green"}]},
                 "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "Car 3"}]},
             }),
         );
@@ -1643,9 +1646,9 @@ mod tests {
             "the car, its one take, listed; the light only read"
         );
         assert_eq!(
-            at_green.tokens_of(PlaceId::new(1)),
+            at_green.tokens_of(PlaceId::new(0)),
             [TokenId::new(1)],
-            "the light left in Green"
+            "the light left in Light"
         );
     }
 

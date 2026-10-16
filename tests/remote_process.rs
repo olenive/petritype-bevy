@@ -1321,12 +1321,13 @@ fn surveys_the_shop(runner: &Runner) {
 
 /// The drain against the real process (protocol §11, transcript
 /// `08_traffic_light.json`): `Turn Green` drains `Waiting` and `Pass on
-/// Green` reads `Green` through a snapshot, both read as the core's kinds,
-/// and the transcript's script leaves every place as it pins it after every
-/// step: the light turning green with nobody waiting, two cars waiting at
-/// amber and red, the drain taking both, the light first, a car arriving
-/// at green passing through alone with the light left in place, and the
-/// light still cycling at the end.
+/// Green` reads `Light` through a snapshot, both read as the core's kinds,
+/// and the transcript's script leaves every place, the light's colour
+/// among them, and what is fireable as it pins them after every step: the
+/// light turning green with nobody waiting, two cars waiting at amber and
+/// red with `Change` alone fireable, the drain taking both, the light
+/// first, a car arriving at green passing through alone with the light
+/// left in place, id and all, and the light still cycling at the end.
 fn drains_the_traffic_light(runner: &Runner) {
     let mut app = spawn_net(runner, "traffic-light", json!({}));
     if !live_or_skip(&mut app, "traffic-light") {

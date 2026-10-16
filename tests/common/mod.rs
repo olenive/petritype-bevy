@@ -648,33 +648,37 @@ pub fn the_shop_script(
 // ----- the traffic light -------------------------------------------------------------
 
 /// The places of the conformance net `traffic-light` (protocol §11, since
-/// 2026-10-16; petritype-rs `petritype/examples/traffic_light/net.rs`), in
-/// declaration order, which is the order of their ids.
-pub const TRAFFIC_LIGHT_PLACES: [&str; 5] = ["Red", "Green", "Amber", "Waiting", "Passed"];
-pub const RED: PlaceId = PlaceId::new(0);
-pub const GREEN: PlaceId = PlaceId::new(1);
-pub const AMBER: PlaceId = PlaceId::new(2);
-pub const WAITING: PlaceId = PlaceId::new(3);
-pub const PASSED: PlaceId = PlaceId::new(4);
-/// Takes the light from `Red` and drains `Waiting`.
+/// 2026-10-16, the light one place since later that day; petritype-rs
+/// `petritype/examples/traffic_light/net.rs`), in declaration order, which
+/// is the order of their ids.
+pub const TRAFFIC_LIGHT_PLACES: [&str; 3] = ["Light", "Waiting", "Passed"];
+/// The light: one token, whose value is the colour, `"red"`, `"green"` or
+/// `"amber"`.
+pub const LIGHT: PlaceId = PlaceId::new(0);
+pub const WAITING: PlaceId = PlaceId::new(1);
+pub const PASSED: PlaceId = PlaceId::new(2);
+/// Guarded on red: takes the light, drains `Waiting`, and writes green
+/// back to `Light`.
 pub const TURN_GREEN: TransitionId = TransitionId::new(0);
-/// Takes the front car of `Waiting` and reads `Green` (a snapshot).
+/// Guarded on green: takes the front car of `Waiting` and reads `Light` (a
+/// snapshot).
 pub const PASS_ON_GREEN: TransitionId = TransitionId::new(1);
-/// Takes the light from `Green` into `Amber`.
-pub const TURN_AMBER: TransitionId = TransitionId::new(2);
-/// Takes the light from `Amber` into `Red`.
-pub const TURN_RED: TransitionId = TransitionId::new(3);
+/// Guarded on anything but red: takes the light and writes the next colour
+/// back, green to amber, amber to red.
+pub const CHANGE: TransitionId = TransitionId::new(2);
 
 /// Every place of the traffic light, as the view reads it, in declaration
-/// order: `Red`, `Green`, `Amber`, `Waiting` and `Passed`.
-pub fn traffic_light_table(app: &mut App) -> [Vec<String>; 5] {
-    [RED, GREEN, AMBER, WAITING, PASSED].map(|place| values(app, place))
+/// order: `Light`, `Waiting` and `Passed`.
+pub fn traffic_light_table(app: &mut App) -> [Vec<String>; 3] {
+    [LIGHT, WAITING, PASSED].map(|place| values(app, place))
 }
 
 /// The script of transcript `08_traffic_light.json` on the traffic light
 /// (protocol §11), from its seed, through the view, checking every place
-/// after each step; `inject`, `step` and `until` as for
-/// [`the_shop_script`].
+/// and what is fireable after each step and arrival; `inject`, `step` and
+/// `until` as for [`the_shop_script`]. `Light` always holds one token, its
+/// colour: a new one after every `Turn Green` and `Change`, the same one,
+/// id and all, after `Pass on Green`.
 #[track_caller]
 pub fn the_traffic_light_script(
     app: &mut App,
@@ -689,7 +693,7 @@ pub fn the_traffic_light_script(
     // them.
     for (place, transition, kind) in [
         (WAITING, TURN_GREEN, EdgeKind::Drain),
-        (GREEN, PASS_ON_GREEN, EdgeKind::Snapshot),
+        (LIGHT, PASS_ON_GREEN, EdgeKind::Snapshot),
     ] {
         assert_edge_read_and_drawn(
             app,
@@ -702,8 +706,8 @@ pub fn the_traffic_light_script(
         );
     }
 
-    let row = |app: &mut App, after: &str, expected: [&[&str]; 5]| {
-        let expected: [Vec<String>; 5] =
+    let row = |app: &mut App, after: &str, expected: [&[&str]; 3]| {
+        let expected: [Vec<String>; 3] =
             expected.map(|column| column.iter().map(|value| value.to_string()).collect());
         until(app, after, &|app| traffic_light_table(app) == expected);
         assert_eq!(traffic_light_table(app), expected, "after {after}");
@@ -716,81 +720,102 @@ pub fn the_traffic_light_script(
 
     // The seed: the light at red, nobody waiting, and Turn Green fireable
     // all the same, since the drain does not hold it back.
-    row(app, "the seed", [&["light"], &[], &[], &[], &[]]);
+    row(app, "the seed", [&["red"], &[], &[]]);
     fireable(
         app,
         "Turn Green fireable on an empty Waiting",
         &[TURN_GREEN],
     );
-    let light = tokens_in(app, RED);
+    let light = tokens_in(app, LIGHT);
     step(app);
-    row(
-        app,
-        "Turn Green (nobody waiting)",
-        [&[], &["light"], &[], &[], &[]],
-    );
+    row(app, "Turn Green (nobody waiting)", [&["green"], &[], &[]]);
     assert_eq!(
         last_consumed(app),
-        [(RED, light[0])],
+        [(LIGHT, light[0])],
         "the light alone: the drain took nothing"
     );
+    assert_ne!(
+        tokens_in(app, LIGHT),
+        light,
+        "a new token for the new colour"
+    );
+    fireable(
+        app,
+        "Change alone fireable at green, nobody waiting",
+        &[CHANGE],
+    );
+    let light = tokens_in(app, LIGHT);
     step(app);
-    row(app, "Turn Amber", [&[], &[], &["light"], &[], &[]]);
+    row(app, "Change (to amber)", [&["amber"], &[], &[]]);
+    assert_ne!(
+        tokens_in(app, LIGHT),
+        light,
+        "a new token for the new colour"
+    );
+    fireable(app, "Change fireable at amber", &[CHANGE]);
 
-    // Two cars arrive at amber: only Turn Red is fireable, and they wait.
+    // Two cars arrive at amber: only Change is fireable, and they wait,
+    // Pass on Green held by its guard as Turn Green is.
     inject(app, WAITING, "Car 1");
     inject(app, WAITING, "Car 2");
-    fireable(app, "Turn Red alone fireable at amber", &[TURN_RED]);
-    let cars = tokens_in(app, WAITING);
-    step(app);
     row(
         app,
-        "Turn Red",
-        [&["light"], &[], &[], &["Car 1", "Car 2"], &[]],
+        "two cars arriving at amber",
+        [&["amber"], &["Car 1", "Car 2"], &[]],
     );
+    fireable(app, "Change alone fireable at amber", &[CHANGE]);
+    let cars = tokens_in(app, WAITING);
+    step(app);
+    row(app, "Change (to red)", [&["red"], &["Car 1", "Car 2"], &[]]);
     assert_eq!(tokens_in(app, WAITING), cars, "the cars still waiting");
 
     // Green: everyone who waited at red goes, oldest first.
-    fireable(app, "Turn Green fireable at red", &[TURN_GREEN]);
-    let light = tokens_in(app, RED);
+    fireable(app, "Turn Green alone fireable at red", &[TURN_GREEN]);
+    let light = tokens_in(app, LIGHT);
     step(app);
     row(
         app,
         "Turn Green (two waiting)",
-        [&[], &["light"], &[], &[], &["Car 1", "Car 2"]],
+        [&["green"], &[], &["Car 1", "Car 2"]],
     );
-    let mut drained = vec![(RED, light[0])];
+    let mut drained = vec![(LIGHT, light[0])];
     drained.extend(cars.iter().map(|car| (WAITING, *car)));
     assert_eq!(last_consumed(app), drained, "the light, then the cars");
+    fireable(
+        app,
+        "Change alone fireable at green, nobody waiting",
+        &[CHANGE],
+    );
 
     // A car arriving at green goes straight through, reading the light.
     inject(app, WAITING, "Car 3");
     fireable(
         app,
-        "Pass on Green and Turn Amber fireable",
-        &[PASS_ON_GREEN, TURN_AMBER],
+        "Pass on Green and Change fireable at green",
+        &[PASS_ON_GREEN, CHANGE],
     );
-    let light = tokens_in(app, GREEN);
+    let light = tokens_in(app, LIGHT);
     let car = tokens_in(app, WAITING);
     step(app);
     row(
         app,
         "Pass on Green",
-        [&[], &["light"], &[], &[], &["Car 1", "Car 2", "Car 3"]],
+        [&["green"], &[], &["Car 1", "Car 2", "Car 3"]],
     );
     assert_eq!(last_consumed(app), [(WAITING, car[0])], "the car alone");
     assert_eq!(
-        tokens_in(app, GREEN),
+        tokens_in(app, LIGHT),
         light,
-        "the snapshot leaves the light in Green, id and all"
+        "the snapshot leaves the light in Light, id and all"
     );
+    fireable(app, "Change alone fireable after the car", &[CHANGE]);
     step(app);
     row(
         app,
-        "Turn Amber",
-        [&[], &[], &["light"], &[], &["Car 1", "Car 2", "Car 3"]],
+        "Change (to amber, at the end)",
+        [&["amber"], &[], &["Car 1", "Car 2", "Car 3"]],
     );
 
     // The light cycles by itself: the net never quiesces.
-    fireable(app, "Turn Red fireable", &[TURN_RED]);
+    fireable(app, "Change still fireable", &[CHANGE]);
 }

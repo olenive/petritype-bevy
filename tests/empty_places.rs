@@ -57,46 +57,63 @@ fn build_shop() -> Built {
     }
 }
 
-/// The traffic light, as the runners carry it ([`TRAFFIC_LIGHT_PLACES`]).
-/// Every place holds strings, every one serializable; the light starts in
-/// `Red`. `Turn Green` takes the light from `Red` and drains `Waiting`,
-/// writing the light to `Green` and the cars to `Passed`; `Pass on Green`
-/// takes the front car and reads `Green` through a snapshot, writing the
-/// car to `Passed`; `Turn Amber` and `Turn Red` move the light on. Declared
-/// in that order: the first declared wins a tie.
+/// The traffic light, as the runners carry it ([`TRAFFIC_LIGHT_PLACES`]),
+/// as petritype-rs `petritype/examples/traffic_light/net.rs` builds it.
+/// Every place holds strings, every one serializable. The light is one
+/// place, `Light`, holding one token whose value is the colour; it starts
+/// `"red"`. `Turn Green`, guarded on red, takes the light and drains
+/// `Waiting`, writing green back to `Light` and the cars to `Passed`;
+/// `Pass on Green`, guarded on green, takes the front car and reads `Light`
+/// through a snapshot, writing the car to `Passed`; `Change`, guarded on
+/// anything but red, moves the colour on, green to amber and amber to red.
+/// The guards read the front token of `Light`. Declared in that order: the
+/// first declared wins a tie.
 fn build_traffic_light() -> Built {
     let mut b = NetBuilder::new();
     let places = TRAFFIC_LIGHT_PLACES.map(|name| b.place::<String>(name));
     for place in places {
         b.serializable(place);
     }
-    let [red, green, amber, waiting, passed] = places;
-    b.seed(red, ["light".to_owned()]);
+    let [light, waiting, passed] = places;
+    b.seed(light, ["red".to_owned()]);
     b.transition(
         "Turn Green",
-        (TakeEdge(red), DrainEdge(waiting)),
-        (green, passed),
-        |light: String, cars: Vec<String>| (light, cars),
-    );
+        (TakeEdge(light), DrainEdge(waiting)),
+        (light, passed),
+        |light: String, cars: Vec<String>| (next_colour(&light).to_owned(), cars),
+    )
+    .guard(move |net| colour(net, light) == Some("red"));
     b.transition(
         "Pass on Green",
-        (TakeEdge(waiting), SnapshotEdge(green)),
+        (TakeEdge(waiting), SnapshotEdge(light)),
         (passed,),
         |car: String, _light: String| (car,),
-    );
-    b.transition(
-        "Turn Amber",
-        (TakeEdge(green),),
-        (amber,),
-        |light: String| (light,),
-    );
-    b.transition("Turn Red", (TakeEdge(amber),), (red,), |light: String| {
-        (light,)
-    });
+    )
+    .guard(move |net| colour(net, light) == Some("green"));
+    b.transition("Change", (TakeEdge(light),), (light,), |light: String| {
+        (next_colour(&light).to_owned(),)
+    })
+    .guard(move |net| colour(net, light).is_some_and(|colour| colour != "red"));
     Built {
         net: b.build().expect("the traffic light builds"),
         places: places.to_vec(),
     }
+}
+
+/// The colour after `colour`: red to green, green to amber, amber to red.
+fn next_colour(colour: &str) -> &'static str {
+    match colour {
+        "red" => "green",
+        "green" => "amber",
+        _ => "red",
+    }
+}
+
+/// The light's colour as the guards read it: the front token of `light`,
+/// or `None` while the place is empty.
+fn colour(net: &Net, light: PlaceRef<String>) -> Option<&str> {
+    let (token, _) = net.tokens(light.id()).next()?;
+    net.token::<String>(light.id(), token).map(String::as_str)
 }
 
 /// The runner's entry for the shop, which takes no parameters.
