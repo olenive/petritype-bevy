@@ -18,14 +18,14 @@ jobs:
     name: just check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           path: petritype-bevy
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           repository: olenive/petritype-rs
           path: petritype-rs
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           repository: olenive/petritype
           path: petritype
