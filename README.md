@@ -849,6 +849,11 @@ press among it), and against a real server when `PETRITYPE_SERVER_URL`,
 `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set: a step and a reset, and a
 press of the net's first button when it declares one.
 
+The same gate runs on GitHub Actions on every push and pull request: the
+workflow checks out petritype-rs and petritype beside this repository, builds
+the Rust runner, syncs the Python one and runs `just check`. A weekly advisory
+audit and Dependabot cover the dependencies.
+
 ## Not here yet
 
 A control's button mirrored at the node it acts on, a badge on the canvas
