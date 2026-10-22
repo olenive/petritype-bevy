@@ -263,6 +263,12 @@ impl HiddenTokens {
     }
 }
 
+/// A count of tokens, plainly: `3 tokens`, `1 token`.
+pub(crate) fn count_text(count: usize) -> String {
+    let noun = if count == 1 { "token" } else { "tokens" };
+    format!("{count} {noun}")
+}
+
 /// What a place's count says: `3 tokens`, or while a filter is active
 /// `1 / 3 tokens`, matching over all, with `+` after the matching number
 /// when some of the place's tokens are not known to the view.
@@ -270,7 +276,7 @@ pub(crate) fn count_label(hidden: &HiddenTokens, view: &NetView, place: PlaceId)
     let count = view.count(place);
     let noun = if count == 1 { "token" } else { "tokens" };
     if !hidden.is_active() {
-        return format!("{count} {noun}");
+        return count_text(count);
     }
     let plus = if hidden.is_partial(view, place) {
         "+"

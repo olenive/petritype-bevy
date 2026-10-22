@@ -36,7 +36,7 @@ mod net;
 
 use bevy::prelude::*;
 use petritype::{BuildError, Net};
-use petritype_bevy::{Direction, Layout, NetFactory, NetRes, PetritypePlugin};
+use petritype_bevy::{Direction, Layout, LayoutRes, NetFactory, NetRes, PetritypePlugin};
 
 /// The traffic light as the protocol seeds it: red, nobody waiting.
 fn build() -> Result<Net, BuildError> {
@@ -53,7 +53,9 @@ fn main() -> Result<(), BuildError> {
             ..default()
         }))
         .add_plugins(PetritypePlugin)
-        .insert_resource(Layout::default().with_direction(Direction::LeftRight))
+        .insert_resource(LayoutRes(
+            Layout::default().with_direction(Direction::LeftRight),
+        ))
         .insert_resource(NetRes(build()?))
         // The same function again, for Reset.
         .insert_resource(NetFactory::new(build))

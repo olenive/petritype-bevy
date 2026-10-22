@@ -71,11 +71,18 @@ its lamp's colour, and its place filled with it.
 | **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default) and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. |
 | **Up** button, or `Backspace` | One level back up after a descend. The button is there only while descended. Works in a read-only view. |
 | Legend header, **`v Controls (2)`**, or `L` | Fold or unfold the legend: the controls the net declares, in a panel under the bar at the left (right of the filter bar while that is open). There only while the net declares a control; open at first. Works in a read-only view. |
+| `M` | Hide or show the thumbnail panel at the canvas's bottom-right corner ([below](#the-activity-thumbnail)). Shown at first. Works in a read-only view. |
+| The cog in the thumbnail's controls, or `G` | Show or hide the activity settings window, above the thumbnail panel and its controls. Hidden at first. Lit while shown. The controls show only while the pointer is over the panel or them; `G` works whether they show or not. Works in a read-only view. |
+| Click on the thumbnail | Pan the canvas to the node of the cell clicked, at the centre of the canvas, and stop the camera framing the net by itself, as a drag does. A node the view filter leaves out is not panned to. |
+| `H` | Turn the thumbnail's history on or off ([below](#the-activity-thumbnail)): the thumbnail shows the net's record at a moment, or its event log at an entry, outlined in the theme's active colour, and the drawing follows it, framed in the same colour, while the recording and the net go on underneath. Off at first. Works in a read-only view. |
+| `E`, or the mode button in the thumbnail's controls | Flip the history between the record's bins and the event log's entries, one at a time in the order they happened ([below](#the-activity-thumbnail)), with the history on or off; while on, the position goes from a bin to its first entry, and from an entry to its bin. Bins at first. Works in a read-only view. |
+| `,` and `.`, or the steps in the thumbnail's controls | One bin, or one entry, back and on, turning the history on at the newest first if it is off. |
+| The thumbnail's controls, above the panel while the pointer is over it or them | A slider across the top, which a click or a drag moves the history along; then seven buttons: **«** to the oldest kept, **‹** a step back, **play** (a triangle, two bars while playing, lit then) from where it stands, a bin by the replay speed or an entry a step, stopping at the newest, **›** a step forward, **»** to the newest, which is the live thumbnail, the history off, then the mode (an hourglass by time, a ladder by event) and the cog; and a line saying what is shown, or `live`. The slider, play, the steps and the jump to the oldest turn the history on at the newest first. Each symbol is drawn, the bundled font being plain ASCII. Works in a read-only view. |
 | `1` to `9` | Press the legend's rows, in order: a button is pressed, a toggle flipped, a select moved on to its next option, and a slider's or a text control's box typed in ([below](#a-nets-own-controls)). Off while a box is typed in, and in a read-only view. |
 | Inspector's **Descend**, **Window**, **Panel** | Under each net a selected token holds: show that net on the canvas, in a window, or in the side panel. Each chooses it for the panel. |
-| Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
+| Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, or the activity settings window, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
-| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
+| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The thumbnail's controls say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
 | Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
@@ -114,6 +121,139 @@ hidden, and a hidden token cannot be selected.
 `Selection`, `Inspector` and `FiringStats` are plain resources kept by
 `MirrorPlugin`, so they work, and are tested, without a window. A click
 reaches them as a `CanvasClick` message.
+
+## The activity thumbnail
+
+The thumbnail panel at the canvas's bottom-right corner (left of the
+inspector and the side panel while they are open) is the net in small: one
+square cell per place and transition, laid out by rank and order the way the
+drawing is, top down or left to right, with clusters packed apart, and lit
+by what the net is doing. A firing lights its transition, and every token
+taken or added lights its place; a light fades fast (the *pulse*, a
+half-life of 300 ms) and leaves a trace that fades slowly (the *ember*, 20
+s), so a net that fires now and then still shows where. A transition in
+flight holds full brightness until it distributes, and one that failed takes
+the theme's failed colour for a moment. A place holding tokens is lit by its
+count too: half bright for one, three quarters for two. The thumbnail is
+always of the whole net, whatever the view filter narrows the drawing to,
+and of the net the canvas shows: an inner net's own once you descend into
+it. The cells are the largest whole number of pixels, from 1 to 16, that
+fits the grid in a box of 160 by 100 (`ThumbnailPanel::fit`, `CellSize::Fit`
+by default, or `CellSize::Fixed` for a set size); a net too large for the
+box at a pixel a cell still shows whole, and the panel grows. The panel is
+the thumbnail and its padding, at least 40 by 40 pixels, the thumbnail
+centred when it is smaller. `M` hides it.
+
+Everything that acts on the thumbnail is in one control panel, 176 by 63
+pixels, which appears above the thumbnail panel while the pointer is over
+the panel or the controls, covering no cell and taking no room: centred on
+the panel, overhanging it both ways when it is wider, and kept 2 pixels
+inside the canvas's right edge where that would cross it. A slider across
+its top moves the history; under it the buttons **«** (the oldest kept),
+**‹** (a step back), **play**, **›** (a step forward), **»** (the newest:
+the live thumbnail), the mode (an hourglass by time, a ladder by event) and
+the cog; and under them a line saying what is shown, `live` while the
+history is off. The slider, play, the steps and the jump to the oldest
+turn the history on at the newest first, and the jump to the newest turns
+it off, so `H` is a shortcut, and the way out is on screen.
+
+Every net shown is recorded as it runs, by default: what its model did, in
+bins of 100 ms, in a ring of the last ten minutes, with the range of events
+behind each bin (a running count of the events the model took; over the
+wire too, for now). Beside the record an event log keeps the events
+themselves, in order, the last 100 000 of them, each at the position its
+bin names, with the counts a resync corrected. `H` turns the history on:
+the thumbnail shows the record at the newest bin, outlined in the theme's
+active colour while it does, and the controls' slider scrubs it (click or
+drag along it), the line saying what is shown, `bin 1234, 0:12.3`: the bin
+and the moment it ends, as `m:ss.t` from the start of the recording. `,`
+and `.` step a bin back and on; play moves on by the replay speed, bins per
+bin width, and stops at the newest. `E` or the mode button flips the
+history to the event log, to read the order in
+which things happened rather than how long they took: the track spans the
+entries kept, the thumbnail shows the log folded to an entry, each entry
+shown for the event step (300 ms) whatever the real gaps between them, so
+the entry shown is at full brightness and those before it have faded by
+whole steps, and the line reads `event 5678, 0:12.3`, the entry and when
+it came from the start of the log. `,` and `.` then step an entry, and play
+moves on an entry a step; the replay speed does not apply. `E` again goes
+back to the bins. The position goes from a bin to the first entry of its
+range and from an entry to the bin that holds it, or to the newest when
+there is none; flipped with the history off, the mode holds until it is on,
+at the newest. The recording goes on underneath, so the range grows and
+the rings drop behind it; the position holds still, and moves to the oldest
+kept when that drops past it. `H` again, or the jump to the newest, gives
+the live thumbnail back.
+
+The drawing follows the history while it is on, as the thumbnail does, so
+that you review what happened on the drawing itself, with its names and
+arcs, in the order it happened. Each place holds a plain disc per token the
+history counts there, at the slots its tokens take at rest, and its count
+reads that count, `3 tokens`. The places and transitions take the decay
+colours from the history's levels: a transition that fired flashes and
+fades, one in flight takes the running colour and one whose failure is
+fresh the failed colour, and none draws as fireable, which the history does
+not know; the live highlights, the step's chosen transition and the failure
+flashes do not draw. The log keeps ids and counts, never values, so a disc
+has no label, no badge and no tooltip. A frame in the theme's active colour
+runs along the canvas's edge meanwhile, left of the inspector and the side
+panel while they are open, and a caption centred under the
+bar says where the history is, `bin 1234, 0:12.3` or `event 5678,
+0:12.3`, and by event what that entry did: `fired dispatch: inbox -2,
+queue +1`, `launched dispatch: inbox -1`, `count inbox = 3` and the like.
+The live tokens are hidden with the net running on underneath: the run
+controls, the speed, the filter and the record work on it, and the
+inspector shows it, its first row reading `live` in the frame's colour, as
+the one place on screen with token values. A place's tooltip gives the
+history's count and a transition's its name alone, and a click selects and
+fires nothing, as ever. The inner views in panes stay live, drawn at half
+opacity while the canvas shows the history so that the two times on screen
+are told apart. Turning the history off shows the live tokens where they
+are and gives the live colours back; *Drawing follows history* in the
+settings window, off, keeps the drawing live while the thumbnail shows the
+history.
+
+The cog in the controls (or `G`, at any time) opens the activity settings
+window above them. Its height is capped to the room between the bar and
+the controls, less a margin each side, so that it covers neither, and its
+rows scroll under the wheel when they do not fit, as the inspector's do. A
+row per setting: sliders for
+each layer's jump and half-life, on the wall clock in seconds or on the
+firings clock in firings of the net, the distribute hit, the count curve's
+half-count and cap, the flow gain and the staleness dim's half-life and
+floor; and buttons, lit while on, for *Glow adds up* (the pulse and the
+ember added rather than the larger taken), *Decay in the drawing*, the hue
+(by kind, or by flow: a place filling turns warm and one draining cold),
+each layer's clock, the count curve (halving, or log to a cap) and the
+staleness dim, which fades a net stalled under the firings clock toward a
+floor. Under them, the record's rows: **Record**, lit while recording and
+logging; the record's bin (10 ms to 10 s) and length (10 s to an hour),
+either of which starts the record anew when changed, and the events the
+log keeps (1 000 to 1 000 000; an entry takes some 150 bytes, so the
+default 100 000 take some 15 MB a net and a million some 150 MB), which
+starts the log anew, as a note under them says; the replay speed (0.1 to
+100); the event step (50 ms to 5 s), how long the history shows each entry
+of the log; **Drawing follows history**, lit while the drawing follows the
+history as the thumbnail does (on by default); and **Save record**, which
+writes the canvas's record as JSON
+under `records/` (made if need be), named `<net>-<YYYYMMDD-HHMMSS>.record.json`
+by the start in UTC, and its event log beside it under the same stem,
+`.events.json`, and shows the record's path beside it for a few seconds. A
+net
+in another process is named as it was loaded, one in process `net`. Saving
+needs the `serde` feature; without it the note says so. They hold for the
+session; `Activities` and `RecordSettings` hold them for an app that sets
+its own, the directory included.
+
+Under **Activate**, with *Decay in the drawing* on (the default), the
+drawing's places and transitions take their colour from the same levels: a
+place brightens as its tokens come and go and, under the flow hue, tints by
+its flow; a transition brightens when it fires and fades after. In flight it
+keeps the running colour, failed the failed colour, switched off the
+switched-off colour, and a place filled by its token keeps its token's
+colour. Step and Repeat Step draw as they always did, the highlights lasting
+until the token moves end. With the setting off, Activate draws as it
+always did.
 
 ## The two modes
 
@@ -377,9 +517,10 @@ PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --se
 
 `NET_ID` is the net's id on the server. The personal access token is read
 from `PETRITYPE_TOKEN`, never from the command line, which a shell keeps in
-its history. Scope `read` is enough to watch; Step, Repeat Step, Activate
-and Reset need `operate`, and with a `read` token they are refused and the
-mode goes back to idle. What differs from a spawned process: the net must
+its history. Scope `read` is enough to watch; Step, Repeat Step, Activate,
+Reset and the legend's controls need `operate`. With a `read` token they
+are refused: the mode goes back to idle, and a refused press is said on the
+status line. What differs from a spawned process: the net must
 already be loaded on the server's page (there is no `describe` or `load`,
 so there is no command and no `--param`), Reset rebuilds it on the server
 for everyone watching it, and the process's stderr reaches the log as the
@@ -389,7 +530,11 @@ server relays it. In code:
 .insert_resource(RemoteNet::connect_http(server, net_id, &token))
 ```
 
-`HttpTransport` is the transport underneath. A dropped event stream is
+`HttpTransport` is the transport underneath. Each request goes to the
+server's route for its method: the reads, `step`, `start`, `stop`, `reset`,
+`inject`, `enable`, `disable`, `query`, `distinct`, the filter, and `press`,
+a legend's control, which needs a worker whose net answers it (a Python net
+from petritype 0.3.0). A dropped event stream is
 reopened, and the state fetched again since what was missed is unknown; a
 refused token, a net that is not on a worker, or a refused event stream
 closes the connection and the status line says why. A place holding more
@@ -418,9 +563,14 @@ routes and the rules.
 Places and transitions are ranked top to bottom by their longest path from a
 source; edges that close a cycle are set aside as back-edges and drawn as a
 curve bowing to the right. Within a rank, nodes are ordered to reduce
-crossings. To change it, insert a `Layout` before the app runs: set
-`direction`, `rank_sep` or `node_sep` on a `Layout::default()`, or use
-`Layout::default().with_direction(Direction::LeftRight)`.
+crossings. To change it, insert a `LayoutRes` holding a `Layout` before the
+app runs: set `direction`, `rank_sep` or `node_sep` on a `Layout::default()`,
+or use `Layout::default().with_direction(Direction::LeftRight)`.
+
+The layout is petritype-rs's `petritype-layout` crate, which depends on the
+core alone so that a renderer that is not Bevy can use it too. It gives
+positions as its own `Point` and frames as `Bounds`, and `ToBevy` turns them
+into Bevy's `Vec2` and `Rect`: `layout.position_of_place(id)?.to_bevy()`.
 
 ### Edges
 
@@ -484,7 +634,9 @@ its length) fits between it and its neighbour, which the default does not.
 `ClusterView` entity. It is off by default:
 
 ```rust
-.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
+.insert_resource(LayoutRes(
+    Layout::default().with_clustering(Clustering::NamePrefix('/')),
+))
 ```
 
 ### Ghosts
@@ -612,9 +764,9 @@ firings, and the zebra never leaves the grass.
 
 ## The plugins
 
-`PetritypePlugin` is `MirrorPlugin` + `RenderPlugin`.
+`PetritypePlugin` is `MirrorPlugin` + `ThumbnailPlugin` + `RenderPlugin`.
 
-- **`MirrorPlugin`** needs no window. It owns `NetRes`, the `Layout`, the
+- **`MirrorPlugin`** needs no window. It owns `NetRes`, the `Layout` in `LayoutRes`, the
   run modes (`RunMode`, `Pace`, `Executor`, `Stepper`), the `ViewIndex`, and
   the systems that keep `PlaceView`, `TransitionView`, `TokenView` and
   `EdgeView` equal to the net and move tokens with `Tween`s. They are named by
@@ -623,8 +775,25 @@ firings, and the zebra never leaves the grass.
   read the net through `NetReader`, a `NetView` of whichever source is
   present: `NetRes` for a net in process, `RemoteNet` for one in another
   process.
+- **`ThumbnailPlugin`** needs no window either. It keeps `Activities`: the
+  activity model of petritype-activity for the net the canvas shows and for
+  each inner view open beside it, fed the events the mirror drains (the
+  remote mirror's translated from the wire), its counts read from the
+  mirror's state, and ticked every frame, and a whole-net layout and grid
+  for each. Each is recorded by `RecordSettings`, a `Recorder` and an
+  `EventLog` of petritype-activity beside the model; `SaveRecord` saves the
+  canvas's record and its log (the outcome in `LastSave`), and `History`
+  plays either back, by bin or by entry (`HistoryMode`). With an
+  `Assets<Image>` it also paints the canvas's thumbnail into a texture,
+  `ThumbnailImage`, a pixel per cell: the history's moment while it is on.
+  While the history is on and `RecordSettings::drawing`, it hides the
+  canvas's live tokens, their entities kept, and keeps a `HistoryDisc` in
+  each place for every token the history counts there. Its systems are the
+  `ThumbnailSystems` set, after the mirror's.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
-  (as gizmos), the control bar, the legend, the tooltip and the inspector panel, and
+  (as gizmos), the control bar, the legend, the thumbnail panel and the
+  activity settings window, the history's frame, the tooltip and the
+  inspector panel, and
   reads the mouse and the keyboard. The edges are drawn under the nodes, by
   an `EdgeCamera` it adds as a child of each `Camera2d` (filter it out of
   your own camera queries with `Without<EdgeCamera>`); node fills and labels
@@ -643,11 +812,22 @@ the camera (with a window and a camera spawned by hand), and
 panel, the windows' registry, the peek, the outer firings seen from inside,
 two levels down, a token's other nets, and a net in process's views and its
 steps inside), `tests/keys.rs` for keys, the token filter and the
-projection, and `tests/empty_places.rs` for the drain and survey edges,
+projection, `tests/thumbnail.rs` for the activity of the net shown, in
+process and over the scripted transport, its texture, its record, its
+event log and the save, `tests/drawing_history.rs` for the drawing
+following the history (the discs, the live tokens hidden and shown again,
+a live step underneath, a click, the setting off; the colours, the counts,
+the frame and the panes' veils are tested in the crate, beside the systems
+that draw them),
+`tests/empty_places.rs` for the drain and survey edges,
 through the shop's script (the survey) and the traffic light's (the
 drain), and on a light with `Go` guarded on green alone, whose drain fires
 on an empty `Waiting`. The legend's tests are in the crate (`src/legend.rs`),
-on a scripted remote net and on a net in process. A pane's entities (the
+on a scripted remote net and on a net in process, with the test that lays
+out the bar, the legend, the thumbnail panel, its controls and the settings
+window with Bevy UI's own layout and checks that none covers another, the
+settings window capped and scrolled on a 720 pixel window, the controls'
+rows, when they show, what each button does, and the history's keys. A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
@@ -664,9 +844,10 @@ and its controls pressed). A test whose runner is
 not there says what to set and passes, as do the token filter's and the
 projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the survey's and the drain's, on `shop` and `traffic-light`, under a runner from before the traffic light took the shop's drain (2026-10-16). `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane
-on a local socket (inner views and the projection through the relay
-among it), and against a real server when `PETRITYPE_SERVER_URL`,
-`PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.
+on a local socket (inner views, the projection through the relay and a
+press among it), and against a real server when `PETRITYPE_SERVER_URL`,
+`PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set: a step and a reset, and a
+press of the net's first button when it declares one.
 
 ## Not here yet
 

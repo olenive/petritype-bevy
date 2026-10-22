@@ -23,15 +23,16 @@ use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use petritype_layout::{Direction, Layout};
 
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
+use crate::convert::ToBevy;
 use crate::filter::FilterBar;
 use crate::filter_bar::FILTER_BAR_WIDTH;
 use crate::inner_nets::InnerNets;
 use crate::inner_views::SidePanel;
-use crate::layout::{Direction, Layout};
 use crate::legend::LegendDraft;
-use crate::mirror::MirrorSystems;
+use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane_render::SIDE_PANEL_WIDTH;
 use crate::remote::InnerViewId;
 use crate::render::ViewCameraFilter;
@@ -363,6 +364,25 @@ pub fn fit_room(window: Vec2, inspector_open: bool) -> Rect {
     Rect::from_corners(min, max)
 }
 
+/// The app's `margin` with the open filter bar off the left and the unfolded
+/// side panel off the right: what the drawing's room is shrunk by, on top
+/// of [`fit_room`].
+pub(crate) fn canvas_margin(
+    margin: FitMargin,
+    filter_bar_open: bool,
+    side_open: bool,
+) -> FitMargin {
+    let mut margin = margin;
+    if filter_bar_open {
+        margin.left = margin.left.max(0.0) + FILTER_BAR_WIDTH;
+    }
+    // The side panel is to the right of the canvas, left of the inspector.
+    if side_open {
+        margin.right = margin.right.max(0.0) + SIDE_PANEL_WIDTH;
+    }
+    margin
+}
+
 /// The camera position and scale that show `bounds` (world coordinates)
 /// as large as possible, centred in `room` (window coordinates, from
 /// [`fit_room`]) of a window of size `window`.
@@ -553,11 +573,12 @@ pub(crate) fn framed_bounds(layout: &Layout) -> Option<Rect> {
     let frames = layout
         .cluster_names()
         .filter_map(|name| layout.cluster_bounds(name))
+        .map(ToBevy::to_bevy)
         .reduce(|a, b| a.union(b));
     if let Some(frames) = frames {
         return Some(frames.inflate(FRAME_MARGIN));
     }
-    let mut bounds = layout.bounds()?;
+    let mut bounds = layout.bounds()?.to_bevy();
     let curves = layout.back_edges().next().is_some();
     match layout.direction {
         Direction::TopDown => {
@@ -633,7 +654,7 @@ fn refit_on_address(
 /// does, and the unfolded side panel off the right.
 #[allow(clippy::too_many_arguments)]
 fn fit_camera(
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     inspector: Res<Inspector>,
     bar: Option<Res<FilterBar>>,
     panel: Option<Res<SidePanel>>,
@@ -650,14 +671,11 @@ fn fit_camera(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    let mut margin = *margin;
-    if bar.is_some_and(|bar| bar.open) {
-        margin.left = margin.left.max(0.0) + FILTER_BAR_WIDTH;
-    }
-    // The side panel is to the right of the canvas, left of the inspector.
-    if panel.is_some_and(|panel| panel.open) {
-        margin.right = margin.right.max(0.0) + SIDE_PANEL_WIDTH;
-    }
+    let margin = canvas_margin(
+        *margin,
+        bar.is_some_and(|bar| bar.open),
+        panel.is_some_and(|panel| panel.open),
+    );
     let key = (bounds, size, inspector.open, margin);
     if *framed == Some(key) && !view.refit {
         return;

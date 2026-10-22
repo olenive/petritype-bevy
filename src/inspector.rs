@@ -6,7 +6,9 @@
 //! them, with Descend, Window and Panel buttons of its own, and what a peek
 //! into the one the side panel shows found (DESIGN §3.5, §6). Under a
 //! projection a place's count says how many of its tokens match, `N of M`
-//! (§3.6).
+//! (§3.6). It shows the live net while the canvas's drawing follows the
+//! history too, the one place on screen with token values, and its first
+//! row says `live` then, in the history frame's colour.
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
@@ -24,17 +26,18 @@ use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, TokenId, TransitionId};
 
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
+use crate::convert::ToBevy;
 use crate::filter::{TokenFilter, filter_text};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked};
 use crate::inner_views::{InnerWindows, SidePanel};
-use crate::layout::Layout;
-use crate::mirror::MirrorSystems;
+use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{Pane, fired_text};
 use crate::reader::{Epoch, NetReader, NetView};
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
+use crate::thumbnail::{DrawingSource, ThumbnailSystems};
 use crate::view::{
     FilteredOut, GhostView, TokenOverflow, TransitionState, TransitionView, ViewIndex,
 };
@@ -47,7 +50,8 @@ const ROW_LABEL_CHARS: usize = 120;
 const TYPE_CHARS: usize = 200;
 /// The longest label, or JSON rendering, shown for a selected token.
 const BLOCK_CHARS: usize = 2000;
-/// How far one line of the wheel scrolls the panel, in logical pixels.
+/// How far one line of the wheel scrolls the panel, the settings window or
+/// the filter bar, in logical pixels.
 const SCROLL_LINE: f32 = 24.0;
 
 /// The panel, its scrolling, and the selection ring.
@@ -63,7 +67,9 @@ impl Plugin for InspectorPlugin {
                     .after(MirrorSystems::Build)
                     .before(MirrorSystems::Step),
                 (
-                    (show_panel, refresh_panel, scroll_panel).chain(),
+                    (show_panel, refresh_panel, scroll_panel)
+                        .chain()
+                        .after(ThumbnailSystems),
                     style_net_buttons.after(refresh_panel),
                     draw_selection,
                 )
@@ -111,6 +117,9 @@ impl NetButton {
 /// How a row is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKind {
+    /// `live`, over the rest while the canvas's drawing follows the
+    /// history: what the panel shows is the live net.
+    Live,
     /// What the panel is about.
     Title,
     /// A section heading.
@@ -129,7 +138,7 @@ impl RowKind {
         match self {
             RowKind::Title => 17.0,
             RowKind::Heading => 14.0,
-            RowKind::Body | RowKind::Net(..) => 13.0,
+            RowKind::Live | RowKind::Body | RowKind::Net(..) => 13.0,
             RowKind::Block => 12.0,
         }
     }
@@ -138,8 +147,17 @@ impl RowKind {
         match self {
             RowKind::Title => UiRect::bottom(Val::Px(4.0)),
             RowKind::Heading => UiRect::top(Val::Px(8.0)),
-            RowKind::Body | RowKind::Net(..) => UiRect::DEFAULT,
+            RowKind::Live | RowKind::Body | RowKind::Net(..) => UiRect::DEFAULT,
             RowKind::Block => UiRect::left(Val::Px(8.0)),
+        }
+    }
+
+    /// The role its text is painted in: the history frame's colour for
+    /// `live`, the text's for the rest.
+    fn paint(self) -> Paint {
+        match self {
+            RowKind::Live => Paint::Active,
+            _ => Paint::Text,
         }
     }
 
@@ -189,6 +207,9 @@ struct PanelKey {
     chosen: usize,
     /// For a net in process, which answers peeks on the spot: its state.
     local: Option<u64>,
+    /// Whether the canvas's drawing follows the history, which puts `live`
+    /// over the rows.
+    follows: bool,
 }
 
 /// The panel's root: a scrolling column on the right, below the bar,
@@ -247,14 +268,14 @@ fn refresh_panel(
     selection: Res<Selection>,
     inspector: Res<Inspector>,
     stats: Res<FiringStats>,
-    (mode, executor, theme): (Res<RunMode>, Res<Executor>, Res<Theme>),
+    (mode, executor, theme, source): (Res<RunMode>, Res<Executor>, Res<Theme>, DrawingSource),
     index: Res<ViewIndex>,
     token_filter: Res<TokenFilter>,
     (side_panel, inner_nets, panes): (Res<SidePanel>, InnerNets, Query<&Pane>),
     views: Query<&TransitionView>,
     roots: Query<Entity, With<InspectorRoot>>,
     mut rows: Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
-    mut texts: Query<(&mut Text, &mut TextFont), With<PanelText>>,
+    mut texts: Query<(&mut Text, &mut TextFont, &mut TextColor, &mut Paint), With<PanelText>>,
     buttons: Query<&NetButtons>,
     mut shown: Local<Option<PanelKey>>,
 ) {
@@ -310,6 +331,7 @@ fn refresh_panel(
         local: inner_views
             .filter(|views| views.is_local())
             .map(|_| net.version()),
+        follows: source.follows_history(),
     };
     if *shown == Some(key) && !stats.is_changed() && !token_filter.is_changed() {
         return;
@@ -319,7 +341,7 @@ fn refresh_panel(
     // The canvas's firing statistics and token filter are not the inner
     // net's.
     let none = TokenFilter::default();
-    let content = panel_rows(
+    let mut content = panel_rows(
         &net,
         selection,
         &stats,
@@ -335,6 +357,9 @@ fn refresh_panel(
         inner_views,
         chosen,
     );
+    if key.follows {
+        content.insert(0, Row::new(RowKind::Live, "live"));
+    }
     let palette = theme.palette();
     let mut used = vec![false; content.len()];
     for (entity, row, mut node, children) in &mut rows {
@@ -346,13 +371,17 @@ fn refresh_panel(
         };
         used[row.0] = true;
         for child in children {
-            if let Ok((mut text, mut font)) = texts.get_mut(*child) {
+            if let Ok((mut text, mut font, mut colour, mut paint)) = texts.get_mut(*child) {
                 if text.0 != wanted.text {
                     text.0.clone_from(&wanted.text);
                 }
                 let size = bevy::text::FontSize::Px(wanted.kind.font_size());
                 if font.font_size != size {
                     font.font_size = size;
+                }
+                if *paint != wanted.kind.paint() {
+                    *paint = wanted.kind.paint();
+                    colour.0 = palette.of(*paint);
                 }
             }
         }
@@ -402,8 +431,8 @@ fn refresh_panel(
             // Wrap at words, and inside a word too long for the panel (a
             // type path, a JSON string), rather than overflow.
             TextLayout::new(Justify::Left, LineBreak::WordOrCharacter),
-            TextColor(palette.text),
-            Paint::Text,
+            TextColor(palette.of(wanted.kind.paint())),
+            wanted.kind.paint(),
             Node {
                 width: Val::Percent(100.0),
                 ..default()
@@ -536,6 +565,21 @@ fn scroll_panel(
     pointer: Res<UiPointer>,
     mut panel: Query<(&mut ScrollPosition, &ComputedNode), With<InspectorRoot>>,
 ) {
+    scroll_with_wheel(&mut wheel, panel.iter_mut().filter(|_| pointer.over_panel));
+}
+
+/// Scrolls each of `nodes`, nodes that scroll their content, by the wheel's
+/// messages this frame: a line of the wheel is [`SCROLL_LINE`] logical
+/// pixels, positive up, and a node scrolls from the top of its content to
+/// as far as the content goes past its visible height. Reads every message,
+/// so that none waits for the next frame, and goes through `nodes` only
+/// when the wheel moved, so that a caller can filter them by where the
+/// pointer is. The inspector, the settings window and the filter bar all
+/// scroll with it.
+pub(crate) fn scroll_with_wheel<'a>(
+    wheel: &mut MessageReader<MouseWheel>,
+    nodes: impl IntoIterator<Item = (Mut<'a, ScrollPosition>, &'a ComputedNode)>,
+) {
     let delta: f32 = wheel
         .read()
         .map(|e| match e.unit {
@@ -543,10 +587,10 @@ fn scroll_panel(
             MouseScrollUnit::Pixel => e.y,
         })
         .sum();
-    if delta == 0.0 || !pointer.over_panel {
+    if delta == 0.0 {
         return;
     }
-    for (mut scroll, computed) in &mut panel {
+    for (mut scroll, computed) in nodes {
         let visible = computed.size().y * computed.inverse_scale_factor();
         let content = computed.content_size().y * computed.inverse_scale_factor();
         let max = (content - visible).max(0.0);
@@ -560,7 +604,7 @@ fn draw_selection(
     mut gizmos: Gizmos,
     selection: Res<Selection>,
     index: Res<ViewIndex>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     nodes: Query<(&GlobalTransform, Has<TokenOverflow>, Has<FilteredOut>)>,
     ghosts: Query<(&GhostView, &GlobalTransform)>,
@@ -606,7 +650,7 @@ fn draw_selection(
             Selection::Transition(_) => {
                 gizmos.rect_2d(
                     centre,
-                    layout.transition_size + Vec2::splat(10.0 + 2.0 * k),
+                    layout.transition_size.to_bevy() + Vec2::splat(10.0 + 2.0 * k),
                     colour,
                 );
             }

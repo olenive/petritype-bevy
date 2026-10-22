@@ -37,6 +37,15 @@
 //! faster, and a box to type the time in, that set how long a token's move
 //! takes, which the `-` and `+` keys set too. While the box is typed in,
 //! the keys are its own: the bar's are off.
+//!
+//! `M` hides and shows the thumbnail panel at the canvas's bottom-right
+//! corner, and `G` and the cog in the thumbnail's controls, shown above the
+//! panel while the pointer is over it, the activity settings window above
+//! them (`thumbnail_panel.rs`, `activity_window.rs`). The controls' buttons
+//! are this bar's buttons too: their presses and their keys go through
+//! [`BarActions::press`], and their tooltips say what they do with the key
+//! in brackets, `back one (,)`.
+//!
 //! A button that answers to a key names
 //! it in its tooltip once the pointer has rested on it for
 //! [`KEY_TIP_DELAY`], with, for a dim Reset, why it is dim on the lines
@@ -51,16 +60,18 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
+use crate::activity_window::ActivityWindow;
 use crate::camera::{UiPointer, ViewCamera};
 use crate::filter::{
-    FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, filter_text, project_blocker,
+    FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, count_text, filter_text,
+    project_blocker,
 };
 use crate::filter_bar::FilterButton;
+use crate::history_view::HiddenForHistory;
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
 use crate::inner_views::{Hovered, InnerWindows, SidePanel};
-use crate::layout::Layout;
 use crate::legend::{Legend, LegendDraft};
-use crate::mirror::MirrorSystems;
+use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterNotes, fired_text};
 use crate::pane_render::IsInnerWindow;
 use crate::reader::{InnerNet, NetReader, NetView};
@@ -71,6 +82,10 @@ use crate::run::{Pace, RunMode, Stepper, ViewMode};
 use crate::selection::{Inspector, Selection, pick};
 use crate::speed::{self, SpeedDraft, SpeedPanel};
 use crate::theme::{Paint, Palette, Theme};
+use crate::thumbnail::{
+    Activities, DrawingSource, History, HistoryMode, RecordSettings, ThumbnailSystems,
+};
+use crate::thumbnail_panel::{self, ThumbnailPanel};
 use crate::view::{
     FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionState,
     TransitionView, ViewIndex,
@@ -78,8 +93,9 @@ use crate::view::{
 
 /// The height of the control bar, in logical pixels.
 pub const BAR_HEIGHT: f32 = 40.0;
-/// The longest token label the tooltip shows before it is cut.
-const TOOLTIP_CHARS: usize = 120;
+/// The longest token label the tooltip shows before it is cut, and the
+/// longest line the history frame's caption shows.
+pub(crate) const TOOLTIP_CHARS: usize = 120;
 /// How much of a button's colour a button that would do nothing keeps.
 const DIM: f32 = 0.35;
 /// How long the pointer rests on a button before its tooltip names the key
@@ -137,6 +153,42 @@ pub(crate) enum ControlButton {
     /// the legend ([`Legend::open`]). Not in the bar: at the top of the
     /// legend, which is there only while the net declares a control.
     Legend,
+    /// `M`: hides and shows the thumbnail panel ([`ThumbnailPanel::open`]).
+    /// A key only, with no button.
+    Thumbnail,
+    /// The cog in the thumbnail's controls, or `G`: shows and hides the
+    /// activity settings window ([`ActivityWindow::open`]). Not in the bar:
+    /// the last of the controls above the thumbnail panel, shown while the
+    /// pointer is over the panel. `G` works whether it shows or not.
+    ActivityWindow,
+    /// `H`: turns the thumbnail's history on and off
+    /// ([`History::toggle`]). A key only, with no button.
+    History,
+    /// The mode button in the thumbnail's controls, an hourglass by time and
+    /// a ladder by event, or `E`: flips the history between the record's
+    /// bins and the event log's entries, on or off
+    /// ([`History::toggle_mode`]).
+    HistoryMode,
+    /// The play button in the thumbnail's controls: plays and pauses the
+    /// history ([`History::toggle_play`]), turning it on at the newest
+    /// first if it is off.
+    Play,
+    /// The step back in the thumbnail's controls, or `,`: the history one
+    /// bin or entry back ([`History::step_back`]), turning it on at the
+    /// newest first if it is off.
+    HistoryBack,
+    /// The step forward in the thumbnail's controls, or `.`: the history one
+    /// bin or entry on ([`History::step_forward`]), turning it on at the
+    /// newest first if it is off.
+    HistoryForward,
+    /// The jump to the oldest in the thumbnail's controls: the history at
+    /// the oldest bin or entry kept ([`History::jump_oldest`]), turning it
+    /// on first if it is off. It has no key.
+    HistoryOldest,
+    /// The jump to the newest in the thumbnail's controls: the live
+    /// thumbnail, the history off ([`History::jump_newest`]). It has no
+    /// key.
+    HistoryNewest,
 }
 
 /// The keys the bar's buttons answer to, by button, with the name each
@@ -145,7 +197,7 @@ pub(crate) enum ControlButton {
 /// the pane under the pointer with it too), so that a tooltip cannot name
 /// a key that does not do what its button does. `Escape`, which clears the
 /// selection, has no button.
-pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 13] = [
+pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 19] = [
     (
         ControlButton::Descend,
         &[KeyCode::Enter, KeyCode::NumpadEnter],
@@ -161,6 +213,12 @@ pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 13] = [
     (ControlButton::Filter, &[KeyCode::KeyK], "K"),
     (ControlButton::Panel, &[KeyCode::KeyP], "P"),
     (ControlButton::Legend, &[KeyCode::KeyL], "L"),
+    (ControlButton::Thumbnail, &[KeyCode::KeyM], "M"),
+    (ControlButton::ActivityWindow, &[KeyCode::KeyG], "G"),
+    (ControlButton::History, &[KeyCode::KeyH], "H"),
+    (ControlButton::HistoryMode, &[KeyCode::KeyE], "E"),
+    (ControlButton::HistoryBack, &[KeyCode::Comma], ","),
+    (ControlButton::HistoryForward, &[KeyCode::Period], "."),
     (
         ControlButton::Slower,
         &[KeyCode::Minus, KeyCode::NumpadSubtract],
@@ -252,12 +310,17 @@ pub(crate) fn build(app: &mut App) {
             (
                 style_buttons,
                 update_status,
-                (hover, project_tip, key_tip).chain(),
+                // After the history moves, so that a place's tooltip reads
+                // the frame's fold while the drawing follows it.
+                (hover, project_tip, key_tip)
+                    .chain()
+                    .after(ThumbnailSystems),
             )
                 .after(MirrorSystems::Refresh),
         ),
     );
     speed::build(app);
+    thumbnail_panel::build(app);
 }
 
 /// Spawns the bar along the top of the window, and the hidden tooltip.
@@ -628,6 +691,11 @@ pub(crate) struct BarActions<'w> {
     speed: ResMut<'w, SpeedPanel>,
     draft: ResMut<'w, SpeedDraft>,
     legend: ResMut<'w, Legend>,
+    thumbnail: ResMut<'w, ThumbnailPanel>,
+    activity_window: ResMut<'w, ActivityWindow>,
+    history: ResMut<'w, History>,
+    activities: Option<Res<'w, Activities>>,
+    record: Option<Res<'w, RecordSettings>>,
 }
 
 impl BarActions<'_> {
@@ -683,6 +751,45 @@ impl BarActions<'_> {
             }
             ControlButton::Millis => self.draft.begin(self.pace.step_tween),
             ControlButton::Legend => self.legend.open = !self.legend.open,
+            ControlButton::Thumbnail => self.thumbnail.open = !self.thumbnail.open,
+            ControlButton::ActivityWindow => {
+                self.activity_window.open = !self.activity_window.open;
+            }
+            ControlButton::History => self.history.toggle(),
+            ControlButton::HistoryMode => self.history.toggle_mode(),
+            ControlButton::Play => {
+                self.history_on();
+                self.history.toggle_play();
+            }
+            ControlButton::HistoryBack => {
+                self.history_on();
+                self.history.step_back();
+            }
+            ControlButton::HistoryForward => {
+                self.history_on();
+                self.history.step_forward();
+            }
+            ControlButton::HistoryOldest => {
+                self.history_on();
+                self.history.jump_oldest();
+            }
+            ControlButton::HistoryNewest => self.history.jump_newest(),
+        }
+    }
+
+    /// Turns the history on at the newest if it is off, as play, a step and
+    /// the jump to the oldest do before they act: its players made at once
+    /// when the app keeps [`Activities`], so that the press acts on the
+    /// range kept in the same frame.
+    fn history_on(&mut self) {
+        if self.history.is_on() {
+            return;
+        }
+        match (self.activities.as_deref(), self.record.as_deref()) {
+            (Some(activities), Some(record)) => {
+                self.history.turn_on_at_newest(activities, record);
+            }
+            _ => self.history.toggle(),
         }
     }
 }
@@ -703,7 +810,10 @@ fn press_buttons(
 /// the selection: `Space` toggles Repeat Step, `Right` takes one animated
 /// step while idle, `R` resets, `T` toggles the theme, `I` shows or hides
 /// the inspector, `K` the filter bar, `P` the side panel, `L` folds and
-/// unfolds the legend, `Enter` shows the
+/// unfolds the legend, `M` hides and shows the thumbnail panel, `G` the
+/// activity settings window, `H` turns the thumbnail's history on and off,
+/// `E` flips it between bins and entries, `,` and `.` step it a bin or an
+/// entry back and on, turning it on at the newest first, `Enter` shows the
 /// selected token's first inner net and `Backspace` goes one level back
 /// up, `-` makes a move 100 ms longer and `+` (`=`) 100 ms shorter. (`F`,
 /// which frames the net, is read by the camera.) Under
@@ -736,7 +846,7 @@ pub(crate) fn keyboard(
 
 /// Colours each button by whether its mode (or its step) is on and where the pointer is,
 /// and names the theme the theme button would switch to.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn style_buttons(
     mode: Res<RunMode>,
     stepper: Res<Stepper>,
@@ -745,8 +855,13 @@ fn style_buttons(
     inspector: Res<Inspector>,
     filter_bar: Res<FilterBar>,
     panel: Res<SidePanel>,
-    speed: Res<SpeedPanel>,
-    legend: Res<Legend>,
+    (speed, legend, thumbnail, activity_window, history): (
+        Res<SpeedPanel>,
+        Res<Legend>,
+        Res<ThumbnailPanel>,
+        Res<ActivityWindow>,
+        Res<History>,
+    ),
     selection: Res<Selection>,
     hovered: Res<Hovered>,
     net: NetReader,
@@ -772,6 +887,10 @@ fn style_buttons(
             ControlButton::Panel => panel.open,
             ControlButton::Speed => speed.open,
             ControlButton::Legend => legend.open,
+            ControlButton::Thumbnail => thumbnail.open,
+            ControlButton::ActivityWindow => activity_window.open,
+            ControlButton::History => history.is_on(),
+            ControlButton::Play => history.is_playing(),
             // Lit over a token they would act on.
             ControlButton::Descend | ControlButton::Window => nest_on,
             ControlButton::Reset
@@ -780,7 +899,12 @@ fn style_buttons(
             | ControlButton::ClearFilter
             | ControlButton::Faster
             | ControlButton::Slower
-            | ControlButton::Millis => false,
+            | ControlButton::Millis
+            | ControlButton::HistoryMode
+            | ControlButton::HistoryBack
+            | ControlButton::HistoryForward
+            | ControlButton::HistoryOldest
+            | ControlButton::HistoryNewest => false,
         };
         let dim = match button {
             ControlButton::Reset => reset_off,
@@ -936,27 +1060,65 @@ type DrawnTokens<'w, 's> = Query<
     (
         Without<TokenOverflow>,
         Without<FilteredOut>,
+        Without<HiddenForHistory>,
         Without<InPane>,
     ),
 >;
 
+/// Puts the tooltip `node` beside the pointer at `cursor`: 14 px right of it
+/// and below it, or left of it when `text` would run off the window's right
+/// edge, and above it when it would run off the bottom. The text's size is
+/// estimated from its longest line in the bundled monospace font at 13 px,
+/// since the layout has not measured it yet.
+fn place_tooltip(node: &mut Node, cursor: Vec2, window: &Window, text: &str) {
+    const OFFSET: f32 = 14.0;
+    const CHAR_WIDTH: f32 = 7.8;
+    const LINE_HEIGHT: f32 = 15.6;
+    const PADDING: f32 = 6.0;
+    let longest = text
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = (longest as f32 * CHAR_WIDTH + 2.0 * PADDING).min(360.0);
+    let height = text.lines().count().max(1) as f32 * LINE_HEIGHT + 2.0 * PADDING;
+    if cursor.x + OFFSET + width <= window.width() {
+        node.left = Val::Px(cursor.x + OFFSET);
+        node.right = Val::Auto;
+    } else {
+        node.left = Val::Auto;
+        node.right = Val::Px(window.width() - cursor.x + OFFSET);
+    }
+    if cursor.y + OFFSET + height <= window.height() {
+        node.top = Val::Px(cursor.y + OFFSET);
+        node.bottom = Val::Auto;
+    } else {
+        node.top = Val::Auto;
+        node.bottom = Val::Px(window.height() - cursor.y + OFFSET);
+    }
+}
+
 /// Shows what is under the pointer on the canvas, at once: a token's full
 /// label, a transition's name and state, or a place's name and count.
-/// Nothing over the bar or any other piece of UI, where [`key_tip`] and
-/// [`project_tip`] have their say.
+/// While the drawing follows the history, a place's count is the fold's, a
+/// transition says its name and nothing of the live state, and the history
+/// discs and the hidden live tokens have no tooltip. Nothing over the bar
+/// or any other piece of UI, where [`key_tip`] and [`project_tip`] have
+/// their say.
 ///
-/// Hit-testing is done by hand — the cursor through the camera into the
-/// world, then [`pick`], the same test a click uses — because three shapes
-/// do not need the picking plugins.
+/// Hit-testing is done by hand, the cursor through the camera into the
+/// world and then [`pick`], the same test a click uses, because three
+/// shapes do not need the picking plugins.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), ViewCameraFilter>,
     net: NetReader,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     pointer: Res<UiPointer>,
     hidden: Res<HiddenTokens>,
     inner: InnerNets,
+    source: DrawingSource,
     tokens: DrawnTokens,
     transitions: Query<(&TransitionView, &GlobalTransform), Without<InPane>>,
     places: Query<(&PlaceView, &GlobalTransform), Without<InPane>>,
@@ -996,7 +1158,15 @@ pub(crate) fn hover(
         };
         Some((
             cursor,
-            describe(&net, inner.get(), picked, &tokens, &hidden, state)?,
+            describe(
+                &net,
+                inner.get(),
+                picked,
+                &tokens,
+                &hidden,
+                source.history(),
+                state,
+            )?,
         ))
     })();
     // Without a window, what the pointer is over is not this system's to say.
@@ -1011,8 +1181,9 @@ pub(crate) fn hover(
         return;
     };
     node.display = Display::Flex;
-    node.left = Val::Px(cursor.x + 14.0);
-    node.top = Val::Px(cursor.y + 14.0);
+    if let Ok(window) = windows.single() {
+        place_tooltip(&mut node, cursor, window, &text);
+    }
     if let Ok(mut shown) = tooltip_text.single_mut()
         && shown.0 != text
     {
@@ -1049,8 +1220,7 @@ fn project_tip(
         return;
     };
     node.display = Display::Flex;
-    node.left = Val::Px(cursor.x + 14.0);
-    node.top = Val::Px(cursor.y + 14.0);
+    place_tooltip(&mut node, cursor, window, why);
     if let Ok(mut shown) = tooltip_text.single_mut()
         && shown.0 != why
     {
@@ -1068,6 +1238,7 @@ fn key_tip(
     windows: Query<&Window, With<PrimaryWindow>>,
     net: NetReader,
     factory: Option<Res<NetFactory>>,
+    history: Option<Res<History>>,
     buttons: Query<(Entity, &Interaction, &ControlButton)>,
     mut rested: Local<Option<(Entity, Duration)>>,
     mut tooltip: Query<&mut Node, With<Tooltip>>,
@@ -1092,8 +1263,9 @@ fn key_tip(
         ControlButton::Reset => reset_blocker(factory.is_some(), &net.view()),
         _ => None,
     };
+    let mode = history.map_or(HistoryMode::default(), |history| history.mode());
     let (Some(text), Ok(window), Ok(mut node)) = (
-        button_tip(button, dim),
+        button_tip(button, mode, dim),
         windows.single(),
         tooltip.single_mut(),
     ) else {
@@ -1103,8 +1275,7 @@ fn key_tip(
         return;
     };
     node.display = Display::Flex;
-    node.left = Val::Px(cursor.x + 14.0);
-    node.top = Val::Px(cursor.y + 14.0);
+    place_tooltip(&mut node, cursor, window, &text);
     if let Ok(mut shown) = tooltip_text.single_mut()
         && shown.0 != text
     {
@@ -1115,9 +1286,16 @@ fn key_tip(
 /// What a button's tooltip says: the key it answers to on the first line
 /// (`slower` and `faster` with what they do, and Speed with both), then, for a dim
 /// button, `dim`, why it is dim. The speed control's box, which has no
-/// key, says how to type in it. `None` for a button with neither:
-/// Activate, Window, the banner.
-pub(crate) fn button_tip(button: ControlButton, dim: Option<&str>) -> Option<String> {
+/// key, says how to type in it. The thumbnail's controls, drawn glyphs,
+/// say what they do with the key in brackets where they have one:
+/// `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`,
+/// the mode by `mode`, `by time (E)` or `by event (E)`, and `settings (G)`.
+/// `None` for a button with neither: Activate, Window, the banner.
+pub(crate) fn button_tip(
+    button: ControlButton,
+    mode: HistoryMode,
+    dim: Option<&str>,
+) -> Option<String> {
     let nudge = Pace::STEP_TWEEN_NUDGE.as_millis();
     let mut lines: Vec<String> = Vec::new();
     match button {
@@ -1138,6 +1316,23 @@ pub(crate) fn button_tip(button: ControlButton, dim: Option<&str>) -> Option<Str
             lines.push(format!("{nudge} ms less per move"));
         }
         ControlButton::Millis => lines.push(speed::NUMBER_TIP.to_string()),
+        ControlButton::HistoryOldest => lines.push("oldest".to_string()),
+        ControlButton::HistoryBack => lines.push(format!("back one ({})", key_name(button)?)),
+        ControlButton::Play => lines.push("play".to_string()),
+        ControlButton::HistoryForward => {
+            lines.push(format!("forward one ({})", key_name(button)?));
+        }
+        ControlButton::HistoryNewest => lines.push("newest, live".to_string()),
+        ControlButton::HistoryMode => {
+            let by = match mode {
+                HistoryMode::Bins => "by time",
+                HistoryMode::Events => "by event",
+            };
+            lines.push(format!("{by} ({})", key_name(button)?));
+        }
+        ControlButton::ActivityWindow => {
+            lines.push(format!("settings ({})", key_name(button)?));
+        }
         _ => lines.extend(key_name(button).map(str::to_string)),
     }
     lines.extend(dim.map(str::to_string));
@@ -1146,13 +1341,16 @@ pub(crate) fn button_tip(button: ControlButton, dim: Option<&str>) -> Option<Str
 
 /// What the tooltip says about whatever was picked, if anything. A token
 /// the token filter hides is never picked; a place says how many of its
-/// tokens match and how many are hidden while a filter is active.
+/// tokens match and how many are hidden while a filter is active. With the
+/// `history`'s fold, while the drawing follows it, a place says the fold's
+/// count and a transition its name alone.
 fn describe(
     net: &NetView,
     inner: Option<Inners>,
     picked: Selection,
     tokens: &DrawnTokens,
     hidden: &HiddenTokens,
+    history: Option<&petritype_activity::Activity>,
     state_of: impl Fn(petritype::TransitionId) -> TransitionState,
 ) -> Option<String> {
     match picked {
@@ -1185,9 +1383,19 @@ fn describe(
         }
         Selection::Transition(id) => {
             let name = net.transition(id).map(|info| info.name).unwrap_or_default();
-            Some(format!("{name}\n{}", state_label(state_of(id))))
+            Some(match history {
+                Some(_) => name,
+                None => format!("{name}\n{}", state_label(state_of(id))),
+            })
         }
-        Selection::Place(id) => Some(place_tip(net, hidden, id)),
+        Selection::Place(id) => Some(match history {
+            Some(fold) => {
+                let name = net.place(id).map(|info| info.name).unwrap_or_default();
+                let count = fold.place(id).map_or(0, |p| p.count);
+                format!("{name}\n{}", count_text(count))
+            }
+            None => place_tip(net, hidden, id),
+        }),
     }
 }
 
@@ -2535,6 +2743,10 @@ mod tests {
         panel: bool,
         speed: bool,
         legend: bool,
+        thumbnail: bool,
+        activity_window: bool,
+        history: bool,
+        history_mode: HistoryMode,
         pace: Pace,
         resets: usize,
     }
@@ -2550,6 +2762,10 @@ mod tests {
             panel: world.resource::<SidePanel>().open,
             speed: world.resource::<SpeedPanel>().open,
             legend: world.resource::<Legend>().open,
+            thumbnail: world.resource::<ThumbnailPanel>().open,
+            activity_window: world.resource::<ActivityWindow>().open,
+            history: world.resource::<History>().is_on(),
+            history_mode: world.resource::<History>().mode(),
             pace: *world.resource::<Pace>(),
             resets: world
                 .resource::<bevy::ecs::message::Messages<ResetNet>>()
@@ -2589,24 +2805,47 @@ mod tests {
             (ControlButton::Slower, "-"),
             (ControlButton::Faster, "+"),
             (ControlButton::Legend, "L"),
+            (ControlButton::Thumbnail, "M"),
+            (ControlButton::ActivityWindow, "G"),
+            (ControlButton::History, "H"),
+            (ControlButton::HistoryMode, "E"),
+            (ControlButton::HistoryBack, ","),
+            (ControlButton::HistoryForward, "."),
         ] {
             assert!(names.contains(&named), "{named:?}");
         }
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 19);
         for (button, codes, name) in KEYS {
             assert!(!codes.is_empty() && !name.is_empty(), "{button:?}");
-            let tip = button_tip(button, None).expect("a tooltip");
-            assert_eq!(tip.lines().next(), Some(name), "{button:?}: the key first");
+            let tip = button_tip(button, HistoryMode::Bins, None).expect("a tooltip");
+            let first = tip.lines().next().expect("a line");
+            // A glyph of the thumbnail's controls says what it does, the key
+            // in brackets after it; a button with words names the key alone.
+            let in_controls = thumbnail_panel::BUTTONS
+                .iter()
+                .any(|(control, _)| *control == button);
+            if in_controls {
+                assert!(
+                    first.ends_with(&format!(" ({name})")),
+                    "{button:?}: the key in brackets, {first}"
+                );
+            } else {
+                assert_eq!(first, name, "{button:?}: the key first");
+            }
         }
         for button in [
             ControlButton::Activate,
             ControlButton::Window,
             ControlButton::ClearFilter,
         ] {
-            assert_eq!(button_tip(button, None), None, "{button:?} has no key");
+            assert_eq!(
+                button_tip(button, HistoryMode::Bins, None),
+                None,
+                "{button:?} has no key"
+            );
         }
         assert_eq!(
-            button_tip(ControlButton::Window, Some("why")).as_deref(),
+            button_tip(ControlButton::Window, HistoryMode::Bins, Some("why")).as_deref(),
             Some("why"),
             "a dim reason alone"
         );
@@ -2621,6 +2860,8 @@ mod tests {
             by_button.update();
             let before = effects(&speed_app(ViewMode::Interactive));
             let after = effects(&by_button);
+            // Descend and Up want an inner net. The history's mode flips with
+            // it off, and its steps turn it on.
             if !matches!(button, ControlButton::Descend | ControlButton::Up) {
                 assert_ne!(before, after, "{button:?} does something here");
             }
@@ -2630,5 +2871,126 @@ mod tests {
                 assert_eq!(effects(&by_key), after, "{code:?} as {button:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_thumbnail_controls_say_what_they_do_with_their_keys_and_each_acts_from_the_history_off()
+    {
+        let says = |button, mode| button_tip(button, mode, None);
+        for (button, wanted) in [
+            (ControlButton::HistoryOldest, "oldest"),
+            (ControlButton::HistoryBack, "back one (,)"),
+            (ControlButton::Play, "play"),
+            (ControlButton::HistoryForward, "forward one (.)"),
+            (ControlButton::HistoryNewest, "newest, live"),
+            (ControlButton::HistoryMode, "by time (E)"),
+            (ControlButton::ActivityWindow, "settings (G)"),
+        ] {
+            assert_eq!(says(button, HistoryMode::Bins).as_deref(), Some(wanted));
+        }
+        assert_eq!(
+            says(ControlButton::HistoryMode, HistoryMode::Events).as_deref(),
+            Some("by event (E)")
+        );
+        assert_eq!(
+            thumbnail_panel::BUTTONS.map(|(button, _)| button),
+            [
+                ControlButton::HistoryOldest,
+                ControlButton::HistoryBack,
+                ControlButton::Play,
+                ControlButton::HistoryForward,
+                ControlButton::HistoryNewest,
+                ControlButton::HistoryMode,
+                ControlButton::ActivityWindow,
+            ],
+            "left to right"
+        );
+        // The jumps have no key.
+        for button in [ControlButton::HistoryOldest, ControlButton::HistoryNewest] {
+            assert_eq!(key_name(button), None, "{button:?}");
+        }
+
+        // Over each, after the rest, the tooltip says it; the mode's follows
+        // the mode.
+        let mut app = tip_app(ViewMode::ReadOnly);
+        rest_on(&mut app, Some(ControlButton::HistoryBack), 30);
+        assert_eq!(tip(&mut app).as_deref(), Some("back one (,)"));
+        rest_on(&mut app, Some(ControlButton::HistoryMode), 30);
+        assert_eq!(tip(&mut app).as_deref(), Some("by time (E)"));
+        click(&mut app, ControlButton::HistoryMode);
+        rest_on(&mut app, Some(ControlButton::HistoryMode), 30);
+        assert_eq!(tip(&mut app).as_deref(), Some("by event (E)"));
+        rest_on(&mut app, Some(ControlButton::ActivityWindow), 30);
+        assert_eq!(tip(&mut app).as_deref(), Some("settings (G)"));
+
+        // From the history off, play, the steps and the jump to the oldest
+        // turn it on; the jump to the newest leaves it off; the mode flips
+        // with it off.
+        for (button, on) in [
+            (ControlButton::Play, true),
+            (ControlButton::HistoryBack, true),
+            (ControlButton::HistoryForward, true),
+            (ControlButton::HistoryOldest, true),
+            (ControlButton::HistoryNewest, false),
+            (ControlButton::HistoryMode, false),
+        ] {
+            let mut app = bar_app(ViewMode::ReadOnly);
+            click(&mut app, button);
+            let history = app.world().resource::<History>();
+            assert_eq!(history.is_on(), on, "{button:?}");
+            let flipped = button == ControlButton::HistoryMode;
+            assert_eq!(
+                history.mode() == HistoryMode::Events,
+                flipped,
+                "{button:?} and the mode"
+            );
+        }
+        // The jump to the newest turns it off from on.
+        let mut app = bar_app(ViewMode::ReadOnly);
+        app.world_mut().resource_mut::<History>().toggle();
+        click(&mut app, ControlButton::HistoryNewest);
+        assert!(!app.world().resource::<History>().is_on());
+        // The cog opens and closes the window, and is lit while it is open.
+        click(&mut app, ControlButton::ActivityWindow);
+        assert!(app.world().resource::<ActivityWindow>().open);
+        assert_eq!(
+            colour_of(&mut app, ControlButton::ActivityWindow),
+            Theme::default().palette().button_active
+        );
+        click(&mut app, ControlButton::ActivityWindow);
+        assert!(!app.world().resource::<ActivityWindow>().open);
+    }
+    #[test]
+    fn the_tooltip_opens_left_of_the_pointer_near_the_right_edge_and_above_it_near_the_bottom() {
+        let window = Window::default();
+        let (width, height) = (window.width(), window.height());
+        let mut node = Node::default();
+        place_tooltip(&mut node, Vec2::new(100.0, 100.0), &window, "settings (G)");
+        assert_eq!((node.left, node.top), (Val::Px(114.0), Val::Px(114.0)));
+        assert_eq!((node.right, node.bottom), (Val::Auto, Val::Auto));
+        place_tooltip(
+            &mut node,
+            Vec2::new(width - 40.0, 100.0),
+            &window,
+            "settings (G)",
+        );
+        assert_eq!(
+            (node.left, node.right),
+            (Val::Auto, Val::Px(54.0)),
+            "left of the pointer"
+        );
+        assert_eq!(node.top, Val::Px(114.0));
+        place_tooltip(
+            &mut node,
+            Vec2::new(100.0, height - 10.0),
+            &window,
+            "newest, live",
+        );
+        assert_eq!(
+            (node.top, node.bottom),
+            (Val::Auto, Val::Px(24.0)),
+            "above the pointer"
+        );
+        assert_eq!(node.left, Val::Px(114.0));
     }
 }

@@ -10,8 +10,14 @@ readme = "README.md"
 
 [dependencies]
 bevy = "0.19.1"
-# switch to a crates.io version once petritype is published
+# switch to crates.io versions once petritype, petritype-layout and
+# petritype-activity are published
 petritype = { path = "../petritype-rs/petritype" }
+# Where the nodes go: the layered layout, a crate of its own in petritype-rs.
+petritype-layout = { path = "../petritype-rs/petritype-layout" }
+# What the net is doing: the activity model and its thumbnail, from
+# petritype-rs too.
+petritype-activity = { path = "../petritype-rs/petritype-activity" }
 # The protocol of a net in another process: the client's own lenient reading.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,8 +31,9 @@ petritype-runner = { path = "../petritype-rs/petritype-runner" }
 
 [features]
 # Show a selected token as JSON in the inspector, for places the net marked
-# `serializable`. Turns on petritype's own `serde` feature.
-serde = ["petritype/serde"]
+# `serializable`, and save the activity record as JSON. Turns on petritype's
+# and petritype-activity's own `serde` features.
+serde = ["petritype/serde", "petritype-activity/serde"]
 # Reach a net already loaded on a petritype-server worker over HTTP and
 # server-sent events: `HttpTransport` and `RemoteNet::connect_http`. Pulls in
 # ureq and rustls, which the pipe path does not need.

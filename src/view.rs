@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{EdgeKind, PlaceId, TokenId, TransitionId};
+use petritype_layout::GhostSide;
 
-use crate::layout::GhostSide;
 use crate::reader::Epoch;
 
 /// How long a [`Flash`] or a [`PlaceFlash`] lasts.

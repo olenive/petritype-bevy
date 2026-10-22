@@ -21,9 +21,9 @@ use bevy::window::{PrimaryWindow, WindowResolution};
 use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
 use petritype_bevy::{
     BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, FitMargin,
-    INSPECTOR_WIDTH, Inspector, Layout, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet, RunMode,
-    Selection, TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room, fit_view, screen_to_world,
-    zoom_about,
+    INSPECTOR_WIDTH, Inspector, Layout, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace,
+    ResetNet, RunMode, Selection, ToBevy, TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room,
+    fit_view, screen_to_world, zoom_about,
 };
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -117,9 +117,10 @@ fn place_at(app: &App, name: &str) -> Vec2 {
     let net = &app.world().resource::<NetRes>().0;
     let id = net.place_named(name).expect("a place by that name");
     app.world()
-        .resource::<Layout>()
+        .resource::<LayoutRes>()
         .position_of_place(id)
         .expect("placed")
+        .to_bevy()
 }
 
 fn transition_at(app: &App, name: &str) -> Vec2 {
@@ -128,9 +129,10 @@ fn transition_at(app: &App, name: &str) -> Vec2 {
         .transition_named(name)
         .expect("a transition by that name");
     app.world()
-        .resource::<Layout>()
+        .resource::<LayoutRes>()
         .position_of_transition(id)
         .expect("placed")
+        .to_bevy()
 }
 
 fn run_to_quiescence(app: &mut App) {
@@ -503,9 +505,9 @@ fn changing_the_view_filter_frames_the_net_again() {
     b.seed(a, [1]);
     b.transition("A/Go", (TakeEdge(a),), (out,), |n: u32| (n,));
     let mut app = with_camera(b.build().unwrap());
-    app.insert_resource(
+    app.insert_resource(LayoutRes(
         Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
-    );
+    ));
     app.update();
     app.update();
     let whole = camera(&mut app);
@@ -531,9 +533,9 @@ fn filter_app() -> App {
     b.seed(a, [1]);
     b.transition("A/Go", (TakeEdge(a),), (out,), |n: u32| (n,));
     let mut app = with_camera(b.build().unwrap());
-    app.insert_resource(
+    app.insert_resource(LayoutRes(
         Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
-    );
+    ));
     app
 }
 

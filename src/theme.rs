@@ -206,6 +206,7 @@ impl Palette {
             Paint::Selection => self.selection,
             Paint::ClusterTitle => self.cluster_title,
             Paint::Panel => self.panel(),
+            Paint::Active => self.button_active,
         }
     }
 }
@@ -236,6 +237,9 @@ pub enum Paint {
     ClusterTitle,
     /// [`Palette::panel`]: the side panel's backdrop.
     Panel,
+    /// [`Palette::button_active`]: the colour of what the history lights,
+    /// the inspector's `live` row while the drawing follows it.
+    Active,
 }
 
 /// The [`Theme`] resource, `ClearColor`, and the system that applies the

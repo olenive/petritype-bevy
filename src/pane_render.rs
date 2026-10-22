@@ -29,6 +29,7 @@ use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::camera::{RenderTarget, Viewport};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowRef, WindowResolution};
+use petritype_layout::LayoutNode;
 
 use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::MouseWheel;
@@ -38,10 +39,10 @@ use crate::camera::{
     screen_to_world, wheel_factor, zoom_pane,
 };
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
+use crate::convert::ToBevy;
 use crate::filter::{HiddenTokens, count_label};
 use crate::inner_nets::InnerNets;
 use crate::inner_views::{InnerWindows, PaneClick, SidePanel};
-use crate::layout::LayoutNode;
 use crate::legend::LegendDraft;
 use crate::mirror::MirrorSystems;
 use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
@@ -718,7 +719,7 @@ fn draw_panes(
             Selection::Transition(_) => {
                 gizmos.rect_2d(
                     centre,
-                    layout.transition_size + Vec2::splat(10.0 + 2.0 * k),
+                    layout.transition_size.to_bevy() + Vec2::splat(10.0 + 2.0 * k),
                     colour,
                 );
             }

@@ -19,8 +19,9 @@
 
 use bevy::prelude::*;
 use petritype::{PlaceId, TransitionId};
+use petritype_layout::{GhostSide, Layout, LayoutNode};
 
-use crate::layout::{GhostSide, Layout, LayoutNode};
+use crate::convert::ToBevy;
 use crate::view::Tween;
 
 /// How many straight segments a curved back-edge is drawn with.
@@ -49,7 +50,7 @@ pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2
     let reach = if let Shape::Circle(radius) = shape {
         radius
     } else {
-        let half = layout.transition_size / 2.0;
+        let half = layout.transition_size.to_bevy() / 2.0;
         let along_x = if direction.x.abs() > f32::EPSILON {
             half.x / direction.x.abs()
         } else {
@@ -87,7 +88,8 @@ pub(crate) fn arrow(
             boundary(layout, to, to_shape, from),
         ];
     }
-    let control = (from + to) / 2.0 + layout.bow_side() * layout.bow(from, to);
+    let bow = layout.bow(from.to_array().into(), to.to_array().into());
+    let control = (from + to) / 2.0 + layout.bow_side().to_bevy() * bow;
     let start = boundary(layout, from, from_shape, control);
     let end = boundary(layout, to, to_shape, control);
     let at = |t: f32| {
@@ -114,13 +116,13 @@ pub(crate) fn edge_arrow(
     side: GhostSide,
 ) -> Option<Vec<Vec2>> {
     let (end, shape) = match layout.ghost_position(place, transition, side) {
-        Some(ghost) => (ghost, Shape::Circle(layout.ghost_radius)),
+        Some(ghost) => (ghost.to_bevy(), Shape::Circle(layout.ghost_radius)),
         None => (
-            layout.position_of_place(place)?,
+            layout.position_of_place(place)?.to_bevy(),
             Shape::Circle(layout.place_radius),
         ),
     };
-    let centre = layout.position_of_transition(transition)?;
+    let centre = layout.position_of_transition(transition)?.to_bevy();
     let (place, transition) = (LayoutNode::Place(place), LayoutNode::Transition(transition));
     Some(match side {
         GhostSide::Input => arrow(
@@ -153,7 +155,7 @@ pub(crate) fn route_in(
     place: PlaceId,
     transition: TransitionId,
 ) -> Option<Vec<Vec2>> {
-    let centre = layout.position_of_transition(transition)?;
+    let centre = layout.position_of_transition(transition)?.to_bevy();
     let mut route = vec![at];
     route.extend(edge_arrow(layout, place, transition, GhostSide::Input).unwrap_or_default());
     route.push(centre);
@@ -174,7 +176,7 @@ pub(crate) fn route_out(
     place: PlaceId,
     side: GhostSide,
 ) -> Option<Vec<Vec2>> {
-    let centre = layout.position_of_transition(transition)?;
+    let centre = layout.position_of_transition(transition)?.to_bevy();
     let mut arrow = edge_arrow(layout, place, transition, side).unwrap_or_default();
     if side == GhostSide::Input {
         arrow.reverse();
@@ -182,7 +184,7 @@ pub(crate) fn route_out(
     let mut route = vec![centre];
     route.extend(arrow);
     if let Some(ghost) = layout.ghost_position(place, transition, side) {
-        route.push(ghost);
+        route.push(ghost.to_bevy());
     }
     Some(route)
 }
@@ -190,9 +192,10 @@ pub(crate) fn route_out(
 #[cfg(test)]
 mod tests {
     use petritype::{EdgeInfo, EdgeKind};
+    use petritype_layout::Ghosting;
 
     use super::*;
-    use crate::layout::Ghosting;
+    use crate::mirror::LayoutRes;
 
     /// `A -> T -> B`, and `T -> A` too, which the layout sets aside to
     /// break the cycle: a forward input edge, a forward output edge and a
@@ -244,8 +247,8 @@ mod tests {
     fn a_forward_edge_is_straight_between_the_two_outlines() {
         let (layout, a, _, _, t) = laid_out(false);
         let (place, centre) = (
-            layout.position_of_place(a).unwrap(),
-            layout.position_of_transition(t).unwrap(),
+            layout.position_of_place(a).unwrap().to_bevy(),
+            layout.position_of_transition(t).unwrap().to_bevy(),
         );
         let points = edge_arrow(&layout, a, t, GhostSide::Input).unwrap();
         assert_eq!(
@@ -269,20 +272,22 @@ mod tests {
             layout.position_of_transition(t).unwrap(),
             layout.position_of_place(a).unwrap(),
         );
+        let (bow, side) = (layout.bow(from, to), layout.bow_side().to_bevy());
+        let (from, to) = (from.to_bevy(), to.to_bevy());
         // The curve's midpoint is half the control point's offset off the
         // chord, to the bow's side.
         let middle = points[CURVE_SEGMENTS / 2];
-        let control = (from + to) / 2.0 + layout.bow_side() * layout.bow(from, to);
+        let control = (from + to) / 2.0 + side * bow;
         let expected = 0.25 * start + 0.5 * control + 0.25 * end;
         assert!(middle.distance(expected) < 1e-3);
-        assert!(off_segment(middle, start, end) > layout.bow(from, to) / 4.0);
-        assert!((middle - (start + end) / 2.0).dot(layout.bow_side()) > 0.0);
+        assert!(off_segment(middle, start, end) > bow / 4.0);
+        assert!((middle - (start + end) / 2.0).dot(side) > 0.0);
     }
 
     #[test]
     fn a_consumed_tokens_route_runs_from_its_slot_along_the_arrow_to_the_centre() {
         let (layout, a, _, _, t) = laid_out(false);
-        let slot = layout.position_of_token(a, 3).unwrap();
+        let slot = layout.position_of_token(a, 3).unwrap().to_bevy();
         let arrow = edge_arrow(&layout, a, t, GhostSide::Input).unwrap();
         let route = route_in(&layout, slot, a, t).unwrap();
         assert_eq!(route.first(), Some(&slot));
@@ -291,26 +296,32 @@ mod tests {
             arrow[..],
             "the arrow, start to tip"
         );
-        assert_eq!(route.last(), layout.position_of_transition(t).as_ref());
+        assert_eq!(
+            route.last(),
+            layout
+                .position_of_transition(t)
+                .map(ToBevy::to_bevy)
+                .as_ref()
+        );
     }
 
     #[test]
     fn a_produced_tokens_route_is_the_reverse_ending_where_the_arrow_meets_the_place() {
         let (layout, a, b, _, t) = laid_out(false);
-        let centre = layout.position_of_transition(t).unwrap();
+        let centre = layout.position_of_transition(t).unwrap().to_bevy();
         // Forward, `T -> B`.
         let arrow = edge_arrow(&layout, b, t, GhostSide::Output).unwrap();
         let route = route_out(&layout, t, b, GhostSide::Output).unwrap();
         assert_eq!(route[0], centre);
         assert_eq!(route[1..], arrow[..]);
-        let place = layout.position_of_place(b).unwrap();
+        let place = layout.position_of_place(b).unwrap().to_bevy();
         assert!(
             (route.last().unwrap().distance(place) - (layout.place_radius + 2.0)).abs() < 1e-3,
             "it stops on the outline; the slot is added later"
         );
         // A token a failed firing gives back goes back along its input edge:
         // the consumed route turned round, slot aside.
-        let slot = layout.position_of_token(a, 0).unwrap();
+        let slot = layout.position_of_token(a, 0).unwrap().to_bevy();
         let mut back = route_in(&layout, slot, a, t).unwrap();
         back.reverse();
         assert_eq!(
@@ -329,8 +340,11 @@ mod tests {
     #[test]
     fn a_ghosted_edge_runs_from_the_ghost_to_the_transition() {
         let (layout, _, _, hub, t) = laid_out(true);
-        let ghost = layout.ghost_position(hub, t, GhostSide::Input).unwrap();
-        let centre = layout.position_of_transition(t).unwrap();
+        let ghost = layout
+            .ghost_position(hub, t, GhostSide::Input)
+            .unwrap()
+            .to_bevy();
+        let centre = layout.position_of_transition(t).unwrap().to_bevy();
         let arrow = edge_arrow(&layout, hub, t, GhostSide::Input).unwrap();
         assert_eq!(
             arrow,
@@ -376,7 +390,9 @@ mod tests {
                 std::time::Duration::from_millis(16),
             ))
             .add_plugins(MirrorPlugin)
-            .insert_resource(Layout::default().with_ghosting(Ghosting::named(["Hub"])))
+            .insert_resource(LayoutRes(
+                Layout::default().with_ghosting(Ghosting::named(["Hub"])),
+            ))
             .insert_resource(NetRes(looped()))
             .insert_resource(Executor::Inline);
         app.update();
@@ -392,7 +408,7 @@ mod tests {
         let checked = app
             .world_mut()
             .run_system_once(
-                |layout: Res<Layout>,
+                |layout: Res<LayoutRes>,
                  edges: Query<&EdgeView>,
                  nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
                  places: Query<&PlaceView>,
@@ -441,7 +457,7 @@ mod tests {
         use crate::view::{Departing, TokenView, ViewIndex};
         let mut app = looped_app();
         let (a, b, back) = (PlaceId::new(0), PlaceId::new(1), TransitionId::new(1));
-        let layout = app.world().resource::<Layout>().clone();
+        let layout = app.world().resource::<LayoutRes>().clone();
         let firing = app
             .world_mut()
             .resource_mut::<NetRes>()
@@ -453,7 +469,7 @@ mod tests {
         // In: from its slot in `B`, along the straight arrow, into `Back`.
         let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
         let (_, tween) = departing.single(app.world()).expect("one token departs");
-        let slot = layout.position_of_token(b, 0).unwrap();
+        let slot = layout.position_of_token(b, 0).unwrap().to_bevy();
         let points: Vec<Vec2> = tween.points().collect();
         assert_eq!(points, route_in(&layout, slot, b, back).unwrap());
         assert_eq!(points.len(), 4, "slot, the arrow's two ends, the centre");
@@ -480,7 +496,7 @@ mod tests {
         assert_eq!(app.world().get::<TokenView>(entity).unwrap().place, a);
         let tween = app.world().get::<Tween>(entity).expect("on its way");
         let mut expected = route_out(&layout, back, a, GhostSide::Output).unwrap();
-        expected.push(layout.position_of_token(a, 0).unwrap());
+        expected.push(layout.position_of_token(a, 0).unwrap().to_bevy());
         assert_eq!(tween.points().collect::<Vec<_>>(), expected);
         assert_eq!(tween.corners().len(), CURVE_SEGMENTS + 1, "the whole curve");
         assert_eq!(tween.duration, Pace::default().step_tween);
@@ -490,7 +506,7 @@ mod tests {
     fn an_edge_the_layout_does_not_have_is_crossed_straight() {
         let (layout, _, _, _, t) = laid_out(false);
         let stranger = PlaceId::new(9);
-        let centre = layout.position_of_transition(t).unwrap();
+        let centre = layout.position_of_transition(t).unwrap().to_bevy();
         assert_eq!(
             route_in(&layout, Vec2::ONE, stranger, t).unwrap(),
             [Vec2::ONE, centre]

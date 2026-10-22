@@ -22,10 +22,10 @@ use bevy::time::TimeUpdateStrategy;
 use petritype::{Net, NetBuilder, PlaceId, PlaceRef, TakeAllEdge, TakeEdge, TokenId, TransitionId};
 use petritype_bevy::{
     Clustering, Departing, Direction, EdgeView, Epoch, Executor, FiringStats, Generation,
-    GhostSide, GhostView, Ghosting, Layout, LayoutNode, MirrorPlugin, NetFactory, NetRes, Pace,
-    Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase, Stepper,
-    TOKEN_CAPACITY, Theme, ThemePlugin, TokenOverflow, TokenView, TransitionState, TransitionView,
-    Tween, ViaGhost, ViewFilter, ViewIndex,
+    GhostSide, GhostView, Ghosting, Layout, LayoutNode, LayoutRes, MirrorPlugin, NetFactory,
+    NetRes, Pace, Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase,
+    Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView, TransitionState,
+    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// How much time one `app.update()` takes, as far as the app is concerned.
@@ -301,7 +301,7 @@ fn token_position(app: &mut App, token: TokenId) -> Vec2 {
 }
 
 fn layout(app: &App) -> &Layout {
-    app.world().resource::<Layout>()
+    app.world().resource::<LayoutRes>()
 }
 
 // ----- the view -----------------------------------------------------------
@@ -372,7 +372,10 @@ fn external_input_and_removal_reach_the_view() {
     let token = app.world_mut().resource_mut::<NetRes>().0.put(chain.c, 42);
     update(&mut app);
     assert_eq!(count_of::<TokenView>(&mut app), 1);
-    let slot = layout(&app).position_of_token(chain.c.id(), 0).unwrap();
+    let slot = layout(&app)
+        .position_of_token(chain.c.id(), 0)
+        .unwrap()
+        .to_bevy();
     assert_eq!(
         token_position(&mut app, token),
         slot,
@@ -400,7 +403,7 @@ fn a_full_place_draws_nineteen_tokens_and_hides_the_rest() {
 
     let layout = layout(&app);
     let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
-        .map(|k| layout.token_offset(k).unwrap())
+        .map(|k| layout.token_offset(k).unwrap().to_bevy())
         .collect();
     assert_eq!(slots[0], Vec2::ZERO, "the first token sits at the centre");
     for (i, a) in slots.iter().enumerate() {
@@ -496,7 +499,12 @@ fn the_parcel_net_is_one_column_in_order_with_one_back_edge() {
     let layout = layout(&app);
     let positions: Vec<Vec2> = order
         .iter()
-        .map(|&node| layout.position_of(node).expect("every node is placed"))
+        .map(|&node| {
+            layout
+                .position_of(node)
+                .expect("every node is placed")
+                .to_bevy()
+        })
         .collect();
     for (rank, (&node, position)) in order.iter().zip(&positions).enumerate() {
         assert_eq!(layout.placement(node).unwrap().rank, rank, "{node:?}");
@@ -637,7 +645,7 @@ fn a_single_step_launches_waits_runs_and_distributes() {
     });
     assert_eq!(net(&app).fired_count(), 1, "distributed");
     let produced = *tokens_in_net(&app).iter().next().unwrap();
-    let centre = layout(&app).position_of_transition(t).unwrap();
+    let centre = layout(&app).position_of_transition(t).unwrap().to_bevy();
     assert_eq!(
         tween_start(&mut app, produced),
         Some(centre),
@@ -645,7 +653,10 @@ fn a_single_step_launches_waits_runs_and_distributes() {
     );
 
     run_until(&mut app, 20, None, |app| phase(app) == StepPhase::Ready);
-    let slot = layout(&app).position_of_token(out.id(), 0).unwrap();
+    let slot = layout(&app)
+        .position_of_token(out.id(), 0)
+        .unwrap()
+        .to_bevy();
     assert_eq!(token_position(&mut app, produced), slot, "and lands");
     assert_eq!(
         mode(&app),
@@ -852,7 +863,7 @@ fn a_restoring_failure_puts_the_tokens_back_in_their_slots() {
         .iter()
         .find(|t| net(&app).tokens(a.id()).any(|(id, _)| id == **t))
         .unwrap();
-    let centre = layout(&app).position_of_transition(boom).unwrap();
+    let centre = layout(&app).position_of_transition(boom).unwrap().to_bevy();
     assert_eq!(
         tween_start(&mut app, restored),
         Some(centre),
@@ -860,7 +871,7 @@ fn a_restoring_failure_puts_the_tokens_back_in_their_slots() {
     );
 
     run_until(&mut app, 20, None, |app| phase(app) == StepPhase::Ready);
-    let slot = layout(&app).position_of_token(a.id(), 0).unwrap();
+    let slot = layout(&app).position_of_token(a.id(), 0).unwrap().to_bevy();
     assert_eq!(token_position(&mut app, restored), slot, "to its slot");
     assert_eq!(net(&app).fired_count(), 0);
 }
@@ -923,8 +934,14 @@ fn a_token_consumed_mid_move_turns_from_where_it_is() {
     }
     let token = *tokens_in_net(&app).iter().next().unwrap();
     let midway = token_position(&mut app, token);
-    let move_centre = layout(&app).position_of_transition(chain.t1).unwrap();
-    let slot = layout(&app).position_of_token(chain.b.id(), 0).unwrap();
+    let move_centre = layout(&app)
+        .position_of_transition(chain.t1)
+        .unwrap()
+        .to_bevy();
+    let slot = layout(&app)
+        .position_of_token(chain.b.id(), 0)
+        .unwrap()
+        .to_bevy();
     assert!(midway.distance(move_centre) > 1.0 && midway.distance(slot) > 1.0);
 
     // Pass takes it before it lands.
@@ -946,7 +963,10 @@ fn a_token_consumed_mid_move_turns_from_where_it_is() {
     assert_eq!(tween.from, midway, "from where it was, not from its slot");
     assert_eq!(
         tween.to,
-        layout(&app).position_of_transition(chain.t2).unwrap()
+        layout(&app)
+            .position_of_transition(chain.t2)
+            .unwrap()
+            .to_bevy()
     );
 
     let completed = firing.run();
@@ -1372,9 +1392,9 @@ fn a_resettable_net_with_a_factory_resets() {
 fn a_clustered_layout_spawns_one_cluster_entity_per_cluster() {
     let c = chain([1]);
     let mut app = headless(c.net);
-    app.insert_resource(
+    app.insert_resource(LayoutRes(
         Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
-    );
+    ));
     update(&mut app);
     // The chain's names carry no prefix: one unnamed cluster.
     let index = app.world().resource::<ViewIndex>();
@@ -1403,7 +1423,9 @@ fn hub_net() -> (Net, PlaceRef<u32>, PlaceRef<u32>, TransitionId) {
 fn ghosting_app(tween: Duration) -> (App, PlaceRef<u32>, PlaceRef<u32>, TransitionId) {
     let (net, hub, out, t) = hub_net();
     let mut app = headless(net);
-    app.insert_resource(Layout::default().with_ghosting(Ghosting::named(["Hub"])));
+    app.insert_resource(LayoutRes(
+        Layout::default().with_ghosting(Ghosting::named(["Hub"])),
+    ));
     app.insert_resource(Pace {
         step_tween: tween,
         activate_tween: tween,
@@ -1471,7 +1493,8 @@ fn a_token_taken_through_a_ghost_flies_from_the_ghost_to_the_transition() {
     update(&mut app);
     let ghost = layout(&app)
         .ghost_position(hub.id(), t, GhostSide::Input)
-        .unwrap();
+        .unwrap()
+        .to_bevy();
     let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
     let (_, tween) = departing
         .iter(app.world())
@@ -1479,7 +1502,10 @@ fn a_token_taken_through_a_ghost_flies_from_the_ghost_to_the_transition() {
         .map(|(d, t)| (*d, *t))
         .expect("the token departs");
     assert_eq!(tween.from, ghost);
-    assert_eq!(tween.to, layout(&app).position_of_transition(t).unwrap());
+    assert_eq!(
+        tween.to,
+        layout(&app).position_of_transition(t).unwrap().to_bevy()
+    );
     let completed = launched.run();
     app.world_mut()
         .resource_mut::<NetRes>()
@@ -1496,8 +1522,9 @@ fn a_token_put_through_a_ghost_flies_to_it_then_snaps_into_its_place() {
     update(&mut app);
     let ghost = layout(&app)
         .ghost_position(hub.id(), t, GhostSide::Output)
-        .unwrap();
-    let centre = layout(&app).position_of_transition(t).unwrap();
+        .unwrap()
+        .to_bevy();
+    let centre = layout(&app).position_of_transition(t).unwrap().to_bevy();
     let mut query = app.world_mut().query::<(&TokenView, &ViaGhost, &Tween)>();
     let (view, via, tween) = query
         .iter(app.world())
@@ -1516,7 +1543,10 @@ fn a_token_put_through_a_ghost_flies_to_it_then_snaps_into_its_place() {
     let token = view.id;
     assert_eq!(
         token_position(&mut app, token),
-        layout(&app).position_of_token(hub.id(), 0).unwrap()
+        layout(&app)
+            .position_of_token(hub.id(), 0)
+            .unwrap()
+            .to_bevy()
     );
     assert!(tween_start(&mut app, token).is_none());
 }
@@ -1559,12 +1589,14 @@ fn split_app(filter: ViewFilter, tween: Duration) -> (App, Split) {
     let mut sp = split();
     let net = std::mem::replace(&mut sp.net, NetBuilder::new().build().unwrap());
     let mut app = headless(net);
-    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
-        .insert_resource(filter)
-        .insert_resource(Pace {
-            step_tween: tween,
-            activate_tween: tween,
-        });
+    app.insert_resource(LayoutRes(
+        Layout::default().with_clustering(Clustering::NamePrefix('/')),
+    ))
+    .insert_resource(filter)
+    .insert_resource(Pace {
+        step_tween: tween,
+        activate_tween: tween,
+    });
     app.update();
     (app, sp)
 }
@@ -1613,8 +1645,10 @@ fn trio_app(filter: ViewFilter) -> App {
     b.transition("B/Go", (TakeEdge(a_out),), (b_out,), |n: u32| (n,));
     b.transition("C/Go", (TakeEdge(b_out),), (c_out,), |n: u32| (n,));
     let mut app = headless(b.build().expect("the net builds"));
-    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')))
-        .insert_resource(filter);
+    app.insert_resource(LayoutRes(
+        Layout::default().with_clustering(Clustering::NamePrefix('/')),
+    ))
+    .insert_resource(filter);
     app.update();
     app
 }
@@ -1715,7 +1749,9 @@ fn changing_the_filter_clears_a_selection_it_hides_and_keeps_the_stats() {
 fn an_empty_net_builds_a_clustered_view_without_panicking() {
     let net = NetBuilder::new().build().expect("an empty net builds");
     let mut app = headless(net);
-    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')));
+    app.insert_resource(LayoutRes(
+        Layout::default().with_clustering(Clustering::NamePrefix('/')),
+    ));
     update(&mut app);
     update(&mut app);
     assert!(app.world().resource::<ViewIndex>().clusters.is_empty());
@@ -1738,11 +1774,11 @@ fn a_filtered_view_has_no_home_node_for_a_foreign_hub_but_keeps_its_ghosts() {
         )
         .id();
     let mut app = headless(b.build().unwrap());
-    app.insert_resource(
+    app.insert_resource(LayoutRes(
         Layout::default()
             .with_clustering(Clustering::NamePrefix('/'))
             .with_ghosting(Ghosting::named(["B/Hub"])),
-    )
+    ))
     .insert_resource(ViewFilter::cluster("A"));
     app.update();
     let index = app.world().resource::<ViewIndex>();

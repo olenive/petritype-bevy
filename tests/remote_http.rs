@@ -11,7 +11,7 @@
 //! cabin, as in `tests/nested.rs`) and the projection's (a small keyed zoo,
 //! as in `tests/keys.rs`, through a filter the fake keeps per client as the
 //! relay does). After every update the token entities must be the mirror's
-//! tokens. The last test runs against a real server, and only when
+//! tokens. The last two tests run against a real server, and only when
 //! `PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.
 
 #![cfg(feature = "http")]
@@ -28,9 +28,10 @@ use control_plane::{
     projection_event, worker_event,
 };
 use petritype::Filter;
+use petritype::control::{ControlKind, Value as ControlValue};
 use petritype_bevy::{
-    HttpTransport, InnerStatus, InnerWindows, OpenInnerWindow, OuterNotes, ResetNet, RunMode,
-    SidePanel, StepPhase, Stepper, TokenFilter,
+    HttpTransport, InnerStatus, InnerWindows, NetEvents, OpenInnerWindow, OuterNotes, PressAnswer,
+    PressStatus, ResetNet, RunMode, SidePanel, StepPhase, Stepper, TokenFilter,
 };
 
 const NET: &str = "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e";
@@ -1996,6 +1997,120 @@ fn a_filter_the_relay_holds_for_a_connection_that_projects_nothing_is_cleared() 
     assert_mirror_exact(&mut rig.app);
 }
 
+// ----- a net's own controls ------------------------------------------------------------------
+
+/// Presses `control` with `value` through `NetEvents::press`, as the legend
+/// does: `None` once it is sent, or the answer at once when the connection
+/// could not send it.
+fn send_press(app: &mut App, control: &str, value: ControlValue) -> Option<PressAnswer> {
+    let control = control.to_string();
+    app.world_mut()
+        .run_system_once(move |mut net: NetEvents| net.press(&control, value.clone()))
+        .expect("the press runs")
+}
+
+/// Updates the app until the answer to the press of `control` comes, for
+/// `patience` at most.
+#[track_caller]
+fn press_answer(app: &mut App, control: &str, patience: Duration) -> PressAnswer {
+    let started = Instant::now();
+    loop {
+        update(app);
+        let answers = app
+            .world_mut()
+            .run_system_once(|mut net: NetEvents| net.press_answers())
+            .expect("the answers are read");
+        if let Some(answer) = answers.into_iter().next() {
+            assert_eq!(answer.control, control);
+            return answer;
+        }
+        assert!(
+            !matches!(phase(app), Phase::Closed(_)) && started.elapsed() < patience,
+            "no answer to the press of {control}: phase {:?}",
+            phase(app)
+        );
+        std::thread::sleep(NAP);
+    }
+}
+
+/// Presses and waits for the answer.
+#[track_caller]
+fn press(app: &mut App, control: &str, value: ControlValue, patience: Duration) -> PressAnswer {
+    send_press(app, control, value).unwrap_or_else(|| press_answer(app, control, patience))
+}
+
+/// A press goes to the server's `POST /press` with its control, and its
+/// value when it has one, and the answer comes back as the press's:
+/// `nothing` with its reason; `pressed`, held until the stream brings the
+/// event the press caused; and a refusal with the protocol's code.
+#[test]
+fn a_press_goes_to_its_route_and_its_answer_comes_back() {
+    let mut rig = Rig::live(python_state(1));
+    let route = net_path("/press");
+
+    rig.cp.once(
+        "POST",
+        &route,
+        Answer::ok(
+            json!({"status": "nothing", "reason": "Change is not fireable",
+                          "marking_version": 0}),
+        ),
+    );
+    let answer = press(&mut rig.app, "change", ControlValue::None, PATIENCE);
+    assert_eq!(
+        (answer.status, answer.reason.as_deref()),
+        (PressStatus::Nothing, Some("Change is not fireable"))
+    );
+    let sent = rig.cp.wait_answered("POST", &route, 1);
+    assert_eq!(
+        sent.json(),
+        json!({"control": "change"}),
+        "a button has no value"
+    );
+
+    rig.cp.once(
+        "POST",
+        &route,
+        Answer::ok(json!({"status": "pressed", "marking_version": 1})),
+    );
+    assert_eq!(
+        send_press(&mut rig.app, "car", ControlValue::Text("Taxi".into())),
+        None
+    );
+    let sent = rig.cp.wait_answered("POST", &route, 2);
+    assert_eq!(sent.json(), json!({"control": "car", "value": "Taxi"}));
+    let id = rig.lines.id_of("press");
+    idle(&mut rig.app, 30);
+    assert_eq!(rig.lines.answer_at(&id), None, "the answer is held");
+    rig.event(
+        "added",
+        json!({"place": "Receiving", "id": "9", "label": "Taxi",
+               "marking_version": 1, "running": false}),
+    );
+    let answer = press_answer(&mut rig.app, "car", PATIENCE);
+    assert_eq!((answer.status, answer.reason), (PressStatus::Pressed, None));
+    assert_eq!(read(&mut rig.app, |view| view.count(RECEIVING)), 9);
+
+    rig.cp.once(
+        "POST",
+        &route,
+        Answer::status(
+            404,
+            json!({"detail": "the net declares no control 'nope'", "reason": "unknown_control"}),
+        ),
+    );
+    let answer = press(&mut rig.app, "nope", ControlValue::None, PATIENCE);
+    assert_eq!(
+        (answer.status, answer.reason.as_deref()),
+        (
+            PressStatus::Error("unknown_control".into()),
+            Some("the net declares no control 'nope'")
+        )
+    );
+    assert_eq!(phase(&rig.app), Phase::Live);
+    assert_mirror_exact(&mut rig.app);
+}
+
 // ----- a real server -----------------------------------------------------------------------
 
 /// Goes live on a real server's net, takes one step, resets it, and says
@@ -2077,4 +2192,73 @@ fn a_real_server_goes_live_steps_and_resets() {
         remote(&app).generation(),
         remote(&app).runtime()
     );
+}
+
+/// Presses a real server's net's controls and says what it answered: a
+/// control the net does not declare, which the runtime refuses with
+/// `unknown_control`, and the net's first button, if it has one, which the
+/// runtime runs or answers `nothing`. Skips as the test above does, and
+/// when the net declares no control (its runtime may predate them).
+#[test]
+fn a_real_server_presses_a_control() {
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let (Some(server), Some(net), Some(token)) = (
+        var("PETRITYPE_SERVER_URL"),
+        var("PETRITYPE_NET_ID"),
+        var("PETRITYPE_TOKEN"),
+    ) else {
+        eprintln!(
+            "skipping: set PETRITYPE_SERVER_URL, PETRITYPE_NET_ID and PETRITYPE_TOKEN (scope \
+             operate) to press a control of a net loaded on a petritype-server"
+        );
+        return;
+    };
+    let mut app = headless(RemoteNet::connect_http(&server, &net, &token));
+    app.insert_resource(TimeUpdateStrategy::Automatic);
+    let started = Instant::now();
+    while phase(&app) != Phase::Live {
+        update(&mut app);
+        assert!(
+            !matches!(phase(&app), Phase::Closed(_)) && started.elapsed() < 6 * PATIENCE,
+            "waiting for the connection to go live: phase {:?}",
+            phase(&app)
+        );
+        std::thread::sleep(NAP);
+    }
+    let controls = read(&mut app, |view| view.controls());
+    if controls.is_empty() {
+        eprintln!("skipping: net {net} declares no controls");
+        return;
+    }
+    eprintln!(
+        "controls: {:?}",
+        controls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+    );
+
+    let undeclared = "a control no net declares";
+    let answer = press(&mut app, undeclared, ControlValue::None, 6 * PATIENCE);
+    assert_eq!(
+        answer.status,
+        PressStatus::Error("unknown_control".into()),
+        "{answer:?}"
+    );
+
+    if let Some(button) = controls
+        .iter()
+        .find(|control| matches!(control.kind, ControlKind::Button))
+    {
+        let version = remote(&app).marking_version();
+        let answer = press(&mut app, &button.name, ControlValue::None, 6 * PATIENCE);
+        assert!(
+            matches!(answer.status, PressStatus::Pressed | PressStatus::Nothing),
+            "{answer:?}"
+        );
+        eprintln!(
+            "pressed {}: {:?} {:?}, version {version} to {}",
+            button.name,
+            answer.status,
+            answer.reason,
+            remote(&app).marking_version()
+        );
+    }
 }

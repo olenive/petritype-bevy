@@ -706,8 +706,10 @@ struct Call {
     sets_filter: bool,
 }
 
-/// The methods that act on the outer net only (protocol §12.3).
-const OUTER_ONLY: [&str; 6] = ["step", "start", "stop", "reset", "enable", "disable"];
+/// The methods that act on the outer net only (protocol §6.6, §12.3).
+const OUTER_ONLY: [&str; 7] = [
+    "step", "start", "stop", "reset", "enable", "disable", "press",
+];
 
 /// The route for `method` with `params`, from the connection whose client
 /// id is `client`, or the error to answer without a request: `unsupported`
@@ -861,6 +863,15 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
             "/transitions/{}/{method}",
             segment(name("transition")?)
         )),
+        // A press that fires a transition is answered once the firing has
+        // landed, as a step is.
+        "press" => {
+            name("control")?;
+            Call {
+                body: Some(body(&["control", "value"])),
+                ..post("/press")
+            }
+        }
         other => {
             return Err((
                 "unsupported",
@@ -1384,6 +1395,30 @@ mod tests {
         assert_eq!(call.body, Some(json!({"place": "A", "token": {"id": 1}})));
         let call = route_of("disable", &json!({"transition": "Sort"}));
         assert_eq!(call.path, "/transitions/Sort/disable");
+        // A press carries its value when it has one; `null` is none.
+        let call = route_of("press", &json!({"control": "car", "value": "Taxi"}));
+        assert_eq!(
+            (
+                call.post,
+                call.path.as_str(),
+                call.timeout,
+                call.changes_state,
+                &call.net
+            ),
+            (true, "/press", READ_TIMEOUT, true, &Addressed::Outer)
+        );
+        assert_eq!(call.body, Some(json!({"control": "car", "value": "Taxi"})));
+        let call = route_of("press", &json!({"control": "car", "value": ""}));
+        assert_eq!(call.body, Some(json!({"control": "car", "value": ""})));
+        let call = route_of("press", &json!({"control": "lights", "value": false}));
+        assert_eq!(
+            call.body,
+            Some(json!({"control": "lights", "value": false}))
+        );
+        let call = route_of("press", &json!({"control": "change"}));
+        assert_eq!(call.body, Some(json!({"control": "change"})));
+        let call = route_of("press", &json!({"control": "change", "value": null}));
+        assert_eq!(call.body, Some(json!({"control": "change"})));
 
         for method in ["describe", "load", "set_param", "shutdown"] {
             let (code, _) = route(method, &json!({}), CLIENT).expect_err("no route");
@@ -1395,6 +1430,9 @@ mod tests {
         let (code, message) = route("distinct", &json!({}), CLIENT).expect_err("no key");
         assert_eq!(code, "invalid_params");
         assert!(message.contains("`key`"), "{message}");
+        let (code, message) = route("press", &json!({"value": 3}), CLIENT).expect_err("no control");
+        assert_eq!(code, "invalid_params");
+        assert!(message.contains("`control`"), "{message}");
     }
 
     #[test]

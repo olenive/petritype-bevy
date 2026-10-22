@@ -14,8 +14,8 @@ mod common;
 
 use common::*;
 use petritype_bevy::{
-    Layout, PlaceState, PlaceView, ResetNet, RunMode, StepPhase, Stepper, TokenValue, Tween,
-    ViewMode,
+    Layout, LayoutRes, PlaceState, PlaceView, ResetNet, RunMode, StepPhase, Stepper, ToBevy,
+    TokenValue, Tween, ViewMode,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -39,7 +39,7 @@ fn request_step(app: &mut App) {
 }
 
 fn layout(app: &App) -> &Layout {
-    app.world().resource::<Layout>()
+    app.world().resource::<LayoutRes>()
 }
 
 fn revision(app: &App) -> u64 {
@@ -132,10 +132,12 @@ fn a_python_step_plays_in_then_out_and_never_runs() {
     // waiting at the transition while the consumed one travels to it.
     let centre = layout(&app)
         .position_of_transition(SORT)
-        .expect("Sort is laid out");
+        .expect("Sort is laid out")
+        .to_bevy();
     let slot = layout(&app)
         .position_of_token(SORTING, 0)
-        .expect("Sorting has a first slot");
+        .expect("Sorting has a first slot")
+        .to_bevy();
     assert!(token_view(&mut app, token(9)).is_some());
     assert_eq!(count_departing(&mut app), 1);
     assert_eq!(token_position(&app, token(9)), centre);

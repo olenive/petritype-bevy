@@ -28,12 +28,13 @@
 //!
 //! # Where things are
 //!
-//! - [`PetritypePlugin`] is the one to add. It is [`MirrorPlugin`] plus
-//!   [`RenderPlugin`].
+//! - [`PetritypePlugin`] is the one to add. It is [`MirrorPlugin`],
+//!   [`ThumbnailPlugin`] and [`RenderPlugin`].
 //! - [`MirrorPlugin`] is the half that needs no window: [`NetRes`], the
-//!   [`Layout`], the run modes ([`RunMode`], [`Pace`], [`Executor`],
-//!   [`Stepper`]), and the systems that keep [`ViewIndex`], [`PlaceView`],
-//!   [`TransitionView`], [`TokenView`] and [`EdgeView`] equal to the net.
+//!   [`Layout`] (held in [`LayoutRes`]), the run modes ([`RunMode`],
+//!   [`Pace`], [`Executor`], [`Stepper`]), and the systems that keep
+//!   [`ViewIndex`], [`PlaceView`], [`TransitionView`], [`TokenView`] and
+//!   [`EdgeView`] equal to the net.
 //!   It runs under `MinimalPlugins`, which is how it is tested. A token
 //!   moves along the arrow drawn for its edge, a [`Tween`] through the
 //!   arrow's own points, and every move takes the time [`Pace`] gives it
@@ -43,7 +44,9 @@
 //!   with [`Ghosting`] it draws hub places as small ghosts beside each
 //!   transition that uses them ([`GhostView`]). The [`ViewFilter`] resource
 //!   narrows the view to one cluster, laid out on its own, or to a set of
-//!   them, each in its frame.
+//!   them, each in its frame. The layout is the `petritype-layout` crate,
+//!   re-exported here, and gives positions as its own [`Point`] and frames
+//!   as [`Bounds`]; [`ToBevy`] turns them into Bevy's `Vec2` and `Rect`.
 //! - Every system reads the net through a [`NetReader`], which hands out a
 //!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
 //!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
@@ -117,6 +120,41 @@
 //!   the process, and with [`TokenFilter::projected`] the connection is
 //!   projected through the filter ([`RemoteNet::project`]): the process no
 //!   longer tells of the hidden tokens, and the counts stay true.
+//! - [`ThumbnailPlugin`] keeps the activity of the nets shown, headless
+//!   too: [`Activities`] holds a [`NetActivity`] for the net the canvas
+//!   shows and one for each inner view open beside it, each the
+//!   `petritype-activity` model of that net with a whole-net layout and
+//!   grid of its own, fed the events the mirror drains and the counts it
+//!   holds, ticked every frame, and started afresh whenever the net's
+//!   [`Epoch`] moves. With an `Assets<Image>` it paints the canvas's
+//!   thumbnail, a pixel per cell, into [`ThumbnailImage`]. The render half
+//!   shows that texture in the thumbnail panel at the canvas's bottom-right
+//!   corner ([`ThumbnailPanel`]), where a click on a cell pans the camera
+//!   to its node, and the activity settings window above it
+//!   ([`ActivityWindow`]), a control per field of the settings, capped to
+//!   the room under the bar and scrolled by the wheel. The thumbnail's
+//!   controls, above the panel while the pointer is over it, move the
+//!   history along a slider, step it, play it, jump it to the oldest kept
+//!   and back to the live thumbnail, flip its mode, and show and hide the
+//!   window with a cog, as `G` does at any time. Under
+//!   Activate, with the settings' `decay_in_drawing` on, the drawing's
+//!   places and transitions take their colours from the same levels. Each
+//!   model is recorded while [`RecordSettings::on`], by default a ring of
+//!   ten minutes at 100 ms a bin, with an event log of its last 100 000
+//!   entries beside it; [`SaveRecord`] writes the canvas's record and log
+//!   as JSON ([`LastSave`] says where), and [`History`] replays either in
+//!   the panel, outlined while it does, as its controls move it, while the
+//!   recording goes on: by bin, or in [`HistoryMode::Events`] an entry per
+//!   [`RecordSettings::dwell`]. While [`RecordSettings::drawing`] is on, as
+//!   it is by default, the canvas's drawing follows the history too: the
+//!   live tokens hide, their entities kept, and each place holds a
+//!   [`HistoryDisc`] per token the history's fold counts there, with no
+//!   label or badge, its count text reads that count, and the places and
+//!   transitions take their colours from the fold's levels. A frame in the
+//!   theme's active colour runs along the canvas's edge, left of the
+//!   inspector and the side panel while they are open, with the history's
+//!   position captioned under the bar, the inspector's first row says
+//!   `live`, and the panes, which stay live, draw at half opacity.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -157,6 +195,13 @@
 //! (faster), as the speed control's buttons do, open or not. While the
 //! speed control's box is typed in, the keys are the box's: digits,
 //! `Backspace`, `Enter` to set the time and `Escape` to drop what was typed.
+//! `M` hides and shows the thumbnail panel, and `G` the activity settings
+//! window, as the cog in the thumbnail's controls does. `H` turns the
+//! thumbnail's history on and off, and the drawing's with it while
+//! [`RecordSettings::drawing`] is on, `E` flips it between the record's bins
+//! and the event log's entries, on or off, and `,` and `.` step it a bin
+//! or an entry back and on, turning it on at the newest first: the keys of
+//! the controls' mode button and steps.
 //! `L` folds and unfolds the legend, and `1` to `9` press its rows; while
 //! a row's box is typed in, the keys are the box's, as the speed
 //! control's.
@@ -171,7 +216,9 @@
 //! Insert [`ViewMode::ReadOnly`] to make the view a pure viewer, for a net
 //! somebody else drives. The Step, Repeat Step, Activate and Reset buttons
 //! are not spawned and `Space`, `Right` and `R` do nothing; Speed, Theme,
-//! Fit, Inspector, Filter, their keys (`-`, `+`, `T`, `F`, `I`, `K`) and
+//! Fit, Inspector, Filter, the thumbnail panel, its history and the
+//! settings window, their keys (`-`, `+`, `T`, `F`, `I`, `K`, `M`, `G`,
+//! `H`, `E`, `,`, `.`) and
 //! `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
 //! `start`, `stop` or `reset`. The legend stays, and folds with `L`, but
@@ -189,14 +236,16 @@
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![forbid(unsafe_code)]
 
+mod activity_window;
 mod camera;
 mod controls;
+mod convert;
 mod filter;
 mod filter_bar;
+mod history_view;
 mod inner_nets;
 mod inner_views;
 mod inspector;
-mod layout;
 mod legend;
 mod local_views;
 mod mirror;
@@ -211,28 +260,34 @@ mod run;
 mod selection;
 mod speed;
 mod theme;
+mod thumbnail;
+mod thumbnail_panel;
 mod view;
 
 use bevy::prelude::*;
 
+pub use activity_window::ActivityWindow;
 pub use camera::{
     CLICK_SLOP, CameraPlugin, FitMargin, INSPECTOR_WIDTH, UiPointer, ViewCamera, ZOOM_RANGE,
     fit_room, fit_view, screen_to_world, zoom_about,
 };
 pub use controls::BAR_HEIGHT;
+pub use convert::ToBevy;
 pub use filter::{FilterBar, HiddenTokens, TokenFilter};
 pub use filter_bar::FILTER_BAR_WIDTH;
+pub use history_view::HistoryDisc;
 pub use inner_views::{Hovered, InnerWindow, InnerWindows, OpenInnerWindow, PaneClick, SidePanel};
-pub use layout::{
-    Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, TOKEN_CAPACITY,
-};
 pub use legend::Legend;
-pub use mirror::{MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
+pub use mirror::{LayoutRes, MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use pane::{
     OUTER_FLASH_DURATION, OUTER_NOTE_DURATION, OuterFlash, OuterNotes, PANE_SPACING, Pane,
 };
 pub use pane_render::{
     PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
+};
+pub use petritype_layout::{
+    Bounds, Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, Point,
+    TOKEN_CAPACITY,
 };
 pub use reader::{
     ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
@@ -253,13 +308,19 @@ pub use selection::{
 };
 pub use speed::SpeedPanel;
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
+pub use thumbnail::{
+    Activities, History, HistoryMode, LastSave, NetActivity, RecordSettings, SaveRecord,
+    ThumbnailImage, ThumbnailPlugin, ThumbnailSystems,
+};
+pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, FilteredOut, Flash, GhostView,
     InPane, PlaceFlash, PlaceState, PlaceView, TokenColour, TokenOverflow, TokenView,
     TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
-/// Mirror a net and draw it: [`MirrorPlugin`] and [`RenderPlugin`] together.
+/// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and
+/// [`RenderPlugin`] together.
 ///
 /// Add this after `DefaultPlugins`, and insert a [`NetRes`] or a
 /// [`RemoteNet`] before the app runs.
@@ -268,6 +329,6 @@ pub struct PetritypePlugin;
 
 impl Plugin for PetritypePlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((MirrorPlugin, RenderPlugin));
+        app.add_plugins((MirrorPlugin, ThumbnailPlugin, RenderPlugin));
     }
 }

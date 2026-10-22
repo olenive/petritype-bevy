@@ -20,7 +20,7 @@ use common::*;
 use petritype::{EdgeInfo, EdgeKind, Filter, KeyValue};
 use petritype_bevy::{
     CanvasClick, Clustering, EdgeView, EdgeViewKind, Executor, FilterBar, FilteredOut,
-    HiddenTokens, Layout, NetRes, StepPhase, Stepper, TokenFilter, ViewFilter,
+    HiddenTokens, Layout, LayoutRes, NetRes, StepPhase, Stepper, ToBevy, TokenFilter, ViewFilter,
 };
 
 const FOREST: PlaceId = PlaceId::new(0);
@@ -493,7 +493,9 @@ fn wild_and_cold(name: &str) -> String {
 #[test]
 fn the_token_filter_composes_with_the_view_filter() {
     let (mut app, _handle) = live_with(usize::MAX, wild_and_cold);
-    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')));
+    app.insert_resource(LayoutRes(
+        Layout::default().with_clustering(Clustering::NamePrefix('/')),
+    ));
     filter(&mut app).toggle("class", "Bird".into());
     update(&mut app);
     assert_eq!(drawn(&mut app).len(), 3);
@@ -865,9 +867,10 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
     };
     let first_slot = app
         .world()
-        .resource::<Layout>()
+        .resource::<LayoutRes>()
         .position_of_token(FOREST, 0)
-        .expect("a slot");
+        .expect("a slot")
+        .to_bevy();
     assert!(
         fox_at.distance(first_slot) < 0.01,
         "{fox_at} vs {first_slot}"

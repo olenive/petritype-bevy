@@ -276,12 +276,13 @@ blocking, on `std` threads.
   /transitions/{name}/enable` or `/disable`; since slice 12, `query` `POST
   /query` with `{filter?, token_limit?}`, `distinct` `GET
   /distinct?key=&places=` (`places` repeated, one parameter a place), and
-  `set_filter` `POST /filter` with `{filter?}`. An inner net's `path` and
+  `set_filter` `POST /filter` with `{filter?}`; since 2026-10-19, `press`
+  `POST /press` with `{control, value?}` (§3.11). An inner net's `path` and
   `nested_id` (§3.5) ride the reads as query parameters, after the
   method's own (`get_state`, `get_log`, `get_token`, `get_place_tokens`,
   `distinct`), and the bodies of `inject`, `query` and `set_filter` as
-  fields; `step`, `start`, `stop`, `reset`, `enable` and `disable` act on
-  the outer net only, and one that names an inner net is answered
+  fields; `step`, `start`, `stop`, `reset`, `enable`, `disable` and `press`
+  act on the outer net only, and one that names an inner net is answered
   `invalid_params` without a request, as a net process answers it, where
   the server would drop the address and drive the outer net. The client
   id (§3.6) rides last, as `client=`, on the reads the server projects
@@ -1182,7 +1183,8 @@ beside the net: the viewer never executes a control.
   `Net::press`, answered at once; whatever the control did is in the log,
   which the mirror drains as it drains a step's, so a press that fires
   plays as a firing does. Remote, it sends `press {control, value?}` (no
-  `value` for a button; a slider's whole number as an integer), whose
+  `value` for a button; a slider's whole number as an integer; over HTTP
+  `POST /press`, since 2026-10-19, refused as `unsupported` until then), whose
   answer, `Pending::Press`, becomes `Outcome::Press { control, status,
   reason }` (an error's code the status, its message the reason), handed
   over by `NetEvents::press_answers`. A press in process that the net
@@ -2478,6 +2480,149 @@ Slices, each with tests, each approved before it starts:
   rather than being asked again: over HTTP the answer often overtakes the
   stream on a running net, and asking again until the two met would poll
   for as long as the net ran. On a pipe an answer is never ahead.
+- **The layout is a crate of its own** (2026-10-19): `petritype-layout`
+  in petritype-rs, depending on the core alone, so that a renderer that is
+  not Bevy draws with the same layout. The algorithm and its tests moved
+  unchanged; before `src/layout.rs` went, the two gave the same positions,
+  frames and ghosts to the bit on 48 nets under every setting. The crate
+  speaks in its own `Point` and `Bounds`, and the orphan rule keeps a
+  `From` impl to `Vec2` and `Rect` out of this crate, so the viewer
+  converts with `ToBevy` where a value arrives. `Layout` is no Bevy
+  resource there, so the viewer holds it in `LayoutRes`, a newtype as
+  `NetRes` is, which derefs to it: a configured layout goes in as
+  `insert_resource(LayoutRes(Layout::default()...))`.
+- **The activity thumbnail** (2026-10-19, the activity thumbnail spec's
+  step 3). `ThumbnailPlugin` keeps one `petritype-activity` model per net
+  shown, the canvas's and each inner view's beside it, in `Activities`.
+  The canvas's takes the frame's `PetritypeEvent`s, so a net in process
+  and a remote net feed it the same core events, the remote mirror's
+  translated from the wire; an inner view's takes the events its view
+  applied in the frame. After the events, each place's count and each
+  transition's in-flight state are read from the mirror whenever its
+  version moved, which covers the counts the wire gives with no event and
+  every resync, since a whole state read again moves the epoch and the
+  model is built afresh from it. A model is built afresh whenever the
+  net's `Epoch` moves (a rebuild for another net, a descend or ascend, a
+  reload, a resync, a reset) and when the layout's direction, clustering
+  or ghosting changes, and the frame's events are dropped then, since they
+  may be the old net's. A change of the view filter alone keeps it: the
+  thumbnail is of the whole net, from a whole-net layout each model keeps
+  beside it, computed with `LayoutRes`'s configuration but never read
+  from `LayoutRes`. A remote net has no core `Topology`, so the models and
+  grids are built from ids and names (`Activity::named`,
+  `Grid::from_layout_named`, added to the activity crate for this). One
+  texture, the canvas's thumbnail, is painted every frame, and the panel
+  shows it at a whole number of pixels a cell; the inner views' models
+  are kept and fed but draw no thumbnail of their own until one is shown
+  on the canvas, where it gets a model of its own. The panel and the
+  settings window share one column at the canvas's bottom-right, so that
+  they cannot overlap, and a test lays them out with the bar and the
+  legend as the speed control's test does. `M` and `G` join the bar's key
+  table; neither has a bar button, the bar being full, and the settings
+  window's is in the panel's title. Under Activate the decay replaces the
+  place highlights and the idle and fireable transition colours; the
+  running, failed, chosen and switched-off colours stay, and so does a
+  place filled by its token, which the traffic light's lamp needs.
+- **The thumbnail panel, polished** (2026-10-20, after Oleg's first two
+  looks). The title's word `Activity` goes, and with it the header: a
+  header holding the button alone left an empty band over the thumbnail
+  and kept the panel wide. The settings button lies over the thumbnail's
+  top-right corner, positioned on its own inside the panel's padding,
+  covering a few cells while shown and taking no room shown or hidden; it
+  is displayed only while the pointer is over the panel, read from the
+  `Interaction` the panel, the thumbnail and the button each carry, as the
+  filter bar and the inspector read their roots'. The panel is the
+  thumbnail and its padding, at least 112 by 40 pixels with the thumbnail
+  centred: the button is 92.4 pixels wide and 19.6 high in the bundled
+  font at 13 pixels, and a tiny net still has a panel to point at (the
+  parcel net's thumbnail is 4 by 28). Bevy's bundled font, the FiraMono
+  subset, maps printable ASCII alone (95 code points in its `cmap`), so
+  the cog is a texture drawn at startup, 14 pixels square, a ring with
+  eight teeth round a hole in the theme's button text colour, painted
+  again when the theme changes. The word `settings` stays beside it: a cog
+  alone would leave its name to the tooltip, which opens right of the
+  pointer and at that corner would run off the window.
+- **The thumbnail's controls in one panel** (2026-10-21, after the record
+  and the event log). The settings button, the history's bar and its play
+  button were three things in three places; Oleg asked for one control
+  panel above the thumbnail, shown while the pointer is over the panel or
+  the controls, covering no cell: the slider on top, then a row of drawn
+  buttons (to the oldest, one back, play or pause, one forward, to the
+  newest, the mode as an hourglass or a ladder, the cog), then the line
+  saying what is shown, `live` when the history is off. The controls are
+  centred over the thumbnail with a 2 px gap and overhang both sides when
+  wider, because thumbnails will stand side by side and cannot be asked to
+  fit their controls; they slide left only to stay on the canvas. The
+  controls turn the history on, and the jump to the newest turns it off,
+  so `H` is a shortcut; a 1 px outline in the lit colour is the panel's one
+  cue that it shows the history. The steps and ends are chevrons, single
+  and double as in pagination, a different family from the solid play
+  triangle. The settings window climbs to clear the controls and is capped
+  to the room between the bar and the controls, scrolling with the wheel
+  as the inspector does. The cog stands alone now, so the tooltip opens
+  left of the pointer when there is no room to its right, and above it
+  when there is none below.
+- **The drawing follows the history** (2026-10-21, after the controls).
+  The thumbnail could show a past bin or entry while the canvas stayed
+  live; Oleg wanted the review on the drawing itself, with its names and
+  arcs. While the history shows a fold and `RecordSettings::drawing` is on
+  (the default; the settings window's *Drawing follows history* row), the
+  canvas's drawing takes everything from the fold, in either mode and
+  whatever the run mode. Colours: the decay colours of the drawing palette,
+  a transition in flight in the fold in the running colour, one whose
+  failure is fresh in the failed colour, every other at its glow, so none
+  draws fireable, which the fold does not know; the live place highlights
+  (and the ghosts' copies of them), the step's chosen transition, the
+  failure flashes and the outer flashes do not draw, and a place filled by
+  its token takes its glow, the token being live. Tokens: the live tokens
+  hide with their entities, tweens and `Departing` state kept, so the step
+  machine, which waits on tweens, is not held up; each place shown holds a
+  `HistoryDisc` per token the fold counts, at the slots the live tokens take
+  at rest, capped by the place's slots, in the theme's plain token colour,
+  with no label, badge, tween or tooltip, since the log holds ids and
+  counts and no values; the count text reads the fold's count plainly.
+  Edges and names draw as ever and nothing moves along the edges: the pulse
+  on the transition and the discs changing count show the order, and
+  movement waits until it has been seen on the canvas. What stays live: the
+  run controls, the speed, the filter and the record; the inspector, the one
+  place with token values, its first row `live` in the frame's colour; a
+  place's tooltip says the fold's count and a transition's its name alone;
+  a click selects and, as ever, fires nothing, and a hidden token is not
+  there to pick, so a click on its slot picks the place. The panes stay
+  live and draw at half opacity meanwhile, a veil per pane camera in the
+  page colour at half alpha over its drawing, so that the two times on
+  screen are told apart. The cue: a frame round the canvas, left of the
+  inspector and the side panel while they are open, that takes no
+  pointer, a 2 px inset border in the theme's active colour, and a
+  caption centred under the bar (the legend has the top-left and the
+  inspector the right) with the history's time text and, by event, a
+  line saying what the entry at the position did, `fired dispatch: inbox
+  -2, queue +1`, with the net's names, cut as a tooltip is. One accessor
+  decides for the frame, `DrawingSource`: the fold while the drawing
+  follows, the live model under Activate with the decay in the drawing,
+  nothing otherwise; the colour systems, the discs, the counts, the veils,
+  the tooltip and the inspector all ask it, while the frame and its caption
+  show with the history and the setting on, before the first fold too, so
+  that they come in the same frame as the thumbnail's outline.
+  `History::fold` is
+  called once a frame, after the history moves, and its model copied into a
+  resource that the thumbnail paints and the accessor hands out, so that
+  the systems reading it stay read-only. The discs are headless view
+  entities kept by `ThumbnailPlugin`, as the mirror's are; `RenderPlugin`
+  gives them the token disc. Tested headless: in `tests/drawing_history.rs`,
+  each place's discs counting the fold at an entry with the live tokens
+  hidden, and gone with the live tokens shown and the mirror exact when the
+  history turns off; a step over a `Fired` entry moving a disc from the
+  place taken from to the place put to; a live Repeat Step completing
+  underneath while the discs hold until the history moves; a click
+  selecting a transition and firing nothing, the history on or off; the
+  setting off, the thumbnail the fold's and the drawing live. In the crate:
+  the colours at the newest entry matching the live decayed drawing's
+  within one dwell, a `Fired` entry's transition at its brightest, one in
+  flight running and the counts reading the fold; the frame and its caption,
+  one line by bin and two by event, absent with the history or the setting
+  off, and the line for every kind of entry; a pane's veil at half alpha
+  while the drawing follows and hidden after.
 - **Not in these slices:** enable and disable from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
   richer local token view (`local()` is where it would go); the

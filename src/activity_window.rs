@@ -1,0 +1,1198 @@
+//! The activity settings window: a control per field of
+//! [`ActivitySettings`], in a panel like the speed control's.
+//!
+//! Bevy UI, so this needs `DefaultPlugins`; it is added with the control
+//! bar by [`RenderPlugin`](crate::RenderPlugin). It sits at the canvas's
+//! bottom-right corner, above the thumbnail panel and its controls, hidden
+//! at first; `G` and the cog in the thumbnail's controls show and hide it
+//! ([`ActivityWindow::open`]).
+//!
+//! One row per field. A number is a slider, the speed control's track and
+//! thumb with the value beside it: linear for a jump, a fraction or a gain,
+//! logarithmic for a half-life and a count, so that halving is the same
+//! slide wherever the thumb is. A choice is a button lit while on: *Glow
+//! adds up* ([`GlowMode::Sum`]), *Decay in the drawing*, the hue, each
+//! layer's clock, the count curve and the staleness dim. Sliding the dim's
+//! half-life turns the dim on.
+//!
+//! Under them, the rows of the [`RecordSettings`]: *Record*, lit while the
+//! nets shown are recorded and their events logged; the record's bin, 10 ms
+//! to 10 s, its length, 10 s to an hour, and the events the log keeps,
+//! 1 000 to 1 000 000, with a note that a new bin, length or count starts
+//! anew; the replay speed, 0.1 to 100 bins per bin width; the step, 50 ms
+//! to 5 s, how long the history shows each entry of the log; *Drawing
+//! follows history*, lit while the canvas's drawing follows the history as
+//! the thumbnail does; and *Save record*, which saves the canvas's record
+//! and its log ([`SaveRecord`])
+//! and shows where the record went, or why it did not, beside the button
+//! for a few seconds. The record's directory is set by the app.
+//!
+//! The window's height is capped to the room above the thumbnail's
+//! controls, which the thumbnail panel sets from the primary window's
+//! height. Under the title, the rows are in a node of their own that scrolls
+//! when they do not fit, under the mouse wheel while the pointer is over
+//! the window, as the inspector scrolls.
+//!
+//! The window edits [`Activities::settings_mut`] and [`RecordSettings`] and
+//! nothing else, and everything it shows is read back from there, so a
+//! change an app makes shows here too. Nothing else reads the window.
+
+use std::time::Duration;
+
+use bevy::input::mouse::MouseWheel;
+use bevy::prelude::*;
+use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use petritype_activity::{ActivitySettings, Clock, CountCurve, GlowMode, HueMode};
+
+use crate::inspector::scroll_with_wheel;
+use crate::theme::{Paint, Palette, Theme};
+use crate::thumbnail::{Activities, LastSave, RecordSettings, SaveRecord};
+
+/// How wide a row's name is, in logical pixels.
+const NAME_WIDTH: f32 = 120.0;
+/// How wide a slider's track is.
+const TRACK_WIDTH: f32 = 120.0;
+/// How high a slider's track is: room to press it, the rail across its
+/// middle.
+const TRACK_HEIGHT: f32 = 16.0;
+/// How wide and high a slider's thumb is.
+const THUMB: f32 = 10.0;
+/// How wide the value beside a slider is.
+const VALUE_WIDTH: f32 = 72.0;
+/// The size of the window's text.
+const FONT_SIZE: f32 = 12.0;
+/// How long the Save record button's note stays.
+const SAVE_NOTE: Duration = Duration::from_secs(4);
+
+/// Whether the activity settings window is shown. Hidden at first; `G` and
+/// the cog in the thumbnail's controls show and hide it.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActivityWindow {
+    /// Whether the window is shown.
+    pub open: bool,
+}
+
+/// A number of the settings `S`, set with a slider.
+#[derive(Debug)]
+struct Slider<S> {
+    /// What the row is called.
+    name: &'static str,
+    /// The left end of the track.
+    min: f32,
+    /// The right end of the track.
+    max: f32,
+    /// Whether the track is logarithmic, equal distances equal ratios.
+    log: bool,
+    /// What follows the number: `s`, `firings`, or nothing.
+    unit: &'static str,
+    get: fn(&S) -> f32,
+    set: fn(&mut S, f32),
+}
+
+/// A choice of the settings `S`, set with a button lit while on.
+#[derive(Debug)]
+struct Flip<S> {
+    /// What the button says while off.
+    off: &'static str,
+    /// What the button says while on.
+    on: &'static str,
+    get: fn(&S) -> bool,
+    flip: fn(&mut S),
+}
+
+/// One row of the window, over the settings `S` it edits.
+#[derive(Debug)]
+enum Row<S> {
+    Slider(Slider<S>),
+    Flip(Flip<S>),
+}
+
+// Copied whatever `S` is: the rows hold names and function pointers.
+impl<S> Clone for Slider<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for Slider<S> {}
+impl<S> Clone for Flip<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for Flip<S> {}
+impl<S> Clone for Row<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S> Copy for Row<S> {}
+
+/// Which row a control is for: one of [`ROWS`], over the activity's
+/// settings, or one of [`RECORD_ROWS`], over the record's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKey {
+    Activity(usize),
+    Record(usize),
+}
+
+/// The fraction sliders' shape: 0 to 1.
+const fn fraction(
+    name: &'static str,
+    get: fn(&ActivitySettings) -> f32,
+    set: fn(&mut ActivitySettings, f32),
+) -> Row<ActivitySettings> {
+    Row::Slider(Slider {
+        name,
+        min: 0.0,
+        max: 1.0,
+        log: false,
+        unit: "",
+        get,
+        set,
+    })
+}
+
+/// A logarithmic slider from `min` to `max`.
+const fn ratio<S>(
+    name: &'static str,
+    (min, max): (f32, f32),
+    unit: &'static str,
+    get: fn(&S) -> f32,
+    set: fn(&mut S, f32),
+) -> Row<S> {
+    Row::Slider(Slider {
+        name,
+        min,
+        max,
+        log: true,
+        unit,
+        get,
+        set,
+    })
+}
+
+/// Every row of the activity, top to bottom: a control per field of
+/// [`ActivitySettings`].
+const ROWS: [Row<ActivitySettings>; 19] = [
+    Row::Flip(Flip {
+        off: "Glow adds up",
+        on: "Glow adds up",
+        get: |s| s.glow == GlowMode::Sum,
+        flip: |s| {
+            s.glow = match s.glow {
+                GlowMode::Peak => GlowMode::Sum,
+                GlowMode::Sum => GlowMode::Peak,
+            }
+        },
+    }),
+    Row::Flip(Flip {
+        off: "Decay in the drawing",
+        on: "Decay in the drawing",
+        get: |s| s.decay_in_drawing,
+        flip: |s| s.decay_in_drawing = !s.decay_in_drawing,
+    }),
+    Row::Flip(Flip {
+        off: "Hue: kind",
+        on: "Hue: flow",
+        get: |s| s.hue == HueMode::Flow,
+        flip: |s| {
+            s.hue = match s.hue {
+                HueMode::Kind => HueMode::Flow,
+                HueMode::Flow => HueMode::Kind,
+            }
+        },
+    }),
+    fraction("pulse jump", |s| s.pulse.jump, |s, v| s.pulse.jump = v),
+    Row::Flip(Flip {
+        off: "Pulse clock: wall",
+        on: "Pulse clock: firings",
+        get: |s| s.pulse.clock == Clock::Firings,
+        flip: |s| s.pulse.clock = other_clock(s.pulse.clock),
+    }),
+    ratio(
+        "pulse half-life",
+        (0.05, 10.0),
+        "s",
+        |s| s.pulse.half_life_secs,
+        |s, v| s.pulse.half_life_secs = v,
+    ),
+    ratio(
+        "pulse half-life",
+        (0.5, 100.0),
+        "firings",
+        |s| s.pulse.half_life_firings,
+        |s, v| s.pulse.half_life_firings = v,
+    ),
+    fraction("ember jump", |s| s.ember.jump, |s, v| s.ember.jump = v),
+    Row::Flip(Flip {
+        off: "Ember clock: wall",
+        on: "Ember clock: firings",
+        get: |s| s.ember.clock == Clock::Firings,
+        flip: |s| s.ember.clock = other_clock(s.ember.clock),
+    }),
+    ratio(
+        "ember half-life",
+        (1.0, 300.0),
+        "s",
+        |s| s.ember.half_life_secs,
+        |s, v| s.ember.half_life_secs = v,
+    ),
+    ratio(
+        "ember half-life",
+        (1.0, 1000.0),
+        "firings",
+        |s| s.ember.half_life_firings,
+        |s, v| s.ember.half_life_firings = v,
+    ),
+    fraction(
+        "distribute hit",
+        |s| s.distribute_hit,
+        |s, v| s.distribute_hit = v,
+    ),
+    Row::Flip(Flip {
+        off: "Count curve: halving",
+        on: "Count curve: log",
+        get: |s| s.count_curve == CountCurve::Log,
+        flip: |s| {
+            s.count_curve = match s.count_curve {
+                CountCurve::Halving => CountCurve::Log,
+                CountCurve::Log => CountCurve::Halving,
+            }
+        },
+    }),
+    ratio(
+        "half count",
+        (0.25, 32.0),
+        "",
+        |s| s.half_count,
+        |s, v| s.half_count = v,
+    ),
+    ratio(
+        "count cap",
+        (1.0, 1024.0),
+        "",
+        |s| s.count_cap,
+        |s, v| s.count_cap = v,
+    ),
+    fraction("flow gain", |s| s.flow_gain, |s, v| s.flow_gain = v),
+    Row::Flip(Flip {
+        off: "Staleness dim",
+        on: "Staleness dim",
+        get: |s| s.stale_half_life_secs.is_some(),
+        flip: |s| {
+            s.stale_half_life_secs = match s.stale_half_life_secs {
+                Some(_) => None,
+                None => ActivitySettings::default().stale_half_life_secs,
+            }
+        },
+    }),
+    ratio(
+        "dim half-life",
+        (1.0, 600.0),
+        "s",
+        |s| {
+            s.stale_half_life_secs
+                .or(ActivitySettings::default().stale_half_life_secs)
+                .unwrap_or(30.0)
+        },
+        |s, v| s.stale_half_life_secs = Some(v),
+    ),
+    fraction("dim floor", |s| s.stale_floor, |s, v| s.stale_floor = v),
+];
+
+/// Every row of the record, under the activity's: a control per field of
+/// [`RecordSettings`] but the directory, which the app sets.
+const RECORD_ROWS: [Row<RecordSettings>; 7] = [
+    Row::Flip(Flip {
+        off: "Record",
+        on: "Record",
+        get: |s| s.on,
+        flip: |s| s.on = !s.on,
+    }),
+    ratio(
+        "record bin",
+        (0.01, 10.0),
+        "s",
+        |s| s.bin.as_secs_f32(),
+        |s, v| s.bin = Duration::from_secs_f32(v),
+    ),
+    ratio(
+        "record length",
+        (10.0, 3600.0),
+        "s",
+        |s| s.length.as_secs_f32(),
+        |s, v| s.length = Duration::from_secs_f32(v),
+    ),
+    ratio(
+        "events kept",
+        (1000.0, 1_000_000.0),
+        "",
+        |s| s.events as f32,
+        |s, v| s.events = v.round() as usize,
+    ),
+    ratio(
+        "replay speed",
+        (0.1, 100.0),
+        "x",
+        |s| s.replay_speed,
+        |s, v| s.replay_speed = v,
+    ),
+    ratio(
+        "event step",
+        (0.05, 5.0),
+        "s",
+        |s| s.dwell.as_secs_f32(),
+        |s, v| s.dwell = Duration::from_secs_f32(v),
+    ),
+    Row::Flip(Flip {
+        off: "Drawing follows history",
+        on: "Drawing follows history",
+        get: |s| s.drawing,
+        flip: |s| s.drawing = !s.drawing,
+    }),
+];
+
+/// The record row the note follows: the events kept.
+const CLEARS_AFTER: RowKey = RowKey::Record(3);
+
+/// The note under the events kept: what a change to the bin, the length or
+/// the events kept does, a fresh record or a fresh log.
+const CLEARS_NOTE: &str = "A new bin, length or events kept starts anew.";
+
+/// What a slider of `rows` at `k` shows for `settings`: where its thumb
+/// sits and the value's text.
+fn slider_shown<S>(rows: &[Row<S>], k: usize, settings: &S) -> Option<(f32, String)> {
+    match rows.get(k)? {
+        Row::Slider(slider) => {
+            let value = (slider.get)(settings);
+            Some((slider.share(value), slider.text(value)))
+        }
+        Row::Flip(_) => None,
+    }
+}
+
+/// What a choice of `rows` at `k` shows for `settings`: whether it is on,
+/// and its button's words.
+fn flip_shown<S>(rows: &[Row<S>], k: usize, settings: &S) -> Option<(bool, &'static str)> {
+    match rows.get(k)? {
+        Row::Flip(flip) => {
+            let on = (flip.get)(settings);
+            Some((on, if on { flip.on } else { flip.off }))
+        }
+        Row::Slider(_) => None,
+    }
+}
+
+impl RowKey {
+    /// What its slider shows, from the two settings.
+    fn slider(self, activity: &ActivitySettings, record: &RecordSettings) -> Option<(f32, String)> {
+        match self {
+            RowKey::Activity(k) => slider_shown(&ROWS, k, activity),
+            RowKey::Record(k) => slider_shown(&RECORD_ROWS, k, record),
+        }
+    }
+
+    /// What its choice shows, from the two settings.
+    fn flip(
+        self,
+        activity: &ActivitySettings,
+        record: &RecordSettings,
+    ) -> Option<(bool, &'static str)> {
+        match self {
+            RowKey::Activity(k) => flip_shown(&ROWS, k, activity),
+            RowKey::Record(k) => flip_shown(&RECORD_ROWS, k, record),
+        }
+    }
+}
+
+/// The other clock.
+fn other_clock(clock: Clock) -> Clock {
+    match clock {
+        Clock::Wall => Clock::Firings,
+        Clock::Firings => Clock::Wall,
+    }
+}
+
+impl<S> Slider<S> {
+    /// Where along the track, 0 to 1, `value` sits, clamped to the track.
+    fn share(&self, value: f32) -> f32 {
+        let value = value.clamp(self.min, self.max);
+        let share = if self.log {
+            (value / self.min).ln() / (self.max / self.min).ln()
+        } else {
+            (value - self.min) / (self.max - self.min)
+        };
+        if share.is_finite() {
+            share.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The value a point `share` of the way along the track stands for,
+    /// snapped: to a twentieth on a linear track, to two significant
+    /// figures on a logarithmic one.
+    fn value(&self, share: f32) -> f32 {
+        let share = share.clamp(0.0, 1.0);
+        let value = if self.log {
+            round_figures(self.min * (self.max / self.min).powf(share))
+        } else {
+            ((self.min + share * (self.max - self.min)) * 20.0).round() / 20.0
+        };
+        value.clamp(self.min, self.max)
+    }
+
+    /// What the value beside the track says: `0.3 s`, `50 firings`, `0.25`.
+    fn text(&self, value: f32) -> String {
+        let number = number_text(value);
+        if self.unit.is_empty() {
+            number
+        } else {
+            format!("{number} {}", self.unit)
+        }
+    }
+}
+
+/// `value` to two significant figures.
+fn round_figures(value: f32) -> f32 {
+    if value <= 0.0 || !value.is_finite() {
+        return value;
+    }
+    let scale = 10f32.powi(1 - value.log10().floor() as i32);
+    (value * scale).round() / scale
+}
+
+/// A number as the window shows it: at most two decimals, none trailing.
+fn number_text(value: f32) -> String {
+    let text = format!("{value:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    text.to_string()
+}
+
+/// The window's root, the first child of the thumbnail stack.
+#[derive(Component, Debug)]
+pub(crate) struct ActivityWindowRoot;
+
+/// The node under the window's title that holds the rows and scrolls them.
+#[derive(Component, Debug)]
+pub(crate) struct SettingRows;
+
+/// A slider's track, by its row.
+#[derive(Component, Debug, Clone, Copy)]
+struct SettingTrack(RowKey);
+
+/// The line along a track.
+#[derive(Component, Debug)]
+struct SettingRail;
+
+/// A slider's thumb, by its row.
+#[derive(Component, Debug, Clone, Copy)]
+struct SettingThumb(RowKey);
+
+/// The value beside a slider, by its row.
+#[derive(Component, Debug, Clone, Copy)]
+struct SettingValue(RowKey);
+
+/// A choice's button, by its row.
+#[derive(Component, Debug, Clone, Copy)]
+pub(crate) struct SettingFlip(RowKey);
+
+/// The text on a choice's button, by its row.
+#[derive(Component, Debug, Clone, Copy)]
+struct SettingFlipText(RowKey);
+
+/// The Save record button.
+#[derive(Component, Debug)]
+struct SaveButton;
+
+/// The note beside the Save record button: where the record went, or why
+/// it did not, for a few seconds.
+#[derive(Component, Debug)]
+struct SaveNote;
+
+/// The window's resource and systems: the controls set the settings before
+/// the activity ticks, and the window shows them once everything else has
+/// moved.
+pub(crate) fn build(app: &mut App) {
+    app.init_resource::<ActivityWindow>()
+        .init_resource::<RecordSettings>()
+        .init_resource::<LastSave>()
+        .add_message::<SaveRecord>()
+        .add_message::<MouseWheel>()
+        .add_systems(
+            Update,
+            (
+                (drag_sliders, press_flips, press_save).before(crate::thumbnail::ThumbnailSystems),
+                (show_window, show_settings, show_save).after(crate::thumbnail::ThumbnailSystems),
+                scroll_window,
+            ),
+        );
+}
+
+/// Spawns the window, hidden, as a child of the stack being built: a
+/// title, then, in a node that scrolls them, a row per field, showing
+/// `settings` and `record`, the note, and the Save record button.
+pub(crate) fn spawn_window(
+    stack: &mut ChildSpawnerCommands,
+    palette: &Palette,
+    settings: &ActivitySettings,
+    record: &RecordSettings,
+) {
+    let text = |words: String| {
+        (
+            Text::new(words),
+            TextFont::from_font_size(FONT_SIZE),
+            TextLayout {
+                linebreak: LineBreak::NoWrap,
+                ..default()
+            },
+            TextColor(palette.text),
+            Paint::Text,
+        )
+    };
+    stack
+        .spawn((
+            ActivityWindowRoot,
+            Node {
+                display: Display::None,
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(3.0),
+                padding: UiRect::all(Val::Px(8.0)),
+                ..default()
+            },
+            BackgroundColor(palette.bar),
+            Paint::Bar,
+            // So that the pointer over the window is known to be over UI,
+            // and no click falls through it.
+            Interaction::None,
+            FocusPolicy::Block,
+            Name::new("petritype activity settings"),
+        ))
+        .with_children(|window| {
+            window.spawn(text("Activity settings".to_string()));
+            window
+                .spawn((
+                    SettingRows,
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(3.0),
+                        min_height: Val::Px(0.0),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    ScrollPosition::default(),
+                    Name::new("petritype activity settings rows"),
+                ))
+                .with_children(|rows| spawn_rows(rows, palette, settings, record));
+        });
+}
+
+/// Spawns the rows of the window being built, showing `settings` and
+/// `record`: a row per field, the note after the events kept, and the Save
+/// record button with its note.
+fn spawn_rows(
+    window: &mut ChildSpawnerCommands,
+    palette: &Palette,
+    settings: &ActivitySettings,
+    record: &RecordSettings,
+) {
+    let text = |words: String| {
+        (
+            Text::new(words),
+            TextFont::from_font_size(FONT_SIZE),
+            TextLayout {
+                linebreak: LineBreak::NoWrap,
+                ..default()
+            },
+            TextColor(palette.text),
+            Paint::Text,
+        )
+    };
+    let keys = (0..ROWS.len())
+        .map(RowKey::Activity)
+        .chain((0..RECORD_ROWS.len()).map(RowKey::Record));
+    for key in keys {
+        spawn_row(window, palette, key, settings, record);
+        if key == CLEARS_AFTER {
+            window.spawn(text(CLEARS_NOTE.to_string()));
+        }
+    }
+    window
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(6.0),
+            min_height: Val::Px(TRACK_HEIGHT),
+            ..default()
+        })
+        .with_children(|line| {
+            line.spawn((
+                Button,
+                SaveButton,
+                Node {
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
+                    ..default()
+                },
+                BackgroundColor(palette.button_idle),
+                Name::new("petritype save record"),
+            ))
+            .with_children(|button| {
+                button.spawn((
+                    Text::new("Save record"),
+                    TextFont::from_font_size(FONT_SIZE),
+                    TextLayout {
+                        linebreak: LineBreak::NoWrap,
+                        ..default()
+                    },
+                    TextColor(palette.button_text),
+                    Paint::ButtonText,
+                ));
+            });
+            line.spawn((SaveNote, text(String::new())));
+        });
+}
+
+/// Spawns the row `key` stands for, showing `settings` and `record`: a
+/// slider's name, track and value, or a choice's button. Each row is at
+/// least a track's height.
+fn spawn_row(
+    window: &mut ChildSpawnerCommands,
+    palette: &Palette,
+    key: RowKey,
+    settings: &ActivitySettings,
+    record: &RecordSettings,
+) {
+    let text = |words: String| {
+        (
+            Text::new(words),
+            TextFont::from_font_size(FONT_SIZE),
+            TextLayout {
+                linebreak: LineBreak::NoWrap,
+                ..default()
+            },
+            TextColor(palette.text),
+            Paint::Text,
+        )
+    };
+    let name = match key {
+        RowKey::Activity(k) => match ROWS[k] {
+            Row::Slider(slider) => Some(slider.name),
+            Row::Flip(_) => None,
+        },
+        RowKey::Record(k) => match RECORD_ROWS[k] {
+            Row::Slider(slider) => Some(slider.name),
+            Row::Flip(_) => None,
+        },
+    };
+    window
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(6.0),
+            min_height: Val::Px(TRACK_HEIGHT),
+            ..default()
+        })
+        .with_children(|line| {
+            if let (Some(name), Some((share, value))) = (name, key.slider(settings, record)) {
+                line.spawn((
+                    text(name.to_string()),
+                    Node {
+                        width: Val::Px(NAME_WIDTH),
+                        ..default()
+                    },
+                ));
+                line.spawn((
+                    SettingTrack(key),
+                    Node {
+                        width: Val::Px(TRACK_WIDTH),
+                        height: Val::Px(TRACK_HEIGHT),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    Interaction::None,
+                    RelativeCursorPosition::default(),
+                    FocusPolicy::Block,
+                    Name::new(format!("petritype setting {name}")),
+                ))
+                .with_children(|track| {
+                    track.spawn((
+                        SettingRail,
+                        Node {
+                            width: Val::Percent(100.0),
+                            height: Val::Px(3.0),
+                            ..default()
+                        },
+                        BackgroundColor(palette.button_idle),
+                    ));
+                    track.spawn((
+                        SettingThumb(key),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            top: Val::Px((TRACK_HEIGHT - THUMB) / 2.0),
+                            left: Val::Percent(100.0 * share),
+                            margin: UiRect::left(Val::Px(-THUMB / 2.0)),
+                            width: Val::Px(THUMB),
+                            height: Val::Px(THUMB),
+                            border_radius: BorderRadius::MAX,
+                            ..default()
+                        },
+                        BackgroundColor(palette.button_active),
+                    ));
+                });
+                line.spawn((
+                    SettingValue(key),
+                    text(value),
+                    Node {
+                        width: Val::Px(VALUE_WIDTH),
+                        ..default()
+                    },
+                ));
+            } else if let Some((on, words)) = key.flip(settings, record) {
+                line.spawn((
+                    Button,
+                    SettingFlip(key),
+                    Node {
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
+                        ..default()
+                    },
+                    BackgroundColor(if on {
+                        palette.button_active
+                    } else {
+                        palette.button_idle
+                    }),
+                ))
+                .with_children(|button| {
+                    button.spawn((
+                        SettingFlipText(key),
+                        Text::new(words),
+                        TextFont::from_font_size(FONT_SIZE),
+                        TextLayout {
+                            linebreak: LineBreak::NoWrap,
+                            ..default()
+                        },
+                        TextColor(palette.button_text),
+                        Paint::ButtonText,
+                    ));
+                });
+            }
+        });
+}
+
+/// The value a press `share` of the way along the slider of `rows` at `k`
+/// asks for, and the slider, when it is one.
+fn slid<S>(rows: &[Row<S>], k: usize, share: f32) -> Option<(Slider<S>, f32)> {
+    match rows.get(k)? {
+        Row::Slider(slider) => Some((*slider, slider.value(share))),
+        Row::Flip(_) => None,
+    }
+}
+
+/// While a track is pressed, its number follows the pointer along it: a
+/// click sets it, and a drag moves it.
+fn drag_sliders(
+    tracks: Query<(&Interaction, &RelativeCursorPosition, &SettingTrack)>,
+    mut activities: Option<ResMut<Activities>>,
+    mut record: Option<ResMut<RecordSettings>>,
+) {
+    for (interaction, cursor, &SettingTrack(key)) in &tracks {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        // From the left end, 0, to the right, 1: Bevy measures it from the
+        // node's centre.
+        let Some(at) = cursor.normalized.map(|at| at.x + 0.5) else {
+            continue;
+        };
+        match key {
+            RowKey::Activity(k) => {
+                if let (Some(activities), Some((slider, wanted))) =
+                    (activities.as_mut(), slid(&ROWS, k, at))
+                    && (slider.get)(activities.settings()) != wanted
+                {
+                    (slider.set)(activities.settings_mut(), wanted);
+                }
+            }
+            RowKey::Record(k) => {
+                if let (Some(record), Some((slider, wanted))) =
+                    (record.as_mut(), slid(&RECORD_ROWS, k, at))
+                    && (slider.get)(record) != wanted
+                {
+                    (slider.set)(record, wanted);
+                }
+            }
+        }
+    }
+}
+
+/// A press on a choice's button flips it.
+fn press_flips(
+    buttons: Query<(&Interaction, &SettingFlip), Changed<Interaction>>,
+    mut activities: Option<ResMut<Activities>>,
+    mut record: Option<ResMut<RecordSettings>>,
+) {
+    for (interaction, &SettingFlip(key)) in &buttons {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match key {
+            RowKey::Activity(k) => {
+                if let (Some(activities), Row::Flip(flip)) = (activities.as_mut(), ROWS[k]) {
+                    (flip.flip)(activities.settings_mut());
+                }
+            }
+            RowKey::Record(k) => {
+                if let (Some(record), Row::Flip(flip)) = (record.as_mut(), RECORD_ROWS[k]) {
+                    (flip.flip)(record);
+                }
+            }
+        }
+    }
+}
+
+/// A press on Save record asks for the canvas's record to be saved.
+fn press_save(
+    buttons: Query<&Interaction, (Changed<Interaction>, With<SaveButton>)>,
+    mut save: MessageWriter<SaveRecord>,
+) {
+    for interaction in &buttons {
+        if *interaction == Interaction::Pressed {
+            save.write(SaveRecord);
+        }
+    }
+}
+
+/// The Save record button in the theme's colours, and its note: the file
+/// the last save wrote, or why it wrote none, for [`SAVE_NOTE`] after it.
+#[allow(clippy::type_complexity)]
+fn show_save(
+    last: Option<Res<LastSave>>,
+    time: Res<Time>,
+    theme: Res<Theme>,
+    mut buttons: Query<(&Interaction, &mut BackgroundColor), With<SaveButton>>,
+    mut notes: Query<&mut Text, With<SaveNote>>,
+) {
+    let palette = theme.palette();
+    for (interaction, mut colour) in &mut buttons {
+        let wanted = match interaction {
+            Interaction::Pressed => palette.button_active,
+            Interaction::Hovered => palette.button_hover,
+            Interaction::None => palette.button_idle,
+        };
+        if colour.0 != wanted {
+            colour.0 = wanted;
+        }
+    }
+    let note = last
+        .as_deref()
+        .filter(|last| time.elapsed().saturating_sub(last.at()) < SAVE_NOTE)
+        .and_then(LastSave::outcome)
+        .map(|outcome| match outcome {
+            Ok(path) => format!("saved {}", path.display()),
+            Err(why) => format!("not saved: {why}"),
+        })
+        .unwrap_or_default();
+    for mut text in &mut notes {
+        if text.0 != note {
+            text.0.clone_from(&note);
+        }
+    }
+}
+
+/// The wheel scrolls the window's rows while the pointer is over the
+/// window: its root or anything in it, a slider or a button, as Bevy UI's
+/// `Interaction` on each says. The wheel's messages are read every frame,
+/// as the inspector reads them.
+fn scroll_window(
+    mut wheel: MessageReader<MouseWheel>,
+    hovered: Query<(Entity, &Interaction)>,
+    parents: Query<&ChildOf>,
+    windows: Query<(), With<ActivityWindowRoot>>,
+    mut rows: Query<(&mut ScrollPosition, &ComputedNode), With<SettingRows>>,
+) {
+    // Asked only when the wheel moved.
+    let over = || {
+        hovered
+            .iter()
+            .filter(|(_, interaction)| **interaction != Interaction::None)
+            .any(|(entity, _)| {
+                std::iter::successors(Some(entity), |e| parents.get(*e).ok().map(ChildOf::parent))
+                    .any(|e| windows.contains(e))
+            })
+    };
+    scroll_with_wheel(&mut wheel, rows.iter_mut().filter(|_| over()));
+}
+
+/// Shows or hides the window to match [`ActivityWindow::open`].
+fn show_window(window: Res<ActivityWindow>, mut root: Query<&mut Node, With<ActivityWindowRoot>>) {
+    let wanted = if window.open {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut root {
+        if node.display != wanted {
+            node.display = wanted;
+        }
+    }
+}
+
+/// Puts every thumb, value and button where the settings say, in the
+/// theme's colours: a button lit while on, and under the pointer.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn show_settings(
+    activities: Option<Res<Activities>>,
+    record: Option<Res<RecordSettings>>,
+    theme: Res<Theme>,
+    mut thumbs: Query<(&SettingThumb, &mut Node, &mut BackgroundColor)>,
+    mut rails: Query<&mut BackgroundColor, (With<SettingRail>, Without<SettingThumb>)>,
+    mut values: Query<(&SettingValue, &mut Text), Without<SettingFlipText>>,
+    mut flips: Query<
+        (&SettingFlip, &Interaction, &mut BackgroundColor),
+        (Without<SettingThumb>, Without<SettingRail>),
+    >,
+    mut flip_texts: Query<(&SettingFlipText, &mut Text), Without<SettingValue>>,
+) {
+    let fallback = ActivitySettings::default();
+    let settings = activities
+        .as_deref()
+        .map_or(&fallback, Activities::settings);
+    let record_fallback = RecordSettings::default();
+    let record = record.as_deref().unwrap_or(&record_fallback);
+    let palette = theme.palette();
+    for (&SettingThumb(key), mut node, mut colour) in &mut thumbs {
+        if let Some((share, _)) = key.slider(settings, record) {
+            let left = Val::Percent(100.0 * share);
+            if node.left != left {
+                node.left = left;
+            }
+        }
+        if colour.0 != palette.button_active {
+            colour.0 = palette.button_active;
+        }
+    }
+    for mut colour in &mut rails {
+        if colour.0 != palette.button_idle {
+            colour.0 = palette.button_idle;
+        }
+    }
+    for (&SettingValue(key), mut text) in &mut values {
+        if let Some((_, wanted)) = key.slider(settings, record)
+            && text.0 != wanted
+        {
+            text.0 = wanted;
+        }
+    }
+    for (&SettingFlip(key), interaction, mut colour) in &mut flips {
+        let Some((on, _)) = key.flip(settings, record) else {
+            continue;
+        };
+        let wanted = match interaction {
+            Interaction::Pressed => palette.button_active,
+            _ if on => palette.button_active,
+            Interaction::Hovered => palette.button_hover,
+            Interaction::None => palette.button_idle,
+        };
+        if colour.0 != wanted {
+            colour.0 = wanted;
+        }
+    }
+    for (&SettingFlipText(key), mut text) in &mut flip_texts {
+        if let Some((_, wanted)) = key.flip(settings, record)
+            && text.0 != wanted
+        {
+            text.0 = wanted.to_string();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slider(k: usize) -> Slider<ActivitySettings> {
+        match ROWS[k] {
+            Row::Slider(slider) => slider,
+            Row::Flip(_) => panic!("row {k} is a choice"),
+        }
+    }
+
+    #[test]
+    fn every_field_has_a_row_and_each_row_moves_its_field() {
+        let defaults = ActivitySettings::default();
+        for (k, row) in ROWS.iter().enumerate() {
+            let mut moved = defaults.clone();
+            match row {
+                Row::Slider(slider) => {
+                    let now = (slider.get)(&moved);
+                    let other = if slider.share(now) < 0.5 {
+                        slider.max
+                    } else {
+                        slider.min
+                    };
+                    (slider.set)(&mut moved, other);
+                    assert_eq!((slider.get)(&moved), other, "row {k}");
+                }
+                Row::Flip(flip) => {
+                    let was = (flip.get)(&moved);
+                    (flip.flip)(&mut moved);
+                    assert_ne!((flip.get)(&moved), was, "row {k}");
+                    (flip.flip)(&mut moved);
+                    assert_eq!((flip.get)(&moved), was, "row {k} flips back");
+                    (flip.flip)(&mut moved);
+                }
+            }
+            assert_ne!(moved, defaults, "row {k} changes the settings");
+        }
+        // Each field has its own row: moving every row once changes every
+        // field. Each layer's two half-lives, the dim's on-off and its
+        // half-life are rows of their own.
+        let mut all = defaults.clone();
+        for row in &ROWS {
+            match row {
+                Row::Slider(slider) => {
+                    let now = (slider.get)(&all);
+                    let other = if slider.share(now) < 0.5 {
+                        slider.max
+                    } else {
+                        slider.min
+                    };
+                    (slider.set)(&mut all, other);
+                }
+                Row::Flip(flip) => (flip.flip)(&mut all),
+            }
+        }
+        let d = &defaults;
+        assert_ne!(all.pulse.jump, d.pulse.jump);
+        assert_ne!(all.pulse.clock, d.pulse.clock);
+        assert_ne!(all.pulse.half_life_secs, d.pulse.half_life_secs);
+        assert_ne!(all.pulse.half_life_firings, d.pulse.half_life_firings);
+        assert_ne!(all.ember.jump, d.ember.jump);
+        assert_ne!(all.ember.clock, d.ember.clock);
+        assert_ne!(all.ember.half_life_secs, d.ember.half_life_secs);
+        assert_ne!(all.ember.half_life_firings, d.ember.half_life_firings);
+        assert_ne!(all.distribute_hit, d.distribute_hit);
+        assert_ne!(all.stale_floor, d.stale_floor);
+        assert_ne!(all.glow, d.glow);
+        assert_ne!(all.count_curve, d.count_curve);
+        assert_ne!(all.half_count, d.half_count);
+        assert_ne!(all.count_cap, d.count_cap);
+        assert_ne!(all.flow_gain, d.flow_gain);
+        assert_ne!(all.hue, d.hue);
+        assert_ne!(all.decay_in_drawing, d.decay_in_drawing);
+        // The dim was flipped off and then its half-life slid, which turns
+        // it on again at the slid value.
+        assert_ne!(all.stale_half_life_secs, d.stale_half_life_secs);
+    }
+
+    /// Moves `row` of `settings` once: a slider to the far end from where
+    /// it sits, a choice flipped.
+    fn move_row<S>(row: &Row<S>, settings: &mut S) {
+        match row {
+            Row::Slider(slider) => {
+                let now = (slider.get)(settings);
+                let other = if slider.share(now) < 0.5 {
+                    slider.max
+                } else {
+                    slider.min
+                };
+                (slider.set)(settings, other);
+                assert!(
+                    ((slider.get)(settings) - other).abs() <= other * 1e-6,
+                    "{} reads back what was set",
+                    slider.name
+                );
+            }
+            Row::Flip(flip) => (flip.flip)(settings),
+        }
+    }
+
+    #[test]
+    fn every_record_field_but_the_directory_has_a_row_and_each_row_moves_its_field() {
+        let defaults = RecordSettings::default();
+        for (k, row) in RECORD_ROWS.iter().enumerate() {
+            let mut moved = defaults.clone();
+            move_row(row, &mut moved);
+            assert_ne!(moved, defaults, "record row {k} changes the settings");
+            assert_eq!(moved.directory, defaults.directory, "the app sets that");
+        }
+        let mut all = defaults.clone();
+        for row in &RECORD_ROWS {
+            move_row(row, &mut all);
+        }
+        assert_ne!(all.on, defaults.on);
+        assert_ne!(all.bin, defaults.bin);
+        assert_ne!(all.length, defaults.length);
+        assert_ne!(all.events, defaults.events);
+        assert_ne!(all.replay_speed, defaults.replay_speed);
+        assert_ne!(all.dwell, defaults.dwell);
+        assert_ne!(all.drawing, defaults.drawing);
+        // The ends the brief gives each slider.
+        let ends = |k: usize| match RECORD_ROWS[k] {
+            Row::Slider(slider) => (slider.name, slider.min, slider.max, slider.log),
+            Row::Flip(_) => panic!("record row {k} is a choice"),
+        };
+        assert_eq!(ends(1), ("record bin", 0.01, 10.0, true));
+        assert_eq!(ends(2), ("record length", 10.0, 3600.0, true));
+        assert_eq!(ends(3), ("events kept", 1000.0, 1_000_000.0, true));
+        assert_eq!(ends(4), ("replay speed", 0.1, 100.0, true));
+        assert_eq!(ends(5), ("event step", 0.05, 5.0, true));
+        assert_eq!(
+            CLEARS_AFTER,
+            RowKey::Record(3),
+            "the note follows the events kept"
+        );
+        let record = RecordSettings::default();
+        assert_eq!(
+            RowKey::Record(1)
+                .slider(&ActivitySettings::default(), &record)
+                .map(|s| s.1),
+            Some("0.1 s".to_owned())
+        );
+        assert_eq!(
+            RowKey::Record(0).flip(&ActivitySettings::default(), &record),
+            Some((true, "Record"))
+        );
+        assert_eq!(
+            RowKey::Record(6).flip(&ActivitySettings::default(), &record),
+            Some((true, "Drawing follows history")),
+            "under the history's rows, on by default"
+        );
+        assert_eq!(record.capacity(), 6000, "ten minutes of 100 ms bins");
+        assert_eq!(
+            RowKey::Record(3)
+                .slider(&ActivitySettings::default(), &record)
+                .map(|s| s.1),
+            Some("100000".to_owned())
+        );
+        assert_eq!(
+            RowKey::Record(5)
+                .slider(&ActivitySettings::default(), &record)
+                .map(|s| s.1),
+            Some("0.3 s".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_track_maps_its_ends_and_snaps() {
+        let jump = slider(3);
+        assert_eq!(jump.name, "pulse jump");
+        assert_eq!(jump.value(0.0), 0.0);
+        assert_eq!(jump.value(1.0), 1.0);
+        assert_eq!(jump.value(0.51), 0.5, "to a twentieth");
+        assert_eq!(jump.share(0.25), 0.25);
+        let half_life = slider(5);
+        assert_eq!(half_life.unit, "s");
+        assert_eq!(half_life.value(0.0), 0.05);
+        assert_eq!(half_life.value(1.0), 10.0);
+        // Equal distances are equal ratios: the middle is the geometric
+        // mean, about 0.71, to two figures.
+        assert_eq!(half_life.value(0.5), 0.71);
+        assert!((half_life.share(half_life.value(0.3)) - 0.3).abs() < 0.01);
+        assert_eq!(half_life.share(100.0), 1.0, "clamped to the track");
+        assert_eq!(half_life.text(0.3), "0.3 s");
+        assert_eq!(slider(6).text(3.0), "3 firings");
+        assert_eq!(slider(15).text(0.25), "0.25");
+        assert_eq!(round_figures(1234.0), 1200.0);
+        assert_eq!(round_figures(0.0456), 0.046);
+    }
+}

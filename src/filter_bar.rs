@@ -13,12 +13,13 @@
 //! only when what it lists changes (the keys, their values, which key has
 //! tabs), and its buttons are lit from the filter every frame.
 
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use petritype::KeyValue;
 
 use crate::controls::{BAR_HEIGHT, truncate};
 use crate::filter::{FilterBar, TokenFilter, filter_text, project_blocker, shown_key_names};
+use crate::inspector::scroll_with_wheel;
 use crate::mirror::MirrorSystems;
 use crate::reader::{Epoch, NetReader};
 use crate::remote::RemoteNet;
@@ -31,8 +32,6 @@ pub const FILTER_BAR_WIDTH: f32 = 240.0;
 const MAX_VALUES: usize = 40;
 /// The longest value a toggle shows.
 const VALUE_CHARS: usize = 24;
-/// How far one line of the wheel scrolls the bar, in logical pixels.
-const SCROLL_LINE: f32 = 24.0;
 /// How much of a button's colour a button that would do nothing keeps.
 const DIM: f32 = 0.35;
 
@@ -410,25 +409,12 @@ fn scroll_bar(
     mut wheel: MessageReader<MouseWheel>,
     mut root: Query<(&Interaction, &mut ScrollPosition, &ComputedNode), With<FilterBarRoot>>,
 ) {
-    let delta: f32 = wheel
-        .read()
-        .map(|e| match e.unit {
-            MouseScrollUnit::Line => e.y * SCROLL_LINE,
-            MouseScrollUnit::Pixel => e.y,
-        })
-        .sum();
-    if delta == 0.0 {
-        return;
-    }
-    for (interaction, mut scroll, computed) in &mut root {
-        if *interaction == Interaction::None {
-            continue;
-        }
-        let visible = computed.size().y * computed.inverse_scale_factor();
-        let content = computed.content_size().y * computed.inverse_scale_factor();
-        let max = (content - visible).max(0.0);
-        scroll.y = (scroll.y - delta).clamp(0.0, max);
-    }
+    scroll_with_wheel(
+        &mut wheel,
+        root.iter_mut()
+            .filter(|(interaction, _, _)| **interaction != Interaction::None)
+            .map(|(_, scroll, computed)| (scroll, computed)),
+    );
 }
 
 #[cfg(test)]

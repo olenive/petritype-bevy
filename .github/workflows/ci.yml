@@ -1,0 +1,55 @@
+# The gate, as `just check` runs it locally. The viewer builds against
+# petritype-rs by path and its tests spawn two runners, the Rust one built
+# from petritype-rs and the Python one run through uv in petritype, so all
+# three repositories are checked out side by side, as they sit on a
+# developer's disk.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: just check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: petritype-bevy
+      - uses: actions/checkout@v5
+        with:
+          repository: olenive/petritype-rs
+          path: petritype-rs
+      - uses: actions/checkout@v5
+        with:
+          repository: olenive/petritype
+          path: petritype
+      - name: Bevy's Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            petritype-bevy
+            petritype-rs
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      # uv checks PyPI's certificate against the root bundle compiled into
+      # its own binary, so its version is a trust decision.
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ">=0.13.4"
+      - name: The Rust runner the tests spawn
+        run: cargo build --manifest-path petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
+      - name: The Python runner's environment
+        run: uv sync --directory petritype
+      - run: just check
+        working-directory: petritype-bevy

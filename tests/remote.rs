@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use petritype_bevy::{Clustering, FiringStats, Layout, NetRes, TokenColour};
+use petritype_bevy::{Clustering, FiringStats, Layout, LayoutRes, NetRes, TokenColour};
 
 // ----- the handshake -------------------------------------------------------------
 
@@ -619,7 +619,9 @@ fn the_rust_runner_in_process_steps_resets_and_takes_an_injection() {
 #[test]
 fn a_clustered_layout_survives_a_remote_net_whose_view_starts_empty() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
-    app.insert_resource(Layout::default().with_clustering(Clustering::NamePrefix('/')));
+    app.insert_resource(LayoutRes(
+        Layout::default().with_clustering(Clustering::NamePrefix('/')),
+    ));
     // The first frames build a view from the empty state.
     update(&mut app);
     connect(

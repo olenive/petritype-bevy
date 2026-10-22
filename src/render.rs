@@ -31,20 +31,23 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::PlaceId;
 use petritype::style::Fill;
+use petritype_layout::{Direction, Layout, LayoutNode};
 
 use crate::camera::CameraPlugin;
 use crate::controls;
-use crate::filter::{HiddenTokens, count_label};
+use crate::convert::ToBevy;
+use crate::filter::{HiddenTokens, count_label, count_text};
 use crate::filter_bar::FilterBarPlugin;
+use crate::history_view::{self, HiddenForHistory, HistoryDisc};
 use crate::inspector::InspectorPlugin;
-use crate::layout::{Direction, Layout, LayoutNode};
 use crate::legend::{self, LegendPlugin};
-use crate::mirror::MirrorSystems;
+use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::OuterFlash;
 use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
 use crate::reader::{Epoch, NetReader, NetView};
 use crate::route::{self, Shape};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
+use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
     ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, InPane, PlaceState,
     PlaceView, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
@@ -263,9 +266,15 @@ impl Plugin for RenderPlugin {
                     draw_outer_flashes,
                     legend::draw_lit_node,
                 )
-                    .after(MirrorSystems::Refresh),
+                    .after(MirrorSystems::Refresh)
+                    // The places and transitions take the frame's levels
+                    // under Activate or from the history's fold, and the
+                    // tokens the history hides and its discs are known.
+                    .after(ThumbnailSystems)
+                    .after(history_view::follow_tokens),
             );
         controls::build(app);
+        history_view::build(app);
     }
 }
 
@@ -274,7 +283,7 @@ fn setup_render(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     cameras: Query<(), With<Camera2d>>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
@@ -374,7 +383,7 @@ fn attach_place_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
     net: NetReader,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     places: Query<(Entity, &PlaceView), (Added<PlaceView>, Without<InPane>)>,
 ) {
@@ -456,7 +465,7 @@ fn attach_ghost_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
     net: NetReader,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     ghosts: Query<(Entity, &GhostView), Added<GhostView>>,
 ) {
@@ -493,13 +502,33 @@ fn attach_ghost_visuals(
     }
 }
 
-/// Swaps a ghost's material when the highlight it mirrors changes.
+/// Swaps a ghost's material when the highlight it mirrors changes. While
+/// the drawing follows the history a canvas ghost is drawn at rest, the
+/// highlight being a live thing, and every one again when that starts or
+/// stops.
 fn restyle_ghosts(
     assets: Res<ViewAssets>,
-    mut ghosts: Query<(&GhostView, &mut MeshMaterial2d<ColorMaterial>), Changed<GhostView>>,
+    source: DrawingSource,
+    mut following: Local<bool>,
+    mut ghosts: Query<(
+        Ref<GhostView>,
+        &mut MeshMaterial2d<ColorMaterial>,
+        Has<InPane>,
+    )>,
 ) {
-    for (view, mut material) in &mut ghosts {
-        let wanted = assets.ghost_material(view.state);
+    let follows = source.follows_history();
+    let switched = *following != follows;
+    *following = follows;
+    for (view, mut material, in_pane) in &mut ghosts {
+        if !view.is_changed() && !switched {
+            continue;
+        }
+        let state = if follows && !in_pane {
+            PlaceState::Idle
+        } else {
+            view.state
+        };
+        let wanted = assets.ghost_material(state);
         if material.0 != wanted {
             material.0 = wanted;
         }
@@ -534,7 +563,7 @@ fn attach_cluster_visuals(
 fn attach_transition_visuals(
     mut commands: Commands,
     net: NetReader,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     transitions: Query<(Entity, &TransitionView), (Added<TransitionView>, Without<InPane>)>,
 ) {
@@ -563,7 +592,7 @@ pub(crate) fn transition_visuals(
 ) {
     commands.entity(entity).insert(Sprite::from_color(
         transition_colour(palette, view.state),
-        layout.transition_size,
+        layout.transition_size.to_bevy(),
     ));
     commands.spawn((
         Text2d::new(name),
@@ -576,9 +605,10 @@ pub(crate) fn transition_visuals(
     ));
 }
 
-/// A small circle, for every token entity that has none yet — including a
+/// A small circle, for every token entity that has none yet, including a
 /// token that was produced and consumed within one frame, which never had a
-/// `TokenView` long enough to be seen as added. A token with a
+/// `TokenView` long enough to be seen as added, and for every
+/// [`HistoryDisc`], which has no colour of its own. A token with a
 /// [`TokenColour`] is filled with it and ringed in the theme's token colour.
 #[allow(clippy::type_complexity)]
 fn attach_token_visuals(
@@ -587,7 +617,10 @@ fn attach_token_visuals(
     mut materials: ResMut<Assets<ColorMaterial>>,
     tokens: Query<
         (Entity, Option<&TokenColour>),
-        (Or<(With<TokenView>, With<Departing>)>, Without<Mesh2d>),
+        (
+            Or<(With<TokenView>, With<Departing>, With<HistoryDisc>)>,
+            Without<Mesh2d>,
+        ),
     >,
 ) {
     for (entity, colour) in &tokens {
@@ -662,6 +695,12 @@ fn restyle_token_colours(
     }
 }
 
+/// The material a canvas place is filled with while the drawing takes its
+/// levels from a model ([`DrawingSource`]): its own, recoloured every frame
+/// from its levels.
+#[derive(Component, Debug)]
+pub(crate) struct GlowFill(Handle<ColorMaterial>);
+
 /// Swaps a place's material when its highlight changes, and keeps a place
 /// whose style fills it with its token's colour ([`Fill::Token`], protocol
 /// §5.1, DESIGN §3.11) in that colour while it holds exactly one token that
@@ -670,12 +709,34 @@ fn restyle_token_colours(
 /// other place, the theme's fill. The places so styled are found once per
 /// net and looked at every frame, the others only when their highlight
 /// changes.
+///
+/// Under Activate, with the activity's
+/// [`decay_in_drawing`](petritype_activity::ActivitySettings::decay_in_drawing)
+/// on, every canvas place is filled by its glow and, under the flow hue,
+/// tinted by its flow, every frame, in a material of its own
+/// ([`GlowFill`]); a place filled by its token keeps its token's colour.
+/// While the drawing follows the history, every canvas place is filled by
+/// the fold's levels so, whatever its style: its token is a live thing. The
+/// highlights are not drawn then, and come back when the decay or the
+/// history stops.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn restyle_places(
+    mut commands: Commands,
     mut assets: ResMut<ViewAssets>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     net: NetReader,
+    (theme, source): (Option<Res<Theme>>, DrawingSource),
     mut styled: Local<(Option<Epoch>, HashSet<PlaceId>)>,
-    mut places: Query<(Ref<PlaceView>, &mut MeshMaterial2d<ColorMaterial>), Without<InPane>>,
+    mut decayed: Local<bool>,
+    mut places: Query<
+        (
+            Entity,
+            Ref<PlaceView>,
+            &mut MeshMaterial2d<ColorMaterial>,
+            Option<&GlowFill>,
+        ),
+        Without<InPane>,
+    >,
 ) {
     let net = net.view();
     let epoch = net.epoch();
@@ -691,22 +752,65 @@ fn restyle_places(
             .collect();
         styled.0 = Some(epoch);
     }
-    for (view, mut material) in &mut places {
+    let theme = theme.map_or_else(Theme::default, |theme| *theme);
+    let drawing = source.get();
+    // Every place once more when the decay starts or stops.
+    let switched = *decayed != drawing.is_some();
+    *decayed = drawing.is_some();
+    for (entity, view, mut material, glow) in &mut places {
         let tinted = styled.1.contains(&view.id);
-        if !tinted && !view.is_changed() {
+        if !tinted && !view.is_changed() && drawing.is_none() && !switched {
             continue;
         }
-        let wanted = match view.state {
-            PlaceState::Idle if tinted => match token_fill(&net, view.id) {
-                Some(colour) => assets.place_fill(colour, &mut materials),
-                None => assets.place_material(PlaceState::Idle),
+        let token = tinted.then(|| token_fill(&net, view.id)).flatten();
+        let wanted = match (drawing, token) {
+            (Some(Drawing::Decay(_)), Some(colour)) => assets.place_fill(colour, &mut materials),
+            (Some(shown), _) => glow_fill(
+                &mut commands,
+                &mut materials,
+                entity,
+                glow,
+                shown,
+                view.id,
+                theme,
+            ),
+            (None, _) => match view.state {
+                PlaceState::Idle if tinted => match token {
+                    Some(colour) => assets.place_fill(colour, &mut materials),
+                    None => assets.place_material(PlaceState::Idle),
+                },
+                state => assets.place_material(state),
             },
-            state => assets.place_material(state),
         };
         if material.0 != wanted {
             material.0 = wanted;
         }
     }
+}
+
+/// A canvas place's own material, made the first time the drawing takes its
+/// levels from a model, coloured by the place's levels in `shown` now.
+fn glow_fill(
+    commands: &mut Commands,
+    materials: &mut Assets<ColorMaterial>,
+    entity: Entity,
+    glow: Option<&GlowFill>,
+    shown: Drawing,
+    place: PlaceId,
+    theme: Theme,
+) -> Handle<ColorMaterial> {
+    let colour = shown.place_colour(place, &drawing_palette(theme));
+    let Some(GlowFill(handle)) = glow else {
+        let handle = materials.add(ColorMaterial::from_color(colour));
+        commands.entity(entity).insert(GlowFill(handle.clone()));
+        return handle;
+    };
+    if materials.get(handle).is_some_and(|m| m.color != colour)
+        && let Some(mut material) = materials.get_mut(handle)
+    {
+        material.color = colour;
+    }
+    handle.clone()
 }
 
 /// The colour a place filled by its token is tinted with: its one token's,
@@ -721,19 +825,59 @@ fn token_fill(net: &NetView, place: PlaceId) -> Option<Color> {
 
 /// Recolours a transition whose state changed, or every one when the theme
 /// did.
+///
+/// Under Activate, with the activity's
+/// [`decay_in_drawing`](petritype_activity::ActivitySettings::decay_in_drawing)
+/// on, and while the drawing follows the history, every canvas transition
+/// is recoloured every frame: by its glow, see [`decaying_colour`].
 fn restyle_transitions(
     theme: Res<Theme>,
-    mut transitions: Query<(Ref<TransitionView>, &mut Sprite)>,
+    source: DrawingSource,
+    mut decayed: Local<bool>,
+    mut transitions: Query<(Ref<TransitionView>, &mut Sprite, Has<InPane>)>,
 ) {
     let palette = theme.palette();
-    for (view, mut sprite) in &mut transitions {
-        if !view.is_changed() && !theme.is_changed() {
+    let drawing = source.get();
+    // Every transition once more when the decay starts or stops.
+    let switched = *decayed != drawing.is_some();
+    *decayed = drawing.is_some();
+    for (view, mut sprite, in_pane) in &mut transitions {
+        let decays = drawing.filter(|_| !in_pane);
+        if decays.is_none() && !view.is_changed() && !theme.is_changed() && !switched {
             continue;
         }
-        let colour = transition_colour(&palette, view.state);
+        let colour = match decays {
+            Some(shown) => decaying_colour(&palette, shown, *theme, view.id, view.state),
+            None => transition_colour(&palette, view.state),
+        };
         if sprite.color != colour {
             sprite.color = colour;
         }
+    }
+}
+
+/// How a canvas transition is filled while the drawing takes its levels
+/// from a model: by its glow
+/// ([`Palette::transition`](petritype_activity::Palette::transition)) in
+/// the [drawing palette](drawing_palette), from the theme's idle colour
+/// toward the fireable green, and toward the failed colour while its
+/// failure level lasts. Under the decay, so when it is idle or could fire;
+/// in flight, failing now, chosen by a step or switched off, as it always
+/// is. From the history's fold, whatever its live state: in the running
+/// colour while the fold has it in flight, and never as fireable, which
+/// the fold does not know.
+pub(crate) fn decaying_colour(
+    palette: &Palette,
+    shown: Drawing,
+    theme: Theme,
+    transition: petritype::TransitionId,
+    state: TransitionState,
+) -> Color {
+    match (shown, state) {
+        (Drawing::History(_), _) | (_, TransitionState::Idle | TransitionState::Fireable) => {
+            shown.transition_colour(transition, &drawing_palette(theme))
+        }
+        (_, state) => transition_colour(palette, state),
     }
 }
 
@@ -809,7 +953,7 @@ fn badge_font(text: &str) -> f32 {
 fn badge_tokens(
     mut commands: Commands,
     assets: Res<ViewAssets>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     tokens: Query<(Entity, &TokenView, Option<&Children>), Changed<TokenView>>,
     badges: Query<&Children, With<TokenBadge>>,
@@ -881,9 +1025,10 @@ fn badge_tokens(
 }
 
 /// Hides the tokens a full place has no room to draw, the ones the token
-/// filter hides (on their way out too), and a token whose tween is still
+/// filter hides (on their way out too), a token whose tween is still
 /// waiting: drawn, it would sit on its transition before the tokens it came
-/// from had arrived (DESIGN §4.4).
+/// from had arrived (DESIGN §4.4), and every canvas token while the drawing
+/// follows the history, which draws its own discs.
 #[allow(clippy::type_complexity)]
 fn token_visibility(
     mut tokens: Query<
@@ -891,13 +1036,14 @@ fn token_visibility(
             &mut Visibility,
             Has<TokenOverflow>,
             Has<FilteredOut>,
+            Has<HiddenForHistory>,
             Option<&Tween>,
         ),
         Or<(With<TokenView>, With<Departing>)>,
     >,
 ) {
-    for (mut visibility, overflow, filtered, tween) in &mut tokens {
-        let hidden = overflow || filtered || tween.is_some_and(Tween::is_waiting);
+    for (mut visibility, overflow, filtered, history, tween) in &mut tokens {
+        let hidden = overflow || filtered || history || tween.is_some_and(Tween::is_waiting);
         let wanted = if hidden {
             Visibility::Hidden
         } else {
@@ -911,19 +1057,26 @@ fn token_visibility(
 
 /// Keeps the count beside each place equal to what the net holds: `3
 /// tokens`, or while a token filter is active `1 / 3 tokens`, the tokens
-/// that match over all of them (DESIGN §3.6).
+/// that match over all of them (DESIGN §3.6). While the drawing follows the
+/// history, the fold's count, plainly: the filter does not know those
+/// tokens.
 fn update_place_counts(
     net: NetReader,
     hidden: Res<HiddenTokens>,
+    source: DrawingSource,
     places: Query<&PlaceView, Without<InPane>>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
 ) {
     let net = net.view();
+    let history = source.history();
     for (parent, mut text) in &mut texts {
         let Ok(view) = places.get(parent.parent()) else {
             continue;
         };
-        let count = count_label(&hidden, &net, view.id);
+        let count = match history {
+            Some(fold) => count_text(fold.place(view.id).map_or(0, |p| p.count)),
+            None => count_label(&hidden, &net, view.id),
+        };
         if text.0 != count {
             text.0 = count;
         }
@@ -938,7 +1091,7 @@ fn update_place_counts(
 fn draw_edges(
     mut gizmos: Gizmos,
     mut edge_gizmos: Gizmos<EdgeGizmos>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     edges: Query<&EdgeView, Without<InPane>>,
     nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
@@ -980,7 +1133,7 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     origin: Vec2,
 ) {
     for name in layout.cluster_names() {
-        if let Some(bounds) = layout.cluster_bounds(name) {
+        if let Some(bounds) = layout.cluster_bounds(name).map(ToBevy::to_bevy) {
             edges_with
                 .rounded_rect_2d(
                     Isometry2d::from_translation(origin + bounds.center()),
@@ -1152,13 +1305,18 @@ pub(crate) fn drawn_arrow(
 
 /// A ring in the theme's firing colour around every place of the canvas an
 /// outer firing just touched, inside the inner net the canvas shows
-/// (DESIGN §3.5).
+/// (DESIGN §3.5); none while the drawing follows the history, the flash
+/// being a live thing.
 fn draw_outer_flashes(
     mut gizmos: Gizmos,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
+    source: DrawingSource,
     places: Query<&GlobalTransform, (With<OuterFlash>, Without<InPane>)>,
 ) {
+    if source.follows_history() {
+        return;
+    }
     let colour = theme.palette().firing();
     for at in &places {
         outer_ring(&mut gizmos, &layout, at.translation().truncate(), colour);
@@ -1257,7 +1415,7 @@ mod tests {
     fn a_token_that_holds_nets_gets_a_badge_that_follows_its_count() {
         let mut world = World::new();
         world.init_resource::<Theme>();
-        world.insert_resource(Layout::default());
+        world.init_resource::<LayoutRes>();
         world.insert_resource(ViewAssets {
             place_mesh: Handle::default(),
             token_mesh: Handle::default(),
@@ -1747,5 +1905,509 @@ mod tests {
         app.world_mut().get_mut::<PlaceView>(entity).unwrap().state = PlaceState::Idle;
         app.update();
         assert_eq!(fill(&mut app, light).0, red, "and the colour after it");
+    }
+
+    /// Gives every transition a sprite, as `attach_transition_visuals` does.
+    fn sprite_transitions(
+        mut commands: Commands,
+        transitions: Query<Entity, (With<TransitionView>, Without<Sprite>)>,
+    ) {
+        for transition in &transitions {
+            commands.entity(transition).insert(Sprite::default());
+        }
+    }
+
+    #[test]
+    fn under_activate_a_fired_transition_is_brighter_than_an_idle_one_and_as_before_without_the_decay()
+     {
+        use bevy::time::TimeUpdateStrategy;
+        use petritype::style::Rgb;
+        use petritype::{NetBuilder, TakeEdge, TransitionId};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace, RunMode};
+        use crate::thumbnail::{Activities, ThumbnailPlugin, cell_palette};
+        use crate::view::ViewIndex;
+
+        // `Loop` passes a token round `Ring` for ever, which keeps Activate
+        // running; `Once` fires once; `Never` waits on an empty `Dry`.
+        let mut b = NetBuilder::new();
+        let ring = b.place::<u32>("Ring");
+        let source = b.place::<u32>("Source");
+        let dry = b.place::<u32>("Dry");
+        let sink = b.place::<u32>("Sink");
+        b.seed(ring, [1]);
+        b.seed(source, [1]);
+        let looping = b
+            .transition("Loop", (TakeEdge(ring),), (ring,), |n: u32| (n,))
+            .id();
+        let once = b
+            .transition("Once", (TakeEdge(source),), (sink,), |n: u32| (n,))
+            .id();
+        let never = b
+            .transition("Never", (TakeEdge(dry),), (sink,), |n: u32| (n,))
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(b.build().expect("the net builds")))
+            .insert_resource(Executor::Inline)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(
+                Update,
+                (sprite_transitions, restyle_transitions)
+                    .chain()
+                    .after(ThumbnailSystems),
+            );
+        app.update();
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        for _ in 0..6 {
+            app.update();
+        }
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Activate);
+        let drawn = |app: &App, id: TransitionId| {
+            let entity = app.world().resource::<ViewIndex>().transitions[&id];
+            let colour = app.world().get::<Sprite>(entity).expect("a sprite").color;
+            let state = app
+                .world()
+                .get::<TransitionView>(entity)
+                .expect("a view")
+                .state;
+            (colour, state)
+        };
+        let brightness = |colour: Color| {
+            let c = colour.to_srgba();
+            c.red + c.green + c.blue
+        };
+        let palette = Theme::default().palette();
+        let (fired, state) = drawn(&app, once);
+        assert_eq!(state, TransitionState::Idle, "Once fired and cannot again");
+        let (idle, _) = drawn(&app, never);
+        assert!(
+            brightness(fired) > brightness(idle),
+            "the fired one is brighter: {fired:?}, {idle:?}"
+        );
+        assert_ne!(fired, transition_colour(&palette, state), "and decaying");
+        // Never fired: the theme's idle colour in the drawing, and the
+        // crate's dim green in the thumbnail, which tells a place from a
+        // transition at rest.
+        assert_eq!(idle, palette.transition_idle, "Never at rest, drawn idle");
+        let activities = app.world().resource::<Activities>();
+        let shown = activities.canvas().expect("the canvas's activity");
+        let cell = shown
+            .grid()
+            .cell_of(petritype_layout::LayoutNode::Transition(never))
+            .expect("Never's cell");
+        assert_eq!(
+            shown
+                .thumbnail(Theme::default())
+                .colour_at(cell.column, cell.row),
+            Some(petritype_activity::Palette::DARK.transition_dim),
+            "Never at rest in the thumbnail"
+        );
+        // The drawing's palette differs from the thumbnail's in that colour
+        // alone, the theme's idle one.
+        for (theme, rest) in [
+            (Theme::Light, Rgb(226, 232, 240)),
+            (Theme::Dark, Rgb(45, 55, 72)),
+        ] {
+            let drawing = drawing_palette(theme);
+            assert_eq!(drawing.transition_dim, rest, "{theme:?}");
+            assert_eq!(
+                petritype_activity::Palette {
+                    transition_dim: cell_palette(theme).transition_dim,
+                    ..drawing
+                },
+                cell_palette(theme),
+                "{theme:?}"
+            );
+        }
+        let (running, state) = drawn(&app, looping);
+        assert_eq!(state, TransitionState::Running);
+        assert_eq!(running, palette.transition_running, "in flight as ever");
+
+        app.world_mut()
+            .resource_mut::<Activities>()
+            .settings_mut()
+            .decay_in_drawing = false;
+        app.update();
+        for id in [looping, once, never] {
+            let (colour, state) = drawn(&app, id);
+            assert_eq!(
+                colour,
+                transition_colour(&palette, state),
+                "{id:?} as before"
+            );
+        }
+    }
+
+    // ----- the drawing following the history -------------------------------------
+
+    /// `A -> Move -> B -> Pass -> C`, `seed` tokens in `A`.
+    fn chain(seed: u32) -> petritype::Net {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let a = b.place::<u32>("A");
+        let b_place = b.place::<u32>("B");
+        let c = b.place::<u32>("C");
+        b.seed(a, 1..=seed);
+        b.transition("Move", (TakeEdge(a),), (b_place,), |n: u32| (n,));
+        b.transition("Pass", (TakeEdge(b_place),), (c,), |n: u32| (n,));
+        b.build().expect("the net builds")
+    }
+
+    /// Gives every canvas place a count text, as `attach_place_visuals`
+    /// does.
+    fn count_places(
+        mut commands: Commands,
+        places: Query<Entity, (Added<PlaceView>, Without<InPane>)>,
+    ) {
+        for place in &places {
+            commands.spawn((PlaceCountText, Text2d::new(String::new()), ChildOf(place)));
+        }
+    }
+
+    /// The mirror and the thumbnail's model on `net` in process, with the
+    /// systems that colour the canvas's places and transitions and write
+    /// their counts, as `RenderPlugin` orders them, headless.
+    fn drawn_app(net: petritype::Net) -> App {
+        use bevy::time::TimeUpdateStrategy;
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+        use crate::thumbnail::ThumbnailPlugin;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Inline)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .init_resource::<Assets<ColorMaterial>>();
+        let palette = Theme::default().palette();
+        let mut materials = app.world_mut().resource_mut::<Assets<ColorMaterial>>();
+        let mut material = |colour: Color| materials.add(ColorMaterial::from_color(colour));
+        let assets = ViewAssets {
+            place_mesh: Handle::default(),
+            token_mesh: Handle::default(),
+            ghost_mesh: Handle::default(),
+            ghost_idle: Handle::default(),
+            ghost_input: Handle::default(),
+            ghost_output: Handle::default(),
+            place_idle: material(palette.place_fill),
+            place_input: material(palette.place_input),
+            place_output: material(palette.place_output),
+            token: material(palette.token),
+            badge_mesh: Handle::default(),
+            badge_ring_mesh: Handle::default(),
+            badge: Handle::default(),
+            badge_ring: Handle::default(),
+            token_ring_mesh: Handle::default(),
+            token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
+        };
+        app.insert_resource(assets).add_systems(
+            Update,
+            (
+                (fill_places, sprite_transitions, count_places),
+                (restyle_places, restyle_transitions, update_place_counts),
+            )
+                .chain()
+                .after(ThumbnailSystems)
+                .after(history_view::follow_tokens),
+        );
+        app.update();
+        app
+    }
+
+    /// A place's fill and a transition's sprite as drawn, and each place's
+    /// count text, by id.
+    #[allow(clippy::type_complexity)]
+    fn drawn(app: &mut App) -> (Vec<Color>, Vec<Color>, Vec<String>) {
+        use crate::view::ViewIndex;
+        let index = app.world().resource::<ViewIndex>();
+        let (places, transitions) = (index.place_order.clone(), index.transition_order.clone());
+        let entity_of_place = index.places.clone();
+        let entity_of_transition = index.transitions.clone();
+        let world = app.world();
+        let fills = places
+            .iter()
+            .map(|id| {
+                let handle = &world
+                    .get::<MeshMaterial2d<ColorMaterial>>(entity_of_place[id])
+                    .expect("a material")
+                    .0;
+                world
+                    .resource::<Assets<ColorMaterial>>()
+                    .get(handle)
+                    .expect("the material")
+                    .color
+            })
+            .collect();
+        let sprites = transitions
+            .iter()
+            .map(|id| {
+                world
+                    .get::<Sprite>(entity_of_transition[id])
+                    .expect("a sprite")
+                    .color
+            })
+            .collect();
+        let counts = places
+            .iter()
+            .map(|id| {
+                let children = world.get::<Children>(entity_of_place[id]).expect("a count");
+                children
+                    .iter()
+                    .find_map(|child| world.get::<Text2d>(child).map(|text| text.0.clone()))
+                    .expect("a count text")
+            })
+            .collect();
+        (fills, sprites, counts)
+    }
+
+    /// Whether every channel of `colour` lies between those of `a` and `b`,
+    /// a rounding either way allowed.
+    fn between(colour: Color, a: Color, b: Color) -> bool {
+        let [c, a, b] = [colour, a, b].map(|c| c.to_srgba().to_u8_array());
+        (0..4).all(|k| {
+            let (low, high) = (a[k].min(b[k]), a[k].max(b[k]));
+            low.saturating_sub(1) <= c[k] && c[k] <= high.saturating_add(1)
+        })
+    }
+
+    #[test]
+    fn at_the_newest_entry_the_drawing_takes_the_live_decayed_colours_within_one_dwell() {
+        use crate::mirror::NetRes;
+        use crate::thumbnail::{Activities, Drawing, History, HistoryMode, RecordSettings};
+        use crate::view::ViewIndex;
+
+        let mut app = drawn_app(chain(2));
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .step()
+            .expect("Move fires");
+        // Three frames on, less than a dwell.
+        for _ in 0..3 {
+            app.update();
+        }
+        let dwell = app.world().resource::<RecordSettings>().dwell;
+        assert!(Duration::from_millis(16 * 4) < dwell);
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.toggle();
+            history.toggle_mode();
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<History>().mode(),
+            HistoryMode::Events
+        );
+        let (places, transitions, _) = drawn(&mut app);
+        let fold = app
+            .world_mut()
+            .resource_mut::<History>()
+            .fold()
+            .expect("a fold")
+            .clone();
+        let mut later = fold.clone();
+        later.tick(dwell);
+        let live = app
+            .world()
+            .resource::<Activities>()
+            .canvas()
+            .expect("the canvas's activity")
+            .activity()
+            .clone();
+        let theme = Theme::default();
+        let (palette, colours) = (theme.palette(), drawing_palette(theme));
+        let index = app.world().resource::<ViewIndex>();
+        for (k, id) in index.place_order.iter().enumerate() {
+            let shown = Drawing::History(&fold).place_colour(*id, &colours);
+            assert_eq!(places[k], shown, "{id:?} is drawn from the fold");
+            let decayed = Drawing::Decay(&live).place_colour(*id, &colours);
+            let a_dwell_on = Drawing::History(&later).place_colour(*id, &colours);
+            assert!(
+                between(decayed, shown, a_dwell_on),
+                "{id:?}: the live {decayed:?} within a dwell of {shown:?} and {a_dwell_on:?}"
+            );
+        }
+        for (k, id) in index.transition_order.iter().enumerate() {
+            let state = app
+                .world()
+                .get::<TransitionView>(index.transitions[id])
+                .expect("a view")
+                .state;
+            let shown = Drawing::History(&fold).transition_colour(*id, &colours);
+            assert_eq!(transitions[k], shown, "{id:?} is drawn from the fold");
+            let decayed = decaying_colour(&palette, Drawing::Decay(&live), theme, *id, state);
+            let a_dwell_on = Drawing::History(&later).transition_colour(*id, &colours);
+            assert!(
+                between(decayed, shown, a_dwell_on),
+                "{id:?}: the live {decayed:?} within a dwell of {shown:?} and {a_dwell_on:?}"
+            );
+        }
+        // Move fired: brighter than a dwell on.
+        let first = index.transition_order[0];
+        assert_ne!(
+            Drawing::History(&fold).transition_colour(first, &colours),
+            Drawing::History(&later).transition_colour(first, &colours)
+        );
+    }
+
+    #[test]
+    fn stepping_onto_a_fired_entry_draws_its_transition_at_its_brightest_and_the_counts_read_the_fold()
+     {
+        use crate::mirror::NetRes;
+        use crate::run::RunMode;
+        use crate::thumbnail::{History, RecordSettings};
+
+        let mut app = drawn_app(chain(2));
+        // Two firings in one piece, then a staged one under Repeat Step.
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .step()
+                .expect("it fires");
+            app.update();
+        }
+        let theme = Theme::default();
+        let (palette, colours) = (theme.palette(), drawing_palette(theme));
+        let fill = |rgb: petritype::style::Rgb| {
+            Color::srgba_u8(rgb.0, rgb.1, rgb.2, crate::theme::NODE_ALPHA)
+        };
+        let brightest = fill(colours.transition_bright);
+        assert_eq!(fill(colours.transition_dim), palette.transition_idle);
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.toggle();
+            history.toggle_mode();
+        }
+        app.update();
+        let first = app
+            .world()
+            .resource::<History>()
+            .range()
+            .expect("a range")
+            .0;
+        app.world_mut().resource_mut::<History>().seek(first);
+        app.update();
+        // After Move's first firing: one token in A and one in B, and
+        // Move at full brightness; Pass, fireable now, at rest in the idle
+        // grey, since the fold does not know what can fire.
+        let (_, transitions, counts) = drawn(&mut app);
+        assert_eq!(counts, ["1 token", "1 token", "0 tokens"]);
+        assert_eq!(transitions[0], brightest, "Move at its brightest");
+        assert_eq!(transitions[1], palette.transition_idle, "Pass at rest");
+        let live_pass = app
+            .world()
+            .get::<TransitionView>(
+                app.world().resource::<crate::view::ViewIndex>().transitions
+                    [&petritype::TransitionId::new(1)],
+            )
+            .expect("Pass's view")
+            .state;
+        assert_eq!(
+            live_pass,
+            TransitionState::Fireable,
+            "live, Pass could fire"
+        );
+
+        // One on: the second firing at its brightest, and the first a dwell
+        // dimmer unless it is the same transition.
+        app.world_mut().resource_mut::<History>().step_forward();
+        app.update();
+        let (_, after, counts) = drawn(&mut app);
+        let lit: Vec<bool> = after.iter().map(|c| *c == brightest).collect();
+        assert_eq!(lit.iter().filter(|l| **l).count(), 1, "{after:?}");
+        assert_ne!(
+            counts,
+            ["1 token", "1 token", "0 tokens"],
+            "the counts moved"
+        );
+
+        // A staged firing: in flight in the fold at its launch, it takes the
+        // running colour.
+        app.world_mut().resource_mut::<History>().toggle();
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+        let fired = app.world().resource::<NetRes>().0.fired_count();
+        for _ in 0..40 {
+            app.update();
+            if app.world().resource::<NetRes>().0.fired_count() > fired {
+                break;
+            }
+        }
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
+        app.update();
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.toggle();
+        }
+        app.update();
+        let launched = {
+            let history = app.world().resource::<History>();
+            let events = history.events().expect("the log's player");
+            let (first, last) = history.range().expect("a range");
+            (first..=last)
+                .find(|&k| {
+                    matches!(
+                        events.get(k).map(|logged| &logged.entry),
+                        Some(petritype_activity::Entry::Launched { .. })
+                    )
+                })
+                .expect("a launch")
+        };
+        app.world_mut().resource_mut::<History>().seek(launched);
+        app.update();
+        let (_, during, _) = drawn(&mut app);
+        assert!(
+            during.contains(&palette.transition_running),
+            "in flight in the fold: {during:?}"
+        );
+        assert!(app.world().resource::<RecordSettings>().drawing);
+
+        // Off: the live states' colours again.
+        app.world_mut().resource_mut::<History>().toggle();
+        app.update();
+        let (_, live, counts) = drawn(&mut app);
+        let views: Vec<TransitionState> = {
+            let index = app.world().resource::<crate::view::ViewIndex>();
+            index
+                .transition_order
+                .iter()
+                .map(|id| {
+                    app.world()
+                        .get::<TransitionView>(index.transitions[id])
+                        .expect("a view")
+                        .state
+                })
+                .collect()
+        };
+        for (colour, state) in live.iter().zip(views) {
+            assert_eq!(*colour, transition_colour(&palette, state));
+        }
+        let live_counts: Vec<String> = {
+            let net = &app.world().resource::<NetRes>().0;
+            (0..3)
+                .map(|k| crate::filter::count_text(net.count(PlaceId::new(k))))
+                .collect()
+        };
+        assert_eq!(counts, live_counts);
     }
 }

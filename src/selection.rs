@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
+use petritype_layout::Layout;
 
+use crate::convert::ToBevy;
 use crate::filter::TokenFilter;
+use crate::history_view::HiddenForHistory;
 use crate::inner_nets::InnerNetsMut;
-use crate::layout::Layout;
-use crate::mirror::PetritypeEvent;
+use crate::mirror::{LayoutRes, PetritypeEvent};
 use crate::reader::{Epoch, NetReader};
 use crate::view::{
     FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex,
@@ -225,7 +227,9 @@ pub(crate) fn refuse_filtered_selection(
 
 /// Turns each [`CanvasClick`] into a [`Selection`], and opens the
 /// inspector when the click picked something. A token the token filter
-/// hides is not there to pick.
+/// hides is not there to pick, nor is a live token while the drawing
+/// follows the history: a click there picks the place. A click selects and
+/// never fires, the history shown or not.
 ///
 /// A second click on the same token that holds nets within
 /// [`DOUBLE_CLICK`] is a double-click, which descends into it, as `Enter`
@@ -233,7 +237,7 @@ pub(crate) fn refuse_filtered_selection(
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     time: Res<Time>,
     mut selection: ResMut<Selection>,
     mut inspector: ResMut<Inspector>,
@@ -244,6 +248,7 @@ pub(crate) fn select_at(
         (
             Without<TokenOverflow>,
             Without<FilteredOut>,
+            Without<HiddenForHistory>,
             Without<InPane>,
         ),
     >,
@@ -312,7 +317,7 @@ pub(crate) fn pick(
         return Selection::Token { place, token };
     }
 
-    let half = layout.transition_size / 2.0;
+    let half = layout.transition_size.to_bevy() / 2.0;
     for (transition, at) in transitions {
         let offset = (world - at).abs();
         if offset.x <= half.x && offset.y <= half.y {

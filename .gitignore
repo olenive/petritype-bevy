@@ -1,1 +1,3 @@
 /target
+# Activity records and event logs that Save record writes, by default here
+/records/

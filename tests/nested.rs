@@ -20,8 +20,8 @@ mod common;
 use common::*;
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
-    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, TokenFilter, Transport,
-    Tween,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, ToBevy, TokenFilter,
+    Transport, Tween,
 };
 
 const DEPOT: PlaceId = PlaceId::new(0);
@@ -2187,9 +2187,9 @@ fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
         .request_step();
     update(&mut app);
     let layout = app.world().get::<Pane>(pane).unwrap().layout().clone();
-    let at = |place| layout.position_of_place(place).unwrap();
-    let centre = layout.position_of_transition(work).unwrap();
-    let half = layout.transition_size / 2.0;
+    let at = |place| layout.position_of_place(place).unwrap().to_bevy();
+    let centre = layout.position_of_transition(work).unwrap().to_bevy();
+    let half = layout.transition_size.to_bevy() / 2.0;
     let radius = Some(layout.place_radius);
 
     let mut departing = app.world_mut().query::<(&Departing, &Tween, &InPane)>();
@@ -2197,7 +2197,10 @@ fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
         .iter(app.world())
         .find(|(_, _, in_pane)| in_pane.0 == pane)
         .expect("a token of the pane departs");
-    assert_eq!(tween.from, layout.position_of_token(todo, 0).unwrap());
+    assert_eq!(
+        tween.from,
+        layout.position_of_token(todo, 0).unwrap().to_bevy()
+    );
     let expected = [
         outline_toward(at(todo), centre, radius, half),
         outline_toward(centre, at(todo), None, half),
@@ -2229,7 +2232,10 @@ fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
             "{corner} on the pane's arrow, not {expected}"
         );
     }
-    assert_eq!(tween.to, layout.position_of_token(done, 0).unwrap());
+    assert_eq!(
+        tween.to,
+        layout.position_of_token(done, 0).unwrap().to_bevy()
+    );
     assert!(
         !tween.delay.is_zero(),
         "a firing in one piece plays as in, then out"

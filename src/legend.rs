@@ -50,11 +50,11 @@ use petritype::control::{Action, ControlKind, Node as ControlNode, Value};
 use crate::controls::{
     BAR_FONT_SIZE, BAR_HEIGHT, ControlButton, button_bundle, label_bundle, truncate,
 };
+use crate::convert::ToBevy;
 use crate::filter::FilterBar;
 use crate::filter_bar::FILTER_BAR_WIDTH;
 use crate::inner_views::Hovered;
-use crate::layout::Layout;
-use crate::mirror::MirrorSystems;
+use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::OuterNotes;
 use crate::pane_render::IsInnerWindow;
 use crate::reader::{ControlInfo, Epoch, NetEvents, NetReader, NetView, PressAnswer, PressStatus};
@@ -1248,7 +1248,7 @@ pub(crate) fn draw_lit_node(
     mut gizmos: Gizmos,
     rows: Res<LegendRows>,
     index: Res<ViewIndex>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     theme: Res<Theme>,
     nodes: Query<&GlobalTransform>,
 ) {
@@ -1276,7 +1276,7 @@ pub(crate) fn draw_lit_node(
             Selection::Transition(_) => {
                 gizmos.rect_2d(
                     centre,
-                    layout.transition_size + Vec2::splat(10.0 + 2.0 * k),
+                    layout.transition_size.to_bevy() + Vec2::splat(10.0 + 2.0 * k),
                     colour,
                 );
             }
@@ -1361,11 +1361,13 @@ mod tests {
     const GO: TransitionId = TransitionId::new(0);
     const CHANGE: TransitionId = TransitionId::new(1);
 
-    /// The mirror, the bar, its keyboard and the legend, headless, on
-    /// `source` (a `NetRes` or a `RemoteNet`), one frame in.
+    /// The mirror, the thumbnail's model, the bar, its keyboard and the
+    /// legend, headless, on `source` (a `NetRes` or a `RemoteNet`), one
+    /// frame in.
     fn legend_app(source: impl FnOnce(&mut App), view_mode: ViewMode) -> App {
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins).add_plugins(MirrorPlugin);
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((MirrorPlugin, crate::thumbnail::ThumbnailPlugin));
         source(&mut app);
         app.insert_resource(view_mode)
             .insert_resource(Executor::Inline)
@@ -2389,5 +2391,1244 @@ mod tests {
             rect.min.y >= button.max.y,
             "under the Speed button: {rect:?}, the button {button:?}"
         );
+    }
+
+    /// The entity named `name`, the first there is.
+    fn named(app: &mut App, name: &str) -> Entity {
+        app.world_mut()
+            .query::<(Entity, &Name)>()
+            .iter(app.world())
+            .find(|(_, n)| n.as_str() == name)
+            .map(|(entity, _)| entity)
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    /// Sets `entity`'s `Interaction` as Bevy UI would for the pointer where
+    /// it is.
+    fn set_interaction(app: &mut App, entity: Entity, interaction: Interaction) {
+        app.world_mut()
+            .get_mut::<Interaction>(entity)
+            .expect("an interaction")
+            .set_if_neq(interaction);
+    }
+
+    /// A primary window of 1280 by 720, the size of [`with_ui_layout`]'s
+    /// target, whose height caps the settings window.
+    fn primary_window(app: &mut App) {
+        app.world_mut()
+            .spawn((Window::default(), bevy::window::PrimaryWindow));
+    }
+
+    /// The canvas's grid, columns by rows.
+    fn grid_size(app: &App) -> (usize, usize) {
+        app.world()
+            .resource::<crate::thumbnail::Activities>()
+            .canvas()
+            .map(|shown| (shown.grid().columns(), shown.grid().rows()))
+            .expect("the canvas's activity")
+    }
+
+    #[test]
+    fn the_thumbnail_panel_its_controls_and_the_settings_window_sit_whole_at_the_bottom_right_clear_of_the_bar_and_the_legend()
+     {
+        use crate::activity_window::{ActivityWindow, ActivityWindowRoot};
+        use crate::camera::INSPECTOR_WIDTH;
+        use crate::thumbnail_panel::{
+            CONTROLS_GAP, CONTROLS_HEIGHT, CONTROLS_WIDTH, CellSize, ControlsBox, ControlsRoot,
+            MIN_HEIGHT, MIN_WIDTH, PADDING, ThumbnailPanelRoot, ThumbnailPicture,
+        };
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        app.world_mut().resource_mut::<ActivityWindow>().open = true;
+        app.update();
+        let bar = named(&mut app, "petritype control bar");
+        let bar = laid_out(app.world(), bar).expect("the bar is laid out");
+        let legend = only::<LegendRoot>(&mut app);
+        let legend = shown_whole(&mut app, legend).expect("the legend is there");
+        let (panel, picture, window, controls, boxed) = (
+            only::<ThumbnailPanelRoot>(&mut app),
+            only::<ThumbnailPicture>(&mut app),
+            only::<ActivityWindowRoot>(&mut app),
+            only::<ControlsRoot>(&mut app),
+            only::<ControlsBox>(&mut app),
+        );
+        let clear = |what: &str, at: Rect| {
+            assert!(
+                at.intersect(bar).is_empty(),
+                "{what} {at:?} clear of the bar {bar:?}"
+            );
+            assert!(
+                at.intersect(legend).is_empty(),
+                "{what} {at:?} clear of the legend {legend:?}"
+            );
+            assert!(
+                at.min.x >= 0.0 && at.min.y >= 0.0 && at.max.x <= 1280.0 && at.max.y <= 720.0,
+                "{what} on the target: {at:?}"
+            );
+        };
+        let panel_at =
+            shown_whole(&mut app, panel).unwrap_or_else(|why| panic!("the panel: {why}"));
+        let window_at =
+            shown_whole(&mut app, window).unwrap_or_else(|why| panic!("the window: {why}"));
+        clear("the panel", panel_at);
+        clear("the window", window_at);
+        assert!(
+            panel_at.intersect(window_at).is_empty() && window_at.max.y <= panel_at.min.y,
+            "the window {window_at:?} above the panel {panel_at:?}"
+        );
+        assert!(
+            panel_at.max.x >= 1280.0 - 16.0 && panel_at.max.y >= 720.0 - 16.0,
+            "at the bottom-right corner: {panel_at:?}"
+        );
+
+        // Nothing hovers: the controls are not displayed and take no room.
+        // The panel is the thumbnail and its padding, at least its floors,
+        // with the thumbnail centred.
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let fits = |panel: Rect, picture: Rect| {
+            let width = MIN_WIDTH.max(picture.width() + 2.0 * PADDING);
+            let height = MIN_HEIGHT.max(picture.height() + 2.0 * PADDING);
+            // Centred to the pixel: the layout rounds to whole pixels.
+            let off = (panel.center() - picture.center()).abs().max_element();
+            near(panel.width(), width) && near(panel.height(), height) && off <= 0.5
+        };
+        let at = |app: &mut App| {
+            let panel_at = shown_whole(app, panel).unwrap_or_else(|why| panic!("the panel: {why}"));
+            let picture_at =
+                shown_whole(app, picture).unwrap_or_else(|why| panic!("the thumbnail: {why}"));
+            (panel_at, picture_at)
+        };
+        let hover = |app: &mut App, over: Interaction| {
+            set_interaction(app, panel, over);
+            app.update();
+        };
+        let displayed_as = |app: &App| app.world().get::<Node>(controls).map(|node| node.display);
+        let (columns, rows) = grid_size(&app);
+        // A thumbnail wider than the box, which is centred on the panel; the
+        // default fit; and a pixel a cell, the panel at its floors, where the
+        // box centred would cross the canvas's right edge.
+        let wide = (CONTROLS_WIDTH as u32).div_ceil(columns as u32);
+        for (fit, what) in [
+            (CellSize::Fixed(wide), "wider than the box"),
+            (CellSize::default(), "the default fit"),
+            (CellSize::Fixed(1), "a pixel a cell"),
+        ] {
+            app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = fit;
+            hover(&mut app, Interaction::None);
+            assert_eq!(
+                displayed_as(&app),
+                Some(Display::None),
+                "{what}: nothing hovers"
+            );
+            assert!(shown_whole(&mut app, boxed).is_err(), "{what}: no room");
+            let (panel_at, picture_at) = at(&mut app);
+            assert!(
+                fits(panel_at, picture_at),
+                "{what}: the panel {panel_at:?} round the thumbnail {picture_at:?}"
+            );
+            // Over the panel, the controls show above it, their box's bottom
+            // the gap above the panel's top, clear of the thumbnail, and the
+            // panel keeps its size.
+            hover(&mut app, Interaction::Hovered);
+            let box_at =
+                shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("{what}: the box: {why}"));
+            let window_at = shown_whole(&mut app, window)
+                .unwrap_or_else(|why| panic!("{what}: the window: {why}"));
+            assert_eq!(
+                at(&mut app),
+                (panel_at, picture_at),
+                "{what}: no room taken"
+            );
+            assert!(
+                near(box_at.width(), CONTROLS_WIDTH) && near(box_at.height(), CONTROLS_HEIGHT),
+                "{what}: the box {box_at:?} {CONTROLS_WIDTH} by {CONTROLS_HEIGHT}"
+            );
+            assert!(
+                near(box_at.max.y, panel_at.min.y - CONTROLS_GAP),
+                "{what}: the box {box_at:?} {CONTROLS_GAP} above the panel {panel_at:?}"
+            );
+            assert!(
+                box_at.intersect(panel_at).is_empty() && box_at.intersect(picture_at).is_empty(),
+                "{what}: the box {box_at:?} clear of the thumbnail {picture_at:?}"
+            );
+            // Centred on the panel to the pixel while that keeps it on the
+            // canvas, the gap inside its right edge otherwise.
+            let centred_right = panel_at.center().x + CONTROLS_WIDTH / 2.0;
+            if centred_right <= 1280.0 - CONTROLS_GAP + 0.5 {
+                assert!(
+                    (box_at.center().x - panel_at.center().x).abs() <= 0.5,
+                    "{what}: the box {box_at:?} centred on the panel {panel_at:?}"
+                );
+            } else {
+                assert!(
+                    near(box_at.max.x, 1280.0 - CONTROLS_GAP),
+                    "{what}: the box {box_at:?} the gap inside the canvas's right edge"
+                );
+            }
+            clear("the controls", box_at);
+            clear("the window", window_at);
+            assert!(
+                window_at.max.y <= box_at.min.y,
+                "{what}: the window {window_at:?} above the controls {box_at:?}"
+            );
+            match what {
+                "wider than the box" => assert!(
+                    panel_at.width() > CONTROLS_WIDTH
+                        && (box_at.center().x - panel_at.center().x).abs() <= 0.5,
+                    "the panel {panel_at:?} wider than the box {box_at:?}, centred"
+                ),
+                "a pixel a cell" => assert!(
+                    panel_at.width() < CONTROLS_WIDTH && box_at.min.x < panel_at.min.x,
+                    "the box {box_at:?} overhangs the panel {panel_at:?}"
+                ),
+                _ => {}
+            }
+        }
+        let tiny = at(&mut app);
+        assert!(
+            near(tiny.0.width(), MIN_WIDTH) && near(tiny.0.height(), MIN_HEIGHT),
+            "a pixel a cell: the floors, {tiny:?}"
+        );
+
+        // A thumbnail past the floors both ways: the panel is the thumbnail
+        // and its padding, no wider, and the controls stand above it.
+        let cell = (MIN_WIDTH / columns as f32).max(MIN_HEIGHT / rows as f32) as u32 + 1;
+        app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::Fixed(cell);
+        hover(&mut app, Interaction::None);
+        let (panel_at, picture_at) = at(&mut app);
+        assert!(
+            picture_at.width() > MIN_WIDTH && picture_at.height() > MIN_HEIGHT,
+            "past the floors: {picture_at:?}"
+        );
+        assert!(
+            near(panel_at.width(), picture_at.width() + 2.0 * PADDING)
+                && near(panel_at.height(), picture_at.height() + 2.0 * PADDING),
+            "the panel {panel_at:?} the thumbnail {picture_at:?} and its padding"
+        );
+        hover(&mut app, Interaction::Hovered);
+        let box_at = shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("the box: {why}"));
+        assert_eq!(at(&mut app), (panel_at, picture_at), "no room taken");
+        assert!(
+            near(box_at.max.y, picture_at.min.y - PADDING - CONTROLS_GAP),
+            "the box {box_at:?} above the thumbnail {picture_at:?}"
+        );
+        app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::default();
+        app.update();
+
+        // The inspector open, all three move left of it, and stay whole.
+        app.world_mut().resource_mut::<Inspector>().open = true;
+        app.update();
+        for (what, entity) in [
+            ("the panel", panel),
+            ("the window", window),
+            ("the controls", boxed),
+        ] {
+            let at = shown_whole(&mut app, entity).unwrap_or_else(|why| panic!("{what}: {why}"));
+            assert!(
+                at.max.x <= 1280.0 - INSPECTOR_WIDTH + 0.5,
+                "{what} left of the inspector: {at:?}"
+            );
+        }
+        // `M` hides the panel and its controls, and the window stays.
+        app.world_mut().resource_mut::<crate::ThumbnailPanel>().open = false;
+        app.update();
+        assert!(shown_whole(&mut app, panel).is_err(), "hidden");
+        assert!(
+            shown_whole(&mut app, boxed).is_err(),
+            "the controls with it"
+        );
+        shown_whole(&mut app, window).expect("the window stays");
+    }
+
+    /// Writes a wheel message of `lines`, positive up.
+    fn wheel(app: &mut App, lines: f32) {
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+        use bevy::input::touch::TouchPhase;
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: lines,
+            window: Entity::PLACEHOLDER,
+            phase: TouchPhase::Moved,
+        });
+    }
+
+    #[test]
+    fn at_720_pixels_over_a_100_pixel_thumbnail_the_settings_window_is_capped_clear_of_the_bar_and_the_wheel_over_it_scrolls_its_rows()
+     {
+        use crate::activity_window::{ActivityWindow, ActivityWindowRoot, SettingRows};
+        use crate::thumbnail_panel::{
+            CONTROLS_GAP, CONTROLS_HEIGHT, CellSize, ControlsBox, ThumbnailPanelRoot,
+            ThumbnailPicture, settings_cap,
+        };
+        // A chain of ten ranks, a grid of 1 by 10, which the default fit
+        // draws 10 pixels a cell: a thumbnail 100 pixels high.
+        let mut b = NetBuilder::new();
+        let chain: Vec<_> = (0..5).map(|i| b.place::<u32>(&format!("P{i}"))).collect();
+        for (i, pair) in chain.windows(2).enumerate() {
+            b.transition(
+                format!("T{i}"),
+                (TakeEdge(pair[0]),),
+                (pair[1],),
+                |n: u32| (n,),
+            );
+        }
+        b.transition("T4", (TakeEdge(chain[4]),), (), |_: u32| {});
+        let net = b.build().expect("the net builds");
+        let mut app = legend_app(
+            |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        app.world_mut().resource_mut::<ActivityWindow>().open = true;
+        assert_eq!(grid_size(&app), (1, 10));
+        assert_eq!(
+            app.world().resource::<crate::ThumbnailPanel>().fit,
+            CellSize::default()
+        );
+        app.update();
+        app.update();
+        let bar = named(&mut app, "petritype control bar");
+        let bar = laid_out(app.world(), bar).expect("the bar is laid out");
+        let (panel, picture, window, settings, boxed) = (
+            only::<ThumbnailPanelRoot>(&mut app),
+            only::<ThumbnailPicture>(&mut app),
+            only::<ActivityWindowRoot>(&mut app),
+            only::<SettingRows>(&mut app),
+            only::<ControlsBox>(&mut app),
+        );
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let picture_at = shown_whole(&mut app, picture).expect("the thumbnail");
+        assert!(near(picture_at.height(), 100.0), "100 high: {picture_at:?}");
+        let panel_at = shown_whole(&mut app, panel).expect("the panel");
+        let cap = settings_cap(720.0, Some(panel_at.height()));
+        assert_eq!(cap, 479.0, "the room over a 100 pixel thumbnail at 720");
+        assert_eq!(
+            app.world().get::<Node>(window).map(|node| node.max_height),
+            Some(Val::Px(cap)),
+            "capped from the window's height"
+        );
+        let window_at = shown_whole(&mut app, window).expect("the window");
+        assert!(
+            near(window_at.height(), cap)
+                && window_at.intersect(bar).is_empty()
+                && window_at.min.y >= bar.max.y,
+            "the window {window_at:?} {cap} high, clear of the bar {bar:?}"
+        );
+        // With the controls shown, the window stands whole above them.
+        set_interaction(&mut app, panel, Interaction::Hovered);
+        app.update();
+        let box_at = shown_whole(&mut app, boxed).expect("the controls");
+        assert!(
+            near(
+                box_at.min.y,
+                panel_at.min.y - CONTROLS_GAP - CONTROLS_HEIGHT
+            ) && window_at.max.y <= box_at.min.y,
+            "the window {window_at:?} above the controls {box_at:?}"
+        );
+        set_interaction(&mut app, panel, Interaction::None);
+        // Its rows do not fit, so they scroll.
+        let computed = app
+            .world()
+            .get::<bevy::ui::ComputedNode>(settings)
+            .expect("the rows are laid out");
+        assert!(
+            computed.content_size().y > computed.size().y,
+            "the rows {} past their room {}",
+            computed.content_size().y,
+            computed.size().y
+        );
+        let scroll = |app: &App| {
+            app.world()
+                .get::<ScrollPosition>(settings)
+                .map(|scroll| scroll.y)
+                .expect("a scroll position")
+        };
+        assert_eq!(scroll(&app), 0.0, "at the top");
+        // The wheel down over the window scrolls the rows down.
+        set_interaction(&mut app, window, Interaction::Hovered);
+        wheel(&mut app, -1.0);
+        app.update();
+        let down = scroll(&app);
+        assert!(down > 0.0, "scrolled down: {down}");
+        // Away from the window, the wheel leaves it.
+        set_interaction(&mut app, window, Interaction::None);
+        wheel(&mut app, 1.0);
+        app.update();
+        assert_eq!(scroll(&app), down, "the pointer elsewhere");
+        // Over a slider in it, which the pointer hovers rather than the
+        // window's root, the wheel up scrolls back.
+        let track = named(&mut app, "petritype setting pulse jump");
+        set_interaction(&mut app, track, Interaction::Hovered);
+        wheel(&mut app, 1.0);
+        app.update();
+        assert!(scroll(&app) < down, "scrolled back up: {}", scroll(&app));
+    }
+
+    #[test]
+    fn a_net_too_large_for_the_box_shows_whole_at_a_pixel_a_cell_in_a_panel_past_the_box() {
+        use crate::thumbnail::Activities;
+        use crate::thumbnail_panel::{
+            CellSize, MIN_HEIGHT, PADDING, ThumbnailPanelRoot, ThumbnailPicture,
+        };
+        // A chain of ten ranks, and 399 lone places beside its head in the
+        // first: a grid of 400 by 10.
+        let mut b = NetBuilder::new();
+        let chain: Vec<_> = (0..5).map(|i| b.place::<u32>(&format!("P{i}"))).collect();
+        for (i, pair) in chain.windows(2).enumerate() {
+            b.transition(
+                format!("T{i}"),
+                (TakeEdge(pair[0]),),
+                (pair[1],),
+                |n: u32| (n,),
+            );
+        }
+        b.transition("T4", (TakeEdge(chain[4]),), (), |_: u32| {});
+        for i in 0..399 {
+            let _ = b.place::<u32>(&format!("Lone{i}"));
+        }
+        let net = b.build().expect("the net builds");
+        let mut app = legend_app(
+            |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        with_ui_layout(&mut app);
+        app.update();
+        let (columns, rows) = app
+            .world()
+            .resource::<Activities>()
+            .canvas()
+            .map(|shown| (shown.grid().columns(), shown.grid().rows()))
+            .expect("the canvas's activity");
+        assert_eq!((columns, rows), (400, 10));
+        let fit = app.world().resource::<crate::ThumbnailPanel>().fit;
+        assert_eq!(fit, CellSize::default());
+        let CellSize::Fit {
+            width: box_width, ..
+        } = fit
+        else {
+            unreachable!("the default fits a box");
+        };
+        let one =
+            |app: &mut App, entity| shown_whole(app, entity).unwrap_or_else(|why| panic!("{why}"));
+        let panel = app
+            .world_mut()
+            .query_filtered::<Entity, With<ThumbnailPanelRoot>>()
+            .single(app.world())
+            .expect("one thumbnail panel");
+        let picture = app
+            .world_mut()
+            .query_filtered::<Entity, With<ThumbnailPicture>>()
+            .single(app.world())
+            .expect("one thumbnail");
+        let (panel_at, picture_at) = (one(&mut app, panel), one(&mut app, picture));
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        assert!(
+            near(picture_at.width(), 400.0) && near(picture_at.height(), 10.0),
+            "whole, a pixel a cell: {picture_at:?}"
+        );
+        assert!(
+            panel_at.width() > box_width as f32
+                && near(panel_at.width(), 400.0 + 2.0 * PADDING)
+                && near(panel_at.height(), MIN_HEIGHT),
+            "the panel {panel_at:?} past the box, round the thumbnail"
+        );
+    }
+
+    #[test]
+    fn the_controls_show_while_the_pointer_is_over_the_panel_or_them_or_drags_the_slider_and_g_works_regardless()
+     {
+        use Interaction::{Hovered, None as Away, Pressed};
+
+        use crate::activity_window::ActivityWindow;
+        use crate::thumbnail::History;
+        use crate::thumbnail_panel::{
+            ControlsBox, ControlsRoot, HistoryTrack, ThumbnailPanelRoot, ThumbnailPicture,
+        };
+        let mut app = local_legend(ViewMode::Interactive);
+        let root = named(&mut app, "petritype thumbnail panel");
+        let picture = named(&mut app, "petritype thumbnail");
+        let controls = named(&mut app, "petritype thumbnail controls");
+        let boxed = named(&mut app, "petritype thumbnail controls box");
+        let track = named(&mut app, "petritype history track");
+        let cog = named(&mut app, "petritype thumbnail settings");
+        assert!(app.world().get::<ThumbnailPanelRoot>(root).is_some());
+        assert!(app.world().get::<ThumbnailPicture>(picture).is_some());
+        assert!(app.world().get::<ControlsRoot>(controls).is_some());
+        assert!(app.world().get::<ControlsBox>(boxed).is_some());
+        assert!(app.world().get::<HistoryTrack>(track).is_some());
+        assert_eq!(
+            app.world().get::<ControlButton>(cog),
+            Some(&ControlButton::ActivityWindow)
+        );
+        // Sets each node's `Interaction` as Bevy UI would for the pointer
+        // where it is, runs a frame, and says how the controls are displayed.
+        let hover = |app: &mut App, over: [Interaction; 6]| {
+            for (entity, interaction) in [root, picture, controls, boxed, track, cog]
+                .into_iter()
+                .zip(over)
+            {
+                set_interaction(app, entity, interaction);
+            }
+            app.update();
+            app.world().get::<Node>(controls).expect("a node").display
+        };
+        let window_open = |app: &App| app.world().resource::<ActivityWindow>().open;
+
+        assert_eq!(hover(&mut app, [Away; 6]), Display::None, "nothing hovers");
+        assert_eq!(
+            hover(&mut app, [Hovered, Away, Away, Away, Away, Away]),
+            Display::Flex,
+            "over the panel's padding"
+        );
+        assert_eq!(
+            hover(&mut app, [Away, Hovered, Away, Away, Away, Away]),
+            Display::Flex,
+            "over the thumbnail"
+        );
+        assert_eq!(
+            hover(&mut app, [Away, Away, Away, Hovered, Away, Away]),
+            Display::Flex,
+            "over the controls alone"
+        );
+        assert_eq!(
+            hover(&mut app, [Away, Away, Away, Away, Away, Hovered]),
+            Display::Flex,
+            "over a button"
+        );
+        assert_eq!(
+            hover(&mut app, [Away, Away, Hovered, Away, Away, Away]),
+            Display::Flex,
+            "in the gap under the box"
+        );
+        assert_eq!(hover(&mut app, [Away; 6]), Display::None, "away");
+
+        // The slider pressed and dragged with the pointer anywhere keeps
+        // them, and the press turns the history on.
+        assert!(!app.world().resource::<History>().is_on());
+        assert_eq!(
+            hover(&mut app, [Away, Away, Away, Away, Pressed, Away]),
+            Display::Flex,
+            "dragging the slider, the pointer away"
+        );
+        assert!(
+            app.world().resource::<History>().is_on(),
+            "the press turns it on"
+        );
+        assert_eq!(
+            hover(&mut app, [Away, Away, Away, Away, Pressed, Away]),
+            Display::Flex,
+            "and still dragging"
+        );
+        assert_eq!(hover(&mut app, [Away; 6]), Display::None, "released away");
+
+        // The cog opens the window, which stays when the controls go.
+        assert!(!window_open(&app));
+        assert_eq!(
+            hover(&mut app, [Away, Away, Away, Away, Away, Pressed]),
+            Display::Flex,
+            "pressed"
+        );
+        assert!(window_open(&app), "the cog opens the window");
+        assert_eq!(
+            hover(&mut app, [Away; 6]),
+            Display::None,
+            "the pointer gone, the controls go"
+        );
+        assert!(window_open(&app), "and the window stays");
+
+        // `G` with the controls hidden: the window closes and opens again.
+        key(&mut app, KeyCode::KeyG, Key::Character("g".into()));
+        assert!(!window_open(&app), "G closes it");
+        key(&mut app, KeyCode::KeyG, Key::Character("g".into()));
+        assert!(window_open(&app), "and opens it");
+        assert_eq!(
+            app.world().get::<Node>(controls).map(|node| node.display),
+            Some(Display::None),
+            "the controls still hidden"
+        );
+    }
+    /// The entity with a component `C`, the only one.
+    fn only<C: Component>(app: &mut App) -> Entity {
+        app.world_mut()
+            .query_filtered::<Entity, With<C>>()
+            .single(app.world())
+            .expect("one of them")
+    }
+
+    /// The entity of the bar button `button`.
+    fn bar_button(app: &mut App, button: ControlButton) -> Entity {
+        app.world_mut()
+            .query::<(Entity, &ControlButton)>()
+            .iter(app.world())
+            .find(|(_, b)| **b == button)
+            .map(|(entity, _)| entity)
+            .unwrap_or_else(|| panic!("no {button:?}"))
+    }
+
+    #[test]
+    fn h_turns_the_history_on_outlined_whose_newest_fold_is_the_live_picture_within_a_bin_and_comma_steps_back()
+     {
+        use bevy::time::TimeUpdateStrategy;
+        use petritype_activity::{Clock, Thumbnail};
+
+        use crate::run::Stepper;
+        use crate::thumbnail::{Activities, History, ThumbnailImage, cell_palette};
+        use crate::thumbnail_panel::{ControlsRoot, MIN_HEIGHT, ThumbnailPanelRoot};
+        let mut app = local_legend(ViewMode::Interactive);
+        app.init_resource::<Assets<Image>>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )));
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        // The step, and the bins after it closed.
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
+        let (controls, play, root) = (
+            only::<ControlsRoot>(&mut app),
+            bar_button(&mut app, ControlButton::Play),
+            only::<ThumbnailPanelRoot>(&mut app),
+        );
+        let floor = |app: &App| app.world().get::<Node>(root).map(|node| node.min_height);
+        let outlined = |app: &App| app.world().get::<Outline>(root).is_some();
+        assert!(!displayed(app.world(), controls) && !displayed(app.world(), play));
+        assert!(!outlined(&app), "no outline while live");
+        assert_eq!(floor(&app), Some(Val::Px(MIN_HEIGHT)));
+
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        assert!(app.world().resource::<History>().is_on());
+        assert!(outlined(&app), "the panel outlined while the history is on");
+        assert!(
+            !displayed(app.world(), controls),
+            "the controls show under the pointer alone"
+        );
+        assert_eq!(
+            floor(&app),
+            Some(Val::Px(MIN_HEIGHT)),
+            "the floor holds: the controls take no room"
+        );
+        let (first, last) = app
+            .world()
+            .resource::<History>()
+            .range()
+            .expect("bins to show");
+        assert!(last > first + 3, "a few bins: {first} to {last}");
+        assert_eq!(
+            app.world().resource::<History>().position(),
+            last,
+            "at the newest"
+        );
+
+        // The fold at the newest bin is the live picture within one bin's
+        // decay, the pulse's being the fastest.
+        let theme = *app.world().resource::<Theme>();
+        let fold = app
+            .world_mut()
+            .resource_mut::<History>()
+            .fold()
+            .cloned()
+            .expect("a fold");
+        let activities = app.world().resource::<Activities>();
+        let shown = activities.canvas().expect("the canvas's activity");
+        let palette = cell_palette(theme);
+        let replayed = Thumbnail::new(&fold, shown.grid(), fold.settings().hue, &palette);
+        let live = shown.thumbnail(theme);
+        let width = shown.recorder().expect("recording").bin_width();
+        let decay = fold
+            .settings()
+            .pulse
+            .decay(Clock::Wall, width.as_secs_f32());
+        let range = [
+            (palette.place_dim, palette.place_bright),
+            (palette.transition_dim, palette.transition_bright),
+        ]
+        .iter()
+        .flat_map(|(a, b)| [a.0.abs_diff(b.0), a.1.abs_diff(b.1), a.2.abs_diff(b.2)])
+        .max()
+        .unwrap_or(0);
+        let tolerance = (f32::from(range) * (1.0 - decay)).ceil() as u8 + 1;
+        for ((c, r, here), (_, _, there)) in replayed.cells().zip(live.cells()) {
+            for (x, y) in [(here.0, there.0), (here.1, there.1), (here.2, there.2)] {
+                assert!(
+                    x.abs_diff(y) <= tolerance,
+                    "cell ({c}, {r}): {here:?} replayed, {there:?} live, {tolerance} apart at most"
+                );
+            }
+        }
+        // And the texture is the fold's.
+        let texture = |app: &App| {
+            let handle = app
+                .world()
+                .resource::<ThumbnailImage>()
+                .handle()
+                .cloned()
+                .expect("a texture");
+            app.world()
+                .resource::<Assets<Image>>()
+                .get(&handle)
+                .and_then(|image| image.data.clone())
+                .expect("pixels")
+        };
+        let pixels = |thumbnail: &Thumbnail| -> Vec<u8> {
+            thumbnail
+                .cells()
+                .flat_map(|(_, _, c)| [c.0, c.1, c.2, 255])
+                .collect()
+        };
+        assert_eq!(texture(&app), pixels(&replayed), "the panel draws the fold");
+
+        // `,` steps back a bin, and `.` on again, whatever the recording adds.
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        assert_eq!(app.world().resource::<History>().position(), last - 1);
+        key(&mut app, KeyCode::Period, Key::Character(".".into()));
+        assert_eq!(app.world().resource::<History>().position(), last);
+        // The play button plays to the newest and stops there: at four bins
+        // a bin, faster than the recording grows.
+        app.world_mut()
+            .resource_mut::<crate::thumbnail::RecordSettings>()
+            .replay_speed = 4.0;
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        set_interaction(&mut app, play, Interaction::Pressed);
+        app.update();
+        assert!(app.world().resource::<History>().is_playing());
+        set_interaction(&mut app, play, Interaction::None);
+        for _ in 0..60 {
+            app.update();
+            if !app.world().resource::<History>().is_playing() {
+                break;
+            }
+        }
+        let history = app.world().resource::<History>();
+        assert!(!history.is_playing(), "stopped");
+        assert_eq!(
+            history.range().map(|(_, last)| last),
+            Some(history.position()),
+            "at the newest"
+        );
+        // And holds still there while the recording grows.
+        let stopped = history.position();
+        for _ in 0..20 {
+            app.update();
+        }
+        let history = app.world().resource::<History>();
+        assert_eq!(history.position(), stopped);
+        assert!(history.range().is_some_and(|(_, last)| last > stopped));
+
+        // `H` again: the outline goes, the floor holds and the live picture
+        // is back.
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        assert!(!app.world().resource::<History>().is_on());
+        assert!(!outlined(&app), "the outline gone");
+        assert!(!displayed(app.world(), controls) && !displayed(app.world(), play));
+        assert_eq!(floor(&app), Some(Val::Px(MIN_HEIGHT)));
+        let live = app
+            .world()
+            .resource::<Activities>()
+            .canvas()
+            .map(|shown| shown.thumbnail(theme))
+            .expect("the canvas's activity");
+        assert_eq!(texture(&app), pixels(&live), "the live picture");
+        // While off, `,`, the step back's key, turns it on at the newest and
+        // steps back a bin from there; time stands still, so the range holds.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.update();
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        let history = app.world().resource::<History>();
+        assert!(history.is_on(), "on");
+        assert_eq!(
+            history.range().map(|(_, last)| last - 1),
+            Some(history.position()),
+            "a bin back from the newest"
+        );
+    }
+
+    #[test]
+    fn e_flips_the_history_between_bins_and_entries_and_maps_the_position_both_ways() {
+        use bevy::time::TimeUpdateStrategy;
+
+        use crate::run::Stepper;
+        use crate::thumbnail::{Activities, History, HistoryMode};
+        let mut app = local_legend(ViewMode::Interactive);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        let e = |app: &mut App| key(app, KeyCode::KeyE, Key::Character("e".into()));
+        let h = |app: &mut App| key(app, KeyCode::KeyH, Key::Character("h".into()));
+        let mode = |app: &App| app.world().resource::<History>().mode();
+        let position = |app: &App| app.world().resource::<History>().position();
+        // Off, `E` flips the mode alone, and back.
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Events);
+        assert!(!app.world().resource::<History>().is_on());
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Bins);
+
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
+        h(&mut app);
+        assert!(
+            app.world()
+                .resource::<History>()
+                .time_text()
+                .starts_with("bin ")
+        );
+        // The step's bin, the first that names events, and its first position.
+        let (bin, seq) = {
+            let history = app.world().resource::<History>();
+            let (oldest, _) = history.range().expect("bins to show");
+            history
+                .record()
+                .expect("a record")
+                .bins
+                .iter()
+                .enumerate()
+                .find_map(|(k, bin)| bin.log.map(|(first, _)| (oldest + k as u64, first)))
+                .expect("a bin with the step's events")
+        };
+        app.world_mut().resource_mut::<History>().seek(bin);
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Events);
+        let entry = position(&app);
+        let logged = app
+            .world()
+            .resource::<Activities>()
+            .canvas()
+            .and_then(|shown| shown.log())
+            .and_then(|log| log.get(entry))
+            .cloned()
+            .expect("an entry kept");
+        assert_eq!(logged.seq, seq, "the bin's first entry");
+        assert!(
+            app.world()
+                .resource::<History>()
+                .time_text()
+                .starts_with(&format!("event {entry}, ")),
+            "{}",
+            app.world().resource::<History>().time_text()
+        );
+        // And back: the bin whose range holds the entry.
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Bins);
+        assert_eq!(position(&app), bin);
+        assert!(
+            app.world()
+                .resource::<History>()
+                .time_text()
+                .starts_with(&format!("bin {bin}, "))
+        );
+        // The mode holds while the history is off, where `E` flips it alone,
+        // and on again the history is at the newest entry.
+        e(&mut app);
+        h(&mut app);
+        assert!(!app.world().resource::<History>().is_on());
+        assert_eq!(mode(&app), HistoryMode::Events, "the mode holds");
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Bins, "off: flipped");
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Events, "and back");
+        h(&mut app);
+        let history = app.world().resource::<History>();
+        assert_eq!(history.mode(), HistoryMode::Events);
+        assert_eq!(
+            history.range().map(|(_, last)| last),
+            Some(history.position())
+        );
+    }
+
+    #[test]
+    fn in_events_the_keys_step_an_entry_play_goes_an_entry_a_dwell_and_the_newest_fold_is_the_live_picture_within_a_dwell()
+     {
+        use bevy::time::TimeUpdateStrategy;
+        use petritype_activity::{Clock, Thumbnail};
+
+        use crate::run::{StepPhase, Stepper};
+        use crate::thumbnail::{Activities, History, HistoryMode, RecordSettings, cell_palette};
+        let mut app = local_legend(ViewMode::Interactive);
+        app.init_resource::<Assets<Image>>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )));
+        let fired = |app: &App| app.world().resource::<NetRes>().0.fired_count();
+        // Two steps, the second just over.
+        for steps in 1..=2 {
+            app.world_mut().resource_mut::<Stepper>().request_step();
+            for _ in 0..30 {
+                app.update();
+                if fired(&app) == steps
+                    && app.world().resource::<Stepper>().phase() == StepPhase::Ready
+                {
+                    break;
+                }
+            }
+            assert_eq!(fired(&app), steps);
+        }
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        key(&mut app, KeyCode::KeyE, Key::Character("e".into()));
+        let (first, last) = {
+            let history = app.world().resource::<History>();
+            assert_eq!(history.mode(), HistoryMode::Events);
+            history.range().expect("entries to show")
+        };
+        assert!(
+            last >= first + 3,
+            "two launches and their distributes: {first} to {last}"
+        );
+        // From the newest bin to its first entry; the newest entry is the
+        // second step's end.
+        app.world_mut().resource_mut::<History>().seek(last);
+
+        // The fold at the newest entry is the live picture within one
+        // dwell's decay, the pulse's being the fastest.
+        let theme = *app.world().resource::<Theme>();
+        let fold = app
+            .world_mut()
+            .resource_mut::<History>()
+            .fold()
+            .cloned()
+            .expect("a fold");
+        let dwell = app.world().resource::<RecordSettings>().dwell;
+        let activities = app.world().resource::<Activities>();
+        let shown = activities.canvas().expect("the canvas's activity");
+        let palette = cell_palette(theme);
+        let replayed = Thumbnail::new(&fold, shown.grid(), fold.settings().hue, &palette);
+        let live = shown.thumbnail(theme);
+        let decay = fold
+            .settings()
+            .pulse
+            .decay(Clock::Wall, dwell.as_secs_f32());
+        let range = [
+            (palette.place_dim, palette.place_bright),
+            (palette.transition_dim, palette.transition_bright),
+        ]
+        .iter()
+        .flat_map(|(a, b)| [a.0.abs_diff(b.0), a.1.abs_diff(b.1), a.2.abs_diff(b.2)])
+        .max()
+        .unwrap_or(0);
+        let tolerance = (f32::from(range) * (1.0 - decay)).ceil() as u8 + 1;
+        for ((c, r, here), (_, _, there)) in replayed.cells().zip(live.cells()) {
+            for (x, y) in [(here.0, there.0), (here.1, there.1), (here.2, there.2)] {
+                assert!(
+                    x.abs_diff(y) <= tolerance,
+                    "cell ({c}, {r}): {here:?} replayed, {there:?} live, {tolerance} apart at most"
+                );
+            }
+        }
+
+        // `,` and `.` step an entry back and on.
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        assert_eq!(app.world().resource::<History>().position(), last - 1);
+        assert!(
+            app.world()
+                .resource::<History>()
+                .time_text()
+                .starts_with(&format!("event {}, ", last - 1))
+        );
+        key(&mut app, KeyCode::Period, Key::Character(".".into()));
+        assert_eq!(app.world().resource::<History>().position(), last);
+
+        // Play from the oldest at a dwell of one frame: an entry a frame,
+        // whatever the replay speed, and it stops at the newest.
+        {
+            let mut settings = app.world_mut().resource_mut::<RecordSettings>();
+            settings.dwell = Duration::from_millis(16);
+            settings.replay_speed = 50.0;
+        }
+        app.world_mut().resource_mut::<History>().seek(first);
+        app.update();
+        assert_eq!(app.world().resource::<History>().position(), first);
+        let play = bar_button(&mut app, ControlButton::Play);
+        app.world_mut()
+            .get_mut::<Interaction>(play)
+            .expect("an interaction")
+            .set_if_neq(Interaction::Pressed);
+        app.update();
+        app.world_mut()
+            .get_mut::<Interaction>(play)
+            .expect("an interaction")
+            .set_if_neq(Interaction::None);
+        let mut at = app.world().resource::<History>().position();
+        assert!(at <= first + 1, "{at}");
+        for _ in 0..20 {
+            if !app.world().resource::<History>().is_playing() {
+                break;
+            }
+            app.update();
+            let now = app.world().resource::<History>().position();
+            assert_eq!(now, at + 1, "an entry a frame");
+            at = now;
+        }
+        let history = app.world().resource::<History>();
+        assert!(!history.is_playing(), "stopped");
+        assert_eq!(history.position(), last, "at the newest");
+    }
+
+    #[test]
+    fn the_controls_rows_are_the_slider_the_seven_buttons_and_the_line_in_their_box_with_the_history_off_or_on()
+     {
+        use crate::thumbnail::History;
+        use crate::thumbnail_panel::{
+            BUTTON_GAP, BUTTON_HEIGHT, BUTTON_WIDTH, BUTTONS, CONTROLS_ROW_GAP, ControlsBox,
+            HistoryTime, HistoryTrack, LINE_HEIGHT, PADDING, SLIDER_HEIGHT, ThumbnailPanelRoot,
+            ThumbnailPicture,
+        };
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        app.update();
+        let control_bar = named(&mut app, "petritype control bar");
+        let control_bar = laid_out(app.world(), control_bar).expect("the bar is laid out");
+        let legend = only::<LegendRoot>(&mut app);
+        let legend = shown_whole(&mut app, legend).expect("the legend is there");
+        let (panel, picture, boxed, track, line) = (
+            only::<ThumbnailPanelRoot>(&mut app),
+            only::<ThumbnailPicture>(&mut app),
+            only::<ControlsBox>(&mut app),
+            only::<HistoryTrack>(&mut app),
+            only::<HistoryTime>(&mut app),
+        );
+        let buttons: Vec<Entity> = BUTTONS
+            .iter()
+            .map(|(button, _)| bar_button(&mut app, *button))
+            .collect();
+        let closed = shown_whole(&mut app, panel).expect("the panel");
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let one = |app: &mut App, entity, what: &str| {
+            shown_whole(app, entity).unwrap_or_else(|why| panic!("{what}: {why}"))
+        };
+        set_interaction(&mut app, panel, Interaction::Hovered);
+        for on in [false, true] {
+            if on {
+                app.world_mut().resource_mut::<History>().toggle();
+            }
+            app.update();
+            app.update();
+            let state = if on { "on" } else { "off" };
+            let panel_at = one(&mut app, panel, "the panel");
+            let picture_at = one(&mut app, picture, "the thumbnail");
+            let box_at = one(&mut app, boxed, "the controls");
+            let track_at = one(&mut app, track, "the slider");
+            let line_at = one(&mut app, line, "the line");
+            assert_eq!(panel_at, closed, "{state}: the panel as it was");
+            assert!(
+                box_at.intersect(control_bar).is_empty() && box_at.intersect(legend).is_empty(),
+                "{state}: the controls {box_at:?} clear of the bar and the legend"
+            );
+            // The slider across the top, the box's width inside the padding.
+            assert!(
+                near(track_at.min.y, box_at.min.y + PADDING)
+                    && near(track_at.min.x, box_at.min.x + PADDING)
+                    && near(track_at.width(), box_at.width() - 2.0 * PADDING)
+                    && near(track_at.height(), SLIDER_HEIGHT),
+                "{state}: the slider {track_at:?} across the box {box_at:?}"
+            );
+            // The buttons under it, left to right, the gap apart.
+            let mut left = box_at.min.x + PADDING;
+            for (k, &button) in buttons.iter().enumerate() {
+                let at = one(&mut app, button, "a button");
+                assert!(
+                    near(at.min.x, left)
+                        && near(at.min.y, track_at.max.y + CONTROLS_ROW_GAP)
+                        && near(at.width(), BUTTON_WIDTH)
+                        && near(at.height(), BUTTON_HEIGHT),
+                    "{state}: {:?} {at:?} at {left}",
+                    BUTTONS[k].0
+                );
+                assert!(
+                    at.intersect(picture_at).is_empty(),
+                    "clear of the thumbnail"
+                );
+                left = at.max.x + BUTTON_GAP;
+            }
+            let row_bottom = track_at.max.y + CONTROLS_ROW_GAP + BUTTON_HEIGHT;
+            // The line under them, as wide as the slider, and the padding
+            // under it.
+            assert!(
+                near(line_at.min.y, row_bottom + CONTROLS_ROW_GAP)
+                    && near(line_at.height(), LINE_HEIGHT)
+                    && near(line_at.width(), track_at.width())
+                    && near(line_at.min.x, track_at.min.x)
+                    && near(box_at.max.y, line_at.max.y + PADDING),
+                "{state}: the line {line_at:?} under the buttons, in the box {box_at:?}"
+            );
+            for (what, at) in [("the slider", track_at), ("the line", line_at)] {
+                assert_eq!(
+                    box_at.intersect(at),
+                    at,
+                    "{state}: {what} {at:?} in the box {box_at:?}"
+                );
+                assert!(
+                    at.intersect(picture_at).is_empty(),
+                    "clear of the thumbnail"
+                );
+            }
+        }
+        // Off again, the pointer away: the panel as it was, the controls gone.
+        app.world_mut().resource_mut::<History>().toggle();
+        set_interaction(&mut app, panel, Interaction::None);
+        app.update();
+        app.update();
+        assert!(shown_whole(&mut app, boxed).is_err(), "the controls hidden");
+        assert_eq!(shown_whole(&mut app, panel), Ok(closed), "the panel back");
+    }
+
+    #[test]
+    fn each_control_does_what_it_says_to_the_history_from_off_and_from_on_and_the_newest_is_live() {
+        use bevy::time::TimeUpdateStrategy;
+
+        use crate::activity_window::ActivityWindow;
+        use crate::run::Stepper;
+        use crate::thumbnail::{History, HistoryMode};
+        use crate::thumbnail_panel::{HistoryTime, ThumbnailPanelRoot};
+        use ControlButton::{
+            ActivityWindow as Cog, HistoryBack as Back, HistoryForward as Forward,
+            HistoryMode as Mode, HistoryNewest as Newest, HistoryOldest as Oldest, Play,
+        };
+        let mut app = local_legend(ViewMode::Interactive);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
+        // Time stands still from here, so that the range holds.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.update();
+        let panel = only::<ThumbnailPanelRoot>(&mut app);
+        let press = |app: &mut App, button: ControlButton| {
+            let entity = bar_button(app, button);
+            set_interaction(app, entity, Interaction::Pressed);
+            app.update();
+            set_interaction(app, entity, Interaction::None);
+        };
+        let line = |app: &mut App| {
+            app.world_mut()
+                .query_filtered::<&Text, With<HistoryTime>>()
+                .single(app.world())
+                .map(|text| text.0.clone())
+                .expect("one line")
+        };
+        let outlined = |app: &App| app.world().get::<Outline>(panel).is_some();
+        let history = |app: &App| -> (bool, bool, u64, HistoryMode) {
+            let history = app.world().resource::<History>();
+            (
+                history.is_on(),
+                history.is_playing(),
+                history.position(),
+                history.mode(),
+            )
+        };
+        let range = |app: &App| {
+            app.world()
+                .resource::<History>()
+                .range()
+                .expect("bins to show")
+        };
+        let off = |app: &mut App| {
+            if app.world().resource::<History>().is_on() {
+                app.world_mut().resource_mut::<History>().toggle();
+                app.update();
+            }
+        };
+        assert!(!history(&app).0);
+        assert_eq!(line(&mut app), "live");
+        assert!(!outlined(&app));
+
+        // From off, play, the steps and the jump to the oldest turn the
+        // history on at the newest, then act; play at the newest stops there.
+        for button in [Play, Back, Forward, Oldest] {
+            off(&mut app);
+            press(&mut app, button);
+            let (first, last) = range(&app);
+            assert!(last > first + 1, "a few bins");
+            let wanted = match button {
+                Back => last - 1,
+                Oldest => first,
+                _ => last,
+            };
+            assert_eq!(
+                history(&app),
+                (true, false, wanted, HistoryMode::Bins),
+                "{button:?} from off"
+            );
+            assert!(outlined(&app), "{button:?}: outlined");
+            assert!(
+                line(&mut app).starts_with(&format!("bin {wanted}, ")),
+                "{button:?}: {}",
+                line(&mut app)
+            );
+        }
+        // From off, the jump to the newest leaves it off and live.
+        off(&mut app);
+        press(&mut app, Newest);
+        assert!(!history(&app).0, "newest from off");
+        assert_eq!(line(&mut app), "live");
+
+        // From on, each moves the position.
+        press(&mut app, Play);
+        let (first, last) = range(&app);
+        assert_eq!(history(&app), (true, false, last, HistoryMode::Bins));
+        press(&mut app, Oldest);
+        assert_eq!(history(&app).2, first, "the oldest kept");
+        press(&mut app, Forward);
+        assert_eq!(history(&app).2, first + 1, "one on");
+        press(&mut app, Back);
+        assert_eq!(history(&app).2, first, "one back");
+        press(&mut app, Back);
+        assert_eq!(history(&app).2, first, "no further than the oldest");
+        // Play plays from where it stands, still in still time, and pauses.
+        press(&mut app, Play);
+        assert_eq!(history(&app), (true, true, first, HistoryMode::Bins));
+        press(&mut app, Play);
+        assert_eq!(history(&app), (true, false, first, HistoryMode::Bins));
+        press(&mut app, Play);
+        assert!(history(&app).1, "playing");
+        // The jump to the newest: the history off, playing stopped, the line
+        // `live` and the outline gone.
+        press(&mut app, Newest);
+        assert!(!history(&app).0, "off");
+        assert!(!history(&app).1, "not playing");
+        assert_eq!(line(&mut app), "live");
+        assert!(!outlined(&app), "the outline gone with the history");
+
+        // The mode flips with the history off, which stays off, and on.
+        press(&mut app, Mode);
+        assert_eq!(history(&app).3, HistoryMode::Events, "flipped off");
+        assert!(!history(&app).0, "and still off");
+        press(&mut app, Mode);
+        assert_eq!(history(&app).3, HistoryMode::Bins, "and back");
+        press(&mut app, Play);
+        press(&mut app, Mode);
+        assert_eq!(
+            (history(&app).0, history(&app).3),
+            (true, HistoryMode::Events),
+            "flipped on"
+        );
+        assert!(line(&mut app).starts_with("event "), "{}", line(&mut app));
+        press(&mut app, Mode);
+        assert_eq!(history(&app).3, HistoryMode::Bins);
+
+        // The cog opens and closes the window, the history as it was.
+        let window_open = |app: &App| app.world().resource::<ActivityWindow>().open;
+        let before = history(&app);
+        press(&mut app, Cog);
+        assert!(window_open(&app), "the cog opens the window");
+        assert_eq!(history(&app), before);
+        press(&mut app, Newest);
+        press(&mut app, Cog);
+        assert!(!window_open(&app), "and closes it");
+        assert!(!history(&app).0);
     }
 }

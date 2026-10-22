@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TransitionId};
+use petritype_layout::Layout;
 
 use crate::inner_nets::{InnerNets, Inners};
-use crate::layout::Layout;
 use crate::mirror::{
     Apply, DirtyPlaces, SlottedTokens, StaleLabel, light_up, place_tokens, refresh_label,
     spawn_view, transition_state,

@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
+use petritype_layout::{Clustering, GhostSide, Layout, LayoutNode};
 
+use crate::convert::ToBevy;
 use crate::filter;
 use crate::inner_views;
-use crate::layout::{Clustering, GhostSide, Layout, LayoutNode};
 use crate::local_views::{self, LocalViews};
 use crate::pane;
 use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
@@ -65,6 +66,36 @@ pub(crate) const CLUSTER_Z: f32 = -0.5;
 pub struct NetRes(
     /// The net being mirrored.
     pub Net,
+);
+
+/// The [`Layout`] the view is drawn with, as a Bevy resource.
+///
+/// A newtype for the same reason as [`NetRes`]: [`Layout`] lives in
+/// petritype-layout and `Resource` in Bevy. The mirror starts from the
+/// default; insert one with the layout's configuration set before the app
+/// runs, and the mirror computes the positions with it whenever it builds
+/// the view:
+///
+/// ```no_run
+/// # use bevy::prelude::*;
+/// # use petritype::NetBuilder;
+/// # use petritype_bevy::{Clustering, Layout, LayoutRes, NetRes, PetritypePlugin};
+/// # let net = NetBuilder::new().build().unwrap();
+/// App::new()
+///     .add_plugins((DefaultPlugins, PetritypePlugin))
+///     .insert_resource(NetRes(net))
+///     .insert_resource(LayoutRes(
+///         Layout::default().with_clustering(Clustering::NamePrefix('/')),
+///     ))
+///     .run();
+/// ```
+///
+/// It derefs to the [`Layout`], so a system reads positions straight off a
+/// `Res<LayoutRes>`, and converts them with [`ToBevy`](crate::ToBevy).
+#[derive(Resource, Debug, Clone, PartialEq, Default, Deref, DerefMut)]
+pub struct LayoutRes(
+    /// The layout: its configuration, and what it last computed.
+    pub Layout,
 );
 
 /// The places whose token stacks changed this frame and must be laid out
@@ -157,7 +188,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Completions>()
             .init_resource::<Generation>()
             .init_resource::<ViewIndex>()
-            .init_resource::<Layout>()
+            .init_resource::<LayoutRes>()
             .init_resource::<ViewFilter>()
             .init_resource::<ViewMode>()
             .init_resource::<DirtyPlaces>()
@@ -280,7 +311,7 @@ fn build_view(
     mut commands: Commands,
     mut net: NetEvents,
     mut index: ResMut<ViewIndex>,
-    mut layout: ResMut<Layout>,
+    mut layout: ResMut<LayoutRes>,
     mut dirty: ResMut<DirtyPlaces>,
     departing: Query<Entity, (With<Departing>, Without<InPane>)>,
     filter: Res<ViewFilter>,
@@ -402,7 +433,7 @@ pub(crate) fn spawn_view(
     for (place, name) in &places {
         // A ghosted place of another cluster has no home node in a filtered
         // view: its ghosts stand for it.
-        let Some(centre) = layout.position_of_place(*place) else {
+        let Some(centre) = layout.position_of_place(*place).map(ToBevy::to_bevy) else {
             continue;
         };
         let mut entity = commands.spawn((
@@ -420,7 +451,7 @@ pub(crate) fn spawn_view(
 
         for (k, token) in view.tokens(*place).into_iter().enumerate() {
             let label = view.label(*place, token).unwrap_or_default();
-            let slot = layout.position_of_token(*place, k);
+            let slot = layout.position_of_token(*place, k).map(ToBevy::to_bevy);
             let mut entity = commands.spawn((
                 TokenView {
                     id: token,
@@ -445,7 +476,8 @@ pub(crate) fn spawn_view(
     for (transition, name) in &transitions {
         let centre = layout
             .position_of_transition(*transition)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_bevy();
         let mut entity = commands.spawn((
             TransitionView {
                 id: *transition,
@@ -462,7 +494,7 @@ pub(crate) fn spawn_view(
 
     let ghosts: Vec<_> = layout
         .ghosts()
-        .filter_map(|key| Some((key, layout.ghost_position(key.0, key.1, key.2)?)))
+        .filter_map(|key| Some((key, layout.ghost_position(key.0, key.1, key.2)?.to_bevy())))
         .collect();
     for (key, at) in ghosts {
         let name = places
@@ -664,11 +696,12 @@ impl Apply<'_, '_, '_> {
         let route = from
             .and_then(|(transition, side)| route::route_out(self.layout, transition, place, side));
         let origin = route.as_ref().and_then(|route| route.first().copied());
-        let via =
-            from.and_then(|(transition, side)| self.layout.ghost_position(place, transition, side));
+        let via = from
+            .and_then(|(transition, side)| self.layout.ghost_position(place, transition, side))
+            .map(ToBevy::to_bevy);
         let label = self.view.label(place, token).unwrap_or_default();
         let start = origin
-            .or_else(|| self.layout.position_of_place(place))
+            .or_else(|| self.layout.position_of_place(place).map(ToBevy::to_bevy))
             .unwrap_or_default();
         let mut entity = self.commands.spawn((
             TokenView {
@@ -723,7 +756,8 @@ impl Apply<'_, '_, '_> {
         }
         let ghost = self
             .layout
-            .ghost_position(place, transition, GhostSide::Input);
+            .ghost_position(place, transition, GhostSide::Input)
+            .map(ToBevy::to_bevy);
         let from = ghost
             .or_else(|| {
                 self.transforms
@@ -800,7 +834,7 @@ fn mirror_events(
     mut net: NetEvents,
     mut index: ResMut<ViewIndex>,
     mut dirty: ResMut<DirtyPlaces>,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     mode: Res<RunMode>,
     pace: Res<Pace>,
     stepper: Res<Stepper>,
@@ -996,7 +1030,7 @@ pub(crate) type SlottedTokens<'w, 's> = Query<
 fn layout_tokens(
     mut commands: Commands,
     net: NetReader,
-    layout: Res<Layout>,
+    layout: Res<LayoutRes>,
     index: Res<ViewIndex>,
     mode: Res<RunMode>,
     pace: Res<Pace>,
@@ -1037,7 +1071,10 @@ pub(crate) fn place_tokens(
     tokens: &mut SlottedTokens,
 ) {
     for place in places {
-        let centre = layout.position_of_place(place).unwrap_or_default();
+        let centre = layout
+            .position_of_place(place)
+            .unwrap_or_default()
+            .to_bevy();
         // The slot the next drawn token takes.
         let mut k = 0;
         for token in net.tokens(place) {
@@ -1083,7 +1120,7 @@ pub(crate) fn place_tokens(
                 entity.remove::<(Tween, Unplaced, TokenOverflow, Inbound)>();
                 continue;
             }
-            let slot = layout.position_of_token(place, k);
+            let slot = layout.position_of_token(place, k).map(ToBevy::to_bevy);
             k += 1;
             let Some(slot) = slot else {
                 // Not drawn: park it at the centre, out of everyone's way.
