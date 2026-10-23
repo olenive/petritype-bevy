@@ -156,7 +156,11 @@
 //!   live tokens hide, their entities kept, and each place holds a
 //!   [`HistoryDisc`] per token the history's fold counts there, with no
 //!   label or badge, its count text reads that count, and the places and
-//!   transitions take their colours from the fold's levels. A frame in the
+//!   transitions take their colours from the fold's levels. While
+//!   [`RecordSettings::motion`] is on, a step by event moves the discs of
+//!   the entry stepped over along the arrows, each with a [`Motion`] over
+//!   [`STEP_MOTION`] or a dwell under play, a launch leaving
+//!   [`InFlightDisc`]s on its transition. A frame in the
 //!   theme's active colour runs along the canvas's edge, left of the
 //!   inspector and the side panel while they are open, with the history's
 //!   position captioned under the bar, the inspector's first row says
@@ -281,7 +285,7 @@ pub use controls::BAR_HEIGHT;
 pub use convert::ToBevy;
 pub use filter::{FilterBar, HiddenTokens, TokenFilter};
 pub use filter_bar::FILTER_BAR_WIDTH;
-pub use history_view::HistoryDisc;
+pub use history_view::{HistoryDisc, InFlightDisc, Motion, STEP_MOTION};
 pub use inner_views::{Hovered, InnerWindow, InnerWindows, OpenInnerWindow, PaneClick, SidePanel};
 pub use legend::Legend;
 pub use mirror::{LayoutRes, MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};

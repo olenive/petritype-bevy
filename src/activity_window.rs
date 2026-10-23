@@ -23,10 +23,11 @@
 //! anew; the replay speed, 0.1 to 100 bins per bin width; the step, 50 ms
 //! to 5 s, how long the history shows each entry of the log; *Drawing
 //! follows history*, lit while the canvas's drawing follows the history as
-//! the thumbnail does; and *Save record*, which saves the canvas's record
-//! and its log ([`SaveRecord`])
-//! and shows where the record went, or why it did not, beside the button
-//! for a few seconds. The record's directory is set by the app.
+//! the thumbnail does; *Replay moves tokens*, lit while a step by event
+//! moves the tokens of the entry stepped over; and *Save record*, which
+//! saves the canvas's record and its log ([`SaveRecord`]) and shows where
+//! the record went, or why it did not, beside the button for a few
+//! seconds. The record's directory is set by the app.
 //!
 //! The window's height is capped to the room above the thumbnail's
 //! controls, which the thumbnail panel sets from the primary window's
@@ -320,7 +321,7 @@ const PANEL_AFTER: RowKey = RowKey::Activity(1);
 
 /// Every row of the record, under the activity's: a control per field of
 /// [`RecordSettings`] but the directory, which the app sets.
-const RECORD_ROWS: [Row<RecordSettings>; 7] = [
+const RECORD_ROWS: [Row<RecordSettings>; 8] = [
     Row::Flip(Flip {
         off: "Record",
         on: "Record",
@@ -367,6 +368,12 @@ const RECORD_ROWS: [Row<RecordSettings>; 7] = [
         on: "Drawing follows history",
         get: |s| s.drawing,
         flip: |s| s.drawing = !s.drawing,
+    }),
+    Row::Flip(Flip {
+        off: "Replay moves tokens",
+        on: "Replay moves tokens",
+        get: |s| s.motion,
+        flip: |s| s.motion = !s.motion,
     }),
 ];
 
@@ -1179,6 +1186,7 @@ mod tests {
         assert_ne!(all.replay_speed, defaults.replay_speed);
         assert_ne!(all.dwell, defaults.dwell);
         assert_ne!(all.drawing, defaults.drawing);
+        assert_ne!(all.motion, defaults.motion);
         // The ends the brief gives each slider.
         let ends = |k: usize| match RECORD_ROWS[k] {
             Row::Slider(slider) => (slider.name, slider.min, slider.max, slider.log),
@@ -1210,6 +1218,11 @@ mod tests {
             RowKey::Record(6).flip(shown),
             Some((true, "Drawing follows history")),
             "under the history's rows, on by default"
+        );
+        assert_eq!(
+            RowKey::Record(7).flip(shown),
+            Some((true, "Replay moves tokens")),
+            "under the drawing's row, on by default"
         );
         assert_eq!(record.capacity(), 6000, "ten minutes of 100 ms bins");
         assert_eq!(

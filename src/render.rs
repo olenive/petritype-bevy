@@ -38,7 +38,7 @@ use crate::controls;
 use crate::convert::ToBevy;
 use crate::filter::{HiddenTokens, count_label, count_text};
 use crate::filter_bar::FilterBarPlugin;
-use crate::history_view::{self, HiddenForHistory, HistoryDisc};
+use crate::history_view::{self, HiddenForHistory, HistoryDisc, InFlightDisc, Motion};
 use crate::inspector::InspectorPlugin;
 use crate::legend::{self, LegendPlugin};
 use crate::mirror::{LayoutRes, MirrorSystems};
@@ -250,6 +250,7 @@ impl Plugin for RenderPlugin {
                     attach_transition_visuals,
                     attach_token_visuals,
                     restyle_token_colours.after(attach_token_visuals),
+                    fade_history_discs.after(attach_token_visuals),
                     attach_cluster_visuals,
                     attach_ghost_visuals,
                     restyle_places,
@@ -607,9 +608,10 @@ pub(crate) fn transition_visuals(
 
 /// A small circle, for every token entity that has none yet, including a
 /// token that was produced and consumed within one frame, which never had a
-/// `TokenView` long enough to be seen as added, and for every
-/// [`HistoryDisc`], which has no colour of its own. A token with a
-/// [`TokenColour`] is filled with it and ringed in the theme's token colour.
+/// `TokenView` long enough to be seen as added, and for every history disc
+/// ([`HistoryDisc`], [`InFlightDisc`]), which has no colour of its own. A
+/// token with a [`TokenColour`] is filled with it and ringed in the theme's
+/// token colour.
 #[allow(clippy::type_complexity)]
 fn attach_token_visuals(
     mut commands: Commands,
@@ -618,7 +620,13 @@ fn attach_token_visuals(
     tokens: Query<
         (Entity, Option<&TokenColour>),
         (
-            Or<(With<TokenView>, With<Departing>, With<HistoryDisc>)>,
+            Or<(
+                With<TokenView>,
+                With<Departing>,
+                With<HistoryDisc>,
+                With<InFlightDisc>,
+                With<Motion>,
+            )>,
             Without<Mesh2d>,
         ),
     >,
@@ -691,6 +699,45 @@ fn restyle_token_colours(
             if outlines.contains(*child) {
                 commands.entity(*child).despawn();
             }
+        }
+    }
+}
+
+/// Fades each history disc whose [`Motion`] has it appear or disappear: a
+/// material of its own while it fades, the theme's token colour at the
+/// motion's opacity, and the shared token material again once it is whole.
+/// A disc not shown at all is hidden by `ThumbnailPlugin`, headless, and
+/// keeps the material it has.
+#[allow(clippy::type_complexity)]
+fn fade_history_discs(
+    time: Res<Time>,
+    theme: Res<Theme>,
+    assets: Res<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut discs: Query<
+        (Option<&Motion>, &mut MeshMaterial2d<ColorMaterial>),
+        Or<(With<HistoryDisc>, With<InFlightDisc>, With<Motion>)>,
+    >,
+) {
+    let token = theme.palette().token;
+    for (motion, mut material) in &mut discs {
+        let opacity = motion.map_or(1.0, |motion| motion.opacity(time.elapsed()));
+        if opacity <= 0.0 {
+            continue;
+        }
+        if opacity >= 1.0 {
+            if material.0 != assets.token {
+                material.0 = assets.token.clone();
+            }
+            continue;
+        }
+        let colour = token.with_alpha(token.alpha() * opacity);
+        if material.0 == assets.token {
+            material.0 = materials.add(ColorMaterial::from_color(colour));
+        } else if let Some(mut own) = materials.get_mut(&material.0)
+            && own.color != colour
+        {
+            own.color = colour;
         }
     }
 }
@@ -1449,6 +1496,86 @@ mod tests {
         world.get_mut::<TokenView>(bus).unwrap().inner_count = None;
         world.run_system_once(badge_tokens).unwrap();
         assert_eq!(badge_on(&mut world, bus), None, "no nets, no badge");
+    }
+
+    #[test]
+    fn a_fading_history_disc_takes_a_material_of_its_own_and_the_shared_one_again_once_whole() {
+        use crate::history_view::Shown;
+
+        let mut world = World::new();
+        world.init_resource::<Theme>();
+        world.init_resource::<Time>();
+        world.init_resource::<Assets<ColorMaterial>>();
+        let token = Theme::default().palette().token;
+        let shared = world
+            .resource_mut::<Assets<ColorMaterial>>()
+            .add(ColorMaterial::from_color(token));
+        world.insert_resource(ViewAssets {
+            place_mesh: Handle::default(),
+            token_mesh: Handle::default(),
+            ghost_mesh: Handle::default(),
+            ghost_idle: Handle::default(),
+            ghost_input: Handle::default(),
+            ghost_output: Handle::default(),
+            place_idle: Handle::default(),
+            place_input: Handle::default(),
+            place_output: Handle::default(),
+            token: shared.clone(),
+            badge_mesh: Handle::default(),
+            badge_ring_mesh: Handle::default(),
+            badge: Handle::default(),
+            badge_ring: Handle::default(),
+            token_ring_mesh: Handle::default(),
+            token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
+        });
+        let second = Duration::from_secs(1);
+        let disc = world
+            .spawn((
+                HistoryDisc {
+                    place: PlaceId::new(0),
+                    slot: 0,
+                },
+                Motion::fade(
+                    Vec2::ZERO,
+                    (Duration::ZERO, second),
+                    Shown::FadeIn(0.0, 1.0),
+                ),
+                MeshMaterial2d(shared.clone()),
+            ))
+            .id();
+        let material = |world: &World| {
+            world
+                .get::<MeshMaterial2d<ColorMaterial>>(disc)
+                .expect("a material")
+                .0
+                .clone()
+        };
+
+        // Half way in: its own material, the token colour at half alpha.
+        world.resource_mut::<Time>().advance_by(second / 2);
+        world.run_system_once(fade_history_discs).unwrap();
+        let own = material(&world);
+        assert_ne!(own, shared, "a material of its own");
+        let colour = world
+            .resource::<Assets<ColorMaterial>>()
+            .get(&own)
+            .expect("the material")
+            .color;
+        assert!(
+            (colour.alpha() - token.alpha() / 2.0).abs() < 1e-3,
+            "{colour:?}"
+        );
+        assert_eq!(
+            colour.with_alpha(token.alpha()),
+            token,
+            "the token's colour"
+        );
+
+        // Whole, the motion over: the shared material again.
+        world.entity_mut(disc).remove::<Motion>();
+        world.run_system_once(fade_history_discs).unwrap();
+        assert_eq!(material(&world), shared);
     }
 
     #[test]

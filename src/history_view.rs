@@ -16,10 +16,27 @@
 //! step machine, which waits on tweens, goes on as before; and each place
 //! shown holds a [`HistoryDisc`] per token the fold counts there, at the
 //! slots the live tokens take at rest, as many as a place has room to draw
-//! ([`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)), with no label, badge or
-//! tween. When it stops, the discs go and the live tokens show where they
-//! are. [`RenderPlugin`](crate::RenderPlugin) gives each disc the theme's
-//! plain token disc.
+//! ([`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)), with no label or badge.
+//! When it stops, the discs go and the live tokens show where they are.
+//! [`RenderPlugin`](crate::RenderPlugin) gives each disc the theme's plain
+//! token disc, and a disc fading in or out a material of its own.
+//!
+//! While [`RecordSettings::motion`](crate::RecordSettings::motion) is on,
+//! as it is by default, a step of the history by event, by a step or by
+//! play, moves the discs of the entry stepped over: a `Fired` entry's
+//! leave the places it took from along the input edges, pause on the
+//! transition and go on along the output edges to the places it put to;
+//! a `Launched` entry's gather on the transition and stay there while it
+//! is in flight ([`InFlightDisc`]), and its `Distributed` entry takes them
+//! on; a failure's come back along the input edges when restored, or fade
+//! on the transition when lost; and a disc that appears or disappears
+//! otherwise fades in or out in place. Each disc on its way carries a
+//! [`Motion`] along the paths a live token takes, over [`STEP_MOTION`] for
+//! a step and a dwell under play; a step back plays the entry's journey
+//! the other way. A new step finishes the motion before it at once, so the
+//! canvas never shows two entries, and a jump, a step by bin and a change
+//! of mode move nothing: the fold at the new position is drawn at once,
+//! with no disc on a transition.
 //!
 //! The frame and the veils are Bevy UI, added by `RenderPlugin`. The frame
 //! shows while the history is on and `RecordSettings::drawing` is on,
@@ -38,12 +55,14 @@
 //! under the camera's other UI: shown, the pane reads at half opacity, so
 //! that the live panes and the canvas's past are told apart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
-use petritype::PlaceId;
+use petritype::{PlaceId, TokenId, TransitionId};
 use petritype_activity::{Activity, Entry};
+use petritype_layout::{GhostSide, Layout};
 
 use crate::camera::INSPECTOR_WIDTH;
 use crate::controls::{BAR_FONT_SIZE, BAR_HEIGHT, TOOLTIP_CHARS, truncate};
@@ -51,10 +70,11 @@ use crate::convert::ToBevy;
 use crate::inner_views::SidePanel;
 use crate::mirror::{LayoutRes, TOKEN_Z};
 use crate::pane_render::{PaneCamera, SIDE_PANEL_WIDTH};
+use crate::route;
 use crate::selection::Inspector;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Activities, DrawingSource, History, HistoryMode, RecordSettings};
-use crate::view::{Departing, InPane, TokenView, ViewIndex};
+use crate::view::{Departing, InPane, TokenView, Tween, ViewIndex};
 
 /// How thick the frame's border is, in logical pixels.
 const FRAME_BORDER: f32 = 2.0;
@@ -63,12 +83,22 @@ const CAPTION_GAP: f32 = 4.0;
 /// How opaque a pane's veil is: the pane drawn at half opacity.
 const VEIL_ALPHA: f32 = 0.5;
 
+/// How long a step of the history by event moves its discs: 350 ms. Under
+/// play a motion takes the dwell instead, so that the discs arrive as the
+/// next entry begins.
+pub const STEP_MOTION: Duration = Duration::from_millis(350);
+
+/// The share of a [`Motion`] each leg through a transition takes, in and
+/// out: two fifths each, the pause on the transition the fifth between.
+const LEG: f32 = 0.4;
+
 /// A disc the canvas draws in a place while its drawing follows the
 /// [`History`]: one per token the history's fold counts in the place, at
 /// the slot the `slot`th token takes at rest, up to the
 /// [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY) a place has room for. The log
 /// keeps ids and counts and no values, so a disc carries no label and no
-/// badge, has no tooltip, and is never picked; it never moves.
+/// badge, has no tooltip, and is never picked. A disc with a [`Motion`] is
+/// on its way to this slot, and rests there when the motion ends.
 ///
 /// Spawned and despawned by [`ThumbnailPlugin`](crate::ThumbnailPlugin) to
 /// match the fold's counts, headless, like the mirror's view entities;
@@ -81,21 +111,253 @@ pub struct HistoryDisc {
     pub slot: usize,
 }
 
+/// A disc on a transition the history's fold has in flight, at its centre:
+/// one per token its launch took, gathered there by a step over the
+/// `Launched` entry, until a step over its `Distributed` or `Failed` entry
+/// takes them on. A step gathers them; a jump, a step by bin and a change
+/// of mode draw none, since the fold counts no tokens in flight. With a
+/// [`Motion`], it is on its way to the transition.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightDisc {
+    /// The transition it is on.
+    pub transition: TransitionId,
+}
+
+/// A history disc's journey over one entry of the event log: put on a
+/// [`HistoryDisc`] or an [`InFlightDisc`], or on a disc on its way out,
+/// when the history steps one entry by event while
+/// [`RecordSettings::motion`](crate::RecordSettings::motion) is on, and
+/// taken off when it ends, the disc then at rest where its component says,
+/// or gone.
+///
+/// A journey through a transition (`via`) has up to two legs along the
+/// arrows the canvas draws, the paths a live token takes: in from a place
+/// along its edge to the transition's centre over the first two fifths of
+/// the motion, a pause on the centre over the fifth between, and out along
+/// an edge to a slot over the last two fifths, each leg eased as a live
+/// move is. A disc that starts on the transition has no leg in, and one
+/// that ends there no leg out. A fade has no transition: the disc stays
+/// where it is while it appears or disappears.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    /// Where the disc starts: its slot in a place, the place's ghost by the
+    /// transition, or the transition's centre.
+    pub from: Vec2,
+    /// The centre of the transition it passes through and pauses on, or
+    /// `None` for a fade in place.
+    pub via: Option<Vec2>,
+    /// Where it ends: its slot, or the transition's centre for a disc that
+    /// stays, goes or fades there.
+    pub to: Vec2,
+    /// When it started, by the app's clock (`Time::elapsed`).
+    pub started: Duration,
+    /// How long it takes, the pause included: [`STEP_MOTION`] for a step,
+    /// the dwell under play.
+    pub duration: Duration,
+    /// The leg into the transition, the motion's first two fifths.
+    inward: Option<Tween>,
+    /// The leg out of it, the motion's last two fifths.
+    outward: Option<Tween>,
+    /// When the disc shows.
+    shown: Shown,
+}
+
+impl Motion {
+    /// A journey through the transition at `via`: in along `inward` and out
+    /// along `outward`, each a path of points, to rest at `to`.
+    fn through(
+        via: Vec2,
+        (inward, outward): (Option<Vec<Vec2>>, Option<Vec<Vec2>>),
+        to: Vec2,
+        (started, duration): (Duration, Duration),
+        shown: Shown,
+    ) -> Self {
+        let leg = duration.mul_f32(LEG);
+        let inward = inward.map(|path| Tween::along(path, leg));
+        let outward = outward.map(|path| Tween::along(path, leg));
+        Self {
+            from: inward.map_or(via, |leg| leg.from),
+            via: Some(via),
+            to,
+            started,
+            duration,
+            inward,
+            outward,
+            shown,
+        }
+    }
+
+    /// A fade in place at `at`.
+    pub(crate) fn fade(at: Vec2, (started, duration): (Duration, Duration), shown: Shown) -> Self {
+        Self {
+            from: at,
+            via: None,
+            to: at,
+            started,
+            duration,
+            inward: None,
+            outward: None,
+            shown,
+        }
+    }
+
+    /// How far through the motion it is at `now`, from 0 to 1.
+    pub fn share(&self, now: Duration) -> f32 {
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let gone = now.saturating_sub(self.started).as_secs_f32();
+        (gone / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    /// Whether the motion is over at `now`.
+    pub fn is_finished(&self, now: Duration) -> bool {
+        now.saturating_sub(self.started) >= self.duration
+    }
+
+    /// Where the disc is at `now`: along the leg in, on the transition, or
+    /// along the leg out, and at `to` once the motion is over.
+    pub fn position(&self, now: Duration) -> Vec2 {
+        if self.is_finished(now) {
+            return self.to;
+        }
+        let Some(via) = self.via else {
+            return self.from;
+        };
+        let gone = now.saturating_sub(self.started);
+        let leg = self.duration.mul_f32(LEG);
+        let out = self.duration.mul_f32(1.0 - LEG);
+        let along = |leg: Option<Tween>, elapsed: Duration| {
+            leg.map_or(via, |mut leg| {
+                leg.elapsed = elapsed;
+                leg.position()
+            })
+        };
+        if gone < leg {
+            along(self.inward, gone)
+        } else if gone < out {
+            via
+        } else {
+            along(self.outward, gone - out)
+        }
+    }
+
+    /// How opaque the disc is at `now`, from 0, not drawn, to 1.
+    pub fn opacity(&self, now: Duration) -> f32 {
+        self.shown.opacity(self.share(now))
+    }
+}
+
+/// When a disc in [`Motion`] shows, by the share of the motion gone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Shown {
+    /// Throughout.
+    Always,
+    /// From this share on: a disc a transition gives, which appears on it
+    /// as the pause begins.
+    From(f32),
+    /// Until this share: a disc a transition takes, which goes as the pause
+    /// ends.
+    Until(f32),
+    /// Fading in between the two shares.
+    FadeIn(f32, f32),
+    /// Fading out between the two shares.
+    FadeOut(f32, f32),
+}
+
+impl Shown {
+    /// How opaque the disc is with `share` of the motion gone.
+    fn opacity(self, share: f32) -> f32 {
+        let ramp = |from: f32, to: f32| {
+            if to > from {
+                ((share - from) / (to - from)).clamp(0.0, 1.0)
+            } else {
+                f32::from(u8::from(share >= to))
+            }
+        };
+        match self {
+            Shown::Always => 1.0,
+            Shown::From(at) => f32::from(u8::from(share >= at)),
+            Shown::Until(at) => f32::from(u8::from(share < at)),
+            Shown::FadeIn(from, to) => ramp(from, to),
+            Shown::FadeOut(from, to) => 1.0 - ramp(from, to),
+        }
+    }
+}
+
 /// On a live token of the canvas hidden while the drawing follows the
 /// history, so that it shows again when the drawing stops following, and
 /// the render systems, the hover and the click leave it alone meanwhile.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct HiddenForHistory;
 
+/// Where the drawing stood last frame while it followed the history, so
+/// that [`follow_tokens`] tells a step of one entry from a jump, and the
+/// transitions the fold had in flight there, which a step over a failure
+/// asks. Kept by [`ThumbnailPlugin`](crate::ThumbnailPlugin).
+#[derive(Resource, Debug, Default)]
+pub(crate) struct Replay {
+    /// The history's mode and position, or `None` while the drawing did not
+    /// follow it.
+    last: Option<(HistoryMode, u64)>,
+    /// Whether the history was playing.
+    playing: bool,
+    /// The transitions in flight in the fold.
+    in_flight: HashSet<TransitionId>,
+}
+
+/// Where a disc rests, or comes to rest when its motion ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    /// In a place's slot: a [`HistoryDisc`].
+    Place(PlaceId, usize),
+    /// On a transition in flight: an [`InFlightDisc`].
+    Transition(TransitionId),
+    /// Nowhere: despawned when its motion ends.
+    Gone,
+}
+
+/// A history disc as [`follow_tokens`] plans it: the entity, or `None` for
+/// one to spawn, where it rests, and its motion; and the two as read, to
+/// write back only what changed.
+#[derive(Debug, Clone)]
+struct Disc {
+    entity: Option<Entity>,
+    rest: Rest,
+    motion: Option<Motion>,
+    was: (Rest, Option<Motion>),
+}
+
+impl Disc {
+    /// A disc to spawn.
+    fn new(rest: Rest, motion: Option<Motion>) -> Self {
+        Self {
+            entity: None,
+            rest,
+            motion,
+            was: (Rest::Gone, None),
+        }
+    }
+}
+
 /// While the drawing follows the history, hides every live token of the
 /// canvas and keeps a [`HistoryDisc`] per token the fold counts in each
 /// place shown, at the slots the layout gives tokens at rest; otherwise
 /// drops the discs and shows the live tokens again where they are, for the
 /// render systems to judge as ever.
-#[allow(clippy::type_complexity)]
+///
+/// A step of one entry by event, while [`RecordSettings::motion`] is on,
+/// first finishes any motion still running, then plans the step's motions
+/// from the entry stepped over ([`Journey::of`], [`plan`]); a motion that
+/// ends leaves its disc at rest or despawns it. Anything else that moves
+/// the history draws the fold at once, with no disc on a transition, and
+/// while no motion runs the discs are kept to the fold's counts.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn follow_tokens(
     mut commands: Commands,
     source: DrawingSource,
+    (history, record, time): (Res<History>, Res<RecordSettings>, Res<Time>),
+    mut replay: ResMut<Replay>,
     layout: Res<LayoutRes>,
     index: Res<ViewIndex>,
     live: Query<
@@ -107,10 +369,23 @@ pub(crate) fn follow_tokens(
         ),
     >,
     hidden: Query<(Entity, Option<&Visibility>), With<HiddenForHistory>>,
-    mut discs: Query<(Entity, &HistoryDisc, &mut Transform)>,
+    mut discs: Query<
+        (
+            Entity,
+            Option<&HistoryDisc>,
+            Option<&InFlightDisc>,
+            Option<&Motion>,
+            &mut Transform,
+            Option<&mut Visibility>,
+        ),
+        (
+            Or<(With<HistoryDisc>, With<InFlightDisc>, With<Motion>)>,
+            Without<HiddenForHistory>,
+        ),
+    >,
 ) {
     let Some(fold) = source.history() else {
-        for (entity, _, _) in &discs {
+        for (entity, ..) in &discs {
             commands.entity(entity).despawn();
         }
         for (entity, visibility) in &hidden {
@@ -120,6 +395,7 @@ pub(crate) fn follow_tokens(
                 token.insert(Visibility::Inherited);
             }
         }
+        replay.last = None;
         return;
     };
     for entity in &live {
@@ -127,36 +403,668 @@ pub(crate) fn follow_tokens(
             .entity(entity)
             .insert((HiddenForHistory, Visibility::Hidden));
     }
-    // Where each disc wanted goes: the fold's count in every place shown,
-    // as far as the place has slots.
-    let mut wanted: HashMap<(PlaceId, usize), Vec2> = HashMap::new();
-    for &place in index.places.keys() {
-        let count = fold.place(place).map_or(0, |p| p.count);
-        for slot in 0..count {
-            let Some(at) = layout.position_of_token(place, slot) else {
-                break;
+    let now = time.elapsed();
+    let at = (history.mode(), history.position());
+    let moved = replay.last != Some(at);
+    let mut all: Vec<Disc> = discs
+        .iter()
+        .map(|(entity, disc, held, motion, ..)| {
+            let rest = match (disc, held) {
+                (Some(disc), _) => Rest::Place(disc.place, disc.slot),
+                (None, Some(held)) => Rest::Transition(held.transition),
+                (None, None) => Rest::Gone,
             };
-            wanted.insert((place, slot), at.to_bevy());
+            let motion = motion.copied();
+            Disc {
+                entity: Some(entity),
+                rest,
+                motion,
+                was: (rest, motion),
+            }
+        })
+        .collect();
+    // A new position, a new layout or the setting off finishes every motion
+    // at once, so that the canvas never shows two entries.
+    if moved || layout.is_changed() || !record.motion {
+        for disc in &mut all {
+            disc.motion = None;
         }
     }
-    for (entity, disc, mut transform) in &mut discs {
-        match wanted.remove(&(disc.place, disc.slot)) {
-            Some(at) => {
-                let at = at.extend(TOKEN_Z);
-                if transform.translation != at {
-                    transform.translation = at;
+    let step = match replay.last {
+        Some((HistoryMode::Events, was))
+            if record.motion
+                && at.0 == HistoryMode::Events
+                && at.1.abs_diff(was) == 1
+                && !layout.is_changed() =>
+        {
+            Some(at.1 > was)
+        }
+        _ => None,
+    };
+    if let Some(forward) = step {
+        // The entry stepped over: the one now shown, or back, the one left.
+        let entry = history
+            .events()
+            .and_then(|events| events.get(if forward { at.1 } else { at.1 + 1 }));
+        let flying = |transition: TransitionId| {
+            if forward {
+                replay.in_flight.contains(&transition)
+            } else {
+                in_flight(fold, transition)
+            }
+        };
+        let journey = entry.and_then(|logged| Journey::of(&logged.entry, forward, flying));
+        let duration = if history.is_playing() || replay.playing {
+            record.dwell
+        } else {
+            STEP_MOTION
+        };
+        plan(
+            &mut all,
+            journey.as_ref(),
+            fold,
+            (&layout, &index),
+            (now, duration),
+        );
+    } else if moved {
+        // A jump draws the fold as it stands: no disc on a transition.
+        for disc in &mut all {
+            if matches!(disc.rest, Rest::Transition(_)) {
+                disc.rest = Rest::Gone;
+            }
+        }
+    }
+    for disc in &mut all {
+        if disc.motion.is_some_and(|motion| motion.is_finished(now)) {
+            disc.motion = None;
+        }
+    }
+    if all.iter().all(|disc| disc.motion.is_none()) {
+        settle(&mut all, fold, &layout, &index);
+    }
+    for disc in all {
+        let rest_at = match disc.rest {
+            Rest::Place(place, slot) => layout.position_of_token(place, slot),
+            Rest::Transition(transition) => layout.position_of_transition(transition),
+            Rest::Gone => None,
+        }
+        .map(ToBevy::to_bevy);
+        let (at, visible) = match (&disc.motion, rest_at) {
+            (Some(motion), _) => (motion.position(now), motion.opacity(now) > 0.0),
+            (None, Some(at)) => (at, true),
+            (None, None) => {
+                if let Some(entity) = disc.entity {
+                    commands.entity(entity).despawn();
+                }
+                continue;
+            }
+        };
+        let visibility = if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let at = at.extend(TOKEN_Z);
+        let Some(entity) = disc.entity else {
+            let mut spawned = commands.spawn((
+                Transform::from_translation(at),
+                visibility,
+                Name::new("history disc"),
+            ));
+            match disc.rest {
+                Rest::Place(place, slot) => {
+                    spawned.insert(HistoryDisc { place, slot });
+                }
+                Rest::Transition(transition) => {
+                    spawned.insert(InFlightDisc { transition });
+                }
+                Rest::Gone => {}
+            }
+            if let Some(motion) = disc.motion {
+                spawned.insert(motion);
+            }
+            continue;
+        };
+        let Ok((_, _, _, _, mut transform, shown)) = discs.get_mut(entity) else {
+            continue;
+        };
+        if transform.translation != at {
+            transform.translation = at;
+        }
+        match shown {
+            Some(mut shown) if *shown != visibility => *shown = visibility,
+            Some(_) => {}
+            None => {
+                commands.entity(entity).insert(visibility);
+            }
+        }
+        let mut entity = commands.entity(entity);
+        if disc.rest != disc.was.0 {
+            match disc.was.0 {
+                Rest::Place(..) => {
+                    entity.remove::<HistoryDisc>();
+                }
+                Rest::Transition(_) => {
+                    entity.remove::<InFlightDisc>();
+                }
+                Rest::Gone => {}
+            }
+            match disc.rest {
+                Rest::Place(place, slot) => {
+                    entity.insert(HistoryDisc { place, slot });
+                }
+                Rest::Transition(transition) => {
+                    entity.insert(InFlightDisc { transition });
+                }
+                Rest::Gone => {}
+            }
+        }
+        if disc.motion != disc.was.1 {
+            match disc.motion {
+                Some(motion) => {
+                    entity.insert(motion);
+                }
+                None => {
+                    entity.remove::<Motion>();
                 }
             }
-            None => commands.entity(entity).despawn(),
         }
     }
-    for ((place, slot), at) in wanted {
-        commands.spawn((
-            HistoryDisc { place, slot },
-            Transform::from_translation(at.extend(TOKEN_Z)),
-            Visibility::Inherited,
-            Name::new("history disc"),
-        ));
+    replay.last = Some(at);
+    replay.playing = history.is_playing();
+    replay.in_flight.clear();
+    replay.in_flight.extend(
+        index
+            .transitions
+            .keys()
+            .copied()
+            .filter(|&transition| in_flight(fold, transition)),
+    );
+}
+
+/// Whether `fold` has `transition` in flight.
+fn in_flight(fold: &Activity, transition: TransitionId) -> bool {
+    fold.transition(transition).is_some_and(|t| t.in_flight)
+}
+
+/// Keeps the discs at rest to `fold`, while no motion runs: a disc per
+/// token it counts in each place shown, as far as the place has slots, and
+/// the discs on a transition only while the fold has it in flight.
+fn settle(all: &mut Vec<Disc>, fold: &Activity, layout: &Layout, index: &ViewIndex) {
+    // Each slot a disc is wanted in: the fold's count in every place shown,
+    // as far as the place has slots.
+    let mut wanted: HashSet<(PlaceId, usize)> = HashSet::new();
+    for &place in index.places.keys() {
+        let count = fold.place(place).map_or(0, |p| p.count);
+        wanted.extend((0..drawn(layout, place, count)).map(|slot| (place, slot)));
+    }
+    for disc in all.iter_mut() {
+        let stays = match disc.rest {
+            Rest::Place(place, slot) => wanted.remove(&(place, slot)),
+            Rest::Transition(transition) => {
+                in_flight(fold, transition) && layout.position_of_transition(transition).is_some()
+            }
+            Rest::Gone => false,
+        };
+        if !stays {
+            disc.rest = Rest::Gone;
+        }
+    }
+    all.extend(
+        wanted
+            .into_iter()
+            .map(|(place, slot)| Disc::new(Rest::Place(place, slot), None)),
+    );
+}
+
+/// How many of `count` tokens `place` has slots to draw.
+fn drawn(layout: &Layout, place: PlaceId, count: usize) -> usize {
+    (0..count)
+        .take_while(|&slot| layout.position_of_token(place, slot).is_some())
+        .count()
+}
+
+/// The way a disc goes out of `transition` to `place` along the arrow of
+/// the edge on `side`, the way a live token comes out of it
+/// ([`route_out`](crate::route::route_out)), and on to `slot`: or to the
+/// place's ghost by the transition, when it has one there, from which it
+/// takes its slot as it comes to rest, as a live token does. The way in is
+/// the same way back. `None` when the layout has not placed the transition.
+fn leg_out(
+    layout: &Layout,
+    transition: TransitionId,
+    place: PlaceId,
+    side: GhostSide,
+    slot: Vec2,
+) -> Option<Vec<Vec2>> {
+    let mut path = route::route_out(layout, transition, place, side)?;
+    if layout.ghost_position(place, transition, side).is_none() {
+        path.push(slot);
+    }
+    Some(path)
+}
+
+/// What becomes of the discs on a transition that a [`Journey`] sends to no
+/// place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// The transition takes them: they go as the pause ends.
+    Taken,
+    /// They stay on it, in flight.
+    Held,
+    /// They fade out on it: tokens a failure lost.
+    Faded,
+}
+
+/// What one entry of the log moves through its transition, stepped over
+/// forward or back: the discs that go in from their places, those already
+/// on the transition that join them, those that appear on it, where they
+/// all go out to, and what becomes of the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Journey {
+    /// The transition the discs go through.
+    transition: TransitionId,
+    /// A disc for each token, from its place along the edge on that side.
+    inbound: Vec<(PlaceId, GhostSide)>,
+    /// Whether the discs resting on the transition join them.
+    held: bool,
+    /// How many discs appear on the transition, fading in.
+    appear: usize,
+    /// A disc for each token, out along the edge on that side to its place.
+    outbound: Vec<(PlaceId, GhostSide)>,
+    /// What becomes of the discs on the transition that go to no place.
+    left: Left,
+}
+
+impl Journey {
+    /// The journey of `entry`, stepped over `forward` or back, where
+    /// `flying` says whether a transition was in flight before the entry,
+    /// which a failure asks; `None` for an entry that moves nothing through
+    /// a transition.
+    ///
+    /// Forward: a `Fired` entry's discs go in from the places it took from
+    /// and out to the places it put to; a `Launched` entry's go in and stay
+    /// on the transition; a `Distributed` entry's start there and go out; a
+    /// failure's go in, or start there when the transition was in flight,
+    /// and come back along the input edges when restored, or fade there
+    /// when lost. Back: the same journey the other way, its sides
+    /// exchanged, a lost token appearing on the transition.
+    fn of(entry: &Entry, forward: bool, flying: impl Fn(TransitionId) -> bool) -> Option<Self> {
+        use GhostSide::{Input, Output};
+        let along = |tokens: &[(PlaceId, TokenId)], side: GhostSide| -> Vec<(PlaceId, GhostSide)> {
+            tokens.iter().map(|&(place, _)| (place, side)).collect()
+        };
+        let journey = |transition, inbound, held, appear, outbound, left| Journey {
+            transition,
+            inbound,
+            held,
+            appear,
+            outbound,
+            left,
+        };
+        Some(match (entry, forward) {
+            (
+                Entry::Fired {
+                    transition,
+                    consumed,
+                    produced,
+                },
+                true,
+            ) => journey(
+                *transition,
+                along(consumed, Input),
+                false,
+                0,
+                along(produced, Output),
+                Left::Taken,
+            ),
+            (
+                Entry::Fired {
+                    transition,
+                    consumed,
+                    produced,
+                },
+                false,
+            ) => journey(
+                *transition,
+                along(produced, Output),
+                false,
+                0,
+                along(consumed, Input),
+                Left::Taken,
+            ),
+            (
+                Entry::Launched {
+                    transition,
+                    consumed,
+                },
+                true,
+            ) => journey(
+                *transition,
+                along(consumed, Input),
+                false,
+                0,
+                Vec::new(),
+                Left::Held,
+            ),
+            (
+                Entry::Launched {
+                    transition,
+                    consumed,
+                },
+                false,
+            ) => journey(
+                *transition,
+                Vec::new(),
+                true,
+                0,
+                along(consumed, Input),
+                Left::Taken,
+            ),
+            (
+                Entry::Distributed {
+                    transition,
+                    produced,
+                },
+                true,
+            ) => journey(
+                *transition,
+                Vec::new(),
+                true,
+                0,
+                along(produced, Output),
+                Left::Taken,
+            ),
+            (
+                Entry::Distributed {
+                    transition,
+                    produced,
+                },
+                false,
+            ) => journey(
+                *transition,
+                along(produced, Output),
+                false,
+                0,
+                Vec::new(),
+                Left::Held,
+            ),
+            (
+                Entry::Failed {
+                    transition,
+                    consumed,
+                    restored,
+                    ..
+                },
+                forward,
+            ) => {
+                let flying = flying(*transition);
+                // Back to the places along the input edges when restored, or
+                // nowhere when lost.
+                let back = if *restored {
+                    along(consumed, Input)
+                } else {
+                    Vec::new()
+                };
+                if forward {
+                    journey(
+                        *transition,
+                        if flying {
+                            Vec::new()
+                        } else {
+                            along(consumed, Input)
+                        },
+                        flying,
+                        0,
+                        back,
+                        if *restored { Left::Taken } else { Left::Faded },
+                    )
+                } else {
+                    journey(
+                        *transition,
+                        back,
+                        false,
+                        if *restored { 0 } else { consumed.len() },
+                        if flying {
+                            Vec::new()
+                        } else {
+                            along(consumed, Input)
+                        },
+                        if flying { Left::Held } else { Left::Taken },
+                    )
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Plans the motions of one step over an entry, `all` at rest when called
+/// and `fold` the model after the step: the discs of `journey` through its
+/// transition, paired in order with the slots they go to; then a fade in
+/// place for every slot the fold's counts gain or lose besides, and for the
+/// discs on a transition the fold no longer has in flight. Each motion
+/// starts at `now` and takes `duration`.
+///
+/// The discs that go in are each place's in its highest slots. The slots
+/// they go to are each place's highest once the step is over, as many as
+/// the place has room for beside the discs that stay; a disc with no slot
+/// to go to stays on the transition, goes or fades as the journey says,
+/// and a slot with no disc gets one from the transition as the pause
+/// begins.
+fn plan(
+    all: &mut Vec<Disc>,
+    journey: Option<&Journey>,
+    fold: &Activity,
+    (layout, index): (&Layout, &ViewIndex),
+    timing: (Duration, Duration),
+) {
+    let slot_at =
+        |place: PlaceId, slot: usize| layout.position_of_token(place, slot).map(ToBevy::to_bevy);
+    let count = |place: PlaceId| fold.place(place).map_or(0, |p| p.count);
+    // Which discs the journey takes from where they rest.
+    let mut taken = vec![false; all.len()];
+    // How many slots the journey fills in each place: its highest after the
+    // step.
+    let mut filled: HashMap<PlaceId, usize> = HashMap::new();
+    let centre = journey.and_then(|journey| {
+        Some((
+            journey,
+            layout.position_of_transition(journey.transition)?.to_bevy(),
+        ))
+    });
+    if let Some((journey, centre)) = centre {
+        let transition = journey.transition;
+        // The discs on their way to the transition, by index into `all` or
+        // to spawn, each with its leg in.
+        let mut pool: Vec<(Option<usize>, Option<Vec<Vec2>>)> = Vec::new();
+        for &(place, side) in &journey.inbound {
+            if !index.places.contains_key(&place) {
+                continue;
+            }
+            let highest = all
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| !taken[k])
+                .filter_map(|(k, disc)| match disc.rest {
+                    Rest::Place(p, slot) if p == place => Some((slot, k)),
+                    _ => None,
+                })
+                .max();
+            let Some((slot, k)) = highest else {
+                continue;
+            };
+            let Some(at) = slot_at(place, slot) else {
+                continue;
+            };
+            taken[k] = true;
+            let inward = leg_out(layout, transition, place, side, at).map(|mut path| {
+                path.reverse();
+                path
+            });
+            pool.push((Some(k), inward));
+        }
+        if journey.held {
+            for (k, disc) in all.iter().enumerate() {
+                if disc.rest == Rest::Transition(transition) && !taken[k] {
+                    taken[k] = true;
+                    pool.push((Some(k), None));
+                }
+            }
+        }
+        pool.extend((0..journey.appear).map(|_| (None, None)));
+        // The slots the journey fills: each place's highest after the step,
+        // beside the discs that stay there.
+        let mut wants: HashMap<PlaceId, usize> = HashMap::new();
+        for &(place, _) in &journey.outbound {
+            if index.places.contains_key(&place) {
+                *wants.entry(place).or_default() += 1;
+            }
+        }
+        let mut next: HashMap<PlaceId, usize> = HashMap::new();
+        for (&place, &want) in &wants {
+            let staying = all
+                .iter()
+                .enumerate()
+                .filter(|&(k, disc)| {
+                    !taken[k] && matches!(disc.rest, Rest::Place(p, _) if p == place)
+                })
+                .count();
+            let room = drawn(layout, place, count(place));
+            let fills = want.min(room.saturating_sub(staying));
+            filled.insert(place, fills);
+            next.insert(place, room - fills);
+        }
+        let mut targets: Vec<(PlaceId, usize, GhostSide, Vec2)> = Vec::new();
+        for &(place, side) in &journey.outbound {
+            let (Some(slot), Some(&fills)) = (next.get_mut(&place), filled.get(&place)) else {
+                continue;
+            };
+            if fills == 0 || *slot >= drawn(layout, place, count(place)) {
+                continue;
+            }
+            if let Some(at) = slot_at(place, *slot) {
+                targets.push((place, *slot, side, at));
+            }
+            *slot += 1;
+        }
+        let mut targets = targets.into_iter();
+        for (disc, inward) in pool {
+            let appears = disc.is_none();
+            let planned = match targets.next() {
+                Some((place, slot, side, at)) => {
+                    let outward = leg_out(layout, transition, place, side, at);
+                    let shown = if appears {
+                        Shown::FadeIn(0.0, 1.0 - LEG)
+                    } else {
+                        Shown::Always
+                    };
+                    Some((
+                        Rest::Place(place, slot),
+                        Some(Motion::through(
+                            centre,
+                            (inward, outward),
+                            at,
+                            timing,
+                            shown,
+                        )),
+                    ))
+                }
+                None => match journey.left {
+                    _ if appears && journey.left != Left::Held => None,
+                    Left::Held if inward.is_none() && !appears => {
+                        Some((Rest::Transition(transition), None))
+                    }
+                    left => {
+                        let (rest, shown) = match left {
+                            Left::Taken => (Rest::Gone, Shown::Until(1.0 - LEG)),
+                            Left::Held if appears => {
+                                (Rest::Transition(transition), Shown::FadeIn(0.0, 1.0 - LEG))
+                            }
+                            Left::Held => (Rest::Transition(transition), Shown::Always),
+                            Left::Faded => (Rest::Gone, Shown::FadeOut(LEG, 1.0)),
+                        };
+                        Some((
+                            rest,
+                            Some(Motion::through(
+                                centre,
+                                (inward, None),
+                                centre,
+                                timing,
+                                shown,
+                            )),
+                        ))
+                    }
+                },
+            };
+            let Some((rest, motion)) = planned else {
+                continue;
+            };
+            match disc {
+                Some(k) => {
+                    all[k].rest = rest;
+                    all[k].motion = motion;
+                }
+                None => all.push(Disc::new(rest, motion)),
+            }
+        }
+        for (place, slot, side, at) in targets {
+            let outward = leg_out(layout, transition, place, side, at);
+            all.push(Disc::new(
+                Rest::Place(place, slot),
+                Some(Motion::through(
+                    centre,
+                    (None, outward),
+                    at,
+                    timing,
+                    Shown::From(LEG),
+                )),
+            ));
+        }
+    }
+    taken.resize(all.len(), true);
+    // Every other slot gained or lost fades in or out in place: each place's
+    // discs that stay fill its lowest slots, below those the journey fills.
+    for &place in index.places.keys() {
+        let below = drawn(layout, place, count(place)) - filled.get(&place).copied().unwrap_or(0);
+        let mut stays = vec![false; below];
+        for (k, disc) in all.iter_mut().enumerate() {
+            let Rest::Place(p, slot) = disc.rest else {
+                continue;
+            };
+            if p != place || taken[k] {
+                continue;
+            }
+            match stays.get_mut(slot) {
+                Some(stay) if !*stay => *stay = true,
+                _ => {
+                    let at = slot_at(place, slot).unwrap_or_default();
+                    disc.rest = Rest::Gone;
+                    disc.motion = Some(Motion::fade(at, timing, Shown::FadeOut(0.0, 1.0)));
+                }
+            }
+        }
+        for (slot, _) in stays.into_iter().enumerate().filter(|(_, stay)| !stay) {
+            if let Some(at) = slot_at(place, slot) {
+                all.push(Disc::new(
+                    Rest::Place(place, slot),
+                    Some(Motion::fade(at, timing, Shown::FadeIn(0.0, 1.0))),
+                ));
+            }
+        }
+    }
+    // The discs on a transition the fold no longer has in flight fade there.
+    for disc in all.iter_mut() {
+        if let (Rest::Transition(transition), None) = (disc.rest, disc.motion)
+            && !in_flight(fold, transition)
+        {
+            let at = layout
+                .position_of_transition(transition)
+                .map(ToBevy::to_bevy)
+                .unwrap_or_default();
+            disc.rest = Rest::Gone;
+            disc.motion = Some(Motion::fade(at, timing, Shown::FadeOut(0.0, 1.0)));
+        }
     }
 }
 
@@ -768,6 +1676,321 @@ mod tests {
             entry_text(&looped, &names),
             "fired dispatch: queue -1, inbox -1, inbox +1"
         );
+    }
+
+    /// `In -> T -> Out` laid out, its view index, and a model of it with
+    /// `counts` in the two places and `T` in flight or not.
+    fn little(counts: (usize, usize), flying: bool) -> (Layout, ViewIndex, Activity) {
+        use petritype::{EdgeInfo, EdgeKind};
+        let (a, b, t) = (PlaceId::new(0), PlaceId::new(1), TransitionId::new(0));
+        let mut layout = Layout::default();
+        layout.compute_named(
+            [(a, "In".to_owned()), (b, "Out".to_owned())],
+            [(t, "T".to_owned())],
+            [
+                EdgeInfo::Input {
+                    place: a,
+                    transition: t,
+                    kind: EdgeKind::Take,
+                    filter: None,
+                },
+                EdgeInfo::Output {
+                    transition: t,
+                    place: b,
+                    slot: 0,
+                },
+            ],
+        );
+        let mut index = ViewIndex::default();
+        index.places.insert(a, Entity::PLACEHOLDER);
+        index.places.insert(b, Entity::PLACEHOLDER);
+        index.transitions.insert(t, Entity::PLACEHOLDER);
+        let mut fold = Activity::named(
+            [(a, "In".to_owned()), (b, "Out".to_owned())],
+            [(t, "T".to_owned())],
+            ActivitySettings::default(),
+        );
+        fold.set_count(a, counts.0);
+        fold.set_count(b, counts.1);
+        fold.set_in_flight(t, flying);
+        (layout, index, fold)
+    }
+
+    /// Discs at rest in `place`'s first `count` slots, as `plan` reads them.
+    fn resting(place: PlaceId, count: usize) -> Vec<Disc> {
+        (0..count)
+            .map(|slot| {
+                let rest = Rest::Place(place, slot);
+                Disc {
+                    entity: Some(Entity::PLACEHOLDER),
+                    rest,
+                    motion: None,
+                    was: (rest, None),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_kind_of_entry_plans_its_journey_and_the_same_journey_the_other_way_back() {
+        use GhostSide::{Input, Output};
+        let (inbox, queue) = (PlaceId::new(0), PlaceId::new(1));
+        let t = TransitionId::new(0);
+        let token = TokenId::new;
+        let journey = |inbound: &[(PlaceId, GhostSide)],
+                       held,
+                       appear,
+                       outbound: &[(PlaceId, GhostSide)],
+                       left| {
+            Some(Journey {
+                transition: t,
+                inbound: inbound.to_vec(),
+                held,
+                appear,
+                outbound: outbound.to_vec(),
+                left,
+            })
+        };
+        let fired = Entry::Fired {
+            transition: t,
+            consumed: vec![(inbox, token(1)), (inbox, token(2))],
+            produced: vec![(queue, token(3))],
+        };
+        let failed = |restored| Entry::Failed {
+            transition: t,
+            consumed: vec![(inbox, token(1))],
+            restored,
+            error: "boom".to_owned(),
+        };
+        let cases = [
+            // Two in from the inbox, one out to the queue.
+            (
+                &fired,
+                false,
+                journey(
+                    &[(inbox, Input), (inbox, Input)],
+                    false,
+                    0,
+                    &[(queue, Output)],
+                    Left::Taken,
+                ),
+                journey(
+                    &[(queue, Output)],
+                    false,
+                    0,
+                    &[(inbox, Input), (inbox, Input)],
+                    Left::Taken,
+                ),
+            ),
+            // In, and held on the transition; back, the held go home.
+            (
+                &Entry::Launched {
+                    transition: t,
+                    consumed: vec![(inbox, token(1))],
+                },
+                false,
+                journey(&[(inbox, Input)], false, 0, &[], Left::Held),
+                journey(&[], true, 0, &[(inbox, Input)], Left::Taken),
+            ),
+            // The held go out; back, they return to the transition.
+            (
+                &Entry::Distributed {
+                    transition: t,
+                    produced: vec![(queue, token(3))],
+                },
+                true,
+                journey(&[], true, 0, &[(queue, Output)], Left::Taken),
+                journey(&[(queue, Output)], false, 0, &[], Left::Held),
+            ),
+            // A failure in one go: in and back again, or in and faded.
+            (
+                &failed(true),
+                false,
+                journey(&[(inbox, Input)], false, 0, &[(inbox, Input)], Left::Taken),
+                journey(&[(inbox, Input)], false, 0, &[(inbox, Input)], Left::Taken),
+            ),
+            (
+                &failed(false),
+                false,
+                journey(&[(inbox, Input)], false, 0, &[], Left::Faded),
+                journey(&[], false, 1, &[(inbox, Input)], Left::Taken),
+            ),
+            // A failure in flight: the held go back, or fade there.
+            (
+                &failed(true),
+                true,
+                journey(&[], true, 0, &[(inbox, Input)], Left::Taken),
+                journey(&[(inbox, Input)], false, 0, &[], Left::Held),
+            ),
+            (
+                &failed(false),
+                true,
+                journey(&[], true, 0, &[], Left::Faded),
+                journey(&[], false, 1, &[], Left::Held),
+            ),
+        ];
+        for (entry, flying, forward, back) in cases {
+            assert_eq!(Journey::of(entry, true, |_| flying), forward, "{entry:?}");
+            assert_eq!(
+                Journey::of(entry, false, |_| flying),
+                back,
+                "{entry:?} back"
+            );
+        }
+        for entry in [
+            Entry::Added {
+                place: inbox,
+                token: token(4),
+            },
+            Entry::Removed {
+                place: inbox,
+                token: token(4),
+            },
+            Entry::Mutated {
+                place: inbox,
+                token: token(4),
+            },
+            Entry::Count {
+                place: inbox,
+                count: 3,
+            },
+            Entry::InFlight {
+                transition: t,
+                on: false,
+            },
+        ] {
+            assert_eq!(Journey::of(&entry, true, |_| false), None, "{entry:?}");
+            assert_eq!(Journey::of(&entry, false, |_| false), None, "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn a_motion_goes_in_over_two_fifths_pauses_a_fifth_on_the_transition_and_goes_out_over_two() {
+        let second = Duration::from_secs(1);
+        let start = Duration::from_secs(5);
+        let (place, centre, slot) = (Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(200.0, 0.0));
+        let motion = Motion::through(
+            centre,
+            (Some(vec![place, centre]), Some(vec![centre, slot])),
+            slot,
+            (start, second),
+            Shown::Always,
+        );
+        let at = |share: f32| motion.position(start + second.mul_f32(share));
+        let near = |share: f32, there: Vec2| {
+            let here = at(share);
+            assert!(
+                here.distance(there) < 1e-3,
+                "at {share}: {here}, not {there}"
+            );
+        };
+        assert_eq!(
+            (motion.from, motion.via, motion.to),
+            (place, Some(centre), slot)
+        );
+        near(0.0, place);
+        near(0.2, Vec2::new(50.0, 0.0));
+        near(0.4, centre);
+        near(0.5, centre);
+        near(0.6, centre);
+        near(0.8, Vec2::new(150.0, 0.0));
+        assert_eq!(at(1.0), slot);
+        assert!(motion.is_finished(start + second));
+        assert!(!motion.is_finished(start + second.mul_f32(0.99)));
+
+        // When a disc shows: one a transition gives appears as the pause
+        // begins, one it takes goes as the pause ends, and fades ramp.
+        let shown = |shown: Shown, share: f32| shown.opacity(share);
+        assert_eq!(shown(Shown::From(LEG), 0.39), 0.0);
+        assert_eq!(shown(Shown::From(LEG), 0.4), 1.0);
+        assert_eq!(shown(Shown::Until(1.0 - LEG), 0.59), 1.0);
+        assert_eq!(shown(Shown::Until(1.0 - LEG), 0.6), 0.0);
+        assert_eq!(shown(Shown::FadeIn(0.0, 1.0), 0.25), 0.25);
+        assert!((shown(Shown::FadeOut(0.4, 1.0), 0.7) - 0.5).abs() < 1e-6);
+        assert_eq!(shown(Shown::FadeOut(0.0, 1.0), 1.0), 0.0);
+        let fade = Motion::fade(slot, (start, second), Shown::FadeIn(0.0, 1.0));
+        assert_eq!(fade.via, None, "a fade has no transition");
+        assert_eq!(fade.position(start + second / 2), slot, "and stays put");
+        assert_eq!(fade.opacity(start + second / 2), 0.5);
+    }
+
+    #[test]
+    fn a_disc_that_appears_or_disappears_without_a_journey_fades_in_place() {
+        let (a, b, t) = (PlaceId::new(0), PlaceId::new(1), TransitionId::new(0));
+        let timing = (Duration::ZERO, STEP_MOTION);
+        let opacity = |disc: &Disc, share: f32| {
+            disc.motion
+                .expect("in motion")
+                .opacity(STEP_MOTION.mul_f32(share))
+        };
+
+        // A count gained: a disc fades in at the new slot.
+        let (layout, index, fold) = little((3, 0), false);
+        let mut all = resting(a, 2);
+        plan(&mut all, None, &fold, (&layout, &index), timing);
+        assert_eq!(all.len(), 3);
+        assert!(
+            all[..2].iter().all(|disc| disc.motion.is_none()),
+            "the two stay"
+        );
+        assert_eq!(all[2].rest, Rest::Place(a, 2));
+        let motion = all[2].motion.expect("a fade");
+        assert_eq!(motion.via, None);
+        assert_eq!(
+            motion.from,
+            layout.position_of_token(a, 2).unwrap().to_bevy()
+        );
+        assert_eq!((opacity(&all[2], 0.0), opacity(&all[2], 1.0)), (0.0, 1.0));
+
+        // A count lost: the disc in the highest slot fades out and goes.
+        let (layout, index, fold) = little((1, 0), false);
+        let mut all = resting(a, 2);
+        plan(&mut all, None, &fold, (&layout, &index), timing);
+        assert_eq!(all[0].motion, None);
+        assert_eq!(all[1].rest, Rest::Gone);
+        assert_eq!((opacity(&all[1], 0.0), opacity(&all[1], 1.0)), (1.0, 0.0));
+
+        // A transition out of flight: its discs fade on it.
+        let (layout, index, fold) = little((0, 0), false);
+        let mut all = vec![Disc {
+            entity: Some(Entity::PLACEHOLDER),
+            rest: Rest::Transition(t),
+            motion: None,
+            was: (Rest::Transition(t), None),
+        }];
+        plan(&mut all, None, &fold, (&layout, &index), timing);
+        assert_eq!(all[0].rest, Rest::Gone);
+        let motion = all[0].motion.expect("a fade");
+        assert_eq!(
+            motion.from,
+            layout.position_of_transition(t).unwrap().to_bevy(),
+            "on the transition"
+        );
+
+        // A journey to a full place: the arriving disc has no slot to go
+        // to, and the transition takes it as the pause ends.
+        let full = petritype_layout::TOKEN_CAPACITY;
+        let (layout, index, fold) = little((0, full + 1), false);
+        let mut all = resting(a, 1);
+        all.extend(resting(b, full));
+        let fired = Journey::of(
+            &Entry::Fired {
+                transition: t,
+                consumed: vec![(a, TokenId::new(1))],
+                produced: vec![(b, TokenId::new(2))],
+            },
+            true,
+            |_| false,
+        );
+        plan(&mut all, fired.as_ref(), &fold, (&layout, &index), timing);
+        assert_eq!(all[0].rest, Rest::Gone, "taken by the transition");
+        assert_eq!(opacity(&all[0], 0.5), 1.0, "shown through the pause");
+        assert_eq!(opacity(&all[0], 0.65), 0.0, "gone once it ends");
+        assert!(
+            all[1..].iter().all(|disc| disc.motion.is_none()),
+            "the full place stays"
+        );
+        assert_eq!(all.len(), 1 + full, "nothing spawned");
     }
 
     #[test]

@@ -35,7 +35,9 @@
 //! move, while the recording goes on underneath. While
 //! [`RecordSettings::drawing`] is on, as it is by default, the canvas's
 //! drawing follows the history too: its colours, its tokens and its counts
-//! are the fold's, the history's position on the drawing itself.
+//! are the fold's, the history's position on the drawing itself, and while
+//! [`RecordSettings::motion`] is on a step by event moves the tokens of the
+//! entry stepped over.
 //!
 //! All of that runs under `MinimalPlugins`. With an `Assets<Image>` in the
 //! app, the plugin also keeps one texture ([`ThumbnailImage`]) of the
@@ -86,6 +88,7 @@ impl Plugin for ThumbnailPlugin {
             .init_resource::<RecordSettings>()
             .init_resource::<History>()
             .init_resource::<HistoryFold>()
+            .init_resource::<history_view::Replay>()
             .init_resource::<LastSave>()
             .add_message::<SaveRecord>()
             .add_systems(
@@ -214,6 +217,11 @@ pub struct RecordSettings {
     /// as the thumbnail does: on by default. Off, the drawing stays live
     /// while the thumbnail shows the history, for comparing the two.
     pub drawing: bool,
+    /// Whether a step of the history by event moves the discs of the entry
+    /// stepped over while the drawing follows it: on by default. A step
+    /// moves them over [`STEP_MOTION`](crate::STEP_MOTION), play over the
+    /// [`dwell`](RecordSettings::dwell). Off, the discs change count at once.
+    pub motion: bool,
 }
 
 impl Default for RecordSettings {
@@ -227,6 +235,7 @@ impl Default for RecordSettings {
             events: 100_000,
             dwell: Duration::from_millis(300),
             drawing: true,
+            motion: true,
         }
     }
 }
