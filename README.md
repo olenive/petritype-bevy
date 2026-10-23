@@ -216,10 +216,21 @@ fades, one in flight takes the running colour and one whose failure is
 fresh the failed colour, and none draws as fireable, which the history does
 not know; the live highlights, the step's chosen transition and the failure
 flashes do not draw. The log keeps ids and counts, never values, so a disc
-has no label, no badge and no tooltip. A frame in the theme's active colour
-runs along the canvas's edge meanwhile, left of the inspector and the side
-panel while they are open, and a caption centred under the
-bar says where the history is, `bin 1234, 0:12.3` or `event 5678,
+has no label, no badge and no tooltip. By event, each step moves the discs
+of the entry stepped over along the arrows, as live tokens travel: a
+firing's leave their places, pause on the transition and go on to the
+places it put to, a launch's gather on the transition while it is in
+flight and its distribution takes them on, a failure's come back or fade on
+the transition, and a disc that appears or disappears otherwise fades in
+place. A step's motion takes 350 ms, and under play each takes the event
+step, so that the discs arrive as the next entry begins and a played log
+reads as one replay; a step back plays the entry the other way, a new step
+finishes the motion before it at once, and a jump, by the slider or to an
+end, draws the new moment at once. *Replay moves tokens* in the settings
+window, off, changes the counts at once instead. A frame in the theme's
+active colour runs along the canvas's edge meanwhile, left of the
+inspector and the side panel while they are open, and a caption centred
+under the bar says where the history is, `bin 1234, 0:12.3` or `event 5678,
 0:12.3`, and by event what that entry did: `fired dispatch: inbox -2,
 queue +1`, `launched dispatch: inbox -1`, `count inbox = 3` and the like.
 The live tokens are hidden with the net running on underneath: the run
@@ -257,7 +268,9 @@ default 100 000 take some 15 MB a net and a million some 150 MB), which
 starts the log anew, as a note under them says; the replay speed (0.1 to
 100); the event step (50 ms to 5 s), how long the history shows each entry
 of the log; **Drawing follows history**, lit while the drawing follows the
-history as the thumbnail does (on by default); and **Save record**, which
+history as the thumbnail does (on by default); **Replay moves tokens**, lit
+while a step by event moves the discs of the entry stepped over (on by
+default); and **Save record**, which
 writes the canvas's record as JSON
 under `records/` (made if need be), named `<net>-<YYYYMMDD-HHMMSS>.record.json`
 by the start in UTC, and its event log beside it under the same stem,
@@ -811,7 +824,10 @@ firings, and the zebra never leaves the grass.
   `ThumbnailImage`, a pixel per cell: the history's moment while it is on.
   While the history is on and `RecordSettings::drawing`, it hides the
   canvas's live tokens, their entities kept, and keeps a `HistoryDisc` in
-  each place for every token the history counts there. Its systems are the
+  each place for every token the history counts there; with
+  `RecordSettings::motion`, a step by event gives the discs of the entry a
+  `Motion` along the arrows, a launch leaving `InFlightDisc`s on its
+  transition. Its systems are the
   `ThumbnailSystems` set, after the mirror's.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
   (as gizmos), the control bar, the legend, the thumbnail panel and the
@@ -839,9 +855,11 @@ projection, `tests/thumbnail.rs` for the activity of the net shown, in
 process and over the scripted transport, its texture, its record, its
 event log and the save, `tests/drawing_history.rs` for the drawing
 following the history (the discs, the live tokens hidden and shown again,
-a live step underneath, a click, the setting off; the colours, the counts,
-the frame and the panes' veils are tested in the crate, beside the systems
-that draw them),
+a live step underneath, a click, the setting off, and the discs moving
+over a step by event, back, under play, through a launch and its
+distribution, a jump and the motion off; the colours, the counts, the
+frame, the panes' veils, each kind of entry's journey and the fades are
+tested in the crate, beside the systems that draw them),
 `tests/empty_places.rs` for the drain and survey edges,
 through the shop's script (the survey) and the traffic light's (the
 drain), and on a light with `Go` guarded on green alone, whose drain fires

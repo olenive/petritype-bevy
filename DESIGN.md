@@ -2663,6 +2663,62 @@ Slices, each with tests, each approved before it starts:
   history on, the canvas's texture the fold's and the panes' their live
   models'; the setting off; the tooltips. The earlier layout test runs with
   the setting off and on.
+- **Tokens move with the entry during replay** (2026-10-23, after the
+  thumbnail row). The drawing round left one thing open on purpose: by
+  event, a step over a `Fired` entry showed the transition's pulse and the
+  places' disc counts changing at once, the order without the motion. While
+  `RecordSettings::motion` is on (the default; the settings window's
+  *Replay moves tokens*, under *Drawing follows history*), a step of one
+  entry by event, by a step or by play, moves the discs of the entry
+  stepped over. `follow_tokens` keeps where the drawing stood last frame
+  (`Replay`: the mode, the position, whether it played, the transitions in
+  flight in the fold) and so tells a step of one entry from a jump; for a
+  step it reads the entry with `EventPlayer::get` and plans a `Journey`:
+  the discs that go in from their places, those already on the transition
+  that join them, those that appear on it, the places they go out to, and
+  what becomes of the rest, taken as the pause ends, held while in flight
+  or faded. A `Fired` entry's go in along the input edges and out along
+  the output edges; a `Launched` entry's go in and stay on the transition
+  as `InFlightDisc`s, and its `Distributed` entry takes them on; a
+  failure's go in, or start there when the transition was in flight, and
+  come back along the input edges when restored or fade there when lost.
+  Back is the same journey the other way, its sides exchanged. The discs
+  that go in are each place's in its highest slots, paired in order with
+  the slots they go to, each place's highest after the step, as many as it
+  has room for beside the discs that stay. Discs are not conserved: an
+  extra disc in is taken by the transition as the pause ends, and an extra
+  slot gets a disc from the transition as the pause begins. Every slot
+  gained or lost otherwise (an `Added`, a `Removed`, a `Count`, a place
+  past its slots) fades in or out in place, and the discs on a transition
+  the fold no longer has in flight fade there. Each disc on its way carries
+  a `Motion { from, via, to, started, duration }` with its two legs, made
+  with `Tween::along` through `route_out`'s points, the paths a live token
+  takes, the way in being the way out reversed: in over the first two
+  fifths, a pause on the transition's centre over the fifth between, out
+  over the last two fifths, each leg eased as a live move is. It takes
+  `STEP_MOTION`, 350 ms, for a step and the dwell under play, so that the
+  discs arrive as the next entry begins. A new position finishes every
+  motion at once before the next is planned, so the canvas never shows two
+  entries; a jump, a step by bin, a change of mode and a new layout move
+  nothing and draw the fold at once, with no disc on a transition, the fold
+  counting no tokens in flight. While no motion runs the discs are kept to
+  the fold's counts as before, so the fold stays the truth, and the count
+  text reads the fold's count at once, as the caption and the colours show
+  the entry at once, the discs carrying the motion. A fading disc takes a
+  material of its own in `RenderPlugin`, the token colour at the motion's
+  opacity, and the shared one again once whole; a disc not shown at all is
+  hidden headless. The thumbnail does not animate. Tested headless in
+  `tests/drawing_history.rs`: a step over a `Fired` entry, its disc between
+  its place and the transition halfway along its leg in (a fifth of
+  `STEP_MOTION`, since at half the pause holds it on the transition), on
+  the transition at half, and every disc at rest with the fold's counts at
+  the end; a step back, the same journey the other way, on the output side
+  heading back; a jump moving nothing; play's motions taking the dwell; a
+  second step finishing the first; a launch leaving its disc on the
+  transition until its distribution takes it on; the setting off adding no
+  motion. In the crate: each kind of entry's journey both ways, a motion's
+  legs and pause and when a disc shows, the fades in place, and a fading
+  disc's material.
 - **Not in these slices:** enable and disable from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
   richer local token view (`local()` is where it would go); the
