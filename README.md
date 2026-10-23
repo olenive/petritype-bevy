@@ -73,8 +73,8 @@ its lamp's colour, and its place filled with it.
 | Legend header, **`v Controls (2)`**, or `L` | Fold or unfold the legend: the controls the net declares, in a panel under the bar at the left (right of the filter bar while that is open). There only while the net declares a control; open at first. Works in a read-only view. |
 | `M` | Hide or show the thumbnail panel at the canvas's bottom-right corner ([below](#the-activity-thumbnail)). Shown at first. Works in a read-only view. |
 | The cog in the thumbnail's controls, or `G` | Show or hide the activity settings window, above the thumbnail panel and its controls. Hidden at first. Lit while shown. The controls show only while the pointer is over the panel or them; `G` works whether they show or not. Works in a read-only view. |
-| Click on the thumbnail | Pan the canvas to the node of the cell clicked, at the centre of the canvas, and stop the camera framing the net by itself, as a drag does. A node the view filter leaves out is not panned to. |
-| `H` | Turn the thumbnail's history on or off ([below](#the-activity-thumbnail)): the thumbnail shows the net's record at a moment, or its event log at an entry, outlined in the theme's active colour, and the drawing follows it, framed in the same colour, while the recording and the net go on underneath. Off at first. Works in a read-only view. |
+| Click on the thumbnail | On the canvas's picture: pan the canvas to the node of the cell clicked, at the centre of the canvas, and stop the camera framing the net by itself, as a drag does. A node the view filter leaves out is not panned to. On a pane's picture: nothing, for now. |
+| `H` | Turn the thumbnail's history on or off ([below](#the-activity-thumbnail)): the canvas's thumbnail shows the net's record at a moment, or its event log at an entry, outlined in the theme's active colour, and the drawing follows it, framed in the same colour, while the recording and the net go on underneath. Off at first. Works in a read-only view. |
 | `E`, or the mode button in the thumbnail's controls | Flip the history between the record's bins and the event log's entries, one at a time in the order they happened ([below](#the-activity-thumbnail)), with the history on or off; while on, the position goes from a bin to its first entry, and from an entry to its bin. Bins at first. Works in a read-only view. |
 | `,` and `.`, or the steps in the thumbnail's controls | One bin, or one entry, back and on, turning the history on at the newest first if it is off. |
 | The thumbnail's controls, above the panel while the pointer is over it or them | A slider across the top, which a click or a drag moves the history along; then seven buttons: **«** to the oldest kept, **‹** a step back, **play** (a triangle, two bars while playing, lit then) from where it stands, a bin by the replay speed or an entry a step, stopping at the newest, **›** a step forward, **»** to the newest, which is the live thumbnail, the history off, then the mode (an hourglass by time, a ladder by event) and the cog; and a line saying what is shown, or `live`. The slider, play, the steps and the jump to the oldest turn the history on at the newest first. Each symbol is drawn, the bundled font being plain ASCII. Works in a read-only view. |
@@ -83,7 +83,7 @@ its lamp's colour, and its place filled with it.
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, or the activity settings window, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
 | Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The thumbnail's controls say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). |
+| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it. |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
 many transitions are `in flight`, the token filter if one is active
@@ -125,8 +125,8 @@ reaches them as a `CanvasClick` message.
 ## The activity thumbnail
 
 The thumbnail panel at the canvas's bottom-right corner (left of the
-inspector and the side panel while they are open) is the net in small: one
-square cell per place and transition, laid out by rank and order the way the
+inspector and the side panel while they are open) shows each net on screen
+in small, the canvas's first: one square cell per place and transition, laid out by rank and order the way the
 drawing is, top down or left to right, with clusters packed apart, and lit
 by what the net is doing. A firing lights its transition, and every token
 taken or added lights its place; a light fades fast (the *pulse*, a
@@ -140,9 +140,30 @@ and of the net the canvas shows: an inner net's own once you descend into
 it. The cells are the largest whole number of pixels, from 1 to 16, that
 fits the grid in a box of 160 by 100 (`ThumbnailPanel::fit`, `CellSize::Fit`
 by default, or `CellSize::Fixed` for a set size); a net too large for the
-box at a pixel a cell still shows whole, and the panel grows. The panel is
-the thumbnail and its padding, at least 40 by 40 pixels, the thumbnail
-centred when it is smaller. `M` hides it.
+box at a pixel a cell still shows whole, and the panel grows. `M` hides it.
+
+The panel is a row of these pictures, left to right: the canvas's net,
+then the net of each pane (the side panel and each inner window) in the
+order they were opened. A pane opening adds its picture in that frame, and
+one closing takes it away. Every picture has the same cell size, the
+largest at which every net's grid fits the box, so a small net is a small
+picture and a large one a large picture, and the canvas's picture shrinks
+when a larger net opens in a pane. The pictures align at the top, 6 pixels
+apart, and under each a label in the bar's text at 9 pixels gives its net's
+name on one line, cut as a tooltip is, centred under its picture: the
+loaded net's name for the canvas (`transit`), or an inner net's name within
+its token (`cabin`), and `net` for a net in process or a token that is
+itself a net. A label wider than its picture widens its column. Hovering a
+picture shows its net's name in the tooltip, and for a pane's picture which
+pane, `cabin` over `pane 1`, and shows the thumbnail's controls as hovering
+the panel does. The panel is the row and its padding, at least 40 by 40
+pixels, the row centred when it is smaller. A click on a pane's picture
+does nothing for now. *Thumbnails for panes* in the settings window (on by
+default) turns the panes' pictures off, and with them the labels and the
+tooltips: the panel then shows the canvas's picture alone, as it did before
+the row. The history below is the canvas's: while it is on, the outline
+goes round the canvas's picture only, and the panes' pictures stay live, as
+the panes do.
 
 Everything that acts on the thumbnail is in one control panel, 176 by 63
 pixels, which appears above the thumbnail panel while the pointer is over
@@ -163,9 +184,9 @@ behind each bin (a running count of the events the model took; over the
 wire too, for now). Beside the record an event log keeps the events
 themselves, in order, the last 100 000 of them, each at the position its
 bin names, with the counts a resync corrected. `H` turns the history on:
-the thumbnail shows the record at the newest bin, outlined in the theme's
-active colour while it does, and the controls' slider scrubs it (click or
-drag along it), the line saying what is shown, `bin 1234, 0:12.3`: the bin
+the canvas's thumbnail shows the record at the newest bin, outlined in the
+theme's active colour while it does, and the controls' slider scrubs it
+(click or drag along it), the line saying what is shown, `bin 1234, 0:12.3`: the bin
 and the moment it ends, as `m:ss.t` from the start of the recording. `,`
 and `.` step a bin back and on; play moves on by the replay speed, bins per
 bin width, and stops at the newest. `E` or the mode button flips the
@@ -222,7 +243,9 @@ each layer's jump and half-life, on the wall clock in seconds or on the
 firings clock in firings of the net, the distribute hit, the count curve's
 half-count and cap, the flow gain and the staleness dim's half-life and
 floor; and buttons, lit while on, for *Glow adds up* (the pulse and the
-ember added rather than the larger taken), *Decay in the drawing*, the hue
+ember added rather than the larger taken), *Decay in the drawing*,
+*Thumbnails for panes* (the panes' pictures beside the canvas's, on by
+default), the hue
 (by kind, or by flow: a place filling turns warm and one draining cold),
 each layer's clock, the count curve (halving, or log to a cap) and the
 staleness dim, which fades a net stalled under the firings clock toward a
@@ -242,8 +265,8 @@ by the start in UTC, and its event log beside it under the same stem,
 net
 in another process is named as it was loaded, one in process `net`. Saving
 needs the `serde` feature; without it the note says so. They hold for the
-session; `Activities` and `RecordSettings` hold them for an app that sets
-its own, the directory included.
+session; `Activities`, `RecordSettings` and `ThumbnailPanel` hold them for
+an app that sets its own, the directory included.
 
 Under **Activate**, with *Decay in the drawing* on (the default), the
 drawing's places and transitions take their colour from the same levels: a

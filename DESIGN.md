@@ -2623,6 +2623,46 @@ Slices, each with tests, each approved before it starts:
   one line by bin and two by event, absent with the history or the setting
   off, and the line for every kind of entry; a pane's veil at half alpha
   while the drawing follows and hidden after.
+- **A thumbnail for every net on screen** (2026-10-23, after the controls
+  centred on the panel so that it could grow). The viewer kept a model for
+  each pane's net and drew none; the panel is now a row of pictures, the
+  canvas's first, then one per pane in the order `Activities::views` gives,
+  the order the views were opened, keyed by the `InnerViewId` it keys them
+  by. `Activities` is the one source of which panes exist: a system after
+  the thumbnail's spawns a column for a key newly there, despawns one gone
+  and paints the rest each frame, so a pane opening or closing changes the
+  row in that frame, and the row never asks the pane entities. Each pane's
+  grid is the one its model already keeps beside it, computed when the
+  model is built, so nothing is laid out a second time. The painter that
+  filled the canvas's texture is one function of the model, the grid and an
+  image, called for the canvas's texture by `ThumbnailPlugin` (the fold
+  while the history shows one) and for each pane's by the panel (always
+  the live model). Every picture has one cell size so that a small net is a
+  small picture: with the default fit, the largest at which every grid fits
+  the box of 160 by 100, so the canvas's picture shrinks when a larger net
+  opens beside it. The pictures align at the top, 6 px apart; under each, a
+  9 px label in the bar's text gives the net's name (the loaded net's, an
+  inner net's within its token, `net` for one with none), cut as a tooltip
+  is, its width its characters at the bundled monospace font's advance so
+  that the panel's size, which places the controls and caps the settings
+  window, is known before the text is measured; a label wider than its
+  picture widens its column. The history is the canvas's, so the outline
+  moves from the panel to the canvas's picture and the panes' pictures stay
+  live. Hovering a picture shows the controls, as the panel does, and a
+  tooltip at once with the net's name and, for a pane, `pane 1` by its
+  place; a click on a pane's picture does nothing until a later round says
+  what it should. `ThumbnailPanel::thumbnails_for_panes`, a viewer setting
+  and none of the activity crate's, is on by default and flips in the
+  settings window under *Decay in the drawing*; off, the panel is the
+  canvas's picture alone, unlabelled, as before. Tested in the crate beside
+  the panel's other layout tests, which need the bar and the UI layout:
+  the canvas and two panes laid out in order at one cell size, a gap apart,
+  aligned at the top and labelled, the panel the row and its padding and
+  the controls centred on it; a pane closing and opening changing the row
+  in that frame; the outline round the canvas's picture alone with the
+  history on, the canvas's texture the fold's and the panes' their live
+  models'; the setting off; the tooltips. The earlier layout test runs with
+  the setting off and on.
 - **Not in these slices:** enable and disable from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
   richer local token view (`local()` is where it would go); the

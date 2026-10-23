@@ -129,10 +129,15 @@
 //!   [`Epoch`] moves. With an `Assets<Image>` it paints the canvas's
 //!   thumbnail, a pixel per cell, into [`ThumbnailImage`]. The render half
 //!   shows that texture in the thumbnail panel at the canvas's bottom-right
-//!   corner ([`ThumbnailPanel`]), where a click on a cell pans the camera
-//!   to its node, and the activity settings window above it
-//!   ([`ActivityWindow`]), a control per field of the settings, capped to
-//!   the room under the bar and scrolled by the wheel. The thumbnail's
+//!   corner ([`ThumbnailPanel`]), first in a row with a picture beside it
+//!   for each pane, painted by the same painter from the pane's live model,
+//!   every picture at one cell size, labelled with its net's name, and
+//!   named in the tooltip with its pane, `pane 1`;
+//!   [`ThumbnailPanel::thumbnails_for_panes`], on by default, turns the
+//!   panes' pictures off. A click on a cell of the canvas's picture pans
+//!   the camera to its node. The activity settings window stands above the
+//!   panel ([`ActivityWindow`]), a control per field of the settings, capped
+//!   to the room under the bar and scrolled by the wheel. The thumbnail's
 //!   controls, above the panel while the pointer is over it, move the
 //!   history along a slider, step it, play it, jump it to the oldest kept
 //!   and back to the live thumbnail, flip its mode, and show and hide the
@@ -143,7 +148,8 @@
 //!   ten minutes at 100 ms a bin, with an event log of its last 100 000
 //!   entries beside it; [`SaveRecord`] writes the canvas's record and log
 //!   as JSON ([`LastSave`] says where), and [`History`] replays either in
-//!   the panel, outlined while it does, as its controls move it, while the
+//!   the canvas's picture, outlined while it does, as its controls move it,
+//!   the panes' pictures staying live, while the
 //!   recording goes on: by bin, or in [`HistoryMode::Events`] an entry per
 //!   [`RecordSettings::dwell`]. While [`RecordSettings::drawing`] is on, as
 //!   it is by default, the canvas's drawing follows the history too: the
