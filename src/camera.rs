@@ -383,6 +383,15 @@ pub(crate) fn canvas_margin(
     margin
 }
 
+/// How far the canvas's right edge stands in from the window's, in logical
+/// pixels: the inspector's width while it is open, and the side panel's,
+/// left of it, while that is unfolded.
+pub(crate) fn canvas_right_inset(inspector_open: bool, side_open: bool) -> f32 {
+    let inspector = if inspector_open { INSPECTOR_WIDTH } else { 0.0 };
+    let side = if side_open { SIDE_PANEL_WIDTH } else { 0.0 };
+    inspector + side
+}
+
 /// The camera position and scale that show `bounds` (world coordinates)
 /// as large as possible, centred in `room` (window coordinates, from
 /// [`fit_room`]) of a window of size `window`.

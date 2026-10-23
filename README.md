@@ -228,11 +228,12 @@ reads as one replay; a step back plays the entry the other way, a new step
 finishes the motion before it at once, and a jump, by the slider or to an
 end, draws the new moment at once. *Replay moves tokens* in the settings
 window, off, changes the counts at once instead. A frame in the theme's
-active colour runs along the canvas's edge meanwhile, left of the
-inspector and the side panel while they are open, and a caption centred
-under the bar says where the history is, `bin 1234, 0:12.3` or `event 5678,
-0:12.3`, and by event what that entry did: `fired dispatch: inbox -2,
-queue +1`, `launched dispatch: inbox -1`, `count inbox = 3` and the like.
+active colour runs along the canvas's edge meanwhile, under the bar and
+left of the inspector and the side panel while they are open, and a
+caption centred under the bar says where the history is, `bin 1234,
+0:12.3` or `event 5678, 0:12.3`, and by event what that entry did:
+`fired dispatch: inbox -2, queue +1`, `launched dispatch: inbox -1`,
+`count inbox = 3` and the like.
 The live tokens are hidden with the net running on underneath: the run
 controls, the speed, the filter and the record work on it, and the
 inspector shows it, its first row reading `live` in the frame's colour, as

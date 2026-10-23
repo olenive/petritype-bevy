@@ -85,14 +85,13 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 
 use crate::activity_window::{self, ActivityWindowRoot};
-use crate::camera::{FitMargin, INSPECTOR_WIDTH, ViewCamera, canvas_margin, fit_room};
+use crate::camera::{FitMargin, ViewCamera, canvas_margin, canvas_right_inset, fit_room};
 use crate::controls::{BAR_HEIGHT, ControlButton, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
 use crate::inner_nets::{InnerNets, Inners};
 use crate::inner_views::SidePanel;
 use crate::mirror::LayoutRes;
-use crate::pane_render::SIDE_PANEL_WIDTH;
 use crate::remote::{InnerViewId, RemoteNet};
 use crate::render::ViewCameraFilter;
 use crate::selection::Inspector;
@@ -1072,11 +1071,7 @@ fn place_stack(
         ),
     >,
 ) {
-    let right = Val::Px(
-        MARGIN
-            + if inspector.open { INSPECTOR_WIDTH } else { 0.0 }
-            + if side.open { SIDE_PANEL_WIDTH } else { 0.0 },
-    );
+    let right = Val::Px(MARGIN + canvas_right_inset(inspector.open, side.open));
     for mut node in &mut stacks {
         if node.right != right {
             node.right = right;

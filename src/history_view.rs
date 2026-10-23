@@ -42,9 +42,9 @@
 //! shows while the history is on and `RecordSettings::drawing` is on,
 //! before the history's first fold too, so that it comes in the same frame
 //! as the thumbnail panel's outline; the drawing follows once there is a
-//! fold. It is a node over the canvas that takes no pointer, from the
-//! window's left, top and bottom edges to the canvas's right edge, left of
-//! the inspector and the side panel while they are open, a 2 pixel inset
+//! fold. It is a node over the canvas that takes no pointer, from the bar
+//! and the window's left and bottom edges to the canvas's right edge, left
+//! of the inspector and the side panel while they are open, a 2 pixel inset
 //! border in the theme's active colour, with a caption centred under the
 //! bar (the legend has the top-left and the inspector the right): the
 //! history's time text, `bin 1234, 0:12.3` or `event 5678, 0:12.3`, as the
@@ -64,12 +64,12 @@ use petritype::{PlaceId, TokenId, TransitionId};
 use petritype_activity::{Activity, Entry};
 use petritype_layout::{GhostSide, Layout};
 
-use crate::camera::INSPECTOR_WIDTH;
+use crate::camera::canvas_right_inset;
 use crate::controls::{BAR_FONT_SIZE, BAR_HEIGHT, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
 use crate::inner_views::SidePanel;
 use crate::mirror::{LayoutRes, TOKEN_Z};
-use crate::pane_render::{PaneCamera, SIDE_PANEL_WIDTH};
+use crate::pane_render::PaneCamera;
 use crate::route;
 use crate::selection::Inspector;
 use crate::theme::{Paint, Theme};
@@ -1069,8 +1069,8 @@ fn plan(
 }
 
 /// The frame round the canvas while the history is on and the drawing set
-/// to follow it: along the window's edge, and left of the inspector and the
-/// side panel while they are open.
+/// to follow it: under the bar, along the window's left and bottom edges,
+/// and left of the inspector and the side panel while they are open.
 #[derive(Component, Debug)]
 struct HistoryFrame;
 
@@ -1101,7 +1101,8 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
             HistoryFrame,
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(0.0),
+                // Under the bar, as the inspector and the side panel are.
+                top: Val::Px(BAR_HEIGHT),
                 left: Val::Px(0.0),
                 // The canvas's right edge, which `show_frame` keeps.
                 right: Val::Px(0.0),
@@ -1111,7 +1112,7 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
                 ..default()
             },
             BorderColor::all(palette.button_active),
-            // Over the bar and the panels, under the tooltip; and no
+            // Over the panels on the canvas, under the tooltip; and no
             // pointer stops at it, so everything under it works as ever.
             GlobalZIndex(9),
             FocusPolicy::Pass,
@@ -1129,8 +1130,10 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
                 Node {
                     position_type: PositionType::Absolute,
                     // Centred: the legend has the top-left and the
-                    // inspector the right.
-                    top: Val::Px(BAR_HEIGHT - FRAME_BORDER + CAPTION_GAP),
+                    // inspector the right. The offset is from the
+                    // border's inner edge, so that the caption stands
+                    // `CAPTION_GAP` below the bar.
+                    top: Val::Px(CAPTION_GAP - FRAME_BORDER),
                     left: Val::Px(0.0),
                     right: Val::Px(0.0),
                     ..default()
@@ -1143,9 +1146,9 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
 
 /// Shows the frame while the history is on and [`RecordSettings::drawing`]
 /// is on, before the history's first fold too, as the thumbnail panel's
-/// outline shows, in the theme's active colour with its right edge at the
-/// canvas's; and writes the caption's text: the history's time text, and by
-/// event a second line for the entry at the position.
+/// outline shows, in the theme's active colour under the bar with its right
+/// edge at the canvas's; and writes the caption's text: the history's time
+/// text, and by event a second line for the entry at the position.
 fn show_frame(
     record: Option<Res<RecordSettings>>,
     history: Option<Res<History>>,
@@ -1165,13 +1168,9 @@ fn show_frame(
         Display::None
     };
     let colour = BorderColor::all(theme.palette().button_active);
-    // The canvas's right edge, as the thumbnail's stack takes it: left of
-    // the inspector and the side panel while they are open, the side
+    // The canvas's right edge, as the thumbnail's stack takes it, the side
     // panel's drawing being rendered by its own camera over this UI.
-    let right = Val::Px(
-        if inspector.open { INSPECTOR_WIDTH } else { 0.0 }
-            + if side.open { SIDE_PANEL_WIDTH } else { 0.0 },
-    );
+    let right = Val::Px(canvas_right_inset(inspector.open, side.open));
     for (mut node, mut border) in &mut frames {
         if node.display != display {
             node.display = display;
@@ -1377,7 +1376,9 @@ mod tests {
     use petritype_activity::ActivitySettings;
 
     use super::*;
+    use crate::camera::INSPECTOR_WIDTH;
     use crate::mirror::{MirrorPlugin, NetRes};
+    use crate::pane_render::SIDE_PANEL_WIDTH;
     use crate::run::{Executor, Pace};
     use crate::thumbnail::ThumbnailPlugin;
 
@@ -1531,7 +1532,8 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_runs_left_of_the_inspector_and_the_side_panel_while_they_are_open() {
+    fn the_frame_runs_under_the_bar_and_left_of_the_inspector_and_the_side_panel_while_they_are_open()
+     {
         let mut app = framed();
         history(&mut app).toggle();
         app.update();
@@ -1543,8 +1545,14 @@ mod tests {
             let node = frames.single(app.world()).expect("one frame");
             assert_eq!(
                 (node.left, node.top, node.bottom, node.width, node.height),
-                (Val::ZERO, Val::ZERO, Val::ZERO, Val::Auto, Val::Auto),
-                "along the window's other edges"
+                (
+                    Val::ZERO,
+                    Val::Px(BAR_HEIGHT),
+                    Val::ZERO,
+                    Val::Auto,
+                    Val::Auto
+                ),
+                "under the bar and along the window's left and bottom edges"
             );
             node.right
         };

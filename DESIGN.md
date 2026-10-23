@@ -2591,11 +2591,11 @@ Slices, each with tests, each approved before it starts:
   there to pick, so a click on its slot picks the place. The panes stay
   live and draw at half opacity meanwhile, a veil per pane camera in the
   page colour at half alpha over its drawing, so that the two times on
-  screen are told apart. The cue: a frame round the canvas, left of the
-  inspector and the side panel while they are open, that takes no
-  pointer, a 2 px inset border in the theme's active colour, and a
-  caption centred under the bar (the legend has the top-left and the
-  inspector the right) with the history's time text and, by event, a
+  screen are told apart. The cue: a frame round the canvas, under the bar
+  and left of the inspector and the side panel while they are open, that
+  takes no pointer, a 2 px inset border in the theme's active colour,
+  and a caption centred under the bar (the legend has the top-left and
+  the inspector the right) with the history's time text and, by event, a
   line saying what the entry at the position did, `fired dispatch: inbox
   -2, queue +1`, with the net's names, cut as a tooltip is. One accessor
   decides for the frame, `DrawingSource`: the fold while the drawing
