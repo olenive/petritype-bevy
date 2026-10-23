@@ -85,7 +85,7 @@ use crate::theme::{Paint, Palette, Theme};
 use crate::thumbnail::{
     Activities, DrawingSource, History, HistoryMode, RecordSettings, ThumbnailSystems,
 };
-use crate::thumbnail_panel::{self, ThumbnailPanel};
+use crate::thumbnail_panel::{self, ThumbnailPanel, ThumbnailPicture};
 use crate::view::{
     FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionState,
     TransitionView, ViewIndex,
@@ -312,7 +312,7 @@ pub(crate) fn build(app: &mut App) {
                 update_status,
                 // After the history moves, so that a place's tooltip reads
                 // the frame's fold while the drawing follows it.
-                (hover, project_tip, key_tip)
+                (hover, project_tip, key_tip, picture_tip)
                     .chain()
                     .after(ThumbnailSystems),
             )
@@ -1280,6 +1280,39 @@ fn key_tip(
         && shown.0 != text
     {
         shown.0 = text;
+    }
+}
+
+/// Over a picture of the thumbnail row, at once, the tooltip names its net,
+/// and for a pane's picture which pane it is on the next line, `pane 1`, as
+/// the picture's [`tip`](ThumbnailPicture::tip) holds it while the panes
+/// have pictures. Moving off hides it: [`hover`] hides what no system
+/// shows.
+fn picture_tip(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    pictures: Query<(&Interaction, &ThumbnailPicture)>,
+    mut tooltip: Query<&mut Node, With<Tooltip>>,
+    mut tooltip_text: Query<&mut Text, With<TooltipText>>,
+) {
+    let Some(text) = pictures
+        .iter()
+        .find(|(interaction, _)| **interaction != Interaction::None)
+        .and_then(|(_, picture)| picture.tip.as_deref())
+    else {
+        return;
+    };
+    let (Ok(window), Ok(mut node)) = (windows.single(), tooltip.single_mut()) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    node.display = Display::Flex;
+    place_tooltip(&mut node, cursor, window, text);
+    if let Ok(mut shown) = tooltip_text.single_mut()
+        && shown.0 != text
+    {
+        shown.0 = text.to_string();
     }
 }
 

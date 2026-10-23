@@ -11,9 +11,10 @@
 //! thumb with the value beside it: linear for a jump, a fraction or a gain,
 //! logarithmic for a half-life and a count, so that halving is the same
 //! slide wherever the thumb is. A choice is a button lit while on: *Glow
-//! adds up* ([`GlowMode::Sum`]), *Decay in the drawing*, the hue, each
-//! layer's clock, the count curve and the staleness dim. Sliding the dim's
-//! half-life turns the dim on.
+//! adds up* ([`GlowMode::Sum`]), *Decay in the drawing*, then the viewer's
+//! *Thumbnails for panes* ([`ThumbnailPanel::thumbnails_for_panes`]), the
+//! hue, each layer's clock, the count curve and the staleness dim. Sliding
+//! the dim's half-life turns the dim on.
 //!
 //! Under them, the rows of the [`RecordSettings`]: *Record*, lit while the
 //! nets shown are recorded and their events logged; the record's bin, 10 ms
@@ -33,9 +34,10 @@
 //! when they do not fit, under the mouse wheel while the pointer is over
 //! the window, as the inspector scrolls.
 //!
-//! The window edits [`Activities::settings_mut`] and [`RecordSettings`] and
-//! nothing else, and everything it shows is read back from there, so a
-//! change an app makes shows here too. Nothing else reads the window.
+//! The window edits [`Activities::settings_mut`], [`RecordSettings`] and
+//! [`ThumbnailPanel::thumbnails_for_panes`] and nothing else, and
+//! everything it shows is read back from there, so a change an app makes
+//! shows here too. Nothing else reads the window.
 
 use std::time::Duration;
 
@@ -47,6 +49,7 @@ use petritype_activity::{ActivitySettings, Clock, CountCurve, GlowMode, HueMode}
 use crate::inspector::scroll_with_wheel;
 use crate::theme::{Paint, Palette, Theme};
 use crate::thumbnail::{Activities, LastSave, RecordSettings, SaveRecord};
+use crate::thumbnail_panel::ThumbnailPanel;
 
 /// How wide a row's name is, in logical pixels.
 const NAME_WIDTH: f32 = 120.0;
@@ -128,10 +131,12 @@ impl<S> Clone for Row<S> {
 impl<S> Copy for Row<S> {}
 
 /// Which row a control is for: one of [`ROWS`], over the activity's
-/// settings, or one of [`RECORD_ROWS`], over the record's.
+/// settings, one of [`PANEL_ROWS`], over the thumbnail panel's, or one of
+/// [`RECORD_ROWS`], over the record's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKey {
     Activity(usize),
+    Panel(usize),
     Record(usize),
 }
 
@@ -300,6 +305,19 @@ const ROWS: [Row<ActivitySettings>; 19] = [
     fraction("dim floor", |s| s.stale_floor, |s, v| s.stale_floor = v),
 ];
 
+/// The rows of the thumbnail panel's settings, a viewer's own and none of
+/// the activity's, under [`PANEL_AFTER`]: *Thumbnails for panes*.
+const PANEL_ROWS: [Row<ThumbnailPanel>; 1] = [Row::Flip(Flip {
+    off: "Thumbnails for panes",
+    on: "Thumbnails for panes",
+    get: |s| s.thumbnails_for_panes,
+    flip: |s| s.thumbnails_for_panes = !s.thumbnails_for_panes,
+})];
+
+/// The activity row the panel's rows follow: *Decay in the drawing*, the
+/// other choice about what the viewer draws.
+const PANEL_AFTER: RowKey = RowKey::Activity(1);
+
 /// Every row of the record, under the activity's: a control per field of
 /// [`RecordSettings`] but the directory, which the app sets.
 const RECORD_ROWS: [Row<RecordSettings>; 7] = [
@@ -383,24 +401,30 @@ fn flip_shown<S>(rows: &[Row<S>], k: usize, settings: &S) -> Option<(bool, &'sta
     }
 }
 
+/// The three settings the window shows, for a row to read its own from.
+#[derive(Debug, Clone, Copy)]
+struct Shown<'a> {
+    activity: &'a ActivitySettings,
+    panel: &'a ThumbnailPanel,
+    record: &'a RecordSettings,
+}
+
 impl RowKey {
-    /// What its slider shows, from the two settings.
-    fn slider(self, activity: &ActivitySettings, record: &RecordSettings) -> Option<(f32, String)> {
+    /// What its slider shows, from the settings.
+    fn slider(self, shown: Shown) -> Option<(f32, String)> {
         match self {
-            RowKey::Activity(k) => slider_shown(&ROWS, k, activity),
-            RowKey::Record(k) => slider_shown(&RECORD_ROWS, k, record),
+            RowKey::Activity(k) => slider_shown(&ROWS, k, shown.activity),
+            RowKey::Panel(k) => slider_shown(&PANEL_ROWS, k, shown.panel),
+            RowKey::Record(k) => slider_shown(&RECORD_ROWS, k, shown.record),
         }
     }
 
-    /// What its choice shows, from the two settings.
-    fn flip(
-        self,
-        activity: &ActivitySettings,
-        record: &RecordSettings,
-    ) -> Option<(bool, &'static str)> {
+    /// What its choice shows, from the settings.
+    fn flip(self, shown: Shown) -> Option<(bool, &'static str)> {
         match self {
-            RowKey::Activity(k) => flip_shown(&ROWS, k, activity),
-            RowKey::Record(k) => flip_shown(&RECORD_ROWS, k, record),
+            RowKey::Activity(k) => flip_shown(&ROWS, k, shown.activity),
+            RowKey::Panel(k) => flip_shown(&PANEL_ROWS, k, shown.panel),
+            RowKey::Record(k) => flip_shown(&RECORD_ROWS, k, shown.record),
         }
     }
 }
@@ -531,12 +555,13 @@ pub(crate) fn build(app: &mut App) {
 
 /// Spawns the window, hidden, as a child of the stack being built: a
 /// title, then, in a node that scrolls them, a row per field, showing
-/// `settings` and `record`, the note, and the Save record button.
+/// `settings`, `record` and `panel`, the note, and the Save record button.
 pub(crate) fn spawn_window(
     stack: &mut ChildSpawnerCommands,
     palette: &Palette,
     settings: &ActivitySettings,
     record: &RecordSettings,
+    panel: &ThumbnailPanel,
 ) {
     let text = |words: String| {
         (
@@ -583,19 +608,21 @@ pub(crate) fn spawn_window(
                     ScrollPosition::default(),
                     Name::new("petritype activity settings rows"),
                 ))
-                .with_children(|rows| spawn_rows(rows, palette, settings, record));
+                .with_children(|rows| {
+                    let shown = Shown {
+                        activity: settings,
+                        panel,
+                        record,
+                    };
+                    spawn_rows(rows, palette, shown);
+                });
         });
 }
 
-/// Spawns the rows of the window being built, showing `settings` and
-/// `record`: a row per field, the note after the events kept, and the Save
-/// record button with its note.
-fn spawn_rows(
-    window: &mut ChildSpawnerCommands,
-    palette: &Palette,
-    settings: &ActivitySettings,
-    record: &RecordSettings,
-) {
+/// Spawns the rows of the window being built, showing `shown`: a row per
+/// field, the panel's rows after [`PANEL_AFTER`], the note after the events
+/// kept, and the Save record button with its note.
+fn spawn_rows(window: &mut ChildSpawnerCommands, palette: &Palette, shown: Shown) {
     let text = |words: String| {
         (
             Text::new(words),
@@ -612,7 +639,12 @@ fn spawn_rows(
         .map(RowKey::Activity)
         .chain((0..RECORD_ROWS.len()).map(RowKey::Record));
     for key in keys {
-        spawn_row(window, palette, key, settings, record);
+        spawn_row(window, palette, key, shown);
+        if key == PANEL_AFTER {
+            for k in 0..PANEL_ROWS.len() {
+                spawn_row(window, palette, RowKey::Panel(k), shown);
+            }
+        }
         if key == CLEARS_AFTER {
             window.spawn(text(CLEARS_NOTE.to_string()));
         }
@@ -652,16 +684,10 @@ fn spawn_rows(
         });
 }
 
-/// Spawns the row `key` stands for, showing `settings` and `record`: a
-/// slider's name, track and value, or a choice's button. Each row is at
-/// least a track's height.
-fn spawn_row(
-    window: &mut ChildSpawnerCommands,
-    palette: &Palette,
-    key: RowKey,
-    settings: &ActivitySettings,
-    record: &RecordSettings,
-) {
+/// Spawns the row `key` stands for, showing `shown`: a slider's name,
+/// track and value, or a choice's button. Each row is at least a track's
+/// height.
+fn spawn_row(window: &mut ChildSpawnerCommands, palette: &Palette, key: RowKey, shown: Shown) {
     let text = |words: String| {
         (
             Text::new(words),
@@ -679,6 +705,10 @@ fn spawn_row(
             Row::Slider(slider) => Some(slider.name),
             Row::Flip(_) => None,
         },
+        RowKey::Panel(k) => match PANEL_ROWS[k] {
+            Row::Slider(slider) => Some(slider.name),
+            Row::Flip(_) => None,
+        },
         RowKey::Record(k) => match RECORD_ROWS[k] {
             Row::Slider(slider) => Some(slider.name),
             Row::Flip(_) => None,
@@ -693,7 +723,7 @@ fn spawn_row(
             ..default()
         })
         .with_children(|line| {
-            if let (Some(name), Some((share, value))) = (name, key.slider(settings, record)) {
+            if let (Some(name), Some((share, value))) = (name, key.slider(shown)) {
                 line.spawn((
                     text(name.to_string()),
                     Node {
@@ -747,7 +777,7 @@ fn spawn_row(
                         ..default()
                     },
                 ));
-            } else if let Some((on, words)) = key.flip(settings, record) {
+            } else if let Some((on, words)) = key.flip(shown) {
                 line.spawn((
                     Button,
                     SettingFlip(key),
@@ -792,6 +822,7 @@ fn slid<S>(rows: &[Row<S>], k: usize, share: f32) -> Option<(Slider<S>, f32)> {
 fn drag_sliders(
     tracks: Query<(&Interaction, &RelativeCursorPosition, &SettingTrack)>,
     mut activities: Option<ResMut<Activities>>,
+    mut panel: Option<ResMut<ThumbnailPanel>>,
     mut record: Option<ResMut<RecordSettings>>,
 ) {
     for (interaction, cursor, &SettingTrack(key)) in &tracks {
@@ -812,6 +843,14 @@ fn drag_sliders(
                     (slider.set)(activities.settings_mut(), wanted);
                 }
             }
+            RowKey::Panel(k) => {
+                if let (Some(panel), Some((slider, wanted))) =
+                    (panel.as_mut(), slid(&PANEL_ROWS, k, at))
+                    && (slider.get)(panel) != wanted
+                {
+                    (slider.set)(panel, wanted);
+                }
+            }
             RowKey::Record(k) => {
                 if let (Some(record), Some((slider, wanted))) =
                     (record.as_mut(), slid(&RECORD_ROWS, k, at))
@@ -828,6 +867,7 @@ fn drag_sliders(
 fn press_flips(
     buttons: Query<(&Interaction, &SettingFlip), Changed<Interaction>>,
     mut activities: Option<ResMut<Activities>>,
+    mut panel: Option<ResMut<ThumbnailPanel>>,
     mut record: Option<ResMut<RecordSettings>>,
 ) {
     for (interaction, &SettingFlip(key)) in &buttons {
@@ -838,6 +878,11 @@ fn press_flips(
             RowKey::Activity(k) => {
                 if let (Some(activities), Row::Flip(flip)) = (activities.as_mut(), ROWS[k]) {
                     (flip.flip)(activities.settings_mut());
+                }
+            }
+            RowKey::Panel(k) => {
+                if let (Some(panel), Row::Flip(flip)) = (panel.as_mut(), PANEL_ROWS[k]) {
+                    (flip.flip)(panel);
                 }
             }
             RowKey::Record(k) => {
@@ -941,6 +986,7 @@ fn show_window(window: Res<ActivityWindow>, mut root: Query<&mut Node, With<Acti
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn show_settings(
     activities: Option<Res<Activities>>,
+    panel: Option<Res<ThumbnailPanel>>,
     record: Option<Res<RecordSettings>>,
     theme: Res<Theme>,
     mut thumbs: Query<(&SettingThumb, &mut Node, &mut BackgroundColor)>,
@@ -958,9 +1004,16 @@ fn show_settings(
         .map_or(&fallback, Activities::settings);
     let record_fallback = RecordSettings::default();
     let record = record.as_deref().unwrap_or(&record_fallback);
+    let panel_fallback = ThumbnailPanel::default();
+    let panel = panel.as_deref().unwrap_or(&panel_fallback);
+    let shown = Shown {
+        activity: settings,
+        panel,
+        record,
+    };
     let palette = theme.palette();
     for (&SettingThumb(key), mut node, mut colour) in &mut thumbs {
-        if let Some((share, _)) = key.slider(settings, record) {
+        if let Some((share, _)) = key.slider(shown) {
             let left = Val::Percent(100.0 * share);
             if node.left != left {
                 node.left = left;
@@ -976,14 +1029,14 @@ fn show_settings(
         }
     }
     for (&SettingValue(key), mut text) in &mut values {
-        if let Some((_, wanted)) = key.slider(settings, record)
+        if let Some((_, wanted)) = key.slider(shown)
             && text.0 != wanted
         {
             text.0 = wanted;
         }
     }
     for (&SettingFlip(key), interaction, mut colour) in &mut flips {
-        let Some((on, _)) = key.flip(settings, record) else {
+        let Some((on, _)) = key.flip(shown) else {
             continue;
         };
         let wanted = match interaction {
@@ -997,7 +1050,7 @@ fn show_settings(
         }
     }
     for (&SettingFlipText(key), mut text) in &mut flip_texts {
-        if let Some((_, wanted)) = key.flip(settings, record)
+        if let Some((_, wanted)) = key.flip(shown)
             && text.0 != wanted
         {
             text.0 = wanted.to_string();
@@ -1142,33 +1195,63 @@ mod tests {
             "the note follows the events kept"
         );
         let record = RecordSettings::default();
+        let (activity, panel) = (ActivitySettings::default(), ThumbnailPanel::default());
+        let shown = Shown {
+            activity: &activity,
+            panel: &panel,
+            record: &record,
+        };
         assert_eq!(
-            RowKey::Record(1)
-                .slider(&ActivitySettings::default(), &record)
-                .map(|s| s.1),
+            RowKey::Record(1).slider(shown).map(|s| s.1),
             Some("0.1 s".to_owned())
         );
+        assert_eq!(RowKey::Record(0).flip(shown), Some((true, "Record")));
         assert_eq!(
-            RowKey::Record(0).flip(&ActivitySettings::default(), &record),
-            Some((true, "Record"))
-        );
-        assert_eq!(
-            RowKey::Record(6).flip(&ActivitySettings::default(), &record),
+            RowKey::Record(6).flip(shown),
             Some((true, "Drawing follows history")),
             "under the history's rows, on by default"
         );
         assert_eq!(record.capacity(), 6000, "ten minutes of 100 ms bins");
         assert_eq!(
-            RowKey::Record(3)
-                .slider(&ActivitySettings::default(), &record)
-                .map(|s| s.1),
+            RowKey::Record(3).slider(shown).map(|s| s.1),
             Some("100000".to_owned())
         );
         assert_eq!(
-            RowKey::Record(5)
-                .slider(&ActivitySettings::default(), &record)
-                .map(|s| s.1),
+            RowKey::Record(5).slider(shown).map(|s| s.1),
             Some("0.3 s".to_owned())
+        );
+    }
+
+    #[test]
+    fn thumbnails_for_panes_is_a_viewer_choice_under_the_decay_on_by_default() {
+        let defaults = ThumbnailPanel::default();
+        assert!(defaults.thumbnails_for_panes, "on by default");
+        let mut moved = defaults;
+        move_row(&PANEL_ROWS[0], &mut moved);
+        assert!(!moved.thumbnails_for_panes, "the row flips it");
+        assert_eq!(
+            (moved.open, moved.fit),
+            (defaults.open, defaults.fit),
+            "and nothing else"
+        );
+        let (activity, record) = (ActivitySettings::default(), RecordSettings::default());
+        let shown = |panel| Shown {
+            activity: &activity,
+            panel,
+            record: &record,
+        };
+        assert_eq!(
+            RowKey::Panel(0).flip(shown(&defaults)),
+            Some((true, "Thumbnails for panes"))
+        );
+        assert_eq!(
+            RowKey::Panel(0).flip(shown(&moved)),
+            Some((false, "Thumbnails for panes"))
+        );
+        assert_eq!(
+            PANEL_AFTER.flip(shown(&defaults)),
+            Some((true, "Decay in the drawing")),
+            "beside the decay in the drawing"
         );
     }
 

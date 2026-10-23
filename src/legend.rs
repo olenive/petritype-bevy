@@ -2435,7 +2435,8 @@ mod tests {
         use crate::camera::INSPECTOR_WIDTH;
         use crate::thumbnail_panel::{
             CONTROLS_GAP, CONTROLS_HEIGHT, CONTROLS_WIDTH, CellSize, ControlsBox, ControlsRoot,
-            MIN_HEIGHT, MIN_WIDTH, PADDING, ThumbnailPanelRoot, ThumbnailPicture,
+            LABEL_GAP, LINE_HEIGHT, MIN_HEIGHT, MIN_WIDTH, PADDING, PictureLabel,
+            ThumbnailPanelRoot, ThumbnailPicture,
         };
         let mut app = local_legend(ViewMode::Interactive);
         with_ui_layout(&mut app);
@@ -2446,9 +2447,10 @@ mod tests {
         let bar = laid_out(app.world(), bar).expect("the bar is laid out");
         let legend = only::<LegendRoot>(&mut app);
         let legend = shown_whole(&mut app, legend).expect("the legend is there");
-        let (panel, picture, window, controls, boxed) = (
+        let (panel, picture, label, window, controls, boxed) = (
             only::<ThumbnailPanelRoot>(&mut app),
             only::<ThumbnailPicture>(&mut app),
+            only::<PictureLabel>(&mut app),
             only::<ActivityWindowRoot>(&mut app),
             only::<ControlsRoot>(&mut app),
             only::<ControlsBox>(&mut app),
@@ -2484,14 +2486,30 @@ mod tests {
 
         // Nothing hovers: the controls are not displayed and take no room.
         // The panel is the thumbnail and its padding, at least its floors,
-        // with the thumbnail centred.
+        // with the thumbnail centred. With the panes' pictures on, the row
+        // is the canvas's picture and its label under it, a gap between,
+        // the two centred on each other, and the panel is the row and its
+        // padding with the row centred; with them off, the picture alone.
         let near = |a: f32, b: f32| (a - b).abs() < 0.5;
-        let fits = |panel: Rect, picture: Rect| {
-            let width = MIN_WIDTH.max(picture.width() + 2.0 * PADDING);
-            let height = MIN_HEIGHT.max(picture.height() + 2.0 * PADDING);
+        let labelled = |app: &mut App| shown_whole(app, label).ok();
+        let fits = |panel: Rect, picture: Rect, label: Option<Rect>| {
+            let row = match label {
+                Some(label) => Rect::from_corners(
+                    Vec2::new(picture.min.x.min(label.min.x), picture.min.y),
+                    Vec2::new(picture.max.x.max(label.max.x), label.max.y),
+                ),
+                None => picture,
+            };
+            let under = label.is_none_or(|label| {
+                near(label.min.y, picture.max.y + LABEL_GAP)
+                    && near(label.height(), LINE_HEIGHT)
+                    && (label.center().x - picture.center().x).abs() <= 0.5
+            });
+            let width = MIN_WIDTH.max(row.width() + 2.0 * PADDING);
+            let height = MIN_HEIGHT.max(row.height() + 2.0 * PADDING);
             // Centred to the pixel: the layout rounds to whole pixels.
-            let off = (panel.center() - picture.center()).abs().max_element();
-            near(panel.width(), width) && near(panel.height(), height) && off <= 0.5
+            let off = (panel.center() - row.center()).abs().max_element();
+            under && near(panel.width(), width) && near(panel.height(), height) && off <= 0.5
         };
         let at = |app: &mut App| {
             let panel_at = shown_whole(app, panel).unwrap_or_else(|why| panic!("the panel: {why}"));
@@ -2509,112 +2527,132 @@ mod tests {
         // default fit; and a pixel a cell, the panel at its floors, where the
         // box centred would cross the canvas's right edge.
         let wide = (CONTROLS_WIDTH as u32).div_ceil(columns as u32);
-        for (fit, what) in [
-            (CellSize::Fixed(wide), "wider than the box"),
-            (CellSize::default(), "the default fit"),
-            (CellSize::Fixed(1), "a pixel a cell"),
-        ] {
-            app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = fit;
-            hover(&mut app, Interaction::None);
-            assert_eq!(
-                displayed_as(&app),
-                Some(Display::None),
-                "{what}: nothing hovers"
+        // As before the row with the panes' pictures off, and with them on
+        // and no pane open, the canvas's picture labelled.
+        for panes in [false, true] {
+            app.world_mut()
+                .resource_mut::<crate::ThumbnailPanel>()
+                .thumbnails_for_panes = panes;
+            for (fit, what) in [
+                (CellSize::Fixed(wide), "wider than the box"),
+                (CellSize::default(), "the default fit"),
+                (CellSize::Fixed(1), "a pixel a cell"),
+            ] {
+                app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = fit;
+                hover(&mut app, Interaction::None);
+                assert_eq!(
+                    displayed_as(&app),
+                    Some(Display::None),
+                    "{what}: nothing hovers"
+                );
+                assert!(shown_whole(&mut app, boxed).is_err(), "{what}: no room");
+                let (panel_at, picture_at) = at(&mut app);
+                let label_at = labelled(&mut app);
+                assert_eq!(label_at.is_some(), panes, "{what}: labelled while on");
+                assert!(
+                    fits(panel_at, picture_at, label_at),
+                    "{what}: the panel {panel_at:?} round the thumbnail {picture_at:?} and its label {label_at:?}"
+                );
+                // Over the panel, the controls show above it, their box's bottom
+                // the gap above the panel's top, clear of the thumbnail, and the
+                // panel keeps its size.
+                hover(&mut app, Interaction::Hovered);
+                let box_at = shown_whole(&mut app, boxed)
+                    .unwrap_or_else(|why| panic!("{what}: the box: {why}"));
+                let window_at = shown_whole(&mut app, window)
+                    .unwrap_or_else(|why| panic!("{what}: the window: {why}"));
+                assert_eq!(
+                    at(&mut app),
+                    (panel_at, picture_at),
+                    "{what}: no room taken"
+                );
+                assert!(
+                    near(box_at.width(), CONTROLS_WIDTH) && near(box_at.height(), CONTROLS_HEIGHT),
+                    "{what}: the box {box_at:?} {CONTROLS_WIDTH} by {CONTROLS_HEIGHT}"
+                );
+                assert!(
+                    near(box_at.max.y, panel_at.min.y - CONTROLS_GAP),
+                    "{what}: the box {box_at:?} {CONTROLS_GAP} above the panel {panel_at:?}"
+                );
+                assert!(
+                    box_at.intersect(panel_at).is_empty()
+                        && box_at.intersect(picture_at).is_empty(),
+                    "{what}: the box {box_at:?} clear of the thumbnail {picture_at:?}"
+                );
+                // Centred on the panel to the pixel while that keeps it on the
+                // canvas, the gap inside its right edge otherwise.
+                let centred_right = panel_at.center().x + CONTROLS_WIDTH / 2.0;
+                if centred_right <= 1280.0 - CONTROLS_GAP + 0.5 {
+                    assert!(
+                        (box_at.center().x - panel_at.center().x).abs() <= 0.5,
+                        "{what}: the box {box_at:?} centred on the panel {panel_at:?}"
+                    );
+                } else {
+                    assert!(
+                        near(box_at.max.x, 1280.0 - CONTROLS_GAP),
+                        "{what}: the box {box_at:?} the gap inside the canvas's right edge"
+                    );
+                }
+                clear("the controls", box_at);
+                clear("the window", window_at);
+                assert!(
+                    window_at.max.y <= box_at.min.y,
+                    "{what}: the window {window_at:?} above the controls {box_at:?}"
+                );
+                match what {
+                    "wider than the box" => assert!(
+                        panel_at.width() > CONTROLS_WIDTH
+                            && (box_at.center().x - panel_at.center().x).abs() <= 0.5,
+                        "the panel {panel_at:?} wider than the box {box_at:?}, centred"
+                    ),
+                    "a pixel a cell" => assert!(
+                        panel_at.width() < CONTROLS_WIDTH && box_at.min.x < panel_at.min.x,
+                        "the box {box_at:?} overhangs the panel {panel_at:?}"
+                    ),
+                    _ => {}
+                }
+            }
+            let tiny = at(&mut app);
+            let label_height = if panes { LABEL_GAP + LINE_HEIGHT } else { 0.0 };
+            assert!(
+                near(tiny.0.width(), MIN_WIDTH)
+                    && near(
+                        tiny.0.height(),
+                        MIN_HEIGHT.max(tiny.1.height() + label_height + 2.0 * PADDING)
+                    ),
+                "a pixel a cell: the floors, {tiny:?}"
             );
-            assert!(shown_whole(&mut app, boxed).is_err(), "{what}: no room");
+
+            // A thumbnail past the floors both ways: the panel is the thumbnail
+            // and its padding, and its label while on, no wider, and the
+            // controls stand above it.
+            let cell = (MIN_WIDTH / columns as f32).max(MIN_HEIGHT / rows as f32) as u32 + 1;
+            app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::Fixed(cell);
+            hover(&mut app, Interaction::None);
             let (panel_at, picture_at) = at(&mut app);
             assert!(
-                fits(panel_at, picture_at),
-                "{what}: the panel {panel_at:?} round the thumbnail {picture_at:?}"
+                picture_at.width() > MIN_WIDTH && picture_at.height() > MIN_HEIGHT,
+                "past the floors: {picture_at:?}"
             );
-            // Over the panel, the controls show above it, their box's bottom
-            // the gap above the panel's top, clear of the thumbnail, and the
-            // panel keeps its size.
+            assert!(
+                near(panel_at.width(), picture_at.width() + 2.0 * PADDING)
+                    && near(
+                        panel_at.height(),
+                        picture_at.height() + label_height + 2.0 * PADDING
+                    ),
+                "the panel {panel_at:?} the thumbnail {picture_at:?} and its padding"
+            );
             hover(&mut app, Interaction::Hovered);
             let box_at =
-                shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("{what}: the box: {why}"));
-            let window_at = shown_whole(&mut app, window)
-                .unwrap_or_else(|why| panic!("{what}: the window: {why}"));
-            assert_eq!(
-                at(&mut app),
-                (panel_at, picture_at),
-                "{what}: no room taken"
-            );
+                shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("the box: {why}"));
+            assert_eq!(at(&mut app), (panel_at, picture_at), "no room taken");
             assert!(
-                near(box_at.width(), CONTROLS_WIDTH) && near(box_at.height(), CONTROLS_HEIGHT),
-                "{what}: the box {box_at:?} {CONTROLS_WIDTH} by {CONTROLS_HEIGHT}"
+                near(box_at.max.y, picture_at.min.y - PADDING - CONTROLS_GAP),
+                "the box {box_at:?} above the thumbnail {picture_at:?}"
             );
-            assert!(
-                near(box_at.max.y, panel_at.min.y - CONTROLS_GAP),
-                "{what}: the box {box_at:?} {CONTROLS_GAP} above the panel {panel_at:?}"
-            );
-            assert!(
-                box_at.intersect(panel_at).is_empty() && box_at.intersect(picture_at).is_empty(),
-                "{what}: the box {box_at:?} clear of the thumbnail {picture_at:?}"
-            );
-            // Centred on the panel to the pixel while that keeps it on the
-            // canvas, the gap inside its right edge otherwise.
-            let centred_right = panel_at.center().x + CONTROLS_WIDTH / 2.0;
-            if centred_right <= 1280.0 - CONTROLS_GAP + 0.5 {
-                assert!(
-                    (box_at.center().x - panel_at.center().x).abs() <= 0.5,
-                    "{what}: the box {box_at:?} centred on the panel {panel_at:?}"
-                );
-            } else {
-                assert!(
-                    near(box_at.max.x, 1280.0 - CONTROLS_GAP),
-                    "{what}: the box {box_at:?} the gap inside the canvas's right edge"
-                );
-            }
-            clear("the controls", box_at);
-            clear("the window", window_at);
-            assert!(
-                window_at.max.y <= box_at.min.y,
-                "{what}: the window {window_at:?} above the controls {box_at:?}"
-            );
-            match what {
-                "wider than the box" => assert!(
-                    panel_at.width() > CONTROLS_WIDTH
-                        && (box_at.center().x - panel_at.center().x).abs() <= 0.5,
-                    "the panel {panel_at:?} wider than the box {box_at:?}, centred"
-                ),
-                "a pixel a cell" => assert!(
-                    panel_at.width() < CONTROLS_WIDTH && box_at.min.x < panel_at.min.x,
-                    "the box {box_at:?} overhangs the panel {panel_at:?}"
-                ),
-                _ => {}
-            }
+            app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::default();
+            app.update();
         }
-        let tiny = at(&mut app);
-        assert!(
-            near(tiny.0.width(), MIN_WIDTH) && near(tiny.0.height(), MIN_HEIGHT),
-            "a pixel a cell: the floors, {tiny:?}"
-        );
-
-        // A thumbnail past the floors both ways: the panel is the thumbnail
-        // and its padding, no wider, and the controls stand above it.
-        let cell = (MIN_WIDTH / columns as f32).max(MIN_HEIGHT / rows as f32) as u32 + 1;
-        app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::Fixed(cell);
-        hover(&mut app, Interaction::None);
-        let (panel_at, picture_at) = at(&mut app);
-        assert!(
-            picture_at.width() > MIN_WIDTH && picture_at.height() > MIN_HEIGHT,
-            "past the floors: {picture_at:?}"
-        );
-        assert!(
-            near(panel_at.width(), picture_at.width() + 2.0 * PADDING)
-                && near(panel_at.height(), picture_at.height() + 2.0 * PADDING),
-            "the panel {panel_at:?} the thumbnail {picture_at:?} and its padding"
-        );
-        hover(&mut app, Interaction::Hovered);
-        let box_at = shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("the box: {why}"));
-        assert_eq!(at(&mut app), (panel_at, picture_at), "no room taken");
-        assert!(
-            near(box_at.max.y, picture_at.min.y - PADDING - CONTROLS_GAP),
-            "the box {box_at:?} above the thumbnail {picture_at:?}"
-        );
-        app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::default();
-        app.update();
 
         // The inspector open, all three move left of it, and stay whole.
         app.world_mut().resource_mut::<Inspector>().open = true;
@@ -2659,8 +2697,8 @@ mod tests {
      {
         use crate::activity_window::{ActivityWindow, ActivityWindowRoot, SettingRows};
         use crate::thumbnail_panel::{
-            CONTROLS_GAP, CONTROLS_HEIGHT, CellSize, ControlsBox, ThumbnailPanelRoot,
-            ThumbnailPicture, settings_cap,
+            CONTROLS_GAP, CONTROLS_HEIGHT, CellSize, ControlsBox, LABEL_GAP, LINE_HEIGHT, PADDING,
+            ThumbnailPanelRoot, ThumbnailPicture, settings_cap,
         };
         // A chain of ten ranks, a grid of 1 by 10, which the default fit
         // draws 10 pixels a cell: a thumbnail 100 pixels high.
@@ -2685,6 +2723,11 @@ mod tests {
         with_ui_layout(&mut app);
         primary_window(&mut app);
         app.world_mut().resource_mut::<ActivityWindow>().open = true;
+        // The panel as it was before the row: the canvas's picture alone,
+        // unlabelled.
+        app.world_mut()
+            .resource_mut::<crate::ThumbnailPanel>()
+            .thumbnails_for_panes = false;
         assert_eq!(grid_size(&app), (1, 10));
         assert_eq!(
             app.world().resource::<crate::ThumbnailPanel>().fit,
@@ -2767,6 +2810,30 @@ mod tests {
         wheel(&mut app, 1.0);
         app.update();
         assert!(scroll(&app) < down, "scrolled back up: {}", scroll(&app));
+        set_interaction(&mut app, track, Interaction::None);
+
+        // The panes' pictures on: the canvas's picture has its label under
+        // it, the panel is that much higher, and the cap that much lower.
+        app.world_mut()
+            .resource_mut::<crate::ThumbnailPanel>()
+            .thumbnails_for_panes = true;
+        app.update();
+        app.update();
+        let labelled = shown_whole(&mut app, panel).expect("the panel");
+        assert!(
+            near(
+                labelled.height(),
+                100.0 + LABEL_GAP + LINE_HEIGHT + 2.0 * PADDING
+            ),
+            "the picture, the gap, the label and the padding: {labelled:?}"
+        );
+        let cap = settings_cap(720.0, Some(labelled.height()));
+        assert_eq!(cap, 466.0);
+        assert_eq!(
+            app.world().get::<Node>(window).map(|node| node.max_height),
+            Some(Val::Px(cap)),
+            "capped over the labelled panel"
+        );
     }
 
     #[test]
@@ -2980,7 +3047,9 @@ mod tests {
 
         use crate::run::Stepper;
         use crate::thumbnail::{Activities, History, ThumbnailImage, cell_palette};
-        use crate::thumbnail_panel::{ControlsRoot, MIN_HEIGHT, ThumbnailPanelRoot};
+        use crate::thumbnail_panel::{
+            ControlsRoot, MIN_HEIGHT, ThumbnailPanelRoot, ThumbnailPicture,
+        };
         let mut app = local_legend(ViewMode::Interactive);
         app.init_resource::<Assets<Image>>()
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
@@ -2992,20 +3061,28 @@ mod tests {
             app.update();
         }
         assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
-        let (controls, play, root) = (
+        let (controls, play, root, picture) = (
             only::<ControlsRoot>(&mut app),
             bar_button(&mut app, ControlButton::Play),
             only::<ThumbnailPanelRoot>(&mut app),
+            only::<ThumbnailPicture>(&mut app),
         );
         let floor = |app: &App| app.world().get::<Node>(root).map(|node| node.min_height);
-        let outlined = |app: &App| app.world().get::<Outline>(root).is_some();
+        let outlined = |app: &App| app.world().get::<Outline>(picture).is_some();
         assert!(!displayed(app.world(), controls) && !displayed(app.world(), play));
         assert!(!outlined(&app), "no outline while live");
         assert_eq!(floor(&app), Some(Val::Px(MIN_HEIGHT)));
 
         key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         assert!(app.world().resource::<History>().is_on());
-        assert!(outlined(&app), "the panel outlined while the history is on");
+        assert!(
+            outlined(&app),
+            "the canvas's picture outlined while the history is on"
+        );
+        assert!(
+            app.world().get::<Outline>(root).is_none(),
+            "the picture, not the panel"
+        );
         assert!(
             !displayed(app.world(), controls),
             "the controls show under the pointer alone"
@@ -3489,7 +3566,7 @@ mod tests {
         use crate::activity_window::ActivityWindow;
         use crate::run::Stepper;
         use crate::thumbnail::{History, HistoryMode};
-        use crate::thumbnail_panel::{HistoryTime, ThumbnailPanelRoot};
+        use crate::thumbnail_panel::{HistoryTime, ThumbnailPicture};
         use ControlButton::{
             ActivityWindow as Cog, HistoryBack as Back, HistoryForward as Forward,
             HistoryMode as Mode, HistoryNewest as Newest, HistoryOldest as Oldest, Play,
@@ -3506,7 +3583,7 @@ mod tests {
         // Time stands still from here, so that the range holds.
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         app.update();
-        let panel = only::<ThumbnailPanelRoot>(&mut app);
+        let picture = only::<ThumbnailPicture>(&mut app);
         let press = |app: &mut App, button: ControlButton| {
             let entity = bar_button(app, button);
             set_interaction(app, entity, Interaction::Pressed);
@@ -3520,7 +3597,7 @@ mod tests {
                 .map(|text| text.0.clone())
                 .expect("one line")
         };
-        let outlined = |app: &App| app.world().get::<Outline>(panel).is_some();
+        let outlined = |app: &App| app.world().get::<Outline>(picture).is_some();
         let history = |app: &App| -> (bool, bool, u64, HistoryMode) {
             let history = app.world().resource::<History>();
             (
@@ -3630,5 +3707,467 @@ mod tests {
         press(&mut app, Cog);
         assert!(!window_open(&app), "and closes it");
         assert!(!history(&app).0);
+    }
+
+    // ----- the thumbnail row ------------------------------------------------
+
+    /// The place of the transit net holding the bus, and the bus.
+    const DEPOT: PlaceId = PlaceId::new(0);
+    const BUS: petritype::TokenId = petritype::TokenId::new(1);
+
+    /// The hold the bus carries beside its cabin, as `get_state {nested_id}`
+    /// answers it: the cabin's shape under its own name.
+    fn hold() -> Json {
+        let mut hold = crate::remote::testing::cabin(1);
+        hold["net"] = json!("hold");
+        hold["path"] = json!("transit/Depot/#1/hold");
+        hold["nested_id"] = json!("9");
+        hold["template"] = json!("Hold");
+        hold
+    }
+
+    /// Opens a window on the bus's net numbered `net`, the cabin 0 and the
+    /// hold 1, and answers its read with `state`.
+    fn open_window(app: &mut App, handle: &ScriptedHandle, net: usize, state: Json) {
+        app.world_mut()
+            .resource_mut::<crate::inner_views::InnerWindows>()
+            .ask(DEPOT, BUS, net);
+        app.update();
+        answer(handle, state);
+        app.update();
+    }
+
+    /// The transit net live on the canvas, its bus holding a cabin and a
+    /// hold, each in an inner window: the canvas and two panes. Laid out,
+    /// with images, and a primary window of 1280 by 720 with the pointer in
+    /// it, over UI, so that the canvas's tooltip says nothing.
+    fn row_app() -> (App, ScriptedHandle) {
+        use crate::remote::testing::{cabin, city_with_hold};
+        let (remote, handle) = live_on(city_with_hold(3, 2));
+        handle.take_sent();
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            ViewMode::Interactive,
+        );
+        app.init_resource::<Assets<Image>>();
+        with_ui_layout(&mut app);
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+        app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+        app.world_mut().resource_mut::<UiPointer>().over_ui = true;
+        open_window(&mut app, &handle, 0, cabin(2));
+        open_window(&mut app, &handle, 1, hold());
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<crate::thumbnail::Activities>()
+                .views()
+                .count(),
+            2,
+            "two panes"
+        );
+        (app, handle)
+    }
+
+    /// One picture of the row as laid out: its entity, what it shows, where
+    /// it is, and its label's text and place while the label is displayed.
+    type LaidOutPicture = (
+        Entity,
+        crate::thumbnail_panel::PictureOf,
+        Rect,
+        Option<(String, Rect)>,
+    );
+
+    /// The row's pictures, left to right as laid out.
+    fn row_pictures(app: &mut App) -> Vec<LaidOutPicture> {
+        use crate::thumbnail_panel::{PictureLabel, ThumbnailPicture};
+        let found: Vec<(Entity, crate::thumbnail_panel::PictureOf, Entity)> = app
+            .world_mut()
+            .query::<(Entity, &ThumbnailPicture, &ChildOf)>()
+            .iter(app.world())
+            .map(|(entity, picture, slot)| (entity, picture.of, slot.parent()))
+            .collect();
+        let mut row = Vec::new();
+        for (picture, of, slot) in found {
+            let at = shown_whole(app, picture).unwrap_or_else(|why| panic!("{of:?}: {why}"));
+            let world = app.world();
+            let label = world
+                .get::<Children>(slot)
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|&child| world.get::<PictureLabel>(child).is_some())
+                .expect("a label under every picture");
+            let label = displayed(world, label).then(|| {
+                let text = world.get::<Text>(label).expect("its text").0.clone();
+                (text, laid_out(world, label).expect("laid out"))
+            });
+            row.push((picture, of, at, label));
+        }
+        row.sort_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x));
+        row
+    }
+
+    /// What the row's columns show, in the row's order of children.
+    fn row_order(app: &mut App) -> Vec<crate::thumbnail_panel::PictureOf> {
+        use crate::thumbnail_panel::{PictureSlot, ThumbnailRow};
+        let row = only::<ThumbnailRow>(app);
+        let world = app.world();
+        world
+            .get::<Children>(row)
+            .into_iter()
+            .flatten()
+            .filter_map(|&child| world.get::<PictureSlot>(child).map(|slot| slot.0))
+            .collect()
+    }
+
+    /// The canvas's net and each pane's, in the row's order, by their
+    /// grids, columns by rows.
+    fn row_grids(app: &App) -> Vec<(crate::thumbnail_panel::PictureOf, (usize, usize))> {
+        use crate::thumbnail_panel::PictureOf;
+        let activities = app.world().resource::<crate::thumbnail::Activities>();
+        let size =
+            |shown: &crate::thumbnail::NetActivity| (shown.grid().columns(), shown.grid().rows());
+        let canvas = activities.canvas().expect("the canvas's activity");
+        std::iter::once((PictureOf::Canvas, size(canvas)))
+            .chain(
+                activities
+                    .views()
+                    .map(|(id, shown)| (PictureOf::Pane(id), size(shown))),
+            )
+            .collect()
+    }
+
+    #[test]
+    fn the_row_holds_the_canvas_then_each_pane_at_one_cell_size_aligned_at_the_top_and_labelled_and_the_controls_stand_centred_on_it()
+     {
+        use crate::thumbnail_panel::{
+            CONTROLS_GAP, CONTROLS_WIDTH, CellSize, ControlsBox, LABEL_GAP, LINE_HEIGHT,
+            MIN_HEIGHT, MIN_WIDTH, PADDING, THUMBNAIL_GAP, ThumbnailPanelRoot,
+        };
+        let (mut app, _handle) = row_app();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let (panel, boxed) = (
+            only::<ThumbnailPanelRoot>(&mut app),
+            only::<ControlsBox>(&mut app),
+        );
+        let grids = row_grids(&app);
+        assert_eq!(grids.len(), 3, "the canvas and two panes");
+        // The default fit, where every grid fits the box; and a size that
+        // makes the row wider than the controls' box, every picture wider
+        // than its label.
+        for (fit, what) in [
+            (CellSize::default(), "the default fit"),
+            (CellSize::Fixed(40), "wider than the box"),
+        ] {
+            app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = fit;
+            app.update();
+            let cell = grids
+                .iter()
+                .map(|(_, (columns, rows))| fit.cell_px(*columns, *rows))
+                .min()
+                .expect("a grid") as f32;
+            let row = row_pictures(&mut app);
+            assert_eq!(
+                row.iter().map(|picture| picture.1).collect::<Vec<_>>(),
+                grids.iter().map(|grid| grid.0).collect::<Vec<_>>(),
+                "{what}: the canvas, then the panes in the order their views opened"
+            );
+            assert_eq!(
+                row_order(&mut app),
+                grids.iter().map(|grid| grid.0).collect::<Vec<_>>()
+            );
+            let names: Vec<&str> = row
+                .iter()
+                .map(|picture| picture.3.as_ref().map_or("", |label| label.0.as_str()))
+                .collect();
+            assert_eq!(names, ["transit", "cabin", "hold"], "{what}: each labelled");
+            let top = row[0].2.min.y;
+            let mut columns = Vec::new();
+            for ((_, of, at, label), (_, (wide, high))) in row.iter().zip(&grids) {
+                assert!(
+                    near(at.width(), *wide as f32 * cell) && near(at.height(), *high as f32 * cell),
+                    "{what}: {of:?} at {at:?}, a grid of {wide} by {high} at {cell}"
+                );
+                assert!(near(at.min.y, top), "{what}: {of:?} aligned at the top");
+                let (_, label_at) = label.as_ref().expect("labelled");
+                assert!(
+                    near(label_at.min.y, at.max.y + LABEL_GAP)
+                        && near(label_at.height(), LINE_HEIGHT)
+                        && (label_at.center().x - at.center().x).abs() <= 0.5,
+                    "{what}: {of:?}'s label {label_at:?} centred under it {at:?}"
+                );
+                columns.push(at.union(*label_at));
+            }
+            for pair in columns.windows(2) {
+                assert!(
+                    near(pair[1].min.x - pair[0].max.x, THUMBNAIL_GAP),
+                    "{what}: the columns {pair:?} a gap apart"
+                );
+            }
+            if what == "wider than the box" {
+                for pair in row.windows(2) {
+                    assert!(
+                        near(pair[1].2.min.x - pair[0].2.max.x, THUMBNAIL_GAP),
+                        "the pictures a gap apart, each wider than its label"
+                    );
+                }
+            }
+            let whole = columns
+                .iter()
+                .fold(columns[0], |whole, column| whole.union(*column));
+            let panel_at = shown_whole(&mut app, panel).unwrap_or_else(|why| panic!("{why}"));
+            assert!(
+                near(
+                    panel_at.width(),
+                    MIN_WIDTH.max(whole.width() + 2.0 * PADDING)
+                ) && near(
+                    panel_at.height(),
+                    MIN_HEIGHT.max(whole.height() + 2.0 * PADDING)
+                ) && (panel_at.center() - whole.center()).abs().max_element() <= 0.5,
+                "{what}: the panel {panel_at:?} the row {whole:?} and its padding"
+            );
+            // Over a pane's picture the controls show, centred on the panel
+            // to the pixel while that keeps them on the canvas, the gap inside
+            // its right edge otherwise.
+            let pane = row[1].0;
+            set_interaction(&mut app, pane, Interaction::Hovered);
+            app.update();
+            let box_at = shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("{why}"));
+            assert!(
+                near(box_at.max.y, panel_at.min.y - CONTROLS_GAP),
+                "{what}: the box {box_at:?} the gap above the panel {panel_at:?}"
+            );
+            let centred_right = panel_at.center().x + CONTROLS_WIDTH / 2.0;
+            if centred_right <= 1280.0 - CONTROLS_GAP + 0.5 {
+                assert!(
+                    (box_at.center().x - panel_at.center().x).abs() <= 0.5,
+                    "{what}: the box {box_at:?} centred on the panel {panel_at:?}"
+                );
+            } else {
+                assert!(
+                    near(box_at.max.x, 1280.0 - CONTROLS_GAP),
+                    "{what}: the box {box_at:?} the gap inside the canvas's right edge"
+                );
+            }
+            if what == "wider than the box" {
+                assert!(
+                    panel_at.width() > CONTROLS_WIDTH,
+                    "the panel {panel_at:?} wider than the box"
+                );
+            }
+            set_interaction(&mut app, pane, Interaction::None);
+            app.update();
+        }
+    }
+
+    #[test]
+    fn a_pane_closing_takes_its_picture_away_that_frame_and_one_opening_adds_its_picture_that_frame()
+     {
+        use crate::inner_views::InnerWindows;
+        use crate::thumbnail_panel::PictureOf;
+        let (mut app, handle) = row_app();
+        let panes: Vec<PictureOf> = row_grids(&app).into_iter().map(|grid| grid.0).collect();
+        assert_eq!(row_order(&mut app), panes);
+        let PictureOf::Pane(hold_view) = panes[2] else {
+            panic!("the hold's pane");
+        };
+        // The user closes the hold's window.
+        let window = app.world_mut().spawn(Window::default()).id();
+        for open in app.world_mut().resource_mut::<InnerWindows>().iter_mut() {
+            if open.view == hold_view {
+                open.window = Some(window);
+            }
+        }
+        app.update();
+        assert_eq!(row_order(&mut app), panes, "still open");
+        app.world_mut().despawn(window);
+        app.update();
+        assert_eq!(row_order(&mut app), panes[..2], "gone that frame");
+        assert_eq!(row_pictures(&mut app).len(), 2);
+        // Opened again: a new view, its picture last, the frame its net
+        // arrives.
+        open_window(&mut app, &handle, 1, hold());
+        let order = row_order(&mut app);
+        assert_eq!(order.len(), 3, "back that frame: {order:?}");
+        assert_eq!(order[..2], panes[..2]);
+        assert!(
+            matches!(order[2], PictureOf::Pane(view) if view > hold_view),
+            "a new view, last: {order:?}"
+        );
+        let names: Vec<String> = row_pictures(&mut app)
+            .into_iter()
+            .filter_map(|picture| picture.3.map(|label| label.0))
+            .collect();
+        assert_eq!(names, ["transit", "cabin", "hold"]);
+    }
+
+    #[test]
+    fn with_the_history_on_the_canvas_picture_alone_is_outlined_and_shows_the_position_while_the_panes_paint_live()
+     {
+        use bevy::time::TimeUpdateStrategy;
+
+        use crate::thumbnail::{Activities, History, blank_picture, paint_picture};
+        use crate::thumbnail_panel::{PictureOf, ThumbnailPanelRoot, ThumbnailPicture};
+        let (mut app, _handle) = row_app();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        for _ in 0..20 {
+            app.update();
+        }
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        assert!(app.world().resource::<History>().is_on());
+        let pictures: Vec<(Entity, PictureOf, Handle<Image>)> = app
+            .world_mut()
+            .query::<(Entity, &ThumbnailPicture, &ImageNode)>()
+            .iter(app.world())
+            .map(|(entity, picture, image)| (entity, picture.of, image.image.clone()))
+            .collect();
+        assert_eq!(pictures.len(), 3);
+        for (entity, of, _) in &pictures {
+            assert_eq!(
+                app.world().get::<Outline>(*entity).is_some(),
+                *of == PictureOf::Canvas,
+                "{of:?}: the outline round the canvas's picture and no other"
+            );
+        }
+        let panel = only::<ThumbnailPanelRoot>(&mut app);
+        assert!(app.world().get::<Outline>(panel).is_none(), "not the panel");
+
+        // The canvas's picture is the fold at the position; each pane's is
+        // its live model, as painted this frame.
+        let theme = *app.world().resource::<Theme>();
+        let fold = app
+            .world_mut()
+            .resource_mut::<History>()
+            .fold()
+            .cloned()
+            .expect("a fold at the position");
+        let painted = |activity: &petritype_activity::Activity, grid: &petritype_activity::Grid| {
+            let mut image = blank_picture(theme);
+            paint_picture(activity, grid, theme, &mut image);
+            image.data
+        };
+        let activities = app.world().resource::<Activities>();
+        let images = app.world().resource::<Assets<Image>>();
+        for (_, of, handle) in &pictures {
+            let texture = images.get(handle).expect("a texture").data.clone();
+            let wanted = match of {
+                PictureOf::Canvas => {
+                    painted(&fold, activities.canvas().expect("the canvas").grid())
+                }
+                PictureOf::Pane(view) => {
+                    let shown = activities.view(*view).expect("the pane's activity");
+                    painted(shown.activity(), shown.grid())
+                }
+            };
+            assert_eq!(texture, wanted, "{of:?}");
+        }
+    }
+
+    #[test]
+    fn the_setting_off_shows_the_canvas_picture_alone_unlabelled_as_before_the_row() {
+        use crate::thumbnail_panel::{
+            MIN_HEIGHT, MIN_WIDTH, PADDING, PictureOf, ThumbnailPanelRoot, ThumbnailPicture,
+        };
+        let (mut app, _handle) = row_app();
+        app.world_mut()
+            .resource_mut::<crate::ThumbnailPanel>()
+            .thumbnails_for_panes = false;
+        app.update();
+        assert_eq!(row_order(&mut app), [PictureOf::Canvas]);
+        let row = row_pictures(&mut app);
+        let [(picture, PictureOf::Canvas, picture_at, None)] = row.as_slice() else {
+            panic!("the canvas's picture alone, unlabelled: {row:?}");
+        };
+        assert_eq!(
+            app.world()
+                .get::<ThumbnailPicture>(*picture)
+                .map(|p| p.tip.clone()),
+            Some(None),
+            "and no tooltip"
+        );
+        let panel = only::<ThumbnailPanelRoot>(&mut app);
+        let panel_at = shown_whole(&mut app, panel).unwrap_or_else(|why| panic!("{why}"));
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        assert!(
+            near(
+                panel_at.width(),
+                MIN_WIDTH.max(picture_at.width() + 2.0 * PADDING)
+            ) && near(
+                panel_at.height(),
+                MIN_HEIGHT.max(picture_at.height() + 2.0 * PADDING)
+            ) && (panel_at.center() - picture_at.center())
+                .abs()
+                .max_element()
+                <= 0.5,
+            "the panel {panel_at:?} the picture {picture_at:?} and its padding"
+        );
+        // On again, the panes' pictures come back.
+        app.world_mut()
+            .resource_mut::<crate::ThumbnailPanel>()
+            .thumbnails_for_panes = true;
+        app.update();
+        assert_eq!(row_pictures(&mut app).len(), 3);
+    }
+
+    #[test]
+    fn hovering_any_picture_shows_the_controls_and_the_tooltip_names_its_net_and_for_a_pane_which_pane()
+     {
+        use bevy::ui::RelativeCursorPosition;
+
+        use crate::controls::{Tooltip, TooltipText};
+        use crate::thumbnail_panel::ControlsRoot;
+        let (mut app, _handle) = row_app();
+        let controls = only::<ControlsRoot>(&mut app);
+        let tip = |app: &mut App| {
+            let shown = app
+                .world_mut()
+                .query_filtered::<&Node, With<Tooltip>>()
+                .single(app.world())
+                .expect("a tooltip")
+                .display
+                != Display::None;
+            let text = app
+                .world_mut()
+                .query_filtered::<&Text, With<TooltipText>>()
+                .single(app.world())
+                .expect("its text")
+                .0
+                .clone();
+            shown.then_some(text)
+        };
+        let row = row_pictures(&mut app);
+        for ((picture, of, ..), wanted) in
+            row.iter().zip(["transit", "cabin\npane 1", "hold\npane 2"])
+        {
+            set_interaction(&mut app, *picture, Interaction::Hovered);
+            app.update();
+            assert!(displayed(app.world(), controls), "{of:?}: the controls");
+            assert_eq!(tip(&mut app).as_deref(), Some(wanted), "{of:?}");
+            set_interaction(&mut app, *picture, Interaction::None);
+            app.update();
+            assert!(!displayed(app.world(), controls), "{of:?}: gone with it");
+            assert_eq!(tip(&mut app), None, "{of:?}: and the tooltip");
+        }
+        // A press on a pane's picture leaves the camera alone.
+        let pane = row[1].0;
+        app.world_mut()
+            .entity_mut(pane)
+            .insert(RelativeCursorPosition {
+                normalized: Some(Vec2::ZERO),
+                cursor_over: true,
+            });
+        assert!(app.world().resource::<ViewCamera>().auto_fit);
+        set_interaction(&mut app, pane, Interaction::Pressed);
+        app.update();
+        assert!(
+            app.world().resource::<ViewCamera>().auto_fit,
+            "a click on a pane's picture does nothing"
+        );
     }
 }

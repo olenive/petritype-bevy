@@ -40,7 +40,9 @@
 //! All of that runs under `MinimalPlugins`. With an `Assets<Image>` in the
 //! app, the plugin also keeps one texture ([`ThumbnailImage`]) of the
 //! canvas's thumbnail, a pixel per cell, rewritten every frame and resized
-//! when the grid changes, which the thumbnail panel draws.
+//! when the grid changes, which the thumbnail panel draws first in its row.
+//! The panel paints each pane's picture beside it with the same painter,
+//! from that pane's live model and grid.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -161,6 +163,13 @@ impl Activities {
     /// activity is the [`canvas`](Activities::canvas)'s.
     pub fn view(&self, id: InnerViewId) -> Option<&NetActivity> {
         self.views.get(&id)
+    }
+
+    /// Every inner view open beside the canvas with its activity, in the
+    /// order the views were opened: the panes' order, which the thumbnail
+    /// row follows.
+    pub fn views(&self) -> impl Iterator<Item = (InnerViewId, &NetActivity)> {
+        self.views.iter().map(|(&id, shown)| (id, shown))
     }
 }
 
@@ -1315,8 +1324,8 @@ fn fold_history(mut history: ResMut<History>, mut kept: ResMut<HistoryFold>) {
 }
 
 /// Paints the canvas's thumbnail into the texture, a pixel per cell,
-/// making the texture first if there is none and resizing it to the grid.
-/// Sampled nearest, so that a cell scaled up stays a crisp square.
+/// making the texture first if there is none: the history's fold while it
+/// has one to show, else the live model, by [`paint_picture`].
 fn paint(
     activities: Res<Activities>,
     fold: Res<HistoryFold>,
@@ -1328,23 +1337,55 @@ fn paint(
     let Some(shown) = activities.canvas() else {
         return;
     };
-    // The history's fold while it has one to show, else the live model.
-    let thumbnail = match fold.0.as_ref() {
-        Some(fold) => Thumbnail::new(
-            fold,
-            shown.grid(),
-            fold.settings().hue,
-            &cell_palette(theme),
-        ),
-        None => shown.thumbnail(theme),
+    let handle = match image.0.as_ref().filter(|handle| images.contains(*handle)) {
+        Some(handle) => handle.clone(),
+        None => {
+            let handle = images.add(blank_picture(theme));
+            image.0 = Some(handle.clone());
+            handle
+        }
     };
+    let Some(mut texture) = images.get_mut(&handle) else {
+        return;
+    };
+    let activity = fold.0.as_ref().unwrap_or(&shown.activity);
+    paint_picture(activity, shown.grid(), theme, &mut texture);
+}
+
+/// A picture's texture before its first painting: a pixel of `theme`'s
+/// page colour, sampled nearest, so that a cell scaled up stays a crisp
+/// square.
+pub(crate) fn blank_picture(theme: Theme) -> Image {
+    let page = cell_palette(theme).page;
+    let mut fresh = Image::new_fill(
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[page.0, page.1, page.2, 255],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    fresh.sampler = ImageSampler::nearest();
+    fresh
+}
+
+/// The painter of every picture in the thumbnail row: `activity` on
+/// `grid`, a pixel per cell in `theme`'s colours and the page colour
+/// between cells, into `image`, resized to the grid and at least a pixel
+/// each way.
+pub(crate) fn paint_picture(activity: &Activity, grid: &Grid, theme: Theme, image: &mut Image) {
+    let palette = cell_palette(theme);
+    let thumbnail = Thumbnail::new(activity, grid, activity.settings().hue, &palette);
     let (columns, rows) = (thumbnail.columns().max(1), thumbnail.rows().max(1));
     let size = Extent3d {
         width: columns as u32,
         height: rows as u32,
         depth_or_array_layers: 1,
     };
-    let page = cell_palette(theme).page;
+    let page = palette.page;
     let mut bytes = vec![0; columns * rows * 4];
     for pixel in bytes.as_chunks_mut::<4>().0 {
         *pixel = [page.0, page.1, page.2, 255];
@@ -1353,27 +1394,8 @@ fn paint(
         let at = (row * columns + column) * 4;
         bytes[at..at + 4].copy_from_slice(&[red, green, blue, 255]);
     }
-    let handle = match image.0.as_ref().filter(|handle| images.contains(*handle)) {
-        Some(handle) => handle.clone(),
-        None => {
-            let mut fresh = Image::new_fill(
-                size,
-                TextureDimension::D2,
-                &[page.0, page.1, page.2, 255],
-                TextureFormat::Rgba8UnormSrgb,
-                RenderAssetUsages::default(),
-            );
-            fresh.sampler = ImageSampler::nearest();
-            let handle = images.add(fresh);
-            image.0 = Some(handle.clone());
-            handle
-        }
-    };
-    let Some(mut texture) = images.get_mut(&handle) else {
-        return;
-    };
-    if texture.texture_descriptor.size != size {
-        texture.resize(size);
+    if image.texture_descriptor.size != size {
+        image.resize(size);
     }
-    texture.data = Some(bytes);
+    image.data = Some(bytes);
 }

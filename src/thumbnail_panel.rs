@@ -1,29 +1,45 @@
-//! The thumbnail panel: the canvas's activity thumbnail at the canvas's
-//! bottom-right corner, its controls above it, and the activity settings
-//! window above those.
+//! The thumbnail panel: a row of activity thumbnails at the canvas's
+//! bottom-right corner, the canvas's first and one for each pane beside it,
+//! its controls above it, and the activity settings window above those.
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added with the control
 //! bar by [`RenderPlugin`](crate::RenderPlugin), and draws what
 //! [`ThumbnailPlugin`](crate::ThumbnailPlugin) keeps. The panel and the
 //! window sit in one column at the corner of the canvas: left of the
 //! inspector and of the side panel while they are open, the settings window
-//! on top. The panel is the thumbnail and its padding: the texture of the
-//! net the canvas shows, outer or inner, each cell a square of a whole
-//! number of pixels, scaled by whole pixels and sampled nearest so that the
-//! cells stay crisp. The panel's [`fit`](ThumbnailPanel::fit) gives the cell
-//! size: by default the largest that fits the grid into a box of 160 by 100
-//! pixels, up to 16 ([`CellSize`]), so a small net is drawn large and a
-//! large one small. A net too large for the box at a pixel a cell is drawn
-//! whole at a pixel a cell, and the panel grows past the box. The panel is
-//! at least [`MIN_WIDTH`] by [`MIN_HEIGHT`], a floor to point at, the
-//! thumbnail centred in it when that is more. `M` hides and shows the panel;
-//! it is shown at first. While the [`History`] is on, the panel carries a
-//! 1 pixel outline in the theme's active colour, drawn outside it, which
-//! moves nothing.
+//! on top. The panel is a row of pictures and its padding, left to right:
+//! the net the canvas shows, outer or inner, then the net of each pane, the
+//! side panel and each inner window, in the order their views were opened
+//! ([`Activities::views`]). Each picture is a texture a pixel per cell,
+//! scaled by whole pixels and sampled nearest so that the cells stay crisp,
+//! and every picture has the same cell size, so a small net is a small
+//! picture and a large net a large one. The panel's
+//! [`fit`](ThumbnailPanel::fit) gives that size: by default the largest
+//! that fits every picture's grid into a box of 160 by 100 pixels, up to 16
+//! ([`CellSize`]). A net too large for the box at a pixel a cell is drawn
+//! whole at a pixel a cell, and the panel grows past the box. The pictures
+//! align at the top, [`THUMBNAIL_GAP`] apart, and under each a label in the
+//! bar's text at 9 pixels gives its net's name, cut as a tooltip is,
+//! centred under the picture on one line; a label wider than its picture
+//! widens its column, the picture centred over it. Hovering a picture
+//! shows its net's name in the tooltip, and for a pane's picture `pane 1`,
+//! `pane 2` by its place in the row. The panel is at least [`MIN_WIDTH`] by
+//! [`MIN_HEIGHT`], a floor to point at, the row centred in it when that is
+//! more. With [`ThumbnailPanel::thumbnails_for_panes`] off the panel shows
+//! the canvas's picture alone, with no label and no tooltip. `M` hides and
+//! shows the panel; it is shown at first. While the [`History`] is on, the
+//! canvas's picture carries a 1 pixel outline in the theme's active colour,
+//! drawn outside it, which moves nothing: the history is the canvas's, and
+//! the panes' pictures stay live.
+//!
+//! The row is kept equal to [`Activities`] every frame: a picture spawned
+//! for a pane's view newly there, despawned for one gone, and every picture
+//! sized and painted again, a pane's from its live model and grid by the
+//! painter that paints the canvas's texture.
 //!
 //! Everything that acts on the thumbnail is in one control panel, which
-//! appears above the panel while the pointer is over the panel, the
-//! thumbnail or the controls, as Bevy UI's `Interaction` on each says, and
+//! appears above the panel while the pointer is over the panel, any of its
+//! pictures or the controls, as Bevy UI's `Interaction` on each says, and
 //! while the slider is dragged with the pointer anywhere. Positioned on its
 //! own, out of the layout, it takes no room, shown or hidden, and covers no
 //! cell. Its root spans the panel's width with its bottom on the panel's top
@@ -55,11 +71,12 @@
 //! controls, less a margin each side, and its rows scroll under the wheel
 //! when they do not fit.
 //!
-//! A click on a cell pans the canvas's camera to its node, which the
-//! drawing shows at the centre of the canvas, and stops the camera framing
-//! the net by itself, as a pan with the mouse does. A node the drawing
-//! does not show, under a [`ViewFilter`](crate::ViewFilter), is not
-//! panned to.
+//! A click on a cell of the canvas's picture pans the canvas's camera to
+//! its node, which the drawing shows at the centre of the canvas, and stops
+//! the camera framing the net by itself, as a pan with the mouse does. A
+//! node the drawing does not show, under a
+//! [`ViewFilter`](crate::ViewFilter), is not panned to. A click on a pane's
+//! picture does nothing.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
@@ -69,27 +86,35 @@ use bevy::window::PrimaryWindow;
 
 use crate::activity_window::{self, ActivityWindowRoot};
 use crate::camera::{FitMargin, INSPECTOR_WIDTH, ViewCamera, canvas_margin, fit_room};
-use crate::controls::{BAR_HEIGHT, ControlButton};
+use crate::controls::{BAR_HEIGHT, ControlButton, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
+use crate::inner_nets::{InnerNets, Inners};
 use crate::inner_views::SidePanel;
 use crate::mirror::LayoutRes;
 use crate::pane_render::SIDE_PANEL_WIDTH;
+use crate::remote::{InnerViewId, RemoteNet};
 use crate::render::ViewCameraFilter;
 use crate::selection::Inspector;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{
-    Activities, History, HistoryMode, RecordSettings, ThumbnailImage, ThumbnailSystems,
+    Activities, History, HistoryMode, NetActivity, RecordSettings, ThumbnailImage,
+    ThumbnailSystems, blank_picture, paint_picture,
 };
 
 /// How far the panel stands off the canvas's edges, in logical pixels, and
 /// the settings window off the bar and the controls.
 const MARGIN: f32 = 8.0;
-/// How far the panel's edges stand off the thumbnail, and the controls'
-/// box's edges off its rows.
+/// How far the panel's edges stand off the row of pictures, and the
+/// controls' box's edges off its rows.
 pub(crate) const PADDING: f32 = 6.0;
+/// The gap between two pictures of the row, or between their columns when
+/// a label is wider than its picture.
+pub(crate) const THUMBNAIL_GAP: f32 = 6.0;
+/// The gap between a picture and its label.
+pub(crate) const LABEL_GAP: f32 = 2.0;
 /// The panel's least width, padding included: room to point at, so that
-/// the controls appear. A thumbnail narrower than the room left is centred.
+/// the controls appear. A row narrower than the room left is centred.
 pub(crate) const MIN_WIDTH: f32 = 40.0;
 /// The panel's least height, padding included, as [`MIN_WIDTH`].
 pub(crate) const MIN_HEIGHT: f32 = 40.0;
@@ -106,11 +131,19 @@ pub(crate) const BUTTON_WIDTH: f32 = 20.0;
 pub(crate) const BUTTON_HEIGHT: f32 = 18.0;
 /// The gap between the controls' buttons.
 pub(crate) const BUTTON_GAP: f32 = 4.0;
-/// How high the line under the buttons is: its text at [`LINE_FONT_SIZE`]
-/// is a line of 10.8.
+/// How high the line under the buttons is, and a picture's label: their
+/// text at [`LINE_FONT_SIZE`] is a line of 10.8.
 pub(crate) const LINE_HEIGHT: f32 = 11.0;
-/// The size of the line's text.
+/// The size of the line's text and of the labels'.
 const LINE_FONT_SIZE: f32 = 9.0;
+/// How wide a character of a label is: the bundled font is monospace, each
+/// character three fifths of the font's size across. A label is as wide as
+/// its characters at this width, rounded up to a whole pixel, so that the
+/// row's size is known before the layout measures the text.
+const LABEL_CHAR_WIDTH: f32 = 0.6 * LINE_FONT_SIZE;
+/// The name a picture's label gives a net that has none of its own: a net
+/// in process, or a token that is itself a net, as a saved record names it.
+const UNNAMED: &str = "net";
 /// How many pixels each glyph is each way, in its texture and on screen.
 const GLYPH_PX: u32 = 14;
 /// The controls' buttons, left to right, and the name of each.
@@ -136,15 +169,22 @@ pub(crate) const CONTROLS_HEIGHT: f32 =
 /// the controls.
 pub(crate) const STACK_GAP: f32 = CONTROLS_HEIGHT + CONTROLS_GAP + 5.0;
 
-/// Whether the thumbnail panel is shown, and how big a cell is drawn.
-/// Shown at first; `M` hides and shows it.
+/// Whether the thumbnail panel is shown, how big a cell is drawn, and
+/// whether the panes have pictures beside the canvas's. Shown at first;
+/// `M` hides and shows it.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbnailPanel {
     /// Whether the panel is shown.
     pub open: bool,
-    /// How many logical pixels a cell is each way: fitted to a box of 160
-    /// by 100 by default ([`CellSize::default`]), or fixed.
+    /// How many logical pixels a cell is each way, the same for every
+    /// picture of the row: fitted so that every picture's grid fits a box
+    /// of 160 by 100 by default ([`CellSize::default`]), or fixed.
     pub fit: CellSize,
+    /// Whether the panel shows a picture for each pane, the side panel and
+    /// each inner window, beside the canvas's, each picture labelled with
+    /// its net's name: on by default, the settings window's *Thumbnails
+    /// for panes*. Off, the panel shows the canvas's picture alone.
+    pub thumbnails_for_panes: bool,
 }
 
 impl Default for ThumbnailPanel {
@@ -152,6 +192,7 @@ impl Default for ThumbnailPanel {
         Self {
             open: true,
             fit: CellSize::default(),
+            thumbnails_for_panes: true,
         }
     }
 }
@@ -218,10 +259,39 @@ pub(crate) struct ThumbnailStack;
 #[derive(Component, Debug)]
 pub(crate) struct ThumbnailPanelRoot;
 
-/// The thumbnail itself: the texture, in a node a whole number of pixels
-/// per cell.
+/// The row of pictures in the panel, the canvas's first.
 #[derive(Component, Debug)]
-pub(crate) struct ThumbnailPicture;
+pub(crate) struct ThumbnailRow;
+
+/// Which net a picture of the row shows: the canvas's, or a pane's by the
+/// inner view it draws, as [`Activities::views`] keys it. Ordered as the
+/// row is: the canvas first, then the panes by their views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PictureOf {
+    /// The net the canvas shows, outer or inner.
+    Canvas,
+    /// The net of an inner view in a pane, the side panel or a window.
+    Pane(InnerViewId),
+}
+
+/// A column of the row: a picture, and its label under it.
+#[derive(Component, Debug, Clone, Copy)]
+pub(crate) struct PictureSlot(pub(crate) PictureOf);
+
+/// A picture of the row: its net's texture, in a node a whole number of
+/// pixels per cell.
+#[derive(Component, Debug)]
+pub(crate) struct ThumbnailPicture {
+    /// The net it shows.
+    pub(crate) of: PictureOf,
+    /// What the tooltip says over it, while the panes have pictures: its
+    /// net's name, and for a pane's, which pane.
+    pub(crate) tip: Option<String>,
+}
+
+/// The label under a picture: its net's name.
+#[derive(Component, Debug)]
+pub(crate) struct PictureLabel;
 
 /// The controls' root, out of the layout: as wide as the panel, its bottom
 /// on the panel's top edge, transparent, with the box centred in it.
@@ -345,7 +415,7 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(
             Update,
             (
-                (place_stack, show_picture, click_thumbnail, show_controls).after(ThumbnailSystems),
+                (place_stack, show_row, click_thumbnail, show_controls).after(ThumbnailSystems),
                 drag_history.before(ThumbnailSystems),
                 show_controls_root,
                 paint_glyphs.run_if(resource_changed::<Theme>),
@@ -355,9 +425,10 @@ pub(crate) fn build(app: &mut App) {
 }
 
 /// Spawns the stack at the canvas's bottom-right corner: the settings
-/// window, hidden, then the panel, its controls hidden. The glyphs'
-/// textures are made here when the app has an `Assets<Image>`; without one
-/// the glyphs' nodes stay empty.
+/// window, hidden, then the panel, with its row holding the canvas's
+/// picture and its controls hidden. The glyphs' textures are made here
+/// when the app has an `Assets<Image>`; without one the glyphs' nodes stay
+/// empty.
 fn spawn_stack(
     mut commands: Commands,
     theme: Res<Theme>,
@@ -390,7 +461,7 @@ fn spawn_stack(
             Name::new("petritype thumbnail stack"),
         ))
         .with_children(|stack| {
-            activity_window::spawn_window(stack, &palette, &settings, &record);
+            activity_window::spawn_window(stack, &palette, &settings, &record, &panel);
             stack
                 .spawn((
                     ThumbnailPanelRoot,
@@ -417,22 +488,103 @@ fn spawn_stack(
                     Name::new("petritype thumbnail panel"),
                 ))
                 .with_children(|panel| {
-                    panel.spawn((
-                        ThumbnailPicture,
-                        ImageNode::default(),
-                        Node {
-                            width: Val::Px(0.0),
-                            height: Val::Px(0.0),
-                            ..default()
-                        },
-                        Interaction::None,
-                        RelativeCursorPosition::default(),
-                        FocusPolicy::Block,
-                        Name::new("petritype thumbnail"),
-                    ));
+                    panel.spawn(row_bundle()).with_children(|row| {
+                        row.spawn(slot_bundle(PictureOf::Canvas))
+                            .with_children(|slot| {
+                                slot.spawn(picture_bundle(
+                                    PictureOf::Canvas,
+                                    ImageNode::default(),
+                                    Vec2::ZERO,
+                                    None,
+                                ));
+                                slot.spawn(label_bundle(&palette, None));
+                            });
+                    });
                     spawn_controls(panel, &palette, glyphs.as_ref());
                 });
         });
+}
+
+/// The row's node: the pictures side by side, aligned at the top,
+/// [`THUMBNAIL_GAP`] apart.
+fn row_bundle() -> impl Bundle {
+    (
+        ThumbnailRow,
+        Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::FlexStart,
+            column_gap: Val::Px(THUMBNAIL_GAP),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        Name::new("petritype thumbnail row"),
+    )
+}
+
+/// A column of the row, for the picture of `of` and its label: as wide as
+/// the wider of the two, each centred in it.
+fn slot_bundle(of: PictureOf) -> impl Bundle {
+    (
+        PictureSlot(of),
+        Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(LABEL_GAP),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        Name::new("petritype thumbnail slot"),
+    )
+}
+
+/// The picture of `of`, showing `image`, `size` on screen, with the
+/// tooltip `tip`. The canvas's is `petritype thumbnail`, a pane's
+/// `petritype pane thumbnail`.
+fn picture_bundle(of: PictureOf, image: ImageNode, size: Vec2, tip: Option<String>) -> impl Bundle {
+    let name = match of {
+        PictureOf::Canvas => "petritype thumbnail",
+        PictureOf::Pane(_) => "petritype pane thumbnail",
+    };
+    (
+        ThumbnailPicture { of, tip },
+        image,
+        Node {
+            width: Val::Px(size.x),
+            height: Val::Px(size.y),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        Interaction::None,
+        RelativeCursorPosition::default(),
+        FocusPolicy::Block,
+        Name::new(name),
+    )
+}
+
+/// A picture's label saying `label`, or not displayed without one: one
+/// line at [`LINE_FONT_SIZE`] in the bar's text colour, centred, as wide
+/// as [`label_width`] gives.
+fn label_bundle(palette: &crate::theme::Palette, label: Option<&str>) -> impl Bundle {
+    let (display, width) = match label {
+        Some(label) => (Display::Flex, Val::Px(label_width(label))),
+        None => (Display::None, Val::Auto),
+    };
+    (
+        PictureLabel,
+        Text::new(label.unwrap_or_default()),
+        TextFont::from_font_size(LINE_FONT_SIZE),
+        TextLayout::new(Justify::Center, LineBreak::NoWrap),
+        TextColor(palette.text),
+        Paint::Text,
+        Node {
+            display,
+            width,
+            height: Val::Px(LINE_HEIGHT),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        Name::new("petritype thumbnail label"),
+    )
 }
 
 /// Spawns the controls, not displayed, above the panel being built: the
@@ -650,15 +802,16 @@ fn drag_history(
 }
 
 /// Shows what the history is at on the panel and in its controls: the
-/// panel's outline while it is on, the slider's thumb at the position (at
-/// the newest while it is off), the line's text, play's glyph and the
-/// mode's, and the rail and the thumb in the theme's colours.
+/// canvas's picture outlined while it is on, and no other, the slider's
+/// thumb at the position (at the newest while it is off), the line's text,
+/// play's glyph and the mode's, and the rail and the thumb in the theme's
+/// colours.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn show_controls(
     mut commands: Commands,
     history: Option<Res<History>>,
     theme: Res<Theme>,
-    mut panels: Query<(Entity, Option<&mut Outline>), With<ThumbnailPanelRoot>>,
+    mut pictures: Query<(Entity, &ThumbnailPicture, Option<&mut Outline>)>,
     mut thumbs: Query<(&mut Node, &mut BackgroundColor), With<HistoryThumb>>,
     mut rails: Query<&mut BackgroundColor, (With<HistoryRail>, Without<HistoryThumb>)>,
     mut lines: Query<&mut Text, With<HistoryTime>>,
@@ -668,22 +821,23 @@ fn show_controls(
     let history = history.as_deref();
     let on = history.is_some_and(History::is_on);
     let palette = theme.palette();
-    for (panel, outline) in &mut panels {
-        match (on, outline) {
+    for (picture, shown, outline) in &mut pictures {
+        let outlined = on && shown.of == PictureOf::Canvas;
+        match (outlined, outline) {
             (true, Some(mut outline)) => {
                 if outline.color != palette.button_active {
                     outline.color = palette.button_active;
                 }
             }
             (true, None) => {
-                commands.entity(panel).insert(Outline::new(
+                commands.entity(picture).insert(Outline::new(
                     Val::Px(1.0),
                     Val::ZERO,
                     palette.button_active,
                 ));
             }
             (false, Some(_)) => {
-                commands.entity(panel).remove::<Outline>();
+                commands.entity(picture).remove::<Outline>();
             }
             (false, None) => {}
         }
@@ -730,24 +884,135 @@ fn show_controls(
     }
 }
 
-/// The thumbnail's size on screen, in logical pixels: the canvas's grid at
-/// the whole number of pixels a cell `fit` gives it.
-fn picture_size(fit: CellSize, activities: Option<&Activities>) -> Vec2 {
-    let (columns, rows) = activities
-        .and_then(Activities::canvas)
-        .map_or((0, 0), |shown| {
-            (shown.grid().columns(), shown.grid().rows())
-        });
-    let cell = fit.cell_px(columns, rows) as f32;
-    Vec2::new(columns as f32 * cell, rows as f32 * cell)
+/// One picture of the row as the frame draws it.
+#[derive(Debug)]
+struct Planned<'a> {
+    /// The net it shows.
+    of: PictureOf,
+    /// That net's activity, the live model and its grid.
+    net: &'a NetActivity,
+    /// Its size on screen, in logical pixels: the grid at the row's cell
+    /// size.
+    size: Vec2,
+    /// The label under it, while the panes have pictures: the net's name,
+    /// cut as a tooltip is.
+    label: Option<String>,
+    /// The tooltip over it, while the panes have pictures: the label, and
+    /// for a pane's picture `pane 1`, `pane 2` by its place on a line of its
+    /// own.
+    tip: Option<String>,
 }
 
-/// The panel's size round a thumbnail of `picture`: the thumbnail and its
-/// padding, at least [`MIN_WIDTH`] by [`MIN_HEIGHT`].
-fn panel_size(picture: Vec2) -> Vec2 {
+/// The row the frame draws, left to right: the canvas's picture, then,
+/// while [`ThumbnailPanel::thumbnails_for_panes`] is on, each pane's in
+/// the order [`Activities::views`] gives, every one at one cell size, the
+/// largest the panel's [`fit`](ThumbnailPanel::fit) gives every grid, and
+/// named by `name`. Empty while the canvas has no activity yet.
+fn plan_row<'a>(
+    panel: &ThumbnailPanel,
+    activities: Option<&'a Activities>,
+    name: impl Fn(PictureOf) -> String,
+) -> Vec<Planned<'a>> {
+    let Some(activities) = activities else {
+        return Vec::new();
+    };
+    let Some(canvas) = activities.canvas() else {
+        return Vec::new();
+    };
+    let panes = activities
+        .views()
+        .filter(|_| panel.thumbnails_for_panes)
+        .map(|(id, shown)| (PictureOf::Pane(id), shown));
+    let nets: Vec<(PictureOf, &NetActivity)> = std::iter::once((PictureOf::Canvas, canvas))
+        .chain(panes)
+        .collect();
+    let cell = nets
+        .iter()
+        .map(|(_, shown)| {
+            panel
+                .fit
+                .cell_px(shown.grid().columns(), shown.grid().rows())
+        })
+        .min()
+        .unwrap_or(1) as f32;
+    nets.into_iter()
+        .enumerate()
+        .map(|(k, (of, net))| {
+            let size = Vec2::new(
+                net.grid().columns() as f32 * cell,
+                net.grid().rows() as f32 * cell,
+            );
+            let label = panel
+                .thumbnails_for_panes
+                .then(|| truncate(&name(of), TOOLTIP_CHARS));
+            let tip = label.as_ref().map(|label| match of {
+                PictureOf::Canvas => label.clone(),
+                PictureOf::Pane(_) => format!("{label}\npane {k}"),
+            });
+            Planned {
+                of,
+                net,
+                size,
+                label,
+                tip,
+            }
+        })
+        .collect()
+}
+
+/// How wide a label is: its characters at [`LABEL_CHAR_WIDTH`], rounded
+/// up to a whole pixel.
+fn label_width(label: &str) -> f32 {
+    (label.chars().count() as f32 * LABEL_CHAR_WIDTH).ceil()
+}
+
+/// A column's size: as wide as its picture or its label, whichever is
+/// wider, and as high as the picture, the gap and the label.
+fn slot_size(picture: Vec2, label: Option<&str>) -> Vec2 {
+    match label {
+        Some(label) => Vec2::new(
+            picture.x.max(label_width(label)),
+            picture.y + LABEL_GAP + LINE_HEIGHT,
+        ),
+        None => picture,
+    }
+}
+
+/// The row's size: its columns side by side, [`THUMBNAIL_GAP`] apart, as
+/// high as the highest.
+fn row_size(row: &[Planned]) -> Vec2 {
+    let gaps = row.len().saturating_sub(1) as f32 * THUMBNAIL_GAP;
+    row.iter()
+        .map(|planned| slot_size(planned.size, planned.label.as_deref()))
+        .fold(Vec2::new(gaps, 0.0), |size, slot| {
+            Vec2::new(size.x + slot.x, size.y.max(slot.y))
+        })
+}
+
+/// What a picture's label names its net by: the canvas's net's name, the
+/// inner net's within its token while the canvas shows one, or a pane's
+/// inner net's within its token, as `inner` says; [`UNNAMED`] for a net
+/// with no name of its own.
+fn name_of(inner: Option<Inners>, of: PictureOf) -> String {
+    let name = match (of, inner) {
+        (_, None) => None,
+        (PictureOf::Pane(id), Some(inner)) => inner.name(id),
+        (PictureOf::Canvas, Some(inner)) => match inner.canvas_view() {
+            Some(id) => inner.name(id),
+            None => inner.remote().and_then(RemoteNet::outer_net_name),
+        },
+    };
+    name.filter(|name| !name.is_empty())
+        .unwrap_or(UNNAMED)
+        .to_string()
+}
+
+/// The panel's size round a row of `row`: the row and its padding, at
+/// least [`MIN_WIDTH`] by [`MIN_HEIGHT`].
+fn panel_size(row: Vec2) -> Vec2 {
     Vec2::new(
-        MIN_WIDTH.max(picture.x + 2.0 * PADDING),
-        MIN_HEIGHT.max(picture.y + 2.0 * PADDING),
+        MIN_WIDTH.max(row.x + 2.0 * PADDING),
+        MIN_HEIGHT.max(row.y + 2.0 * PADDING),
     )
 }
 
@@ -776,15 +1041,16 @@ pub(crate) fn settings_cap(window_height: f32, panel_height: Option<f32>) -> f32
 
 /// Keeps the stack at the canvas's bottom-right corner, left of the
 /// inspector and the side panel while they are open; the panel shown while
-/// it is open and there is a net to show; the controls' box on the canvas;
-/// and the settings window's height capped to the room the primary window
-/// leaves it.
+/// it is open and there is a net to show; the controls' box on the canvas,
+/// over the panel round the row [`plan_row`] gives; and the settings
+/// window's height capped to the room the primary window leaves it.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn place_stack(
     panel: Res<ThumbnailPanel>,
     inspector: Res<Inspector>,
     side: Res<SidePanel>,
     activities: Option<Res<Activities>>,
+    inner: InnerNets,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut stacks: Query<&mut Node, With<ThumbnailStack>>,
     mut roots: Query<&mut Node, (With<ThumbnailPanelRoot>, Without<ThumbnailStack>)>,
@@ -824,7 +1090,8 @@ fn place_stack(
             node.display = display;
         }
     }
-    let size = panel_size(picture_size(panel.fit, activities));
+    let row = plan_row(&panel, activities, |of| name_of(inner.get(), of));
+    let size = panel_size(row_size(&row));
     let left = Val::Px(-controls_shift(size.x));
     for mut node in &mut boxes {
         if node.left != left {
@@ -1035,29 +1302,169 @@ fn paint_glyphs(
     }
 }
 
-/// Sizes the thumbnail to its grid, a whole number of pixels a cell by the
-/// panel's [`fit`](ThumbnailPanel::fit), and points it at the texture.
-fn show_picture(
+/// Keeps the row equal to [`Activities`], by [`plan_row`]: a column
+/// spawned for a pane's net newly there, its picture painted at once,
+/// despawned for one gone, and the columns in the row's order; every
+/// picture sized to its grid at the row's cell size, the canvas's showing
+/// the texture [`ThumbnailPlugin`](crate::ThumbnailPlugin) paints and a
+/// pane's painted again from its live model by [`paint_picture`]; every
+/// label and tooltip naming its net while the panes have pictures, and the
+/// labels hidden while they have none. The canvas's column is never
+/// despawned. Without an `Assets<Image>` a pane's picture has no texture.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn show_row(
+    mut commands: Commands,
     panel: Res<ThumbnailPanel>,
     activities: Option<Res<Activities>>,
-    image: Option<Res<ThumbnailImage>>,
-    mut pictures: Query<(&mut Node, &mut ImageNode), With<ThumbnailPicture>>,
+    canvas_image: Option<Res<ThumbnailImage>>,
+    inner: InnerNets,
+    theme: Res<Theme>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    rows: Query<(Entity, Option<&Children>), With<ThumbnailRow>>,
+    slots: Query<(&PictureSlot, &Children)>,
+    mut pictures: Query<(&mut ThumbnailPicture, &mut Node, &mut ImageNode)>,
+    mut labels: Query<(&mut Node, &mut Text), (With<PictureLabel>, Without<ThumbnailPicture>)>,
 ) {
-    let size = picture_size(panel.fit, activities.as_deref());
+    let Ok((row, children)) = rows.single() else {
+        return;
+    };
+    let plan = plan_row(&panel, activities.as_deref(), |of| name_of(inner.get(), of));
+    let theme = *theme;
+    let palette = theme.palette();
+    // The columns there are, in the row's order.
+    let there: Vec<(Entity, PictureOf)> = children
+        .into_iter()
+        .flatten()
+        .filter_map(|&child| slots.get(child).ok().map(|(slot, _)| (child, slot.0)))
+        .collect();
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for &(slot, of) in &there {
+        let planned = plan.iter().any(|planned| planned.of == of);
+        if planned || of == PictureOf::Canvas {
+            kept.push(slot);
+        } else {
+            commands.entity(slot).despawn();
+            changed = true;
+        }
+    }
+    let mut order = Vec::new();
+    if !plan.iter().any(|planned| planned.of == PictureOf::Canvas)
+        && let Some(&(slot, _)) = there.iter().find(|(_, of)| *of == PictureOf::Canvas)
+    {
+        order.push(slot);
+    }
+    for planned in &plan {
+        if let Some(&(slot, _)) = there.iter().find(|(_, of)| *of == planned.of) {
+            order.push(slot);
+            continue;
+        }
+        // A pane's net newly there: its column, its picture painted now.
+        let image = images
+            .as_deref_mut()
+            .map_or_else(ImageNode::default, |images| {
+                let mut fresh = blank_picture(theme);
+                paint_picture(
+                    planned.net.activity(),
+                    planned.net.grid(),
+                    theme,
+                    &mut fresh,
+                );
+                ImageNode::new(images.add(fresh))
+            });
+        let slot = commands
+            .spawn((slot_bundle(planned.of), ChildOf(row)))
+            .with_children(|slot| {
+                slot.spawn(picture_bundle(
+                    planned.of,
+                    image,
+                    planned.size,
+                    planned.tip.clone(),
+                ));
+                slot.spawn(label_bundle(&palette, planned.label.as_deref()));
+            })
+            .id();
+        order.push(slot);
+        changed = true;
+    }
+    if changed || kept != order {
+        commands.entity(row).replace_children(&order);
+    }
+    let canvas = canvas_image.as_deref().and_then(ThumbnailImage::handle);
+    for planned in &plan {
+        let Some((_, column)) = there
+            .iter()
+            .find(|(_, of)| *of == planned.of)
+            .and_then(|&(slot, _)| slots.get(slot).ok())
+        else {
+            continue;
+        };
+        for &child in column {
+            if let Ok((mut picture, mut node, mut image)) = pictures.get_mut(child) {
+                if picture.tip != planned.tip {
+                    picture.tip.clone_from(&planned.tip);
+                }
+                size_node(&mut node, planned.size);
+                match planned.of {
+                    PictureOf::Canvas => {
+                        if let Some(handle) = canvas
+                            && image.image != *handle
+                        {
+                            image.image = handle.clone();
+                        }
+                    }
+                    PictureOf::Pane(_) => {
+                        if let Some(images) = images.as_deref_mut() {
+                            paint_pane(planned.net, theme, &mut image, images);
+                        }
+                    }
+                }
+            } else if let Ok((mut node, mut text)) = labels.get_mut(child) {
+                show_label(planned.label.as_deref(), &mut node, &mut text);
+            }
+        }
+    }
+}
+
+/// Sizes a picture's node to `size`, touching it only when that changes.
+fn size_node(node: &mut Node, size: Vec2) {
     let (width, height) = (Val::Px(size.x), Val::Px(size.y));
-    let handle = image.as_deref().and_then(ThumbnailImage::handle);
-    for (mut node, mut picture) in &mut pictures {
-        if node.width != width {
-            node.width = width;
-        }
-        if node.height != height {
-            node.height = height;
-        }
-        if let Some(handle) = handle
-            && picture.image != *handle
-        {
-            picture.image = handle.clone();
-        }
+    if node.width != width {
+        node.width = width;
+    }
+    if node.height != height {
+        node.height = height;
+    }
+}
+
+/// Paints a pane's picture again from `net`'s live model and grid, giving
+/// it a texture first if it has none of its own: a picture spawned before
+/// the app had images has the default handle.
+fn paint_pane(net: &NetActivity, theme: Theme, image: &mut ImageNode, images: &mut Assets<Image>) {
+    if image.image == Handle::default() || !images.contains(&image.image) {
+        image.image = images.add(blank_picture(theme));
+    }
+    if let Some(mut texture) = images.get_mut(&image.image) {
+        paint_picture(net.activity(), net.grid(), theme, &mut texture);
+    }
+}
+
+/// Shows `label` under its picture, as wide as [`label_width`] gives, or
+/// hides it without one.
+fn show_label(label: Option<&str>, node: &mut Node, text: &mut Text) {
+    let (display, width) = match label {
+        Some(label) => (Display::Flex, Val::Px(label_width(label))),
+        None => (Display::None, Val::Auto),
+    };
+    if node.display != display {
+        node.display = display;
+    }
+    if node.width != width {
+        node.width = width;
+    }
+    let wanted = label.unwrap_or_default();
+    if text.0 != wanted {
+        text.0 = wanted.to_string();
     }
 }
 
@@ -1074,14 +1481,15 @@ pub(crate) fn cell_at(at: Vec2, columns: usize, rows: usize) -> Option<(usize, u
     (column < columns && row < rows).then_some((column, row))
 }
 
-/// A press on a cell pans the canvas's camera to its node: the node at the
-/// centre of the room the drawing has, and the camera no longer framing the
-/// net by itself.
+/// A press on a cell of the canvas's picture pans the canvas's camera to
+/// its node: the node at the centre of the room the drawing has, and the
+/// camera no longer framing the net by itself. A press on a pane's picture
+/// does nothing.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn click_thumbnail(
     pictures: Query<
-        (&Interaction, &RelativeCursorPosition),
-        (Changed<Interaction>, With<ThumbnailPicture>),
+        (&Interaction, &RelativeCursorPosition, &ThumbnailPicture),
+        Changed<Interaction>,
     >,
     activities: Option<Res<Activities>>,
     layout: Res<LayoutRes>,
@@ -1098,8 +1506,8 @@ fn click_thumbnail(
     let Some(shown) = activities.as_deref().and_then(Activities::canvas) else {
         return;
     };
-    for (interaction, cursor) in &pictures {
-        if *interaction != Interaction::Pressed {
+    for (interaction, cursor, picture) in &pictures {
+        if *interaction != Interaction::Pressed || picture.of != PictureOf::Canvas {
             continue;
         }
         let grid = shown.grid();

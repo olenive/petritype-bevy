@@ -154,6 +154,17 @@ impl<'a> Inners<'a> {
         }
     }
 
+    /// A view's net's name within its token, `cabin`: `""` for a token
+    /// that is itself a net; `None` for a view closed.
+    pub(crate) fn name(self, id: InnerViewId) -> Option<&'a str> {
+        match self {
+            Inners::Remote(remote) => remote
+                .inner_address(id)
+                .map(|address| address.name.as_str()),
+            Inners::Local { views, .. } => views.name(id),
+        }
+    }
+
     /// Where a view is: `transit > Depot/#17/cabin > Door/#3/luggage`.
     pub(crate) fn breadcrumb(self, id: InnerViewId) -> Option<String> {
         match self {

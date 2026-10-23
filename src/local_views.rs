@@ -249,6 +249,12 @@ impl LocalViews {
         self.views.get(&id).and_then(|view| view.touch.as_ref())
     }
 
+    /// A view's net's name within its token: `""` for a token that is
+    /// itself a net.
+    pub(crate) fn name(&self, id: InnerViewId) -> Option<&str> {
+        self.views.get(&id).map(|view| view.name.as_str())
+    }
+
     /// Where a view is, for a status line or a window's title: each level,
     /// its place, token and net's name, `Depot/#17/cabin > Door/#3/luggage`;
     /// a net in process has no name of its own to begin with.
