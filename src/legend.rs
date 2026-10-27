@@ -1294,6 +1294,7 @@ mod tests {
     use serde_json::{Value as Json, json};
 
     use super::*;
+    use crate::LayoutNode;
     use crate::camera::{UiPointer, ViewCamera};
     use crate::controls::StatusText;
     use crate::filter_bar::FILTER_BAR_WIDTH;
@@ -3736,11 +3737,11 @@ mod tests {
     }
 
     /// The transit net live on the canvas, its bus holding a cabin and a
-    /// hold, each in an inner window: the canvas and two panes. Laid out,
-    /// with images, and a primary window of 1280 by 720 with the pointer in
-    /// it, over UI, so that the canvas's tooltip says nothing.
-    fn row_app() -> (App, ScriptedHandle) {
-        use crate::remote::testing::{cabin, city_with_hold};
+    /// hold, and no pane yet. Laid out, with images, and a primary window
+    /// of 1280 by 720 with the pointer in it, over UI, so that the canvas's
+    /// tooltip says nothing.
+    fn transit_app() -> (App, ScriptedHandle) {
+        use crate::remote::testing::city_with_hold;
         let (remote, handle) = live_on(city_with_hold(3, 2));
         handle.take_sent();
         let mut app = legend_app(
@@ -3755,6 +3756,14 @@ mod tests {
         window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
         app.world_mut().spawn((window, bevy::window::PrimaryWindow));
         app.world_mut().resource_mut::<UiPointer>().over_ui = true;
+        (app, handle)
+    }
+
+    /// [`transit_app`] with the cabin and the hold each in an inner window:
+    /// the canvas and two panes.
+    fn row_app() -> (App, ScriptedHandle) {
+        use crate::remote::testing::cabin;
+        let (mut app, handle) = transit_app();
         open_window(&mut app, &handle, 0, cabin(2));
         open_window(&mut app, &handle, 1, hold());
         app.update();
@@ -4116,8 +4125,6 @@ mod tests {
     #[test]
     fn hovering_any_picture_shows_the_controls_and_the_tooltip_names_its_net_and_for_a_pane_which_pane()
      {
-        use bevy::ui::RelativeCursorPosition;
-
         use crate::controls::{Tooltip, TooltipText};
         use crate::thumbnail_panel::ControlsRoot;
         let (mut app, _handle) = row_app();
@@ -4152,20 +4159,394 @@ mod tests {
             assert!(!displayed(app.world(), controls), "{of:?}: gone with it");
             assert_eq!(tip(&mut app), None, "{of:?}: and the tooltip");
         }
-        // A press on a pane's picture leaves the camera alone.
-        let pane = row[1].0;
+    }
+
+    // ----- a press on a pane's picture --------------------------------------
+
+    /// The first place of the cabin and of the hold, `Door`.
+    const DOOR: LayoutNode = LayoutNode::Place(PlaceId::new(0));
+
+    /// [`transit_app`] with the panes' fit running, as `RenderPlugin` runs
+    /// it, and the canvas's camera the UI's, as `RenderPlugin` makes it
+    /// before a pane's camera is spawned.
+    fn pane_app() -> (App, ScriptedHandle) {
+        let (mut app, handle) = transit_app();
+        app.add_systems(Update, crate::pane_render::fit_pane_cameras);
+        let canvas = canvas_camera(&mut app).0;
+        app.world_mut().entity_mut(canvas).insert(IsDefaultUiCamera);
+        (app, handle)
+    }
+
+    /// The canvas's camera and where it stands.
+    fn canvas_camera(app: &mut App) -> (Entity, Vec3) {
         app.world_mut()
-            .entity_mut(pane)
+            .query_filtered::<(Entity, &Transform), (With<Camera2d>, Without<crate::PaneCamera>)>()
+            .single(app.world())
+            .map(|(entity, transform)| (entity, transform.translation))
+            .expect("the canvas's camera")
+    }
+
+    /// The bus's cabin with `Ramp` beside `Door`, both into `Sit`: two
+    /// places in the first rank, so that its grid has an empty cell.
+    fn cabin_with_ramp() -> Json {
+        let mut cabin = crate::remote::testing::cabin(2);
+        cabin["topology"]["places"]
+            .as_array_mut()
+            .expect("the places")
+            .push(json!({"name": "Ramp"}));
+        cabin["topology"]["edges"]
+            .as_array_mut()
+            .expect("the edges")
+            .push(json!({"place": "Ramp", "transition": "Sit", "direction": "in", "kind": "take"}));
+        cabin
+    }
+
+    /// Unfolds the side panel on the bus's first net, the cabin, answering
+    /// its read with `state` when it sends one (an inner window on the
+    /// cabin already holds its view), and gives it a camera as
+    /// `RenderPlugin` does: its pane's root, its view and the camera.
+    fn open_panel(
+        app: &mut App,
+        handle: &ScriptedHandle,
+        state: Json,
+    ) -> (Entity, crate::remote::InnerViewId, Entity) {
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: DEPOT,
+            token: BUS,
+        };
+        app.world_mut()
+            .resource_mut::<crate::inner_views::SidePanel>()
+            .open = true;
+        app.update();
+        let read = handle
+            .sent_requests()
+            .into_iter()
+            .rev()
+            .find(|(_, method, params)| {
+                method == "get_state"
+                    && params.get("nested_id").is_some()
+                    && params.get("token_limit").is_none()
+            });
+        if let Some((id, _, _)) = read {
+            handle.take_sent();
+            handle.push(json!({"id": id, "result": state}).to_string());
+        }
+        app.update();
+        app.update();
+        let panel = app.world().resource::<crate::inner_views::SidePanel>();
+        let (root, view) = (
+            panel.pane().expect("the panel's pane"),
+            panel.view().expect("the panel's view"),
+        );
+        let camera = pane_camera(app, root, None);
+        app.update();
+        (root, view, camera)
+    }
+
+    /// Opens an inner window on the bus's net numbered `net`, answered with
+    /// `state`, and gives it a `Window` of 720 by 540 and a camera rendering
+    /// into it, as `RenderPlugin` does: its pane's root, its view and the
+    /// camera.
+    fn open_pane_window(
+        app: &mut App,
+        handle: &ScriptedHandle,
+        net: usize,
+        state: Json,
+    ) -> (Entity, crate::remote::InnerViewId, Entity) {
+        use bevy::window::WindowResolution;
+        open_window(app, handle, net, state);
+        let window = app
+            .world_mut()
+            .spawn(Window {
+                resolution: WindowResolution::new(720, 540),
+                ..default()
+            })
+            .id();
+        let mut windows = app
+            .world_mut()
+            .resource_mut::<crate::inner_views::InnerWindows>();
+        let entry = windows
+            .iter_mut()
+            .find(|entry| entry.window.is_none())
+            .expect("the new window's entry");
+        entry.window = Some(window);
+        let (root, view) = (entry.pane, entry.view);
+        let camera = pane_camera(app, root, Some(window));
+        app.update();
+        (root, view, camera)
+    }
+
+    /// A camera on the pane at `root`, at the pane's origin, as
+    /// `RenderPlugin` spawns it: the side panel's into its viewport of the
+    /// main window, or, given `window`, an inner window's into that window.
+    fn pane_camera(app: &mut App, root: Entity, window: Option<Entity>) -> Entity {
+        use bevy::camera::{RenderTarget, Viewport};
+        use bevy::window::WindowRef;
+        let origin = app
+            .world()
+            .get::<crate::pane::Pane>(root)
+            .expect("a pane")
+            .origin();
+        let camera = match window {
+            Some(window) => (
+                Camera::default(),
+                RenderTarget::Window(WindowRef::Entity(window)),
+            ),
+            None => {
+                let rect = crate::pane_render::panel_viewport(Vec2::new(1280.0, 720.0), false);
+                (
+                    Camera {
+                        viewport: Some(Viewport {
+                            physical_position: rect.min.as_uvec2(),
+                            physical_size: rect.size().as_uvec2(),
+                            ..default()
+                        }),
+                        ..default()
+                    },
+                    RenderTarget::Window(WindowRef::Primary),
+                )
+            }
+        };
+        app.world_mut()
+            .spawn((
+                Camera2d,
+                camera,
+                crate::PaneCamera(root),
+                crate::pane_render::PaneView::default(),
+                Transform::from_translation(origin.extend(0.0)),
+            ))
+            .id()
+    }
+
+    /// Where a camera stands.
+    fn standing(app: &App, camera: Entity) -> Vec2 {
+        app.world()
+            .get::<Transform>(camera)
+            .expect("a camera")
+            .translation
+            .truncate()
+    }
+
+    /// Whether a pane's camera frames its net by itself.
+    fn pane_fits(app: &App, camera: Entity) -> bool {
+        app.world()
+            .get::<crate::pane_render::PaneView>(camera)
+            .expect("a pane's view")
+            .0
+            .auto_fit
+    }
+
+    /// The world point a pane's camera draws at the centre of the room its
+    /// fit frames the drawing in.
+    fn at_room_centre(app: &mut App, camera: Entity) -> Vec2 {
+        use bevy::camera::RenderTarget;
+
+        use crate::camera::screen_to_world;
+        use crate::pane_render::{pane_room, pane_window};
+        let world = app.world_mut();
+        let primary = world
+            .query_filtered::<Entity, With<bevy::window::PrimaryWindow>>()
+            .single(world)
+            .ok();
+        let mut cameras =
+            world.query::<(&Camera, Option<&RenderTarget>, &Transform, &Projection)>();
+        let (lens, target, transform, projection) = cameras.get(world, camera).expect("the camera");
+        let window = pane_window(target, primary)
+            .and_then(|window| world.get::<Window>(window))
+            .expect("its window");
+        let (size, room) = pane_room(lens, window);
+        let Projection::Orthographic(ortho) = projection else {
+            panic!("an orthographic camera");
+        };
+        screen_to_world(
+            room.center(),
+            size,
+            transform.translation.truncate(),
+            ortho.scale,
+        )
+    }
+
+    /// Where in the world the pane at `root` draws `node`.
+    fn drawn_at(app: &App, root: Entity, node: LayoutNode) -> Vec2 {
+        let pane = app.world().get::<crate::pane::Pane>(root).expect("a pane");
+        pane.origin() + pane.layout().position_of(node).expect("laid out").to_bevy()
+    }
+
+    /// The grid of `view`'s picture.
+    fn pane_grid(app: &App, view: crate::remote::InnerViewId) -> petritype_activity::Grid {
+        app.world()
+            .resource::<crate::thumbnail::Activities>()
+            .view(view)
+            .expect("the pane's activity")
+            .grid()
+            .clone()
+    }
+
+    /// The cell `node` has in the grid of `view`'s picture.
+    fn cell_of(app: &App, view: crate::remote::InnerViewId, node: LayoutNode) -> (usize, usize) {
+        let cell = pane_grid(app, view).cell_of(node).cloned().expect("a cell");
+        (cell.column, cell.row)
+    }
+
+    /// Presses the picture of `view` at the centre of its cell at `column`
+    /// and `row`, as Bevy UI reports a press there, and lets go after the
+    /// frame.
+    fn press_cell(app: &mut App, view: crate::remote::InnerViewId, (column, row): (usize, usize)) {
+        use crate::thumbnail_panel::{PictureOf, ThumbnailPicture};
+        let picture = app
+            .world_mut()
+            .query::<(Entity, &ThumbnailPicture)>()
+            .iter(app.world())
+            .find(|(_, picture)| picture.of == PictureOf::Pane(view))
+            .map(|(entity, _)| entity)
+            .expect("the pane's picture");
+        let grid = pane_grid(app, view);
+        let at = Vec2::new(
+            (column as f32 + 0.5) / grid.columns() as f32 - 0.5,
+            (row as f32 + 0.5) / grid.rows() as f32 - 0.5,
+        );
+        app.world_mut()
+            .entity_mut(picture)
             .insert(RelativeCursorPosition {
-                normalized: Some(Vec2::ZERO),
+                normalized: Some(at),
                 cursor_over: true,
             });
-        assert!(app.world().resource::<ViewCamera>().auto_fit);
-        set_interaction(&mut app, pane, Interaction::Pressed);
+        set_interaction(app, picture, Interaction::Pressed);
         app.update();
+        set_interaction(app, picture, Interaction::None);
+        app.update();
+    }
+
+    /// Presses `Door`'s cell in the picture of `view`, drawn by the pane at
+    /// `root` through `camera`, and checks that the camera now draws `Door`
+    /// at the centre of its room, having moved off its fit, and frames the
+    /// net by itself no more, the canvas's camera where it was and still
+    /// framing its net.
+    fn press_door(
+        app: &mut App,
+        (root, view, camera): (Entity, crate::remote::InnerViewId, Entity),
+        what: &str,
+    ) {
+        let canvas = canvas_camera(app);
+        assert!(pane_fits(app, camera), "{what} frames its net");
+        let fitted = standing(app, camera);
+        let door = drawn_at(app, root, DOOR);
+        assert!(
+            at_room_centre(app, camera).distance(door) > 1.0,
+            "{what}: Door is off the centre of the fit"
+        );
+        let cell = cell_of(app, view, DOOR);
+        press_cell(app, view, cell);
+        let centre = at_room_centre(app, camera);
+        assert!(
+            centre.distance(door) < 1e-2,
+            "{what}: Door {door} at the centre of its room, {centre}"
+        );
+        assert_ne!(standing(app, camera), fitted, "{what}: its camera moved");
+        assert!(
+            !pane_fits(app, camera),
+            "{what}: and stopped framing its net"
+        );
+        assert_eq!(
+            canvas_camera(app),
+            canvas,
+            "{what}: the canvas's camera stayed"
+        );
         assert!(
             app.world().resource::<ViewCamera>().auto_fit,
-            "a click on a pane's picture does nothing"
+            "{what}: and still frames the canvas's net"
         );
+    }
+
+    #[test]
+    fn a_press_on_a_cell_of_the_side_panels_picture_centres_its_node_in_the_panels_room_and_stops_its_fit()
+     {
+        let (mut app, handle) = pane_app();
+        let panel = open_panel(&mut app, &handle, crate::remote::testing::cabin(2));
+        press_door(&mut app, panel, "the panel");
+    }
+
+    #[test]
+    fn a_press_on_a_cell_of_an_inner_windows_picture_centres_its_node_in_the_windows_room_and_stops_its_fit()
+     {
+        let (mut app, handle) = pane_app();
+        let window = open_pane_window(&mut app, &handle, 1, hold());
+        press_door(&mut app, window, "the window");
+    }
+
+    #[test]
+    fn the_side_panel_and_a_window_on_one_net_share_its_picture_and_a_press_on_it_pans_both() {
+        let (mut app, handle) = pane_app();
+        let window = open_pane_window(&mut app, &handle, 0, crate::remote::testing::cabin(2));
+        let panel = open_panel(&mut app, &handle, Json::Null);
+        assert_eq!(panel.1, window.1, "one view of the cabin");
+        let door = (
+            drawn_at(&app, panel.0, DOOR),
+            drawn_at(&app, window.0, DOOR),
+        );
+        press_door(&mut app, window, "the window");
+        let centre = at_room_centre(&mut app, panel.2);
+        assert!(
+            centre.distance(door.0) < 1e-2,
+            "the panel too: Door {} at the centre of its room, {centre}",
+            door.0
+        );
+        assert!(!pane_fits(&app, panel.2));
+        assert!(door.0.distance(door.1) > 1.0, "each pane in its own place");
+    }
+
+    #[test]
+    fn a_press_on_an_empty_cell_of_a_panes_picture_moves_nothing() {
+        let (mut app, handle) = pane_app();
+        let (_, view, panel) = open_panel(&mut app, &handle, cabin_with_ramp());
+        let (_, _, window) = open_pane_window(&mut app, &handle, 1, hold());
+        let grid = pane_grid(&app, view);
+        let empty = (0..grid.rows())
+            .flat_map(|row| (0..grid.columns()).map(move |column| (column, row)))
+            .find(|&(column, row)| grid.at(column, row).is_none())
+            .expect("an empty cell beside the ramp's rank");
+        let before = [
+            standing(&app, panel),
+            standing(&app, window),
+            canvas_camera(&mut app).1.truncate(),
+        ];
+
+        press_cell(&mut app, view, empty);
+        let after = [
+            standing(&app, panel),
+            standing(&app, window),
+            canvas_camera(&mut app).1.truncate(),
+        ];
+        assert_eq!(after, before, "no camera moved");
+        assert!(pane_fits(&app, panel), "the panel still frames its net");
+        assert!(pane_fits(&app, window), "and the window");
+        assert!(
+            app.world().resource::<ViewCamera>().auto_fit,
+            "and the canvas"
+        );
+    }
+
+    #[test]
+    fn after_a_press_on_a_panes_picture_a_fit_of_that_pane_frames_its_net_again() {
+        let (mut app, handle) = pane_app();
+        let panel = open_panel(&mut app, &handle, crate::remote::testing::cabin(2));
+        let window = open_pane_window(&mut app, &handle, 1, hold());
+        for (pane, what) in [(panel, "the panel"), (window, "the window")] {
+            let camera = pane.2;
+            let fitted = standing(&app, camera);
+            press_door(&mut app, pane, what);
+            // What `F` over the pane does.
+            app.world_mut()
+                .get_mut::<crate::pane_render::PaneView>(camera)
+                .expect("a pane's view")
+                .0
+                .fit();
+            app.update();
+            assert!(pane_fits(&app, camera), "{what}: framing its net again");
+            assert!(
+                standing(&app, camera).distance(fitted) < 1e-2,
+                "{what}: back where its fit had it, {fitted}"
+            );
+        }
     }
 }

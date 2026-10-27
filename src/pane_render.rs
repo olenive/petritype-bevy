@@ -333,7 +333,7 @@ fn update_pane_counts(
 /// The side panel's viewport, in logical pixels: below its status line and
 /// inside its border, on the right of the window, left of the inspector
 /// when it is open.
-fn panel_viewport(window: Vec2, inspector_open: bool) -> Rect {
+pub(crate) fn panel_viewport(window: Vec2, inspector_open: bool) -> Rect {
     // The panel's right edge is the canvas's with the panel folded.
     let right = window.x - canvas_right_inset(inspector_open, false);
     let left = (right - SIDE_PANEL_WIDTH + SIDE_PANEL_BORDER).max(0.0);
@@ -575,12 +575,53 @@ fn drop_orphan_parts(
     }
 }
 
+/// The window a pane's camera renders into: the inner window it names, or
+/// `primary`, the main window, for the side panel's.
+pub(crate) fn pane_window(
+    target: Option<&RenderTarget>,
+    primary: Option<Entity>,
+) -> Option<Entity> {
+    match target {
+        Some(RenderTarget::Window(WindowRef::Entity(window))) => Some(*window),
+        _ => primary,
+    }
+}
+
+/// Where a pane's camera draws, in logical pixels with the origin top left:
+/// the size of what it renders into, and the room its drawing has there,
+/// the side panel's viewport or an inner window below its status line,
+/// less [`PANE_MARGIN`] on every side. `window` is the window the camera
+/// renders into ([`pane_window`]). The fit frames the drawing in this
+/// room, and a press on the pane's picture in the thumbnail row centres a
+/// node in it.
+pub(crate) fn pane_room(camera: &Camera, window: &Window) -> (Vec2, Rect) {
+    let (size, room) = match &camera.viewport {
+        // The side panel's: its viewport, in logical pixels.
+        Some(viewport) => {
+            let size = viewport.physical_size.as_vec2() / window.scale_factor();
+            (size, Rect::from_corners(Vec2::ZERO, size))
+        }
+        None => {
+            let size = window.size();
+            (
+                size,
+                Rect::new(0.0, WINDOW_HEADER, size.x, size.y.max(WINDOW_HEADER + 1.0)),
+            )
+        }
+    };
+    let room = Rect::from_corners(
+        room.min + Vec2::splat(PANE_MARGIN),
+        (room.max - Vec2::splat(PANE_MARGIN)).max(room.min + Vec2::splat(PANE_MARGIN + 1.0)),
+    );
+    (size, room)
+}
+
 /// Keeps every pane's camera framing its drawing while it follows it (its
 /// [`PaneView`]'s [`ViewCamera::auto_fit`]): the side panel's in its viewport, an inner
-/// window's in the window below its status line. The fitting scale is kept
-/// either way, for the zoom's limits.
+/// window's in the window below its status line ([`pane_room`]). The
+/// fitting scale is kept either way, for the zoom's limits.
 #[allow(clippy::type_complexity)]
-fn fit_pane_cameras(
+pub(crate) fn fit_pane_cameras(
     panes: Query<&Pane>,
     windows: Query<&Window>,
     primary: Query<Entity, With<PrimaryWindow>>,
@@ -600,31 +641,12 @@ fn fit_pane_cameras(
         let Some(bounds) = framed_bounds(pane.layout()) else {
             continue;
         };
-        let window = match target {
-            Some(RenderTarget::Window(WindowRef::Entity(window))) => Some(*window),
-            _ => primary.single().ok(),
-        };
-        let Some(window) = window.and_then(|window| windows.get(window).ok()) else {
+        let Some(window) =
+            pane_window(target, primary.single().ok()).and_then(|window| windows.get(window).ok())
+        else {
             continue;
         };
-        let (size, room) = match &camera.viewport {
-            // The side panel's: its viewport, in logical pixels.
-            Some(viewport) => {
-                let size = viewport.physical_size.as_vec2() / window.scale_factor();
-                (size, Rect::from_corners(Vec2::ZERO, size))
-            }
-            None => {
-                let size = window.size();
-                (
-                    size,
-                    Rect::new(0.0, WINDOW_HEADER, size.x, size.y.max(WINDOW_HEADER + 1.0)),
-                )
-            }
-        };
-        let room = Rect::from_corners(
-            room.min + Vec2::splat(PANE_MARGIN),
-            (room.max - Vec2::splat(PANE_MARGIN)).max(room.min + Vec2::splat(PANE_MARGIN + 1.0)),
-        );
+        let (size, room) = pane_room(camera, window);
         let (centre, scale) = fit_view(bounds, size, room);
         if let Some(mut view) = view {
             view.0.set_fit_scale(scale);

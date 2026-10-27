@@ -134,8 +134,10 @@
 //!   every picture at one cell size, labelled with its net's name, and
 //!   named in the tooltip with its pane, `pane 1`;
 //!   [`ThumbnailPanel::thumbnails_for_panes`], on by default, turns the
-//!   panes' pictures off. A click on a cell of the canvas's picture pans
-//!   the camera to its node. The activity settings window stands above the
+//!   panes' pictures off. A click on a cell of a picture pans the view the
+//!   picture stands for, the canvas's camera or the pane's own, to its
+//!   node, and that view stops framing its net by itself until its next
+//!   Fit. The activity settings window stands above the
 //!   panel ([`ActivityWindow`]), a control per field of the settings, capped
 //!   to the room under the bar and scrolled by the wheel. The thumbnail's
 //!   controls, above the panel while the pointer is over it, move the

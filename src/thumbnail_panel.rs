@@ -71,14 +71,22 @@
 //! controls, less a margin each side, and its rows scroll under the wheel
 //! when they do not fit.
 //!
-//! A click on a cell of the canvas's picture pans the canvas's camera to
-//! its node, which the drawing shows at the centre of the canvas, and stops
-//! the camera framing the net by itself, as a pan with the mouse does. A
-//! node the drawing does not show, under a
+//! Every picture is a map of its net, and a click on a cell of it pans the
+//! view the picture stands for to the cell's node and stops that view
+//! framing its net by itself until its next Fit, as a pan with the mouse
+//! does. A click on the canvas's picture pans the canvas's camera, the node
+//! at the centre of the canvas; a node the drawing does not show, under a
 //! [`ViewFilter`](crate::ViewFilter), is not panned to. A click on a pane's
-//! picture does nothing.
+//! picture pans that pane's own camera, the side panel's or the inner
+//! window's, the node at the centre of the room the pane's fit frames its
+//! drawing in; panes have no view filter. The side panel and an inner
+//! window showing the same inner net share its view and so its picture,
+//! and a click on it pans both. A click on an empty cell does nothing. One
+//! function, `centre_in_room`, puts the node at the centre of the room for
+//! the canvas and the panes alike.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::RenderTarget;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
@@ -92,6 +100,8 @@ use crate::filter::FilterBar;
 use crate::inner_nets::{InnerNets, Inners};
 use crate::inner_views::SidePanel;
 use crate::mirror::LayoutRes;
+use crate::pane::Pane;
+use crate::pane_render::{PaneCamera, PaneView, pane_room, pane_window};
 use crate::remote::{InnerViewId, RemoteNet};
 use crate::render::ViewCameraFilter;
 use crate::selection::Inspector;
@@ -1476,10 +1486,30 @@ pub(crate) fn cell_at(at: Vec2, columns: usize, rows: usize) -> Option<(usize, u
     (column < columns && row < rows).then_some((column, row))
 }
 
-/// A press on a cell of the canvas's picture pans the canvas's camera to
-/// its node: the node at the centre of the room the drawing has, and the
-/// camera no longer framing the net by itself. A press on a pane's picture
-/// does nothing.
+/// Where a camera stands for `target`, a point in the world, to be drawn at
+/// the centre of `room`, a part of a view `size` big, both in logical
+/// pixels with the origin top left, at `scale` world units a pixel. The
+/// camera's position is the world point at the view's centre, so it stands
+/// off `target` by the room's centre's offset from the view's, scaled, with
+/// the screen's y down and the world's up.
+pub(crate) fn centre_in_room(target: Vec2, room: Rect, size: Vec2, scale: f32) -> Vec2 {
+    let offset = Vec2::new(
+        room.center().x - size.x / 2.0,
+        size.y / 2.0 - room.center().y,
+    );
+    target - offset * scale
+}
+
+/// A press on a cell of a picture pans the view the picture stands for to
+/// the cell's node, by [`centre_in_room`], and stops that view framing its
+/// net by itself until its next Fit, as a pan with the mouse does. For the
+/// canvas's picture, the canvas's camera, the node at the centre of the
+/// room the drawing has; a node the drawing does not show is not panned
+/// to. For a pane's picture, the pane's own camera, the side panel's or an
+/// inner window's, the node at the centre of the room its fit frames the
+/// drawing in ([`pane_room`]); when the side panel and an inner window show
+/// the same inner net they share its view and its picture, and both pan. A
+/// press on an empty cell does nothing.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn click_thumbnail(
     pictures: Query<
@@ -1494,52 +1524,100 @@ fn click_thumbnail(
         Option<Res<FilterBar>>,
         Option<Res<FitMargin>>,
     ),
-    windows: Query<&Window, With<PrimaryWindow>>,
+    primary: Query<(Entity, &Window), With<PrimaryWindow>>,
+    windows: Query<&Window>,
     mut view: ResMut<ViewCamera>,
     mut cameras: Query<(&mut Transform, &Projection), ViewCameraFilter>,
+    panes: Query<(Entity, &Pane)>,
+    mut pane_cameras: Query<(
+        &PaneCamera,
+        &Camera,
+        Option<&RenderTarget>,
+        &mut Transform,
+        &Projection,
+        &mut PaneView,
+    )>,
 ) {
-    let Some(shown) = activities.as_deref().and_then(Activities::canvas) else {
+    let Some(activities) = activities.as_deref() else {
         return;
     };
     for (interaction, cursor, picture) in &pictures {
-        if *interaction != Interaction::Pressed || picture.of != PictureOf::Canvas {
+        if *interaction != Interaction::Pressed {
             continue;
         }
-        let grid = shown.grid();
-        let Some(cell) = cursor
-            .normalized
-            .and_then(|at| cell_at(at, grid.columns(), grid.rows()))
-            .and_then(|(column, row)| grid.at(column, row))
-        else {
+        let shown = match picture.of {
+            PictureOf::Canvas => activities.canvas(),
+            PictureOf::Pane(id) => activities.view(id),
+        };
+        let Some(node) = shown.and_then(|shown| {
+            let grid = shown.grid();
+            cursor
+                .normalized
+                .and_then(|at| cell_at(at, grid.columns(), grid.rows()))
+                .and_then(|(column, row)| grid.at(column, row))
+                .map(|cell| cell.node)
+        }) else {
             continue;
         };
-        let Some(target) = layout.position_of(cell.node).map(ToBevy::to_bevy) else {
-            continue;
-        };
-        view.auto_fit = false;
-        for (mut transform, projection) in &mut cameras {
-            let Projection::Orthographic(ortho) = projection else {
-                continue;
-            };
-            // The camera's position is the world point at the window's
-            // centre: put the node at the centre of the drawing's room.
-            let offset = windows.single().map_or(Vec2::ZERO, |window| {
-                let size = Vec2::new(window.width(), window.height());
-                let margin = margin.as_deref().copied().unwrap_or_default();
-                let room = margin.shrink(canvas_room(
-                    size,
-                    inspector.open,
-                    side.open,
-                    filter_bar.as_deref().is_some_and(|bar| bar.open),
-                ));
-                Vec2::new(
-                    room.center().x - size.x / 2.0,
-                    size.y / 2.0 - room.center().y,
-                )
-            });
-            let at = target - offset * ortho.scale;
-            transform.translation.x = at.x;
-            transform.translation.y = at.y;
+        match picture.of {
+            PictureOf::Canvas => {
+                let Some(target) = layout.position_of(node).map(ToBevy::to_bevy) else {
+                    continue;
+                };
+                view.auto_fit = false;
+                for (mut transform, projection) in &mut cameras {
+                    let Projection::Orthographic(ortho) = projection else {
+                        continue;
+                    };
+                    let at = primary.single().map_or(target, |(_, window)| {
+                        let size = window.size();
+                        let margin = margin.as_deref().copied().unwrap_or_default();
+                        let room = margin.shrink(canvas_room(
+                            size,
+                            inspector.open,
+                            side.open,
+                            filter_bar.as_deref().is_some_and(|bar| bar.open),
+                        ));
+                        centre_in_room(target, room, size, ortho.scale)
+                    });
+                    transform.translation.x = at.x;
+                    transform.translation.y = at.y;
+                }
+            }
+            PictureOf::Pane(id) => {
+                let main = primary.single().ok().map(|(entity, _)| entity);
+                // Every pane drawing the view: the side panel and an inner
+                // window on the same inner net share it, and its picture.
+                for (root, pane) in &panes {
+                    if pane.view() != Some(id) {
+                        continue;
+                    }
+                    let Some(position) = pane.layout().position_of(node) else {
+                        continue;
+                    };
+                    let target = pane.origin() + position.to_bevy();
+                    for (of, camera, render_target, mut transform, projection, mut pane_view) in
+                        &mut pane_cameras
+                    {
+                        if of.0 != root {
+                            continue;
+                        }
+                        let Projection::Orthographic(ortho) = projection else {
+                            continue;
+                        };
+                        let Some(window) = pane_window(render_target, main)
+                            .and_then(|window| windows.get(window).ok())
+                        else {
+                            continue;
+                        };
+                        let (size, room) = pane_room(camera, window);
+                        let at = centre_in_room(target, room, size, ortho.scale);
+                        transform.translation.x = at.x;
+                        transform.translation.y = at.y;
+                        pane_view.0.auto_fit = false;
+                    }
+                }
+            }
         }
     }
 }
@@ -1619,6 +1697,30 @@ mod tests {
         assert_eq!(cell_at(Vec2::new(0.5, 0.0), 3, 2), None, "off the right");
         assert_eq!(cell_at(Vec2::new(0.0, -0.6), 3, 2), None, "off the top");
         assert_eq!(cell_at(Vec2::ZERO, 0, 0), None, "an empty grid");
+    }
+
+    #[test]
+    fn the_camera_centring_a_node_in_a_room_draws_it_at_the_rooms_centre() {
+        use crate::camera::screen_to_world;
+        let target = Vec2::new(100_120.0, -99_940.0);
+        let size = Vec2::new(1280.0, 720.0);
+        for (room, scale) in [
+            (Rect::from_corners(Vec2::ZERO, size), 1.0),
+            (Rect::new(300.0, 52.0, 860.0, 720.0), 0.5),
+            (Rect::new(12.0, 44.0, 708.0, 528.0), 3.0),
+        ] {
+            let camera = centre_in_room(target, room, size, scale);
+            let drawn = screen_to_world(room.center(), size, camera, scale);
+            assert!(
+                drawn.distance(target) < 1e-2,
+                "{room:?} at {scale}: the room's centre shows {drawn}"
+            );
+        }
+        assert_eq!(
+            centre_in_room(target, Rect::from_corners(Vec2::ZERO, size), size, 2.0),
+            target,
+            "a room the whole view: the camera on the node"
+        );
     }
 
     /// The alpha of the pixel under `at`, measured from the glyph's centre.

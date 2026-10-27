@@ -73,7 +73,7 @@ its lamp's colour, and its place filled with it.
 | Legend header, **`v Controls (2)`**, or `L` | Fold or unfold the legend: the controls the net declares, in a panel under the bar at the left (right of the filter bar while that is open). There only while the net declares a control; open at first. Works in a read-only view. |
 | `M` | Hide or show the thumbnail panel at the canvas's bottom-right corner ([below](#the-activity-thumbnail)). Shown at first. Works in a read-only view. |
 | The cog in the thumbnail's controls, or `G` | Show or hide the activity settings window, above the thumbnail panel and its controls. Hidden at first. Lit while shown. The controls show only while the pointer is over the panel or them; `G` works whether they show or not. Works in a read-only view. |
-| Click on the thumbnail | On the canvas's picture: pan the canvas to the node of the cell clicked, at the centre of the canvas, and stop the camera framing the net by itself, as a drag does. A node the view filter leaves out is not panned to. On a pane's picture: nothing, for now. |
+| Click on the thumbnail | Each picture is a map of its net. A click on a cell pans the view the picture stands for to that cell's node, at the centre of the view, and stops that view framing its net by itself until its next Fit, as a drag does. On the canvas's picture the view is the canvas; a node the view filter leaves out is not panned to. On a pane's picture it is that pane's own camera, the side panel's or the inner window's, which `F` over the side panel, or in the focused window, frames again. A click on an empty cell does nothing. |
 | `H` | Turn the thumbnail's history on or off ([below](#the-activity-thumbnail)): the canvas's thumbnail shows the net's record at a moment, or its event log at an entry, outlined in the theme's active colour, and the drawing follows it, framed in the same colour, while the recording and the net go on underneath. Off at first. Works in a read-only view. |
 | `E`, or the mode button in the thumbnail's controls | Flip the history between the record's bins and the event log's entries, one at a time in the order they happened ([below](#the-activity-thumbnail)), with the history on or off; while on, the position goes from a bin to its first entry, and from an entry to its bin. Bins at first. Works in a read-only view. |
 | `,` and `.`, or the steps in the thumbnail's controls | One bin, or one entry, back and on, turning the history on at the newest first if it is off. |
@@ -157,13 +157,17 @@ itself a net. A label wider than its picture widens its column. Hovering a
 picture shows its net's name in the tooltip, and for a pane's picture which
 pane, `cabin` over `pane 1`, and shows the thumbnail's controls as hovering
 the panel does. The panel is the row and its padding, at least 40 by 40
-pixels, the row centred when it is smaller. A click on a pane's picture
-does nothing for now. *Thumbnails for panes* in the settings window (on by
-default) turns the panes' pictures off, and with them the labels and the
-tooltips: the panel then shows the canvas's picture alone, as it did before
-the row. The history below is the canvas's: while it is on, the outline
-goes round the canvas's picture only, and the panes' pictures stay live, as
-the panes do.
+pixels, the row centred when it is smaller. A click on a cell of a pane's
+picture pans that pane to the cell's node, as a click on the canvas's
+picture pans the canvas: the side panel's or the inner window's own camera
+puts the node at the centre of the pane's drawing and stops framing the net
+by itself until the pane's next Fit. The side panel and an inner window on
+the same inner net share one picture, and a click on it pans both.
+*Thumbnails for panes* in the settings window (on by default) turns the
+panes' pictures off, and with them the labels and the tooltips: the panel
+then shows the canvas's picture alone, as it did before the row. The
+history below is the canvas's: while it is on, the outline goes round the
+canvas's picture only, and the panes' pictures stay live, as the panes do.
 
 Everything that acts on the thumbnail is in one control panel, 176 by 63
 pixels, which appears above the thumbnail panel while the pointer is over

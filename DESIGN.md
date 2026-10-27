@@ -2720,6 +2720,40 @@ Slices, each with tests, each approved before it starts:
   motion. In the crate: each kind of entry's journey both ways, a motion's
   legs and pause and when a disc shows, the fades in place, and a fading
   disc's material.
+- **A click on a pane's picture pans that pane** (2026-10-27, the question
+  the thumbnail row left open). Every picture of the row is a map of its
+  net, as a strategy game's minimap is, and a click on a map centres the
+  view there, so one rule holds for every picture: a press on a cell pans
+  the view the picture stands for to the cell's node, at the centre of
+  that view's room, and that view stops framing its net by itself until
+  its next Fit, as a drag does. For the canvas's picture that is what it
+  did already. For a pane's, the view is the pane's own camera, the side
+  panel's or the inner window's: the press finds the panes drawing the
+  picture's `InnerViewId`, takes the node's place from the pane's layout
+  and origin, and moves each one's `PaneCamera` so that the node sits at
+  the centre of the room its fit frames the drawing in, the side panel's
+  viewport or the window below its status line, less the pane's margin,
+  turning its `PaneView`'s `auto_fit` off; `F` over the side panel, or in
+  the focused window, frames it again. The side panel and an inner window
+  on the same inner net share one view, and so one picture, and a press
+  on it pans both. Panes have no view filter, so every node of a pane's
+  grid has a place to pan to; an empty cell does nothing, as on the
+  canvas's picture. The maths that puts a node at the centre of a room,
+  from the target, the room, the view's size and the camera's scale, is
+  one function for the canvas and the panes (`centre_in_room`), and the
+  pane's room one function for the fit and the press (`pane_room`). Two
+  other meanings were set aside: bringing the pane forward, since Bevy
+  cannot ask for a window's focus on every platform and the side panel's
+  picture shows only while the panel is unfolded; and selecting the net's
+  token on the canvas, which for the side panel is circular and for a
+  window would move the inspector and the side panel at once. Either can
+  come later as a double-click or a modifier. Tested in the crate beside
+  the row's tests: a press on the side panel's picture and on an inner
+  window's, each putting the node at the centre of its pane's room, its
+  fit off and the canvas's camera where it was; the side panel and a
+  window on one net both panned by their shared picture; a press on an
+  empty cell moving no camera; a Fit after the press framing the net
+  again; and the centring maths on its own.
 - **Not in these slices:** enable and disable from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
   richer local token view (`local()` is where it would go); the
