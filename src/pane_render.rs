@@ -35,7 +35,7 @@ use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::MouseWheel;
 
 use crate::camera::{
-    Aim, CLICK_SLOP, INSPECTOR_WIDTH, PaneAim, ViewCamera, fit_view, framed_bounds, pan,
+    Aim, CLICK_SLOP, PaneAim, ViewCamera, canvas_right_inset, fit_view, framed_bounds, pan,
     screen_to_world, wheel_factor, zoom_pane,
 };
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
@@ -64,6 +64,8 @@ pub const PANE_LAYER: usize = 29;
 pub const PANE_EDGE_LAYER: usize = 30;
 /// The width of the side panel, in logical pixels.
 pub const SIDE_PANEL_WIDTH: f32 = 420.0;
+/// The width of the side panel's left border, in logical pixels.
+const SIDE_PANEL_BORDER: f32 = 2.0;
 /// The height of the side panel's status line, above its drawing.
 const PANEL_HEADER: f32 = 44.0;
 /// The height of an inner window's status line, above its drawing.
@@ -194,7 +196,7 @@ fn setup_panes(
                 width: Val::Px(SIDE_PANEL_WIDTH),
                 display: Display::None,
                 flex_direction: FlexDirection::Column,
-                border: UiRect::left(Val::Px(2.0)),
+                border: UiRect::left(Val::Px(SIDE_PANEL_BORDER)),
                 ..default()
             },
             BackgroundColor(palette.panel()),
@@ -328,15 +330,13 @@ fn update_pane_counts(
     }
 }
 
-/// The side panel's viewport, in logical pixels: below its status line, on
-/// the right of the window, left of the inspector when it is open.
+/// The side panel's viewport, in logical pixels: below its status line and
+/// inside its border, on the right of the window, left of the inspector
+/// when it is open.
 fn panel_viewport(window: Vec2, inspector_open: bool) -> Rect {
-    let right = if inspector_open {
-        window.x - INSPECTOR_WIDTH
-    } else {
-        window.x
-    };
-    let left = (right - SIDE_PANEL_WIDTH + 2.0).max(0.0);
+    // The panel's right edge is the canvas's with the panel folded.
+    let right = window.x - canvas_right_inset(inspector_open, false);
+    let left = (right - SIDE_PANEL_WIDTH + SIDE_PANEL_BORDER).max(0.0);
     let top = (BAR_HEIGHT + PANEL_HEADER).min(window.y - 1.0).max(0.0);
     Rect::new(left, top, right.max(left + 1.0), window.y.max(top + 1.0))
 }
@@ -353,7 +353,8 @@ fn show_side_panel(
     } else {
         Display::None
     };
-    let right = Val::Px(if inspector.open { INSPECTOR_WIDTH } else { 0.0 });
+    // The panel's right edge is the canvas's with the panel folded.
+    let right = Val::Px(canvas_right_inset(inspector.open, false));
     for mut node in &mut frame {
         if node.display != display {
             node.display = display;

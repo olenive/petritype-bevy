@@ -3,10 +3,11 @@
 //! [`ViewCamera`] says whether the camera follows the net by itself. While
 //! [`auto_fit`](ViewCamera::auto_fit) is on, the camera frames the whole
 //! drawing in the free part of the window (below the control bar, left of
-//! the inspector and right of the filter bar when they are open) and
-//! reframes whenever the layout, the window size, the inspector, the filter
-//! bar or the [`FitMargin`] changes. The first pan or zoom turns it off;
-//! `F`, the Fit button and Reset turn it back on.
+//! the inspector and the side panel and right of the filter bar while they
+//! are open) and reframes whenever the layout, the window size, the
+//! inspector, the side panel, the filter bar or the [`FitMargin`] changes.
+//! The first pan or zoom turns it off; `F`, the Fit button and Reset turn
+//! it back on.
 //!
 //! An app that draws its own UI over the window (a toolbar under the control
 //! bar, say) sets [`FitMargin`] to the room that UI takes, and the fit
@@ -302,29 +303,32 @@ pub fn zoom_about(
     (camera, new_scale)
 }
 
-/// Room the fit keeps clear on each side of the window, in logical pixels,
-/// on top of what [`fit_room`] already keeps clear (the control bar and the
-/// open inspector).
+/// Room the fit keeps clear on each side of the canvas, in logical pixels,
+/// on top of what the canvas already leaves out of the window: the control
+/// bar, and the inspector, the side panel and the filter bar while they are
+/// open.
 ///
 /// Insert it when the app puts its own UI over the window, so that the
 /// fitted net is never covered: `top` is measured from the bottom of the
-/// control bar, `right` from the left edge of the inspector when it is open
-/// and from the window's edge when it is not. The default is zero on every
-/// side, which leaves the fit as it was. Auto-fit, `F`, the Fit button and
-/// Reset all use it, and changing it reframes the camera (while
-/// [`auto_fit`](ViewCamera::auto_fit) is on). It does not move the camera by
-/// itself, and does not stop a pan or a zoom going under the app's UI.
+/// control bar, and `right` and `left` from the canvas's edges. The default
+/// is zero on every side, which leaves the fit as it was. Auto-fit, `F`, the
+/// Fit button and Reset all use it, and changing it reframes the camera
+/// (while [`auto_fit`](ViewCamera::auto_fit) is on). It does not move the
+/// camera by itself, and does not stop a pan or a zoom going under the
+/// app's UI.
 /// Negative amounts count as zero, and the margins never leave the drawing
 /// less than one pixel of room.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
 pub struct FitMargin {
     /// Room kept clear below the control bar.
     pub top: f32,
-    /// Room kept clear at the right: of the window, or of the inspector.
+    /// Room kept clear at the canvas's right edge, which stands in from the
+    /// window's by the inspector and the side panel while they are open.
     pub right: f32,
     /// Room kept clear at the bottom of the window.
     pub bottom: f32,
-    /// Room kept clear at the left of the window.
+    /// Room kept clear at the canvas's left edge, which stands in from the
+    /// window's by the filter bar while it is open.
     pub left: f32,
 }
 
@@ -350,42 +354,49 @@ impl FitMargin {
     }
 }
 
-/// The part of a window of size `window` the drawing may use, in logical
-/// pixels with the origin top left: below the control bar, and left of the
-/// inspector when it is open. An app's own [`FitMargin`] comes off this.
+/// The part of a window of size `window` the drawing may use while the
+/// filter bar and the side panel are closed, in logical pixels with the
+/// origin top left: below the control bar, and left of the inspector when
+/// it is open. An app's own [`FitMargin`] comes off this.
 pub fn fit_room(window: Vec2, inspector_open: bool) -> Rect {
-    let right = if inspector_open {
-        window.x - INSPECTOR_WIDTH
-    } else {
-        window.x
-    };
-    let min = Vec2::new(0.0, BAR_HEIGHT);
-    let max = Vec2::new(right.max(1.0), window.y.max(BAR_HEIGHT + 1.0));
+    canvas_room(window, inspector_open, false, false)
+}
+
+/// The canvas's part of a window of size `window`, in logical pixels with
+/// the origin top left: below the control bar, right of the filter bar
+/// while it is open, and left of the inspector and the side panel while
+/// they are open. Its edges are [`canvas_left_inset`] and
+/// [`canvas_right_inset`] in from the window's, and it keeps at least a
+/// pixel each way. An app's own [`FitMargin`] comes off this.
+pub(crate) fn canvas_room(
+    window: Vec2,
+    inspector_open: bool,
+    side_open: bool,
+    filter_bar_open: bool,
+) -> Rect {
+    let left = canvas_left_inset(filter_bar_open);
+    let right = window.x - canvas_right_inset(inspector_open, side_open);
+    let min = Vec2::new(left, BAR_HEIGHT);
+    let max = Vec2::new(right.max(left + 1.0), window.y.max(BAR_HEIGHT + 1.0));
     Rect::from_corners(min, max)
 }
 
-/// The app's `margin` with the open filter bar off the left and the unfolded
-/// side panel off the right: what the drawing's room is shrunk by, on top
-/// of [`fit_room`].
-pub(crate) fn canvas_margin(
-    margin: FitMargin,
-    filter_bar_open: bool,
-    side_open: bool,
-) -> FitMargin {
-    let mut margin = margin;
+/// How far the canvas's left edge stands in from the window's, in logical
+/// pixels: the filter bar's width while it is open. With
+/// [`canvas_right_inset`], the one place the panels' widths become the
+/// canvas's insets.
+pub(crate) fn canvas_left_inset(filter_bar_open: bool) -> f32 {
     if filter_bar_open {
-        margin.left = margin.left.max(0.0) + FILTER_BAR_WIDTH;
+        FILTER_BAR_WIDTH
+    } else {
+        0.0
     }
-    // The side panel is to the right of the canvas, left of the inspector.
-    if side_open {
-        margin.right = margin.right.max(0.0) + SIDE_PANEL_WIDTH;
-    }
-    margin
 }
 
 /// How far the canvas's right edge stands in from the window's, in logical
 /// pixels: the inspector's width while it is open, and the side panel's,
-/// left of it, while that is unfolded.
+/// left of it, while that is unfolded. With [`canvas_left_inset`], the one
+/// place the panels' widths become the canvas's insets.
 pub(crate) fn canvas_right_inset(inspector_open: bool, side_open: bool) -> f32 {
     let inspector = if inspector_open { INSPECTOR_WIDTH } else { 0.0 };
     let side = if side_open { SIDE_PANEL_WIDTH } else { 0.0 };
@@ -671,7 +682,7 @@ fn fit_camera(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
     mut cameras: Query<(&mut Transform, &mut Projection), ViewCameraFilter>,
-    mut framed: Local<Option<(Rect, Vec2, bool, FitMargin)>>,
+    mut framed: Local<Option<(Rect, Vec2, Rect, FitMargin)>>,
 ) {
     let Ok(window) = windows.single() else {
         return;
@@ -680,18 +691,19 @@ fn fit_camera(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    let margin = canvas_margin(
-        *margin,
-        bar.is_some_and(|bar| bar.open),
+    let room = canvas_room(
+        size,
+        inspector.open,
         panel.is_some_and(|panel| panel.open),
+        bar.is_some_and(|bar| bar.open),
     );
-    let key = (bounds, size, inspector.open, margin);
+    let key = (bounds, size, room, *margin);
     if *framed == Some(key) && !view.refit {
         return;
     }
     *framed = Some(key);
 
-    let (centre, scale) = fit_view(bounds, size, margin.shrink(fit_room(size, inspector.open)));
+    let (centre, scale) = fit_view(bounds, size, margin.shrink(room));
     if view.fit_scale != scale {
         view.fit_scale = scale;
     }

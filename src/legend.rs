@@ -47,12 +47,12 @@ use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value};
 
+use crate::camera::canvas_left_inset;
 use crate::controls::{
     BAR_FONT_SIZE, BAR_HEIGHT, ControlButton, button_bundle, label_bundle, truncate,
 };
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
-use crate::filter_bar::FILTER_BAR_WIDTH;
 use crate::inner_views::Hovered;
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::OuterNotes;
@@ -1007,11 +1007,8 @@ fn show_legend(
     } else {
         Display::None
     };
-    let left = Val::Px(if filter_bar.open {
-        FILTER_BAR_WIDTH
-    } else {
-        0.0
-    });
+    // The canvas's left edge, as the history's frame takes it.
+    let left = Val::Px(canvas_left_inset(filter_bar.open));
     for mut node in &mut root {
         if node.display != shown {
             node.display = shown;
@@ -1299,6 +1296,7 @@ mod tests {
     use super::*;
     use crate::camera::{UiPointer, ViewCamera};
     use crate::controls::StatusText;
+    use crate::filter_bar::FILTER_BAR_WIDTH;
     use crate::mirror::{MirrorPlugin, NetRes};
     use crate::remote::testing::{answer, live_city, live_on};
     use crate::remote::{RemoteNet, ScriptedHandle};

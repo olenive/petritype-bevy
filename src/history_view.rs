@@ -43,12 +43,13 @@
 //! before the history's first fold too, so that it comes in the same frame
 //! as the thumbnail panel's outline; the drawing follows once there is a
 //! fold. It is a node over the canvas that takes no pointer, from the bar
-//! and the window's left and bottom edges to the canvas's right edge, left
-//! of the inspector and the side panel while they are open, a 2 pixel inset
-//! border in the theme's active colour, with a caption centred under the
-//! bar (the legend has the top-left and the inspector the right): the
-//! history's time text, `bin 1234, 0:12.3` or `event 5678, 0:12.3`, as the
-//! thumbnail's controls say it, and by event a second line
+//! down to the window's bottom edge and across the canvas, from its left
+//! edge, right of the filter bar while it is open, to its right edge, left
+//! of the inspector and the side panel while they are open. It has a 2
+//! pixel inset border in the theme's active colour, and a caption centred
+//! under the bar (the legend has the top-left and the inspector the
+//! right): the history's time text, `bin 1234, 0:12.3` or `event 5678,
+//! 0:12.3`, as the thumbnail's controls say it, and by event a second line
 //! saying what the entry at the position is, with the net's names:
 //! `fired dispatch: inbox -2, queue +1`. Each pane camera gets a veil, a node
 //! over its drawing in the colour the drawing is cleared to at half alpha,
@@ -64,9 +65,10 @@ use petritype::{PlaceId, TokenId, TransitionId};
 use petritype_activity::{Activity, Entry};
 use petritype_layout::{GhostSide, Layout};
 
-use crate::camera::canvas_right_inset;
+use crate::camera::{canvas_left_inset, canvas_right_inset};
 use crate::controls::{BAR_FONT_SIZE, BAR_HEIGHT, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
+use crate::filter::FilterBar;
 use crate::inner_views::SidePanel;
 use crate::mirror::{LayoutRes, TOKEN_Z};
 use crate::pane_render::PaneCamera;
@@ -1103,8 +1105,9 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
                 position_type: PositionType::Absolute,
                 // Under the bar, as the inspector and the side panel are.
                 top: Val::Px(BAR_HEIGHT),
+                // The canvas's left and right edges, which `show_frame`
+                // keeps.
                 left: Val::Px(0.0),
-                // The canvas's right edge, which `show_frame` keeps.
                 right: Val::Px(0.0),
                 bottom: Val::Px(0.0),
                 border: UiRect::all(Val::Px(FRAME_BORDER)),
@@ -1146,15 +1149,16 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
 
 /// Shows the frame while the history is on and [`RecordSettings::drawing`]
 /// is on, before the history's first fold too, as the thumbnail panel's
-/// outline shows, in the theme's active colour under the bar with its right
-/// edge at the canvas's; and writes the caption's text: the history's time
-/// text, and by event a second line for the entry at the position.
+/// outline shows, in the theme's active colour under the bar with its left
+/// and right edges at the canvas's; and writes the caption's text: the
+/// history's time text, and by event a second line for the entry at the
+/// position.
 fn show_frame(
     record: Option<Res<RecordSettings>>,
     history: Option<Res<History>>,
     activities: Option<Res<Activities>>,
     theme: Res<Theme>,
-    (inspector, side): (Res<Inspector>, Res<SidePanel>),
+    (inspector, side, filter_bar): (Res<Inspector>, Res<SidePanel>, Res<FilterBar>),
     mut frames: Query<(&mut Node, &mut BorderColor), With<HistoryFrame>>,
     mut captions: Query<&mut Text, With<HistoryCaption>>,
 ) {
@@ -1168,12 +1172,17 @@ fn show_frame(
         Display::None
     };
     let colour = BorderColor::all(theme.palette().button_active);
-    // The canvas's right edge, as the thumbnail's stack takes it, the side
-    // panel's drawing being rendered by its own camera over this UI.
+    // The canvas's left edge, as the legend takes it; and its right edge,
+    // as the thumbnail's stack takes it, the side panel's drawing being
+    // rendered by its own camera over this UI.
+    let left = Val::Px(canvas_left_inset(filter_bar.open));
     let right = Val::Px(canvas_right_inset(inspector.open, side.open));
     for (mut node, mut border) in &mut frames {
         if node.display != display {
             node.display = display;
+        }
+        if node.left != left {
+            node.left = left;
         }
         if node.right != right {
             node.right = right;
@@ -1377,6 +1386,7 @@ mod tests {
 
     use super::*;
     use crate::camera::INSPECTOR_WIDTH;
+    use crate::filter_bar::FILTER_BAR_WIDTH;
     use crate::mirror::{MirrorPlugin, NetRes};
     use crate::pane_render::SIDE_PANEL_WIDTH;
     use crate::run::{Executor, Pace};
@@ -1532,48 +1542,71 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_runs_under_the_bar_and_left_of_the_inspector_and_the_side_panel_while_they_are_open()
+    fn the_frame_runs_under_the_bar_right_of_the_filter_bar_and_left_of_the_inspector_and_the_side_panel_while_they_are_open()
      {
         let mut app = framed();
         history(&mut app).toggle();
         app.update();
         assert!(frame(&mut app).0);
-        let right = |app: &mut App| {
+        // The frame's left and right, after checking its other sides.
+        let sides = |app: &mut App| {
             let mut frames = app
                 .world_mut()
                 .query_filtered::<&Node, With<HistoryFrame>>();
             let node = frames.single(app.world()).expect("one frame");
             assert_eq!(
-                (node.left, node.top, node.bottom, node.width, node.height),
-                (
-                    Val::ZERO,
-                    Val::Px(BAR_HEIGHT),
-                    Val::ZERO,
-                    Val::Auto,
-                    Val::Auto
-                ),
-                "under the bar and along the window's left and bottom edges"
+                (node.top, node.bottom, node.width, node.height),
+                (Val::Px(BAR_HEIGHT), Val::ZERO, Val::Auto, Val::Auto),
+                "under the bar and along the window's bottom edge"
             );
-            node.right
+            (node.left, node.right)
         };
-        assert_eq!(right(&mut app), Val::ZERO, "at the window's edge");
+        assert_eq!(
+            sides(&mut app),
+            (Val::ZERO, Val::ZERO),
+            "at the window's edges"
+        );
 
         app.world_mut().resource_mut::<Inspector>().open = true;
         app.update();
-        assert_eq!(right(&mut app), Val::Px(INSPECTOR_WIDTH));
+        assert_eq!(sides(&mut app), (Val::ZERO, Val::Px(INSPECTOR_WIDTH)));
         app.world_mut().resource_mut::<SidePanel>().open = true;
         app.update();
         assert_eq!(
-            right(&mut app),
-            Val::Px(INSPECTOR_WIDTH + SIDE_PANEL_WIDTH),
+            sides(&mut app),
+            (Val::ZERO, Val::Px(INSPECTOR_WIDTH + SIDE_PANEL_WIDTH)),
             "left of both"
+        );
+        app.world_mut().resource_mut::<FilterBar>().open = true;
+        app.update();
+        assert_eq!(
+            sides(&mut app),
+            (
+                Val::Px(FILTER_BAR_WIDTH),
+                Val::Px(INSPECTOR_WIDTH + SIDE_PANEL_WIDTH)
+            ),
+            "right of the filter bar, the right as it was"
         );
         app.world_mut().resource_mut::<Inspector>().open = false;
         app.update();
-        assert_eq!(right(&mut app), Val::Px(SIDE_PANEL_WIDTH));
+        assert_eq!(
+            sides(&mut app),
+            (Val::Px(FILTER_BAR_WIDTH), Val::Px(SIDE_PANEL_WIDTH))
+        );
         app.world_mut().resource_mut::<SidePanel>().open = false;
         app.update();
-        assert_eq!(right(&mut app), Val::ZERO, "back at the window's edge");
+        assert_eq!(
+            sides(&mut app),
+            (Val::Px(FILTER_BAR_WIDTH), Val::ZERO),
+            "right of the filter bar alone"
+        );
+        app.world_mut().resource_mut::<FilterBar>().open = false;
+        app.update();
+        assert_eq!(
+            sides(&mut app),
+            (Val::ZERO, Val::ZERO),
+            "back at the window's edges"
+        );
         assert!(frame(&mut app).0, "shown throughout");
     }
 

@@ -85,7 +85,7 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 
 use crate::activity_window::{self, ActivityWindowRoot};
-use crate::camera::{FitMargin, ViewCamera, canvas_margin, canvas_right_inset, fit_room};
+use crate::camera::{FitMargin, ViewCamera, canvas_right_inset, canvas_room};
 use crate::controls::{BAR_HEIGHT, ControlButton, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
@@ -1525,12 +1525,13 @@ fn click_thumbnail(
             // centre: put the node at the centre of the drawing's room.
             let offset = windows.single().map_or(Vec2::ZERO, |window| {
                 let size = Vec2::new(window.width(), window.height());
-                let margin = canvas_margin(
-                    margin.as_deref().copied().unwrap_or_default(),
-                    filter_bar.as_deref().is_some_and(|bar| bar.open),
+                let margin = margin.as_deref().copied().unwrap_or_default();
+                let room = margin.shrink(canvas_room(
+                    size,
+                    inspector.open,
                     side.open,
-                );
-                let room = margin.shrink(fit_room(size, inspector.open));
+                    filter_bar.as_deref().is_some_and(|bar| bar.open),
+                ));
                 Vec2::new(
                     room.center().x - size.x / 2.0,
                     size.y / 2.0 - room.center().y,

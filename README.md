@@ -97,10 +97,10 @@ firings, and the outer ones that touched it since it was opened.
 ## Camera and inspector
 
 Until you pan or zoom, the camera frames the whole net below the control bar
-(and left of the inspector and the side panel, when they are open) and
-reframes when the window is resized or either opens or closes. The first pan or zoom hands the
-camera to you; `F`, the Fit button or Reset hands it back. `ViewCamera`
-holds that switch.
+(right of the filter bar while it is open, and left of the inspector and the
+side panel when they are open) and reframes when the window is resized or
+any of them opens or closes. The first pan or zoom hands the camera to you;
+`F`, the Fit button or Reset hands it back. `ViewCamera` holds that switch.
 
 The inspector is read-only. With nothing selected it shows the net: counts
 of places, transitions and edges, the fired count, the tie-break, whether the
@@ -228,12 +228,12 @@ reads as one replay; a step back plays the entry the other way, a new step
 finishes the motion before it at once, and a jump, by the slider or to an
 end, draws the new moment at once. *Replay moves tokens* in the settings
 window, off, changes the counts at once instead. A frame in the theme's
-active colour runs along the canvas's edge meanwhile, under the bar and
-left of the inspector and the side panel while they are open, and a
-caption centred under the bar says where the history is, `bin 1234,
-0:12.3` or `event 5678, 0:12.3`, and by event what that entry did:
-`fired dispatch: inbox -2, queue +1`, `launched dispatch: inbox -1`,
-`count inbox = 3` and the like.
+active colour runs along the canvas's edge meanwhile, under the bar, right
+of the filter bar while it is open and left of the inspector and the side
+panel while they are open, and a caption centred under the bar says where
+the history is, `bin 1234, 0:12.3` or `event 5678, 0:12.3`, and by event
+what that entry did: `fired dispatch: inbox -2, queue +1`, `launched
+dispatch: inbox -1`, `count inbox = 3` and the like.
 The live tokens are hidden with the net running on underneath: the run
 controls, the speed, the filter and the record work on it, and the
 inspector shows it, its first row reading `live` in the frame's colour, as

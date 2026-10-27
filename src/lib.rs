@@ -161,10 +161,11 @@
 //!   the entry stepped over along the arrows, each with a [`Motion`] over
 //!   [`STEP_MOTION`] or a dwell under play, a launch leaving
 //!   [`InFlightDisc`]s on its transition. A frame in the
-//!   theme's active colour runs along the canvas's edge, under the bar and
-//!   left of the inspector and the side panel while they are open, with
-//!   the history's position captioned under the bar, the inspector's first
-//!   row says `live`, and the panes, which stay live, draw at half opacity.
+//!   theme's active colour runs along the canvas's edge, under the bar,
+//!   right of the filter bar while it is open and left of the inspector and
+//!   the side panel while they are open, with the history's position
+//!   captioned under the bar, the inspector's first row says `live`, and
+//!   the panes, which stay live, draw at half opacity.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
