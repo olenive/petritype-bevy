@@ -14,8 +14,9 @@
 //! avoids it too.
 //!
 //! The maths is in plain functions ([`zoom_about`], [`fit_room`],
-//! [`fit_view`], [`FitMargin::shrink`], [`screen_to_world`]) so that it can be tested without a
-//! window. [`CameraPlugin`] itself needs a primary `Window`, a `Camera2d`
+//! [`fit_view`], [`centre_in_room`], [`FitMargin::shrink`],
+//! [`screen_to_world`]) so that it can be tested without a window.
+//! [`CameraPlugin`] itself needs a primary `Window`, a `Camera2d`
 //! with an orthographic projection, and the mouse and keyboard input
 //! resources; under `DefaultPlugins` all of those are there, and a test can
 //! provide them by hand.
@@ -411,13 +412,21 @@ pub fn fit_view(bounds: Rect, window: Vec2, room: Rect) -> (Vec2, f32) {
     let scale = (bounds.width() / size.x)
         .max(bounds.height() / size.y)
         .max(f32::EPSILON);
-    // The camera's position is the world point at the window's centre; put
-    // the bounds' centre at the room's centre instead.
+    (centre_in_room(bounds.center(), room, window, scale), scale)
+}
+
+/// Where a camera stands for `target`, a point in the world, to be drawn at
+/// the centre of `room`, a part of a view `size` big, both in logical
+/// pixels with the origin top left, at `scale` world units a pixel. The
+/// camera's position is the world point at the view's centre, so it stands
+/// off `target` by the room's centre's offset from the view's, scaled, with
+/// the screen's y down and the world's up.
+pub(crate) fn centre_in_room(target: Vec2, room: Rect, size: Vec2, scale: f32) -> Vec2 {
     let offset = Vec2::new(
-        room.center().x - window.x / 2.0,
-        window.y / 2.0 - room.center().y,
+        room.center().x - size.x / 2.0,
+        size.y / 2.0 - room.center().y,
     );
-    (bounds.center() - offset * scale, scale)
+    target - offset * scale
 }
 
 /// Keeps [`UiPointer`] up to date from the UI's `Interaction`s: anything
@@ -774,6 +783,29 @@ mod tests {
         assert_eq!(
             pan(camera, 2.0, Vec2::new(10.0, 5.0)),
             camera + Vec2::new(-20.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn the_camera_centring_a_node_in_a_room_draws_it_at_the_rooms_centre() {
+        let target = Vec2::new(100_120.0, -99_940.0);
+        let size = Vec2::new(1280.0, 720.0);
+        for (room, scale) in [
+            (Rect::from_corners(Vec2::ZERO, size), 1.0),
+            (Rect::new(300.0, 52.0, 860.0, 720.0), 0.5),
+            (Rect::new(12.0, 44.0, 708.0, 528.0), 3.0),
+        ] {
+            let camera = centre_in_room(target, room, size, scale);
+            let drawn = screen_to_world(room.center(), size, camera, scale);
+            assert!(
+                drawn.distance(target) < 1e-2,
+                "{room:?} at {scale}: the room's centre shows {drawn}"
+            );
+        }
+        assert_eq!(
+            centre_in_room(target, Rect::from_corners(Vec2::ZERO, size), size, 2.0),
+            target,
+            "a room the whole view: the camera on the node"
         );
     }
 

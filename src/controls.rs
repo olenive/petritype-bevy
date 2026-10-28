@@ -1284,10 +1284,10 @@ fn key_tip(
 }
 
 /// Over a picture of the thumbnail row, at once, the tooltip names its net,
-/// and for a pane's picture which pane it is on the next line, `pane 1`, as
-/// the picture's [`tip`](ThumbnailPicture::tip) holds it while the panes
-/// have pictures. Moving off hides it: [`hover`] hides what no system
-/// shows.
+/// and for a pane's picture which pane it is on the next line, `pane 1`, or
+/// `pane 1, side panel and window` for the picture those two share, as the
+/// picture's [`tip`](ThumbnailPicture::tip) holds it while the panes have
+/// pictures. Moving off hides it: [`hover`] hides what no system shows.
 fn picture_tip(
     windows: Query<&Window, With<PrimaryWindow>>,
     pictures: Query<(&Interaction, &ThumbnailPicture)>,

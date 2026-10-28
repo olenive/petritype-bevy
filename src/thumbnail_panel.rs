@@ -23,10 +23,12 @@
 //! centred under the picture on one line; a label wider than its picture
 //! widens its column, the picture centred over it. Hovering a picture
 //! shows its net's name in the tooltip, and for a pane's picture `pane 1`,
-//! `pane 2` by its place in the row. The panel is at least [`MIN_WIDTH`] by
-//! [`MIN_HEIGHT`], a floor to point at, the row centred in it when that is
-//! more. With [`ThumbnailPanel::thumbnails_for_panes`] off the panel shows
-//! the canvas's picture alone, with no label and no tooltip. `M` hides and
+//! `pane 2` by its place in the row, or `pane 1, side panel and window`
+//! for the picture the side panel and an inner window share. The panel is
+//! at least [`MIN_WIDTH`] by [`MIN_HEIGHT`], a floor to point at, the row
+//! centred in it when that is more. With
+//! [`ThumbnailPanel::thumbnails_for_panes`] off the panel shows the
+//! canvas's picture alone, with no label and no tooltip. `M` hides and
 //! shows the panel; it is shown at first. While the [`History`] is on, the
 //! canvas's picture carries a 1 pixel outline in the theme's active colour,
 //! drawn outside it, which moves nothing: the history is the canvas's, and
@@ -93,12 +95,12 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 
 use crate::activity_window::{self, ActivityWindowRoot};
-use crate::camera::{FitMargin, ViewCamera, canvas_right_inset, canvas_room};
+use crate::camera::{FitMargin, ViewCamera, canvas_right_inset, canvas_room, centre_in_room};
 use crate::controls::{BAR_HEIGHT, ControlButton, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
 use crate::inner_nets::{InnerNets, Inners};
-use crate::inner_views::SidePanel;
+use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::LayoutRes;
 use crate::pane::Pane;
 use crate::pane_render::{PaneCamera, PaneView, pane_room, pane_window};
@@ -294,7 +296,9 @@ pub(crate) struct ThumbnailPicture {
     /// The net it shows.
     pub(crate) of: PictureOf,
     /// What the tooltip says over it, while the panes have pictures: its
-    /// net's name, and for a pane's, which pane.
+    /// net's name, and for a pane's, which pane, followed by
+    /// `, side panel and window` when the side panel and an inner window
+    /// share it.
     pub(crate) tip: Option<String>,
 }
 
@@ -908,7 +912,8 @@ struct Planned<'a> {
     label: Option<String>,
     /// The tooltip over it, while the panes have pictures: the label, and
     /// for a pane's picture `pane 1`, `pane 2` by its place on a line of its
-    /// own.
+    /// own, followed by `, side panel and window` when the side panel and an
+    /// inner window share it.
     tip: Option<String>,
 }
 
@@ -916,11 +921,14 @@ struct Planned<'a> {
 /// while [`ThumbnailPanel::thumbnails_for_panes`] is on, each pane's in
 /// the order [`Activities::views`] gives, every one at one cell size, the
 /// largest the panel's [`fit`](ThumbnailPanel::fit) gives every grid, and
-/// named by `name`. Empty while the canvas has no activity yet.
+/// named by `name`; a pane's tooltip names both panes when `shared` says
+/// the side panel and an inner window show its view. Empty while the
+/// canvas has no activity yet.
 fn plan_row<'a>(
     panel: &ThumbnailPanel,
     activities: Option<&'a Activities>,
     name: impl Fn(PictureOf) -> String,
+    shared: impl Fn(InnerViewId) -> bool,
 ) -> Vec<Planned<'a>> {
     let Some(activities) = activities else {
         return Vec::new();
@@ -956,6 +964,9 @@ fn plan_row<'a>(
                 .then(|| truncate(&name(of), TOOLTIP_CHARS));
             let tip = label.as_ref().map(|label| match of {
                 PictureOf::Canvas => label.clone(),
+                PictureOf::Pane(id) if shared(id) => {
+                    format!("{label}\npane {k}, side panel and window")
+                }
                 PictureOf::Pane(_) => format!("{label}\npane {k}"),
             });
             Planned {
@@ -996,6 +1007,12 @@ fn row_size(row: &[Planned]) -> Vec2 {
         .fold(Vec2::new(gaps, 0.0), |size, slot| {
             Vec2::new(size.x + slot.x, size.y.max(slot.y))
         })
+}
+
+/// Whether the side panel and an inner window both show `view`, and so
+/// share its picture, as the side panel and the window registry say.
+fn in_panel_and_window(side: &SidePanel, windows: &InnerWindows, view: InnerViewId) -> bool {
+    side.view() == Some(view) && windows.of_view(view).is_some()
 }
 
 /// What a picture's label names its net by: the canvas's net's name, the
@@ -1058,6 +1075,7 @@ fn place_stack(
     panel: Res<ThumbnailPanel>,
     inspector: Res<Inspector>,
     side: Res<SidePanel>,
+    inner_windows: Res<InnerWindows>,
     activities: Option<Res<Activities>>,
     inner: InnerNets,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -1095,7 +1113,12 @@ fn place_stack(
             node.display = display;
         }
     }
-    let row = plan_row(&panel, activities, |of| name_of(inner.get(), of));
+    let row = plan_row(
+        &panel,
+        activities,
+        |of| name_of(inner.get(), of),
+        |view| in_panel_and_window(&side, &inner_windows, view),
+    );
     let size = panel_size(row_size(&row));
     let left = Val::Px(-controls_shift(size.x));
     for mut node in &mut boxes {
@@ -1323,6 +1346,7 @@ fn show_row(
     activities: Option<Res<Activities>>,
     canvas_image: Option<Res<ThumbnailImage>>,
     inner: InnerNets,
+    (side, inner_windows): (Res<SidePanel>, Res<InnerWindows>),
     theme: Res<Theme>,
     mut images: Option<ResMut<Assets<Image>>>,
     rows: Query<(Entity, Option<&Children>), With<ThumbnailRow>>,
@@ -1333,7 +1357,12 @@ fn show_row(
     let Ok((row, children)) = rows.single() else {
         return;
     };
-    let plan = plan_row(&panel, activities.as_deref(), |of| name_of(inner.get(), of));
+    let plan = plan_row(
+        &panel,
+        activities.as_deref(),
+        |of| name_of(inner.get(), of),
+        |view| in_panel_and_window(&side, &inner_windows, view),
+    );
     let theme = *theme;
     let palette = theme.palette();
     // The columns there are, in the row's order.
@@ -1484,20 +1513,6 @@ pub(crate) fn cell_at(at: Vec2, columns: usize, rows: usize) -> Option<(usize, u
     let column = (x * columns as f32).floor() as usize;
     let row = (y * rows as f32).floor() as usize;
     (column < columns && row < rows).then_some((column, row))
-}
-
-/// Where a camera stands for `target`, a point in the world, to be drawn at
-/// the centre of `room`, a part of a view `size` big, both in logical
-/// pixels with the origin top left, at `scale` world units a pixel. The
-/// camera's position is the world point at the view's centre, so it stands
-/// off `target` by the room's centre's offset from the view's, scaled, with
-/// the screen's y down and the world's up.
-pub(crate) fn centre_in_room(target: Vec2, room: Rect, size: Vec2, scale: f32) -> Vec2 {
-    let offset = Vec2::new(
-        room.center().x - size.x / 2.0,
-        size.y / 2.0 - room.center().y,
-    );
-    target - offset * scale
 }
 
 /// A press on a cell of a picture pans the view the picture stands for to
@@ -1697,30 +1712,6 @@ mod tests {
         assert_eq!(cell_at(Vec2::new(0.5, 0.0), 3, 2), None, "off the right");
         assert_eq!(cell_at(Vec2::new(0.0, -0.6), 3, 2), None, "off the top");
         assert_eq!(cell_at(Vec2::ZERO, 0, 0), None, "an empty grid");
-    }
-
-    #[test]
-    fn the_camera_centring_a_node_in_a_room_draws_it_at_the_rooms_centre() {
-        use crate::camera::screen_to_world;
-        let target = Vec2::new(100_120.0, -99_940.0);
-        let size = Vec2::new(1280.0, 720.0);
-        for (room, scale) in [
-            (Rect::from_corners(Vec2::ZERO, size), 1.0),
-            (Rect::new(300.0, 52.0, 860.0, 720.0), 0.5),
-            (Rect::new(12.0, 44.0, 708.0, 528.0), 3.0),
-        ] {
-            let camera = centre_in_room(target, room, size, scale);
-            let drawn = screen_to_world(room.center(), size, camera, scale);
-            assert!(
-                drawn.distance(target) < 1e-2,
-                "{room:?} at {scale}: the room's centre shows {drawn}"
-            );
-        }
-        assert_eq!(
-            centre_in_room(target, Rect::from_corners(Vec2::ZERO, size), size, 2.0),
-            target,
-            "a room the whole view: the camera on the node"
-        );
     }
 
     /// The alpha of the pixel under `at`, measured from the glyph's centre.

@@ -4161,7 +4161,7 @@ mod tests {
         }
     }
 
-    // ----- a press on a pane's picture --------------------------------------
+    // ----- a press on a picture ---------------------------------------------
 
     /// The first place of the cabin and of the hold, `Door`.
     const DOOR: LayoutNode = LayoutNode::Place(PlaceId::new(0));
@@ -4372,35 +4372,49 @@ mod tests {
         pane.origin() + pane.layout().position_of(node).expect("laid out").to_bevy()
     }
 
-    /// The grid of `view`'s picture.
-    fn pane_grid(app: &App, view: crate::remote::InnerViewId) -> petritype_activity::Grid {
-        app.world()
-            .resource::<crate::thumbnail::Activities>()
-            .view(view)
-            .expect("the pane's activity")
-            .grid()
-            .clone()
+    /// The grid of the picture of `of`, the canvas's net or a pane's view.
+    fn picture_grid(app: &App, of: crate::thumbnail_panel::PictureOf) -> petritype_activity::Grid {
+        use crate::thumbnail_panel::PictureOf;
+        let activities = app.world().resource::<crate::thumbnail::Activities>();
+        match of {
+            PictureOf::Canvas => activities.canvas(),
+            PictureOf::Pane(view) => activities.view(view),
+        }
+        .expect("the picture's activity")
+        .grid()
+        .clone()
     }
 
-    /// The cell `node` has in the grid of `view`'s picture.
-    fn cell_of(app: &App, view: crate::remote::InnerViewId, node: LayoutNode) -> (usize, usize) {
-        let cell = pane_grid(app, view).cell_of(node).cloned().expect("a cell");
+    /// The cell `node` has in the grid of the picture of `of`.
+    fn cell_of(
+        app: &App,
+        of: crate::thumbnail_panel::PictureOf,
+        node: LayoutNode,
+    ) -> (usize, usize) {
+        let cell = picture_grid(app, of)
+            .cell_of(node)
+            .cloned()
+            .expect("a cell");
         (cell.column, cell.row)
     }
 
-    /// Presses the picture of `view` at the centre of its cell at `column`
+    /// Presses the picture of `of` at the centre of its cell at `column`
     /// and `row`, as Bevy UI reports a press there, and lets go after the
     /// frame.
-    fn press_cell(app: &mut App, view: crate::remote::InnerViewId, (column, row): (usize, usize)) {
-        use crate::thumbnail_panel::{PictureOf, ThumbnailPicture};
+    fn press_cell(
+        app: &mut App,
+        of: crate::thumbnail_panel::PictureOf,
+        (column, row): (usize, usize),
+    ) {
+        use crate::thumbnail_panel::ThumbnailPicture;
         let picture = app
             .world_mut()
             .query::<(Entity, &ThumbnailPicture)>()
             .iter(app.world())
-            .find(|(_, picture)| picture.of == PictureOf::Pane(view))
+            .find(|(_, picture)| picture.of == of)
             .map(|(entity, _)| entity)
-            .expect("the pane's picture");
-        let grid = pane_grid(app, view);
+            .expect("the picture");
+        let grid = picture_grid(app, of);
         let at = Vec2::new(
             (column as f32 + 0.5) / grid.columns() as f32 - 0.5,
             (row as f32 + 0.5) / grid.rows() as f32 - 0.5,
@@ -4435,8 +4449,9 @@ mod tests {
             at_room_centre(app, camera).distance(door) > 1.0,
             "{what}: Door is off the centre of the fit"
         );
-        let cell = cell_of(app, view, DOOR);
-        press_cell(app, view, cell);
+        let of = crate::thumbnail_panel::PictureOf::Pane(view);
+        let cell = cell_of(app, of, DOOR);
+        press_cell(app, of, cell);
         let centre = at_room_centre(app, camera);
         assert!(
             centre.distance(door) < 1e-2,
@@ -4480,6 +4495,17 @@ mod tests {
         let window = open_pane_window(&mut app, &handle, 0, crate::remote::testing::cabin(2));
         let panel = open_panel(&mut app, &handle, Json::Null);
         assert_eq!(panel.1, window.1, "one view of the cabin");
+        let tip = app
+            .world_mut()
+            .query::<&crate::thumbnail_panel::ThumbnailPicture>()
+            .iter(app.world())
+            .find(|picture| picture.of == crate::thumbnail_panel::PictureOf::Pane(window.1))
+            .and_then(|picture| picture.tip.clone());
+        assert_eq!(
+            tip.as_deref(),
+            Some("cabin\npane 1, side panel and window"),
+            "its tooltip names both panes"
+        );
         let door = (
             drawn_at(&app, panel.0, DOOR),
             drawn_at(&app, window.0, DOOR),
@@ -4500,7 +4526,8 @@ mod tests {
         let (mut app, handle) = pane_app();
         let (_, view, panel) = open_panel(&mut app, &handle, cabin_with_ramp());
         let (_, _, window) = open_pane_window(&mut app, &handle, 1, hold());
-        let grid = pane_grid(&app, view);
+        let of = crate::thumbnail_panel::PictureOf::Pane(view);
+        let grid = picture_grid(&app, of);
         let empty = (0..grid.rows())
             .flat_map(|row| (0..grid.columns()).map(move |column| (column, row)))
             .find(|&(column, row)| grid.at(column, row).is_none())
@@ -4511,7 +4538,7 @@ mod tests {
             canvas_camera(&mut app).1.truncate(),
         ];
 
-        press_cell(&mut app, view, empty);
+        press_cell(&mut app, of, empty);
         let after = [
             standing(&app, panel),
             standing(&app, window),
@@ -4548,5 +4575,112 @@ mod tests {
                 "{what}: back where its fit had it, {fitted}"
             );
         }
+    }
+
+    /// The world point the canvas's camera draws at the centre of the
+    /// canvas's room: the primary window below the bar, left of the
+    /// inspector and the side panel while they are open and right of the
+    /// filter bar while it is, less the app's margin.
+    fn at_canvas_room_centre(app: &mut App) -> Vec2 {
+        use crate::camera::{FitMargin, canvas_room, screen_to_world};
+        let world = app.world_mut();
+        let size = world
+            .query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
+            .single(world)
+            .expect("the primary window")
+            .size();
+        let room = canvas_room(
+            size,
+            world.resource::<Inspector>().open,
+            world.resource::<crate::inner_views::SidePanel>().open,
+            world
+                .get_resource::<FilterBar>()
+                .is_some_and(|bar| bar.open),
+        );
+        let room = world
+            .get_resource::<FitMargin>()
+            .copied()
+            .unwrap_or_default()
+            .shrink(room);
+        let (transform, projection) = world
+            .query_filtered::<(&Transform, &Projection), (With<Camera2d>, Without<crate::PaneCamera>)>()
+            .single(world)
+            .expect("the canvas's camera");
+        let Projection::Orthographic(ortho) = projection else {
+            panic!("an orthographic camera");
+        };
+        screen_to_world(
+            room.center(),
+            size,
+            transform.translation.truncate(),
+            ortho.scale,
+        )
+    }
+
+    #[test]
+    fn a_press_on_a_cell_of_the_canvas_picture_centres_its_node_in_the_canvas_room_and_stops_its_fit_unless_the_view_filter_leaves_the_node_out()
+     {
+        use crate::thumbnail_panel::PictureOf;
+        use crate::view::ViewFilter;
+        const DEPOT_NODE: LayoutNode = LayoutNode::Place(DEPOT);
+        let (mut app, handle) = pane_app();
+        let (_, _, panel) = open_panel(&mut app, &handle, crate::remote::testing::cabin(2));
+        let canvas = canvas_camera(&mut app).0;
+        let cameras = |app: &App| [standing(app, canvas), standing(app, panel)];
+        let fits = |app: &App| {
+            (
+                app.world().resource::<ViewCamera>().auto_fit,
+                pane_fits(app, panel),
+            )
+        };
+        assert_eq!(fits(&app), (true, true), "both frame their nets");
+
+        // A view filter showing `Platform@Depot` alone leaves `Depot` out of
+        // the drawing; the picture is of the whole net, so its cell is
+        // there, and a press on it moves nothing.
+        app.world_mut().resource_mut::<LayoutRes>().clustering = crate::Clustering::NamePrefix('@');
+        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("Platform");
+        app.update();
+        assert_eq!(
+            app.world().resource::<LayoutRes>().position_of(DEPOT_NODE),
+            None,
+            "Depot is not drawn"
+        );
+        let before = cameras(&app);
+        let cell = cell_of(&app, PictureOf::Canvas, DEPOT_NODE);
+        press_cell(&mut app, PictureOf::Canvas, cell);
+        assert_eq!(cameras(&app), before, "no camera moved");
+        assert_eq!(fits(&app), (true, true), "and both still frame their nets");
+
+        // The whole net again: a press on Depot's cell draws Depot at the
+        // centre of the canvas's room, left of the open side panel.
+        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::All;
+        app.update();
+        assert!(app.world().resource::<crate::inner_views::SidePanel>().open);
+        let depot = app
+            .world()
+            .resource::<LayoutRes>()
+            .position_of(DEPOT_NODE)
+            .expect("Depot is drawn")
+            .to_bevy();
+        assert!(
+            at_canvas_room_centre(&mut app).distance(depot) > 1.0,
+            "Depot is off the centre of the canvas's room"
+        );
+        let before = cameras(&app);
+        let cell = cell_of(&app, PictureOf::Canvas, DEPOT_NODE);
+        press_cell(&mut app, PictureOf::Canvas, cell);
+        let centre = at_canvas_room_centre(&mut app);
+        assert!(
+            centre.distance(depot) < 1e-2,
+            "Depot {depot} at the centre of the canvas's room, {centre}"
+        );
+        assert_ne!(cameras(&app)[0], before[0], "the canvas's camera moved");
+        assert_eq!(cameras(&app)[1], before[1], "the panel's camera stayed");
+        assert_eq!(
+            fits(&app),
+            (false, true),
+            "the canvas stopped framing its net, and the panel frames its own"
+        );
     }
 }

@@ -132,7 +132,9 @@
 //!   corner ([`ThumbnailPanel`]), first in a row with a picture beside it
 //!   for each pane, painted by the same painter from the pane's live model,
 //!   every picture at one cell size, labelled with its net's name, and
-//!   named in the tooltip with its pane, `pane 1`;
+//!   named in the tooltip with its pane, `pane 1`, or
+//!   `pane 1, side panel and window` for the picture the side panel and an
+//!   inner window share;
 //!   [`ThumbnailPanel::thumbnails_for_panes`], on by default, turns the
 //!   panes' pictures off. A click on a cell of a picture pans the view the
 //!   picture stands for, the canvas's camera or the pane's own, to its
