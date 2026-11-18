@@ -1,0 +1,250 @@
+//! A net inside a program that is already running: the program hosts it
+//! with `petritype_runner::HostServer`, fires it from its own code, and the
+//! view attaches over TCP with `RemoteNet::attach` and watches.
+//!
+//! The program here is the test itself: it holds the server, fires the net
+//! between frames and serves the connection, as a game would on its tick.
+
+mod common;
+
+use std::time::Instant;
+
+use common::*;
+use petritype::Nested;
+use petritype_bevy::ViewMode;
+use petritype_runner::HostServer;
+
+/// How long any one wait may take before the test fails.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a wait sleeps between frames.
+const NAP: Duration = Duration::from_millis(2);
+
+// ----- the program's net ------------------------------------------------------
+
+/// What a machine runs by: a net of its own.
+struct Machine {
+    rules: Net,
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Machine")
+    }
+}
+
+impl Nested for Machine {
+    fn nets(&self) -> Vec<(&str, &Net)> {
+        vec![("rules", &self.rules)]
+    }
+
+    fn nets_mut(&mut self) -> Vec<(&str, &mut Net)> {
+        vec![("rules", &mut self.rules)]
+    }
+}
+
+/// `Fuel -Burn-> Ash`, holding three units of fuel.
+fn rules() -> Net {
+    let mut b = NetBuilder::new();
+    let fuel = b.place::<u32>("Fuel");
+    let ash = b.place::<u32>("Ash");
+    b.seed(fuel, [1, 2, 3]);
+    b.transition("Burn", (TakeEdge(fuel),), (ash,), |n: u32| (n,));
+    b.build().expect("the rules build")
+}
+
+/// `world`: `Ticks -Tick-> Done`, two ticks waiting, and `Machines` holding
+/// one machine, which burns fuel by its own rules.
+fn world() -> Net {
+    let mut b = NetBuilder::new();
+    let ticks = b.place::<u32>("Ticks");
+    let done = b.place::<u32>("Done");
+    let machines = b.place_nested::<Machine>("Machines");
+    b.seed(ticks, [1, 2]);
+    b.seed(machines, [Machine { rules: rules() }]);
+    b.transition("Tick", (TakeEdge(ticks),), (done,), |n: u32| (n,));
+    b.build().expect("the world builds")
+}
+
+// ----- the harness ------------------------------------------------------------
+
+/// The program's side, listening on a free loopback port.
+fn program() -> HostServer {
+    HostServer::bind("127.0.0.1:0", "world", world()).expect("a free port")
+}
+
+/// A read-only view attached to `server`.
+fn attached(server: &HostServer) -> App {
+    let remote = RemoteNet::attach(server.local_addr()).expect("the program is listening");
+    let mut app = headless(remote);
+    app.insert_resource(ViewMode::ReadOnly);
+    app
+}
+
+/// Runs frames, serving the program's connection between them, until
+/// `done`.
+#[track_caller]
+fn wait_for(app: &mut App, server: &mut HostServer, what: &str, done: impl Fn(&mut App) -> bool) {
+    let started = Instant::now();
+    loop {
+        server.serve();
+        update(app);
+        if done(app) {
+            return;
+        }
+        let closed = matches!(phase(app), Phase::Closed(_));
+        assert!(
+            !closed && started.elapsed() < PATIENCE,
+            "{} waiting for {what}: phase {:?}",
+            if closed { "closed" } else { "timed out" },
+            phase(app),
+        );
+        std::thread::sleep(NAP);
+    }
+}
+
+fn place_named(app: &mut App, name: &'static str) -> PlaceId {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| {
+            net.view()
+                .places()
+                .into_iter()
+                .find(|place| place.name == name)
+                .map(|place| place.id)
+        })
+        .expect("the reader runs")
+        .unwrap_or_else(|| panic!("no place named {name}"))
+}
+
+fn count_in(app: &mut App, place: PlaceId) -> usize {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().count(place))
+        .expect("the reader runs")
+}
+
+// ----- the tests --------------------------------------------------------------
+
+#[test]
+fn attaching_shows_the_net_as_the_program_holds_it() {
+    let mut server = program();
+    let mut app = attached(&server);
+    wait_for(&mut app, &mut server, "the view to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    assert_eq!(remote(&app).net_name(), Some("world"));
+    assert_eq!(remote(&app).runtime(), Some("rust"));
+    assert!(remote(&app).running(), "the program fires it");
+    assert!(!remote(&app).can_project(), "a host takes no set_filter");
+
+    let (ticks, done) = (
+        place_named(&mut app, "Ticks"),
+        place_named(&mut app, "Done"),
+    );
+    assert_eq!(
+        (count_in(&mut app, ticks), count_in(&mut app, done)),
+        (2, 0)
+    );
+    assert_mirror_exact(&mut app);
+    assert_eq!(server.viewers(), 1);
+}
+
+#[test]
+fn the_view_follows_what_the_program_fires() {
+    let mut server = program();
+    let mut app = attached(&server);
+    wait_for(&mut app, &mut server, "the view to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    let (ticks, done) = (
+        place_named(&mut app, "Ticks"),
+        place_named(&mut app, "Done"),
+    );
+
+    let fired = server.change(|net| net.step());
+    assert!(fired.expect("the body does not fail").is_some());
+    wait_for(&mut app, &mut server, "the first tick", move |app| {
+        count_in(app, done) == 1
+    });
+    assert_eq!(count_in(&mut app, ticks), 1);
+    assert_eq!(remote(&app).marking_version(), 1);
+    assert_eq!(phase(&app), Phase::Live, "no gap, so no resync");
+}
+
+#[test]
+fn a_view_attached_late_reads_the_state_as_it_is() {
+    let mut server = program();
+    for _ in 0..2 {
+        server
+            .change(|net| net.step())
+            .expect("the body does not fail");
+    }
+    let mut app = attached(&server);
+    wait_for(&mut app, &mut server, "the view to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    let done = place_named(&mut app, "Done");
+    assert_eq!(count_in(&mut app, done), 2);
+    assert_eq!(remote(&app).marking_version(), 2);
+}
+
+#[test]
+fn the_view_descends_into_a_net_a_token_holds_and_follows_it() {
+    let mut server = program();
+    let mut app = attached(&server);
+    wait_for(&mut app, &mut server, "the view to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    let machines = place_named(&mut app, "Machines");
+    let machine = tokens_in(&mut app, machines)[0];
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(machines, machine),
+        "a host addresses inner nets"
+    );
+    wait_for(&mut app, &mut server, "the machine's rules", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("rules")
+    });
+    let (fuel, ash) = (place_named(&mut app, "Fuel"), place_named(&mut app, "Ash"));
+    assert_eq!((count_in(&mut app, fuel), count_in(&mut app, ash)), (3, 0));
+
+    // The world's own ticks first, then one firing inside the machine.
+    for _ in 0..3 {
+        let step = server.change(|net| net.step_deep());
+        assert!(step.expect("the body does not fail").is_some());
+    }
+    wait_for(&mut app, &mut server, "the first burn", move |app| {
+        count_in(app, ash) == 1
+    });
+    assert_eq!(count_in(&mut app, fuel), 2);
+    assert_mirror_exact(&mut app);
+
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    wait_for(&mut app, &mut server, "the world again", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("world")
+    });
+    let done = place_named(&mut app, "Done");
+    assert_eq!(count_in(&mut app, done), 2);
+}
+
+#[test]
+fn the_program_going_away_closes_the_view() {
+    let mut server = program();
+    let mut app = attached(&server);
+    wait_for(&mut app, &mut server, "the view to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    drop(server);
+    let started = Instant::now();
+    while !matches!(phase(&app), Phase::Closed(_)) {
+        assert!(started.elapsed() < PATIENCE, "the view never closed");
+        update(&mut app);
+        std::thread::sleep(NAP);
+    }
+}
+
+#[test]
+fn attaching_where_nothing_listens_fails_at_once() {
+    let address = program().local_addr();
+    // The program above is gone by now, and its port with it.
+    assert!(RemoteNet::attach(address).is_err());
+}

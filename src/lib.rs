@@ -69,7 +69,12 @@
 //!   [`RemoteNet::spawn`] starts the process itself over a
 //!   [`ChildTransport`], its stdin and stdout, and keeps its stderr in
 //!   [`RemoteNet::log`]; the `remote` example spawns either runner from the
-//!   command line. [`ScriptedTransport`] plays the process in a test. With
+//!   command line. [`RemoteNet::attach`] reaches a net inside a program
+//!   that is already running and hosts it with `petritype-runner`'s
+//!   `HostServer`, over a [`TcpTransport`]: there is no `describe` or
+//!   `load`, the program fires its own net and answers reads only, and the
+//!   view is made [`ViewMode::ReadOnly`]. [`ScriptedTransport`] plays the
+//!   process in a test. With
 //!   the `http` feature, `RemoteNet::connect_http` reaches a net already
 //!   loaded on a petritype-server worker over `HttpTransport`: requests
 //!   become the server's HTTP routes, notifications arrive as server-sent
@@ -312,7 +317,7 @@ pub use reader::{
 pub use remote::HttpTransport;
 pub use remote::{
     Address, ChildTransport, InnerStatus, InnerViewId, OuterTouch, Peek, Phase, QueryAnswer,
-    QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
+    QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TcpTransport, TokenValue, Transport,
     TransportError,
 };
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};

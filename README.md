@@ -600,6 +600,34 @@ when it reopens, and the viewer sets it again; a filter it still holds that
 the viewer does not project is cleared. DESIGN.md §3.4 to §3.6 have the
 routes and the rules.
 
+### A net inside a running program
+
+A program that builds a net and fires it from its own code, a game or a
+simulation, can host it with `petritype-runner`'s `HostServer`, which
+listens on a TCP port. The viewer attaches to it while it runs:
+
+```
+cargo run --example remote -- --attach 127.0.0.1:7878
+```
+
+The program fires its net itself, so the view is read-only: there is no
+Step, Repeat Step, Activate or Reset, and the legend's controls are dim.
+Everything that only reads works as over a pipe, tokens that hold nets
+included: descend, the side panel, a window and the peek. The token filter
+works on what the view holds; **Project** is not offered, since a host
+takes no `set_filter`. There is no `describe` or `load`: the first request
+is `get_state`, so a view attached late starts from the state as it is.
+Closing the window leaves the program running; if the program exits, the
+status line says the connection closed. In code:
+
+```rust
+.insert_resource(ViewMode::ReadOnly)
+.insert_resource(RemoteNet::attach("127.0.0.1:7878")?)
+```
+
+`TcpTransport` is the transport underneath. Several viewers may attach to
+one program at once.
+
 ## Layout
 
 Places and transitions are ranked top to bottom by their longest path from a

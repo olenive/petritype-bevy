@@ -59,7 +59,9 @@ pub(crate) use inner::{GONE, GONE_BECAUSE, Inner, holds_not};
 pub use inner::{InnerStatus, InnerViewId, OuterTouch, Peek};
 pub(crate) use mirror::Mirror;
 use mirror::Touch;
-pub use transport::{ChildTransport, ScriptedHandle, ScriptedTransport, Transport, TransportError};
+pub use transport::{
+    ChildTransport, ScriptedHandle, ScriptedTransport, TcpTransport, Transport, TransportError,
+};
 use wire::{HeldFilter, Line, Notification};
 
 /// The protocol version this viewer speaks.
@@ -540,6 +542,40 @@ impl RemoteNet {
     /// connection instead: [`phase`](RemoteNet::phase) says why.
     pub fn spawn(command: Command, net: Option<&str>, params: Value) -> io::Result<Self> {
         Ok(Self::connect(ChildTransport::spawn(command)?, net, params))
+    }
+
+    /// Attaches to a program that hosts its own net and listens at
+    /// `address`, with [`TcpTransport::connect`]; see
+    /// [`connect`](RemoteNet::connect). There is no handshake: the first
+    /// frame sends `get_state`.
+    ///
+    /// The program fires its net itself and answers reads only, so insert
+    /// [`ViewMode::ReadOnly`](crate::ViewMode::ReadOnly) beside the
+    /// connection:
+    ///
+    /// ```no_run
+    /// use bevy::prelude::*;
+    /// use petritype_bevy::{PetritypePlugin, RemoteNet, ViewMode};
+    ///
+    /// let remote = RemoteNet::attach("127.0.0.1:7878").expect("the program is listening");
+    /// App::new()
+    ///     .add_plugins((DefaultPlugins, PetritypePlugin))
+    ///     .insert_resource(ViewMode::ReadOnly)
+    ///     .insert_resource(remote)
+    ///     .run();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When nothing listens at the address. Anything that goes wrong once
+    /// connected, the program exiting above all, closes the connection
+    /// instead: [`phase`](RemoteNet::phase) says why.
+    pub fn attach(address: impl std::net::ToSocketAddrs) -> io::Result<Self> {
+        Ok(Self::connect(
+            TcpTransport::connect(address)?,
+            None,
+            json!({}),
+        ))
     }
 
     /// Connects to the net `net_id`, already loaded on a petritype-server

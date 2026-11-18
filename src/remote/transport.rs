@@ -1,11 +1,13 @@
 //! How lines reach a net process and come back: the [`Transport`] trait,
-//! [`ChildTransport`], a net process on pipes, and [`ScriptedTransport`],
-//! the one a test drives by hand. The third, `HttpTransport`, a net on a
+//! [`ChildTransport`], a net process on pipes, [`TcpTransport`], a net
+//! inside a program that is already running, and [`ScriptedTransport`], the
+//! one a test drives by hand. The fourth, `HttpTransport`, a net on a
 //! petritype-server worker, is in `http.rs` behind the `http` feature.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,9 +21,10 @@ use serde_json::Value;
 /// [`RemoteNet`](crate::RemoteNet) owns one and calls it once per frame from
 /// a system, so nothing here may block: [`receive`](Transport::receive)
 /// hands back whatever has arrived and returns at once. A child process on
-/// pipes is one implementation ([`ChildTransport`]); [`ScriptedTransport`]
-/// is another, for tests; `HttpTransport`, with the `http` feature, is the
-/// third.
+/// pipes is one implementation ([`ChildTransport`]); a TCP connection to a
+/// program that hosts its own net is another ([`TcpTransport`]);
+/// [`ScriptedTransport`] is a third, for tests; `HttpTransport`, with the
+/// `http` feature, is the fourth.
 pub trait Transport: Send + Sync + 'static {
     /// Writes one request line. The line comes without a trailing newline;
     /// the transport adds it.
@@ -297,6 +300,126 @@ impl fmt::Debug for ChildTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChildTransport")
             .field("pid", &self.child.id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A net inside a program that is already running, reached over TCP: the
+/// program hosts its own net with `petritype_runner::HostServer` and this
+/// is a viewer attaching to it.
+///
+/// The connection carries the protocol as newline-delimited JSON, as a
+/// net process's pipes do. The far end already holds its net and reads it
+/// out, nothing more:
+///
+/// - there is no `describe` or `load`
+///   ([`skips_handshake`](Transport::skips_handshake) is true), so the
+///   connection starts at [`Syncing`](crate::Phase::Syncing) and its first
+///   request is `get_state`;
+/// - the program fires and changes its own net, and refuses `step`,
+///   `start`, `stop`, `reset`, `inject` and `press` as `unsupported`, so
+///   the view belongs in [`ViewMode::ReadOnly`](crate::ViewMode::ReadOnly);
+/// - it takes no `set_filter` ([`sets_filters`](Transport::sets_filters) is
+///   false): the token filter works on what the view holds, and the
+///   connection is not projected.
+///
+/// Inner nets are addressed as over a pipe, so every inner view works.
+///
+/// [`connect`](TcpTransport::connect) opens the connection and starts one
+/// thread that reads lines as they come, so
+/// [`receive`](Transport::receive) only drains what has arrived. Once the
+/// program has closed the connection and every line before the end has been
+/// handed over, `receive` fails. Dropping it closes the connection; the
+/// program goes on. [`RemoteNet::attach`](crate::RemoteNet::attach) makes
+/// one and connects to it:
+///
+/// ```no_run
+/// use petritype_bevy::RemoteNet;
+///
+/// let remote = RemoteNet::attach("127.0.0.1:7878").expect("the program is listening");
+/// # drop(remote);
+/// ```
+pub struct TcpTransport {
+    stream: TcpStream,
+    /// A `Mutex` only because a `Receiver` is not `Sync`.
+    incoming: Mutex<Receiver<String>>,
+    /// Set by the first failure to write; every later `send` repeats it.
+    send_error: Option<TransportError>,
+    /// Set once the connection has ended and every line has been handed
+    /// over; every later `receive` repeats it.
+    receive_error: Option<TransportError>,
+}
+
+impl TcpTransport {
+    /// Connects to a program hosting a net at `address`, for example
+    /// `"127.0.0.1:7878"`, and reads what it sends on a thread.
+    ///
+    /// # Errors
+    ///
+    /// When nothing listens at the address, it cannot be resolved, or the
+    /// reading thread cannot be started.
+    pub fn connect(address: impl ToSocketAddrs) -> io::Result<TcpTransport> {
+        let stream = TcpStream::connect(address)?;
+        // Requests are single small lines, each waiting for its answer.
+        stream.set_nodelay(true)?;
+        let incoming = read_lines("petritype host connection", stream.try_clone()?)?;
+        Ok(TcpTransport {
+            stream,
+            incoming: Mutex::new(incoming),
+            send_error: None,
+            receive_error: None,
+        })
+    }
+}
+
+impl Transport for TcpTransport {
+    fn send(&mut self, line: &str) -> Result<(), TransportError> {
+        if let Some(error) = &self.send_error {
+            return Err(error.clone());
+        }
+        let mut framed = String::with_capacity(line.len() + 1);
+        framed.push_str(line);
+        framed.push('\n');
+        self.stream.write_all(framed.as_bytes()).map_err(|error| {
+            let error = TransportError(format!("could not write to the host program: {error}"));
+            self.send_error = Some(error.clone());
+            error
+        })
+    }
+
+    fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+        if let Some(error) = &self.receive_error {
+            return Err(error.clone());
+        }
+        let (lines, ended) = drain(&mut self.incoming);
+        if ended && lines.is_empty() {
+            let error = TransportError("the host program closed the connection".into());
+            self.receive_error = Some(error.clone());
+            return Err(error);
+        }
+        Ok(lines)
+    }
+
+    fn skips_handshake(&self) -> bool {
+        true
+    }
+
+    fn sets_filters(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for TcpTransport {
+    fn drop(&mut self) {
+        // Ends the reading thread, which holds a clone of the connection.
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+impl fmt::Debug for TcpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TcpTransport")
+            .field("peer", &self.stream.peer_addr().ok())
             .finish_non_exhaustive()
     }
 }

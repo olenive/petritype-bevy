@@ -53,11 +53,22 @@
 //! keeps in its history. A token of scope `read` is enough to watch; the
 //! controls need `operate`. There is no command and no `--param`: the net
 //! is loaded, with its parameters, on the server's page.
+//!
+//! The third form attaches to a program that is already running and hosts
+//! its own net (a game, a simulation) with `petritype_runner::HostServer`:
+//!
+//! ```text
+//! cargo run --example remote -- --attach 127.0.0.1:7878
+//! ```
+//!
+//! The program fires its net itself, so the view is read-only: there is no
+//! Step, Activate or Reset, and the rest, inner views included, works as
+//! above. Closing the window leaves the program running.
 
 use std::process::{Command, ExitCode};
 
 use bevy::prelude::*;
-use petritype_bevy::{PetritypePlugin, RemoteNet};
+use petritype_bevy::{PetritypePlugin, RemoteNet, ViewMode};
 use serde_json::{Map, Value};
 
 /// What the command line asks for.
@@ -67,12 +78,15 @@ struct Args {
     command: Vec<String>,
     /// A petritype-server's base URL, for the second form.
     server: Option<String>,
+    /// The address a program hosting its own net listens on, for the third.
+    attach: Option<String>,
 }
 
 /// What to print when the command line is not understood.
 const USAGE: &str = "\
 usage: cargo run --example remote -- [--net NAME] [--param KEY=VALUE]... -- COMMAND [ARGS...]
        cargo run --example remote --features http -- --server URL --net NET_ID
+       cargo run --example remote -- --attach ADDRESS
 
 Spawns COMMAND as a net process, loads NAME (or the first net it describes)
 with the given parameters, and shows it. A VALUE that is JSON is read as
@@ -82,6 +96,10 @@ With --server, shows the net NET_ID already loaded on that petritype-server
 instead, with the personal access token in the PETRITYPE_TOKEN environment
 variable (scope read to watch, operate to drive it). It takes no COMMAND and
 no --param, and needs the http feature.
+
+With --attach, shows the net a running program hosts at ADDRESS (for example
+127.0.0.1:7878), read-only: the program fires it, the view watches. It takes
+nothing else.
 
 The conformance net under the Python runner:
   cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
@@ -110,12 +128,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
         params: Map::new(),
         command: Vec::new(),
         server: None,
+        attach: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Err(true),
             "--net" => parsed.net = Some(args.next().ok_or(false)?),
             "--server" => parsed.server = Some(args.next().ok_or(false)?),
+            "--attach" => parsed.attach = Some(args.next().ok_or(false)?),
             "--param" => {
                 let pair = args.next().ok_or(false)?;
                 let (key, value) = pair.split_once('=').ok_or(false)?;
@@ -131,10 +151,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
             _ => return Err(false),
         }
     }
-    let understood = match parsed.server {
+    let understood = match (&parsed.server, &parsed.attach) {
+        // The program holds its one net already.
+        (None, Some(_)) => {
+            parsed.command.is_empty() && parsed.params.is_empty() && parsed.net.is_none()
+        }
         // The net is loaded on the server, with its parameters.
-        Some(_) => parsed.command.is_empty() && parsed.params.is_empty() && parsed.net.is_some(),
-        None => !parsed.command.is_empty(),
+        (Some(_), None) => {
+            parsed.command.is_empty() && parsed.params.is_empty() && parsed.net.is_some()
+        }
+        (None, None) => !parsed.command.is_empty(),
+        (Some(_), Some(_)) => false,
     };
     if !understood {
         return Err(false);
@@ -176,15 +203,27 @@ fn main() -> ExitCode {
             return ExitCode::from(if help { 0 } else { 2 });
         }
     };
-    let (remote, title) = match &args.server {
-        Some(server) => {
+    let view_mode = match args.attach {
+        // The program fires its own net: the view only watches.
+        Some(_) => ViewMode::ReadOnly,
+        None => ViewMode::Interactive,
+    };
+    let (remote, title) = match (&args.server, &args.attach) {
+        (_, Some(address)) => match RemoteNet::attach(address.as_str()) {
+            Ok(remote) => (remote, format!("petritype - attached: {address}")),
+            Err(error) => {
+                eprintln!("could not attach to a program at {address}: {error}");
+                return ExitCode::from(1);
+            }
+        },
+        (Some(server), None) => {
             let net_id = args.net.as_deref().unwrap_or_default();
             match on_server(server, net_id) {
                 Ok(remote) => (remote, format!("petritype - server: {net_id}")),
                 Err(code) => return code,
             }
         }
-        None => {
+        (None, None) => {
             let mut command = Command::new(&args.command[0]);
             command.args(&args.command[1..]);
             let params = Value::Object(args.params);
@@ -209,6 +248,7 @@ fn main() -> ExitCode {
             ..default()
         }))
         .add_plugins(PetritypePlugin)
+        .insert_resource(view_mode)
         // In place of a `NetRes`: the net lives in the process (or on the
         // server), and Reset asks it, so no `NetFactory` either.
         .insert_resource(remote)
