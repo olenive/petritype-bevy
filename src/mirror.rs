@@ -647,25 +647,38 @@ fn shown(
 
 /// Everything one pass of [`mirror_events`] writes through, gathered so
 /// that the per-event helpers take one argument instead of eight.
+/// What a pass knows of a token entity it spawned, whose components are not
+/// in the world yet.
+pub(crate) struct Spawned {
+    /// Where it starts out.
+    at: Vec2,
+    /// The arrow it is to take out of the transition that produced it, up
+    /// to its place; empty for a token that snaps into its slot.
+    inbound: Vec<Vec2>,
+    /// How long it waits before it moves.
+    hold: Duration,
+}
+
 pub(crate) struct Apply<'a, 'w, 's> {
     pub(crate) commands: &'a mut Commands<'w, 's>,
     pub(crate) index: &'a mut ViewIndex,
     pub(crate) dirty: &'a mut DirtyPlaces,
     pub(crate) layout: &'a Layout,
     pub(crate) view: &'a NetView<'a>,
-    pub(crate) transforms: &'a Query<'a, 'a, &'static Transform>,
+    pub(crate) transforms: &'a Query<'a, 'a, (&'static Transform, Option<&'static Tween>)>,
     /// The places to light up, applied once the pass is over.
     pub(crate) highlights: Vec<(PlaceId, PlaceState)>,
-    /// Where the entities spawned during this pass start out: they are not
-    /// in the world until the commands are applied, so a token produced and
-    /// consumed in one frame is found here.
-    pub(crate) spawned: HashMap<Entity, Vec2>,
+    /// The entities spawned during this pass: they are not in the world
+    /// until the commands are applied, so a token produced and consumed in
+    /// one frame is found here.
+    pub(crate) spawned: HashMap<Entity, Spawned>,
     /// How long a move started now takes.
     pub(crate) tween: Duration,
     /// How long a token arriving from a transition waits before it moves:
     /// zero, except for a remote net while a step's inputs may still be
-    /// travelling (DESIGN §4.4), and in a pane for the outputs of a firing
-    /// reported in one piece.
+    /// travelling (DESIGN §4.4), for the outputs of a remote firing
+    /// reported in one piece outside Activate, and in a pane for the
+    /// outputs of any firing reported in one piece.
     pub(crate) hold: Duration,
     /// The pane whose drawing this is, whose root every token spawned is a
     /// child of; `None` for the canvas.
@@ -716,6 +729,7 @@ impl Apply<'_, '_, '_> {
         if let Some(colour) = self.view.colour(place, token) {
             entity.insert(TokenColour(colour));
         }
+        let mut inbound = Vec::new();
         match route {
             None => {
                 entity.insert(Unplaced);
@@ -727,6 +741,7 @@ impl Apply<'_, '_, '_> {
                 if let Some(ghost) = via {
                     entity.insert(ViaGhost(ghost));
                 }
+                inbound.clone_from(&route);
                 entity.insert(Inbound(route));
             }
         }
@@ -734,13 +749,26 @@ impl Apply<'_, '_, '_> {
             entity.insert((InPane(root), ChildOf(root)));
         }
         let entity = entity.id();
-        self.spawned.insert(entity, start);
+        self.spawned.insert(
+            entity,
+            Spawned {
+                at: start,
+                inbound,
+                hold: self.hold,
+            },
+        );
         self.index.tokens.insert(token, entity);
     }
 
     /// Turns the entity for a consumed token into a [`Departing`] one,
     /// travelling from wherever it is now along the arrow of its input edge
     /// to the centre of the transition that took it ([`route::route_in`]).
+    ///
+    /// A token taken while it is still on its way into the place, on the
+    /// arrow out of the transition that produced it, goes the rest of that
+    /// arrow first, in the same move: it keeps to the arrows rather than
+    /// cutting across the canvas, and keeps whatever wait it had left. A
+    /// net that fires faster than the view plays does this all the time.
     ///
     /// Through a ghost of the place it starts at the ghost, not at its slot,
     /// and a transition the view does not show (it is filtered out) takes
@@ -758,16 +786,26 @@ impl Apply<'_, '_, '_> {
             .layout
             .ghost_position(place, transition, GhostSide::Input)
             .map(ToBevy::to_bevy);
-        let from = ghost
-            .or_else(|| {
-                self.transforms
-                    .get(entity)
-                    .map(|t| t.translation.truncate())
-                    .ok()
-            })
-            .or_else(|| self.spawned.get(&entity).copied())
-            .unwrap_or_default();
-        let route = route::route_in(self.layout, from, place, transition).unwrap_or_default();
+        // The way it still has to go to reach its place, and how long it
+        // has yet to wait before going.
+        let (mut route, wait) = match (ghost, self.transforms.get(entity)) {
+            (Some(ghost), _) => (vec![ghost], Duration::ZERO),
+            (None, Ok((_, Some(tween)))) if !tween.is_straight() && !tween.is_finished() => {
+                (tween.remaining(), tween.delay.saturating_sub(tween.elapsed))
+            }
+            (None, Ok((transform, _))) => (vec![transform.translation.truncate()], Duration::ZERO),
+            (None, Err(_)) => match self.spawned.get(&entity) {
+                Some(spawned) if !spawned.inbound.is_empty() => {
+                    (spawned.inbound.clone(), spawned.hold)
+                }
+                Some(spawned) => (vec![spawned.at], Duration::ZERO),
+                None => (vec![Vec2::ZERO], Duration::ZERO),
+            },
+        };
+        let from = route.first().copied().unwrap_or_default();
+        let reached = route.last().copied().unwrap_or_default();
+        let onward = route::route_in(self.layout, reached, place, transition).unwrap_or_default();
+        route.extend(onward.into_iter().skip(1));
         let mut entity = self.commands.entity(entity);
         entity
             .remove::<(
@@ -781,7 +819,7 @@ impl Apply<'_, '_, '_> {
             )>()
             .insert((
                 Departing { transition, token },
-                Tween::along(route, self.tween),
+                Tween::along(route, self.tween).delayed(wait),
             ));
         if ghost.is_some() {
             entity.insert(Transform::from_translation(from.extend(TOKEN_Z)));
@@ -828,6 +866,11 @@ impl Apply<'_, '_, '_> {
 /// one-piece runtime reports a firing as one `fired`, and a fast body can
 /// land in the same frame it launched; either way the playback reads as in,
 /// then out (DESIGN §4.4).
+///
+/// So do the outputs of a remote firing told in one piece that nobody here
+/// asked for: a net whose program fires it itself, or that another viewer
+/// steps, tells each firing as one `fired` with both halves at once. Under
+/// Activate they do not wait, as nothing does there.
 #[allow(clippy::too_many_arguments)]
 fn mirror_events(
     mut commands: Commands,
@@ -838,7 +881,7 @@ fn mirror_events(
     mode: Res<RunMode>,
     pace: Res<Pace>,
     stepper: Res<Stepper>,
-    transforms: Query<&'static Transform>,
+    transforms: Query<(&'static Transform, Option<&'static Tween>)>,
     mut places: Query<&mut PlaceView>,
     mut out: MessageWriter<PetritypeEvent>,
 ) {
@@ -865,6 +908,11 @@ fn mirror_events(
     } else {
         Duration::ZERO
     };
+    let one_piece_hold = if view.remote().is_some() && *mode != RunMode::Activate {
+        tween
+    } else {
+        hold
+    };
     let mut apply = Apply {
         commands: &mut commands,
         index: &mut index,
@@ -879,6 +927,11 @@ fn mirror_events(
         root: None,
     };
     for event in events {
+        apply.hold = if matches!(event, NetEvent::Fired { .. }) {
+            one_piece_hold
+        } else {
+            hold
+        };
         apply.event(&event);
         out.write(PetritypeEvent(event));
     }

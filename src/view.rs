@@ -202,7 +202,10 @@ pub struct FilteredOut;
 ///
 /// The mirror puts one on a token entity whenever its target changes, always
 /// starting from where the entity is *now*, so a token retargeted mid-flight
-/// turns from where it was rather than jumping.
+/// turns from where it was rather than jumping. A token taken by a
+/// transition while it is still on an arrow into its place does not turn at
+/// all: it goes the rest of that arrow, then the arrow into the transition
+/// ([`remaining`](Tween::remaining)).
 ///
 /// The wait, [`delay`](Tween::delay), is zero everywhere but one place: a
 /// remote firing reported in one piece under a step, whose produced tokens
@@ -362,6 +365,27 @@ impl Tween {
             at = next;
         }
         self.to
+    }
+
+    /// The path still ahead: where the entity is right now, then every
+    /// point it has yet to pass, `to` last. The whole path while it waits,
+    /// and `to` alone once it is over.
+    pub fn remaining(&self) -> Vec<Vec2> {
+        let mut left = self.progress() * self.length();
+        let mut at = self.from;
+        let mut ahead = self.corners().iter().copied().chain([self.to]);
+        for next in ahead.by_ref() {
+            let step = at.distance(next);
+            if step > 0.0 && left <= step {
+                let mut rest = vec![at.lerp(next, left / step), next];
+                rest.extend(ahead);
+                rest.dedup_by(|a, b| a.distance(*b) < f32::EPSILON);
+                return rest;
+            }
+            left -= step;
+            at = next;
+        }
+        vec![self.to]
     }
 
     /// Whether the move is still waiting at `from`. A token that waits is
@@ -727,6 +751,36 @@ mod tests {
             Tween::along([Vec2::ONE], Duration::ZERO).position(),
             Vec2::ONE
         );
+    }
+
+    #[test]
+    fn the_path_still_ahead_starts_where_the_move_is() {
+        let path = [
+            Vec2::ZERO,
+            Vec2::X,
+            Vec2::new(1.0, 1.0),
+            Vec2::new(2.0, 1.0),
+        ];
+        let mut tween = Tween::along(path, Duration::from_secs(2));
+        assert_eq!(tween.remaining(), path, "nothing covered yet");
+
+        // Half the time is half the length under smoothstep: the middle of
+        // the second leg.
+        tween.elapsed = Duration::from_secs(1);
+        assert_eq!(
+            tween.remaining(),
+            [
+                Vec2::new(1.0, 0.5),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(2.0, 1.0)
+            ]
+        );
+
+        tween.elapsed = Duration::from_secs(2);
+        assert_eq!(tween.remaining(), [Vec2::new(2.0, 1.0)]);
+
+        let waiting = Tween::along(path, Duration::from_secs(2)).delayed(Duration::from_secs(1));
+        assert_eq!(waiting.remaining(), path, "the whole path while it waits");
     }
 
     #[test]

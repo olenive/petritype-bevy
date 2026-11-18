@@ -1325,6 +1325,11 @@ outputs would leave while its inputs were still arriving. **Settled after
 the first run on screen (slice 4a):** a token is not drawn while its tween
 waits. Drawn, it sat on the transition's label with its inputs still on
 the way in, which read as the output appearing before the input.
+**Settled when a viewer first attached to a program that fires its own net
+(2026-11-18):** outside Activate, the delay also applies to a remote `fired`
+that no step here asked for. Such a net tells every firing in one piece,
+and with no step under way both halves moved at once, which read as one
+token drawn twice. Under Activate nothing waits, as before.
 
 ## 5. Driving the net process
 
@@ -2379,6 +2384,14 @@ Slices, each with tests, each approved before it starts:
   end moves, with its time, rather than a fresh straight move from where
   the token is, which would leave the arrow mid-flight under Activate; a
   straight move within a place is made again as before.
+- **A token taken in flight keeps to the arrows** (2026-11-18): a token a
+  transition takes while it is still on the arrow into its place goes the
+  rest of that arrow, then the arrow into the transition, in one move and
+  after whatever wait it had left, rather than straight from where it is to
+  the start of the input arrow. A net fired by its own program, watched
+  attached, does this whenever it fires faster than the view plays, and the
+  straight move cut across the canvas. A token moving between slots, or
+  standing in its place, departs as before.
 - **Speed sits after Reset** (2026-10-13), not after Filter: next to the
   controls whose pace it sets. It stays in a read-only view, where tokens
   still travel; the bar's tests count one more button.

@@ -114,6 +114,110 @@ fn step_answer(fired: bool, version: u64) -> Value {
 
 // ----- Step and Repeat Step -----------------------------------------------------------
 
+/// A firing nobody here asked for, told in one piece: a net its own program
+/// fires, watched read-only, or one another viewer steps.
+#[test]
+fn a_firing_nobody_asked_for_plays_in_then_out_too() {
+    let (mut app, handle) = live_python();
+    pace(&mut app, Duration::from_secs(1), Duration::from_millis(100));
+
+    notify(&handle, "fired", sort_fired(1, 1, 9));
+    update(&mut app);
+    assert_eq!(step_phase(&app), StepPhase::Ready, "no step was asked for");
+    let centre = layout(&app)
+        .position_of_transition(SORT)
+        .expect("Sort is laid out")
+        .to_bevy();
+    let slot = layout(&app)
+        .position_of_token(SORTING, 0)
+        .expect("Sorting has a first slot")
+        .to_bevy();
+    assert_eq!(count_departing(&mut app), 1);
+    assert_eq!(token_position(&app, token(9)), centre);
+
+    let mut held_while_departing = 0;
+    let mut moved_after = false;
+    for _ in 0..200 {
+        update(&mut app);
+        let at = token_position(&app, token(9));
+        if count_departing(&mut app) > 0 {
+            assert_eq!(at, centre, "the output waits for the input");
+            held_while_departing += 1;
+        } else if at != centre && at != slot {
+            moved_after = true;
+        }
+        if at == slot {
+            break;
+        }
+    }
+    assert!(held_while_departing >= 5, "the input took its time");
+    assert!(moved_after, "then the output travelled");
+    assert_eq!(token_position(&app, token(9)), slot, "and landed");
+}
+
+/// A net that fires faster than the view plays: a token is taken again
+/// while it is still on the arrow into its place.
+#[test]
+fn a_token_taken_in_flight_keeps_to_the_arrows() {
+    let (mut app, handle) = live_python();
+    pace(&mut app, Duration::from_secs(1), Duration::from_millis(100));
+    let centre = layout(&app)
+        .position_of_transition(SORT)
+        .expect("Sort is laid out")
+        .to_bevy();
+    let slot = layout(&app)
+        .position_of_token(SORTING, 0)
+        .expect("Sorting has a first slot")
+        .to_bevy();
+    let stage = layout(&app)
+        .position_of_transition(STAGE)
+        .expect("Stage is laid out")
+        .to_bevy();
+
+    notify(&handle, "fired", sort_fired(1, 1, 9));
+    let mut here = centre;
+    for _ in 0..200 {
+        update(&mut app);
+        here = token_position(&app, token(9));
+        if here.distance(centre) > 1.0 && here.distance(slot) > 1.0 {
+            break;
+        }
+    }
+    assert!(here.distance(centre) > 1.0, "token 9 left Sort");
+    assert!(here.distance(slot) > 1.0, "and is not in Sorting yet");
+
+    notify(
+        &handle,
+        "fired",
+        json!({
+            "transition": "Stage",
+            "consumed": [["Sorting", "9"]],
+            "produced": [["Staging Area", "10", parcel(1), "#4f8fd9"]],
+            "duration_ms": 1.0,
+            "marking_version": 2,
+            "running": false,
+        }),
+    );
+    update(&mut app);
+    let mut departing = app
+        .world_mut()
+        .query::<(&petritype_bevy::Departing, &petritype_bevy::Tween)>();
+    let (_, tween) = departing
+        .iter(app.world())
+        .find(|(departing, _)| departing.token == token(9))
+        .expect("token 9 is on its way to Stage");
+    let path: Vec<Vec2> = tween.points().collect();
+    assert!(
+        path[0].distance(here) < 30.0,
+        "it goes on from where it was, {here}: {path:?}"
+    );
+    assert!(
+        path.iter().any(|point| point.distance(slot) < 0.01),
+        "by way of the place it was heading for, {slot}: {path:?}"
+    );
+    assert!(tween.to.distance(stage) < 0.01, "to Stage: {path:?}");
+}
+
 #[test]
 fn a_python_step_plays_in_then_out_and_never_runs() {
     let (mut app, handle) = live_python();

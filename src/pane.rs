@@ -36,7 +36,9 @@ use crate::mirror::{
 use crate::reader::Epoch;
 use crate::remote::{InnerStatus, InnerViewId};
 use crate::run::{Pace, RunMode};
-use crate::view::{Flash, InPane, PlaceView, TokenView, TransitionView, ViewFilter, ViewIndex};
+use crate::view::{
+    Flash, InPane, PlaceView, TokenView, TransitionView, Tween, ViewFilter, ViewIndex,
+};
 
 /// How far apart the panes' drawings sit in the world, and the canvas's
 /// from the first: far beyond any net's extent, so that each pane's camera
@@ -301,7 +303,7 @@ pub(crate) fn mirror_panes(
     inner: InnerNets,
     mode: Res<RunMode>,
     pace: Res<Pace>,
-    transforms: Query<&'static Transform>,
+    transforms: Query<(&'static Transform, Option<&'static Tween>)>,
     mut places: Query<&mut PlaceView>,
     mut panes: Query<(Entity, &mut Pane)>,
 ) {
