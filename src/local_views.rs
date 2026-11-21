@@ -26,7 +26,7 @@ use bevy::prelude::*;
 use petritype::{Event, Net, NetId, PlaceId, TokenId, TransitionId};
 
 use crate::reader::{Epoch, NetView};
-use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch, Peek};
+use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch, PathStep, Peek};
 
 /// What a view of a net in process says about a token whose body is
 /// running, which nothing can read inside until it lands.
@@ -276,7 +276,9 @@ impl LocalViews {
                     .map(|place| place.name.clone()),
             }
             .unwrap_or_default();
-            levels.push(format!("{place}/#{}/{}", view.token, view.name));
+            levels.push(
+                PathStep::token(place, view.token.to_string(), view.name.clone()).to_string(),
+            );
         }
         Some(levels.join(" > "))
     }
@@ -567,6 +569,11 @@ impl LocalViews {
                     self.walk(outer, Some(view), event);
                 }
             }
+            // What the subnet of a subnet place logged. Routed to nothing:
+            // no view is opened on a subnet yet, and this is where one would
+            // get its events, by its nested id, as a token's net gets them
+            // above.
+            Event::Subnet { .. } => {}
             _ => {}
         }
         if matches!(

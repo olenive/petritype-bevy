@@ -16,13 +16,13 @@ use petritype::control::{Action, ControlKind, Node, Pressed, Value};
 use petritype::style::{PlaceStyle, Rgb};
 use petritype::{
     EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, PressError,
-    TokenId, TransitionId, TransitionInfo,
+    Stepping, TokenId, TransitionId, TransitionInfo,
 };
 use serde_json::json;
 
 use crate::local_views::LocalViews;
 use crate::mirror::NetRes;
-use crate::remote::{Followed, Outcome, RemoteNet, TokenValue};
+use crate::remote::{Followed, Outcome, PathStep, RemoteNet, TokenValue};
 
 /// What a system that needs the net but finds no source says.
 const NO_SOURCE: &str = "petritype-bevy has no net to show: insert a NetRes or a RemoteNet \
@@ -73,8 +73,12 @@ pub struct PlaceSummary {
     pub serializable: bool,
     /// Whether its tokens may hold nets of their own (DESIGN §3.5).
     pub nested: bool,
-    /// Whether those nets fire only when an outer body steps them.
-    pub passive: bool,
+    /// How deep stepping fires the nets it holds beside the net around
+    /// them (inner first, take turns, outer first or passive), for a place
+    /// that holds nets: a nested place, or a subnet place of a net in
+    /// process. `None` for a place that holds none, and for a remote place
+    /// whose rule this viewer cannot read.
+    pub stepping: Option<Stepping>,
     /// The keys it derives from its tokens, in declaration order; empty for
     /// a place that declares none (DESIGN §3.6).
     pub key_names: Vec<String>,
@@ -89,9 +93,10 @@ pub struct InnerNet {
     /// Its stable id, the same while the token moves: the protocol's
     /// nested id for a remote net, the inner `NetId` for a net in process.
     pub nested_id: String,
-    /// Its path as the source last gave it (`transit/Depot/#17/cabin`), or
-    /// `None` for a net in process, which has no paths.
-    pub path: Option<String>,
+    /// Its path as the source last gave it, one step per level from the
+    /// loaded net down (protocol §12.1), or `None` for a net in process,
+    /// which has no paths.
+    pub path: Option<Vec<PathStep>>,
     /// The template that built it, if the source knows one. For a net in
     /// process, only with this crate's `serde` feature.
     pub template: Option<String>,
@@ -784,7 +789,7 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
         count: info.count,
         serializable: info.serializable,
         nested: info.nested,
-        passive: info.passive,
+        stepping: info.stepping,
         key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
     }
 }

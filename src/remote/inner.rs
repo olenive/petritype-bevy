@@ -42,7 +42,7 @@ use petritype::{PlaceId, TokenId};
 use serde_json::{Value, json};
 
 use super::wire::{self, Notification};
-use super::{Address, Followed, Mirror, Pending, Phase, RemoteNet, Scope};
+use super::{Address, Followed, Mirror, PathStep, Pending, Phase, RemoteNet, Scope, path_text};
 use crate::reader::NetView;
 
 /// Why a transport that cannot name an inner net
@@ -305,7 +305,8 @@ impl RemoteNet {
         self.next_view += 1;
         info!(
             "opening an inner view of {} ({})",
-            found.path, found.nested_id
+            path_text(&found.path),
+            found.nested_id
         );
         // A child holds its parent: the parent's mirror is where its token
         // is followed.
@@ -348,7 +349,10 @@ impl RemoteNet {
         if let Some(view) = self.inner.get_mut(&id) {
             view.holds = view.holds.saturating_sub(1);
             if view.holds == 0 {
-                debug!("closing the inner view of {}", view.address.path);
+                debug!(
+                    "closing the inner view of {}",
+                    path_text(&view.address.path)
+                );
                 let parent = view.parent;
                 self.inner.remove(&id);
                 self.revision += 1;
@@ -410,15 +414,13 @@ impl RemoteNet {
     }
 
     /// Where an inner view is, for a status line or a window's title: the
-    /// outer net's name, then each level of the inner net's path, `transit >
-    /// Depot/#17/cabin > Door/#3/luggage`.
+    /// loaded net's name, then each step of the inner net's path, `transit >
+    /// Depot/#17/cabin > Door/#3/luggage`, a subnet's by its place's name
+    /// (`world > Level 3`). Text built from the steps, for display only.
     pub fn inner_breadcrumb(&self, id: InnerViewId) -> Option<String> {
         let address = self.inner_address(id)?;
-        let mut segments = address.path.split('/');
-        let first = segments.next().unwrap_or_default();
-        let outer = self.outer.mirror.net_name.as_deref().unwrap_or(first);
-        let rest: Vec<&str> = segments.collect();
-        Some(crumb(outer, &rest, &address.name))
+        let outer = self.outer.mirror.net_name.as_deref().unwrap_or_default();
+        Some(crumb(outer, &address.path, &address.name))
     }
 
     /// An inner view's firings, `(inner, outer)`: its own net's firings
@@ -492,7 +494,10 @@ impl RemoteNet {
         let Some(view) = self.inner.remove(&id) else {
             return;
         };
-        info!("the inner view of {} closed: {reason}", view.address.path);
+        info!(
+            "the inner view of {} closed: {reason}",
+            path_text(&view.address.path)
+        );
         let mut holds = view.holds;
         if let Some(at) = self.shown.iter().position(|shown| *shown == id) {
             // The canvas held this level, and the ones below it went first.
@@ -600,7 +605,7 @@ impl RemoteNet {
     /// its version the inner net's, its path the view's address. A change
     /// of the inner net between a firing of the net above and its landing
     /// is that firing touching it.
-    pub(crate) fn on_nested(&mut self, path: String, nested_id: &str, event: Notification) {
+    pub(crate) fn on_nested(&mut self, path: Vec<PathStep>, nested_id: &str, event: Notification) {
         self.touch_holder(Scope::Outer, nested_id, &event);
         let views: Vec<InnerViewId> = self.inner.keys().copied().collect();
         for id in views {
@@ -848,12 +853,13 @@ impl RemoteNet {
             Err(error) if error.code == "unknown_net" => self.inner_gone(id, GONE.to_string()),
             Err(error) => warn!("asking after an inner net failed: {error}"),
             Ok(result) => {
-                if let (Some(path), Some(view)) = (
-                    result.get("path").and_then(Value::as_str),
-                    self.inner.get_mut(&id),
-                ) && view.address.path != path
+                let path = result
+                    .get("path")
+                    .and_then(|path| serde_json::from_value::<Vec<PathStep>>(path.clone()).ok());
+                if let (Some(path), Some(view)) = (path, self.inner.get_mut(&id))
+                    && view.address.path != path
                 {
-                    view.address.path = path.to_string();
+                    view.address.path = path;
                     self.revision += 1;
                 }
             }
@@ -973,19 +979,20 @@ pub(crate) fn holds_not(count: usize, index: usize) -> String {
     format!("this token holds {count} {noun}, not {}", index + 1)
 }
 
-/// A breadcrumb: the outer net's name, then the path's levels after it,
-/// each a place, a token and a net's name (`Depot/#17/cabin`), joined with
-/// `>`; with no levels, the net's own name after the outer one.
-pub(crate) fn crumb(outer: &str, levels: &[&str], name: &str) -> String {
+/// A breadcrumb: the loaded net's name, then each step of the path, a
+/// token's net as its place, token and net's name (`Depot/#17/cabin`), a
+/// subnet as its place's name, joined with `>`; with no steps known, the
+/// net's own name after the loaded net's. Display text, never read back.
+pub(crate) fn crumb(outer: &str, path: &[PathStep], name: &str) -> String {
     let mut crumb = outer.to_string();
-    if levels.is_empty() {
+    if path.is_empty() {
         crumb.push_str(" > ");
         crumb.push_str(name);
         return crumb;
     }
-    for level in levels.chunks(3) {
+    for step in path {
         crumb.push_str(" > ");
-        crumb.push_str(&level.join("/"));
+        crumb.push_str(&step.to_string());
     }
     crumb
 }
@@ -1022,5 +1029,91 @@ fn peek_of(state: &wire::State) -> Peek {
         marking_version: state.marking_version,
         places,
         fireable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::testing::{CABIN, answer, cabin, city, live_on};
+
+    #[test]
+    fn a_place_named_with_a_slash_or_a_leading_hash_is_named_by_its_step_end_to_end() {
+        // The bus stands in `#Depot/North`, a name version 1 could not spell.
+        let name = "#Depot/North";
+        let mut state = city(2);
+        state["topology"]["places"][0]["name"] = json!(name);
+        state["topology"]["edges"][1]["place"] = json!(name);
+        let places = state["marking"]["places"]
+            .as_object_mut()
+            .expect("the places");
+        let depot = places.remove("Depot").expect("the depot");
+        places.insert(name.to_string(), depot);
+        let path = json!([{"place": name, "token": "1", "net": "cabin"}]);
+        state["marking"]["places"][name]["tokens"][0]["nets"][0]["path"] = path.clone();
+        let (mut remote, handle) = live_on(state);
+
+        assert!(remote.descend(PlaceId::new(0), TokenId::new(1)));
+        let mut inner = cabin(1);
+        inner["path"] = path.clone();
+        answer(&handle, inner);
+        remote.pump();
+        assert_eq!(
+            remote.address().map(|address| &address.path[..]),
+            Some(&[PathStep::token(name, "1", "cabin")][..])
+        );
+        assert_eq!(
+            remote.breadcrumb().as_deref(),
+            Some("transit > #Depot/North/#1/cabin"),
+            "breadcrumb text, built from the steps"
+        );
+        assert!(remote.names_shown(&json!({ "path": path })));
+
+        // The bus moves on to `In/Transit`: the cabin's next event names it
+        // there, and the view follows, its events applied.
+        let moved = json!([{"place": "In/Transit", "token": "9", "net": "cabin"}]);
+        handle.push(
+            json!({"method": "nested", "params": {
+                "path": moved, "nested_id": CABIN,
+                "event": {"method": "added", "params": {"place": "Door", "id": "5", "label": "x",
+                                                        "marking_version": 6, "running": false}},
+                "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(remote.marking_version(), 6, "the cabin's event applied");
+        assert_eq!(
+            remote.breadcrumb().as_deref(),
+            Some("transit > In/Transit/#9/cabin")
+        );
+        assert!(remote.names_shown(&json!({ "path": moved })));
+        assert!(
+            !remote.names_shown(&json!({ "path": path })),
+            "its old place"
+        );
+        assert!(
+            !remote.names_shown(&json!({"path": "transit/In/Transit/#9/cabin"})),
+            "a path spelt as text names nothing"
+        );
+        assert!(
+            !remote.names_shown(&json!({ "path": [] })),
+            "the loaded net, not the net shown"
+        );
+    }
+
+    #[test]
+    fn a_subnets_step_is_shown_by_its_place_and_a_breadcrumb_with_no_steps_by_the_net() {
+        assert_eq!(
+            crumb(
+                "world",
+                &[
+                    PathStep::subnet("Level 3"),
+                    PathStep::token("Lobby", "4", "metabolism")
+                ],
+                "metabolism"
+            ),
+            "world > Level 3 > Lobby/#4/metabolism"
+        );
+        assert_eq!(crumb("transit", &[], "cabin"), "transit > cabin");
     }
 }

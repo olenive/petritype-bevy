@@ -51,8 +51,8 @@ use petritype::control::{Action, ControlKind, Node as ControlNode, Value as Cont
 use petritype::style::PlaceStyle;
 use petritype_bevy::{
     CanvasClick, ChildTransport, FilteredOut, HiddenTokens, InnerStatus, InnerViewId, InnerWindows,
-    NetEvents, OpenInnerWindow, OuterNotes, Pane, PressAnswer, PressStatus, ResetNet, RunMode,
-    SidePanel, StepPhase, Stepper, TokenFilter,
+    NetEvents, OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer, PressStatus, ResetNet,
+    RunMode, SidePanel, StepPhase, Stepper, TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -998,7 +998,10 @@ fn opens_a_window_on_the_ferry_while_the_canvas_shows_the_bus(runner: &Runner) {
     assert!(
         remote(&app)
             .inner_address(window.view)
-            .is_some_and(|address| address.path.starts_with("transit/Harbour/#")),
+            .is_some_and(|address| matches!(
+                &address.path[..],
+                [PathStep::Token { place, .. }] if place == "Harbour"
+            )),
         "{:?}",
         remote(&app).inner_address(window.view)
     );

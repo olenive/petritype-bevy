@@ -110,8 +110,8 @@ pub(crate) struct StepRequest {
 /// arrived, then `Settling` on the `distributed`; a one-piece `fired`
 /// goes to `Absorbing` already landed, so straight on to `Settling` once
 /// the inputs have arrived; a `failed` goes to `Settling`. An answer
-/// saying nothing fired is quiescence, as `select()` returning `None` is
-/// locally: back to `Ready` and, under Repeat Step, to idle.
+/// saying nothing fired is quiescence, as a deep step that finds nothing
+/// to fire is locally: back to `Ready` and, under Repeat Step, to idle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     mut commands: Commands,

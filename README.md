@@ -105,7 +105,8 @@ any of them opens or closes. The first pan or zoom hands the camera to you;
 The inspector is read-only. With nothing selected it shows the net: counts
 of places, transitions and edges, the fired count, the tie-break, whether the
 net is resettable, the run mode and the executor. For a place: its name, its
-token type, its count, the tokens in it (oldest first, up to 50), and the
+token type, its count, for a place that holds nets its stepping rule in
+plain words, the tokens in it (oldest first, up to 50), and the
 transitions that read or take from it and fill it. For a transition: its
 state, current priority, whether it is enabled, in flight and detachable,
 how many times it has fired, its last failure, its inputs, outputs and
@@ -299,19 +300,23 @@ always did.
 
 ## The two modes
 
-- **Repeat Step** is for watching. One firing at a time, chosen by the
-  net's selector (`Net::select`: a custom one if the net has one, otherwise
-  highest priority, then declaration order). The
+- **Repeat Step** is for watching. One firing at a time, chosen by one
+  deep step of the net (`Net::step_deep_staged`): for a net whose places
+  hold nets, the place's stepping rule says whether its nets fire before
+  the net, in turn with it or after it ([below](#tokens-that-hold-nets));
+  the net's own turn is its selector's choice (a custom one if the net has
+  one, otherwise highest priority, then declaration order). The
   chosen transition and its input places light up, the consumed tokens travel
   into the transition, and only then does its body run, on a thread of its
   own. When it finishes, the output places light up and the produced tokens
   travel out. The next firing waits for that animation. Click the button
   again to stop after the current firing. A failed firing flashes the
   transition red; if the transition restores its tokens, they travel back.
-- **Activate** is for running. Every frame it launches everything fireable,
-  as the core's concurrent driver does (the selector is not consulted), and
-  distributes each result as soon as its thread finishes. Tokens still
-  travel, faster, but nothing waits for them.
+- **Activate** is for running. Every frame it takes one deep step's turns:
+  a firing in a net inside is that frame's, and the net's own turn launches
+  everything fireable, as the core's concurrent driver does (whatever the
+  selector chose), and distributes each result as soon as its thread
+  finishes. Tokens still travel, faster, but nothing waits for them.
 
 Both go back to idle by themselves when nothing is fireable and nothing is in
 flight. Bodies already running when you stop a mode are still distributed.
@@ -412,7 +417,11 @@ and kept from then on by the process's notifications, the same way a local
 net's event log keeps it. A notification that skips a version, or a reload,
 fetches the whole state again and rebuilds the view; a place holding more
 tokens than the state listed is paged when a notification names one of the
-rest. The protocol is `../petritype/PROTOCOL.md`. Until the connection is
+rest. The protocol is `../petritype/PROTOCOL.md`, version 2, the only one
+this viewer reads: a runtime that reports another version, in `describe`
+or in its state, is refused over every transport, and the status line says
+which it speaks and which the viewer needs (`closed: the runtime speaks
+protocol version 1, and this viewer needs version 2`). Until the connection is
 live the status line shows how far it has got (`loading`, `syncing`, or
 `closed:` and why) in place of the counts, and the inspector's overview
 shows the runtime, the net, the generation and the connection.
@@ -446,6 +455,9 @@ tokens hold:
   station to station. A token in there that holds a net of its own is
   descended into the same way, as deep as the nesting goes, and the status
   line lists every level (`transit > Depot/#17/cabin > Racks/#3/luggage`).
+  Those levels are the inner net's path, which protocol version 2 gives as
+  a list of steps, and the viewer writes this text from them for display
+  only, so a place may be called anything, `/` and a leading `#` included.
   `Backspace` (or **Up**) goes one level back at once: every level above
   was kept up to date meanwhile.
 - **Beside the canvas.** `P` (or **Panel**) unfolds the side panel on the
@@ -470,9 +482,14 @@ A token that holds several nets (a bus with its cabin and its hold) lists
 each in the inspector, with **Descend**, **Window** and **Panel** buttons
 of its own; `Enter`, a double-click and the bar's buttons take the first,
 and the side panel shows the one the inspector chose last. A net in process
-moves inside as well as out: when it has nothing of its own to fire, Step,
-Repeat Step and Activate fire the first inner net that can, as the core's
-drivers do (`Net::step_inside`).
+moves inside as well as out: Step, Repeat Step and Activate step it by the
+core's deep step, as its drivers and both runners do, so each place that
+holds nets fires them by its own stepping rule: inner first, the default,
+before the net around them; take turns, in turn with it; outer first, when
+it has nothing to fire; passive, never, leaving them to a body or the
+program. The inspector shows a place's rule in plain words, for a net in
+process and a remote one alike (`stepping: inner first: its nets fire
+until they rest, then this net`).
 
 Step, Repeat Step, Activate and Reset still act on the whole net, so a step
 may fire outside or inside. When a firing of the outer net touches an inner

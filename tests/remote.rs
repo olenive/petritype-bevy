@@ -77,18 +77,53 @@ fn a_remote_net_with_no_name_loads_the_first_net_described() {
 
 #[test]
 fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
+    // A runtime of version 1, or of none it says, is refused at `describe`,
+    // and the status line says which it speaks and which the viewer needs.
+    for (version, says) in [
+        (json!(1), "speaks protocol version 1"),
+        (json!(3), "speaks protocol version 3"),
+        (Value::Null, "does not say which protocol version it speaks"),
+    ] {
+        let (mut app, handle) = scripted(None);
+        update(&mut app);
+        let (id, _) = one_request(&handle, "describe");
+        let mut describe = python_describe();
+        describe["protocol_version"] = version;
+        respond(&handle, &id, describe);
+        update(&mut app);
+        let Phase::Closed(reason) = phase(&app) else {
+            panic!("not closed: {:?}", phase(&app));
+        };
+        assert!(reason.contains(says), "{reason}");
+        assert!(reason.contains("this viewer needs version 2"), "{reason}");
+        assert!(take_requests(&handle).is_empty(), "nothing is loaded");
+    }
+
+    // A state of another version is refused as well, whoever described it.
     let (mut app, handle) = scripted(None);
     update(&mut app);
     let (id, _) = one_request(&handle, "describe");
-    let mut describe = python_describe();
-    describe["protocol_version"] = json!(2);
-    respond(&handle, &id, describe);
+    respond(&handle, &id, python_describe());
+    update(&mut app);
+    let (id, _) = one_request(&handle, "load");
+    respond(&handle, &id, python_load(1));
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_state");
+    let mut state = python_state(1);
+    state["protocol_version"] = json!(1);
+    respond(&handle, &id, state);
     update(&mut app);
     let Phase::Closed(reason) = phase(&app) else {
         panic!("not closed: {:?}", phase(&app));
     };
-    assert!(reason.contains("version 2"), "{reason}");
-    assert!(take_requests(&handle).is_empty(), "nothing is loaded");
+    assert_eq!(
+        reason,
+        "the runtime speaks protocol version 1, and this viewer needs version 2"
+    );
+    assert!(
+        app.world().resource::<ViewIndex>().places.is_empty(),
+        "nothing is drawn"
+    );
 
     let (mut app, handle) = scripted(None);
     update(&mut app);

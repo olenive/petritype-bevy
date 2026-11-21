@@ -1880,7 +1880,7 @@ mod tests {
         use crate::view::ViewIndex;
         use serde_json::json;
         let state = json!({
-            "protocol_version": 1, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "protocol_version": 2, "runtime": "rust", "net": "traffic-light", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [

@@ -8,20 +8,23 @@
 //! so a slow body never freezes the window.
 //!
 //! - **Repeat Step** ([`RunMode::RepeatStep`]) is for watching. One firing at
-//!   a time, chosen by the net's own selector (`Net::select`), and the net
-//!   waits for the animation: the [`Stepper`] launches,
-//!   waits for the consumed tokens to reach the transition, runs the body,
-//!   distributes, waits for the produced tokens to land, and only then
-//!   chooses again.
+//!   a time, chosen by one deep step of the net (`Net::step_deep_staged`),
+//!   and the net waits for the animation: when the turn falls to the net's
+//!   own selector, the [`Stepper`] launches its choice, waits for the
+//!   consumed tokens to reach the transition, runs the body, distributes,
+//!   waits for the produced tokens to land, and only then chooses again.
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
-//!   launches everything fireable, as the concurrent driver does, and
+//!   takes one deep step's turns, and when the turn falls to the net itself
+//!   it launches everything fireable, as the concurrent driver does, and
 //!   distributes completions as they arrive. Animation is cosmetic and
 //!   nothing waits for it.
 //!
-//! When the net itself has nothing to fire, both step its inner nets, the
-//! nets its tokens hold (`Net::step_inside`): one firing inside, in the
-//! core's order, as its drivers do, so that a net whose tokens carry nets
-//! runs to the end inside as well as out (DESIGN §5).
+//! The deep step is the core's, so a net whose places hold nets (the nets
+//! its tokens carry, the subnet of a subnet place) fires them by each
+//! place's stepping rule, inner first unless the place says otherwise, as
+//! the core's drivers and the protocol runner do; the viewer has no order
+//! of its own. A firing inside is made inline, in one piece, its events
+//! lifted into the outer log (DESIGN §5).
 //!
 //! The systems here drive a net in process. A remote net is driven by
 //! their counterparts in `remote::drive`, which ask the net process to do
@@ -33,7 +36,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{Completed, Firing, TransitionId};
+use petritype::{Completed, Firing, StagedStep, TransitionId};
 
 use crate::mirror::NetRes;
 use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, Tween};
@@ -423,11 +426,17 @@ pub(crate) fn collect_completions(
     }
 }
 
-/// Activate: launch everything fireable, start every body, and go idle at
+/// Activate: one deep step's turns a frame; when the turn falls to the net
+/// itself, launch everything fireable and start every body; go idle at
 /// quiescence.
 ///
-/// The selector is not consulted, exactly as in the core's concurrent
-/// driver: there is no choice to make when everything is launched.
+/// The turns are the core's (`Net::step_deep_staged`): the nets of the
+/// places whose rule puts them ahead of the net fire first, one firing a
+/// frame, inline; then the net's own turn, which launches every fireable
+/// transition in declaration order, as the core's concurrent driver does,
+/// whatever the selector chose (there is no choice to make when everything
+/// is launched); then, when the net has nothing to launch, the nets whose
+/// turn comes after it.
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     executor: Res<Executor>,
@@ -438,15 +447,25 @@ pub(crate) fn activate(
     if *mode != RunMode::Activate {
         return;
     }
+    match net.0.step_deep_staged() {
+        // The net's own turn: everything fireable launches, below.
+        Ok(Some(StagedStep::Chosen(_))) => {}
+        // A firing inside, inline: this frame's.
+        Ok(Some(_)) => return,
+        Err(failed) => {
+            debug!("{failed}");
+            return;
+        }
+        // Nothing to fire anywhere the deep step looks, unless the net's
+        // selector declined what is fireable, which a launch of everything
+        // does not ask it.
+        Ok(None) => {}
+    }
     let fireable = net.0.fireable();
     if fireable.is_empty() {
-        // Nothing out here: an inner net moves, one firing a frame, and the
-        // mode goes idle only when nothing does inside either.
-        match net.0.step_inside() {
-            Ok(Some(_)) => {}
-            Err(failed) => debug!("{failed}"),
-            Ok(None) if net.0.in_flight().is_empty() => *mode = RunMode::Idle,
-            Ok(None) => {}
+        // The mode goes idle only when nothing is in the air either.
+        if net.0.in_flight().is_empty() {
+            *mode = RunMode::Idle;
         }
         return;
     }
@@ -489,26 +508,30 @@ pub(crate) fn step(
                 return;
             }
             stepper.take_single();
-            // The net's own choice — its installed selector, or the default
-            // rule — so a step here is the firing `Net::step` would make.
-            // `None` means nothing is fireable or the selector declined;
-            // then an inner net steps, as the core's drivers step one
-            // (DESIGN §5), in one piece; with nothing inside either, as for
-            // `step`, there is nothing to do.
-            let Some(transition) = net.0.select() else {
-                match net.0.step_inside() {
-                    Ok(Some(_)) => stepper.rest = pace.step_tween,
-                    Err(failed) => {
-                        debug!("{failed}");
-                        stepper.rest = pace.step_tween;
-                    }
-                    Ok(None) => {
-                        if *mode == RunMode::RepeatStep {
-                            *mode = RunMode::Idle;
-                        }
-                    }
+            // One deep step, the firing `Net::step_deep` would make: the
+            // places' stepping rules say whether a net inside fires first,
+            // in turn with this net, or after it (DESIGN §5). A firing
+            // inside is made at once, in one piece; this net's own turn is
+            // its selector's choice, handed back to be launched and
+            // animated here. With nothing to fire anywhere, there is
+            // nothing to do.
+            let transition = match net.0.step_deep_staged() {
+                Ok(Some(StagedStep::Chosen(transition))) => transition,
+                Ok(Some(_)) => {
+                    stepper.rest = pace.step_tween;
+                    return;
                 }
-                return;
+                Err(failed) => {
+                    debug!("{failed}");
+                    stepper.rest = pace.step_tween;
+                    return;
+                }
+                Ok(None) => {
+                    if *mode == RunMode::RepeatStep {
+                        *mode = RunMode::Idle;
+                    }
+                    return;
+                }
             };
             match net.0.launch(transition) {
                 Ok(firing) => {

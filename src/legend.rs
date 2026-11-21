@@ -1311,7 +1311,7 @@ mod tests {
     /// filled with its token's colour, and holds red.
     fn five_kinds() -> Json {
         json!({
-            "protocol_version": 1, "runtime": "python", "net": "traffic-light",
+            "protocol_version": 2, "runtime": "python", "net": "traffic-light",
             "generation": 1, "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -3719,7 +3719,7 @@ mod tests {
     fn hold() -> Json {
         let mut hold = crate::remote::testing::cabin(1);
         hold["net"] = json!("hold");
-        hold["path"] = json!("transit/Depot/#1/hold");
+        hold["path"] = json!([{"place": "Depot", "token": "1", "net": "hold"}]);
         hold["nested_id"] = json!("9");
         hold["template"] = json!("Hold");
         hold

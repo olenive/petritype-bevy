@@ -455,6 +455,39 @@ fn going_live_reads_the_net_row_opens_the_stream_and_fetches_the_state() {
     assert_mirror_exact(&mut app);
 }
 
+#[test]
+fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
+    // No `describe` over HTTP: the state says the version, and a worker
+    // whose net speaks version 1 is refused, saying which version it speaks
+    // and which this viewer needs.
+    let cp = ControlPlane::start();
+    serve_net(&cp);
+    let mut state = python_state(1);
+    state["protocol_version"] = json!(1);
+    cp.on("GET", &net_path("/execution/state"), Answer::ok(state));
+    let (mut app, _lines) = app_on(&cp);
+    let started = Instant::now();
+    while !matches!(phase(&app), Phase::Closed(_)) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "never closed: {:?}",
+            phase(&app)
+        );
+        update(&mut app);
+        std::thread::sleep(NAP);
+    }
+    assert_eq!(
+        phase(&app),
+        Phase::Closed(
+            "the runtime speaks protocol version 1, and this viewer needs version 2".into()
+        )
+    );
+    assert!(
+        app.world().resource::<ViewIndex>().places.is_empty(),
+        "nothing is drawn"
+    );
+}
+
 // ----- notifications -----------------------------------------------------------------
 
 #[test]
@@ -1037,7 +1070,10 @@ const SEATS: PlaceId = PlaceId::new(1);
 /// The cabin's nested id, opaque on the wire.
 const CABIN: &str = "c-17";
 /// The cabin's path while its bus, token 1, is in `Depot`.
-const CABIN_PATH: &str = "transit/Depot/#1/cabin";
+/// The cabin's path: the bus's net, one step (protocol §12.1).
+fn cabin_path() -> Value {
+    json!([{"place": "Depot", "token": "1", "net": "cabin"}])
+}
 /// The city's version when a test connects.
 const CITY: u64 = 10;
 /// The cabin's version in [`cabin`].
@@ -1048,7 +1084,7 @@ const INNER: u64 = 4;
 /// one waiting, token 2.
 fn city(aboard: usize) -> Value {
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "transit", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "transit", "generation": 1,
         "marking_version": CITY, "running": false,
         "topology": {
             "places": [
@@ -1064,7 +1100,7 @@ fn city(aboard: usize) -> Value {
         "transitions": {"Board Depot": {"enabled": true, "fireable": true, "in_flight": false}},
         "marking": {"places": {
             "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1",
-                "nets": [{"name": "cabin", "nested_id": CABIN, "path": CABIN_PATH,
+                "nets": [{"name": "cabin", "nested_id": CABIN, "path": cabin_path(),
                           "template": "Cabin", "count": aboard}]}]},
             "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"P9\""}]},
         }},
@@ -1083,9 +1119,9 @@ fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
         json!({"count": ids.len(), "tokens": tokens})
     };
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "cabin", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
         "marking_version": version, "running": false,
-        "path": CABIN_PATH, "nested_id": CABIN, "template": "Cabin",
+        "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
         "topology": {
             "places": [
                 {"name": "Door", "type_name": "alloc::string::String", "serializable": true},
@@ -1128,7 +1164,7 @@ impl Rig {
         let event = nested_event(
             self.seq,
             NET,
-            (CABIN_PATH, CABIN),
+            (cabin_path(), CABIN),
             (method, params),
             self.version,
         );
@@ -1279,7 +1315,7 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
         &net_path("/inject"),
         Answer::ok(
             json!({"status": "injected", "id": "9", "marking_version": INNER + 1,
-                          "path": CABIN_PATH, "nested_id": CABIN}),
+                          "path": cabin_path(), "nested_id": CABIN}),
         ),
     );
     let id = remote_mut(&mut rig.app)
@@ -1610,7 +1646,7 @@ fn zoo(version: u64, classes: Option<&[String]>) -> Value {
         marking.insert(habitat.to_string(), place);
     }
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "wildlife", "generation": 1,
         "marking_version": version, "running": false,
         "topology": {
             "places": [

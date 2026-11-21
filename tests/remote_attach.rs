@@ -10,7 +10,7 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use petritype::Nested;
+use petritype::{Nested, Stepping};
 use petritype_bevy::ViewMode;
 use petritype_runner::HostServer;
 
@@ -53,7 +53,8 @@ fn rules() -> Net {
 }
 
 /// `world`: `Ticks -Tick-> Done`, two ticks waiting, and `Machines` holding
-/// one machine, which burns fuel by its own rules.
+/// one machine, which burns fuel by its own rules once the world has
+/// nothing of its own to fire: the place steps outer first.
 fn world() -> Net {
     let mut b = NetBuilder::new();
     let ticks = b.place::<u32>("Ticks");
@@ -61,6 +62,7 @@ fn world() -> Net {
     let machines = b.place_nested::<Machine>("Machines");
     b.seed(ticks, [1, 2]);
     b.seed(machines, [Machine { rules: rules() }]);
+    b.stepping(machines, Stepping::OuterFirst);
     b.transition("Tick", (TakeEdge(ticks),), (done,), |n: u32| (n,));
     b.build().expect("the world builds")
 }
@@ -240,6 +242,51 @@ fn the_program_going_away_closes_the_view() {
         update(&mut app);
         std::thread::sleep(NAP);
     }
+}
+
+#[test]
+fn a_host_of_another_protocol_version_is_refused() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    // A program whose host speaks version 1: it answers the first request,
+    // `get_state`, with a state that says so.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = listener.local_addr().expect("an address");
+    let host = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the view attaches");
+        let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("a request");
+        let request: Value = serde_json::from_str(&line).expect("JSON");
+        assert_eq!(request["method"], json!("get_state"));
+        let state = json!({"protocol_version": 1, "runtime": "rust", "net": "world",
+                           "generation": 1, "marking_version": 0, "running": false});
+        writeln!(stream, "{}", json!({"id": request["id"], "result": state}))
+            .expect("the answer is written");
+        // Held open until the view lets go.
+        let _ = reader.read_line(&mut line);
+    });
+    let remote = RemoteNet::attach(address).expect("the program is listening");
+    let mut app = headless(remote);
+    app.insert_resource(ViewMode::ReadOnly);
+    let started = Instant::now();
+    while !matches!(phase(&app), Phase::Closed(_)) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "never closed: {:?}",
+            phase(&app)
+        );
+        update(&mut app);
+        std::thread::sleep(NAP);
+    }
+    assert_eq!(
+        phase(&app),
+        Phase::Closed(
+            "the runtime speaks protocol version 1, and this viewer needs version 2".into()
+        )
+    );
+    drop(app);
+    host.join().expect("the host ends");
 }
 
 #[test]

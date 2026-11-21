@@ -22,6 +22,8 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use serde_json::Value;
 
+use super::PathStep;
+
 /// One line from the net process, read.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Line {
@@ -156,9 +158,10 @@ pub(crate) fn decode<T: for<'de> Deserialize<'de>>(
 /// The answer to `describe` (protocol §6.1).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct Describe {
-    /// The protocol version the net process speaks.
+    /// The protocol version the net process speaks; `None` when it does not
+    /// say.
     #[serde(default)]
-    pub(crate) protocol_version: u64,
+    pub(crate) protocol_version: Option<u64>,
     /// `"python"`, `"rust"`, ...
     #[serde(default)]
     pub(crate) runtime: String,
@@ -200,9 +203,9 @@ pub(crate) struct LoadResult {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct State {
-    /// The protocol version.
+    /// The protocol version; `None` when the state does not say.
     #[serde(default)]
-    pub(crate) protocol_version: u64,
+    pub(crate) protocol_version: Option<u64>,
     /// The runtime.
     #[serde(default)]
     pub(crate) runtime: String,
@@ -232,8 +235,8 @@ pub(crate) struct State {
     pub(crate) progress: Progress,
     /// The path of the inner net this is the state of (protocol §12.3);
     /// absent for the outer net.
-    #[serde(default)]
-    pub(crate) path: Option<String>,
+    #[serde(default, deserialize_with = "some_path")]
+    pub(crate) path: Option<Vec<PathStep>>,
     /// Its nested id; absent for the outer net.
     #[serde(default)]
     pub(crate) nested_id: Option<String>,
@@ -366,9 +369,11 @@ pub(crate) struct Place {
     /// Whether its tokens may hold nets of their own (protocol §12.2).
     #[serde(default)]
     pub(crate) nested: bool,
-    /// Whether those nets are stepped only by an outer body (§12.3).
+    /// The rule by which deep stepping fires the nets it holds (§12.3),
+    /// by its protocol name: `inner_first`, `take_turns`, `outer_first` or
+    /// `passive`. Present exactly on a place that holds nets.
     #[serde(default)]
-    pub(crate) passive: bool,
+    pub(crate) stepping: Option<String>,
     /// The keys it derives from its tokens, in declaration order (§13.1);
     /// absent for a place that declares none.
     #[serde(default)]
@@ -480,6 +485,36 @@ fn keys<'de, D: Deserializer<'de>>(
     Ok(keys_from(Option::<Value>::deserialize(deserializer)?))
 }
 
+/// A `path` value as a list of steps (protocol §12.1), or `None`, with a
+/// warning, for one that does not read: a viewer shows a path and names
+/// every inner net by its nested id, so a path it cannot read is one it
+/// does not know rather than a state it cannot read.
+fn path_from(value: Value) -> Option<Vec<PathStep>> {
+    match serde_json::from_value::<Vec<PathStep>>(value.clone()) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            warn!("ignored a path that could not be read ({error}): {value}");
+            None
+        }
+    }
+}
+
+/// Reads a `path` that is always there, leniently (see [`path_from`]):
+/// one that is absent or does not read is empty.
+fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PathStep>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .and_then(path_from)
+        .unwrap_or_default())
+}
+
+/// Reads an optional `path` leniently (see [`path_from`]): one that does
+/// not read is absent.
+fn some_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<PathStep>>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?.and_then(path_from))
+}
+
 /// Reads a list of key values leniently, dropping any other value.
 fn key_values<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -566,9 +601,10 @@ pub(crate) struct NetRef {
     /// moves (§12.1).
     #[serde(default)]
     pub(crate) nested_id: String,
-    /// Its path as the marking stood when it was listed.
-    #[serde(default)]
-    pub(crate) path: String,
+    /// Its path as the marking stood when it was listed, a list of steps
+    /// (§12.1); empty when absent or unreadable.
+    #[serde(default, deserialize_with = "path")]
+    pub(crate) path: Vec<PathStep>,
     /// The template that built it, when the runtime knows one.
     #[serde(default)]
     pub(crate) template: Option<String>,
@@ -626,8 +662,8 @@ pub(crate) struct PlaceTokens {
     #[serde(default)]
     pub(crate) has_more: bool,
     /// The inner net's path, for a page of an inner net.
-    #[serde(default)]
-    pub(crate) path: Option<String>,
+    #[serde(default, deserialize_with = "some_path")]
+    pub(crate) path: Option<Vec<PathStep>>,
     /// The inner net's nested id, for a page of an inner net.
     #[serde(default)]
     pub(crate) nested_id: Option<String>,
@@ -686,9 +722,9 @@ pub(crate) struct StepResult {
     #[serde(default)]
     pub(crate) running: bool,
     /// The inner net's path, when the firing was inside one (§12.3).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "some_path")]
     #[allow(dead_code)]
-    pub(crate) path: Option<String>,
+    pub(crate) path: Option<Vec<PathStep>>,
     /// The inner net's nested id, when the firing was inside one.
     #[serde(default)]
     #[allow(dead_code)]
@@ -1095,9 +1131,9 @@ pub(crate) enum Notification {
     /// outer net's, unchanged, and the inner net's is in `event`.
     Nested {
         /// The inner net's path as the marking stood when the event
-        /// happened.
-        #[serde(default)]
-        path: String,
+        /// happened, a list of steps (§12.1); empty when unreadable.
+        #[serde(default, deserialize_with = "path")]
+        path: Vec<PathStep>,
         /// The inner net's nested id.
         nested_id: String,
         /// The inner notification, read as a line's is.
@@ -1300,7 +1336,7 @@ mod tests {
     #[test]
     fn a_python_state_with_a_free_detail_hints_and_colours_is_read() {
         let value = result(
-            r##"{"id":"3","result":{"protocol_version":1,"runtime":"python","net":"n",
+            r##"{"id":"3","result":{"protocol_version":2,"runtime":"python","net":"n",
                 "generation":1,"marking_version":0,"running":false,"extra":{"a":1},
                 "topology":{"places":[{"name":"A","type_name":"Parcel","serializable":true,"shiny":true}],
                   "transitions":[{"name":"T","detail":{"function_name":"t","signature":"(p: Parcel) -> Parcel","docstring":null}}],
@@ -1402,7 +1438,8 @@ mod tests {
     #[test]
     fn a_nested_notification_wraps_one_read_as_a_line_is() {
         let n = notification(
-            r#"{"method":"nested","params":{"path":"transit/Depot/#17/cabin","nested_id":"3",
+            r#"{"method":"nested","params":{"path":[{"place":"Depot","token":"17","net":"cabin"}],
+                "nested_id":"3",
                 "event":{"method":"launched","params":{"transition":"Sit","consumed":[["Door","1"]],
                          "marking_version":4,"running":false}},
                 "marking_version":42,"running":true}}"#,
@@ -1418,8 +1455,8 @@ mod tests {
             panic!("not nested: {n:?}");
         };
         assert_eq!(
-            (path.as_str(), nested_id.as_str()),
-            ("transit/Depot/#17/cabin", "3")
+            (&path[..], nested_id.as_str()),
+            (&[PathStep::token("Depot", "17", "cabin")][..], "3")
         );
         assert_eq!((*marking_version, *running), (42, true));
         assert_eq!(
@@ -1440,7 +1477,7 @@ mod tests {
         // One around a method this viewer does not know is skipped, quietly.
         assert_eq!(
             parse_line(
-                r#"{"method":"nested","params":{"path":"p","nested_id":"3",
+                r#"{"method":"nested","params":{"path":[{"place":"p"}],"nested_id":"3",
                     "event":{"method":"teleported","params":{}},"marking_version":1}}"#
             ),
             None
@@ -1448,7 +1485,7 @@ mod tests {
         // One around a known method that does not read is skipped too.
         assert_eq!(
             parse_line(
-                r#"{"method":"nested","params":{"path":"p","nested_id":"3",
+                r#"{"method":"nested","params":{"path":[{"place":"p"}],"nested_id":"3",
                     "event":{"method":"added","params":{"place":7}},"marking_version":1}}"#
             ),
             None
@@ -1459,14 +1496,16 @@ mod tests {
     fn nets_nested_places_and_an_inner_state_are_read() {
         let value = json!({
             "net": "cabin", "generation": 1, "marking_version": 2,
-            "path": "transit/Depot/#1/cabin", "nested_id": "3", "template": "Cabin",
+            "path": [{"place": "Depot", "token": "1", "net": "cabin"}], "nested_id": "3",
+            "template": "Cabin",
             "topology": {"places": [
-                {"name": "Depot", "nested": true, "passive": true},
+                {"name": "Depot", "nested": true, "stepping": "passive"},
                 {"name": "Door"},
             ]},
             "marking": {"places": {"Depot": {"count": 1, "tokens": [
                 {"id": "1", "label": "Bus", "nets": [
-                    {"name": "cabin", "nested_id": "3", "path": "transit/Depot/#1/cabin",
+                    {"name": "cabin", "nested_id": "3",
+                     "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
                      "template": "Cabin", "count": 2, "unknown": true}]},
                 {"id": "2", "label": "Tram"},
             ]}}},
@@ -1474,9 +1513,18 @@ mod tests {
         let state: State = decode("get_state", value).expect("it reads");
         assert_eq!(state.nested_id.as_deref(), Some("3"));
         assert_eq!(state.template.as_deref(), Some("Cabin"));
+        assert_eq!(
+            state.path.as_deref(),
+            Some(&[PathStep::token("Depot", "1", "cabin")][..])
+        );
         let places = &state.topology.places;
-        assert!(places[0].nested && places[0].passive);
-        assert!(!places[1].nested && !places[1].passive);
+        assert!(places[0].nested);
+        assert_eq!(places[0].stepping.as_deref(), Some("passive"));
+        assert!(!places[1].nested);
+        assert_eq!(
+            places[1].stepping, None,
+            "a place that holds no nets has no rule"
+        );
         let tokens = &state.marking.places["Depot"].tokens;
         let nets = tokens[0].nets.as_ref().expect("the bus holds a net");
         assert_eq!(
@@ -1484,12 +1532,70 @@ mod tests {
             [NetRef {
                 name: "cabin".into(),
                 nested_id: "3".into(),
-                path: "transit/Depot/#1/cabin".into(),
+                path: vec![PathStep::token("Depot", "1", "cabin")],
                 template: Some("Cabin".into()),
                 count: 2,
             }]
         );
         assert_eq!(tokens[1].nets, None, "absent means none");
+    }
+
+    #[test]
+    fn a_path_is_a_list_of_steps_whose_names_hold_any_character() {
+        // A place named with `/` and one starting with `#`, which version 1
+        // could not spell, and a subnet's step, which names a place alone.
+        let n = notification(
+            r##"{"method":"nested","params":{"path":[
+                    {"place":"Depot/North","token":"17","net":"cabin/main"},
+                    {"place":"Level 3"},
+                    {"place":"#Lobby","token":"4","net":"","extra":1}],
+                "nested_id":"9",
+                "event":{"method":"added","params":{"place":"#Door/1","id":"2","label":"x",
+                         "marking_version":3}},
+                "marking_version":7}}"##,
+        );
+        let Notification::Nested { path, event, .. } = &n else {
+            panic!("not nested: {n:?}");
+        };
+        assert_eq!(
+            path[..],
+            [
+                PathStep::token("Depot/North", "17", "cabin/main"),
+                PathStep::subnet("Level 3"),
+                PathStep::token("#Lobby", "4", ""),
+            ]
+        );
+        assert!(
+            matches!(**event, Notification::Added { ref place, .. } if place == "#Door/1"),
+            "a place name is read as given"
+        );
+        assert_eq!(
+            super::super::path_text(path),
+            "Depot/North/#17/cabin/main > Level 3 > #Lobby/#4/",
+            "breadcrumb text, for display only"
+        );
+
+        // A step must name its place, and a token's net by both its token
+        // and its name; a path that does not read is one the viewer does
+        // not know, and the rest of the line still reads.
+        for bad in [
+            json!("transit/Depot/#17/cabin"),
+            json!([{"token": "1", "net": "cabin"}]),
+            json!([{"place": "Depot", "token": "1"}]),
+            json!([{"place": "Depot", "net": "cabin"}]),
+            json!([{"place": 3}]),
+            json!([{"place": "Depot", "token": 1, "net": "cabin"}]),
+        ] {
+            let page: PlaceTokens = serde_json::from_value(
+                json!({"place": "Door", "count": 0, "tokens": [], "path": bad, "nested_id": "3"}),
+            )
+            .expect("the page reads");
+            assert_eq!(page.path, None, "{bad}");
+            assert_eq!(page.nested_id.as_deref(), Some("3"));
+        }
+        let state: State =
+            decode("get_state", json!({"path": [], "net": "transit"})).expect("it reads");
+        assert_eq!(state.path.as_deref(), Some(&[][..]), "the loaded net");
     }
 
     #[test]

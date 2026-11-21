@@ -489,7 +489,7 @@ pub fn worker_event(seq: u64, kind: &str, data: Value) -> Value {
 pub fn nested_event(
     seq: u64,
     net_id: &str,
-    (path, nested_id): (&str, &str),
+    (path, nested_id): (Value, &str),
     (method, params): (&str, Value),
     version: u64,
 ) -> Value {

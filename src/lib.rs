@@ -57,7 +57,9 @@
 //!   goes through [`NetView::local`], and anything only a remote one can
 //!   through [`NetView::remote`].
 //! - [`RemoteNet`] is a net in another process, reached through the shared
-//!   protocol, and is inserted instead of [`NetRes`].
+//!   protocol, version 2, and is inserted instead of [`NetRes`]. A runtime
+//!   that reports another version is refused over every transport, and the
+//!   status line says which version it speaks and which this viewer needs.
 //!   [`RemoteNet::connect`] takes a [`Transport`] and the net to load; the
 //!   first frames send `describe`, `load` and `get_state`, the view is built
 //!   from the state when it arrives, and the process's notifications keep
@@ -92,10 +94,12 @@
 //!   id so that it stays attached as the token moves; the views form a
 //!   tree, at any depth. [`RemoteNet::descend`] shows one on the canvas in
 //!   place of the net shown, one level down, and [`RemoteNet::ascend`] goes
-//!   one level back; [`Address`] says where it is. A net in process has the
-//!   same views, read straight off the nets its tokens hold and kept from
-//!   its log, and its run modes step the nets inside when it has nothing
-//!   of its own to fire. The [`SidePanel`] shows one beside the canvas and
+//!   one level back; [`Address`] says where it is, its path a list of
+//!   [`PathStep`]s from the loaded net down, never text. A net in process
+//!   has the same views, read straight off the nets its tokens hold and
+//!   kept from its log, and its run modes step it by the core's deep step,
+//!   so the nets inside fire by each place's stepping rule. The
+//!   [`SidePanel`] shows one beside the canvas and
 //!   [`InnerWindows`] each in a window of its own, both drawn as a [`Pane`]
 //!   whose entities are marked [`InPane`], each panned and zoomed by its
 //!   own camera; [`RemoteNet::peek`] reads an inner net's counts for the
@@ -316,9 +320,9 @@ pub use reader::{
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{
-    Address, ChildTransport, InnerStatus, InnerViewId, OuterTouch, Peek, Phase, QueryAnswer,
-    QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TcpTransport, TokenValue, Transport,
-    TransportError,
+    Address, ChildTransport, InnerStatus, InnerViewId, OuterTouch, PathStep, Peek, Phase,
+    QueryAnswer, QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TcpTransport,
+    TokenValue, Transport, TransportError,
 };
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};

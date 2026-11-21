@@ -989,6 +989,11 @@ impl Apply<'_, '_, '_> {
                     self.commands.entity(entity).insert(StaleLabel);
                 }
             }
+            // Something happened inside the subnet of a subnet place, told
+            // in the subnet's own ids. Applied to nothing: subnet places are
+            // drawn in a step of their own, and this is where what happens
+            // inside one reaches the canvas.
+            NetEvent::Subnet { .. } => {}
             // `Toggled` is read straight off the net when the transition's
             // state is derived; `ParamChanged` names a type, not a node; and
             // `Event` is `#[non_exhaustive]`.

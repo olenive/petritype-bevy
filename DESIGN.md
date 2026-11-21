@@ -24,7 +24,10 @@ same day: inner views and the projection over HTTP, petritype-server
 relaying both (§3.4 to §3.6). Slice 13 (§9), on 2026-10-16: the shop's
 survey and the traffic light's drain. Slice 14 (§9), the same day: the
 controls a net declares, in a legend, and the styles of its tokens and
-places (§3.11).** This document covers one change:
+places (§3.11). Slice 15 (§9), on 2026-11-21: protocol version 2, an inner
+net's path a list of steps, and each place's stepping rule, shown in the
+inspector and followed by the local run modes through the core's deep step
+(§3.2, §3.5, §5).** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -188,7 +191,7 @@ lists; `params` is its JSON object. Nothing blocks: the resource is
 inserted and the connection proceeds frame by frame through a `Phase`:
 
 ```
-Describing  --describe answered, version 1-->  Loading
+Describing  --describe answered, version 2-->  Loading
 Loading     --load answered-->                Syncing   (get_state sent)
 Syncing     --get_state answered-->           Live
 Live        --reloaded, or a gap-->           Syncing   (get_state sent)
@@ -203,7 +206,15 @@ A transport whose far end already holds a loaded net
 (`Transport::skips_handshake`, §3.4) starts at `Syncing`: the first frame
 sends `get_state`, and `net` and `params` are ignored.
 
-`describe` is checked for `protocol_version == 1` and for the named net;
+`describe` is checked for `protocol_version == 2` and for the named net,
+and so is the state of the loaded net, each time a whole one arrives, so
+that a transport without a handshake (HTTP, a host attached over TCP)
+refuses a runtime of another version too. A runtime that reports another
+version, or none, closes the connection with a reason that says which it
+speaks and which this viewer needs: `closed: the runtime speaks protocol
+version 1, and this viewer needs version 2` on the status line. A reader
+of version 2 does not read version 1 (protocol §10), and this viewer reads
+version 2 only, since 2026-11-21 (slice 15).
 `load` and `describe` errors close the connection with the error's message.
 The status line and the inspector's overview show the phase, so a net that
 takes a while to load is seen loading rather than missing. A transport
@@ -222,7 +233,9 @@ What the net process last said, kept equal to it by applying notifications:
 
 - the name tables of this generation: `Vec<String>` per kind, index = id,
   and the reverse maps;
-- per place: `type_name`, `serializable`, `nested`, `passive`,
+- per place: `type_name`, `serializable`, `nested`, `stepping` (the
+  core's rule, read from its protocol name, one this version does not know
+  dropped with a warning),
   `key_names`, the true `count`, under a projection its `matching` (§3.6),
   and the known tokens oldest first (a prefix, §4.3);
 - per token: its place, `label`, `color?` (drawn, §3.7), its `keys` as the last entry
@@ -281,16 +294,22 @@ blocking, on `std` threads.
   `nested_id` (§3.5) ride the reads as query parameters, after the
   method's own (`get_state`, `get_log`, `get_token`, `get_place_tokens`,
   `distinct`), and the bodies of `inject`, `query` and `set_filter` as
-  fields; `step`, `start`, `stop`, `reset`, `enable`, `disable` and `press`
-  act on the outer net only, and one that names an inner net is answered
-  `invalid_params` without a request, as a net process answers it, where
-  the server would drop the address and drive the outer net. The client
-  id (§3.6) rides last, as `client=`, on the reads the server projects
-  (`get_state`, `get_place_tokens`, `get_token`, `query`) and on `POST
-  /filter`. A query parameter or body field the params lack, or give as
-  `null`, is left out; a query value is percent-encoded, and so is a path
-  segment, as the server's `quote(text, safe='')` does, so a path's `#` is
-  `%23`. Each request runs on a thread of its own (connect timeout 10 s;
+  fields. A path is a list of steps (protocol §12.1, version 2): in a body
+  it is that list, and in a query the JSON text of the list,
+  percent-encoded, so that no name in it has to be spelt (since slice 15,
+  2026-11-21; until then the path was text and rode as it was). A path
+  that is not a list, or a nested id that is not a string, is
+  `invalid_params` without a request. `step`, `start`, `stop`, `reset`,
+  `enable`, `disable` and `press` act on the outer net only, and one that
+  names a net, by a nested id or by a path, the empty one included, is
+  answered `invalid_params` without a request, as a net process answers
+  it, where the server would drop the address and drive the outer net.
+  The client id (§3.6) rides last, as `client=`, on the reads the server
+  projects (`get_state`, `get_place_tokens`, `get_token`, `query`) and on
+  `POST /filter`. A query parameter or body field the params lack, or give
+  as `null`, is left out; a query value is percent-encoded, and so is a
+  segment of a route, as the server's `quote(text, safe='')` does, so a
+  `#` or a `/` in a name is `%23` or `%2F`. Each request runs on a thread of its own (connect timeout 10 s;
   read timeout 60 s for `start` and `reset`, 30 s otherwise), so a slow
   `step` does not hold up a `get_token` sent after it, and `send` never
   blocks. A 2xx body is the `result`. An error status
@@ -423,9 +442,18 @@ descended into a bus's cabin and could not tell what was going on, outer
 firings touched the cabin and showed only as counts changing, and leaving
 the cabin meant losing it.
 
-- **What the wire gives.** A place may be `nested` (and `passive`). A
-  token entry in a state, a page or a `get_token` answer may carry `nets:
-  [{name, nested_id, path, template?, count}]`; absent means none. An
+- **What the wire gives.** A place may be `nested`, and then carries
+  `stepping`, its stepping rule (protocol §12.3, version 2; until
+  2026-11-21 a `passive` switch). A token entry in a state, a page or a
+  `get_token` answer may carry `nets: [{name, nested_id, path, template?,
+  count}]`; absent means none. A `path` is a list of steps from the loaded
+  net down (§12.1), `[{"place": "Depot", "token": "17", "net": "cabin"}]`,
+  a subnet's step naming its place alone, `{"place": "Level 3"}`; the
+  viewer keeps it as `PathStep`s, every name as given, and never builds or
+  reads a path as text (until 2026-11-21 it was text joined with `/`, and a
+  name holding `/`, or a place name starting with `#`, could not be
+  spelt). A path that does not read is one the viewer does not know: a
+  warning, and the line is read without it. An
   event inside an inner net arrives as `nested {path, nested_id, event,
   marking_version, running}`, whose `event` is read exactly as a line's
   notification is (an inner method this version does not know skips the
@@ -436,7 +464,7 @@ the cabin meant losing it.
 - **The badge.** `NetView::inner_count(place, token)` is the number of
   tokens in all the nets a token holds, `None` for a token that holds none;
   `NetView::inner_nets` lists them as `InnerNet` (name, nested id, path,
-  template, count), and `PlaceSummary` says `nested` and `passive`.
+  template, count), and `PlaceSummary` says `nested` and `stepping`.
   `TokenView::inner_count` carries the count, set when the entity is
   spawned and refreshed with the label (`StaleLabel`); the renderer draws
   it in a disc at the token's top-right, in the palette's `badge()` with
@@ -647,8 +675,12 @@ the cabin meant losing it.
   mirror kept live, fetching nothing. While a level it asked for is not in
   yet, it stays on the one above and refuses another descend (`descend
   waits for the inner net`). The breadcrumb lists every level, `transit >
-  Depot/#17/cabin > Door/#3/luggage`, the path cut after its first segment
-  into place, token and net. A touch is put down to the firing of the net
+  Depot/#17/cabin > Door/#3/luggage`: the loaded net's name, then each step
+  of the path, a token's net as its place, `#` and the token's id, and the
+  net's name, and a subnet as its place's name (`world > Level 3`). It is
+  display text the viewer builds from the steps (`PathStep`'s `Display`)
+  and nothing reads it back; until 2026-11-21 it was the text path cut
+  after its first segment into place, token and net. A touch is put down to the firing of the net
   just above (the loaded net's, or the parent view's, each remembered from
   its `launched` to its landing). The panel, a window and the peek work on
   a token of whatever net the canvas shows, over a pipe or HTTP alike.
@@ -690,12 +722,17 @@ the cabin meant losing it.
   and Window buttons are there for a net in process that has a nested place.
   Local tokens have no keys of the remote kind beyond `Net::keys`, and no
   colour.
-- **Stepping inside, in process** (slice 9). The local run modes call
-  `Net::step_inside` when the net's own selector picks nothing (Repeat Step
-  and Step) or nothing is fireable out here (Activate), as the core's
-  drivers do (§5); an inner firing is one piece, inline, and its events are
-  lifted into the outer log, which the badge, the views and the panes
-  follow.
+- **Stepping inside, in process** (slice 9, revised in slice 15 on
+  2026-11-21). The local run modes step by the core's deep step,
+  `Net::step_deep_staged`, as the core's drivers and the protocol runner do
+  (§5), so each place that holds nets fires its nets by its own stepping
+  rule, inner first unless the net's definition says otherwise, at every
+  level, and the viewer has no order of its own; an inner firing is one
+  piece, inline, and its events are lifted into the outer log, which the
+  badge, the views and the panes follow. (From slice 9 until then they
+  called `Net::step_inside` when the net's own selector picked nothing, or
+  nothing was fireable out here: the old order, outer first, written again
+  in the viewer.)
 - **Panning and zooming a pane** (slice 9). The side panel and each inner
   window pan and zoom as the canvas does: the wheel (and over the panel the
   pinch) zooms about the pointer, a left or middle drag pans, each through
@@ -1340,9 +1377,9 @@ counterparts only when `RemoteNet` does.
 
 | control | local (today) | remote |
 |---|---|---|
-| Step | `select`, `launch`, body on a thread, `distribute`; when the selector picks nothing, `Net::step_inside` | one `step` request; animate from what it causes |
+| Step | one deep step, `Net::step_deep_staged`: a firing inside is made inline; the net's own turn, its selector's choice, is `launch`ed, its body on a thread, then `distribute`d | one `step` request; animate from what it causes |
 | Repeat Step | as Step, waiting for each animation | `step`, wait for its response and the animation, then the next `step` |
-| Activate | launch everything fireable every frame; when nothing is, one `Net::step_inside` a frame | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
+| Activate | one deep step's turns a frame: a firing inside, inline, or the net's own turn, which launches everything fireable | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
 | Reset | rebuild from `NetFactory` | one `reset` request; `reloaded` then `get_state` rebuild the view (§4.2) |
 | Executor, Generation | as today | not used: bodies run in the net process; `generation` comes from the protocol |
 
@@ -1350,20 +1387,30 @@ How long a step's animation plays, which Repeat Step waits for, is the
 speed control's to set, for either source (§3.9): every token move takes
 `Pace`'s time, whatever its length.
 
-**Inner nets, in process** (slice 9, 2026-10-12). A net whose tokens hold
-nets moves inside too, as the core's drivers move it: when the net's own
-selector picks nothing, Step and Repeat Step call `Net::step_inside`, one
-firing in the first inner net that has one (nested places in order, passive
-ones skipped, tokens oldest first), inline and in one piece, its events
-lifted into the outer log; Repeat Step then rests a step's tween before the
-next, since a firing inside may have nothing on the canvas to wait for, and
-goes idle only when nothing fires inside either. Activate, when nothing is
-fireable out here, steps inside once a frame, and goes idle when nothing is
-in flight and nothing fires inside. A remote net already moved inside: the
-runners' `step` and running net do this in the process (protocol §12.3).
-Until slice 9 the local modes never called `step_inside`, and a net in
-process moved inside only when an outer body or the app stepped an inner
-net.
+**Inner nets, in process** (slice 9, 2026-10-12; revised in slice 15,
+2026-11-21). A net whose places hold nets (its tokens' nets, or the subnet
+of a subnet place) moves inside too, as the core's drivers move it: every
+Step, and every step of Repeat Step, is one deep step of the net,
+`Net::step_deep_staged`, in the order each place's stepping rule gives
+(protocol §12.3): the nets of the inner-first places first, the default,
+then the net and the nets of its take-turns places in turn, then the nets
+of its outer-first places; a passive place's nets are never entered. A
+firing inside is inline and in one piece, its events lifted into the outer
+log; Repeat Step then rests a step's tween before the next, since a firing
+inside may have nothing on the canvas to wait for. The net's own turn hands
+back its selector's choice, which the stepper launches and animates as
+before. Repeat Step goes idle when the deep step finds nothing to fire.
+Activate takes one deep step's turns a frame: a firing inside is that
+frame's; the net's own turn launches everything fireable, in declaration
+order, as the core's concurrent driver does, whatever the selector chose;
+and it goes idle when nothing is fireable anywhere the deep step looks and
+nothing is in flight. The choice of a turn is the selector's (`choose`),
+so a round robin moves on as `Net::step` moves it. A remote net already
+moved inside: the runners' `step` and running net do this in the process
+(protocol §12.3). Until slice 9 the local modes never stepped inside, and
+from slice 9 to slice 15 they fired the net's own choice first and called
+`Net::step_inside` only when it had none, which was the old outer-first
+order written again in the viewer.
 
 **Step and Repeat Step.** `StepPhase` gains a variant, `Requested`: a
 `step` has been sent and the net process has not yet said which transition
@@ -1371,8 +1418,8 @@ it chose. From there a `launched` (either runner) or a one-piece `fired` names t
 transition and moves to `Absorbing(t)`; a `distributed`, or the delayed
 half of a `fired`, moves to `Settling(t)`; `failed` moves to `Settling(t)`
 with the failure flash; a response saying `fired: false` goes back to
-`Ready` and, under Repeat Step, to idle, as `select()` returning `None`
-does locally. `derive_transition_states` already lights `Absorbing` and
+`Ready` and, under Repeat Step, to idle, as a deep step that finds
+nothing to fire does locally. `derive_transition_states` already lights `Absorbing` and
 `Settling` as `Selected`, so the chosen transition is shown as it is today.
 
 As built (slice 3): the stepper learns the transition from the
@@ -1488,10 +1535,17 @@ line shows `mode: read-only`.
   refused, the line says so after the notice, `Change: Change is not
   fireable` (§3.11, slice 14).
 - **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
-  outer net, `address:` its path, `nested id:`, `template:` and
+  outer net, `address:` its path, its steps as the breadcrumb writes them
+  (`address: Depot/#1/cabin`), `nested id:`, `template:` and
   `Backspace: up`; a net in process's, `source: in process` and `inside:`
-  its levels. A nested place says `holds nets: yes` (and that an outer body
-  steps them, if passive). A token that holds nets lists them under `Inner
+  its levels. A place that holds nets says `holds nets: yes` and, under it,
+  its stepping rule in plain words, for a remote net and one in process
+  alike (since slice 15; until then, for a passive place, that an outer
+  body steps its nets): `stepping: inner first: its nets fire until they
+  rest, then this net`, `stepping: take turns: its nets and this net fire
+  in turn`, `stepping: outer first: its nets fire when this net has nothing
+  to fire`, or `stepping: passive: only a body or the program steps its
+  nets`. A remote rule this viewer cannot read shows no rule. A token that holds nets lists them under `Inner
   nets`, one row each, `cabin: 3 tokens, template Cabin` (`(the panel's)`
   after the one the side panel shows, when there are several), each row
   with Descend, Window and Panel buttons of its own (slice 9: Descend shows
@@ -1558,7 +1612,9 @@ line shows `mode: read-only`.
 ## 8. What the remote state must carry, and does
 
 Bevy shows things the server's version 0 contract never sent. Version 1
-carries each of them; the last two rows are what it does not.
+carried each of them, and version 2 (since 2026-11-21) carries them still,
+an inner net's path as a list of steps and a place's `stepping` in place of
+`passive`; the last two rows are what it does not.
 
 | shown in Bevy | protocol field |
 |---|---|
@@ -1571,7 +1627,7 @@ carries each of them; the last two rows are what it does not.
 | token labels | `label` on `marking`, `fired`, `distributed`, `added`, `mutated` |
 | token colour (its fill, ringed in the theme's token colour, §3.7) | `color?` on token entries, the fourth element of `produced`, `added` (and a `mutated`'s, read if sent); nothing local has one |
 | a token's badge: the tokens its nets hold | `nets[].count` on token entries (`get_state`, `get_place_tokens`, `get_token`), kept from `nested` (§3.5) |
-| a place whose tokens hold nets (inspector) | `topology.places[].nested`, `passive` |
+| a place whose tokens hold nets, and its stepping rule (inspector) | `topology.places[].nested`, `stepping` |
 | the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
 | what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
 | several inner nets followed at once (canvas, side panel, windows), each by its own version | one `get_state {nested_id}` per inner view; `nested` routed by `nested_id`, the inner `marking_version` per net |
@@ -2068,6 +2124,56 @@ Slices, each with tests, each approved before it starts:
    number goes as an integer, which either runtime reads as a number; the
    rows start again from their initial values when the outer net is a new
    one, a reset, but not on a resync.
+
+15. **Protocol version 2** (§3.2, §3.4, §3.5, §5, §6), the viewer's share
+   of steps 2 and 3 of `../petritype-rs/dev-docs/subnet-place-spec.md`
+   (§6.1, and the first point of §6.5), 2026-11-21, on the libraries'
+   `subnet-places` branches. The viewer speaks version 2 only: a runtime
+   that reports another version in `describe`, or in the state of the
+   loaded net, is refused over every transport, with a reason on the
+   status line that says which version it speaks and which this viewer
+   needs. An inner net's path is a list of steps (protocol §12.1) wherever
+   it is read: `PathStep` (a token's net, or a subnet by its place), kept
+   whole in `Address::path`, `InnerNet::path`, the mirror's records and the
+   inner views, every name as given; the breadcrumb, the inspector's
+   `address:` row and the log build their text from the steps, and no path
+   is built or read as text anywhere (`names_shown` compares a request's
+   path step by step; the HTTP transport carries a path as its list in a
+   body and as the JSON text of the list in a query). A place's `stepping`
+   replaces `passive` (`PlaceSummary::stepping`, the core's `Stepping`,
+   from the wire's names or `PlaceInfo::stepping`), and the inspector shows
+   the rule in plain words. The local run modes step by
+   `Net::step_deep_staged`, so each place's rule orders the firings, and
+   the viewer's own outer-first order (its own selector's choice first,
+   then `Net::step_inside`) is gone. Progress is per net (protocol §5.4):
+   the loaded net's `step_count` counts its own firings, which is what the
+   viewer counted on between reads already; nothing in the viewer read the
+   inner firings out of it. The core's new variants for subnets are handled
+   in the least way that does not fail, each a seam for the step that draws
+   subnet places: `Event::Subnet` is applied to nothing, on the canvas or in
+   an inner view of a net in process; `DeepStep::Subnet` is a firing inside,
+   as `Inside` is; `PathStep::Subnet` is read, kept and shown by its
+   place's name. A net in process with subnet places is shown and run: the
+   subnet place as a place with no tokens, each port as a place of the net
+   under its own name, the counts read from the net, the subnets stepped by
+   the deep step under their places' rules; what a subnet does inside is
+   not drawn, so the ports' token discs are not kept, and a port's tokens,
+   which carry the subnet's ids, may share an id with one of the net's own.
+   Tests: the wire's steps, names holding `/` and a leading `#` in a path
+   and in a place, unreadable paths read as unknown, and a subnet's step
+   (`wire.rs`); a descent into a token in `#Depot/North`, its breadcrumb,
+   the view following the bus to `In/Transit`, and a read named by path
+   (`inner.rs`); the routes' paths (`http.rs`); the inspector's rule for
+   each name and in process (`inspector.rs`); the version refused in
+   `describe`, in a piped state, in a state over HTTP and from a host
+   attached over TCP (`tests/remote.rs`, `tests/remote_http.rs`,
+   `tests/remote_attach.rs`); the five rules in process under Step, Repeat
+   Step and Activate, and a world of two levels in process run to its end
+   (`tests/nested.rs`); per-net progress over the Rust runner's state
+   machine, its count read whole again (`tests/nested.rs`). Every fixture
+   moved to version 2's shapes. The attached program's world in
+   `tests/remote_attach.rs` states outer first on its machines, as the
+   transit net does on its vehicles, so that its story holds.
 
 ## 10. Decisions of this pass
 

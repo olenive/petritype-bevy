@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, TokenId, TransitionId};
+use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, Stepping, TokenId, TransitionId};
 
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
@@ -33,7 +33,7 @@ use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{Pane, fired_text};
 use crate::reader::{Epoch, NetReader, NetView};
-use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue};
+use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -814,12 +814,11 @@ fn panel_rows(
             if !info.key_names.is_empty() {
                 rows.push(body(format!("keys: {}", info.key_names.join(", "))));
             }
-            if info.nested {
-                rows.push(body(if info.passive {
-                    "holds nets: yes, stepped only by an outer body".to_string()
-                } else {
-                    "holds nets: yes".to_string()
-                }));
+            if info.nested || info.stepping.is_some() {
+                rows.push(body("holds nets: yes".to_string()));
+            }
+            if let Some(stepping) = info.stepping {
+                rows.push(body(format!("stepping: {}", stepping_text(stepping))));
             }
             rows.push(body(
                 "order: FIFO, the oldest token is taken first".to_string(),
@@ -1088,6 +1087,19 @@ fn panel_rows(
     rows
 }
 
+/// A place's stepping rule in plain words, as the inspector shows it: when
+/// the nets the place holds fire, beside the net around them (protocol
+/// §12.3).
+fn stepping_text(stepping: Stepping) -> &'static str {
+    match stepping {
+        Stepping::InnerFirst => "inner first: its nets fire until they rest, then this net",
+        Stepping::TakeTurns => "take turns: its nets and this net fire in turn",
+        Stepping::OuterFirst => "outer first: its nets fire when this net has nothing to fire",
+        Stepping::Passive => "passive: only a body or the program steps its nets",
+        _ => "a rule this viewer does not know",
+    }
+}
+
 /// What a peek into the token's net the side panel shows (its first by
 /// default) found, under `Inside cabin`: each place with its count, and the
 /// fireable transitions; `peeking inside...` until a remote answer comes.
@@ -1135,7 +1147,7 @@ fn inner_rows(views: Inners, view: InnerViewId) -> Vec<String> {
                 if let Some(outer) = remote.outer_net_name() {
                     rows.push(format!("inside: {outer}"));
                 }
-                rows.push(format!("address: {}", address.path));
+                rows.push(format!("address: {}", path_text(&address.path)));
                 rows.push(format!("nested id: {}", address.nested_id));
             }
         }
@@ -1168,7 +1180,7 @@ fn remote_rows(remote: &RemoteNet) -> Vec<String> {
         if let Some(outer) = remote.outer_net_name() {
             rows.push(format!("inside: {outer}"));
         }
-        rows.push(format!("address: {}", address.path));
+        rows.push(format!("address: {}", path_text(&address.path)));
         rows.push(format!("nested id: {}", address.nested_id));
         if let Some(template) = remote.template() {
             rows.push(format!("template: {template}"));
@@ -1292,7 +1304,7 @@ mod tests {
         for row in [
             "net: cabin",
             "inside: transit",
-            "address: transit/Depot/#1/cabin",
+            "address: Depot/#1/cabin",
             "nested id: 7",
             "template: Cabin",
             "Backspace: up",
@@ -1354,6 +1366,97 @@ mod tests {
             .position(|t| *t == "Inside its net")
             .unwrap_or_else(|| panic!("no peek: {shown:?}"));
         assert_eq!(shown[at + 1..at + 2], ["Cargo: 2"]);
+    }
+
+    /// The rows the panel shows for `place` of `net`.
+    fn place_rows(net: &NetView, place: PlaceId) -> Vec<String> {
+        let rows = panel_rows(
+            net,
+            Selection::Place(place),
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        texts(&rows).into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_place_that_holds_nets_shows_its_stepping_rule_in_plain_words() {
+        use crate::remote::testing::{city, live_on};
+        use petritype::{Net, NetBuilder, Stepping};
+        let has = |rows: &[String], row: &str| rows.iter().any(|r| r == row);
+        // A remote place, each rule by its protocol name.
+        for (name, text) in [
+            (
+                "inner_first",
+                "stepping: inner first: its nets fire until they rest, then this net",
+            ),
+            (
+                "take_turns",
+                "stepping: take turns: its nets and this net fire in turn",
+            ),
+            (
+                "outer_first",
+                "stepping: outer first: its nets fire when this net has nothing to fire",
+            ),
+            (
+                "passive",
+                "stepping: passive: only a body or the program steps its nets",
+            ),
+        ] {
+            let mut state = city(3);
+            state["topology"]["places"][0]["stepping"] = serde_json::json!(name);
+            let (remote, _handle) = live_on(state);
+            let view = NetView::of_remote(&remote);
+            let rows = place_rows(&view, PlaceId::new(0));
+            assert!(has(&rows, "holds nets: yes"), "{rows:?}");
+            assert!(has(&rows, text), "{name}: {rows:?}");
+            // `Platform@Depot` holds no nets and has no rule.
+            let rows = place_rows(&view, PlaceId::new(1));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r.starts_with("holds nets") || r.starts_with("stepping")),
+                "{rows:?}"
+            );
+        }
+        // A rule this viewer does not know: the place holds nets, and no
+        // rule is shown.
+        let mut state = city(3);
+        state["topology"]["places"][0]["stepping"] = serde_json::json!("whenever");
+        let (remote, _handle) = live_on(state);
+        let rows = place_rows(&NetView::of_remote(&remote), PlaceId::new(0));
+        assert!(has(&rows, "holds nets: yes"), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.starts_with("stepping")), "{rows:?}");
+
+        // In process: the default rule, and one the net states.
+        let mut b = NetBuilder::new();
+        let desk = b.place_nested::<Net>("Desk");
+        let shelf = b.place_nested::<Net>("Shelf");
+        b.stepping(shelf, Stepping::Passive);
+        let net = b.build().expect("the net builds");
+        let view = NetView::of_local(&net);
+        let rows = place_rows(&view, desk.id());
+        assert!(
+            has(
+                &rows,
+                "stepping: inner first: its nets fire until they rest, then this net"
+            ),
+            "{rows:?}"
+        );
+        let rows = place_rows(&view, shelf.id());
+        assert!(
+            has(
+                &rows,
+                "stepping: passive: only a body or the program steps its nets"
+            ),
+            "{rows:?}"
+        );
     }
 
     #[test]
@@ -1481,7 +1584,7 @@ mod tests {
         );
         let shop = b.build().expect("the shop builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 1, "runtime": "rust", "net": "shop", "generation": 1,
+            "protocol_version": 2, "runtime": "rust", "net": "shop", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Priced"}],
@@ -1528,7 +1631,7 @@ mod tests {
         });
         let traffic_light = b.build().expect("the traffic light builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 1, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "protocol_version": 2, "runtime": "rust", "net": "traffic-light", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Light"}, {"name": "Waiting"}, {"name": "Passed"}],
@@ -1727,7 +1830,7 @@ mod tests {
         for row in [
             "Inner net",
             "inside: transit",
-            "address: transit/Depot/#1/cabin",
+            "address: Depot/#1/cabin",
             "nested id: 7",
             "fired: 0 inner | 0 outer",
             "Click a place or transition in the panel.",

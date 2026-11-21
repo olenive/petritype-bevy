@@ -22,13 +22,15 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use bevy::log::warn;
 use petritype::{
-    Clause, EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, TokenId, TransitionId,
+    Clause, EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, Stepping, TokenId,
+    TransitionId,
 };
 use serde_json::Value;
 
 use petritype::control::{Action, ControlKind, Node, Value as ControlValue};
 use petritype::style::PlaceStyle;
 
+use super::PathStep;
 use super::wire::{self, NetRef, Notification, PlaceTokens, State};
 use crate::reader::{ControlInfo, PlaceSummary, TransitionSummary};
 
@@ -40,8 +42,9 @@ pub(crate) struct RemotePlace {
     pub(crate) serializable: bool,
     /// Whether its tokens may hold nets of their own.
     pub(crate) nested: bool,
-    /// Whether those nets are stepped only by an outer body.
-    pub(crate) passive: bool,
+    /// The rule by which deep stepping fires the nets it holds, for a
+    /// place that holds nets (protocol §12.3).
+    pub(crate) stepping: Option<Stepping>,
     /// The keys it derives from its tokens, in declaration order.
     pub(crate) key_names: Vec<String>,
     /// How the viewer draws it, as the net declares it.
@@ -163,7 +166,7 @@ pub(crate) struct Mirror {
     pub(crate) runtime: Option<String>,
     pub(crate) net_name: Option<String>,
     /// For an inner net: its path and template, as its state said.
-    pub(crate) path: Option<String>,
+    pub(crate) path: Option<Vec<PathStep>>,
     pub(crate) template: Option<String>,
     /// Which known token holds each inner net, by nested id.
     holders: HashMap<String, TokenId>,
@@ -203,6 +206,24 @@ fn place_style(place: &str, style: &wire::PlaceStyle) -> Option<PlaceStyle> {
         other => {
             warn!(
                 "ignored the style of place {place:?}: its fill {other:?} is not one this viewer knows"
+            );
+            None
+        }
+    }
+}
+
+/// A place's `stepping` (protocol §12.3) as the core's rule, or `None`,
+/// with a warning, for a name this version does not know: the place is
+/// shown without a rule, the net loads.
+fn stepping(place: &str, rule: &str) -> Option<Stepping> {
+    match rule {
+        "inner_first" => Some(Stepping::InnerFirst),
+        "take_turns" => Some(Stepping::TakeTurns),
+        "outer_first" => Some(Stepping::OuterFirst),
+        "passive" => Some(Stepping::Passive),
+        other => {
+            warn!(
+                "ignored the stepping rule of place {place:?}: {other:?} is not one this viewer knows"
             );
             None
         }
@@ -278,12 +299,16 @@ impl Mirror {
                 .style
                 .as_ref()
                 .and_then(|style| place_style(&place.name, style));
+            let rule = place
+                .stepping
+                .as_deref()
+                .and_then(|rule| stepping(&place.name, rule));
             mirror.places.push(RemotePlace {
                 name: place.name,
                 type_name: place.type_name,
                 serializable: place.serializable,
                 nested: place.nested,
-                passive: place.passive,
+                stepping: rule,
                 key_names: place.key_names,
                 style,
                 count: 0,
@@ -383,7 +408,7 @@ impl Mirror {
                         .map(|(name, inner)| NetRef {
                             name: name.to_string(),
                             nested_id: inner.id().to_string(),
-                            path: String::new(),
+                            path: Vec::new(),
                             template: crate::reader::local_template(inner),
                             count: crate::reader::tokens_in(inner),
                         })
@@ -407,7 +432,7 @@ impl Mirror {
                 type_name: Some(info.type_name.to_string()),
                 serializable: info.serializable,
                 nested: info.nested,
-                passive: info.passive,
+                stepping: info.stepping,
                 key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
                 style: info.style,
                 count: info.count,
@@ -1473,7 +1498,7 @@ impl Mirror {
             count: record.count,
             serializable: record.serializable,
             nested: record.nested,
-            passive: record.passive,
+            stepping: record.stepping,
             key_names: record.key_names.clone(),
         })
     }
@@ -1584,7 +1609,7 @@ mod tests {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 1, "runtime": "python", "net": "n", "generation": 1,
+                "protocol_version": 2, "runtime": "python", "net": "n", "generation": 1,
                 "marking_version": version, "running": false,
                 "topology": {
                     "places": [{"name": "A"}, {"name": "B"}],
@@ -1605,7 +1630,7 @@ mod tests {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 1, "runtime": "rust", "net": net, "generation": 1,
+                "protocol_version": 2, "runtime": "rust", "net": net, "generation": 1,
                 "marking_version": version, "running": false,
                 "topology": topology, "marking": {"places": marking},
             }),

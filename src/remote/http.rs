@@ -714,33 +714,58 @@ const OUTER_ONLY: [&str; 7] = [
 /// The route for `method` with `params`, from the connection whose client
 /// id is `client`, or the error to answer without a request: `unsupported`
 /// for a method the server has no route for, `invalid_params` for a name a
-/// path needs and the params lack, an address that is not a string, or an
-/// inner net named to a method that acts on the outer net only.
+/// path needs and the params lack, a `path` that is not a list or a
+/// `nested_id` that is not a string, or an inner net named to a method
+/// that acts on the outer net only.
 ///
 /// A query parameter or body field the params lack, or give as `null`, is
 /// left out. An inner net's `path` and `nested_id` go where the server
-/// takes them, after the method's own parameters; `client` goes on the
-/// reads the server projects and on the filter route, last.
+/// takes them, after the method's own parameters: in a body as they are,
+/// the path as its list of steps, and in a query the nested id as it is
+/// and the path as the JSON text of its list (protocol §12.1), each
+/// percent-encoded; `client` goes on the reads the server projects and on
+/// the filter route, last.
 fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static str, String)> {
+    // The address as query parameters, and as the body fields it becomes.
     let mut address: Vec<(&'static str, Option<String>)> = Vec::new();
-    for key in ["path", "nested_id"] {
-        match params.get(key) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(text)) => address.push((key, Some(text.clone()))),
-            Some(_) => {
-                return Err((
-                    "invalid_params",
-                    format!("`{key}` names an inner net and must be a string"),
-                ));
-            }
+    let mut fields: Vec<(&'static str, Value)> = Vec::new();
+    match params.get("path") {
+        None | Some(Value::Null) => {}
+        Some(path @ Value::Array(_)) => {
+            address.push(("path", Some(path.to_string())));
+            fields.push(("path", path.clone()));
+        }
+        Some(_) => {
+            return Err((
+                "invalid_params",
+                "`path` names an inner net and must be a list of steps".to_string(),
+            ));
         }
     }
+    match params.get("nested_id") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            address.push(("nested_id", Some(text.clone())));
+            fields.push(("nested_id", Value::String(text.clone())));
+        }
+        Some(_) => {
+            return Err((
+                "invalid_params",
+                "`nested_id` names an inner net and must be a string".to_string(),
+            ));
+        }
+    }
+    // The empty path is the loaded net (§12.1).
+    let inner_path = params
+        .get("path")
+        .and_then(Value::as_array)
+        .is_some_and(|steps| !steps.is_empty());
     let net = match params.get("nested_id").and_then(Value::as_str) {
         Some(nested_id) => Addressed::Inner(Some(nested_id.to_string())),
-        None if !address.is_empty() => Addressed::Inner(None),
+        None if inner_path => Addressed::Inner(None),
         None => Addressed::Outer,
     };
-    if OUTER_ONLY.contains(&method) && net != Addressed::Outer {
+    if OUTER_ONLY.contains(&method) && !address.is_empty() {
         return Err((
             "invalid_params",
             format!("`{method}` acts on the outer net only, and takes no `path` or `nested_id`"),
@@ -850,12 +875,12 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
             ..post(&format!("/execution/{method}"))
         },
         "inject" => {
-            let mut fields = json!({ "place": params.get("place"), "token": params.get("token") });
-            for (key, value) in &address {
-                fields[*key] = json!(value);
+            let mut body = json!({ "place": params.get("place"), "token": params.get("token") });
+            for (key, value) in &fields {
+                body[*key] = value.clone();
             }
             Call {
-                body: Some(fields),
+                body: Some(body),
                 ..post("/inject")
             }
         }
@@ -1437,8 +1462,10 @@ mod tests {
 
     #[test]
     fn an_inner_net_is_named_where_the_server_takes_it() {
-        let path = "transit/Depot/#17/cabin";
-        // On the reads, as query parameters, the path's `#` encoded.
+        // A path is a list of steps, whose names may hold any character.
+        let path = json!([{"place": "Depot/North", "token": "17", "net": "#cabin"}]);
+        // On the reads, as query parameters: the nested id as it is, the
+        // path as the JSON text of its list, each percent-encoded.
         let call = route_of("get_state", &json!({"nested_id": "c-17", "token_limit": 0}));
         assert_eq!(
             call.path,
@@ -1448,9 +1475,24 @@ mod tests {
         let call = route_of("get_state", &json!({"path": path}));
         assert_eq!(
             call.path,
-            format!("/execution/state?path=transit%2FDepot%2F%2317%2Fcabin&client={CLIENT}")
+            format!(
+                "/execution/state?path={}&client={CLIENT}",
+                segment(&path.to_string())
+            )
+        );
+        assert!(
+            call.path.contains("%2F") && call.path.contains("%23") && !call.path.contains('#'),
+            "{}",
+            call.path
         );
         assert_eq!(call.net, Addressed::Inner(None), "known by path alone");
+        // The empty path is the loaded net, passed on as given.
+        let call = route_of("get_state", &json!({"path": []}));
+        assert_eq!(
+            call.path,
+            format!("/execution/state?path=%5B%5D&client={CLIENT}")
+        );
+        assert_eq!(call.net, Addressed::Outer);
         let call = route_of(
             "get_place_tokens",
             &json!({"place": "Door", "offset": 0, "limit": 200, "nested_id": "c-17"}),
@@ -1479,7 +1521,7 @@ mod tests {
         assert_eq!(call.net, Addressed::Outer);
 
         // In the body of an inject, which then waits on the inner net's
-        // events.
+        // events; a path there is its list.
         let call = route_of(
             "inject",
             &json!({"place": "Door", "token": "Zed", "nested_id": "c-17", "path": null}),
@@ -1488,21 +1530,45 @@ mod tests {
             call.body,
             Some(json!({"place": "Door", "token": "Zed", "nested_id": "c-17"}))
         );
+        let by_path = route_of(
+            "inject",
+            &json!({"place": "Door", "token": "Zed", "path": path}),
+        );
+        assert_eq!(
+            by_path.body,
+            Some(json!({"place": "Door", "token": "Zed", "path": path}))
+        );
         assert_eq!(
             (call.path.as_str(), call.changes_state, call.net),
             ("/inject", true, Addressed::Inner(Some("c-17".into())))
         );
 
-        // Never on a method that acts on the outer net only.
+        // Never on a method that acts on the outer net only, whatever names
+        // the net, the empty path included.
         for method in OUTER_ONLY {
-            let params = json!({"transition": "Sit", "nested_id": "c-17"});
-            let (code, message) = route(method, &params, CLIENT).expect_err("outer only");
-            assert_eq!(code, "invalid_params", "{method}");
-            assert!(message.contains("outer net only"), "{message}");
+            for address in [json!({"nested_id": "c-17"}), json!({"path": []})] {
+                let mut params = json!({"transition": "Sit"});
+                params
+                    .as_object_mut()
+                    .expect("an object")
+                    .extend(address.as_object().expect("an object").clone());
+                let (code, message) = route(method, &params, CLIENT).expect_err("outer only");
+                assert_eq!(code, "invalid_params", "{method}");
+                assert!(message.contains("outer net only"), "{message}");
+            }
         }
         let (code, _) =
             route("get_state", &json!({"nested_id": 17}), CLIENT).expect_err("not a string");
         assert_eq!(code, "invalid_params");
+        // A path spelt as text, as version 1 did, is not a path.
+        let (code, message) = route(
+            "get_state",
+            &json!({"path": "transit/Depot/#17/cabin"}),
+            CLIENT,
+        )
+        .expect_err("not a list");
+        assert_eq!(code, "invalid_params");
+        assert!(message.contains("list of steps"), "{message}");
     }
 
     #[test]
@@ -1528,15 +1594,19 @@ mod tests {
         let call = route_of("query", &json!({"filter": null}));
         assert_eq!(call.body, Some(json!({})), "a null filter is absent");
 
+        let path = json!([{"place": "A", "token": "1", "net": "b"}]);
         let call = route_of(
             "distinct",
-            &json!({"key": "class", "places": ["Forest", "Wet Land"], "path": "w/A/#1/b"}),
+            &json!({"key": "class", "places": ["Forest", "Wet Land"], "path": path}),
         );
         assert_eq!(
-            (call.post, call.path.as_str()),
+            (call.post, call.path.clone()),
             (
                 false,
-                "/distinct?key=class&places=Forest&places=Wet%20Land&path=w%2FA%2F%231%2Fb"
+                format!(
+                    "/distinct?key=class&places=Forest&places=Wet%20Land&path={}",
+                    segment(&path.to_string())
+                )
             ),
             "places repeated, not projected"
         );
@@ -1666,7 +1736,7 @@ mod tests {
         // Its `nested` event does.
         transport.shared.deliver(
             "nested",
-            json!({"path": "t/Depot/#1/cabin", "nested_id": "c-17",
+            json!({"path": [{"place": "Depot", "token": "1", "net": "cabin"}], "nested_id": "c-17",
                    "event": {"method": "added", "params": {"place": "Door", "id": "9",
                                                            "label": "Zed", "marking_version": 5}},
                    "marking_version": 31, "running": false}),

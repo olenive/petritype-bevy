@@ -18,10 +18,11 @@
 mod common;
 
 use common::*;
+use petritype::Stepping;
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
-    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, SidePanel, ToBevy, TokenFilter,
-    Transport, Tween,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, PathStep, SidePanel, ToBevy,
+    TokenFilter, Transport, Tween,
 };
 
 const DEPOT: PlaceId = PlaceId::new(0);
@@ -44,13 +45,15 @@ const OUTER: u64 = 10;
 const INNER: u64 = 4;
 
 fn rust_describe() -> Value {
-    json!({"protocol_version": 1, "runtime": "rust", "runtime_version": "0.1.0",
+    json!({"protocol_version": 2, "runtime": "rust", "runtime_version": "0.1.0",
            "nets": [{"name": "transit", "description": "Vehicles board, carry and alight passengers",
                      "mode": "manual", "params": []}]})
 }
 
-fn path(place: &str, bus: u64) -> String {
-    format!("transit/{place}/#{bus}/cabin")
+/// The path of the cabin of the bus `bus` in `place`: one step, a token's
+/// net (protocol §12.1).
+fn path(place: &str, bus: u64) -> Value {
+    json!([{"place": place, "token": bus.to_string(), "net": "cabin"}])
 }
 
 fn bus_nets(place: &str, bus: u64, aboard: usize) -> Value {
@@ -70,7 +73,7 @@ fn city(aboard: usize, waiting: usize) -> Value {
         .map(|k| json!({"id": (k as u64 + 2).to_string(), "label": format!("\"P{k}\"")}))
         .collect();
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "transit", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "transit", "generation": 1,
         "marking_version": OUTER, "running": false,
         "topology": {
             "places": [
@@ -108,7 +111,7 @@ fn cabin(door: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
         .collect();
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "cabin", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
         "marking_version": INNER, "running": false,
         "path": path("Depot", BUS), "nested_id": CABIN, "template": "Cabin",
         "topology": {
@@ -154,7 +157,7 @@ fn remote_mut(app: &mut App) -> Mut<'_, RemoteNet> {
 
 /// A `nested` line around `method` with `params`, for `nested_id` at
 /// `path`, the outer net still at `outer`.
-fn nested(handle: &ScriptedHandle, nested_id: &str, path: &str, method: &str, params: Value) {
+fn nested(handle: &ScriptedHandle, nested_id: &str, path: &Value, method: &str, params: Value) {
     notify(
         handle,
         "nested",
@@ -225,7 +228,7 @@ fn a_token_that_holds_nets_is_badged_with_their_count() {
         (
             "cabin",
             CABIN,
-            Some("transit/Depot/#1/cabin"),
+            Some(&[PathStep::token("Depot", "1", "cabin")][..]),
             Some("Cabin"),
             3
         )
@@ -235,7 +238,11 @@ fn a_token_that_holds_nets_is_badged_with_their_count() {
     let places = read(&mut app, |view| view.places());
     assert!(places[DEPOT.index() as usize].nested);
     assert!(!places[PLATFORM.index() as usize].nested);
-    assert!(!places[DEPOT.index() as usize].passive);
+    assert_eq!(
+        places[DEPOT.index() as usize].stepping,
+        None,
+        "this city's runner gives no rule"
+    );
 }
 
 #[test]
@@ -310,13 +317,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
     let mut elsewhere = inner(1);
     elsewhere["place"] = json!("Door");
     elsewhere["id"] = json!("1");
-    nested(
-        &handle,
-        "c-99",
-        "transit/Depot/#5/cabin",
-        "added",
-        elsewhere,
-    );
+    nested(&handle, "c-99", &path("Depot", 5), "added", elsewhere);
     update(&mut app);
     assert_eq!(badge(&mut app, token(BUS)), Some(2));
     assert_eq!(inner_count(&mut app, DEPOT, token(BUS)), Some(2));
@@ -480,7 +481,7 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
     nested(
         &handle,
         "c-99",
-        "transit/Depot/#5/cabin",
+        &path("Depot", 5),
         "fired",
         json!({"transition": "Sit", "consumed": [["Door", "1"]], "produced": [["Seats", "9", "x"]],
                "marking_version": INNER + 1, "running": false}),
@@ -490,7 +491,7 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
     nested(
         &handle,
         CABIN,
-        "transit/In Transit/#9/cabin",
+        &path("In Transit", 9),
         "fired",
         json!({"transition": "Sit", "consumed": [["Door", "1"]],
                "produced": [["Seats", "4", "\"P1\""]],
@@ -499,7 +500,7 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
     nested(
         &handle,
         CABIN,
-        "transit/In Transit/#9/cabin",
+        &path("In Transit", 9),
         "fireable",
         json!({"transitions": ["Sit"], "marking_version": INNER + 1, "running": false}),
     );
@@ -519,8 +520,8 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
     );
     assert_eq!(transition_state(&mut app, SIT), TransitionState::Fireable);
     assert_eq!(
-        remote(&app).address().map(|a| a.path.as_str()),
-        Some("transit/In Transit/#9/cabin")
+        remote(&app).address().map(|a| &a.path[..]),
+        Some(&[PathStep::token("In Transit", "9", "cabin")][..])
     );
     assert_eq!(
         remote(&app).breadcrumb().as_deref(),
@@ -880,6 +881,11 @@ const HARBOUR: PlaceId = PlaceId::new(3);
 /// The deck's version in [`deck`].
 const DECK_VERSION: u64 = 7;
 
+/// The deck's path: the ferry's net, in `Harbour`.
+fn deck_path() -> Value {
+    json!([{"place": "Harbour", "token": FERRY.to_string(), "net": "deck"}])
+}
+
 /// The city of [`city`] with a ferry too: `Harbour` (nested) holding the
 /// ferry, token 20, whose deck holds `aboard`.
 fn city_and_ferry(aboard: usize) -> Value {
@@ -893,7 +899,7 @@ fn city_and_ferry(aboard: usize) -> Value {
         );
     state["marking"]["places"]["Harbour"] = json!({"count": 1, "tokens": [
         {"id": FERRY.to_string(), "label": "Vehicle { name: \"Ferry 1\", kind: Ferry, .. }",
-         "nets": [{"name": "deck", "nested_id": DECK, "path": format!("transit/Harbour/#{FERRY}/deck"),
+         "nets": [{"name": "deck", "nested_id": DECK, "path": deck_path(),
                    "template": "Deck", "count": aboard}]}]});
     state
 }
@@ -905,9 +911,9 @@ fn deck(door: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"F{id}\"")}))
         .collect();
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "deck", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "deck", "generation": 1,
         "marking_version": DECK_VERSION, "running": false,
-        "path": format!("transit/Harbour/#{FERRY}/deck"), "nested_id": DECK, "template": "Deck",
+        "path": deck_path(), "nested_id": DECK, "template": "Deck",
         "topology": {
             "places": [{"name": "Door"}, {"name": "Lower Deck"}, {"name": "Doors Open"}],
             "transitions": [{"name": "Go Below"}],
@@ -1090,7 +1096,7 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
     nested(
         &handle,
         DECK,
-        &format!("transit/Harbour/#{FERRY}/deck"),
+        &deck_path(),
         "fired",
         json!({"transition": "Go Below", "consumed": [["Door", "1"]],
                "produced": [["Lower Deck", "4", "\"F1\""]],
@@ -1111,7 +1117,7 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
     nested(
         &handle,
         DECK,
-        &format!("transit/Harbour/#{FERRY}/deck"),
+        &deck_path(),
         "added",
         json!({"place": "Door", "id": "8", "label": "\"F8\"",
                "marking_version": DECK_VERSION + 5, "running": false}),
@@ -1292,7 +1298,7 @@ fn a_token_taken_and_put_back_keeps_its_view() {
         .find(|(_, method, params)| method == "get_state" && params["token_limit"] == json!(0))
         .expect("asked after");
     let mut alive = cabin(2);
-    alive["path"] = json!(path("In Transit", 9));
+    alive["path"] = path("In Transit", 9);
     respond(&handle, &probe.0, alive);
     update(&mut app);
     assert_eq!(remote(&app).inner_status(view), Some(InnerStatus::Live));
@@ -1949,6 +1955,11 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
         Some(true),
         "the inner firing was played"
     );
+    assert_eq!(
+        read(&mut app, |view| view.fired_count()),
+        1,
+        "the cabin counts its own"
+    );
 
     assert!(remote_mut(&mut app).ascend());
     update(&mut app);
@@ -1959,6 +1970,16 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
         Some(4),
         "a sit moves nobody out of the cabin"
     );
+    // Progress is per net (protocol §5.4): the city counts its three
+    // boardings and none of the cabin's sits, whether counted on from the
+    // events or read whole with the state.
+    assert_eq!(read(&mut app, |view| view.fired_count()), 3);
+    remote_mut(&mut app)
+        .request("get_state", json!({}))
+        .expect("sent");
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live);
+    assert_eq!(read(&mut app, |view| view.fired_count()), 3);
 }
 
 // ----- a net in process ----------------------------------------------------------
@@ -2329,8 +2350,14 @@ const RACKS: PlaceId = PlaceId::new(4);
 /// The rack's token id in the cabin.
 const RACK: u64 = 3;
 
-fn luggage_path() -> String {
-    format!("{}/Racks/#{RACK}/luggage", path("Depot", BUS))
+/// The luggage's path: the cabin's, then the rack's net, a level further
+/// down.
+fn luggage_path() -> Value {
+    let mut path = path("Depot", BUS);
+    path.as_array_mut()
+        .expect("a list of steps")
+        .push(json!({"place": "Racks", "token": RACK.to_string(), "net": "luggage"}));
+    path
 }
 
 /// [`cabin`] with `Racks` (nested), holding the rack, whose luggage net
@@ -2355,7 +2382,7 @@ fn luggage(bags: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"Bag {id}\"")}))
         .collect();
     json!({
-        "protocol_version": 1, "runtime": "rust", "net": "luggage", "generation": 1,
+        "protocol_version": 2, "runtime": "rust", "net": "luggage", "generation": 1,
         "marking_version": 2, "running": false,
         "path": luggage_path(), "nested_id": LUGGAGE, "template": "Luggage",
         "topology": {"places": [{"name": "Bags"}], "transitions": [], "edges": []},
@@ -2542,7 +2569,7 @@ fn city_with_hold() -> Value {
     state["marking"]["places"]["Depot"]["tokens"][0]["nets"]
         .as_array_mut()
         .expect("the bus's nets")
-        .push(json!({"name": "hold", "nested_id": "9", "path": path("Depot", BUS).replace("cabin", "hold"),
+        .push(json!({"name": "hold", "nested_id": "9", "path": [{"place": "Depot", "token": BUS.to_string(), "net": "hold"}],
                      "template": "Hold", "count": 4}));
     state
 }
@@ -2602,4 +2629,204 @@ fn a_tokens_other_nets_are_chosen_for_the_panel_and_descended_into() {
     update(&mut app);
     assert_eq!(remote(&app).net_name(), Some("hold"));
     assert_eq!(remote(&app).shown_inner(), Some(hold_view));
+}
+
+// ----- the stepping rule, in process -------------------------------------------------
+
+/// A worker: one job in `Todo`, which `Work` moves to `Done`.
+fn worker() -> Net {
+    let mut b = NetBuilder::new();
+    let todo = b.place::<u32>("Todo");
+    let done = b.place::<u32>("Done");
+    b.seed(todo, [1]);
+    b.transition("Work", (TakeEdge(todo),), (done,), |n: u32| (n,));
+    b.build().expect("the worker builds")
+}
+
+/// An office: `Inbox -Forward-> Outbox` with one letter waiting, and
+/// `Desk`, a nested place holding one worker, under `rule`, or the default
+/// when `None`. Its `Inbox`, `Outbox` and `Desk`.
+fn office(rule: Option<Stepping>) -> (Net, PlaceId, PlaceId, PlaceId) {
+    let mut b = NetBuilder::new();
+    let inbox = b.place::<u32>("Inbox");
+    let outbox = b.place::<u32>("Outbox");
+    let desk = b.place_nested::<Net>("Desk");
+    b.seed(inbox, [7]);
+    b.seed(desk, [worker()]);
+    if let Some(rule) = rule {
+        b.stepping(desk, rule);
+    }
+    b.transition("Forward", (TakeEdge(inbox),), (outbox,), |n: u32| (n,));
+    let net = b.build().expect("the office builds");
+    (net, inbox.id(), outbox.id(), desk.id())
+}
+
+/// An app on `net` in process, bodies inline and moves instant.
+fn in_process(net: Net) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+        .add_plugins(MirrorPlugin)
+        .insert_resource(NetRes(net))
+        .insert_resource(petritype_bevy::Executor::Inline)
+        .insert_resource(Pace {
+            step_tween: Duration::ZERO,
+            activate_tween: Duration::ZERO,
+        });
+    app
+}
+
+/// How many jobs the worker at the front of `desk` has done.
+fn jobs_done(app: &App, desk: PlaceId) -> usize {
+    let net = &app.world().resource::<NetRes>().0;
+    let token = net.tokens(desk).next().expect("a worker").0;
+    let worker = net.nested(desk, token).expect("a nested place")[0].1;
+    let done = worker.place_ref::<u32>("Done").expect("the Done place");
+    worker.count(done.id())
+}
+
+/// Runs `mode` until the view goes idle by itself.
+fn run_to_rest(app: &mut App, mode: petritype_bevy::RunMode, check: fn(&mut App)) {
+    *app.world_mut().resource_mut::<petritype_bevy::RunMode>() = mode;
+    for _ in 0..60 {
+        app.update();
+        check(app);
+        if *app.world().resource::<petritype_bevy::RunMode>() == petritype_bevy::RunMode::Idle {
+            return;
+        }
+    }
+    panic!("{mode:?} never went idle");
+}
+
+#[test]
+fn a_net_in_process_steps_by_each_places_stepping_rule() {
+    use petritype_bevy::RunMode;
+    // What the first step fires: the worker's job, or the letter. Inner
+    // first, the default, puts the worker ahead; taking turns, the ring
+    // starts at the office; outer first and passive leave the worker for
+    // later, and passive for good.
+    for (rule, inside_first, works) in [
+        (None, true, true),
+        (Some(Stepping::InnerFirst), true, true),
+        (Some(Stepping::TakeTurns), false, true),
+        (Some(Stepping::OuterFirst), false, true),
+        (Some(Stepping::Passive), false, false),
+    ] {
+        let (net, inbox, outbox, desk) = office(rule);
+        let mut app = in_process(net);
+        update(&mut app);
+        let stepping = read(&mut app, |view| view.places()[2].stepping);
+        assert_eq!(stepping, Some(rule.unwrap_or_default()), "{rule:?}");
+
+        step(&mut app);
+        assert_eq!(jobs_done(&app, desk), usize::from(inside_first), "{rule:?}");
+        assert_eq!(
+            count_in(&mut app, outbox),
+            usize::from(!inside_first),
+            "{rule:?}"
+        );
+
+        // Repeat Step to the end, then Activate on a fresh office.
+        run_to_rest(&mut app, RunMode::RepeatStep, assert_mirror_exact);
+        assert_eq!(count_in(&mut app, inbox), 0, "{rule:?}");
+        assert_eq!(count_in(&mut app, outbox), 1, "{rule:?}");
+        assert_eq!(jobs_done(&app, desk), usize::from(works), "{rule:?}");
+
+        let (net, _, outbox, desk) = office(rule);
+        let mut app = in_process(net);
+        update(&mut app);
+        run_to_rest(&mut app, RunMode::Activate, assert_mirror_exact);
+        assert_eq!(count_in(&mut app, outbox), 1, "{rule:?}");
+        assert_eq!(jobs_done(&app, desk), usize::from(works), "{rule:?}");
+    }
+}
+
+// ----- a subnet place, in process, before subnet places are drawn ------------------
+
+/// A level: heroes come in by its `Lobby` port, `Fight` takes them to its
+/// own `Arena`, and `Win` to its `Exit Hall` port.
+fn level() -> Net {
+    let mut b = NetBuilder::new();
+    let lobby = b.place::<u32>("Lobby");
+    let arena = b.place::<u32>("Arena");
+    let exit = b.place::<u32>("Exit Hall");
+    b.port(lobby);
+    b.port(exit);
+    b.transition("Fight", (TakeEdge(lobby),), (arena,), |n: u32| (n,));
+    b.transition("Win", (TakeEdge(arena),), (exit,), |n: u32| (n,));
+    b.build().expect("the level builds")
+}
+
+/// A world of two levels, the core's `levels` example with numbers for
+/// heroes: two at the `Door` enter `Level 1`, climb into `Level 2`, and
+/// leave it for `Outside`. Both levels' ports have the same names. Its
+/// `Level 1` and `Outside`.
+fn levels() -> (Net, PlaceId, PlaceId) {
+    let mut b = NetBuilder::new();
+    let door = b.place::<u32>("Door");
+    let outside = b.place::<u32>("Outside");
+    let level_1 = b.subnet_place("Level 1", level());
+    let level_2 = b.subnet_place("Level 2", level());
+    let lobby_1 = b.port_of::<u32>(level_1, "Lobby");
+    let exit_1 = b.port_of::<u32>(level_1, "Exit Hall");
+    let lobby_2 = b.port_of::<u32>(level_2, "Lobby");
+    let exit_2 = b.port_of::<u32>(level_2, "Exit Hall");
+    b.seed(door, [1, 2]);
+    b.transition("Enter", (TakeEdge(door),), (lobby_1,), |n: u32| (n,));
+    b.transition("Climb", (TakeEdge(exit_1),), (lobby_2,), |n: u32| (n,));
+    b.transition("Leave", (TakeEdge(exit_2),), (outside,), |n: u32| (n,));
+    let net = b.build().expect("the world builds");
+    (net, level_1.id(), outside.id())
+}
+
+/// Subnet places are drawn in a later step. Until then a net in process
+/// that has them is shown and run without a failure: the subnet place is a
+/// place that holds no tokens, each port a place of the world under its own
+/// name, the world's firings move tokens through the ports, and the counts
+/// read the net. What a level does inside, which the world's log tells as
+/// `Event::Subnet` in the level's own ids, is not drawn, so the ports'
+/// token discs are not kept: the mirror's invariant is not asked here.
+#[test]
+fn a_net_in_process_with_subnet_places_runs_and_lists_its_ports_as_places() {
+    use petritype_bevy::{RunMode, ThumbnailPlugin};
+    for mode in [RunMode::RepeatStep, RunMode::Activate] {
+        let (net, level_1, outside) = levels();
+        let mut app = in_process(net);
+        app.add_plugins(ThumbnailPlugin);
+        app.update();
+        // A subnet place is a place that holds no tokens, its ports places
+        // of the world under their own names, as the core lists them.
+        assert_eq!(
+            place_names(&mut app),
+            [
+                "Door",
+                "Outside",
+                "Level 1",
+                "Lobby",
+                "Exit Hall",
+                "Level 2",
+                "Lobby",
+                "Exit Hall"
+            ]
+        );
+        let summary = read(&mut app, |view| view.places());
+        let level = &summary[level_1.index() as usize];
+        assert_eq!(
+            (level.count, level.nested, level.stepping),
+            (0, false, Some(Stepping::InnerFirst))
+        );
+        // The world runs to its end, the levels inside it by the deep step,
+        // inner first; nothing here draws what a level does inside.
+        run_to_rest(&mut app, mode, |_| {});
+        assert_eq!(count_in(&mut app, outside), 2, "{mode:?}");
+        for port in 3..8 {
+            let port = PlaceId::new(port);
+            let held = app.world().resource::<NetRes>().0.count(port);
+            assert_eq!(count_in(&mut app, port), held, "{mode:?}");
+        }
+        let net = &app.world().resource::<NetRes>().0;
+        assert!(net.is_quiescent_deep(), "{mode:?}");
+        let fought = net.subnet(level_1).expect("a subnet").fired_count();
+        assert_eq!(fought, 4, "Fight and Win for each hero, {mode:?}");
+    }
 }

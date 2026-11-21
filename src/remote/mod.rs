@@ -64,8 +64,9 @@ pub use transport::{
 };
 use wire::{HeldFilter, Line, Notification};
 
-/// The protocol version this viewer speaks.
-const PROTOCOL_VERSION: u64 = 1;
+/// The protocol version this viewer speaks, and the only one it reads
+/// (protocol §10): a runtime that reports another is refused.
+const PROTOCOL_VERSION: u64 = 2;
 /// How many stderr lines [`RemoteNet::log`] keeps.
 const LOG_LINES: usize = 1000;
 /// The page `get_place_tokens` asks for when a place has a gap.
@@ -153,6 +154,115 @@ pub struct QueryMatch {
     pub json: Option<Value>,
 }
 
+/// One step of an inner net's path (protocol §12.1): one level of nesting,
+/// naming a place of the net the steps before it reach. A path is a list
+/// of steps from the loaded net down, and the empty list is the loaded net.
+///
+/// Every name is kept exactly as the runtime gave it, whatever characters
+/// it holds: a path is structured, and the viewer never builds one as text
+/// or reads one from text. Its [`Display`](fmt::Display) is breadcrumb text
+/// and nothing more: a token's net as its place, `#` and the token's id,
+/// and the net's name (`Depot/#17/cabin`), a subnet as its subnet place's
+/// name (`Level 3`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PathStep {
+    /// A net carried by a token: `{"place", "token", "net"}` on the wire.
+    Token {
+        /// The place that holds the token.
+        place: String,
+        /// The token's id, a string as the wire gives it (protocol §2).
+        token: String,
+        /// The net's name within the token: `""` for a token that is itself
+        /// a net.
+        net: String,
+    },
+    /// A subnet: `{"place"}` on the wire, its subnet place.
+    Subnet {
+        /// The subnet place.
+        place: String,
+    },
+}
+
+impl PathStep {
+    /// The step to the net `net` of the token `token` in `place`.
+    pub fn token(
+        place: impl Into<String>,
+        token: impl Into<String>,
+        net: impl Into<String>,
+    ) -> Self {
+        PathStep::Token {
+            place: place.into(),
+            token: token.into(),
+            net: net.into(),
+        }
+    }
+
+    /// The step to the subnet of the subnet place `place`.
+    pub fn subnet(place: impl Into<String>) -> Self {
+        PathStep::Subnet {
+            place: place.into(),
+        }
+    }
+
+    /// The place this step goes through: the place holding the token, or
+    /// the subnet place.
+    pub fn place(&self) -> &str {
+        match self {
+            PathStep::Token { place, .. } | PathStep::Subnet { place } => place,
+        }
+    }
+}
+
+impl fmt::Display for PathStep {
+    /// Breadcrumb text: `Depot/#17/cabin` for a token's net, `Level 3` for a
+    /// subnet. Display only; nothing reads it back.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PathStep::Token { place, token, net } => write!(f, "{place}/#{token}/{net}"),
+            PathStep::Subnet { place } => f.write_str(place),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PathStep {
+    /// One step as protocol §12.1 writes it: an object with a string
+    /// `place` and either both of `token` and `net`, each a string, or
+    /// neither. Other keys are ignored (§2).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let Value::Object(step) = <Value as serde::Deserialize>::deserialize(deserializer)? else {
+            return Err(D::Error::custom("a path step is not an object"));
+        };
+        let text = |key: &str| match step.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(other) => Err(D::Error::custom(format!(
+                "a path step's {key:?} is not a string: {other}"
+            ))),
+        };
+        let place = text("place")?.ok_or_else(|| D::Error::custom("a path step has no place"))?;
+        match (text("token")?, text("net")?) {
+            (Some(token), Some(net)) => Ok(PathStep::Token { place, token, net }),
+            (None, None) => Ok(PathStep::Subnet { place }),
+            _ => Err(D::Error::custom(
+                "a path step has one of `token` and `net` without the other: a token's net is \
+                 named by both",
+            )),
+        }
+    }
+}
+
+/// A path as display text, for the inspector and the log: its steps joined
+/// with ` > ` (`Depot/#17/cabin > Door/#3/luggage`), empty for the loaded
+/// net.
+pub(crate) fn path_text(path: &[PathStep]) -> String {
+    path.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
 /// Where an inner net is: what an inner view, and the canvas after
 /// [`descend`](RemoteNet::descend), name it by (DESIGN §3.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,10 +272,12 @@ pub struct Address {
     /// by: it survives the moves of the token that holds it, where the
     /// path does not (protocol §12.1).
     pub nested_id: String,
-    /// Its path as last reported: the outer net's name, the place, `#` and
-    /// the holding token's id, and the net's name within the token
-    /// (`transit/Depot/#17/cabin`). It follows the token as it moves.
-    pub path: String,
+    /// Its path as last reported, one step per level from the loaded net
+    /// down (protocol §12.1): the bus's cabin is one step,
+    /// `{"place": "Depot", "token": "17", "net": "cabin"}` on the wire. It
+    /// follows the token as it moves. Empty while the runtime has given
+    /// none the viewer can read.
+    pub path: Vec<PathStep>,
     /// The net's name within its token: `""` for a token that is a net.
     pub name: String,
 }
@@ -681,9 +793,10 @@ impl RemoteNet {
     }
 
     /// Where the canvas is, for the status line, while it shows an inner
-    /// net: the outer net's name, then each level of the inner net's path,
-    /// `transit > Depot/#17/cabin > Door/#3/luggage`. ASCII, since the
-    /// bundled font has nothing else.
+    /// net: the outer net's name, then each step of the inner net's path,
+    /// `transit > Depot/#17/cabin > Door/#3/luggage`, a subnet's by its
+    /// place's name. Text the viewer builds from the steps, for display
+    /// only. ASCII, since the bundled font has nothing else.
     pub fn breadcrumb(&self) -> Option<String> {
         self.shown.last().and_then(|&id| self.inner_breadcrumb(id))
     }
@@ -773,7 +886,8 @@ impl RemoteNet {
                     "descending into {}",
                     self.inner
                         .get(&id)
-                        .map_or("", |view| view.address.path.as_str())
+                        .map(|view| path_text(&view.address.path))
+                        .unwrap_or_default()
                 );
                 self.shown.push(id);
                 self.notice = None;
@@ -1492,18 +1606,25 @@ impl RemoteNet {
     }
 
     /// Whether the params of a read name the net shown: none names it, as
-    /// does the nested id or path of the inner net the canvas shows.
+    /// does the nested id or path of the inner net the canvas shows, and
+    /// the empty path, which names the loaded net, while the canvas shows
+    /// that. A path is compared step by step; one that does not read as a
+    /// list of steps names no net shown.
     fn names_shown(&self, params: &Value) -> bool {
         let nested_id = params.get("nested_id").and_then(Value::as_str);
-        let path = params.get("path").and_then(Value::as_str);
+        let path = match params.get("path") {
+            None | Some(Value::Null) => None,
+            Some(path) => Some(serde_json::from_value::<Vec<PathStep>>(path.clone()).ok()),
+        };
         let address = self
             .canvas_net()
             .and_then(|id| self.inner.get(&id))
             .map(|view| &view.address);
         match (address, nested_id, path) {
             (_, None, None) => true,
+            (None, None, Some(Some(path))) => path.is_empty(),
             (Some(address), Some(id), None) => id == address.nested_id,
-            (Some(address), None, Some(path)) => path == address.path,
+            (Some(address), None, Some(Some(path))) => path == address.path,
             _ => false,
         }
     }
@@ -1735,12 +1856,8 @@ impl RemoteNet {
             Ok(describe) => describe,
             Err(error) => return self.close(error),
         };
-        if describe.protocol_version != PROTOCOL_VERSION {
-            return self.close(format!(
-                "the net process speaks protocol version {}, and this viewer speaks version \
-                 {PROTOCOL_VERSION}",
-                describe.protocol_version
-            ));
+        if let Some(reason) = wrong_version(describe.protocol_version) {
+            return self.close(reason);
         }
         self.runtime = Some(describe.runtime);
         self.runtime_version = describe.runtime_version;
@@ -1798,6 +1915,11 @@ impl RemoteNet {
             Ok(state) => state,
             Err(error) => return self.close(error),
         };
+        // A transport that skips the handshake learns the version here, and
+        // every other one learns it again: the state says it too (§5).
+        if let Some(reason) = wrong_version(state.protocol_version) {
+            return self.close(reason);
+        }
         let mut mirror = match Mirror::from_state(state) {
             Ok(mirror) => mirror,
             Err(error) => return self.close(error),
@@ -2239,6 +2361,25 @@ impl RemoteNet {
     }
 }
 
+/// Why a runtime that reports `version` (in `describe`, or in the state of
+/// the loaded net) is refused, saying which version it speaks and which
+/// this viewer needs; `None` for version 2, the one this viewer reads. A
+/// reader of version 2 does not read version 1 (protocol §10), and the
+/// same holds over every transport.
+fn wrong_version(version: Option<u64>) -> Option<String> {
+    match version {
+        Some(PROTOCOL_VERSION) => None,
+        Some(other) => Some(format!(
+            "the runtime speaks protocol version {other}, and this viewer needs version \
+             {PROTOCOL_VERSION}"
+        )),
+        None => Some(format!(
+            "the runtime does not say which protocol version it speaks, and this viewer needs \
+             version {PROTOCOL_VERSION}"
+        )),
+    }
+}
+
 /// Sends what has to be sent and applies every line that has arrived:
 /// the first of the mirror's systems, in `Startup` and every frame.
 pub(crate) fn pump(mut remote: ResMut<RemoteNet>) {
@@ -2268,7 +2409,7 @@ pub(crate) mod testing {
     /// passengers, and `Platform@Depot` with one passenger (token 2).
     pub(crate) fn city(aboard: usize) -> Value {
         json!({
-            "protocol_version": 1, "runtime": "rust", "net": "transit", "generation": 1,
+            "protocol_version": 2, "runtime": "rust", "net": "transit", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -2284,11 +2425,16 @@ pub(crate) mod testing {
             "transitions": {"Board Depot": {"enabled": true, "fireable": true, "in_flight": false}},
             "marking": {"places": {
                 "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Vehicle { name: \"Bus 1\" }",
-                    "nets": [{"name": "cabin", "nested_id": CABIN, "path": "transit/Depot/#1/cabin",
+                    "nets": [{"name": "cabin", "nested_id": CABIN, "path": cabin_path(),
                               "template": "Cabin", "count": aboard}]}]},
                 "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"Dan\""}]},
             }},
         })
+    }
+
+    /// The cabin's path: the bus's net, one level down.
+    pub(crate) fn cabin_path() -> Value {
+        json!([{"place": "Depot", "token": "1", "net": "cabin"}])
     }
 
     /// The cabin, with `door` tokens at its door.
@@ -2297,9 +2443,9 @@ pub(crate) mod testing {
             .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
             .collect();
         json!({
-            "protocol_version": 1, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
-            "path": "transit/Depot/#1/cabin", "nested_id": CABIN, "template": "Cabin",
+            "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
             "topology": {
                 "places": [{"name": "Door"}, {"name": "Seats"}],
                 "transitions": [{"name": "Sit"}],
@@ -2318,7 +2464,7 @@ pub(crate) mod testing {
     /// `Sky`, which declares no keys.
     pub(crate) fn zoo() -> Value {
         json!({
-            "protocol_version": 1, "runtime": "rust", "net": "zoo", "generation": 1,
+            "protocol_version": 2, "runtime": "rust", "net": "zoo", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -2351,7 +2497,7 @@ pub(crate) mod testing {
         remote.pump();
         answer(
             &handle,
-            json!({"protocol_version": 1, "runtime": "rust", "nets": [{"name": "zoo"}]}),
+            json!({"protocol_version": 2, "runtime": "rust", "nets": [{"name": "zoo"}]}),
         );
         remote.pump();
         answer(
@@ -2377,7 +2523,7 @@ pub(crate) mod testing {
         remote.pump();
         answer(
             &handle,
-            json!({"protocol_version": 1, "runtime": "rust", "nets": [{"name": "transit"}]}),
+            json!({"protocol_version": 2, "runtime": "rust", "nets": [{"name": "transit"}]}),
         );
         remote.pump();
         answer(
@@ -2397,10 +2543,9 @@ pub(crate) mod testing {
         state["marking"]["places"]["Depot"]["tokens"][0]["nets"]
             .as_array_mut()
             .expect("the bus's nets")
-            .push(
-                json!({"name": "hold", "nested_id": "9", "path": "transit/Depot/#1/hold",
-                         "template": "Hold", "count": stowed}),
-            );
+            .push(json!({"name": "hold", "nested_id": "9",
+                       "path": [{"place": "Depot", "token": "1", "net": "hold"}],
+                       "template": "Hold", "count": stowed}));
         state
     }
 }

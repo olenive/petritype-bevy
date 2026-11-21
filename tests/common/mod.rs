@@ -241,7 +241,7 @@ pub fn connect(
 
 pub fn python_describe() -> Value {
     json!({
-        "protocol_version": 1,
+        "protocol_version": 2,
         "runtime": "python",
         "runtime_version": "0.9.0",
         "nets": [{"name": "parcel-distribution", "description": "Sort, stage and dispatch parcels",
@@ -281,7 +281,7 @@ pub fn python_state_with(
                "docstring": format!("{name} a parcel.")})
     };
     json!({
-        "protocol_version": 1,
+        "protocol_version": 2,
         "runtime": "python",
         "net": "parcel-distribution",
         "generation": generation,
