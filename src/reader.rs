@@ -109,6 +109,25 @@ impl PlaceSummary {
     }
 }
 
+/// What the subnet of one subnet place did, as the net around it sees it
+/// (DESIGN §3.12): whether a transition fired in there, at whatever depth,
+/// and the places this net has for its ports that the subnet's event took
+/// a token from or put one into. What flashes the box and lights its ports,
+/// and lights the thumbnail's cell. A net in process says it with
+/// `Event::Subnet`, from which the view reads the same; a remote net with
+/// the subnet's `nested` notifications, of which the mirror keeps this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubnetActivity {
+    /// The subnet place.
+    pub(crate) place: PlaceId,
+    /// Whether a transition fired inside.
+    pub(crate) fired: bool,
+    /// The ports a token left, by the places this net has for them.
+    pub(crate) taken: Vec<PlaceId>,
+    /// The ports a token came into.
+    pub(crate) put: Vec<PlaceId>,
+}
+
 /// One net a token holds, as every source can describe it (DESIGN §3.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -707,6 +726,17 @@ impl<'a> NetView<'a> {
                     count: subnet.count,
                 })
             }
+        }
+    }
+
+    /// What the subnets of a remote net's subnet places did in this frame
+    /// (DESIGN §3.12), read and never drained, since the canvas, a pane and
+    /// the thumbnail may all draw one net. Empty for a net in process,
+    /// whose subnets' events come in its log as `Event::Subnet`.
+    pub(crate) fn subnet_activity(&self) -> &'a [SubnetActivity] {
+        match self.source {
+            Source::Local(_) => &[],
+            Source::Mirror { net, .. } => &net.mirror.subnet_activity,
         }
     }
 

@@ -29,10 +29,13 @@ net's path a list of steps, and each place's stepping rule, shown in the
 inspector and followed by the local run modes through the core's deep step
 (§3.2, §3.5, §5). Slice 16 (§9), the same day: subnet places, drawn closed
 and opened, for a net in process, the model shaped for the remote side to
-fill (§3.12).** This document covers one change:
-letting the visualiser show a net it does not own. The first cut of the
-crate is described in `../petritype-rs/DESIGN.md` §15, the interop
-decisions in §19 of the same file, and the protocol itself in
+fill (§3.12). Slice 17 (§9), the same day: the remote side of subnet
+places, the wire's ports by their pairs and the two views of a port kept
+level by the versions each notification gives (§3.12).** This document
+covers one change: letting the visualiser show a net it does not own.
+The first cut of the crate is described in `../petritype-rs/DESIGN.md`
+§15, the interop decisions in §19 of the same file, and the protocol
+itself in
 [`../petritype/PROTOCOL.md`](../petritype/PROTOCOL.md)
 (<https://github.com/olenive/petritype/blob/main/PROTOCOL.md>), which is the
 source of truth for every shape named here; this file does not restate them.
@@ -239,7 +242,10 @@ What the net process last said, kept equal to it by applying notifications:
   core's rule, read from its protocol name, one this version does not know
   dropped with a warning),
   `key_names`, the true `count`, under a projection its `matching` (§3.6),
-  and the known tokens oldest first (a prefix, §4.3);
+  and the known tokens oldest first (a prefix, §4.3); its kind, and for a
+  subnet place its subnet's `{nested_id, path, template?, count}`, each of
+  its ports a place of its own numbered right after it and named by its
+  pair (§3.12);
 - per token: its place, `label`, `color?` (drawn, §3.7), its `keys` as the last entry
   that listed it gave them (§3.6), and the `nets` its last full listing
   gave, their counts kept since (§3.5); and which known token holds each
@@ -261,7 +267,8 @@ What the net process last said, kept equal to it by applying notifications:
   and is kept beside the mirror);
 - the queue of `petritype::Event` values the view has not drained yet,
   which is what `NetReader` hands `mirror_events` in place of
-  `net.drain_events()`;
+  `net.drain_events()`; and, for the frame, what the subnets of its subnet
+  places did (`SubnetActivity`, §3.12);
 - the `get_token` cache, by id, emptied when a state of a new generation
   arrives: an id is never reused within a generation (protocol §2, §4), so
   nothing else invalidates it. An answer to a `get_token` asked in an
@@ -299,7 +306,10 @@ blocking, on `std` threads.
   fields. A path is a list of steps (protocol §12.1, version 2): in a body
   it is that list, and in a query the JSON text of the list,
   percent-encoded, so that no name in it has to be spelt (since slice 15,
-  2026-11-21; until then the path was text and rode as it was). A path
+  2026-11-21; until then the path was text and rode as it was). A port of
+  a subnet place (§3.12) is named by its pair: `get_place_tokens` `GET
+  /places/{subnet place}/tokens?port=&offset=&limit=`, and `inject` with
+  `port` in its body beside `place` (since slice 17). A path
   that is not a list, or a nested id that is not a string, is
   `invalid_params` without a request. `step`, `start`, `stop`, `reset`,
   `enable`, `disable` and `press` act on the outer net only, and one that
@@ -1279,7 +1289,8 @@ beside the net: the viewer never executes a control.
 
 As built 2026-11-21 (slice 16), the viewer's first half of step 9 of
 `../petritype-rs/dev-docs/subnet-place-spec.md` (§6.2 to §6.5), for a net
-in process. A subnet place holds a separate net, its subnet, which the net
+in process, and the remote side the same day (slice 17), its own bullet
+below. A subnet place holds a separate net, its subnet, which the net
 around it reaches only through the subnet's port places (protocol §12.7).
 
 - **The model.** `PlaceSummary` says each place's `kind`, the layout's
@@ -1368,13 +1379,70 @@ around it reaches only through the subnet's port places (protocol §12.7).
   inside, §3.5), and one more for the view's version, which is the
   subnet's state counter and the changes of its ports the net around told,
   so that each change moves it by one and the view's mirror is read again.
-  A view opened late reads the subnet whole and follows from there. The
-  remote side fills the same records: the outer mirror's `RemotePlace::
-  subnet`, from the place's `subnet` entry, which addresses the view by its
-  nested id; its ports' records and tokens by their pairs; a change of a
-  port applied to both mirrors, each version moved by the value the
-  notification gives for it (`subnet_marking_versions`,
-  `outer_marking_version`).
+  A view opened late reads the subnet whole and follows from there.
+- **A remote net** (slice 17, protocol §12.7) fills the same records, so
+  that everything drawn for a net in process is drawn the same for it.
+  - *The wire.* A subnet place is `{name, type_name, subnet: true, ports,
+    stepping}` in the topology; the mirror numbers it at its place and the
+    places for its ports right after it, in `ports` order, as the core
+    lists a net in process's, each read from its entry there and named by
+    its pair. A subnet's own topology marks its ports `port: true`. An
+    edge, an `added`, `removed`, `mutated` or `hidden`, a page and a
+    query's match name a port with `port` beside `place`; a positional
+    entry (`consumed`, `produced`) names it by the object `{place, port}`
+    (`wire::PlaceName`), and so does a filter's `places`, both ways. A
+    subnet place's entry in the marking is `{subnet, ports}`: its
+    `subnet`, the fields of a token's net, becomes `RemotePlace::subnet`
+    (named by the subnet place), and each port's count and tokens fill the
+    port's place. The requests that name a port name it by its pair: the
+    page of a port (§4.3), a filter, a `query`, and over HTTP the page's
+    route and an `inject` (§3.4). A port's token is never read through the
+    net around it (`get_token` names a token by its id alone, and a port's
+    ids are its subnet's): none of them has an entity out there, and in
+    the subnet's view it is one of that net's own, read by the view's
+    nested id.
+  - *A subnet's view* is an inner view like a token's net's
+    (`open_subnet`, `descend_subnet`), addressed by the nested id of the
+    place's `subnet` entry, which lives until a reset or a load; nothing
+    else closes it.
+  - *One place, two views, and versions.* A change of a port is told once,
+    and the notification that tells it gives the new version of both nets.
+    One the net around tells (any of its state notifications, the loaded
+    net's own or an inner view's) carries `subnet_marking_versions`: after
+    it is applied there, each subnet named whose view is open takes the
+    change of its port (`tell_subnets`), as its own `Removed`, `Added` or
+    `Mutated` of the port's place by its name, at the version given for
+    it (`Mirror::apply_told`), a touch by the firing under way above it;
+    a token a failure put back comes with the label the net around keeps.
+    One the subnet tells, in a `nested` wrapper, carries
+    `outer_marking_version`: the net around it, found as the net whose
+    mirror holds the subnet place with that nested id, the loaded net or a
+    view's, takes the change of the place it has for the port, at that
+    version (`tell_outer`). One notification may carry both, and each net
+    moves once. Each is applied by the version rule of §4.1, net by net:
+    stale applies nothing, beyond the next is a gap that reads that net
+    alone again, and a net whose whole state is on its way takes nothing,
+    since the state will hold it, which is how a view opened late reads
+    its state at its own version and follows from there. So neither view
+    reads its state again for a change it was told. The count inside a
+    box, a hint as a token's nets' count is, moves with the tokens the net
+    around puts into its ports or takes out of them, and with the
+    subnet's own events by the badge's rule (§3.5), an entry naming a port
+    of the subnet's own subnet places left to that one's count; it agrees
+    with the runners' `count`, which leaves out the places a net has for
+    its subnets' ports.
+  - *The box's flash and the ports' lights.* A remote mirror cannot build
+    `Event::Subnet`, whose `NetId` only a net in process mints, so each
+    mirror keeps, for the frame, what the subnets of its subnet places did
+    (`SubnetActivity`: whether a transition fired, and the ports it took
+    from and put into, by the places this net has for them), filled from
+    the subnet's `nested` notifications for the net around it and, for a
+    firing deeper inside, for every net up the path. The canvas, a pane
+    and the thumbnail read it where it is kept, never draining it, and
+    `Apply::subnet_activity` flashes the box and lights the ports, the
+    same function a net in process's `Event::Subnet` goes through. A
+    subnet's change of a port queues no event for the net around it,
+    whose view draws no token in a port; its count reads the mirror.
 - **The rest.** The thumbnail's whole-net layout is given the kinds, so a
   closed subnet place is one cell and its ports have none; a change at a
   port and an event inside light that cell in the live model
@@ -1391,11 +1459,10 @@ around it reaches only through the subnet's port places (protocol §12.7).
   (`Select a token that holds nets, or a subnet place, to see inside it.`
   on a net that has one) say what they do on a subnet place. Nothing
   changes in how a net without subnet places is drawn.
-- **Not yet.** A remote net's subnet places: the wire types do not read
-  `subnet`, `ports` and `port`, the `{place, port}` object in a positional
-  entry, `subnet_marking_versions` or `outer_marking_version`, and the
-  runners this version is built against answer `unsupported` to the `load`
-  of such a net. Unfolding the box inside the outer drawing.
+- **Not yet.** Unfolding the box inside the outer drawing. A token's net
+  inside a port, followed in a view below the subnet's, when the net
+  around takes the token: it is asked after when that firing lands, as
+  at any level, but its view stays below the subnet's.
 
 ## 4. Applying the protocol
 
@@ -2333,6 +2400,39 @@ Slices, each with tests, each approved before it starts:
    rows (`inspector.rs`), the local views of a subnet, their breadcrumb and
    a port change told by the net around (`local_views.rs`), and the remote
    view opened from a place's subnet record (`remote/inner.rs`).
+17. **Subnet places over the wire** (§3.12, §3.3, §3.4), the second half
+   of step 9 of `../petritype-rs/dev-docs/subnet-place-spec.md`, on the
+   finished libraries (petritype-rs `ebe405d`, petritype `c45d304`). Done
+   2026-11-21. The wire types read a subnet place, its ports and a port's
+   pair wherever a place is named, and the two version fields; the remote
+   mirror fills the model of slice 16, so a remote net's subnet places are
+   drawn, opened, inspected, filtered and thumbnailed as a net in
+   process's are; a change of a port is applied to both views at the
+   version each notification gives, Python's and Rust's shapes alike (the
+   Python runner tells every firing in two pieces, the Rust runner an
+   inner firing in one, which may carry both fields). Choices: a subnet's
+   activity is a list kept for the frame beside the mirror, since the
+   core's `Event::Subnet` needs a `NetId` no remote net has; the change a
+   subnet tells of a port queues no event for the net around it; a port's
+   page names it by its pair on the net around, and over HTTP rides as
+   `port=`. Tests: `tests/remote_subnets.rs` (the lines of the Python
+   runner by hand: the topology and the marking, a change of a port told
+   by either net at the versions given, a firing wholly inside, one firing
+   between two subnets' ports, one notification carrying both versions
+   three levels deep, a view opened late, a gap in one net, a failure that
+   puts a token back, a page and a query by the pair, the canvas inside a
+   level, a reload closing the views; and the Rust runner's state machine
+   in process over `levels`, its registry included by path, through the
+   whole story and on the canvas); `tests/remote_process.rs` (`levels`
+   through both levels under the Python runner, and under the Rust runner
+   ignored until its example binary carries the net);
+   `tests/remote_attach.rs` (a hosted net with a subnet place, fired by
+   deep steps); `tests/remote_http.rs` (a subnet place over the relay,
+   both views of a port, and the routes by the pair); unit tests of the
+   wire's names (`remote/wire.rs`) and the mirror's numbering, the told
+   changes and the counts inside (`remote/mirror.rs`). `tests/common`'s
+   invariant leaves the ports out, whose tokens have no entities, and
+   checks both views of every port (`assert_ports_agree`).
 
 ## 10. Decisions of this pass
 

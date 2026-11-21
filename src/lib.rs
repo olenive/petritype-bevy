@@ -117,8 +117,10 @@
 //!   token's net does, by the place alone ([`RemoteNet::descend_subnet`],
 //!   [`RemoteNet::open_subnet`], [`OpenSubnetWindow`]), its ports drawn
 //!   with a second ring inside ([`PortRing`]), at any depth; a change of a
-//!   port told by either net shows in both views. For a net in process;
-//!   the runners this version is built against do not serve one yet.
+//!   port told by either net shows in both views. The same for a net in
+//!   process and a remote one, whose notifications give the new version of
+//!   each net a change of a port moves, so that neither view reads its
+//!   state again.
 //! - A token with a colour, a remote one's `#rrggbb` or the style its place
 //!   is declared with in process, is drawn in it ([`NetView::colour`],
 //!   [`TokenColour`]), ringed in the theme's token colour; a place whose

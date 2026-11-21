@@ -39,6 +39,13 @@
 //! light's colour read through the view, and refusals answered with their
 //! codes; each skips with a message under a runner whose traffic light
 //! declares no controls.
+//! One more runs under both runners on the conformance net of subnet
+//! places, `levels` (protocol §11, §12.7): a hero through both levels and
+//! out, both levels' views open, the two views of each port agreeing after
+//! every step. Under the Python runner its command line is
+//! `PETRITYPE_PYTHON_RUNNER` with the module swapped for
+//! `tests.protocol_nets.levels`; under the Rust runner it is ignored until
+//! the example binary carries the net.
 //! The tests at the end need no runner.
 
 mod common;
@@ -71,6 +78,8 @@ const SLOW_DELAY: Duration = Duration::from_secs(1);
 /// `traffic-light`, each alone.
 const SHOP_MODULE: &str = "tests.protocol_nets.shop";
 const TRAFFIC_LIGHT_MODULE: &str = "tests.protocol_nets.traffic_light";
+/// The Python module carrying the conformance net `levels` alone.
+const LEVELS_MODULE: &str = "tests.protocol_nets.levels";
 
 // ----- the runners -----------------------------------------------------------------
 
@@ -327,6 +336,28 @@ fn python_presses_the_traffic_light() {
         python_runner_for(TRAFFIC_LIGHT_MODULE),
         "presses_the_traffic_light",
         presses_the_traffic_light,
+    );
+}
+
+/// On `levels`, the conformance net of subnet places (protocol §11,
+/// §12.7): a hero through both levels and out, both levels' views open.
+/// The Rust runner carries the net in its transcript tests' registry and
+/// not yet in its example binary, so this waits for that binary;
+/// `tests/remote_subnets.rs` drives the same net under the Rust runner's
+/// state machine in process meanwhile.
+#[test]
+#[ignore = "until the Rust runner's example binary serves levels"]
+fn rust_climbs_the_levels() {
+    run(rust_runner(), "climbs_the_levels", climbs_the_levels);
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.levels`.
+#[test]
+fn python_climbs_the_levels() {
+    run(
+        python_runner_for(LEVELS_MODULE),
+        "climbs_the_levels",
+        climbs_the_levels,
     );
 }
 
@@ -1317,6 +1348,53 @@ fn inject_over_the_pipe(places: &'static [&'static str]) -> impl FnMut(&mut App,
             count_in(app, place) == before + 1
         });
     }
+}
+
+/// The conformance net `levels` against the real process (protocol §11,
+/// §12.7): a view of each level opened beside the world, as the side
+/// panel and a window open them, then the story one step at a time, the
+/// hero entering level 1 through its lobby, walking in, fighting and
+/// winning, climbing into level 2, the same again, and leaving. After every
+/// step the world's counts, the boxes' counts inside and the levels' own
+/// places are where the story says, the two views of each port agree, and
+/// no net was read whole again: each was told every change, at the version
+/// given for it. Then a step fires nothing.
+fn climbs_the_levels(runner: &Runner) {
+    let mut app = spawn_net(runner, "levels", json!({}));
+    if !live_or_skip(&mut app, "levels") {
+        return;
+    }
+    let views = [PlaceId::new(1), PlaceId::new(4)].map(|place| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .open_subnet(None, place)
+            .expect("a level's view opens")
+    });
+    wait_for(&mut app, "both levels' views", move |app| {
+        views
+            .iter()
+            .all(|&view| remote(app).inner_status(view) == Some(InnerStatus::Live))
+    });
+    assert_eq!(whereabouts(&mut app, views), levels_seeded());
+    assert_eq!(assert_ports_agree(&mut app), 2);
+    let before = epochs(&app, &views);
+    for (firing, expected) in levels_story() {
+        let wanted = expected.clone();
+        step_until(&mut app, firing, move |app| {
+            whereabouts(app, views) == wanted
+        });
+        assert_eq!(whereabouts(&mut app, views), expected, "after {firing}");
+        assert_eq!(assert_ports_agree(&mut app), 2, "after {firing}");
+        assert_eq!(
+            epochs(&app, &views),
+            before,
+            "nothing read whole again, after {firing}"
+        );
+    }
+    let fired = read(&mut app, |view| view.fired_count());
+    step_until(&mut app, "a step that fires nothing", |_| true);
+    assert_eq!(read(&mut app, |view| view.fired_count()), fired);
+    assert_eq!(whereabouts(&mut app, views), levels_story()[8].1);
 }
 
 /// One step over the pipe, waiting until the view has the firing.

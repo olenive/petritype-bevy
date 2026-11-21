@@ -17,7 +17,7 @@ use crate::filter;
 use crate::inner_views;
 use crate::local_views::{self, LocalViews};
 use crate::pane;
-use crate::reader::{self, Epoch, NetEvents, NetReader, NetView, PlaceSummary};
+use crate::reader::{self, Epoch, NetEvents, NetReader, NetView, PlaceSummary, SubnetActivity};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
 use crate::route;
@@ -952,11 +952,6 @@ impl Apply<'_, '_, '_> {
     /// transition fired in there, at whatever depth, and a port the event
     /// took from or put into lights up as a place a firing touches does.
     fn subnet_event(&mut self, place: PlaceId, event: &NetEvent) {
-        if fires(event)
-            && let Some(&entity) = self.index.places.get(&place)
-        {
-            self.commands.entity(entity).insert(SubnetFlash::default());
-        }
         let (taken, put): (Vec<PlaceId>, Vec<PlaceId>) = match event {
             NetEvent::Fired {
                 consumed, produced, ..
@@ -974,14 +969,31 @@ impl Apply<'_, '_, '_> {
             NetEvent::Added { place, .. } => (Vec::new(), vec![*place]),
             _ => (Vec::new(), Vec::new()),
         };
-        for (inner, state) in taken
-            .into_iter()
-            .map(|p| (p, PlaceState::InputSelected))
-            .chain(put.into_iter().map(|p| (p, PlaceState::OutputSelected)))
+        let window = |inner: PlaceId| self.view.window_of(place, inner);
+        let activity = SubnetActivity {
+            place,
+            fired: fires(event),
+            taken: taken.into_iter().filter_map(window).collect(),
+            put: put.into_iter().filter_map(window).collect(),
+        };
+        self.subnet_activity(&activity);
+    }
+
+    /// What the subnet of the subnet place `activity.place` did (DESIGN
+    /// §3.12), whether a net in process logged it or a remote one's mirror
+    /// kept it: the box flashes for a firing, and each port it took from or
+    /// put into lights up as a place a firing touches does.
+    pub(crate) fn subnet_activity(&mut self, activity: &SubnetActivity) {
+        if activity.fired
+            && let Some(&entity) = self.index.places.get(&activity.place)
         {
-            if let Some(window) = self.view.window_of(place, inner) {
-                self.highlight(window, state);
-            }
+            self.commands.entity(entity).insert(SubnetFlash::default());
+        }
+        for &window in &activity.taken {
+            self.highlight(window, PlaceState::InputSelected);
+        }
+        for &window in &activity.put {
+            self.highlight(window, PlaceState::OutputSelected);
         }
     }
 
@@ -1038,10 +1050,12 @@ fn mirror_events(
 ) {
     let events = net.drain();
     let touched = net.drain_touched();
-    if events.is_empty() && touched.is_empty() {
+    let view = net.view();
+    // What a remote net's subnets did in the frame, read where it is kept.
+    let inside = view.subnet_activity();
+    if events.is_empty() && touched.is_empty() && inside.is_empty() {
         return;
     }
-    let view = net.view();
     // A remote token whose inner net moved, or whose nets a read brought:
     // its badge is read again.
     for token in touched {
@@ -1085,6 +1099,9 @@ fn mirror_events(
         };
         apply.event(&event);
         out.write(PetritypeEvent(event));
+    }
+    for activity in inside {
+        apply.subnet_activity(activity);
     }
     let highlights = std::mem::take(&mut apply.highlights);
     light_up(&mut commands, &index, &mut places, highlights);

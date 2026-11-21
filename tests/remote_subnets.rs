@@ -1,0 +1,1349 @@
+//! Subnet places over the wire, headless (DESIGN §3.12, protocol §12.7):
+//! the wire shapes of a net with subnet places, read into the model a net
+//! in process fills, and the rule by which the two views of a port are kept
+//! level, each net's version moving by the value a notification gives for
+//! it.
+//!
+//! The net is the conformance net `levels` (protocol §11): a world whose
+//! `Level 1` and `Level 2` are subnet places built from one template, each
+//! with the ports `Lobby` and `Exit Hall` and its own `Arena`. A hero at the
+//! `Door` `Enter`s level 1's lobby, `Climb`s from its exit hall into level
+//! 2's lobby, and `Leave`s level 2's exit hall for `Outside`; inside a
+//! level, `Walk In` takes the hero from the lobby to the arena, `Fight`
+//! fights there, and `Win` hands them to the exit hall. The levels mint
+//! their own token ids, which equal the world's.
+//!
+//! The first tests play the lines the Python runner writes, by hand, through
+//! a scripted transport: both firing shapes, a change of a port told by
+//! either net, one notification carrying both versions, a gap, a view opened
+//! late, a failure that puts a token back, a page and a query that name a
+//! port by its pair. The last ones drive the Rust runner's state machine in
+//! process over the same net, its own registry included by path.
+//!
+//! After every update the canvas's token entities must be the tokens of the
+//! net it shows, its ports aside, whose tokens are their subnets'; and the
+//! two views of every port must agree.
+
+mod common;
+
+use common::*;
+use petritype_bevy::{
+    Activities, InnerViewId, LayoutNode, PathStep, PlaceFlash, PlaceKind, PlaceState, PlaceView,
+    PortRing, QueryMatch, SubnetFlash, ThumbnailPlugin,
+};
+
+// ----- the world, as the wire gives it -------------------------------------------
+
+/// The world's places in the mirror's ids: its own, each subnet place with
+/// the places it has for its ports right after it, as the core lists them.
+const DOOR: PlaceId = PlaceId::new(0);
+const LEVEL_1: PlaceId = PlaceId::new(1);
+const LOBBY_1: PlaceId = PlaceId::new(2);
+const EXIT_1: PlaceId = PlaceId::new(3);
+const LEVEL_2: PlaceId = PlaceId::new(4);
+const LOBBY_2: PlaceId = PlaceId::new(5);
+const EXIT_2: PlaceId = PlaceId::new(6);
+const ENTER: TransitionId = TransitionId::new(0);
+
+/// A level's places, in its own ids.
+const LOBBY: PlaceId = PlaceId::new(0);
+const ARENA: PlaceId = PlaceId::new(1);
+const EXIT_HALL: PlaceId = PlaceId::new(2);
+
+/// The levels' nested ids.
+const ONE: &str = "1";
+const TWO: &str = "2";
+
+/// A hero's label, as the Python runner writes it: its JSON.
+fn label(name: &str, fought: bool) -> String {
+    format!("{{\"name\":\"{name}\",\"fought\":{fought}}}")
+}
+
+/// A token entry of a hero.
+fn hero(id: u64, name: &str, fought: bool) -> Value {
+    json!({"id": id.to_string(), "label": label(name, fought)})
+}
+
+/// A place's marking: these tokens, all of them listed.
+fn listed(tokens: &[Value]) -> Value {
+    json!({"count": tokens.len(), "tokens": tokens})
+}
+
+/// A port entry of a subnet place's `ports`, and the same place in its
+/// subnet's own topology.
+fn hero_place(name: &str) -> Value {
+    json!({"name": name, "type_name": "Hero", "serializable": true})
+}
+
+/// The world's topology (protocol §12.7): each level a subnet place with
+/// its ports, and the edges at a port naming it beside its subnet place.
+fn world_topology() -> Value {
+    let level = |name: &str| {
+        json!({"name": name, "type_name": "Level", "subnet": true, "stepping": "inner_first",
+               "ports": [hero_place("Lobby"), hero_place("Exit Hall")]})
+    };
+    json!({
+        "places": [hero_place("Door"), level("Level 1"), level("Level 2"), hero_place("Outside")],
+        "transitions": [{"name": "Enter"}, {"name": "Climb"}, {"name": "Leave"}],
+        "edges": [
+            {"place": "Door", "transition": "Enter", "direction": "in", "kind": "take"},
+            {"place": "Level 1", "port": "Exit Hall", "transition": "Climb", "direction": "in",
+             "kind": "take"},
+            {"place": "Level 2", "port": "Exit Hall", "transition": "Leave", "direction": "in",
+             "kind": "take"},
+            {"place": "Level 1", "port": "Lobby", "transition": "Enter", "direction": "out"},
+            {"place": "Level 2", "port": "Lobby", "transition": "Climb", "direction": "out"},
+            {"place": "Outside", "transition": "Leave", "direction": "out"},
+        ],
+    })
+}
+
+/// A subnet place's entry in the world's marking: its subnet, with the
+/// count inside, and its ports' tokens.
+fn subnet_entry(
+    nested_id: &str,
+    name: &str,
+    inside: usize,
+    lobby: &[Value],
+    exit: &[Value],
+) -> Value {
+    json!({
+        "subnet": {"nested_id": nested_id, "path": [{"place": name}], "template": "Level",
+                   "count": inside},
+        "ports": {"Lobby": listed(lobby), "Exit Hall": listed(exit)},
+    })
+}
+
+/// The world at `version` with `marking`.
+fn world(version: u64, marking: Value) -> Value {
+    json!({
+        "protocol_version": 2, "runtime": "python", "net": "levels", "generation": 1,
+        "marking_version": version, "running": false,
+        "topology": world_topology(),
+        "transitions": {
+            "Enter": {"enabled": true, "fireable": true, "in_flight": false},
+            "Climb": {"enabled": true, "fireable": false, "in_flight": false},
+            "Leave": {"enabled": true, "fireable": false, "in_flight": false},
+        },
+        "marking": {"places": marking},
+    })
+}
+
+/// The world as loaded: Ada at the door, both levels empty.
+fn seeded() -> Value {
+    world(
+        0,
+        json!({
+            "Door": listed(&[hero(1, "Ada", false)]),
+            "Level 1": subnet_entry(ONE, "Level 1", 0, &[], &[]),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    )
+}
+
+/// A level's own state, `get_state {nested_id}` answered, at `version`,
+/// its ports marked as such.
+fn level(nested_id: &str, name: &str, version: u64, places: [&[Value]; 3]) -> Value {
+    let port = |name: &str| {
+        let mut place = hero_place(name);
+        place["port"] = json!(true);
+        place
+    };
+    json!({
+        "protocol_version": 2, "runtime": "python", "net": name, "generation": 1,
+        "marking_version": version, "running": false,
+        "path": [{"place": name}], "nested_id": nested_id, "template": "Level",
+        "topology": {
+            "places": [port("Lobby"), hero_place("Arena"), port("Exit Hall")],
+            "transitions": [{"name": "Walk In"}, {"name": "Fight"}, {"name": "Win"}],
+            "edges": [
+                {"place": "Lobby", "transition": "Walk In", "direction": "in", "kind": "take"},
+                {"place": "Arena", "transition": "Walk In", "direction": "out"},
+                {"place": "Arena", "transition": "Fight", "direction": "in", "kind": "take"},
+                {"place": "Arena", "transition": "Fight", "direction": "out"},
+                {"place": "Arena", "transition": "Win", "direction": "in", "kind": "take"},
+                {"place": "Exit Hall", "transition": "Win", "direction": "out"},
+            ],
+        },
+        "marking": {"places": {
+            "Lobby": listed(places[0]), "Arena": listed(places[1]), "Exit Hall": listed(places[2]),
+        }},
+    })
+}
+
+/// An app live on the seeded world, and the handle playing the Python
+/// runner.
+fn live() -> (App, ScriptedHandle) {
+    let (mut app, handle) = scripted(Some("levels"));
+    connect(
+        &mut app,
+        &handle,
+        json!({"protocol_version": 2, "runtime": "python", "nets": [{"name": "levels"}]}),
+        json!({"status": "loaded", "generation": 1, "marking_version": 0}),
+        seeded(),
+    );
+    (app, handle)
+}
+
+/// Opens a view of the subnet of `place` beside the canvas, as the side
+/// panel and a window do, and answers its `get_state` with `state`.
+fn open(app: &mut App, handle: &ScriptedHandle, place: PlaceId, state: Value) -> InnerViewId {
+    let id = app
+        .world_mut()
+        .resource_mut::<RemoteNet>()
+        .open_subnet(None, place)
+        .expect("a subnet place's view opens");
+    let (request, params) = one_request(handle, "get_state");
+    assert_eq!(
+        params["nested_id"], state["nested_id"],
+        "a subnet's view is addressed by its nested id"
+    );
+    respond(handle, &request, state);
+    tick(app);
+    id
+}
+
+/// The scripted runner says `method` with `params`.
+fn says(handle: &ScriptedHandle, method: &str, params: Value) {
+    notify(handle, method, params);
+}
+
+/// The scripted runner says `event` happened in the level `nested_id`, the
+/// world's version `outer` on the wrapper.
+fn inside(handle: &ScriptedHandle, nested_id: &str, name: &str, outer: u64, event: Value) {
+    notify(
+        handle,
+        "nested",
+        json!({"path": [{"place": name}], "nested_id": nested_id, "event": event,
+               "marking_version": outer, "running": false}),
+    );
+}
+
+/// The tokens of the net the canvas shows, its ports aside, by place.
+fn shown(app: &mut App) -> HashSet<(PlaceId, TokenId)> {
+    read(app, |view| {
+        view.places()
+            .iter()
+            .filter(|place| !matches!(place.kind, PlaceKind::Port(_)))
+            .flat_map(|place| view.tokens(place.id).into_iter().map(|t| (place.id, t)))
+            .collect()
+    })
+}
+
+/// The canvas's token entities, by place.
+fn drawn(app: &mut App) -> HashSet<(PlaceId, TokenId)> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&TokenView, Without<InPane>>();
+    query
+        .iter(app.world())
+        .map(|view| (view.place, view.id))
+        .collect()
+}
+
+/// One update, and the invariants: the canvas draws the tokens of the net
+/// it shows and none of a port's, and the two views of every port agree.
+#[track_caller]
+fn tick(app: &mut App) {
+    app.update();
+    assert_eq!(drawn(app), shown(app), "the canvas's token entities");
+    assert_ports_agree(app);
+}
+
+/// Every request since the last call: none must be a whole `get_state`,
+/// which a change told would never need.
+#[track_caller]
+fn assert_no_refetch(handle: &ScriptedHandle) {
+    let asked: Vec<(String, Value)> = take_requests(handle)
+        .into_iter()
+        .map(|(_, method, params)| (method, params))
+        .collect();
+    assert!(
+        !asked.iter().any(|(method, _)| method == "get_state"),
+        "nothing told needs a whole state: {asked:?}"
+    );
+}
+
+fn count(app: &mut App, place: PlaceId) -> usize {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().count(place))
+        .expect("the reader runs")
+}
+
+fn tokens(app: &mut App, place: PlaceId) -> Vec<TokenId> {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().tokens(place))
+        .expect("the reader runs")
+}
+
+/// The count inside the subnet of `place`, as its box says it.
+fn inside_count(app: &mut App, place: PlaceId) -> Option<usize> {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().subnet(place).map(|net| net.count))
+        .expect("the reader runs")
+}
+
+/// What a view's net holds in `place`, and its version.
+fn in_view(app: &App, view: InnerViewId, place: PlaceId) -> (Vec<TokenId>, u64) {
+    let net = remote(app).inner_net_view(view).expect("a live view");
+    (net.tokens(place), net.version())
+}
+
+/// The canvas entity of `place`.
+fn entity_of(app: &App, place: PlaceId) -> Entity {
+    app.world().resource::<ViewIndex>().places[&place]
+}
+
+fn flashes(app: &App, place: PlaceId) -> bool {
+    app.world()
+        .get::<SubnetFlash>(entity_of(app, place))
+        .is_some()
+}
+
+fn lit(app: &App, place: PlaceId) -> Option<PlaceState> {
+    let entity = entity_of(app, place);
+    app.world()
+        .get::<PlaceFlash>(entity)
+        .and(app.world().get::<PlaceView>(entity))
+        .map(|view| view.state)
+}
+
+/// Clears the flashes, so that the next check sees only what comes after.
+fn clear_flashes(app: &mut App) {
+    let entities: Vec<Entity> = app
+        .world()
+        .resource::<ViewIndex>()
+        .places
+        .values()
+        .copied()
+        .collect();
+    for entity in entities {
+        app.world_mut()
+            .entity_mut(entity)
+            .remove::<(SubnetFlash, PlaceFlash)>();
+    }
+}
+
+// ----- the tests ---------------------------------------------------------------------
+
+#[test]
+fn a_subnet_place_reads_as_a_box_whose_ports_are_named_by_their_pairs() {
+    let (mut app, handle) = live();
+    tick(&mut app);
+    let kinds: Vec<(String, PlaceKind)> = read(&mut app, |view| {
+        view.places()
+            .into_iter()
+            .map(|place| (place.name, place.kind))
+            .collect()
+    });
+    assert_eq!(
+        kinds,
+        [
+            ("Door".to_string(), PlaceKind::Ordinary),
+            ("Level 1".to_string(), PlaceKind::Subnet),
+            ("Lobby".to_string(), PlaceKind::Port(LEVEL_1)),
+            ("Exit Hall".to_string(), PlaceKind::Port(LEVEL_1)),
+            ("Level 2".to_string(), PlaceKind::Subnet),
+            ("Lobby".to_string(), PlaceKind::Port(LEVEL_2)),
+            ("Exit Hall".to_string(), PlaceKind::Port(LEVEL_2)),
+            ("Outside".to_string(), PlaceKind::Ordinary),
+        ],
+        "the ports of two subnet places from one template, apart by their pairs"
+    );
+    // The edges end at the ports' places.
+    use petritype::EdgeInfo;
+    let edges = read(&mut app, |view| view.edges());
+    assert!(edges.contains(&EdgeInfo::Output {
+        transition: ENTER,
+        place: LOBBY_1,
+        slot: 0
+    }));
+    assert!(edges.iter().any(|edge| matches!(edge,
+        EdgeInfo::Input { place, transition, .. } if *place == EXIT_2 && *transition == TransitionId::new(2))));
+    // The box's subnet, addressed by its nested id; its rule and template.
+    let subnet = read(&mut app, |view| view.subnet(LEVEL_2)).expect("a subnet");
+    assert_eq!(
+        (
+            subnet.name.as_str(),
+            subnet.nested_id.as_str(),
+            subnet.template.as_deref(),
+            subnet.count
+        ),
+        ("Level 2", TWO, Some("Level"), 0)
+    );
+    assert_eq!(subnet.path, Some(vec![PathStep::subnet("Level 2")]));
+    let summary = read(&mut app, |view| view.place(LEVEL_1)).expect("a summary");
+    assert_eq!(
+        (summary.stepping, summary.type_name.as_str(), summary.count),
+        (Some(petritype::Stepping::InnerFirst), "Level", 0)
+    );
+    assert_eq!(
+        read(&mut app, |view| view.ports(LEVEL_1)),
+        [LOBBY_1, EXIT_1]
+    );
+    assert!(remote(&app).knows_every_token(), "every token listed");
+    assert_no_refetch(&handle);
+}
+
+/// The lines the Python runner writes for `Enter` and level 1's `Walk In`
+/// (protocol §12.7's example): the world's firing into the port tells both
+/// versions, the level's firing out of it tells the world's beside its own,
+/// on the event and on the wrapper. Each net's mirror moves to the value
+/// given for it, neither sees a gap, and neither asks for a whole state.
+#[test]
+fn a_change_of_a_port_told_by_either_net_reaches_both_views_at_the_versions_given() {
+    let (mut app, handle) = live();
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 0, [&[], &[], &[]]),
+    );
+    assert_eq!(
+        remote(&app).inner_breadcrumb(view).as_deref(),
+        Some("levels > Level 1")
+    );
+    let level_net = remote(&app).inner_net_view(view).expect("live");
+    let kinds: Vec<bool> = level_net.places().iter().map(|place| place.port).collect();
+    assert_eq!(kinds, [true, false, true], "the ports, seen from inside");
+
+    // `Enter`, told by the world in two pieces.
+    says(
+        &handle,
+        "launched",
+        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+               "marking_version": 1, "running": false}),
+    );
+    says(
+        &handle,
+        "distributed",
+        json!({"transition": "Enter",
+               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", label("Ada", false)]],
+               "duration_ms": 0.5, "subnet_marking_versions": {"Level 1": 1},
+               "marking_version": 2, "running": false}),
+    );
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        2,
+        json!({"method": "fireable", "params": {"transitions": ["Walk In"],
+                                                 "marking_version": 1, "running": false}}),
+    );
+    tick(&mut app);
+    assert_eq!(remote(&app).marking_version(), 2);
+    assert_eq!(
+        tokens(&mut app, LOBBY_1),
+        [token(1)],
+        "the world's view of the lobby"
+    );
+    assert_eq!(count(&mut app, DOOR), 0);
+    assert_eq!(
+        in_view(&app, view, LOBBY),
+        (vec![token(1)], 1),
+        "the level's, at its version"
+    );
+    assert_eq!(
+        inside_count(&mut app, LEVEL_1),
+        Some(1),
+        "the box counts the hero inside"
+    );
+    let touch = remote(&app).outer_touch(view).expect("touched from above");
+    assert_eq!(
+        (touch.transition.as_deref(), &touch.places[..]),
+        (Some("Enter"), &[LOBBY][..]),
+        "the world's firing, at the lobby"
+    );
+    assert_no_refetch(&handle);
+
+    // `Walk In`, told by the level: its version and the world's.
+    clear_flashes(&mut app);
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        3,
+        json!({"method": "launched", "params": {"transition": "Walk In",
+               "consumed": [["Lobby", "1"]], "outer_marking_version": 3,
+               "marking_version": 2, "running": false}}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        remote(&app).marking_version(),
+        3,
+        "the world moved by the value told"
+    );
+    assert!(tokens(&mut app, LOBBY_1).is_empty());
+    assert_eq!(in_view(&app, view, LOBBY), (vec![], 2));
+    assert!(flashes(&app, LEVEL_1), "a firing inside flashes the box");
+    assert!(!flashes(&app, LEVEL_2));
+    assert_eq!(
+        lit(&app, LOBBY_1),
+        Some(PlaceState::InputSelected),
+        "the port it took from"
+    );
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        3,
+        json!({"method": "distributed", "params": {"transition": "Walk In",
+               "produced": [["Arena", "2", label("Ada", false)]], "duration_ms": 0.3,
+               "marking_version": 3, "running": false}}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        remote(&app).marking_version(),
+        3,
+        "no port changed: the world stays"
+    );
+    assert_eq!(in_view(&app, view, ARENA), (vec![token(2)], 3));
+    assert_eq!(inside_count(&mut app, LEVEL_1), Some(1));
+    assert_eq!(phase(&app), Phase::Live);
+    assert_no_refetch(&handle);
+}
+
+/// A firing wholly inside a level touches no port: only the level's
+/// version moves, and the box still flashes and lights its thumbnail cell.
+#[test]
+fn a_firing_wholly_inside_moves_the_level_alone_and_flashes_the_box() {
+    let (transport, handle) = ScriptedTransport::new();
+    let mut app = headless(RemoteNet::connect(transport, Some("levels"), json!({})));
+    app.add_plugins(ThumbnailPlugin);
+    let arena = [hero(2, "Ada", false)];
+    let state = world(
+        3,
+        json!({
+            "Door": listed(&[]),
+            "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &[]),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    );
+    connect(
+        &mut app,
+        &handle,
+        json!({"protocol_version": 2, "runtime": "python", "nets": [{"name": "levels"}]}),
+        json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        state,
+    );
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 3, [&[], &arena, &[]]),
+    );
+    tick(&mut app);
+    let before = activity_level(&app, LEVEL_1);
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        3,
+        json!({"method": "fired", "params": {"transition": "Fight",
+               "consumed": [["Arena", "2"]], "produced": [["Arena", "3", label("Ada", true)]],
+               "duration_ms": 0.1, "marking_version": 4, "running": false}}),
+    );
+    tick(&mut app);
+    assert_eq!(remote(&app).marking_version(), 3);
+    assert_eq!(in_view(&app, view, ARENA), (vec![token(3)], 4));
+    assert!(flashes(&app, LEVEL_1));
+    assert!(
+        lit(&app, LOBBY_1).is_none() && lit(&app, EXIT_1).is_none(),
+        "no port touched"
+    );
+    assert!(
+        activity_level(&app, LEVEL_1) > before,
+        "the box's one cell is lit by what happens inside"
+    );
+    assert_eq!(inside_count(&mut app, LEVEL_1), Some(1));
+    assert_no_refetch(&handle);
+}
+
+/// How lit the thumbnail's cell of `place` is in the canvas's model.
+fn activity_level(app: &App, place: PlaceId) -> f32 {
+    app.world()
+        .resource::<Activities>()
+        .canvas()
+        .map_or(0.0, |shown| shown.activity().glow(LayoutNode::Place(place)))
+}
+
+/// `Climb` in one piece: one `fired` takes from level 1's exit hall and
+/// puts into level 2's lobby, and carries both levels' versions; each
+/// level's view takes its own half.
+#[test]
+fn one_firing_from_one_subnets_port_into_anothers_moves_both_levels() {
+    let (mut app, handle) = live();
+    // Ada in level 1's exit hall.
+    let state = world(
+        4,
+        json!({
+            "Door": listed(&[]),
+            "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &[hero(4, "Ada", true)]),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    );
+    says(
+        &handle,
+        "reloaded",
+        json!({"generation": 1, "reason": "resync",
+                                     "marking_version": 4, "running": false}),
+    );
+    tick(&mut app);
+    let (request, _) = one_request(&handle, "get_state");
+    respond(&handle, &request, state);
+    tick(&mut app);
+    let one = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 7, [&[], &[], &[hero(4, "Ada", true)]]),
+    );
+    let two = open(
+        &mut app,
+        &handle,
+        LEVEL_2,
+        level(TWO, "Level 2", 0, [&[], &[], &[]]),
+    );
+    clear_flashes(&mut app);
+    says(
+        &handle,
+        "fired",
+        json!({"transition": "Climb",
+               "consumed": [[{"place": "Level 1", "port": "Exit Hall"}, "4"]],
+               "produced": [[{"place": "Level 2", "port": "Lobby"}, "1", label("Ada", true)]],
+               "duration_ms": 0.2, "subnet_marking_versions": {"Level 1": 8, "Level 2": 1},
+               "marking_version": 5, "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(remote(&app).marking_version(), 5);
+    assert_eq!(in_view(&app, one, EXIT_HALL), (vec![], 8));
+    assert_eq!(in_view(&app, two, LOBBY), (vec![token(1)], 1));
+    assert_eq!(
+        (
+            inside_count(&mut app, LEVEL_1),
+            inside_count(&mut app, LEVEL_2)
+        ),
+        (Some(0), Some(1))
+    );
+    assert!(tokens(&mut app, EXIT_1).is_empty());
+    assert_eq!(tokens(&mut app, LOBBY_2), [token(1)]);
+    assert!(
+        !flashes(&app, LEVEL_1) && !flashes(&app, LEVEL_2),
+        "a firing of the world is no firing inside"
+    );
+    assert_eq!(assert_ports_agree(&mut app), 2, "both levels compared");
+    assert_no_refetch(&handle);
+}
+
+/// A world one level deeper (protocol §12.7, "one notification may carry
+/// both"): `Level 1` holds a subnet place `Floor` whose port is `Stairs`,
+/// and the level's own `Go Up`, in one `fired` as the Rust runner tells an
+/// inner firing, takes a hero from the level's port `Hall` and puts it into
+/// the floor's port. The world's version, the level's and the floor's each
+/// move once, by the value given for each.
+#[test]
+fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
+    let (mut app, handle) = scripted(Some("tower"));
+    let tower = json!({
+        "protocol_version": 2, "runtime": "rust", "net": "tower", "generation": 1,
+        "marking_version": 1, "running": false,
+        "topology": {
+            "places": [{"name": "Level 1", "type_name": "Level", "subnet": true,
+                        "stepping": "inner_first", "ports": [hero_place("Hall")]}],
+            "transitions": [],
+            "edges": [],
+        },
+        "marking": {"places": {"Level 1": {
+            "subnet": {"nested_id": "5", "path": [{"place": "Level 1"}], "template": "Level",
+                       "count": 1},
+            "ports": {"Hall": listed(&[hero(1, "Ada", false)])}}}},
+    });
+    connect(
+        &mut app,
+        &handle,
+        json!({"protocol_version": 2, "runtime": "rust", "nets": [{"name": "tower"}]}),
+        json!({"status": "loaded", "generation": 1, "marking_version": 1}),
+        tower,
+    );
+    let mut hall = hero_place("Hall");
+    hall["port"] = json!(true);
+    let level_1 = json!({
+        "protocol_version": 2, "runtime": "rust", "net": "Level 1", "generation": 1,
+        "marking_version": 10, "running": false,
+        "path": [{"place": "Level 1"}], "nested_id": "5",
+        "topology": {
+            "places": [hall, {"name": "Floor", "type_name": "", "subnet": true,
+                              "stepping": "inner_first", "ports": [hero_place("Stairs")]}],
+            "transitions": [{"name": "Go Up"}],
+            "edges": [
+                {"place": "Hall", "transition": "Go Up", "direction": "in", "kind": "take"},
+                {"place": "Floor", "port": "Stairs", "transition": "Go Up", "direction": "out"},
+            ],
+        },
+        "marking": {"places": {
+            "Hall": listed(&[hero(1, "Ada", false)]),
+            "Floor": {"subnet": {"nested_id": "6", "path": [{"place": "Level 1"}, {"place": "Floor"}],
+                                 "count": 0},
+                      "ports": {"Stairs": listed(&[])}},
+        }},
+    });
+    let level = open(&mut app, &handle, LEVEL_1_OF_TOWER, level_1);
+    let floor = app
+        .world_mut()
+        .resource_mut::<RemoteNet>()
+        .open_subnet(Some(level), PlaceId::new(1))
+        .expect("the floor's view opens from the level's");
+    let (request, params) = one_request(&handle, "get_state");
+    assert_eq!(params["nested_id"], json!("6"));
+    let mut stairs = hero_place("Stairs");
+    stairs["port"] = json!(true);
+    respond(
+        &handle,
+        &request,
+        json!({
+            "protocol_version": 2, "runtime": "rust", "net": "Floor", "generation": 1,
+            "marking_version": 20, "running": false,
+            "path": [{"place": "Level 1"}, {"place": "Floor"}], "nested_id": "6",
+            "topology": {
+                "places": [stairs],
+                "transitions": [{"name": "Rise"}],
+                "edges": [{"place": "Stairs", "transition": "Rise", "direction": "in",
+                           "kind": "take"}],
+            },
+            "marking": {"places": {"Stairs": listed(&[])}},
+        }),
+    );
+    tick(&mut app);
+    assert_eq!(
+        remote(&app).inner_breadcrumb(floor).as_deref(),
+        Some("tower > Level 1 > Floor")
+    );
+    clear_flashes(&mut app);
+
+    inside(
+        &handle,
+        "5",
+        "Level 1",
+        2,
+        json!({"method": "fired", "params": {"transition": "Go Up",
+               "consumed": [["Hall", "1"]],
+               "produced": [[{"place": "Floor", "port": "Stairs"}, "1", label("Ada", false)]],
+               "duration_ms": 0.1, "outer_marking_version": 2,
+               "subnet_marking_versions": {"Floor": 21},
+               "marking_version": 11, "running": false}}),
+    );
+    tick(&mut app);
+    assert_eq!(remote(&app).marking_version(), 2, "the tower");
+    assert!(
+        tokens(&mut app, PlaceId::new(1)).is_empty(),
+        "the tower's view of the hall"
+    );
+    assert_eq!(
+        in_view(&app, level, PlaceId::new(0)),
+        (vec![], 11),
+        "the level's hall"
+    );
+    assert_eq!(
+        in_view(&app, level, PlaceId::new(2)),
+        (vec![token(1)], 11),
+        "the level's view of the stairs"
+    );
+    assert_eq!(
+        in_view(&app, floor, PlaceId::new(0)),
+        (vec![token(1)], 21),
+        "the floor's"
+    );
+    assert!(flashes(&app, LEVEL_1_OF_TOWER), "the level fired");
+    assert_eq!(
+        inside_count(&mut app, LEVEL_1_OF_TOWER),
+        Some(0),
+        "the hero is the floor's"
+    );
+    let floor_count = remote(&app)
+        .inner_net_view(level)
+        .and_then(|net| net.subnet(PlaceId::new(1)))
+        .map(|net| net.count);
+    assert_eq!(floor_count, Some(1), "and counted in the floor's box");
+    assert_eq!(
+        assert_ports_agree(&mut app),
+        2,
+        "the tower's level and the level's floor"
+    );
+    assert_no_refetch(&handle);
+
+    // Deeper inside: a switch in the floor is no firing, and the floor's
+    // own firing out of its port flashes the level's box in the tower, the
+    // level moving by the value given for it and the tower not at all.
+    clear_flashes(&mut app);
+    let floor_says = |event: Value| {
+        notify(
+            &handle,
+            "nested",
+            json!({"path": [{"place": "Level 1"}, {"place": "Floor"}], "nested_id": "6",
+                   "event": event, "marking_version": 2, "running": false}),
+        );
+    };
+    floor_says(
+        json!({"method": "toggled", "params": {"transition": "Rise", "enabled": true,
+                                                       "marking_version": 22, "running": false}}),
+    );
+    tick(&mut app);
+    assert!(!flashes(&app, LEVEL_1_OF_TOWER), "a switch is no firing");
+    floor_says(json!({"method": "fired", "params": {"transition": "Rise",
+                      "consumed": [["Stairs", "1"]], "produced": [], "duration_ms": 0.1,
+                      "outer_marking_version": 12, "marking_version": 23, "running": false}}));
+    tick(&mut app);
+    assert!(flashes(&app, LEVEL_1_OF_TOWER), "a firing deeper inside");
+    assert_eq!(
+        remote(&app).marking_version(),
+        2,
+        "the tower does not see the floor's port"
+    );
+    assert_eq!(in_view(&app, level, PlaceId::new(2)), (vec![], 12));
+    assert_eq!(in_view(&app, floor, PlaceId::new(0)), (vec![], 23));
+    assert_eq!(assert_ports_agree(&mut app), 2);
+    assert_no_refetch(&handle);
+}
+
+/// The tower's one subnet place.
+const LEVEL_1_OF_TOWER: PlaceId = PlaceId::new(0);
+
+/// A view opened late reads its state at its own version, the changes told
+/// before it opened already in it, and follows from there; one told while
+/// its state is on its way is in that state too (protocol §4.1).
+#[test]
+fn a_view_opened_late_reads_its_state_at_its_own_version_and_follows() {
+    let (mut app, handle) = live();
+    // `Enter`, with no view of the level open: the world alone keeps it.
+    says(
+        &handle,
+        "fired",
+        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", label("Ada", false)]],
+               "subnet_marking_versions": {"Level 1": 1}, "marking_version": 1,
+               "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(tokens(&mut app, LOBBY_1), [token(1)]);
+    // Opened now: its state is asked, and a change told meanwhile waits for
+    // it, already in it.
+    let view = app
+        .world_mut()
+        .resource_mut::<RemoteNet>()
+        .open_subnet(None, LEVEL_1)
+        .expect("opens");
+    let (request, _) = one_request(&handle, "get_state");
+    says(
+        &handle,
+        "added",
+        json!({"place": "Level 1", "port": "Lobby", "id": "2", "label": label("Bram", false),
+               "subnet_marking_versions": {"Level 1": 2}, "marking_version": 2,
+               "running": false}),
+    );
+    respond(
+        &handle,
+        &request,
+        level(
+            ONE,
+            "Level 1",
+            2,
+            [&[hero(1, "Ada", false), hero(2, "Bram", false)], &[], &[]],
+        ),
+    );
+    tick(&mut app);
+    assert_eq!(in_view(&app, view, LOBBY), (vec![token(1), token(2)], 2));
+    assert_eq!(tokens(&mut app, LOBBY_1), [token(1), token(2)]);
+    assert_eq!(inside_count(&mut app, LEVEL_1), Some(2));
+    // And follows from there.
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        3,
+        json!({"method": "fired", "params": {"transition": "Walk In",
+               "consumed": [["Lobby", "1"]], "produced": [["Arena", "3", label("Ada", false)]],
+               "outer_marking_version": 3, "marking_version": 3, "running": false}}),
+    );
+    tick(&mut app);
+    assert_eq!(in_view(&app, view, LOBBY), (vec![token(2)], 3));
+    assert_eq!(tokens(&mut app, LOBBY_1), [token(2)]);
+    assert_eq!(remote(&app).marking_version(), 3);
+    assert_no_refetch(&handle);
+}
+
+/// A value beyond the next for one net is a gap in that net alone: the
+/// level's view, told a version it skipped, reads its state again, and the
+/// world, told one by the level, reads its own.
+#[test]
+fn a_skipped_version_is_a_gap_in_that_net_alone() {
+    let (mut app, handle) = live();
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 0, [&[], &[], &[]]),
+    );
+    says(
+        &handle,
+        "fired",
+        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", label("Ada", false)]],
+               "subnet_marking_versions": {"Level 1": 2}, "marking_version": 1,
+               "running": false}),
+    );
+    // The level's view waits for its state, and until it comes the two
+    // views of the lobby may differ.
+    app.update();
+    let asked = take_requests(&handle);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        (asked[0].1.as_str(), &asked[0].2["nested_id"]),
+        ("get_state", &json!(ONE)),
+        "the level's view alone"
+    );
+    assert_eq!(remote(&app).marking_version(), 1, "the world applied it");
+    respond(
+        &handle,
+        &asked[0].0,
+        level(ONE, "Level 1", 2, [&[hero(1, "Ada", false)], &[], &[]]),
+    );
+    tick(&mut app);
+    assert_eq!(in_view(&app, view, LOBBY), (vec![token(1)], 2));
+
+    // The world told a version it skipped, by the level.
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        5,
+        json!({"method": "fired", "params": {"transition": "Walk In",
+               "consumed": [["Lobby", "1"]], "produced": [["Arena", "3", label("Ada", false)]],
+               "outer_marking_version": 5, "marking_version": 3, "running": false}}),
+    );
+    app.update();
+    let asked = take_requests(&handle);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        (asked[0].1.as_str(), asked[0].2.get("nested_id")),
+        ("get_state", None),
+        "the world alone"
+    );
+    assert_eq!(phase(&app), Phase::Syncing);
+    assert_eq!(
+        in_view(&app, view, ARENA),
+        (vec![token(3)], 3),
+        "the level applied it"
+    );
+    respond(
+        &handle,
+        &asked[0].0,
+        world(
+            5,
+            json!({
+                "Door": listed(&[]),
+                "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &[]),
+                "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+                "Outside": listed(&[]),
+            }),
+        ),
+    );
+    tick(&mut app);
+    assert_eq!(phase(&app), Phase::Live);
+    assert_eq!(
+        assert_ports_agree(&mut app),
+        1,
+        "level again after the world's read"
+    );
+}
+
+/// A failed firing of the world that took from a port puts the token back
+/// at the front, with the id it had, in both views; the level's view gets
+/// its label from the world's mirror, which kept it.
+#[test]
+fn a_failed_outer_firing_puts_a_ports_token_back_in_both_views() {
+    let (mut app, handle) = live();
+    let state = world(
+        4,
+        json!({
+            "Door": listed(&[]),
+            "Level 1": subnet_entry(ONE, "Level 1", 2, &[], &[hero(4, "Ada", true), hero(5, "Bram", true)]),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    );
+    says(
+        &handle,
+        "reloaded",
+        json!({"generation": 1, "reason": "resync",
+                                     "marking_version": 4, "running": false}),
+    );
+    tick(&mut app);
+    let (request, _) = one_request(&handle, "get_state");
+    respond(&handle, &request, state);
+    tick(&mut app);
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(
+            ONE,
+            "Level 1",
+            7,
+            [&[], &[], &[hero(4, "Ada", true), hero(5, "Bram", true)]],
+        ),
+    );
+    says(
+        &handle,
+        "launched",
+        json!({"transition": "Climb",
+               "consumed": [[{"place": "Level 1", "port": "Exit Hall"}, "4"]],
+               "subnet_marking_versions": {"Level 1": 8}, "marking_version": 5,
+               "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(in_view(&app, view, EXIT_HALL), (vec![token(5)], 8));
+    assert_eq!(inside_count(&mut app, LEVEL_1), Some(1));
+    says(
+        &handle,
+        "failed",
+        json!({"transition": "Climb", "error": "ValueError: no",
+               "restored": true,
+               "consumed": [[{"place": "Level 1", "port": "Exit Hall"}, "4"]],
+               "subnet_marking_versions": {"Level 1": 9}, "marking_version": 6,
+               "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        tokens(&mut app, EXIT_1),
+        [token(4), token(5)],
+        "at the front"
+    );
+    assert_eq!(
+        in_view(&app, view, EXIT_HALL),
+        (vec![token(4), token(5)], 9)
+    );
+    let label_inside = remote(&app)
+        .inner_net_view(view)
+        .and_then(|net| net.label(EXIT_HALL, token(4)));
+    assert_eq!(label_inside, Some(label("Ada", true)));
+    assert_eq!(inside_count(&mut app, LEVEL_1), Some(2));
+    assert_no_refetch(&handle);
+}
+
+/// A port is named by its pair wherever the viewer asks about one: a page
+/// of a port that holds more tokens than the state listed, and a query's
+/// match in a port.
+#[test]
+fn a_page_and_a_query_name_a_port_by_its_pair() {
+    let (mut app, handle) = live();
+    // The lobby holds two heroes and the state listed one.
+    let mut state = world(
+        2,
+        json!({
+            "Door": listed(&[]),
+            "Level 1": subnet_entry(ONE, "Level 1", 2, &[hero(1, "Ada", false)], &[]),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    );
+    state["marking"]["places"]["Level 1"]["ports"]["Lobby"]["count"] = json!(2);
+    says(
+        &handle,
+        "reloaded",
+        json!({"generation": 1, "reason": "resync",
+                                     "marking_version": 2, "running": false}),
+    );
+    tick(&mut app);
+    let (request, _) = one_request(&handle, "get_state");
+    respond(&handle, &request, state);
+    tick(&mut app);
+    assert!(!remote(&app).knows_every_token());
+    // The level takes the one the world did not list.
+    inside(
+        &handle,
+        ONE,
+        "Level 1",
+        3,
+        json!({"method": "launched", "params": {"transition": "Walk In",
+               "consumed": [["Lobby", "2"]], "outer_marking_version": 3,
+               "marking_version": 9, "running": false}}),
+    );
+    tick(&mut app);
+    let (request, params) = one_request(&handle, "get_place_tokens");
+    assert_eq!(
+        (&params["place"], &params["port"], params.get("nested_id")),
+        (&json!("Level 1"), &json!("Lobby"), None),
+        "the port's page, by its pair on the world"
+    );
+    assert_eq!(count(&mut app, LOBBY_1), 1);
+    respond(
+        &handle,
+        &request,
+        json!({"place": "Level 1", "port": "Lobby", "marking_version": 3, "count": 1,
+               "offset": 0, "limit": 200, "tokens": [hero(1, "Ada", false)], "has_more": false}),
+    );
+    tick(&mut app);
+    assert_eq!(tokens(&mut app, LOBBY_1), [token(1)]);
+    assert!(remote(&app).knows_every_token());
+
+    // A query: a match in a port is the place the world has for it.
+    let filter = petritype::Filter {
+        places: Some(vec![LOBBY_1]),
+        ..petritype::Filter::default()
+    };
+    app.world_mut()
+        .resource_mut::<RemoteNet>()
+        .query(&filter, 10);
+    let (request, params) = one_request(&handle, "query");
+    assert_eq!(
+        params["filter"]["places"],
+        json!([{"place": "Level 1", "port": "Lobby"}]),
+        "a filter names a port by its pair"
+    );
+    respond(
+        &handle,
+        &request,
+        json!({"marking_version": 3, "count": 1, "matches": [
+            {"place": "Level 1", "port": "Lobby", "token": hero(1, "Ada", false),
+             "json": {"name": "Ada", "fought": false}}]}),
+    );
+    tick(&mut app);
+    let found: Vec<(PlaceId, TokenId)> = remote(&app)
+        .query_answer()
+        .expect("answered")
+        .matches
+        .iter()
+        .map(|found: &QueryMatch| (found.place, found.token))
+        .collect();
+    assert_eq!(found, [(LOBBY_1, token(1))]);
+}
+
+/// The canvas descends into a level by its place alone: the breadcrumb
+/// names it by its place, its ports wear a second ring, and the world stays
+/// live above it. A change of a port told by the world while the canvas
+/// shows the level comes in through the level's view, and back up the
+/// world has it too, nothing fetched.
+#[test]
+fn the_canvas_descends_into_a_level_and_sees_the_worlds_change_of_its_port() {
+    let (mut app, handle) = live();
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend_subnet(LEVEL_1)
+    );
+    let (request, params) = one_request(&handle, "get_state");
+    assert_eq!(params["nested_id"], json!(ONE));
+    respond(&handle, &request, level(ONE, "Level 1", 0, [&[], &[], &[]]));
+    tick(&mut app);
+    assert_eq!(
+        remote(&app).breadcrumb().as_deref(),
+        Some("levels > Level 1")
+    );
+    assert_eq!(remote(&app).net_name(), Some("Level 1"));
+    let rings: usize = {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&PlaceView, (With<PortRing>, Without<InPane>)>();
+        query.iter(app.world()).count()
+    };
+    assert_eq!(
+        rings, 2,
+        "the lobby and the exit hall, the border seen from inside"
+    );
+    says(
+        &handle,
+        "fired",
+        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", label("Ada", false)]],
+               "subnet_marking_versions": {"Level 1": 1}, "marking_version": 1,
+               "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        tokens(&mut app, LOBBY),
+        [token(1)],
+        "drawn in the level's lobby"
+    );
+    assert_eq!(drawn(&mut app), [(LOBBY, token(1))].into_iter().collect());
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    tick(&mut app);
+    assert_eq!(tokens(&mut app, LOBBY_1), [token(1)]);
+    assert_eq!(count(&mut app, DOOR), 0);
+    assert_no_refetch(&handle);
+}
+
+/// A reset or a load is the only thing that closes a subnet's view: the
+/// world's firings leave it open, and a `reloaded` takes it.
+#[test]
+fn a_subnets_view_closes_only_on_a_reload() {
+    let (mut app, handle) = live();
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 0, [&[], &[], &[]]),
+    );
+    says(
+        &handle,
+        "fired",
+        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", label("Ada", false)]],
+               "subnet_marking_versions": {"Level 1": 1}, "marking_version": 1,
+               "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        remote(&app).inner_status(view),
+        Some(petritype_bevy::InnerStatus::Live)
+    );
+    says(
+        &handle,
+        "reloaded",
+        json!({"generation": 2, "reason": "reset",
+                                     "marking_version": 1, "running": false}),
+    );
+    app.update();
+    assert_eq!(
+        remote(&app).inner_status(view),
+        Some(petritype_bevy::InnerStatus::Gone(
+            "inner net gone: reset".into()
+        ))
+    );
+}
+
+// ----- the Rust runner, in process -----------------------------------------------
+
+/// The Rust runner's example nets, its conformance net `levels` among them
+/// ([`nets::levels_registry`], which its example binary does not carry
+/// yet), included as the runner's own transcript tests include them. It
+/// belongs to petritype-rs, so `cargo fmt` here leaves it alone.
+#[path = "../../petritype-rs/petritype-runner/examples/parcel_runner/nets.rs"]
+#[allow(dead_code, unreachable_pub, unused_imports, clippy::all)]
+#[rustfmt::skip]
+mod nets;
+
+/// An app live on the Rust runner's `levels` in process, a view of each
+/// level open beside the canvas, as the side panel and a window open them.
+fn rust_levels() -> (App, [InnerViewId; 2]) {
+    let mut app = headless(RemoteNet::connect(
+        OwnerTransport::carrying(nets::levels_registry()),
+        Some("levels"),
+        json!({}),
+    ));
+    for _ in 0..4 {
+        tick(&mut app);
+    }
+    assert_eq!(phase(&app), Phase::Live);
+    assert_eq!(remote(&app).runtime(), Some("rust"));
+    let views = [LEVEL_1, LEVEL_2].map(|place| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .open_subnet(None, place)
+            .expect("a level's view opens")
+    });
+    for _ in 0..2 {
+        tick(&mut app);
+    }
+    for view in views {
+        assert_eq!(
+            remote(&app).inner_status(view),
+            Some(petritype_bevy::InnerStatus::Live)
+        );
+    }
+    (app, views)
+}
+
+/// One step through the controls, played out until the stepper is ready
+/// again.
+fn step(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<petritype_bevy::Stepper>()
+        .request_step();
+    for _ in 0..8 {
+        tick(app);
+    }
+    assert_eq!(
+        app.world().resource::<petritype_bevy::Stepper>().phase(),
+        petritype_bevy::StepPhase::Ready
+    );
+}
+
+/// The conformance net's story (protocol §11) under the Rust runner: Ada
+/// enters level 1 through its lobby, walks in, fights and wins there, climbs
+/// into level 2, does the same, and leaves. After every step the box's
+/// counts, both levels' views and the world's view of each port agree, and
+/// no net is read whole again: each was told every change.
+#[test]
+fn the_rust_runner_steps_a_hero_through_both_levels_and_the_views_of_each_port_agree() {
+    let (mut app, views) = rust_levels();
+    let before = epochs(&app, &views);
+    assert_eq!(whereabouts(&mut app, views), levels_seeded());
+    for (firing, expected) in levels_story() {
+        step(&mut app);
+        assert_eq!(whereabouts(&mut app, views), expected, "after {firing}");
+        assert_eq!(assert_ports_agree(&mut app), 2, "after {firing}");
+        assert_eq!(
+            epochs(&app, &views),
+            before,
+            "nothing read whole again, after {firing}"
+        );
+    }
+    let fired: Vec<u64> = views
+        .iter()
+        .map(|&view| remote(&app).inner_fired(view).expect("a view").0)
+        .collect();
+    assert_eq!(
+        fired,
+        [3, 3],
+        "each level's own firings, counted in its view"
+    );
+    assert_eq!(
+        read(&mut app, |view| view.fired_count()),
+        3,
+        "the world's own"
+    );
+}
+
+/// The canvas descends into level 1 under the Rust runner, by the subnet
+/// place alone: the world puts Ada into the lobby the canvas shows, the
+/// level's own firings play there, and back up the world has her in the
+/// exit hall's circle, nothing fetched for it.
+#[test]
+fn the_rust_runner_shows_a_level_on_the_canvas_while_the_world_steps() {
+    let mut app = headless(RemoteNet::connect(
+        OwnerTransport::carrying(nets::levels_registry()),
+        Some("levels"),
+        json!({}),
+    ));
+    for _ in 0..4 {
+        tick(&mut app);
+    }
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend_subnet(LEVEL_1)
+    );
+    for _ in 0..2 {
+        tick(&mut app);
+    }
+    assert_eq!(remote(&app).net_name(), Some("Level 1"));
+    assert_eq!(
+        remote(&app).breadcrumb().as_deref(),
+        Some("levels > Level 1")
+    );
+    let shown_at = epoch(&app);
+    step(&mut app);
+    assert_eq!(tokens(&mut app, LOBBY).len(), 1, "Enter, seen from inside");
+    for _ in 0..3 {
+        step(&mut app);
+    }
+    assert_eq!(tokens(&mut app, EXIT_HALL).len(), 1, "won");
+    assert_eq!(epoch(&app), shown_at, "the level was told every change");
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    tick(&mut app);
+    assert_eq!(count(&mut app, EXIT_1), 1);
+    assert_eq!(inside_count(&mut app, LEVEL_1), Some(1));
+}

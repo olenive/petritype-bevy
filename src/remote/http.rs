@@ -798,6 +798,7 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
             .and_then(Value::as_u64)
             .map(|n| n.to_string())
     };
+    let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_string);
     // The JSON body: these fields of the params, those present.
     let body = |keys: &[&str]| {
         let fields: Map<String, Value> = keys
@@ -835,10 +836,16 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
             &format!("/tokens/{}", segment(name("id")?)),
             &query(Vec::new(), true),
         )),
+        // A port of a subnet place is named by its pair, the port beside
+        // the subnet place (protocol §12.7).
         "get_place_tokens" => get(with_query(
             &format!("/places/{}/tokens", segment(name("place")?)),
             &query(
-                vec![("offset", number("offset")), ("limit", number("limit"))],
+                vec![
+                    ("port", text("port")),
+                    ("offset", number("offset")),
+                    ("limit", number("limit")),
+                ],
                 true,
             ),
         )),
@@ -876,6 +883,9 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
         },
         "inject" => {
             let mut body = json!({ "place": params.get("place"), "token": params.get("token") });
+            if let Some(port) = params.get("port").filter(|port| !port.is_null()) {
+                body["port"] = port.clone();
+            }
             for (key, value) in &fields {
                 body[*key] = value.clone();
             }

@@ -15,6 +15,13 @@
 //! Every known token keeps its keys as the last entry that listed it gave
 //! them (a state, a page, a produced entry, an `added` or a `mutated`), so
 //! the view can filter the tokens the mirror knows (DESIGN §3.6).
+//!
+//! A subnet place is numbered at its place in the topology, and the places
+//! the net has for its ports right after it, in its `ports` order, as the
+//! core lists them for a net in process (DESIGN §3.12). A change of a port
+//! that the net on the other side of the port told is applied with
+//! [`Mirror::apply_told`], at the version the notification gives for this
+//! net (protocol §12.7).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -32,8 +39,8 @@ use petritype::style::PlaceStyle;
 use petritype_layout::PlaceKind;
 
 use super::PathStep;
-use super::wire::{self, NetRef, Notification, PlaceTokens, State};
-use crate::reader::{ControlInfo, PlaceSummary, TransitionSummary};
+use super::wire::{self, NetRef, Notification, PlaceName, PlaceTokens, State};
+use crate::reader::{ControlInfo, PlaceSummary, SubnetActivity, TransitionSummary};
 
 /// One place as the mirror knows it.
 #[derive(Debug, Clone)]
@@ -71,7 +78,7 @@ pub(crate) struct RemotePlace {
     /// For a port of a subnet place, the port's place in its subnet's own
     /// ids, when the source gives them: what the subnet's events name it
     /// by. A net in process gives them; the protocol names a port by its
-    /// name.
+    /// name, and a remote mirror leaves this `None`.
     pub(crate) port_in: Option<PlaceId>,
 }
 
@@ -144,6 +151,190 @@ pub(crate) enum Touch {
 pub(crate) struct Applied {
     /// How many events it queued for the view.
     pub(crate) queued: usize,
+}
+
+/// What known of a token a port's change carries for it, when the
+/// notification that tells the change does not: a token a failed firing put
+/// back, read from the mirror that saw it put back. Its label, colour and
+/// keys.
+pub(crate) type Known = (String, Option<String>, Option<BTreeMap<String, KeyValue>>);
+
+/// One change of a port place, as a notification of the net on one side of
+/// the port tells it, to be applied to the mirror of the net on the other
+/// side (protocol §12.7, "One place, two views").
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Change {
+    /// A token left the place.
+    Took,
+    /// A token came into the place, at its back.
+    Put {
+        label: String,
+        color: Option<String>,
+        keys: Option<BTreeMap<String, KeyValue>>,
+    },
+    /// A failed firing put back what it took, at the front, with the id it
+    /// had: known, or `None` when nothing told what the token is, which
+    /// pages the place.
+    PutBack { known: Option<Known> },
+    /// A token there changed in place.
+    Changed {
+        label: Option<String>,
+        color: Option<String>,
+        keys: Option<BTreeMap<String, KeyValue>>,
+    },
+    /// A token the connection's filter hides came or went (`kind` as a
+    /// `hidden` says it): only the count moves.
+    Hidden { kind: String },
+}
+
+/// A change of a port place in the ids of the mirror it is applied to:
+/// the place, and the token's wire id (none for a hidden token's).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Told {
+    pub(crate) place: PlaceId,
+    pub(crate) id: Option<String>,
+    pub(crate) change: Change,
+}
+
+/// Every change a state notification made to the places it names, in the
+/// order it tells them, each with the place's name as the notification
+/// gives it and the token's wire id: what a port place, whose changes the
+/// net on its other side must take too, is read from. A launched firing
+/// took its consumed tokens, a landing put its produced ones, a failure
+/// that restored put them back, and a failure that did not changed
+/// nothing it had not already (protocol §12.7).
+pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<String>, Change)> {
+    let took = |entries: &[wire::Consumed]| {
+        entries
+            .iter()
+            .map(|entry| (entry.place.clone(), Some(entry.id.clone()), Change::Took))
+            .collect::<Vec<_>>()
+    };
+    let put = |entries: &[wire::Produced]| {
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.place.clone(),
+                    Some(entry.id.clone()),
+                    Change::Put {
+                        label: entry.label.clone(),
+                        color: entry.color.clone(),
+                        keys: entry.keys.clone(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    match notification {
+        Notification::Fired {
+            consumed, produced, ..
+        } => [took(consumed), put(produced)].concat(),
+        Notification::Launched { consumed, .. } => took(consumed),
+        Notification::Distributed { produced, .. } => put(produced),
+        Notification::Failed {
+            restored: true,
+            consumed,
+            ..
+        } => consumed
+            .iter()
+            .map(|entry| {
+                (
+                    entry.place.clone(),
+                    Some(entry.id.clone()),
+                    Change::PutBack { known: None },
+                )
+            })
+            .collect(),
+        Notification::Added {
+            place,
+            port,
+            id,
+            label,
+            color,
+            keys,
+            ..
+        } => vec![(
+            PlaceName::of(place, port.as_deref()),
+            Some(id.clone()),
+            Change::Put {
+                label: label.clone(),
+                color: color.clone(),
+                keys: keys.clone(),
+            },
+        )],
+        Notification::Removed {
+            place, port, id, ..
+        } => vec![(
+            PlaceName::of(place, port.as_deref()),
+            Some(id.clone()),
+            Change::Took,
+        )],
+        Notification::Mutated {
+            place,
+            port,
+            id,
+            label,
+            color,
+            keys,
+            ..
+        } => vec![(
+            PlaceName::of(place, port.as_deref()),
+            Some(id.clone()),
+            Change::Changed {
+                label: label.clone(),
+                color: color.clone(),
+                keys: keys.clone(),
+            },
+        )],
+        Notification::Hidden {
+            kind, place, port, ..
+        } => vec![(
+            PlaceName::of(place, port.as_deref()),
+            None,
+            Change::Hidden { kind: kind.clone() },
+        )],
+        _ => Vec::new(),
+    }
+}
+
+/// How many tokens an event of a net put into the net's own places, less
+/// those it took out (DESIGN §3.5): `added` one more, `removed` one fewer,
+/// `fired` its produced less its consumed, `launched` its consumed fewer,
+/// `distributed` its produced more, a `failed` that restored its consumed
+/// back; nothing else moves it. An entry that names a port of one of the
+/// net's own subnet places, by its pair, is left out: those tokens are that
+/// subnet's, counted in its own entry (protocol §12.7). `None` for an inner
+/// `reloaded`, which says the net was replaced wholesale.
+fn inside_delta(event: &Notification) -> Option<isize> {
+    let own_consumed = |entries: &[wire::Consumed]| {
+        entries
+            .iter()
+            .filter(|entry| entry.place.port.is_none())
+            .count() as isize
+    };
+    let own_produced = |entries: &[wire::Produced]| {
+        entries
+            .iter()
+            .filter(|entry| entry.place.port.is_none())
+            .count() as isize
+    };
+    Some(match event {
+        Notification::Added { port: None, .. } => 1,
+        Notification::Removed { port: None, .. } => -1,
+        Notification::Fired {
+            consumed, produced, ..
+        } => own_produced(produced) - own_consumed(consumed),
+        Notification::Launched { consumed, .. } => -own_consumed(consumed),
+        Notification::Distributed { produced, .. } => own_produced(produced),
+        Notification::Failed {
+            restored: true,
+            consumed,
+            ..
+        } => own_consumed(consumed),
+        Notification::Reloaded { .. } => return None,
+        _ => 0,
+    })
 }
 
 /// Why a notification could not be applied in full.
@@ -252,6 +443,15 @@ pub(crate) struct Mirror {
     /// token crossed the filter, or a firing moved hidden tokens. Taken by
     /// `RemoteNet`, which counts again.
     pub(crate) doubt: bool,
+    /// What the subnets of this net's subnet places did in this frame, as
+    /// this net sees it (DESIGN §3.12): a firing inside one, at whatever
+    /// depth, and the ports it took from and put into, for the view to
+    /// flash the box and light the ports. `RemoteNet` fills it from the
+    /// subnets' `nested` notifications and forgets it at the start of the
+    /// next frame; whatever draws this net reads it, never drains it. A net
+    /// in process says the same with `Event::Subnet`, so a mirror of one
+    /// keeps none.
+    pub(crate) subnet_activity: Vec<SubnetActivity>,
 }
 
 /// A place's style as the core's (protocol §5.1), or `None`, with a
@@ -283,6 +483,29 @@ fn stepping(place: &str, rule: &str) -> Option<Stepping> {
             );
             None
         }
+    }
+}
+
+/// A place of a topology, or a port in a subnet place's `ports`, as an
+/// ordinary place's record, with nothing in it yet.
+fn remote_place(place: wire::Place) -> RemotePlace {
+    let style = place
+        .style
+        .as_ref()
+        .and_then(|style| place_style(&place.name, style));
+    let rule = place
+        .stepping
+        .as_deref()
+        .and_then(|rule| stepping(&place.name, rule));
+    RemotePlace {
+        type_name: place.type_name,
+        serializable: place.serializable,
+        nested: place.nested,
+        stepping: rule,
+        key_names: place.key_names,
+        style,
+        port: place.port,
+        ..RemotePlace::named(place.name)
     }
 }
 
@@ -346,28 +569,47 @@ impl Mirror {
             template: state.template,
             ..Mirror::default()
         };
-        for (i, place) in state.topology.places.into_iter().enumerate() {
-            let id = PlaceId::new(index(i)?);
+        // A subnet place, and right after it the places this net has for
+        // its ports, each named by its pair (protocol §12.7).
+        for mut place in state.topology.places {
+            let id = PlaceId::new(index(mirror.places.len())?);
             if mirror.place_ids.insert(place.name.clone(), id).is_some() {
                 return Err(format!("the state names two places {:?}", place.name));
             }
-            let style = place
-                .style
-                .as_ref()
-                .and_then(|style| place_style(&place.name, style));
-            let rule = place
-                .stepping
-                .as_deref()
-                .and_then(|rule| stepping(&place.name, rule));
+            let ports = std::mem::take(&mut place.ports);
+            let subnet = place.subnet;
+            let kind = if subnet {
+                PlaceKind::Subnet
+            } else {
+                PlaceKind::Ordinary
+            };
             mirror.places.push(RemotePlace {
-                type_name: place.type_name,
-                serializable: place.serializable,
-                nested: place.nested,
-                stepping: rule,
-                key_names: place.key_names,
-                style,
-                ..RemotePlace::named(place.name)
+                kind,
+                ..remote_place(place)
             });
+            if !subnet {
+                continue;
+            }
+            let owner = mirror.places[id.index() as usize].name.clone();
+            for port in ports {
+                let window = PlaceId::new(index(mirror.places.len())?);
+                if mirror
+                    .port_ids
+                    .insert((id, port.name.clone()), window)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "the state names two ports {:?} of {owner:?}",
+                        port.name
+                    ));
+                }
+                mirror.places.push(RemotePlace {
+                    kind: PlaceKind::Port(id),
+                    // Seen from out here, the port is the subnet's.
+                    port: false,
+                    ..remote_place(port)
+                });
+            }
         }
         for (i, transition) in state.topology.transitions.into_iter().enumerate() {
             let id = TransitionId::new(index(i)?);
@@ -413,28 +655,52 @@ impl Mirror {
                 warn!("skipped the marking of {name:?}, which is not a place of the net");
                 continue;
             };
-            for token in marking.tokens {
-                let Ok(id) = token_id(&token.id) else {
-                    warn!(
-                        "skipped token {:?} in {name:?}: its id is not a decimal integer",
-                        token.id
-                    );
-                    continue;
-                };
-                let keys = mirror.keys_of(place, token.keys);
-                mirror.put_back(place, id, token.label, token.color, keys);
-                mirror.set_nets(place, id, token.nets);
+            let is_subnet = mirror
+                .place(place)
+                .is_some_and(|record| record.kind == PlaceKind::Subnet);
+            if !is_subnet {
+                mirror.install_marking(place, &name, marking);
+                continue;
             }
-            // The true count, which the listed tokens may fall short of,
-            // and under a projection how many match.
+            // A subnet place holds no tokens: its subnet, and its ports'.
+            for (port, tokens) in marking.ports {
+                match mirror.port_id(place, &port) {
+                    Some(window) => mirror.install_marking(window, &port, tokens),
+                    None => warn!("skipped the marking of {port:?}, which is no port of {name:?}"),
+                }
+            }
             if let Some(record) = mirror.place_mut(place) {
-                record.count = marking.count;
-                record.matching = marking.matching;
+                record.subnet = marking.subnet.map(|subnet| NetRef {
+                    name: name.clone(),
+                    ..subnet
+                });
             }
         }
         // A whole state is drawn from scratch: nothing to redraw.
         mirror.touched.clear();
         Ok(mirror)
+    }
+
+    /// Lists a place's tokens as a state's marking gives them, and takes
+    /// its true count, which the listed tokens may fall short of, and under
+    /// a projection how many match.
+    fn install_marking(&mut self, place: PlaceId, name: &str, marking: wire::PlaceMarking) {
+        for token in marking.tokens {
+            let Ok(id) = token_id(&token.id) else {
+                warn!(
+                    "skipped token {:?} in {name:?}: its id is not a decimal integer",
+                    token.id
+                );
+                continue;
+            };
+            let keys = self.keys_of(place, token.keys);
+            self.put_back(place, id, token.label, token.color, keys);
+            self.set_nets(place, id, token.nets);
+        }
+        if let Some(record) = self.place_mut(place) {
+            record.count = marking.count;
+            record.matching = marking.matching;
+        }
     }
 
     /// A mirror of a net in process, read whole: what an inner view of a
@@ -624,7 +890,9 @@ impl Mirror {
     /// keyed edge carries its filter (protocol §13.5); a filter on any other
     /// kind is not the core's to carry, and is dropped.
     fn edge(&self, edge: &wire::Edge) -> Option<EdgeInfo> {
-        let place = *self.place_ids.get(&edge.place)?;
+        let place = self
+            .resolve_name(&PlaceName::of(&edge.place, edge.port.as_deref()))
+            .ok()?;
         let transition = *self.transition_ids.get(&edge.transition)?;
         match edge.direction.as_str() {
             "in" => {
@@ -649,9 +917,10 @@ impl Mirror {
         }
     }
 
-    /// A wire filter as the core's: places by name become ids, a name the
-    /// net does not have is dropped (with a warning), and a clause with
-    /// neither `values` nor `param` accepts nothing.
+    /// A wire filter as the core's: places by name, and ports by their
+    /// pairs, become ids, a name the net does not have is dropped (with a
+    /// warning), and a clause with neither `values` nor `param` accepts
+    /// nothing.
     pub(crate) fn filter(&self, filter: &wire::Filter) -> Filter {
         let clauses = filter
             .clauses
@@ -671,9 +940,9 @@ impl Mirror {
             names
                 .iter()
                 .filter_map(|name| {
-                    let id = self.place_ids.get(name).copied();
+                    let id = self.resolve_name(name).ok();
                     if id.is_none() {
-                        warn!("a filter names {name:?}, which is not a place of the net");
+                        warn!("a filter names {name}, which is not a place of the net");
                     }
                     id
                 })
@@ -686,9 +955,9 @@ impl Mirror {
         }
     }
 
-    /// A core filter in the protocol's shape (§13.2), places by name, for a
-    /// request that carries one (`query`, `set_filter`). A place this net
-    /// does not have is left out.
+    /// A core filter in the protocol's shape (§13.2), places by name and a
+    /// port by its pair (§12.7), for a request that carries one (`query`,
+    /// `set_filter`). A place this net does not have is left out.
     pub(crate) fn filter_json(&self, filter: &Filter) -> Value {
         let clauses: Vec<Value> = filter
             .clauses
@@ -707,11 +976,11 @@ impl Mirror {
             .collect();
         let mut json = serde_json::json!({ "clauses": clauses });
         if let Some(places) = &filter.places {
-            let names: Vec<&str> = places
+            let names: Vec<Value> = places
                 .iter()
-                .filter_map(|place| self.place(*place).map(|p| p.name.as_str()))
+                .filter_map(|place| self.wire_name(*place).map(|name| name.json()))
                 .collect();
-            json["places"] = serde_json::json!(names);
+            json["places"] = Value::Array(names);
         }
         if let Some(prefix) = &filter.prefix {
             json["prefix"] = Value::String(prefix.clone());
@@ -739,12 +1008,53 @@ impl Mirror {
         Some(keys.into_iter().collect())
     }
 
-    /// A place by name.
+    /// A place of this net's own by name; a port's name alone finds
+    /// nothing.
     pub(crate) fn place_id(&self, name: &str) -> Result<PlaceId, Gap> {
         self.place_ids
             .get(name)
             .copied()
             .ok_or_else(|| Gap::UnknownName(name.to_string()))
+    }
+
+    /// A place as an entry names it: one of this net's own by its name, or
+    /// a port by its pair (protocol §12.7).
+    pub(crate) fn resolve_name(&self, name: &PlaceName) -> Result<PlaceId, Gap> {
+        let place = self.place_id(&name.place)?;
+        match &name.port {
+            None => Ok(place),
+            Some(port) => self
+                .port_id(place, port)
+                .ok_or_else(|| Gap::UnknownName(name.to_string())),
+        }
+    }
+
+    /// How the wire names a place of this net: by its name, or a port by
+    /// its subnet place and its own name.
+    pub(crate) fn wire_name(&self, place: PlaceId) -> Option<PlaceName> {
+        let record = self.place(place)?;
+        Some(match record.kind {
+            PlaceKind::Port(subnet) => {
+                PlaceName::port(self.place(subnet)?.name.clone(), record.name.clone())
+            }
+            _ => PlaceName::own(record.name.clone()),
+        })
+    }
+
+    /// The subnet place whose subnet has the nested id `nested_id`, if this
+    /// net has it.
+    pub(crate) fn subnet_place_of(&self, nested_id: &str) -> Option<PlaceId> {
+        self.places
+            .iter()
+            .position(|record| {
+                record.kind == PlaceKind::Subnet
+                    && record
+                        .subnet
+                        .as_ref()
+                        .is_some_and(|subnet| subnet.nested_id == nested_id)
+            })
+            .and_then(|at| u32::try_from(at).ok())
+            .map(PlaceId::new)
     }
 
     /// A transition by name.
@@ -766,9 +1076,7 @@ impl Mirror {
 
     /// The place this net has for the port called `port` of the subnet
     /// place `subnet`: a port is named by the pair, never by its name
-    /// alone. What a reader of the protocol's `{place, port}` names a port
-    /// by (protocol §12.7), which this version does not read yet.
-    #[allow(dead_code)]
+    /// alone, as the protocol's `{place, port}` names it (§12.7).
     pub(crate) fn port_id(&self, subnet: PlaceId, port: &str) -> Option<PlaceId> {
         self.port_ids.get(&(subnet, port.to_string())).copied()
     }
@@ -842,11 +1150,11 @@ impl Mirror {
         self.transitions.get_mut(transition.index() as usize)
     }
 
-    /// `[place, id]` entries in the core's ids.
+    /// `[place, id]` entries in the core's ids, a port's by its pair.
     fn resolve(&self, entries: &[wire::Consumed]) -> Result<Vec<(PlaceId, TokenId)>, Gap> {
         entries
             .iter()
-            .map(|entry| Ok((self.place_id(&entry.place)?, token_id(&entry.id)?)))
+            .map(|entry| Ok((self.resolve_name(&entry.place)?, token_id(&entry.id)?)))
             .collect()
     }
 
@@ -856,7 +1164,7 @@ impl Mirror {
         entries
             .iter()
             .map(|entry| {
-                let place = self.place_id(&entry.place)?;
+                let place = self.resolve_name(&entry.place)?;
                 Ok(Arrival {
                     place,
                     token: token_id(&entry.id)?,
@@ -984,8 +1292,11 @@ impl Mirror {
         known.nets = nets.filter(|nets| !nets.is_empty());
         self.index(token, &known);
         self.insert_known(token, known);
-        self.landed_nested.retain(|t| *t != token);
-        self.touched.push(token);
+        // A port's token has no badge to redraw out here.
+        if self.owner(place).is_none() {
+            self.landed_nested.retain(|t| *t != token);
+            self.touched.push(token);
+        }
     }
 
     /// The place one of this net's own tokens is in, if the mirror knows
@@ -1016,31 +1327,35 @@ impl Mirror {
     }
 
     /// Keeps the count of the inner net `nested_id` from one of its events,
-    /// if a token the mirror knows holds it (DESIGN §3.5): `added` one more,
-    /// `removed` one fewer, `fired` its produced less its consumed,
-    /// `launched` its consumed fewer, `distributed` its produced more, a
-    /// `failed` that restored its consumed back; nothing else moves it. An
-    /// inner `reloaded` says the net was replaced wholesale, and the count
-    /// can only be read again.
+    /// if a token the mirror knows holds it (DESIGN §3.5), or if it is the
+    /// subnet of one of this net's subnet places (§3.12), by the rule of
+    /// [`inside_delta`]: the tokens it put into the net's own places less
+    /// those it took out, a port of one of that net's subnet places left to
+    /// its subnet. An inner `reloaded` says the net was replaced wholesale,
+    /// and a token's count can only be read again.
     pub(crate) fn apply_nested(&mut self, nested_id: &str, event: &Notification) -> Touch {
+        let delta = inside_delta(event);
+        // A hint, as a token's count is (protocol §12.7).
+        if let (Some(delta), Some(subnet)) = (delta, self.subnet_place_of(nested_id))
+            && delta != 0
+            && let Some(net) = self
+                .place_mut(subnet)
+                .and_then(|record| record.subnet.as_mut())
+        {
+            net.count = net.count.saturating_add_signed(delta);
+        }
         let Some(&(place, token)) = self.holders.get(nested_id) else {
             return Touch::Nobody;
         };
-        let delta: isize = match event {
-            Notification::Added { .. } => 1,
-            Notification::Removed { .. } => -1,
-            Notification::Fired {
-                consumed, produced, ..
-            } => produced.len() as isize - consumed.len() as isize,
-            Notification::Launched { consumed, .. } => -(consumed.len() as isize),
-            Notification::Distributed { produced, .. } => produced.len() as isize,
-            Notification::Failed {
-                restored: true,
-                consumed,
-                ..
-            } => consumed.len() as isize,
-            Notification::Reloaded { .. } => return Touch::Lost(token),
-            _ => 0,
+        // A port's token has no badge out here, and its id is its subnet's:
+        // it is read through the subnet, never through this net.
+        let window = self.owner(place).is_some();
+        let Some(delta) = delta else {
+            return if window {
+                Touch::Nobody
+            } else {
+                Touch::Lost(token)
+            };
         };
         if delta != 0 {
             let net = self
@@ -1049,10 +1364,16 @@ impl Mirror {
                 .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id));
             if let Some(net) = net {
                 net.count = net.count.saturating_add_signed(delta);
-                self.touched.push(token);
+                if !window {
+                    self.touched.push(token);
+                }
             }
         }
-        Touch::Held(token)
+        if window {
+            Touch::Nobody
+        } else {
+            Touch::Held(token)
+        }
     }
 
     /// Records the fireable set a `fireable` notification sent.
@@ -1083,6 +1404,182 @@ impl Mirror {
             .fired_counts
             .entry(transition.to_string())
             .or_default() += 1;
+    }
+
+    /// Moves the count inside the subnet of each subnet place one of
+    /// `places` is a port of by `delta`: tokens this net put into its ports
+    /// or took out of them, which its subnets do not tell (protocol §12.7).
+    /// A hint, as the subnet's `count` is.
+    fn move_inside(&mut self, places: impl IntoIterator<Item = PlaceId>, delta: isize) {
+        for place in places {
+            let Some(subnet) = self.owner(place) else {
+                continue;
+            };
+            if let Some(net) = self
+                .place_mut(subnet)
+                .and_then(|record| record.subnet.as_mut())
+            {
+                net.count = net.count.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    /// A token the connection's filter hides came into `place` or left it
+    /// (protocol §13.4): only the count can be kept, and only an arrival or
+    /// a departure moves it.
+    fn hide(&mut self, place: PlaceId, kind: &str) {
+        if let Some(record) = self.place_mut(place) {
+            match kind {
+                "added" => record.count += 1,
+                "removed" => record.count = record.count.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    /// Applies changes of this net's port places that the net on the other
+    /// side of the ports told (protocol §12.7, "One place, two views"), at
+    /// `version`, the value its notification gives for this net: an outer
+    /// firing that took from or put into a port of this net, a subnet, or a
+    /// subnet's own firing at a port of one of this net's subnet places.
+    /// Whatever the changes, this net's version moves by one, under the
+    /// rule of [`apply`](Mirror::apply): at or below the mirror's it is
+    /// stale and applies nothing, beyond the next it is a gap.
+    ///
+    /// With `tell`, the changes are queued for the view as the core's
+    /// `Removed`, `Added` and `Mutated` of the places in this net's ids:
+    /// the view of a subnet draws its ports' tokens. Without, nothing is
+    /// queued: the net around a subnet draws no token in a port, and what
+    /// its view shows of a subnet's firing is the subnet's activity. The
+    /// count inside the subnet place is left alone either way, since the
+    /// subnet's own events move it ([`apply_nested`](Mirror::apply_nested)).
+    pub(crate) fn apply_told(
+        &mut self,
+        version: u64,
+        running: Option<bool>,
+        changes: &[Told],
+        tell: bool,
+    ) -> Result<Applied, Gap> {
+        if version <= self.marking_version {
+            return Ok(Applied { queued: 0 });
+        }
+        let expected = self.marking_version + 1;
+        if version != expected {
+            return Err(Gap::Version {
+                expected,
+                got: version,
+            });
+        }
+        // Every id first, so that an error leaves the mirror as it was.
+        let tokens = changes
+            .iter()
+            .map(|told| told.id.as_deref().map(token_id).transpose())
+            .collect::<Result<Vec<Option<TokenId>>, Gap>>()?;
+        let before = self.events.len();
+        let mut unknown = Vec::new();
+        for (told, token) in changes.iter().zip(tokens) {
+            let place = told.place;
+            let id = told.id.clone().unwrap_or_default();
+            // Under a projection the counts of a port are its subnet's
+            // filter's: read again.
+            self.doubt |= self.projected;
+            let Some(token) = token else {
+                if let Change::Hidden { kind } = &told.change {
+                    self.hide(place, kind);
+                }
+                continue;
+            };
+            let event = match &told.change {
+                Change::Took => {
+                    match self.take(place, token) {
+                        Some(known) => self.release(&known, false),
+                        None => unknown.push((place, id)),
+                    }
+                    Event::Removed { place, token }
+                }
+                Change::Put { label, color, keys } => {
+                    let keys = self.keys_of(place, keys.clone());
+                    self.put_back(place, token, label.clone(), color.clone(), keys);
+                    self.note_landed(place, token);
+                    Event::Added { place, token }
+                }
+                Change::PutBack { known } => {
+                    if self.holds(place, token) {
+                        continue;
+                    }
+                    let Some((label, color, keys)) = known.clone() else {
+                        // Nothing says what it is: the place is read.
+                        if let Some(record) = self.place_mut(place) {
+                            record.count += 1;
+                        }
+                        unknown.push((place, id));
+                        continue;
+                    };
+                    let keys = self.keys_of(place, keys);
+                    self.put_front(
+                        token,
+                        RemoteToken {
+                            place,
+                            label,
+                            color,
+                            nets: None,
+                            keys,
+                        },
+                    );
+                    self.note_landed(place, token);
+                    Event::Added { place, token }
+                }
+                Change::Changed { label, color, keys } => {
+                    let keys = self.keys_of(place, keys.clone());
+                    match self.record_of_mut(place, token) {
+                        Some(known) => {
+                            if let Some(label) = label {
+                                known.label.clone_from(label);
+                            }
+                            if color.is_some() {
+                                known.color.clone_from(color);
+                            }
+                            if keys.is_some() {
+                                known.keys = keys;
+                            }
+                        }
+                        None => unknown.push((place, id)),
+                    }
+                    Event::Mutated { place, token }
+                }
+                Change::Hidden { kind } => {
+                    self.hide(place, kind);
+                    continue;
+                }
+            };
+            if tell {
+                self.events.push(event);
+            }
+        }
+        self.marking_version = version;
+        if let Some(running) = running {
+            self.running = running;
+        }
+        if unknown.is_empty() {
+            Ok(Applied {
+                queued: self.events.len() - before,
+            })
+        } else {
+            Err(Gap::UnknownTokens(unknown))
+        }
+    }
+
+    /// What this mirror knows of `token` in `place`, as a change of a port
+    /// carries it to the mirror on the other side: its label, colour and
+    /// keys by name.
+    pub(crate) fn known_token(&self, place: PlaceId, token: TokenId) -> Option<Known> {
+        let known = self.record_of(place, token)?;
+        let keys = known.keys.as_ref().map(|keys| {
+            keys.iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect()
+        });
+        Some((known.label.clone(), known.color.clone(), keys))
     }
 
     /// Applies one state notification at the next version, queueing the
@@ -1147,6 +1644,8 @@ impl Mirror {
                     self.projected && self.short_of_edges(t, Some(taken.len()), Some(made.len()));
                 self.take_all(&taken, &consumed, &mut unknown);
                 let produced = self.put_all(made);
+                self.move_inside(taken.iter().map(|(place, _)| *place), -1);
+                self.move_inside(produced.iter().map(|(place, _)| *place), 1);
                 self.count_firing(&transition);
                 self.events.push(Event::Fired {
                     transition: t,
@@ -1163,6 +1662,7 @@ impl Mirror {
                 let taken = self.resolve(&consumed)?;
                 self.doubt |= self.projected && self.short_of_edges(t, Some(taken.len()), None);
                 let flying = self.take_all(&taken, &consumed, &mut unknown);
+                self.move_inside(taken.iter().map(|(place, _)| *place), -1);
                 self.airborne.insert(t, flying);
                 if let Some(record) = self.transition_mut(t) {
                     record.in_flight = true;
@@ -1181,6 +1681,7 @@ impl Mirror {
                 let made = self.resolve_produced(&produced)?;
                 self.doubt |= self.projected && self.short_of_edges(t, None, Some(made.len()));
                 let produced = self.put_all(made);
+                self.move_inside(produced.iter().map(|(place, _)| *place), 1);
                 self.airborne.remove(&t);
                 if let Some(record) = self.transition_mut(t) {
                     record.in_flight = false;
@@ -1205,9 +1706,24 @@ impl Mirror {
                     self.projected && restored && self.short_of_edges(t, Some(taken.len()), None);
                 let flying = self.airborne.remove(&t).unwrap_or_default();
                 if restored {
+                    // Back in the ports of subnet places, the tokens a
+                    // launch took out of them.
+                    let back: Vec<PlaceId> = taken
+                        .iter()
+                        .filter(|&&(place, token)| !self.holds(place, token))
+                        .map(|(place, _)| *place)
+                        .collect();
                     self.restore(&taken, &consumed, flying, &mut unknown);
+                    self.move_inside(back, 1);
                 } else {
+                    // Gone now, those a launch had not already taken.
+                    let gone: Vec<PlaceId> = taken
+                        .iter()
+                        .filter(|(_, token)| !flying.iter().any(|(t, _)| t == token))
+                        .map(|(place, _)| *place)
+                        .collect();
                     self.discard(&taken, &consumed, &flying, &mut unknown);
+                    self.move_inside(gone, -1);
                 }
                 if let Some(record) = self.transition_mut(t) {
                     record.in_flight = false;
@@ -1221,13 +1737,14 @@ impl Mirror {
             }
             Notification::Added {
                 place,
+                port,
                 id,
                 label,
                 color,
                 keys,
                 ..
             } => {
-                let p = self.place_id(&place)?;
+                let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
                 let token = token_id(&id)?;
                 let keys = self.keys_of(p, keys);
                 // Under a projection, an arrival no firing in flight
@@ -1235,10 +1752,13 @@ impl Mirror {
                 self.doubt |= self.projected && !self.is_airborne(token);
                 self.put_back(p, token, label, color, keys);
                 self.note_landed(p, token);
+                self.move_inside([p], 1);
                 self.events.push(Event::Added { place: p, token });
             }
-            Notification::Removed { place, id, .. } => {
-                let p = self.place_id(&place)?;
+            Notification::Removed {
+                place, port, id, ..
+            } => {
+                let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
                 let token = token_id(&id)?;
                 // And a departure, one that stopped matching, still there.
                 self.doubt |= self.projected && !self.is_airborne(token);
@@ -1246,17 +1766,19 @@ impl Mirror {
                     Some(known) => self.release(&known, true),
                     None => unknown.push((p, id)),
                 }
+                self.move_inside([p], -1);
                 self.events.push(Event::Removed { place: p, token });
             }
             Notification::Mutated {
                 place,
+                port,
                 id,
                 label,
                 color,
                 keys,
                 ..
             } => {
-                let p = self.place_id(&place)?;
+                let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
                 let token = token_id(&id)?;
                 let keys = self.keys_of(p, keys);
                 if !self.holds(p, token) {
@@ -1280,14 +1802,15 @@ impl Mirror {
             // A token the connection's filter hides (protocol §13.4): only
             // the count can be kept, and only an arrival or a departure moves
             // it. The view is told nothing, having nothing to draw.
-            Notification::Hidden { kind, place, .. } => {
-                let p = self.place_id(&place)?;
-                if let Some(record) = self.place_mut(p) {
-                    match kind.as_str() {
-                        "added" => record.count += 1,
-                        "removed" => record.count = record.count.saturating_sub(1),
-                        _ => {}
-                    }
+            Notification::Hidden {
+                kind, place, port, ..
+            } => {
+                let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
+                self.hide(p, &kind);
+                match kind.as_str() {
+                    "added" => self.move_inside([p], 1),
+                    "removed" => self.move_inside([p], -1),
+                    _ => {}
                 }
             }
             Notification::Toggled {
@@ -1352,9 +1875,13 @@ impl Mirror {
     }
 
     /// Notes a token a notification put into a nested place: a produced or
-    /// added entry carries no `nets` (protocol §12.2), so they are read.
+    /// added entry carries no `nets` (protocol §12.2), so they are read. A
+    /// port's token is read through its subnet (§12.7), never asked of this
+    /// net.
     fn note_landed(&mut self, place: PlaceId, token: TokenId) {
-        let nested = self.place(place).is_some_and(|record| record.nested);
+        let nested = self
+            .place(place)
+            .is_some_and(|record| record.nested && !matches!(record.kind, PlaceKind::Port(_)));
         let unknown = self
             .record_of(place, token)
             .is_some_and(|t| t.nets.is_none());
@@ -1385,7 +1912,8 @@ impl Mirror {
                     let (_, record) = flying.swap_remove(at);
                     // What the failed body did inside it stands, unseen
                     // while it was taken: its nets are read again.
-                    let reread = record.nets.is_some();
+                    // A port's is read through its subnet, not here.
+                    let reread = record.nets.is_some() && self.owner(place).is_none();
                     self.put_front(token, record);
                     if reread && !self.landed_nested.contains(&token) {
                         self.landed_nested.push(token);
@@ -1537,8 +2065,26 @@ impl Mirror {
     /// whether a count moved.
     pub(crate) fn reconcile_counts(&mut self, state: &State) -> bool {
         let mut moved = false;
+        let names: Vec<String> = self
+            .places
+            .iter()
+            .map(|record| record.name.clone())
+            .collect();
         for record in &mut self.places {
-            let marking = state.marking.places.get(&record.name);
+            // A port's count is in its subnet place's entry, under its name.
+            let marking = match record.kind {
+                PlaceKind::Port(subnet) => names
+                    .get(subnet.index() as usize)
+                    .and_then(|owner| state.marking.places.get(owner))
+                    .and_then(|entry| entry.ports.get(&record.name)),
+                _ => state.marking.places.get(&record.name),
+            };
+            if let Some(subnet) = record.subnet.as_mut()
+                && let Some(inside) = marking.and_then(|entry| entry.subnet.as_ref())
+            {
+                moved |= subnet.count != inside.count;
+                subnet.count = inside.count;
+            }
             let count = marking.map_or(0, |marking| marking.count);
             let matching = marking.and_then(|marking| marking.matching);
             if record.count != count || record.matching != matching {
@@ -1970,6 +2516,232 @@ mod tests {
         assert_eq!(mirror.apply(launched(6, "1")), Ok(Applied { queued: 1 }));
         assert_eq!(mirror.marking_version, 6);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)), [TokenId::new(2)]);
+    }
+
+    /// The world of the conformance net `levels` (protocol §11) as a
+    /// remote state gives it at `version`, Ada at the door and Bram in
+    /// level 2's lobby: two tokens of one id, minted by two nets.
+    fn remote_levels(version: u64) -> Mirror {
+        let hero = |name: &str| json!({"name": name, "type_name": "Hero", "serializable": true});
+        let level = |name: &str| {
+            json!({"name": name, "type_name": "Level", "subnet": true, "stepping": "inner_first",
+                   "ports": [hero("Lobby"), hero("Exit Hall")]})
+        };
+        let entry = |id: &str, name: &str, lobby: Value| {
+            json!({"subnet": {"nested_id": id, "path": [{"place": name}], "template": "Level",
+                              "count": 3},
+                   "ports": {"Lobby": lobby, "Exit Hall": {"count": 0, "tokens": []}}})
+        };
+        mirror_of(
+            "levels",
+            version,
+            json!({
+                "places": [hero("Door"), level("Level 1"), level("Level 2"), hero("Outside")],
+                "transitions": [{"name": "Enter"}, {"name": "Climb"}],
+                "edges": [
+                    {"place": "Door", "transition": "Enter", "direction": "in", "kind": "take"},
+                    {"place": "Level 1", "port": "Lobby", "transition": "Enter",
+                     "direction": "out"},
+                    {"place": "Level 1", "port": "Exit Hall", "transition": "Climb",
+                     "direction": "in", "kind": "take"},
+                    {"place": "Level 2", "port": "Lobby", "transition": "Climb",
+                     "direction": "out"},
+                ],
+            }),
+            json!({
+                "Door": {"count": 1, "tokens": [{"id": "1", "label": "Ada"}]},
+                "Level 1": entry("1", "Level 1", json!({"count": 0, "tokens": []})),
+                "Level 2": entry("2", "Level 2",
+                                 json!({"count": 1, "tokens": [{"id": "1", "label": "Bram"}]})),
+                "Outside": {"count": 0, "tokens": []},
+            }),
+        )
+    }
+
+    #[test]
+    fn a_remote_net_numbers_each_port_after_its_box_and_names_it_by_its_pair() {
+        let mirror = remote_levels(4);
+        let (door, level_1, lobby_1, exit_1, level_2, lobby_2) = (
+            PlaceId::new(0),
+            PlaceId::new(1),
+            PlaceId::new(2),
+            PlaceId::new(3),
+            PlaceId::new(4),
+            PlaceId::new(5),
+        );
+        let kinds: Vec<PlaceKind> = mirror.places.iter().map(|place| place.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                PlaceKind::Ordinary,
+                PlaceKind::Subnet,
+                PlaceKind::Port(level_1),
+                PlaceKind::Port(level_1),
+                PlaceKind::Subnet,
+                PlaceKind::Port(level_2),
+                PlaceKind::Port(level_2),
+                PlaceKind::Ordinary,
+            ],
+            "as the core lists a net in process's"
+        );
+        assert_eq!(mirror.port_id(level_2, "Lobby"), Some(lobby_2));
+        assert!(mirror.place_id("Lobby").is_err(), "a port's name alone");
+        assert_eq!(
+            mirror.resolve_name(&PlaceName::port("Level 1", "Exit Hall")),
+            Ok(exit_1)
+        );
+        assert!(
+            mirror
+                .resolve_name(&PlaceName::port("Door", "Lobby"))
+                .is_err()
+        );
+        assert_eq!(
+            mirror.wire_name(lobby_1),
+            Some(PlaceName::port("Level 1", "Lobby"))
+        );
+        // One id, two tokens, each read through the place it is in.
+        let id = TokenId::new(1);
+        assert_eq!(mirror.label(door, id).as_deref(), Some("Ada"));
+        assert_eq!(mirror.label(lobby_2, id).as_deref(), Some("Bram"));
+        assert_eq!(
+            mirror.place_of(id),
+            Some(door),
+            "an id alone is the net's own"
+        );
+        let subnet = mirror
+            .place(level_2)
+            .and_then(|p| p.subnet.as_ref())
+            .expect("a subnet");
+        assert_eq!(
+            (
+                subnet.name.as_str(),
+                subnet.nested_id.as_str(),
+                subnet.count
+            ),
+            ("Level 2", "2", 3)
+        );
+        assert_eq!(mirror.subnet_place_of("2"), Some(level_2));
+        assert_eq!(
+            mirror.edges[1],
+            EdgeInfo::Output {
+                transition: TransitionId::new(0),
+                place: lobby_1,
+                slot: 0
+            }
+        );
+        let filter = Filter {
+            places: Some(vec![door, lobby_2]),
+            ..Filter::default()
+        };
+        assert_eq!(
+            mirror.filter_json(&filter)["places"],
+            json!(["Door", {"place": "Level 2", "port": "Lobby"}])
+        );
+        let summary = mirror.place_summary(level_1).expect("a summary");
+        assert_eq!(
+            (summary.count, summary.stepping, summary.type_name.as_str()),
+            (0, Some(Stepping::InnerFirst), "Level")
+        );
+    }
+
+    #[test]
+    fn a_change_told_across_a_port_moves_the_version_once_by_the_rule() {
+        let mut mirror = remote_levels(4);
+        let lobby_1 = PlaceId::new(2);
+        let put = |id: &str| Told {
+            place: lobby_1,
+            id: Some(id.to_string()),
+            change: Change::Put {
+                label: "Cato".into(),
+                color: None,
+                keys: None,
+            },
+        };
+        assert_eq!(
+            mirror.apply_told(4, None, &[put("7")], true),
+            Ok(Applied { queued: 0 }),
+            "stale"
+        );
+        assert_eq!(
+            mirror.apply_told(6, None, &[put("7")], true),
+            Err(Gap::Version {
+                expected: 5,
+                got: 6
+            })
+        );
+        assert_eq!(mirror.tokens_of(lobby_1), []);
+        // Two changes, one version.
+        let took = Told {
+            place: lobby_1,
+            id: Some("7".into()),
+            change: Change::Took,
+        };
+        assert_eq!(
+            mirror.apply_told(5, Some(true), &[put("7"), took, put("8")], true),
+            Ok(Applied { queued: 3 })
+        );
+        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.tokens_of(lobby_1), [TokenId::new(8)]);
+        assert!(mirror.running);
+        assert_eq!(
+            mirror
+                .place(PlaceId::new(1))
+                .and_then(|p| p.subnet.as_ref())
+                .map(|s| s.count),
+            Some(3),
+            "the count inside is the subnet's own events' to move"
+        );
+        // Without `tell`, nothing for the view.
+        let before = mirror.events.len();
+        mirror
+            .apply_told(6, None, &[put("9")], false)
+            .expect("applied");
+        assert_eq!(mirror.events.len(), before);
+        // A token nothing says the label of is paged.
+        let back = Told {
+            place: PlaceId::new(3),
+            id: Some("4".into()),
+            change: Change::PutBack { known: None },
+        };
+        assert_eq!(
+            mirror.apply_told(7, None, &[back], true),
+            Err(Gap::UnknownTokens(vec![(PlaceId::new(3), "4".into())]))
+        );
+        assert_eq!(mirror.marking_version, 7);
+    }
+
+    #[test]
+    fn the_net_around_a_subnet_counts_what_it_puts_into_its_ports_and_its_events_their_own() {
+        let mut mirror = remote_levels(4);
+        let inside = |mirror: &Mirror, at: u32| {
+            mirror
+                .place(PlaceId::new(at))
+                .and_then(|p| p.subnet.as_ref())
+                .map(|s| s.count)
+        };
+        // The world's `Enter` into level 1's lobby: one more inside.
+        let enter: Notification = serde_json::from_value(json!({
+            "method": "fired",
+            "params": {"transition": "Enter", "consumed": [["Door", "1"]],
+                       "produced": [[{"place": "Level 1", "port": "Lobby"}, "5", "Ada"]],
+                       "subnet_marking_versions": {"Level 1": 1},
+                       "marking_version": 5, "running": false},
+        }))
+        .expect("reads");
+        mirror.apply(enter).expect("applied");
+        assert_eq!(inside(&mirror, 1), Some(4));
+        assert_eq!(mirror.tokens_of(PlaceId::new(2)), [TokenId::new(5)]);
+        // Level 2's own event: what it puts into its own places counts,
+        // what it puts into a port of a subnet of its own does not.
+        let walk: Notification = serde_json::from_value(json!({
+            "method": "fired",
+            "params": {"transition": "Down", "consumed": [["Lobby", "1"]],
+                       "produced": [[{"place": "Cellar", "port": "Steps"}, "2", "Bram"]],
+                       "marking_version": 9, "running": false},
+        }))
+        .expect("reads");
+        assert_eq!(mirror.apply_nested("2", &walk), Touch::Nobody);
+        assert_eq!(inside(&mirror, 4), Some(2));
     }
 
     /// A world of two levels built from one definition, each with a

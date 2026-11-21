@@ -1438,10 +1438,10 @@ impl RemoteNet {
             "query" => Pending::Query(scope, generation),
             "get_state" => Pending::GetState(scope),
             "get_place_tokens" => {
-                match params["place"]
+                let name = params["place"]
                     .as_str()
-                    .map(|p| self.canvas().mirror.place_id(p))
-                {
+                    .map(|place| wire::PlaceName::of(place, params["port"].as_str()));
+                match name.map(|name| self.canvas().mirror.resolve_name(&name)) {
                     Some(Ok(place)) => Pending::GetPlaceTokens(scope, place),
                     _ => Pending::Other(method.to_string()),
                 }
@@ -1588,17 +1588,22 @@ impl RemoteNet {
     /// inner view read its events in the frame they were applied, without
     /// draining them (`inner_events`), and nothing reads the outer net's
     /// while the canvas shows an inner one.
+    ///
+    /// The subnets' activity of every net is the frame's alone, read by
+    /// whatever draws it in the frame it came (DESIGN §3.12).
     fn forget_unread_events(&mut self) {
         let canvas = self.canvas_scope();
         if canvas != Scope::Outer {
             self.outer.mirror.events.clear();
             self.outer.mirror.touched.clear();
         }
+        self.outer.mirror.subnet_activity.clear();
         for (&id, view) in &mut self.inner {
             if canvas != Scope::Inner(id) {
                 view.net.mirror.events.clear();
                 view.net.mirror.touched.clear();
             }
+            view.net.mirror.subnet_activity.clear();
         }
     }
 
@@ -2071,7 +2076,8 @@ impl RemoteNet {
     }
 
     /// `query` answered: keep the matches, in the ids of the net asked, if
-    /// it is still followed, in this generation. A match naming a place the
+    /// it is still followed, in this generation; a match in a port by the
+    /// place the net has for it (protocol §12.7). A match naming a place the
     /// mirror does not have, or an id that is not a decimal integer, is
     /// skipped.
     fn on_query(&mut self, scope: Scope, generation: u64, outcome: Result<Value, wire::ErrorBody>) {
@@ -2101,7 +2107,8 @@ impl RemoteNet {
             .matches
             .into_iter()
             .filter_map(|found| {
-                let place = mirror.place_id(&found.place).ok()?;
+                let name = wire::PlaceName::of(&found.place, found.port.as_deref());
+                let place = mirror.resolve_name(&name).ok()?;
                 let token = found.token.id.parse::<u64>().ok().map(TokenId::new)?;
                 Some(QueryMatch {
                     place,
@@ -2258,7 +2265,9 @@ impl RemoteNet {
     /// claims what was done inside just before its `fired`, which is where
     /// such a runtime writes it. A token holding an inner view's net that
     /// leaves is followed up, and at the landing an inner view whose token
-    /// did not come back is asked after.
+    /// did not come back is asked after. A change of the ports of its
+    /// subnet places is applied to the views of those subnets too
+    /// ([`tell_subnets`](RemoteNet::tell_subnets)).
     fn on_outer_state_notification(&mut self, notification: Notification) {
         match &notification {
             Notification::Launched { transition, .. } | Notification::Fired { transition, .. } => {
@@ -2274,8 +2283,15 @@ impl RemoteNet {
                 | Notification::Distributed { .. }
                 | Notification::Failed { .. }
         );
+        let ports = notification
+            .subnet_versions()
+            .is_some()
+            .then(|| notification.clone());
         self.apply_state(Scope::Outer, notification);
         self.follow_released_holders(Scope::Outer);
+        if let Some(told) = ports {
+            self.tell_subnets(Scope::Outer, &told, lands);
+        }
         if lands {
             self.outer_firing = None;
             self.probe_orphans(None);
@@ -2288,6 +2304,37 @@ impl RemoteNet {
     /// whole state of that net (§4.2). A token it put into a nested place is
     /// read with `get_token`, for its nets.
     fn apply_state(&mut self, scope: Scope, notification: Notification) {
+        self.apply_with(scope, |mirror| mirror.apply(notification));
+    }
+
+    /// Changes of one net's port places that the net on the other side of
+    /// the ports told, at the version the notification gives for this net
+    /// (protocol §12.7): applied under the same rules as its own
+    /// notifications ([`Mirror::apply_told`]), queued for its view with
+    /// `tell`.
+    pub(crate) fn apply_told(
+        &mut self,
+        scope: Scope,
+        version: u64,
+        running: Option<bool>,
+        changes: &[mirror::Told],
+        tell: bool,
+    ) {
+        self.apply_with(scope, |mirror| {
+            mirror.apply_told(version, running, changes, tell)
+        });
+    }
+
+    /// Applies something to one net's mirror while its state is in and no
+    /// whole state is on its way, and follows up what it came to: unknown
+    /// tokens page their places, any other gap fetches the whole state, a
+    /// token put into a nested place is read for its nets, and doubt about
+    /// the counts under a projection counts again.
+    fn apply_with(
+        &mut self,
+        scope: Scope,
+        apply: impl FnOnce(&mut Mirror) -> Result<mirror::Applied, mirror::Gap>,
+    ) {
         let ready = self.holds_state(scope);
         let Some(net) = self.followed_mut(scope) else {
             return;
@@ -2295,7 +2342,7 @@ impl RemoteNet {
         if !ready || net.awaiting_state.is_some() {
             return;
         }
-        let outcome = net.mirror.apply(notification);
+        let outcome = apply(&mut net.mirror);
         let landed = std::mem::take(&mut net.mirror.landed_nested);
         let mut doubt = std::mem::take(&mut net.mirror.doubt);
         // A count read that came ahead of the stream is taken once the
@@ -2381,10 +2428,16 @@ impl RemoteNet {
         if net.paging.contains(&place) {
             return;
         }
-        let Some(name) = net.mirror.place(place).map(|p| p.name.clone()) else {
+        // A port is named by its pair, on the net around its subnet as on
+        // its subnet by its own name (protocol §12.7).
+        let Some(name) = net.mirror.wire_name(place) else {
             return;
         };
-        let params = self.addressed(scope, json!({ "place": name, "offset": 0, "limit": PAGE }));
+        let mut params = json!({ "place": name.place, "offset": 0, "limit": PAGE });
+        if let Some(port) = name.port {
+            params["port"] = Value::String(port);
+        }
+        let params = self.addressed(scope, params);
         let pending = Pending::GetPlaceTokens(scope, place);
         if self
             .send_quietly("get_place_tokens", params, pending)

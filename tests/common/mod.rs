@@ -19,7 +19,7 @@ pub use petritype::{
     Event, Net, NetBuilder, PlaceId, TakeAllEdge, TakeEdge, TokenId, TransitionId,
 };
 pub use petritype_bevy::{
-    Departing, Epoch, InPane, MirrorPlugin, MirrorSystems, NetReader, NetView, Pace,
+    Departing, Epoch, InPane, InnerViewId, MirrorPlugin, MirrorSystems, NetReader, NetView, Pace,
     PetritypeEvent, Phase, RemoteNet, ScriptedHandle, ScriptedTransport, Selection, TokenView,
     TransitionState, TransitionView, Transport, TransportError, ViewIndex,
 };
@@ -97,11 +97,13 @@ pub fn read<T: Send + 'static>(app: &mut App, ask: fn(NetView) -> T) -> T {
         .expect("the reader runs")
 }
 
-/// Every token the mirror knows, over every place.
+/// Every token the mirror knows, over every place but the ports of subnet
+/// places, whose tokens are their subnets' and are not drawn out here.
 pub fn marking(app: &mut App) -> HashSet<TokenId> {
     read(app, |view| {
         view.places()
             .iter()
+            .filter(|place| !place.is_window())
             .flat_map(|place| view.tokens(place.id))
             .collect()
     })
@@ -167,6 +169,186 @@ pub fn assert_mirror_exact(app: &mut App) {
 pub fn update(app: &mut App) {
     app.update();
     assert_mirror_exact(app);
+}
+
+/// The two views of every port agree (DESIGN §3.12, protocol §12.7): for
+/// each net the connection shows or follows (the loaded net and every inner
+/// view live), and each of its subnet places whose subnet has a live view,
+/// every port lists the same tokens, ids, labels and count in the net around
+/// the subnet as in the subnet's view, and the box's count inside is the
+/// view's tokens in the subnet's own places, its ports included and the
+/// ports of its own subnet places left to theirs. Returns how many subnets
+/// it compared.
+#[track_caller]
+pub fn assert_ports_agree(app: &mut App) -> usize {
+    use petritype_bevy::PlaceKind;
+    app.world_mut()
+        .run_system_once(|net: NetReader, remote: Res<RemoteNet>| {
+            let mut nets = vec![(String::from("the loaded net"), net.outer())];
+            for id in remote.inner_views() {
+                if let Some(view) = remote.inner_net_view(id) {
+                    nets.push((remote.inner_breadcrumb(id).unwrap_or_default(), view));
+                }
+            }
+            let mut compared = 0;
+            for (around, outside) in &nets {
+                for subnet in outside.places() {
+                    if subnet.kind != PlaceKind::Subnet {
+                        continue;
+                    }
+                    let Some(held) = outside.subnet(subnet.id) else {
+                        continue;
+                    };
+                    let inside = remote.inner_views().into_iter().find_map(|id| {
+                        remote
+                            .inner_address(id)
+                            .filter(|address| address.nested_id == held.nested_id)
+                            .and_then(|_| remote.inner_net_view(id))
+                    });
+                    let Some(inside) = inside else {
+                        continue;
+                    };
+                    compared += 1;
+                    let own: Vec<_> = inside
+                        .places()
+                        .into_iter()
+                        .filter(|place| place.kind == PlaceKind::Ordinary)
+                        .collect();
+                    for window in outside.ports(subnet.id) {
+                        let name = outside.place(window).expect("a port").name;
+                        let place = own
+                            .iter()
+                            .find(|place| place.name == name)
+                            .unwrap_or_else(|| panic!("{} has no {name:?}", subnet.name));
+                        let what = format!("{name:?} of {:?} in {around}", subnet.name);
+                        assert!(place.port, "{what}: a port seen from inside");
+                        assert_eq!(
+                            outside.count(window),
+                            inside.count(place.id),
+                            "{what}: the count"
+                        );
+                        let tokens = outside.tokens(window);
+                        assert_eq!(tokens, inside.tokens(place.id), "{what}: the tokens");
+                        for token in tokens {
+                            assert_eq!(
+                                outside.label(window, token),
+                                inside.label(place.id, token),
+                                "{what}: the label of {token}"
+                            );
+                        }
+                    }
+                    let tokens: usize = own.iter().map(|place| inside.count(place.id)).sum();
+                    assert_eq!(
+                        held.count, tokens,
+                        "the count inside {:?} in {around}",
+                        subnet.name
+                    );
+                }
+            }
+            compared
+        })
+        .expect("the reader runs")
+}
+
+// ----- the levels ------------------------------------------------------------------
+
+/// Where the hero of the conformance net `levels` (protocol §11) is, as the
+/// world and the views of its two levels say it: the counts of the world's
+/// `Door`, of the four places it has for the levels' ports (level 1's
+/// `Lobby` and `Exit Hall`, then level 2's) and of `Outside`; the count
+/// inside each level's box; and the counts of each level's own `Lobby`,
+/// `Arena` and `Exit Hall`, level 1's then level 2's, from their views.
+/// The world's places are numbered as the mirror numbers them, each subnet
+/// place with the places for its ports right after it.
+pub type Whereabouts = (Vec<usize>, Vec<usize>, Vec<usize>);
+
+/// [`Whereabouts`] in the world the canvas shows, `views` the open views of
+/// its two levels.
+pub fn whereabouts(app: &mut App, views: [InnerViewId; 2]) -> Whereabouts {
+    let world = [0, 2, 3, 5, 6, 7].map(|at| {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| net.view().count(PlaceId::new(at)))
+            .expect("the reader runs")
+    });
+    let boxes = [1, 4].map(|at| {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| {
+                net.view()
+                    .subnet(PlaceId::new(at))
+                    .expect("a subnet place")
+                    .count
+            })
+            .expect("the reader runs")
+    });
+    let remote = app.world().resource::<RemoteNet>();
+    let levels = views
+        .iter()
+        .flat_map(|&view| {
+            let net = remote.inner_net_view(view).expect("a live view");
+            [0, 1, 2].map(|at| net.count(PlaceId::new(at)))
+        })
+        .collect();
+    (world.to_vec(), boxes.to_vec(), levels)
+}
+
+/// The world as seeded: the hero at the door, the levels empty.
+pub fn levels_seeded() -> Whereabouts {
+    (vec![1, 0, 0, 0, 0, 0], vec![0, 0], vec![0; 6])
+}
+
+/// The conformance net's story (protocol §11), one deep step at a time, and
+/// where the hero is after each: `Enter` into level 1's lobby; the level's
+/// `Walk In`, `Fight` and `Win`, inner first; `Climb` into level 2's lobby;
+/// its three; and `Leave`. Then nothing is fireable.
+pub fn levels_story() -> Vec<(&'static str, Whereabouts)> {
+    vec![
+        (
+            "Enter",
+            (vec![0, 1, 0, 0, 0, 0], vec![1, 0], vec![1, 0, 0, 0, 0, 0]),
+        ),
+        (
+            "Walk In",
+            (vec![0, 0, 0, 0, 0, 0], vec![1, 0], vec![0, 1, 0, 0, 0, 0]),
+        ),
+        (
+            "Fight",
+            (vec![0, 0, 0, 0, 0, 0], vec![1, 0], vec![0, 1, 0, 0, 0, 0]),
+        ),
+        (
+            "Win",
+            (vec![0, 0, 1, 0, 0, 0], vec![1, 0], vec![0, 0, 1, 0, 0, 0]),
+        ),
+        (
+            "Climb",
+            (vec![0, 0, 0, 1, 0, 0], vec![0, 1], vec![0, 0, 0, 1, 0, 0]),
+        ),
+        (
+            "Walk In",
+            (vec![0, 0, 0, 0, 0, 0], vec![0, 1], vec![0, 0, 0, 0, 1, 0]),
+        ),
+        (
+            "Fight",
+            (vec![0, 0, 0, 0, 0, 0], vec![0, 1], vec![0, 0, 0, 0, 1, 0]),
+        ),
+        (
+            "Win",
+            (vec![0, 0, 0, 0, 1, 0], vec![0, 1], vec![0, 0, 0, 0, 0, 1]),
+        ),
+        ("Leave", (vec![0, 0, 0, 0, 0, 1], vec![0, 0], vec![0; 6])),
+    ]
+}
+
+/// The epoch of the canvas's net and of each of `views`' nets: a whole
+/// state read again moves one.
+pub fn epochs(app: &App, views: &[InnerViewId]) -> Vec<Option<Epoch>> {
+    let remote = app.world().resource::<RemoteNet>();
+    let mut all = vec![epoch(app)];
+    all.extend(
+        views
+            .iter()
+            .map(|&view| remote.inner_net_view(view).map(|net| net.epoch())),
+    );
+    all
 }
 
 /// Every request sent since the last call, as `(id, method, params)`.

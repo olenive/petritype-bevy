@@ -324,7 +324,8 @@ pub(crate) fn mirror_panes(
         }
         let events = remote.events(id);
         let touched = remote.touched(id);
-        if events.is_empty() && touched.is_empty() {
+        let inside = net.subnet_activity();
+        if events.is_empty() && touched.is_empty() && inside.is_empty() {
             continue;
         }
         let pane = &mut *pane;
@@ -353,6 +354,10 @@ pub(crate) fn mirror_panes(
                 Duration::ZERO
             };
             apply.event(event);
+        }
+        // What the subnets of a remote view's subnet places did.
+        for activity in inside {
+            apply.subnet_activity(activity);
         }
         let highlights = std::mem::take(&mut apply.highlights);
         light_up(&mut commands, &pane.index, &mut places, highlights);

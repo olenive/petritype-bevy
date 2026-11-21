@@ -32,6 +32,20 @@
 //! the Panel button) shows it in a side panel beside the city instead, the
 //! Window button in a window of its own, and the inspector peeks inside.
 //!
+//! A world whose two levels are subnet places, each a net of its own that
+//! the world reaches through its ports, is the conformance net `levels`
+//! under the Python runner (the Rust runner's example binary does not carry
+//! it yet):
+//!
+//! ```text
+//! cargo run --example remote -- --net levels -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.levels
+//! ```
+//!
+//! Each level is drawn as a box with a circle per port, and with the box
+//! selected `Enter`, a double-click, Descend, Panel or Window show the
+//! level's own net, its ports drawn with a second ring; a hero the world
+//! puts into a lobby shows inside at once.
+//!
 //! The view is empty for the moment it takes the process to load the net;
 //! the status line says how far it has got. Then the controls ask the
 //! process to do what the `parcel` example does itself: **Step** and
@@ -101,8 +115,9 @@ With --attach, shows the net a running program hosts at ADDRESS (for example
 127.0.0.1:7878), read-only: the program fires it, the view watches. It takes
 nothing else.
 
-The conformance net under the Python runner:
+The conformance net under the Python runner, and its world of two levels:
   cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
+  cargo run --example remote -- --net levels -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.levels
 
 Under the Rust runner's example binary, built first with
   cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
@@ -115,7 +130,8 @@ Keys: Right steps, Space toggles Repeat Step, R resets, T switches the theme,
 F frames the net, I shows the inspector, Escape clears the selection. A token
 that holds nets (transit's vehicles) is badged with the tokens inside: select
 it and press Enter to show its inner net, Backspace to go back up, over a
-pipe or --server alike.
+pipe or --server alike. A subnet place (levels' levels) is a box: select it
+and press Enter to show its subnet.
 
 A net on a server:
   PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID";

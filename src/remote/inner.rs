@@ -39,11 +39,13 @@
 
 use bevy::prelude::*;
 use petritype::{PlaceId, TokenId};
+use petritype_layout::PlaceKind;
 use serde_json::{Value, json};
 
+use super::mirror;
 use super::wire::{self, Notification};
 use super::{Address, Followed, Mirror, PathStep, Pending, Phase, RemoteNet, Scope, path_text};
-use crate::reader::NetView;
+use crate::reader::{NetView, SubnetActivity};
 
 /// Why a transport that cannot name an inner net
 /// ([`Transport::addresses_inner_nets`](super::Transport::addresses_inner_nets))
@@ -672,6 +674,12 @@ impl RemoteNet {
     /// its version the inner net's, its path the view's address. A change
     /// of the inner net between a firing of the net above and its landing
     /// is that firing touching it.
+    ///
+    /// For the subnet of a subnet place (DESIGN §3.12) it also reaches the
+    /// net around the subnet, whichever view or the loaded net that is: a
+    /// change of a port goes into that net's mirror too, at the version the
+    /// event gives for it, and the box flashes, there and in every net
+    /// further up the path.
     pub(crate) fn on_nested(&mut self, path: Vec<PathStep>, nested_id: &str, event: Notification) {
         self.touch_holder(Scope::Outer, nested_id, &event);
         let views: Vec<InnerViewId> = self.inner.keys().copied().collect();
@@ -679,18 +687,230 @@ impl RemoteNet {
             self.touch_holder(Scope::Inner(id), nested_id, &event);
         }
         self.note_peek(nested_id, &event);
-        let Some(id) = self.view_of(nested_id) else {
+        self.note_ancestors(&path, &event);
+        // Told the net around a subnet after the subnet's own view, which
+        // knows a token a failure put back in a port.
+        let outward = self
+            .subnet_parent(nested_id)
+            .is_some()
+            .then(|| event.clone());
+        if let Some(id) = self.view_of(nested_id) {
+            if let Some(view) = self.inner.get_mut(&id)
+                && !path.is_empty()
+                && view.address.path != path
+            {
+                view.address.path = path;
+                self.revision += 1;
+            }
+            self.note_outer_touch(id, &event);
+            self.on_inner_event(id, event);
+        }
+        if let Some(event) = outward {
+            self.tell_outer(nested_id, &event);
+        }
+    }
+
+    /// The net that holds the subnet place whose subnet is `nested_id`, if
+    /// the connection follows it, and that place: the loaded net, or an
+    /// inner view's net.
+    pub(crate) fn subnet_parent(&self, nested_id: &str) -> Option<(Scope, PlaceId)> {
+        if let Some(place) = self.outer.mirror.subnet_place_of(nested_id) {
+            return Some((Scope::Outer, place));
+        }
+        self.inner.iter().find_map(|(&id, view)| {
+            view.net
+                .mirror
+                .subnet_place_of(nested_id)
+                .map(|place| (Scope::Inner(id), place))
+        })
+    }
+
+    /// An event of the subnet `nested_id`, told by the subnet, reaching the
+    /// net around it (protocol §12.7): a change of one of the subnet's
+    /// ports, named by its own name, is applied to the place that net has
+    /// for the port, at the version the event gives for that net
+    /// (`outer_marking_version`), and the event is the box's activity: a
+    /// flash for a firing, the ports it took from and put into lit. A
+    /// `reloaded` of the subnet, which replaced it wholesale, reads that net
+    /// again.
+    fn tell_outer(&mut self, nested_id: &str, event: &Notification) {
+        let Some((scope, subnet)) = self.subnet_parent(nested_id) else {
             return;
         };
-        if let Some(view) = self.inner.get_mut(&id)
-            && !path.is_empty()
-            && view.address.path != path
-        {
-            view.address.path = path;
-            self.revision += 1;
+        if matches!(event, Notification::Reloaded { .. }) {
+            if self.holds_state(scope) {
+                self.resync(scope);
+            }
+            return;
         }
-        self.note_outer_touch(id, &event);
-        self.on_inner_event(id, event);
+        if event.state_version().is_none() {
+            return;
+        }
+        let Some(net) = self.followed(scope) else {
+            return;
+        };
+        let mirror = &net.mirror;
+        let inside = self
+            .view_of(nested_id)
+            .and_then(|id| self.inner.get(&id))
+            .filter(|view| view.live)
+            .map(|view| &view.net.mirror);
+        let mut changes = Vec::new();
+        let (mut taken, mut put) = (Vec::new(), Vec::new());
+        for (place, id, change) in mirror::changes(event) {
+            // A port of one of the subnet's own subnet places is that one's.
+            if place.port.is_some() {
+                continue;
+            }
+            let Some(window) = mirror.port_id(subnet, &place.place) else {
+                continue;
+            };
+            let change = match change {
+                mirror::Change::PutBack { .. } => mirror::Change::PutBack {
+                    known: inside.and_then(|inside| {
+                        let at = inside.place_id(&place.place).ok()?;
+                        inside.known_token(at, wire_token(id.as_deref()?)?)
+                    }),
+                },
+                other => other,
+            };
+            match change {
+                mirror::Change::Took => taken.push(window),
+                mirror::Change::Put { .. } | mirror::Change::PutBack { .. } => put.push(window),
+                _ => {}
+            }
+            changes.push(mirror::Told {
+                place: window,
+                id,
+                change,
+            });
+        }
+        if let Some(version) = event.outer_version() {
+            self.apply_told(scope, version, event.running(), &changes, false);
+        }
+        if self.holds_state(scope)
+            && let Some(net) = self.followed_mut(scope)
+        {
+            net.mirror.subnet_activity.push(SubnetActivity {
+                place: subnet,
+                fired: event.fires(),
+                taken,
+                put,
+            });
+        }
+    }
+
+    /// An event deeper inside a subnet than the subnet's own: the box of
+    /// every subnet place on its path, in each net the connection follows,
+    /// is its activity, a flash for a firing (DESIGN §3.12). The net just
+    /// around the event's own net is [`tell_outer`](RemoteNet::tell_outer)'s.
+    fn note_ancestors(&mut self, path: &[PathStep], event: &Notification) {
+        if event.state_version().is_none() {
+            return;
+        }
+        let mut nets = vec![(Scope::Outer, Vec::new())];
+        nets.extend(
+            self.inner
+                .iter()
+                .filter(|(_, view)| view.live)
+                .map(|(&id, view)| (Scope::Inner(id), view.address.path.clone())),
+        );
+        for (scope, at) in nets {
+            if path.len() <= at.len() + 1 || !path.starts_with(&at) || !self.holds_state(scope) {
+                continue;
+            }
+            let PathStep::Subnet { place } = &path[at.len()] else {
+                continue;
+            };
+            let Some(net) = self.followed_mut(scope) else {
+                continue;
+            };
+            let Ok(subnet) = net.mirror.place_id(place) else {
+                continue;
+            };
+            if net
+                .mirror
+                .place(subnet)
+                .is_some_and(|record| record.kind == PlaceKind::Subnet)
+            {
+                net.mirror.subnet_activity.push(SubnetActivity {
+                    place: subnet,
+                    fired: event.fires(),
+                    taken: Vec::new(),
+                    put: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// A state notification of the net `scope` that changed ports of its
+    /// subnet places (protocol §12.7): each subnet named in its
+    /// `subnet_marking_versions` whose view is open takes the change of its
+    /// port at the version given for it, as its own `Removed`, `Added` or
+    /// `Mutated`, a touch from above by the firing of `scope`'s net under
+    /// way, as a change made inside a token's net is. At the firing's
+    /// landing, the views below a subnet's whose tokens it took are asked
+    /// after.
+    pub(crate) fn tell_subnets(&mut self, scope: Scope, told: &Notification, lands: bool) {
+        let Some(versions) = told.subnet_versions() else {
+            return;
+        };
+        let Some(net) = self.followed(scope) else {
+            return;
+        };
+        let mirror = &net.mirror;
+        let mut work = Vec::new();
+        for (name, &version) in versions {
+            let Ok(subnet) = mirror.place_id(name) else {
+                continue;
+            };
+            let Some(view) = mirror
+                .place(subnet)
+                .and_then(|record| record.subnet.as_ref())
+                .and_then(|inside| self.view_of(&inside.nested_id))
+            else {
+                continue;
+            };
+            let Some(inside) = self.inner.get(&view).map(|view| &view.net.mirror) else {
+                continue;
+            };
+            let mut changes = Vec::new();
+            let mut places = Vec::new();
+            for (place, id, change) in mirror::changes(told) {
+                let Some(port) = place.port.filter(|_| place.place == *name) else {
+                    continue;
+                };
+                let Ok(at) = inside.place_id(&port) else {
+                    continue;
+                };
+                let change = match change {
+                    mirror::Change::PutBack { .. } => mirror::Change::PutBack {
+                        known: mirror.port_id(subnet, &port).and_then(|window| {
+                            mirror.known_token(window, wire_token(id.as_deref()?)?)
+                        }),
+                    },
+                    other => other,
+                };
+                places.push(port);
+                changes.push(mirror::Told {
+                    place: at,
+                    id,
+                    change,
+                });
+            }
+            work.push((view, version, changes, places));
+        }
+        let running = told.running();
+        for (view, version, changes, places) in work {
+            self.apply_told(Scope::Inner(view), version, running, &changes, true);
+            self.follow_released_holders(Scope::Inner(view));
+            for place in places {
+                self.touch_view(view, Some(&place));
+            }
+            if lands {
+                self.probe_orphans(Some(view));
+            }
+        }
     }
 
     /// An event of an inner view's net, unwrapped: applied as the loaded
@@ -746,8 +966,14 @@ impl RemoteNet {
                         | Notification::Distributed { .. }
                         | Notification::Failed { .. }
                 );
+                let ports = state.subnet_versions().is_some().then(|| state.clone());
                 self.apply_state(scope, state);
                 self.follow_released_holders(scope);
+                // Its subnets' views take the changes of their ports, while
+                // its firing is still the one under way.
+                if let Some(told) = ports {
+                    self.tell_subnets(scope, &told, lands);
+                }
                 if lands {
                     if let Some(view) = self.inner.get_mut(&id) {
                         view.firing = None;
@@ -771,6 +997,13 @@ impl RemoteNet {
             Notification::ParamChanged { .. } => None,
             _ => return,
         };
+        self.touch_view(id, place);
+    }
+
+    /// Notes a touch of an inner view's net from above at the place named
+    /// `place` of that net, or at none: put down to the firing of the net
+    /// above under way, or claimed by the next one (DESIGN §3.5).
+    fn touch_view(&mut self, id: InnerViewId, place: Option<&str>) {
         self.touch_stamp += 1;
         let stamp = self.touch_stamp;
         let firing = match self.inner.get(&id).and_then(|view| view.parent) {
@@ -1039,6 +1272,12 @@ impl RemoteNet {
     }
 }
 
+/// A wire token id as the core's, or `None` for one that is not a decimal
+/// integer.
+fn wire_token(id: &str) -> Option<TokenId> {
+    id.parse::<u64>().ok().map(TokenId::new)
+}
+
 /// Why a token's net numbered `index` cannot be opened: it holds `count`,
 /// `this token holds 1 net, not 2`.
 pub(crate) fn holds_not(count: usize, index: usize) -> String {
@@ -1064,19 +1303,21 @@ pub(crate) fn crumb(outer: &str, path: &[PathStep], name: &str) -> String {
     crumb
 }
 
-/// A peek from an inner net's state: every place with its count, and the
-/// fireable transitions, both in topology order.
+/// A peek from an inner net's state: every place with its count, a subnet
+/// place with the count inside its subnet, and the fireable transitions,
+/// both in topology order.
 fn peek_of(state: &wire::State) -> Peek {
     let places = state
         .topology
         .places
         .iter()
         .map(|place| {
-            let count = state
-                .marking
-                .places
-                .get(&place.name)
-                .map_or(0, |marking| marking.count);
+            let count = state.marking.places.get(&place.name).map_or(0, |marking| {
+                marking
+                    .subnet
+                    .as_ref()
+                    .map_or(marking.count, |subnet| subnet.count)
+            });
             (place.name.clone(), count)
         })
         .collect();
@@ -1186,8 +1427,9 @@ mod tests {
 
     /// Where a remote view of a subnet comes in: the subnet's record beside
     /// its place, kept by the mirror as a token's nets are kept beside the
-    /// token, names the view by its nested id. The protocol's `subnet`
-    /// entry is not read by this version, so the test sets the record.
+    /// token, names the view by its nested id. The test sets the record by
+    /// hand on a place that is no subnet place; `tests/remote_subnets.rs`
+    /// reads it from the protocol's `subnet` entry.
     #[test]
     fn a_places_subnet_record_opens_a_view_by_its_nested_id_and_its_lack_says_so() {
         let (mut remote, handle) = live_on(city(2));

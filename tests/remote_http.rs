@@ -1364,6 +1364,189 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
     assert_eq!(touch.places, [DOOR]);
 }
 
+// ----- subnet places over the stream ---------------------------------------------
+
+/// A hero's label, as the Python runner writes it.
+fn hero_label(name: &str) -> String {
+    format!("{{\"name\":\"{name}\",\"fought\":false}}")
+}
+
+/// A place of the conformance net `levels` (protocol §11) whose tokens are
+/// heroes.
+fn hero_place(name: &str) -> Value {
+    json!({"name": name, "type_name": "Hero", "serializable": true})
+}
+
+/// The world of `levels` as the relay serves it, Ada at the door, with one
+/// level, `Level 1`, a subnet place whose ports are `Lobby` and `Exit Hall`
+/// (protocol §12.7).
+fn levels_world() -> Value {
+    json!({
+        "protocol_version": 2, "runtime": "python", "net": "levels", "generation": 1,
+        "marking_version": 0, "running": false,
+        "topology": {
+            "places": [hero_place("Door"),
+                       {"name": "Level 1", "type_name": "Level", "subnet": true,
+                        "stepping": "inner_first",
+                        "ports": [hero_place("Lobby"), hero_place("Exit Hall")]}],
+            "transitions": [{"name": "Enter"}],
+            "edges": [
+                {"place": "Door", "transition": "Enter", "direction": "in", "kind": "take"},
+                {"place": "Level 1", "port": "Lobby", "transition": "Enter", "direction": "out"},
+            ],
+        },
+        "marking": {"places": {
+            "Door": {"count": 1, "tokens": [{"id": "1", "label": hero_label("Ada")}]},
+            "Level 1": {"subnet": {"nested_id": "1", "path": [{"place": "Level 1"}],
+                                   "template": "Level", "count": 0},
+                        "ports": {"Lobby": {"count": 0, "tokens": []},
+                                  "Exit Hall": {"count": 0, "tokens": []}}},
+        }},
+    })
+}
+
+/// The level's own state, which the relay answers by its nested id.
+fn levels_level() -> Value {
+    let port = |name: &str| {
+        let mut place = hero_place(name);
+        place["port"] = json!(true);
+        place
+    };
+    json!({
+        "protocol_version": 2, "runtime": "python", "net": "Level 1", "generation": 1,
+        "marking_version": 0, "running": false,
+        "path": [{"place": "Level 1"}], "nested_id": "1", "template": "Level",
+        "topology": {"places": [port("Lobby"), hero_place("Arena"), port("Exit Hall")],
+                     "transitions": [{"name": "Walk In"}],
+                     "edges": [{"place": "Lobby", "transition": "Walk In", "direction": "in",
+                                "kind": "take"},
+                               {"place": "Arena", "transition": "Walk In", "direction": "out"}]},
+        "marking": {"places": {"Lobby": {"count": 0, "tokens": []},
+                               "Arena": {"count": 0, "tokens": []},
+                               "Exit Hall": {"count": 0, "tokens": []}}},
+    })
+}
+
+/// A net with a subnet place over the relay (protocol §9, §12.7): the
+/// level's view addressed by its nested id, a change of its port told by
+/// the world and one told by the level, each applied to both views at the
+/// version the event gives for each net, nothing read again; and a page of
+/// a port and an injection into one, named by the pair on the server's
+/// routes.
+#[test]
+fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_pair() {
+    const LEVEL_1: PlaceId = PlaceId::new(1);
+    const LOBBY_1: PlaceId = PlaceId::new(2);
+    const LOBBY: PlaceId = PlaceId::new(0);
+    let mut rig = Rig::live(levels_world());
+    rig.cp.on_where(
+        "GET",
+        &net_path("/execution/state"),
+        &[("nested_id", "1")],
+        Answer::ok(levels_level()),
+    );
+    let view = remote_mut(&mut rig.app)
+        .open_subnet(None, LEVEL_1)
+        .expect("a view of the level");
+    rig.wait("the level's state", |app| {
+        remote(app).inner_status(view) == Some(InnerStatus::Live)
+    });
+    let level_reads = |rig: &Rig| {
+        rig.cp
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.is("GET", &net_path("/execution/state"))
+                    && r.param("nested_id").as_deref() == Some("1")
+            })
+            .count()
+    };
+    assert_eq!(level_reads(&rig), 1);
+    let lobby_inside = |app: &App| {
+        remote(app)
+            .inner_net_view(view)
+            .map(|net| (net.tokens(LOBBY), net.version()))
+    };
+
+    // `Enter`, told by the world: both views at the values given.
+    rig.event(
+        "launched",
+        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+               "marking_version": 1, "running": false}),
+    );
+    rig.event(
+        "distributed",
+        json!({"transition": "Enter",
+               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", hero_label("Ada")]],
+               "duration_ms": 0.4, "subnet_marking_versions": {"Level 1": 1},
+               "marking_version": 2, "running": false}),
+    );
+    rig.wait("the hero in the lobby", |app| {
+        lobby_inside(app) == Some((vec![token(1)], 1))
+    });
+    assert_eq!(tokens_of(&mut rig.app, LOBBY_1), [token(1)]);
+    assert_eq!(version(&mut rig.app), 2);
+    assert_eq!(assert_ports_agree(&mut rig.app), 1);
+
+    // `Walk In`, told by the level, the world's version beside its own and
+    // on the wrapper.
+    rig.seq += 1;
+    rig.version = 3;
+    let event = nested_event(
+        rig.seq,
+        NET,
+        (json!([{"place": "Level 1"}]), "1"),
+        (
+            "launched",
+            json!({"transition": "Walk In", "consumed": [["Lobby", "1"]],
+                   "outer_marking_version": 3, "marking_version": 2, "running": false}),
+        ),
+        3,
+    );
+    rig.stream.send(rig.seq, &event);
+    rig.wait("the hero walking in", |app| {
+        lobby_inside(app) == Some((vec![], 2))
+    });
+    assert!(tokens_of(&mut rig.app, LOBBY_1).is_empty());
+    assert_eq!(version(&mut rig.app), 3);
+    assert_eq!(assert_ports_agree(&mut rig.app), 1);
+    assert_eq!(level_reads(&rig), 1, "nothing read again");
+    assert!(gaps_logged(&rig.app).is_empty());
+    assert_eq!(phase(&rig.app), Phase::Live);
+
+    // A port's page and an injection into one go to the server's routes
+    // with the port beside its subnet place.
+    remote_mut(&mut rig.app)
+        .request(
+            "get_place_tokens",
+            json!({"place": "Level 1", "port": "Exit Hall", "offset": 0, "limit": 10}),
+        )
+        .expect("sent");
+    remote_mut(&mut rig.app)
+        .request(
+            "inject",
+            json!({"place": "Level 1", "port": "Lobby", "token": {"name": "Bram", "fought": false}}),
+        )
+        .expect("sent");
+    let page = rig.cp.wait_request("the port's page", |r| {
+        r.path() == net_path("/places/Level%201/tokens")
+    });
+    assert_eq!(
+        page.target,
+        net_path(&format!(
+            "/places/Level%201/tokens?port=Exit%20Hall&offset=0&limit=10&client={}",
+            rig.client
+        ))
+    );
+    let inject = rig
+        .cp
+        .wait_request("the injection", |r| r.is("POST", &net_path("/inject")));
+    assert_eq!(
+        inject.json(),
+        json!({"place": "Level 1", "port": "Lobby", "token": {"name": "Bram", "fought": false}})
+    );
+}
+
 /// What the fake keeps of the relay's filters for the cabin's client, by
 /// inner-net address (`None` the city): set and cleared by the filter
 /// route's body, as the relay keeps one per address, and read through by

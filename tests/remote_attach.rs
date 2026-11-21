@@ -228,6 +228,114 @@ fn the_view_descends_into_a_net_a_token_holds_and_follows_it() {
     assert_eq!(count_in(&mut app, done), 2);
 }
 
+/// A level: `Lobby -Walk In-> Arena -Win-> Exit Hall`, the lobby and the
+/// exit hall its ports.
+fn level() -> Net {
+    let mut b = NetBuilder::new();
+    let lobby = b.place::<u32>("Lobby");
+    let arena = b.place::<u32>("Arena");
+    let exit = b.place::<u32>("Exit Hall");
+    b.port(lobby);
+    b.port(exit);
+    b.transition("Walk In", (TakeEdge(lobby),), (arena,), |n: u32| (n,));
+    b.transition("Win", (TakeEdge(arena),), (exit,), |n: u32| (n,));
+    b.build().expect("a level builds")
+}
+
+/// A world whose `Level 1` is a subnet place (DESIGN §3.12): two heroes at
+/// the `Door` enter its lobby, and leave its exit hall for `Outside`.
+fn levels() -> Net {
+    let mut b = NetBuilder::new();
+    let door = b.place::<u32>("Door");
+    let level_1 = b.subnet_place("Level 1", level());
+    let outside = b.place::<u32>("Outside");
+    let lobby = b.port_of::<u32>(level_1, "Lobby");
+    let exit = b.port_of::<u32>(level_1, "Exit Hall");
+    b.seed(door, [1, 2]);
+    b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
+    b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
+    b.build().expect("the world builds")
+}
+
+/// A program whose net has a subnet place, fired from its own code by deep
+/// steps: the attached view draws the level as a box whose ports the
+/// world's arrows end at, follows the heroes through it with a view of the
+/// level open, and the two views of each port agree after every firing,
+/// nothing read whole again.
+#[test]
+fn the_view_follows_a_hosted_net_through_its_subnet_place() {
+    use petritype_bevy::PlaceKind;
+    let mut server = HostServer::bind("127.0.0.1:0", "levels", levels()).expect("a free port");
+    let mut app = attached(&server);
+    wait_for(&mut app, &mut server, "the view to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    let level = place_named(&mut app, "Level 1");
+    let kinds: Vec<PlaceKind> = app
+        .world_mut()
+        .run_system_once(|net: NetReader| {
+            net.view()
+                .places()
+                .into_iter()
+                .map(|place| place.kind)
+                .collect::<Vec<_>>()
+        })
+        .expect("the reader runs");
+    assert_eq!(
+        kinds,
+        [
+            PlaceKind::Ordinary,
+            PlaceKind::Subnet,
+            PlaceKind::Port(level),
+            PlaceKind::Port(level),
+            PlaceKind::Ordinary,
+        ]
+    );
+    let view = app
+        .world_mut()
+        .resource_mut::<RemoteNet>()
+        .open_subnet(None, level)
+        .expect("a host addresses a subnet by its nested id");
+    wait_for(&mut app, &mut server, "the level's view", move |app| {
+        remote(app).inner_status(view) == Some(petritype_bevy::InnerStatus::Live)
+    });
+    let before = epochs(&app, &[view]);
+    let (lobby, exit, outside) = (PlaceId::new(2), PlaceId::new(3), PlaceId::new(4));
+    // Enter, Walk In, Win and Leave for each hero: eight firings, each of
+    // which changes the world or one of the level's ports, and so moves the
+    // world's version, the level's own told with the world's beside its own.
+    for fired in 1..=8 {
+        let was = remote(&app).marking_version();
+        let step = server.change(|net| net.step_deep());
+        assert!(step.expect("no body fails").is_some(), "firing {fired}");
+        wait_for(&mut app, &mut server, "the firing", move |app| {
+            remote(app).marking_version() > was
+        });
+        assert_eq!(assert_ports_agree(&mut app), 1, "after firing {fired}");
+        assert_eq!(epochs(&app, &[view]), before, "nothing read whole again");
+    }
+    assert!(
+        server
+            .change(|net| net.step_deep())
+            .expect("no body fails")
+            .is_none(),
+        "at rest"
+    );
+    wait_for(&mut app, &mut server, "both heroes outside", move |app| {
+        count_in(app, outside) == 2
+    });
+    assert_eq!(
+        (count_in(&mut app, lobby), count_in(&mut app, exit)),
+        (0, 0)
+    );
+    assert_eq!(assert_ports_agree(&mut app), 1);
+    let inside = app
+        .world_mut()
+        .run_system_once(move |net: NetReader| net.view().subnet(level).map(|net| net.count))
+        .expect("the reader runs");
+    assert_eq!(inside, Some(0));
+}
+
 #[test]
 fn the_program_going_away_closes_the_view() {
     let mut server = program();

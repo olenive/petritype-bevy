@@ -448,9 +448,19 @@ reaches only through the subnet's port places (`NetBuilder::subnet_place`,
   reading `1/3` under a filter, and a cluster filter shows a box with all
   its ports.
 
-Subnet places are drawn for a net in process. The runners this viewer is
-built against answer `unsupported` to the `load` of a net with a subnet
-place, so a remote one is not shown yet.
+A remote net's subnet places are drawn and opened the same way, over every
+transport. The conformance net `levels` under the Python runner:
+
+```text
+cargo run --example remote -- --net levels -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.levels
+```
+
+Its view of a subnet is the subnet's own, read once by the subnet's nested
+id and kept from the subnet's events. The net around a subnet and the
+subnet each tell a change of a port once, and each notification of such a
+change gives the new version of both nets, so the viewer applies it to
+both views and neither of them reads its state again (protocol §12.7). The
+Rust runner's example binary does not carry `levels` yet.
 
 ## A net in another process
 

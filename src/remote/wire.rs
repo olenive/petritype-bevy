@@ -10,6 +10,10 @@
 //! connection; an unknown notification is skipped quietly, as protocol §2
 //! asks.
 //!
+//! A net with subnet places (protocol §12.7) names a port of one of them by
+//! a pair, the subnet place and the port's own name: [`PlaceName`] where an
+//! entry names a place by position, `port` beside `place` everywhere else.
+//!
 //! Not every field read here is shown yet: the whole shape is kept so that
 //! the next slices, and a reader of this file, see the protocol as it is.
 
@@ -355,10 +359,11 @@ fn place_style<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Plac
     }
 }
 
-/// A place in [`Topology`].
+/// A place in [`Topology`], or a port in a subnet place's `ports`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct Place {
-    /// Unique within the net.
+    /// Unique within the net; a port's, unique among its subnet place's
+    /// ports.
     pub(crate) name: String,
     /// The runtime's spelling of its token type.
     #[serde(default)]
@@ -382,6 +387,18 @@ pub(crate) struct Place {
     /// nothing.
     #[serde(default, deserialize_with = "place_style")]
     pub(crate) style: Option<PlaceStyle>,
+    /// Whether it is a subnet place, which holds a net of its own and no
+    /// tokens (§12.7); its `type_name` is then its template's.
+    #[serde(default)]
+    pub(crate) subnet: bool,
+    /// A subnet place's port places, in its subnet's declaration order,
+    /// each with the fields that place has in the subnet's own topology.
+    #[serde(default)]
+    pub(crate) ports: Vec<Place>,
+    /// Whether the net around this one reaches the place as a port, in a
+    /// subnet's own topology (§12.7).
+    #[serde(default)]
+    pub(crate) port: bool,
 }
 
 /// A transition in [`Topology`].
@@ -397,8 +414,11 @@ pub(crate) struct Transition {
 /// An edge in [`Topology`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Edge {
-    /// The place end.
+    /// The place end: the place, or for a port its subnet place.
     pub(crate) place: String,
+    /// The port of the subnet place `place` the edge ends at (§12.7).
+    #[serde(default)]
+    pub(crate) port: Option<String>,
     /// The transition end.
     pub(crate) transition: String,
     /// `"in"` or `"out"`.
@@ -416,16 +436,18 @@ pub(crate) struct Edge {
 }
 
 /// A filter as the protocol writes it (§13.2): clauses by key, and the
-/// places by name. A clause with neither `values` nor `param` is kept and
-/// read as accepting nothing; a value that is not a key value is dropped.
+/// places by name, a port by its pair. A clause with neither `values` nor
+/// `param` is kept and read as accepting nothing; a value that is not a key
+/// value is dropped, and so is a place entry that is neither a name nor a
+/// pair.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub(crate) struct Filter {
     /// Every one must pass.
     #[serde(default)]
     pub(crate) clauses: Vec<Clause>,
-    /// The places to look in, by name.
-    #[serde(default)]
-    pub(crate) places: Option<Vec<String>>,
+    /// The places to look in.
+    #[serde(default, deserialize_with = "place_names")]
+    pub(crate) places: Option<Vec<PlaceName>>,
     /// The start of the name of every place to look in.
     #[serde(default)]
     pub(crate) prefix: Option<String>,
@@ -483,6 +505,101 @@ fn keys<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<BTreeMap<String, KeyValue>>, D::Error> {
     Ok(keys_from(Option::<Value>::deserialize(deserializer)?))
+}
+
+/// How an entry names a place (protocol §7.1, §12.7): a place of the net's
+/// own by its name, or a port of one of its subnet places by the pair of
+/// that subnet place and the port's own name, never by a combined name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PlaceName {
+    /// The place's name, or for a port its subnet place's.
+    pub(crate) place: String,
+    /// For a port, its own name, unique among its subnet place's ports.
+    pub(crate) port: Option<String>,
+}
+
+impl PlaceName {
+    /// A place of the net's own.
+    pub(crate) fn own(place: impl Into<String>) -> Self {
+        Self {
+            place: place.into(),
+            port: None,
+        }
+    }
+
+    /// The port `port` of the subnet place `place`.
+    pub(crate) fn port(place: impl Into<String>, port: impl Into<String>) -> Self {
+        Self {
+            place: place.into(),
+            port: Some(port.into()),
+        }
+    }
+
+    /// The name a notification gives as `place` and `port?`.
+    pub(crate) fn of(place: &str, port: Option<&str>) -> Self {
+        Self {
+            place: place.to_string(),
+            port: port.map(str::to_string),
+        }
+    }
+
+    /// Reads a place as an entry names it: a string, or the object
+    /// `{"place", "port"}` (other keys ignored, §2).
+    fn read(value: &Value) -> Result<Self, String> {
+        match value {
+            Value::String(place) => Ok(Self::own(place.clone())),
+            Value::Object(object) => match (object.get("place"), object.get("port")) {
+                (Some(Value::String(place)), Some(Value::String(port))) => {
+                    Ok(Self::port(place.clone(), port.clone()))
+                }
+                _ => Err(format!(
+                    "a place named by an object needs a string `place` and a string `port`: {value}"
+                )),
+            },
+            other => Err(format!(
+                "an entry's place is neither a name nor a port: {other}"
+            )),
+        }
+    }
+
+    /// As the wire writes it in a positional entry or a filter: the name,
+    /// or the pair as an object.
+    pub(crate) fn json(&self) -> Value {
+        match &self.port {
+            None => Value::String(self.place.clone()),
+            Some(port) => serde_json::json!({ "place": self.place, "port": port }),
+        }
+    }
+}
+
+impl fmt::Display for PlaceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.port {
+            None => write!(f, "{:?}", self.place),
+            Some(port) => write!(f, "port {port:?} of {:?}", self.place),
+        }
+    }
+}
+
+/// Reads a filter's `places` leniently: each a name or a pair, any other
+/// entry dropped with a warning.
+fn place_names<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<PlaceName>>, D::Error> {
+    Ok(
+        Option::<Vec<Value>>::deserialize(deserializer)?.map(|values| {
+            values
+                .iter()
+                .filter_map(|value| match PlaceName::read(value) {
+                    Ok(name) => Some(name),
+                    Err(error) => {
+                        warn!("ignored a place a filter names ({error})");
+                        None
+                    }
+                })
+                .collect()
+        }),
+    )
 }
 
 /// A `path` value as a list of steps (protocol §12.1), or `None`, with a
@@ -553,7 +670,8 @@ pub(crate) struct Marking {
     pub(crate) places: BTreeMap<String, PlaceMarking>,
 }
 
-/// One place's tokens: the true count and the oldest ones.
+/// One place's tokens: the true count and the oldest ones. A subnet place's
+/// entry is instead its subnet and its ports' tokens (§12.7).
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub(crate) struct PlaceMarking {
     /// How many tokens the place holds.
@@ -566,6 +684,15 @@ pub(crate) struct PlaceMarking {
     /// set (§13.4); the tokens are then only those.
     #[serde(default)]
     pub(crate) matching: Option<usize>,
+    /// For a subnet place, its subnet as a token's net is listed, without
+    /// `name`: its nested id, path, template and the count of tokens
+    /// inside, its ports included.
+    #[serde(default)]
+    pub(crate) subnet: Option<NetRef>,
+    /// For a subnet place, each port's count and tokens by the port's name,
+    /// as a place's are given.
+    #[serde(default)]
+    pub(crate) ports: BTreeMap<String, PlaceMarking>,
 }
 
 /// A token on the wire.
@@ -636,9 +763,12 @@ pub(crate) struct Progress {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct PlaceTokens {
-    /// The place asked for.
+    /// The place asked for, or for a port its subnet place.
     #[serde(default)]
     pub(crate) place: String,
+    /// The port asked for, of the subnet place `place` (§12.7).
+    #[serde(default)]
+    pub(crate) port: Option<String>,
     /// The version the page reflects.
     #[serde(default)]
     pub(crate) marking_version: u64,
@@ -764,8 +894,11 @@ pub(crate) struct QueryResult {
 /// One token a `query` found.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct QueryMatch {
-    /// The place it is in.
+    /// The place it is in, or for a port its subnet place.
     pub(crate) place: String,
+    /// The port it is in, of the subnet place `place` (§12.7).
+    #[serde(default)]
+    pub(crate) port: Option<String>,
     /// The token entry, keys included.
     pub(crate) token: Token,
     /// Its JSON value, where its place is serializable.
@@ -790,11 +923,12 @@ pub(crate) struct DistinctResult {
 
 // ----- notifications ---------------------------------------------------------
 
-/// `[place, id]` of a consumed or removed token.
+/// `[place, id]` of a consumed or removed token, the place a name or, for
+/// a port, the object `{"place", "port"}` (protocol §12.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Consumed {
     /// The place it was in.
-    pub(crate) place: String,
+    pub(crate) place: PlaceName,
     /// Its id.
     pub(crate) id: String,
 }
@@ -802,22 +936,26 @@ pub(crate) struct Consumed {
 impl<'de> Deserialize<'de> for Consumed {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let items = Vec::<Value>::deserialize(deserializer)?;
-        let [place, id] = strings(&items, 2).map_err(de::Error::custom)?[..] else {
-            return Err(de::Error::custom("a consumed entry needs two strings"));
+        let (place, rest) = entry(&items, 2).map_err(de::Error::custom)?;
+        let [id] = rest[..] else {
+            return Err(de::Error::custom(
+                "a consumed entry needs a place and an id",
+            ));
         };
         Ok(Consumed {
-            place: place.to_string(),
+            place,
             id: id.to_string(),
         })
     }
 }
 
 /// `[place, id, label, color?, keys?]` of a produced token: the colour
-/// `null` when the keys follow it without one (protocol §7.1).
+/// `null` when the keys follow it without one (protocol §7.1), the place a
+/// name or, for a port, the object `{"place", "port"}` (§12.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Produced {
     /// The place it went to.
-    pub(crate) place: String,
+    pub(crate) place: PlaceName,
     /// Its id.
     pub(crate) id: String,
     /// Its label.
@@ -831,11 +969,14 @@ pub(crate) struct Produced {
 impl<'de> Deserialize<'de> for Produced {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let items = Vec::<Value>::deserialize(deserializer)?;
-        let [place, id, label] = strings(&items, 3).map_err(de::Error::custom)?[..] else {
-            return Err(de::Error::custom("a produced entry needs three strings"));
+        let (place, rest) = entry(&items, 3).map_err(de::Error::custom)?;
+        let [id, label] = rest[..] else {
+            return Err(de::Error::custom(
+                "a produced entry needs a place, an id and a label",
+            ));
         };
         Ok(Produced {
-            place: place.to_string(),
+            place,
             id: id.to_string(),
             label: label.to_string(),
             color: items.get(3).and_then(Value::as_str).map(str::to_string),
@@ -844,22 +985,24 @@ impl<'de> Deserialize<'de> for Produced {
     }
 }
 
-/// The first `n` elements of an entry, which must be strings; anything
-/// after them is ignored.
-fn strings(items: &[Value], n: usize) -> Result<Vec<&str>, String> {
+/// The first `n` elements of a positional entry: its place, a name or a
+/// port's pair, and then strings; anything after them is ignored.
+fn entry(items: &[Value], n: usize) -> Result<(PlaceName, Vec<&str>), String> {
     if items.len() < n {
         return Err(format!(
             "an entry needs at least {n} elements, this one has {}",
             items.len()
         ));
     }
-    items[..n]
+    let place = PlaceName::read(&items[0])?;
+    let rest = items[1..n]
         .iter()
         .map(|item| {
             item.as_str()
                 .ok_or_else(|| format!("an entry's element is not a string: {item}"))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((place, rest))
 }
 
 /// A notification (protocol §7), each carrying the version after it and
@@ -881,6 +1024,14 @@ pub(crate) enum Notification {
         /// How long the body ran.
         #[serde(default)]
         duration_ms: Option<f64>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -895,6 +1046,14 @@ pub(crate) enum Notification {
         /// The tokens it took.
         #[serde(default)]
         consumed: Vec<Consumed>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -912,6 +1071,14 @@ pub(crate) enum Notification {
         /// How long the body was airborne.
         #[serde(default)]
         duration_ms: Option<f64>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -932,6 +1099,14 @@ pub(crate) enum Notification {
         /// The tokens the firing took.
         #[serde(default)]
         consumed: Vec<Consumed>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -943,6 +1118,9 @@ pub(crate) enum Notification {
     Added {
         /// Where.
         place: String,
+        /// The port of the subnet place `place` it happened in (§12.7).
+        #[serde(default)]
+        port: Option<String>,
         /// Its id.
         id: String,
         /// Its label.
@@ -954,6 +1132,14 @@ pub(crate) enum Notification {
         /// Its keys, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -965,8 +1151,19 @@ pub(crate) enum Notification {
     Removed {
         /// Where from.
         place: String,
+        /// The port of the subnet place `place` it happened in (§12.7).
+        #[serde(default)]
+        port: Option<String>,
         /// Its id.
         id: String,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -978,6 +1175,9 @@ pub(crate) enum Notification {
     Mutated {
         /// Where.
         place: String,
+        /// The port of the subnet place `place` it happened in (§12.7).
+        #[serde(default)]
+        port: Option<String>,
         /// Its id.
         id: String,
         /// Its new label.
@@ -990,6 +1190,14 @@ pub(crate) enum Notification {
         /// Its keys after the change, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -1006,6 +1214,17 @@ pub(crate) enum Notification {
         kind: String,
         /// The place it happened in.
         place: String,
+        /// The port of the subnet place `place` it happened in (§12.7).
+        #[serde(default)]
+        port: Option<String>,
+        /// The new version of each subnet whose port places it changed,
+        /// by subnet place (protocol §12.7); empty when it changed none.
+        #[serde(default)]
+        subnet_marking_versions: BTreeMap<String, u64>,
+        /// The new version of the net around this one, a subnet, when it
+        /// changed one of this net's port places (§12.7).
+        #[serde(default)]
+        outer_marking_version: Option<u64>,
         /// The version after it.
         #[serde(default)]
         marking_version: u64,
@@ -1247,6 +1466,99 @@ impl Notification {
         }
     }
 
+    /// The new version of each subnet whose port places this changed, by
+    /// subnet place (protocol §12.7): what the views of those subnets move
+    /// to. `None` for a notification that changed none.
+    pub(crate) fn subnet_versions(&self) -> Option<&BTreeMap<String, u64>> {
+        match self {
+            Notification::Fired {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Launched {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Distributed {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Failed {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Added {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Removed {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Mutated {
+                subnet_marking_versions,
+                ..
+            }
+            | Notification::Hidden {
+                subnet_marking_versions,
+                ..
+            } => Some(subnet_marking_versions).filter(|versions| !versions.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// The new version of the net around this one, a subnet, when this
+    /// changed one of this net's port places (protocol §12.7): what the
+    /// mirror of that net moves to.
+    pub(crate) fn outer_version(&self) -> Option<u64> {
+        match self {
+            Notification::Fired {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Launched {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Distributed {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Failed {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Added {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Removed {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Mutated {
+                outer_marking_version,
+                ..
+            }
+            | Notification::Hidden {
+                outer_marking_version,
+                ..
+            } => *outer_marking_version,
+            _ => None,
+        }
+    }
+
+    /// Whether this is a transition firing: what flashes the box of the
+    /// subnet place whose subnet it fired in, at whatever depth.
+    pub(crate) fn fires(&self) -> bool {
+        matches!(
+            self,
+            Notification::Fired { .. }
+                | Notification::Launched { .. }
+                | Notification::Failed { .. }
+        )
+    }
+
     /// Whether the net process said it is running, or `None` for a
     /// relay's `stream_gap` or `projection`, which do not say.
     pub(crate) fn running(&self) -> Option<bool> {
@@ -1317,7 +1629,7 @@ mod tests {
         assert_eq!(
             consumed,
             [Consumed {
-                place: "Receiving".into(),
+                place: PlaceName::own("Receiving"),
                 id: "1".into()
             }]
         );
@@ -1651,6 +1963,9 @@ mod tests {
             Notification::Hidden {
                 kind: "added".into(),
                 place: "Forest".into(),
+                port: None,
+                subnet_marking_versions: BTreeMap::new(),
+                outer_marking_version: None,
                 marking_version: 7,
                 running: true,
             }
@@ -1680,7 +1995,10 @@ mod tests {
             ),
             (None, None)
         );
-        assert_eq!(filter.places.as_deref(), Some(&["Forest".to_string()][..]));
+        assert_eq!(
+            filter.places.as_deref(),
+            Some(&[PlaceName::own("Forest")][..])
+        );
         assert_eq!(filter.prefix.as_deref(), Some("Fo"));
 
         let place: Place =
@@ -1689,6 +2007,110 @@ mod tests {
         assert_eq!(place.key_names, ["species", "class"]);
         let bare: Place = serde_json::from_value(json!({"name": "Sky"})).unwrap();
         assert!(bare.key_names.is_empty());
+    }
+
+    /// Protocol §12.7: a port is named by its pair, the object `{place,
+    /// port}` where an entry names a place by position, `port` beside
+    /// `place` everywhere else; and the two version fields.
+    #[test]
+    fn a_port_is_read_by_its_pair_wherever_a_place_is_named() {
+        let n = notification(
+            r#"{"method":"fired","params":{"transition":"Climb",
+                "consumed":[[{"place":"Level 1","port":"Exit Hall","extra":1},"4"]],
+                "produced":[[{"place":"Level 2","port":"Lobby"},"1","Ada"],["Outside","2","Bram"]],
+                "subnet_marking_versions":{"Level 1":8,"Level 2":1},
+                "marking_version":6,"running":false}}"#,
+        );
+        let Notification::Fired {
+            consumed, produced, ..
+        } = &n
+        else {
+            panic!("not fired: {n:?}");
+        };
+        assert_eq!(consumed[0].place, PlaceName::port("Level 1", "Exit Hall"));
+        assert_eq!(produced[0].place, PlaceName::port("Level 2", "Lobby"));
+        assert_eq!(produced[1].place, PlaceName::own("Outside"));
+        let versions = n.subnet_versions().expect("both levels moved");
+        assert_eq!((versions["Level 1"], versions["Level 2"]), (8, 1));
+        assert_eq!((n.outer_version(), n.state_version()), (None, Some(6)));
+
+        let n = notification(
+            r#"{"method":"nested","params":{"path":[{"place":"Level 1"}],"nested_id":"5",
+                "event":{"method":"launched","params":{"transition":"Walk In",
+                         "consumed":[["Lobby","4"]],"outer_marking_version":45,
+                         "marking_version":9,"running":false}},
+                "marking_version":45,"running":false}}"#,
+        );
+        let Notification::Nested { event, .. } = &n else {
+            panic!("not nested: {n:?}");
+        };
+        assert_eq!(
+            (event.outer_version(), event.subnet_versions()),
+            (Some(45), None)
+        );
+        assert!(event.fires());
+
+        let n = notification(
+            r#"{"method":"added","params":{"place":"Level 1","port":"Lobby","id":"5",
+                "label":"Bram","subnet_marking_versions":{"Level 1":9},"marking_version":8}}"#,
+        );
+        assert!(
+            matches!(&n, Notification::Added { place, port: Some(port), .. }
+                if place == "Level 1" && port == "Lobby")
+        );
+        // A first element that is neither a name nor a pair does not read.
+        for bad in [r#"{"place":"Level 1"}"#, r#"{"port":"Lobby"}"#, "7"] {
+            let line = format!(
+                r#"{{"method":"launched","params":{{"transition":"T","consumed":[[{bad},"1"]],"marking_version":1}}}}"#
+            );
+            assert_eq!(parse_line(&line), None, "{bad}");
+        }
+
+        // The topology, the edges, the marking and a filter's places.
+        let state: State = decode(
+            "get_state",
+            json!({
+                "topology": {
+                    "places": [{"name": "Level 1", "type_name": "Level", "subnet": true,
+                                "stepping": "inner_first",
+                                "ports": [{"name": "Lobby", "type_name": "Hero",
+                                           "serializable": true}]}],
+                    "edges": [{"place": "Level 1", "port": "Lobby", "transition": "Enter",
+                               "direction": "out"}],
+                },
+                "marking": {"places": {"Level 1": {
+                    "subnet": {"nested_id": "5", "path": [{"place": "Level 1"}],
+                               "template": "Level", "count": 2},
+                    "ports": {"Lobby": {"count": 1, "tokens": [{"id": "3", "label": "Bram"}]}},
+                }}},
+            }),
+        )
+        .expect("the state reads");
+        let level = &state.topology.places[0];
+        assert!(level.subnet && !level.port && !level.serializable);
+        assert_eq!(level.ports[0].name, "Lobby");
+        assert_eq!(state.topology.edges[0].port.as_deref(), Some("Lobby"));
+        let entry = &state.marking.places["Level 1"];
+        let subnet = entry.subnet.as_ref().expect("a subnet");
+        assert_eq!((subnet.nested_id.as_str(), subnet.count), ("5", 2));
+        assert_eq!(subnet.path, [PathStep::subnet("Level 1")]);
+        assert_eq!(entry.ports["Lobby"].tokens[0].id, "3");
+        let filter: Filter = serde_json::from_value(
+            json!({"places": ["Door", {"place": "Level 1", "port": "Lobby"}, 3, {"place": "x"}]}),
+        )
+        .expect("a filter reads");
+        assert_eq!(
+            filter.places,
+            Some(vec![
+                PlaceName::own("Door"),
+                PlaceName::port("Level 1", "Lobby")
+            ]),
+            "an entry of another shape dropped"
+        );
+        assert_eq!(
+            PlaceName::port("Level 1", "Lobby").json(),
+            json!({"place": "Level 1", "port": "Lobby"})
+        );
     }
 
     #[test]

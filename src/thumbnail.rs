@@ -835,6 +835,12 @@ impl NetActivity {
                 self.activity.mutated(subnet, 1);
             }
         }
+        // A remote net's subnets tell what they did in their own `nested`
+        // notifications, which its mirror keeps for the frame: one light
+        // each, as a lifted event of a net in process gives.
+        for inside in view.subnet_activity() {
+            self.activity.mutated(inside.place, 1);
+        }
         if view.version() != self.version {
             self.read_state(view, at);
         }
