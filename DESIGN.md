@@ -27,7 +27,9 @@ controls a net declares, in a legend, and the styles of its tokens and
 places (§3.11). Slice 15 (§9), on 2026-11-21: protocol version 2, an inner
 net's path a list of steps, and each place's stepping rule, shown in the
 inspector and followed by the local run modes through the core's deep step
-(§3.2, §3.5, §5).** This document covers one change:
+(§3.2, §3.5, §5). Slice 16 (§9), the same day: subnet places, drawn closed
+and opened, for a net in process, the model shaped for the remote side to
+fill (§3.12).** This document covers one change:
 letting the visualiser show a net it does not own. The first cut of the
 crate is described in `../petritype-rs/DESIGN.md` §15, the interop
 decisions in §19 of the same file, and the protocol itself in
@@ -1273,6 +1275,128 @@ beside the net: the viewer never executes a control.
   the notice, before the counts. A `pressed` says nothing: the net's events
   show what it did.
 
+### 3.12 Subnet places
+
+As built 2026-11-21 (slice 16), the viewer's first half of step 9 of
+`../petritype-rs/dev-docs/subnet-place-spec.md` (§6.2 to §6.5), for a net
+in process. A subnet place holds a separate net, its subnet, which the net
+around it reaches only through the subnet's port places (protocol §12.7).
+
+- **The model.** `PlaceSummary` says each place's `kind`, the layout's
+  `PlaceKind`: `Ordinary`, `Subnet`, or `Port(subnet place)` for the place
+  a net has for a port of one of its subnet places, and `port` for a place
+  its own net's definition marks a port, the port seen from inside. The
+  core lists a subnet place with a count of zero and its ports right after
+  it, each under the port's own name, which is unique only among its
+  subnet place's ports. `NetView::subnet` describes the subnet as an
+  `InnerNet` (the subnet place's name, its nested id, its template, the
+  count of tokens inside, ports included, the subnets inside it left to
+  their own counts); `ports` lists a subnet place's ports, and `window_of`
+  finds the place this net has for a port the subnet names in its own ids.
+  The mirror (§3.3) keeps the same per place (`RemotePlace::kind`, `port`,
+  `subnet`, a `NetRef` as a token's nets are kept, and `port_in`, the port
+  in the subnet's ids when the source gives them), names a port by its
+  pair (`Mirror::port_id`; its name alone finds nothing, so two subnet
+  places built from one template never collide), and keeps a port's
+  tokens apart from the net's own, by their subnet place and their id:
+  the subnets mint their own ids, which may equal the net's, and every read
+  and write of a token goes through the place it is in. `tokens_in`, the
+  count a badge shows, leaves out the places a net has for the ports of
+  its subnet places, whose tokens are counted in their subnets.
+- **The layout** is given each place with its kind (`LayoutPlace`), on the
+  canvas, in a pane, in the thumbnail's whole-net layout and in a cluster
+  filter's part: a subnet place is one node, a box. Every place uses its
+  own radius, `Layout::radius_of_place` (a port's circle's is a ghost's,
+  smaller than a place's), for the arrows (`route::Shape::place`), the hit
+  test, the outlines and every ring around a place (`render::place_outline`:
+  the selection, a lit legend row, an outer touch, a subnet's flash).
+- **Closed.** The subnet place's entity sits at its box's centre and is
+  drawn as the box (`render::rounded_box_mesh`, a fan of its rounded
+  outline, with the place's fill), its outline a rounded rectangle, its
+  name as the title and `3 tokens` under it, the count inside, where the
+  layout left room (`SubnetBox::title`, `count`). Each port's entity sits
+  at its circle's centre, in front of the box, a circle of the port's
+  radius with its count beside it as a bare number (`1/3` under a token
+  filter), toward the middle of the box; a port has no name drawn, the box
+  having no room for one, and the tooltip names it and its subnet place.
+  The outer net's arrows end at the port circles. A port's tokens are the
+  subnet's, under the subnet's ids, so the canvas draws no disc for them
+  and keeps none in `ViewIndex::tokens`, whose keys stay the tokens of the
+  net's own shown places (`ViewIndex::windows` lists the ports); a token
+  put into a port travels the arrow into its circle and is despawned
+  there (`Entering`), and one taken leaves from the circle as a
+  `Departing` token, which a step waits for as for any. A firing inside
+  the subnet, at any depth, comes out of the outer log as `Event::Subnet`:
+  its box flashes (`SubnetFlash`, a rounded ring in the firing colour for
+  `FLASH_DURATION`), and a port the inner event took from or put into
+  lights up as a place a firing touches does. The counts read the net,
+  which sees the ports.
+- **Selection.** `selection::pick` tries, after tokens and transitions,
+  every place by its own radius, then the ghosts, then the subnet places'
+  boxes: a port's circle wins over its box, and anything else drawn over a
+  box wins over it. A click on the box selects the subnet place, on a
+  circle the port. The inspector shows a subnet place's template's name,
+  its stepping rule, `inside: 3 tokens`, each port with its count, and its
+  subnet with the Descend, Window and Panel buttons a token's net has, then
+  `Enter: descend` or why not; a port as a place (`Port: Lobby`, `of: Level
+  1`), its tokens listed under the subnet's ids; a port seen from inside
+  says so (`port: yes`).
+- **Opened.** `Enter`, a double-click on the box, Descend, Panel and Window
+  act on a selected subnet place as on a selected token that holds nets.
+  Each entry point that took a place and a token has a form that takes a
+  place alone: `RemoteNet::subnet_blocker`, `open_subnet`,
+  `descend_subnet_blocker`, `descend_subnet`; `OpenSubnetWindow` beside
+  `OpenInnerWindow`; and behind them the crate's `InnerNets` and
+  `InnerNetsMut` forms, with a `Holder`, a token's net by its number or a
+  place's subnet, for the side panel (`SidePanel::following_subnet`) and
+  the windows. A net in process's view of a subnet reads `Net::subnet`
+  (`LocalViews::open_subnet`): it is found by its place, never moves, and
+  closes only when a reset builds a new net, so a subnet's view lives as
+  long as its net. Inside, a port is drawn as a place with a second ring
+  (`PortRing`), the border of the subnet. A subnet place inside the
+  subnet, or inside a token's net, opens the same way, at any depth, and
+  the breadcrumb names a subnet's level by its place, `Level 1 > Floor`.
+- **One place, two views** (protocol §12.7). A change of a port is told
+  once, by the net whose transition made it. One the subnet tells reaches
+  the net around it as `Event::Subnet`, whose reads see the port. One the
+  net around tells, naming the port by the place it has for it (a firing's
+  consumed and produced entries, a restoring failure, an `Added`,
+  `Removed` or `Mutated`), the subnet's log never says: the local views
+  hand each to the subnet's view, if one is open, as an `Added`, `Removed`
+  or `Mutated` of the port in the subnet's own ids, a touch by the outer
+  firing under way (the status line's note and the ring on the port
+  inside, §3.5), and one more for the view's version, which is the
+  subnet's state counter and the changes of its ports the net around told,
+  so that each change moves it by one and the view's mirror is read again.
+  A view opened late reads the subnet whole and follows from there. The
+  remote side fills the same records: the outer mirror's `RemotePlace::
+  subnet`, from the place's `subnet` entry, which addresses the view by its
+  nested id; its ports' records and tokens by their pairs; a change of a
+  port applied to both mirrors, each version moved by the value the
+  notification gives for it (`subnet_marking_versions`,
+  `outer_marking_version`).
+- **The rest.** The thumbnail's whole-net layout is given the kinds, so a
+  closed subnet place is one cell and its ports have none; a change at a
+  port and an event inside light that cell in the live model
+  (`Activity::mutated` on the subnet place; the record does not carry
+  these hits). While the drawing follows the history, a port's circle
+  counts the fold's tokens there, and holds no disc; a box counts the
+  tokens inside now, which the record does not hold. The token filter
+  treats a port as a place: its tokens, which have no entities to mark,
+  are judged from the net whenever it moves (`HiddenTokens` counts them),
+  and a port's count, its tooltip and its inspector panel read `matching /
+  count`. The view filter clusters a port by its subnet place's name, and a
+  part that shows a box or a port shows the box with every one of its
+  ports. The keys, the help text and the side panel's idle line
+  (`Select a token that holds nets, or a subnet place, to see inside it.`
+  on a net that has one) say what they do on a subnet place. Nothing
+  changes in how a net without subnet places is drawn.
+- **Not yet.** A remote net's subnet places: the wire types do not read
+  `subnet`, `ports` and `port`, the `{place, port}` object in a positional
+  entry, `subnet_marking_versions` or `outer_marking_version`, and the
+  runners this version is built against answer `unsupported` to the `load`
+  of such a net. Unfolding the box inside the outer drawing.
+
 ## 4. Applying the protocol
 
 ### 4.1 Order and the version rule
@@ -2174,6 +2298,41 @@ Slices, each with tests, each approved before it starts:
    moved to version 2's shapes. The attached program's world in
    `tests/remote_attach.rs` states outer first on its machines, as the
    transit net does on its vehicles, so that its story holds.
+
+16. **Subnet places, closed and opened, for a net in process** (§3.12),
+   the first half of step 9 of the spec, 2026-11-21, on the libraries'
+   finished core and layout crate and runners that refuse such a net. The
+   model knows subnet places and ports (`PlaceSummary::kind` and `port`,
+   `NetView::subnet`, `ports`, the mirror's records, ports by their pairs,
+   their tokens apart); the layout is given the kinds and every place its
+   own radius; the box, its title, its count inside, the port circles and
+   their counts are drawn, the arrows end at the circles, no disc is drawn
+   in a circle, and a firing inside flashes the box; a port's circle wins a
+   click over its box; the inspector describes both. A selected subnet
+   place opens on the canvas, in the side panel and in a window by the
+   place alone, at any depth, with its ports ringed inside, and a port
+   change told by either net shows in both views. The thumbnail, the
+   history, the token filter and the view filter treat a port as a place
+   and a box as one node. The interim test of slice 15 that ran a world of
+   levels without drawing them is replaced by the new suite. The `levels`
+   example shows the net. Choices: the library's `levels` net is built
+   again in the example, since it lives in private functions beside the
+   example's own `main`; a box's count reads `3 tokens`, as a place's does,
+   and a port's a bare number, which is what the room the layout leaves
+   beside a circle holds; a port draws no name; a token entering a port
+   goes out of sight at its circle; the box's hits in the thumbnail are the
+   live model's only; `tokens_in` leaves out the places for the ports of a
+   net's own subnet places. Tests: `tests/subnets.rs` (the box and its
+   circles, a token in and out of a port, the flash, a double-click into
+   a subnet followed to the end, the two views of a port frame by frame,
+   opened at once and late, the panel and a window until a reset, a subnet
+   inside a subnet, the cluster filter, the token filter, the thumbnail's
+   cell, the world under both modes); unit tests of the mirror's records
+   (`remote/mirror.rs`), the hit test (`selection.rs`), the arrow on a port
+   (`route.rs`), the box's mesh and counts (`render.rs`), the inspector's
+   rows (`inspector.rs`), the local views of a subnet, their breadcrumb and
+   a port change told by the net around (`local_views.rs`), and the remote
+   view opened from a place's subnet record (`remote/inner.rs`).
 
 ## 10. Decisions of this pass
 

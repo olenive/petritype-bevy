@@ -295,11 +295,78 @@ impl RemoteNet {
             .and_then(|nets| nets.get(net))
             .cloned()
             .ok_or_else(|| "this token holds no nets".to_string())?;
+        Ok(self.open_found(within, found))
+    }
+
+    /// Why [`open_subnet`](RemoteNet::open_subnet) would fail for the
+    /// subnet place `place` of the loaded net (`within` `None`) or of an
+    /// inner view's net, or `None` if it would open (or hold) a view of its
+    /// subnet (DESIGN §3.12). The view is addressed by the nested id in
+    /// the place's `subnet` entry, which the mirror keeps beside the place
+    /// as a token's nets are kept beside the token.
+    pub fn subnet_blocker(&self, within: Option<InnerViewId>, place: PlaceId) -> Option<String> {
+        if !self.transport.addresses_inner_nets() {
+            return Some(CANNOT_NAME_INNER_NETS.to_string());
+        }
+        let scope = within.map_or(Scope::Outer, Scope::Inner);
+        if self.phase != Phase::Live {
+            return Some("descend waits for the connection to be live".to_string());
+        }
+        if !self.holds_state(scope) {
+            return Some(match within.and_then(|id| self.inner_status(id)) {
+                Some(InnerStatus::Gone(reason)) => reason,
+                Some(_) => WAITING.to_string(),
+                None => GONE.to_string(),
+            });
+        }
+        let subnet = self
+            .followed(scope)?
+            .mirror
+            .place(place)
+            .and_then(|record| record.subnet.as_ref());
+        match subnet {
+            Some(found) if !found.nested_id.is_empty() => None,
+            Some(_) => Some("this place's subnet has no nested id".to_string()),
+            None => Some(crate::local_views::NO_SUBNET.to_string()),
+        }
+    }
+
+    /// Opens an inner view of the subnet of the subnet place `place`, a
+    /// place of the loaded net (`within` `None`) or of the net of the inner
+    /// view `within`, holds and returns it, or holds the view of that
+    /// subnet already open: a view like any other inner view, read with
+    /// `get_state {nested_id}` and kept from the `nested` notifications of
+    /// that subnet (DESIGN §3.12). A subnet lives as long as the net around
+    /// it, so its view closes only on a reset or a reload.
+    ///
+    /// # Errors
+    ///
+    /// Why not, as [`subnet_blocker`](RemoteNet::subnet_blocker) says.
+    pub fn open_subnet(
+        &mut self,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+    ) -> Result<InnerViewId, String> {
+        if let Some(reason) = self.subnet_blocker(within, place) {
+            return Err(reason);
+        }
+        let scope = within.map_or(Scope::Outer, Scope::Inner);
+        let found = self
+            .followed(scope)
+            .and_then(|followed| followed.mirror.place(place))
+            .and_then(|record| record.subnet.clone())
+            .ok_or_else(|| crate::local_views::NO_SUBNET.to_string())?;
+        Ok(self.open_found(within, found))
+    }
+
+    /// Holds the view of the inner net `found` names, if one is open, or
+    /// opens one and asks for its state; a new child view holds its parent.
+    fn open_found(&mut self, within: Option<InnerViewId>, found: wire::NetRef) -> InnerViewId {
         if let Some(id) = self.view_of(&found.nested_id)
             && let Some(view) = self.inner.get_mut(&id)
         {
             view.holds += 1;
-            return Ok(id);
+            return id;
         }
         let id = InnerViewId(self.next_view);
         self.next_view += 1;
@@ -336,7 +403,7 @@ impl RemoteNet {
         );
         self.revision += 1;
         self.fetch_state(Scope::Inner(id));
-        Ok(id)
+        id
     }
 
     /// Releases one hold of an inner view. The view closes with the last,
@@ -1115,5 +1182,48 @@ mod tests {
             "world > Level 3 > Lobby/#4/metabolism"
         );
         assert_eq!(crumb("transit", &[], "cabin"), "transit > cabin");
+    }
+
+    /// Where a remote view of a subnet comes in: the subnet's record beside
+    /// its place, kept by the mirror as a token's nets are kept beside the
+    /// token, names the view by its nested id. The protocol's `subnet`
+    /// entry is not read by this version, so the test sets the record.
+    #[test]
+    fn a_places_subnet_record_opens_a_view_by_its_nested_id_and_its_lack_says_so() {
+        let (mut remote, handle) = live_on(city(2));
+        let (depot, platform) = (PlaceId::new(0), PlaceId::new(1));
+        assert_eq!(
+            remote.subnet_blocker(None, depot).as_deref(),
+            Some(crate::local_views::NO_SUBNET)
+        );
+        assert!(!remote.descend_subnet(depot));
+        assert_eq!(remote.notice(), Some(crate::local_views::NO_SUBNET));
+        remote.outer.mirror.places[1].subnet = Some(wire::NetRef {
+            name: "Platform@Depot".into(),
+            nested_id: "s-5".into(),
+            path: vec![PathStep::subnet("Platform@Depot")],
+            template: None,
+            count: 0,
+        });
+        handle.take_sent();
+        assert_eq!(remote.subnet_blocker(None, platform), None);
+        assert!(remote.descend_subnet(platform));
+        remote.pump();
+        let asked = handle.sent_requests();
+        assert!(
+            asked
+                .iter()
+                .any(|(_, method, params)| method == "get_state" && params["nested_id"] == "s-5"),
+            "{asked:?}"
+        );
+        let id = remote.shown_inner().expect("descending");
+        assert_eq!(
+            remote.inner_address(id).map(|address| address.path.clone()),
+            Some(vec![PathStep::subnet("Platform@Depot")])
+        );
+        assert_eq!(
+            remote.inner_breadcrumb(id).as_deref(),
+            Some("transit > Platform@Depot")
+        );
     }
 }

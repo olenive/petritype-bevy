@@ -106,6 +106,19 @@
 //!   inspector. An outer firing that touches an inner net shown anywhere is
 //!   named on the status line ([`OuterNotes`]) and flashes the places it
 //!   touched ([`OuterFlash`]).
+//! - A subnet place, a place that holds a net of its own reached through
+//!   its port places, is drawn closed: a rounded box from the layout's
+//!   [`SubnetBox`], titled with its name and the count inside
+//!   ([`NetView::subnet`]), with a circle for each port ([`PortCircle`])
+//!   and its count, where the arrows end, and no token disc in it, since a
+//!   port's tokens are the subnet's ([`Entering`] is one on its way in).
+//!   Each place's [`PlaceSummary`] says its [`PlaceKind`]. The box flashes
+//!   when a transition fires inside it ([`SubnetFlash`]). It opens as a
+//!   token's net does, by the place alone ([`RemoteNet::descend_subnet`],
+//!   [`RemoteNet::open_subnet`], [`OpenSubnetWindow`]), its ports drawn
+//!   with a second ring inside ([`PortRing`]), at any depth; a change of a
+//!   port told by either net shows in both views. For a net in process;
+//!   the runners this version is built against do not serve one yet.
 //! - A token with a colour, a remote one's `#rrggbb` or the style its place
 //!   is declared with in process, is drawn in it ([`NetView::colour`],
 //!   [`TokenColour`]), ringed in the theme's token colour; a place whose
@@ -230,7 +243,8 @@
 //! a row's box is typed in, the keys are the box's, as the speed
 //! control's.
 //! `Enter` (or a double-click on the token) shows the selected token's
-//! first inner net one level down, `Backspace` goes one level back up, and
+//! first inner net one level down, and the selected subnet place's subnet
+//! (or a double-click on its box), `Backspace` goes one level back up, and
 //! `P` unfolds or folds the side panel, read-only or not, for a remote net
 //! and for a net in process alike. Over the side panel or in an inner
 //! window, the wheel and a drag zoom and pan that pane, and `F` fits it.
@@ -300,7 +314,9 @@ pub use convert::ToBevy;
 pub use filter::{FilterBar, HiddenTokens, TokenFilter};
 pub use filter_bar::FILTER_BAR_WIDTH;
 pub use history_view::{HistoryDisc, InFlightDisc, Motion, STEP_MOTION};
-pub use inner_views::{Hovered, InnerWindow, InnerWindows, OpenInnerWindow, PaneClick, SidePanel};
+pub use inner_views::{
+    Hovered, InnerWindow, InnerWindows, OpenInnerWindow, OpenSubnetWindow, PaneClick, SidePanel,
+};
 pub use legend::Legend;
 pub use mirror::{LayoutRes, MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use pane::{
@@ -310,8 +326,8 @@ pub use pane_render::{
     PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
 };
 pub use petritype_layout::{
-    Bounds, Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, Placement, Point,
-    TOKEN_CAPACITY,
+    Bounds, Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, LayoutPlace, PlaceKind,
+    Placement, Point, PortCircle, SubnetBox, TOKEN_CAPACITY,
 };
 pub use reader::{
     ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
@@ -338,9 +354,10 @@ pub use thumbnail::{
 };
 pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, FLASH_DURATION, FilteredOut, Flash, GhostView,
-    InPane, PlaceFlash, PlaceState, PlaceView, TokenColour, TokenOverflow, TokenView,
-    TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash,
+    GhostView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour,
+    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewFilter,
+    ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and

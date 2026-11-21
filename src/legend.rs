@@ -1265,10 +1265,8 @@ pub(crate) fn draw_lit_node(
     for k in 0..2 {
         let k = k as f32;
         match lit {
-            Selection::Place(_) => {
-                gizmos
-                    .circle_2d(centre, layout.place_radius + 5.0 + k, colour)
-                    .resolution(64);
+            Selection::Place(place) => {
+                crate::render::place_outline(&mut gizmos, &layout, place, centre, 5.0 + k, colour);
             }
             Selection::Transition(_) => {
                 gizmos.rect_2d(

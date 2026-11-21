@@ -16,8 +16,9 @@
 use bevy::prelude::*;
 use bevy::window::Window;
 use petritype::{PlaceId, TokenId};
+use petritype_layout::PlaceKind;
 
-use crate::inner_nets::{InnerNetsMut, Inners};
+use crate::inner_nets::{Holder, InnerNetsMut, Inners};
 use crate::pane::{OuterNotes, Pane, PaneSlots, inner_status_line, spawn_pane};
 use crate::reader::NetView;
 use crate::remote::{GONE, InnerStatus, InnerViewId, RemoteNet};
@@ -26,13 +27,17 @@ use crate::view::{InPane, PlaceView, TokenOverflow, TokenView, TransitionView};
 
 /// What the side panel says while no token that holds nets is selected.
 pub(crate) const NOTHING_TO_SHOW: &str = "Select a token that holds nets to see inside it.";
+/// The same, on a net that has a subnet place (DESIGN §3.12).
+pub(crate) const NOTHING_TO_SHOW_SUBNETS: &str =
+    "Select a token that holds nets, or a subnet place, to see inside it.";
 
 /// The side panel: a second view of an inner net beside the canvas, on its
 /// right, as a notebook shows a city beside a cabin (DESIGN §3.5).
 ///
 /// Folded at first; `P` and the Panel button unfold and fold it. Unfolded,
 /// it shows an inner net of the token selected on the canvas, when that
-/// token holds nets, and follows the selection: an inner view is opened for
+/// token holds nets, or the subnet of the subnet place selected (DESIGN
+/// §3.12), and follows the selection: an inner view is opened for
 /// it ([`RemoteNet::open_inner_net`], or a net in process's own) and
 /// released when the selection moves on or the panel folds. It shows the
 /// net the inspector last chose for that token ([`choose`](SidePanel::choose)),
@@ -59,10 +64,9 @@ pub struct SidePanel {
     pub inspecting: bool,
     /// Its pane, spawned the first time it unfolds.
     pane: Option<Entity>,
-    /// The token on the canvas it follows, and which of its nets.
-    following: Option<(PlaceId, TokenId)>,
-    /// Which of that token's nets it shows.
-    following_net: usize,
+    /// The place on the canvas it follows, and what there holds the net it
+    /// shows: which of a token's nets, or the place's subnet.
+    following: Option<(PlaceId, Holder)>,
     /// The net the inspector last chose for a token.
     chosen: Option<((PlaceId, TokenId), usize)>,
     /// The inner view it holds.
@@ -85,7 +89,19 @@ impl SidePanel {
 
     /// The token on the canvas whose net it shows, or tried to.
     pub fn following(&self) -> Option<(PlaceId, TokenId)> {
-        self.following
+        match self.following {
+            Some((place, Holder::Token { token, .. })) => Some((place, token)),
+            _ => None,
+        }
+    }
+
+    /// The subnet place on the canvas whose subnet it shows, or tried to
+    /// (DESIGN §3.12).
+    pub fn following_subnet(&self) -> Option<PlaceId> {
+        match self.following {
+            Some((place, Holder::Subnet)) => Some(place),
+            _ => None,
+        }
     }
 
     /// Chooses the net numbered `net` (in the token's own order, from 0) of
@@ -117,6 +133,15 @@ impl SidePanel {
         match (self.view, &self.reason, inner) {
             (Some(view), _, Some(inner)) => inner_status_line(inner, view, notes),
             (_, Some(reason), _) => reason.clone(),
+            (_, _, Some(inner))
+                if inner
+                    .canvas()
+                    .places()
+                    .iter()
+                    .any(|place| place.kind == PlaceKind::Subnet) =>
+            {
+                NOTHING_TO_SHOW_SUBNETS.to_string()
+            }
             _ => NOTHING_TO_SHOW.to_string(),
         }
     }
@@ -154,6 +179,16 @@ pub struct OpenInnerWindow {
     pub token: TokenId,
 }
 
+/// Asks for an inner window on the subnet of the subnet place `place` of
+/// the loaded net (or the net in process), as [`OpenInnerWindow`] does for
+/// a token's net (DESIGN §3.12): a window of its own titled with where the
+/// subnet is, read-only, focused again by a second ask.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenSubnetWindow {
+    /// The subnet place of the loaded net.
+    pub place: PlaceId,
+}
+
 /// The inner windows open: one per inner net, each holding an inner view
 /// and a [`Pane`] of its own (DESIGN §3.5). A net in process's inner nets
 /// have windows as a remote net's do.
@@ -166,8 +201,9 @@ pub struct OpenInnerWindow {
 #[derive(Resource, Debug, Default)]
 pub struct InnerWindows {
     windows: Vec<InnerWindow>,
-    /// Windows asked for on a token's other nets, by the inspector.
-    asked: Vec<(PlaceId, TokenId, usize)>,
+    /// Windows asked for by the buttons and the inspector, on a net held in
+    /// a place of the net the canvas shows.
+    asked: Vec<(PlaceId, Holder)>,
 }
 
 /// One inner window.
@@ -214,7 +250,13 @@ impl InnerWindows {
     /// of the net the canvas shows, as an [`OpenInnerWindow`] does for the
     /// first.
     pub(crate) fn ask(&mut self, place: PlaceId, token: TokenId, net: usize) {
-        self.asked.push((place, token, net));
+        self.asked.push((place, Holder::Token { token, net }));
+    }
+
+    /// Asks for a window on the subnet of the subnet place `place` of the
+    /// net the canvas shows (DESIGN §3.12).
+    pub(crate) fn ask_subnet(&mut self, place: PlaceId) {
+        self.asked.push((place, Holder::Subnet));
     }
 }
 
@@ -228,7 +270,8 @@ pub(crate) fn build(app: &mut App) {
         .init_resource::<PaneSlots>()
         .init_resource::<OuterNotes>()
         .add_message::<PaneClick>()
-        .add_message::<OpenInnerWindow>();
+        .add_message::<OpenInnerWindow>()
+        .add_message::<OpenSubnetWindow>();
 }
 
 /// Keeps the side panel on the inner net of the token selected on the
@@ -269,25 +312,32 @@ pub(crate) fn follow_selection(
         Selection::Token { place, token } => {
             let badged = inner.as_ref().canvas().inner_count(place, token).is_some();
             // The token it follows may have moved on, its net with it.
-            let held = panel.following == Some((place, token));
-            (badged || held).then_some((place, token, panel.chosen(place, token)))
+            let held = panel.following() == Some((place, token));
+            let net = panel.chosen(place, token);
+            (badged || held).then_some((place, Holder::Token { token, net }))
+        }
+        // A subnet place holds its subnet for as long as it lives.
+        Selection::Place(place)
+            if inner
+                .as_ref()
+                .canvas()
+                .place(place)
+                .is_some_and(|info| info.kind == PlaceKind::Subnet) =>
+        {
+            Some((place, Holder::Subnet))
         }
         _ => None,
     };
-    let following = panel
-        .following
-        .map(|(place, token)| (place, token, panel.following_net));
-    if wanted != following {
+    if wanted != panel.following {
         if let Some(view) = panel.view.take() {
             inner.close(view);
         }
-        panel.following = wanted.map(|(place, token, _)| (place, token));
-        panel.following_net = wanted.map_or(0, |(_, _, net)| net);
+        panel.following = wanted;
         panel.selection = Selection::None;
         panel.inspecting = false;
         panel.reason = None;
-        if let Some((place, token, net)) = wanted {
-            match inner.open(place, token, net) {
+        if let Some((place, holder)) = wanted {
+            match inner.open_at(place, holder) {
                 Ok(view) => panel.view = Some(view),
                 Err(reason) => panel.reason = Some(reason),
             }
@@ -391,38 +441,52 @@ pub(crate) fn peek_selected(
     }
 }
 
-/// Opens an inner window for each [`OpenInnerWindow`]: an inner view and a
-/// pane of its own, or, for a net a window already shows, that window
-/// focused. A refusal is the canvas's notice, on its status line.
+/// Opens an inner window for each [`OpenInnerWindow`] and
+/// [`OpenSubnetWindow`]: an inner view and a pane of its own, or, for a net
+/// a window already shows, that window focused. A refusal is the canvas's
+/// notice, on its status line.
 pub(crate) fn open_inner_windows(
     mut commands: Commands,
     mut requests: MessageReader<OpenInnerWindow>,
+    mut subnets: MessageReader<OpenSubnetWindow>,
     mut inner: InnerNetsMut,
     mut windows: ResMut<InnerWindows>,
     mut slots: ResMut<PaneSlots>,
 ) {
     let Some(mut inner) = inner.get() else {
         requests.clear();
+        subnets.clear();
         windows.asked.clear();
         return;
     };
-    // A message names a token of the loaded net; the buttons, a token of
+    // A message names a place of the loaded net; the buttons, a place of
     // the net the canvas shows.
-    let asked: Vec<(bool, PlaceId, TokenId, usize)> = requests
+    let asked: Vec<(bool, PlaceId, Holder)> = requests
         .read()
-        .map(|request| (true, request.place, request.token, 0))
+        .map(|request| {
+            let holder = Holder::Token {
+                token: request.token,
+                net: 0,
+            };
+            (true, request.place, holder)
+        })
+        .chain(
+            subnets
+                .read()
+                .map(|request| (true, request.place, Holder::Subnet)),
+        )
         .chain(
             windows
                 .asked
                 .drain(..)
-                .map(|(place, token, net)| (false, place, token, net)),
+                .map(|(place, holder)| (false, place, holder)),
         )
         .collect();
-    for (outer, place, token, net) in asked {
-        let opened = if outer {
-            inner.open_outer(place, token, net)
-        } else {
-            inner.open(place, token, net)
+    for (outer, place, holder) in asked {
+        let opened = match (outer, holder) {
+            (true, Holder::Token { token, net }) => inner.open_outer(place, token, net),
+            (true, Holder::Subnet) => inner.open_outer_subnet(place),
+            (false, holder) => inner.open_at(place, holder),
         };
         match opened {
             Err(reason) => inner.set_notice(reason),

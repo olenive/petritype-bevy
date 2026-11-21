@@ -19,11 +19,25 @@
 //! it is not there. A view whose net cannot be found while no firing is in
 //! flight above it is gone, and every view below it with it; a reset (a new
 //! net in process) takes every view.
+//!
+//! A view may be opened on the subnet of a subnet place too (DESIGN
+//! §3.12), read with `Net::subnet`: it never moves, and lives as long as
+//! the net around it, so it closes only on a reset. Its events come from
+//! the outer log as [`Event::Subnet`], routed by its id as a token's net's
+//! are. A port place is in both nets, and a change of it is told once, by
+//! the net whose transition made it: one the net around the subnet tells,
+//! naming the port by the place it has for it, is applied to the subnet's
+//! view too, as an `Added`, `Removed` or `Mutated` of the port in the
+//! subnet's own ids, a touch from above, and moves the view's version by
+//! one, so that its drawing and its counts never disagree with the net
+//! around it. One the subnet tells reaches the net around it through the
+//! outer log and that net's reads.
 
 use std::collections::BTreeMap;
 
 use bevy::prelude::*;
 use petritype::{Event, Net, NetId, PlaceId, TokenId, TransitionId};
+use petritype_layout::PlaceKind;
 
 use crate::reader::{Epoch, NetView};
 use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch, PathStep, Peek};
@@ -31,20 +45,36 @@ use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch
 /// What a view of a net in process says about a token whose body is
 /// running, which nothing can read inside until it lands.
 pub(crate) const IN_A_BODY: &str = "its token is in a body's hands";
+/// Why a view of a place's subnet would not open: the place holds none.
+pub(crate) const NO_SUBNET: &str = "this place holds no subnet";
+
+/// Where a view's net is held in the net above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// By a token, last seen under this id.
+    Token(TokenId),
+    /// As the subnet of the place, which never moves.
+    Subnet,
+}
 
 /// One inner view of a net in process.
 #[derive(Debug)]
 struct LocalView {
     /// The inner net's id.
     net_id: u32,
-    /// Its name within its token.
+    /// Its name within its token, or for a subnet its subnet place's name.
     name: String,
-    /// The view whose net holds this one's in a token; `None` for a token
-    /// of the net in process.
+    /// The view whose net holds this one's; `None` for a net of the net in
+    /// process.
     parent: Option<InnerViewId>,
-    /// Where its token was last seen, in the net above.
+    /// Where it was last seen, in the net above: the place, and the token
+    /// that holds it or the subnet place's own hold.
     place: PlaceId,
-    token: TokenId,
+    held: Held,
+    /// How many changes of its ports the net above told, each applied to
+    /// this view too: what its version is ahead of its net's state counter
+    /// by, the net above's changes not moving that counter.
+    told: u64,
     /// Its mirror, and the events routed to it in this frame.
     net: Followed,
     /// Its id and topology counter, for whoever draws it.
@@ -104,19 +134,86 @@ fn net_of(net: &Net, place: PlaceId, token: TokenId, id: u32) -> Option<&Net> {
         .map(|(_, inner)| inner)
 }
 
-/// Where the net `id` is in `net`: where it was last seen if it is still
-/// there, otherwise the first token of a nested place that holds it.
-fn find(net: &Net, id: u32, seen: (PlaceId, TokenId)) -> Option<(PlaceId, TokenId, &Net)> {
-    if let Some(inner) = net_of(net, seen.0, seen.1, id) {
+/// Where the net `id` is in `net`: the subnet of the place it was seen in,
+/// which never moves; or a token's, where it was last seen if it is still
+/// there, otherwise the first token of a nested place that holds it. A
+/// port is a place of its subnet, so a token in a port is found through
+/// the subnet's view, not here.
+fn find(net: &Net, id: u32, seen: (PlaceId, Held)) -> Option<(PlaceId, Held, &Net)> {
+    let token = match seen.1 {
+        Held::Subnet => {
+            return net
+                .subnet(seen.0)
+                .filter(|subnet| subnet.id().get() == id)
+                .map(|subnet| (seen.0, Held::Subnet, subnet));
+        }
+        Held::Token(token) => token,
+    };
+    if let Some(inner) = net_of(net, seen.0, token, id) {
         return Some((seen.0, seen.1, inner));
     }
     net.places()
-        .filter(|(_, info)| info.nested)
+        .filter(|(_, info)| info.nested && info.port_of.is_none())
         .find_map(|(place, _)| {
             net.tokens(place).find_map(|(token, _)| {
-                net_of(net, place, token, id).map(|inner| (place, token, inner))
+                net_of(net, place, token, id).map(|inner| (place, Held::Token(token), inner))
             })
         })
+}
+
+/// How a view's version stands: its net's state counter, and the changes
+/// of its ports the net above told.
+fn version_of(inner: &Net, told: u64) -> u64 {
+    inner.state_counter() + told
+}
+
+/// A change of a port a net told, which the view of its subnet takes too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// A token came into it.
+    Added,
+    /// A token left it.
+    Removed,
+    /// A token in it changed in place.
+    Mutated,
+}
+
+/// The tokens an event of a net put into, took from or changed in its
+/// places, in the order it tells them: what a port of a subnet place takes
+/// from it.
+fn changes(event: &Event) -> Vec<(PlaceId, TokenId, Change)> {
+    let each = |entries: &[(PlaceId, TokenId)], change: Change| {
+        entries
+            .iter()
+            .map(move |&(place, token)| (place, token, change))
+            .collect::<Vec<_>>()
+    };
+    match event {
+        Event::Fired {
+            consumed, produced, ..
+        } => [
+            each(consumed, Change::Removed),
+            each(produced, Change::Added),
+        ]
+        .concat(),
+        Event::Launched { consumed, .. } => each(consumed, Change::Removed),
+        Event::Distributed { produced, .. } => each(produced, Change::Added),
+        // Put back with the ids they had, or gone.
+        Event::Failed {
+            consumed, restored, ..
+        } => each(
+            consumed,
+            if *restored {
+                Change::Added
+            } else {
+                Change::Removed
+            },
+        ),
+        Event::Added { place, token } => vec![(*place, *token, Change::Added)],
+        Event::Removed { place, token } => vec![(*place, *token, Change::Removed)],
+        Event::Mutated { place, token } => vec![(*place, *token, Change::Mutated)],
+        _ => Vec::new(),
+    }
 }
 
 /// The name of a transition of a net in process.
@@ -161,7 +258,7 @@ impl LocalViews {
         let mut net = outer;
         for level in self.chain(id) {
             let view = self.views.get(&level)?;
-            net = find(net, view.net_id, (view.place, view.token))?.2;
+            net = find(net, view.net_id, (view.place, view.held))?.2;
         }
         Some(net)
     }
@@ -171,10 +268,10 @@ impl LocalViews {
         let mut net = outer;
         for level in self.chain(id) {
             let view = self.views.get(&level)?;
-            let (place, token, inner) = find(net, view.net_id, (view.place, view.token))?;
+            let (place, held, inner) = find(net, view.net_id, (view.place, view.held))?;
             if let Some(view) = self.views.get_mut(&level) {
                 view.place = place;
-                view.token = token;
+                view.held = held;
             }
             net = inner;
         }
@@ -256,8 +353,9 @@ impl LocalViews {
     }
 
     /// Where a view is, for a status line or a window's title: each level,
-    /// its place, token and net's name, `Depot/#17/cabin > Door/#3/luggage`;
-    /// a net in process has no name of its own to begin with.
+    /// its place, token and net's name, `Depot/#17/cabin > Door/#3/luggage`,
+    /// a subnet's by its place's name (`Level 3`); a net in process has no
+    /// name of its own to begin with.
     pub(crate) fn breadcrumb(&self, outer: &Net, id: InnerViewId) -> Option<String> {
         let mut levels = Vec::new();
         for level in self.chain(id) {
@@ -276,9 +374,11 @@ impl LocalViews {
                     .map(|place| place.name.clone()),
             }
             .unwrap_or_default();
-            levels.push(
-                PathStep::token(place, view.token.to_string(), view.name.clone()).to_string(),
-            );
+            let step = match view.held {
+                Held::Token(token) => PathStep::token(place, token.to_string(), view.name.clone()),
+                Held::Subnet => PathStep::subnet(place),
+            };
+            levels.push(step.to_string());
         }
         Some(levels.join(" > "))
     }
@@ -331,6 +431,34 @@ impl LocalViews {
         }
     }
 
+    /// Why a view of the subnet of `place`, a place of the net in process
+    /// (`within` `None`) or of a view's net, would not open, or `None` if it
+    /// would.
+    pub(crate) fn subnet_blocker(
+        &self,
+        outer: &Net,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+    ) -> Option<String> {
+        let holds = match within {
+            None => outer.subnet(place).is_some(),
+            Some(view) => {
+                let Some(above) = self.views.get(&view) else {
+                    return Some(GONE.to_string());
+                };
+                if !above.reachable {
+                    return Some(IN_A_BODY.to_string());
+                }
+                above
+                    .net
+                    .mirror
+                    .place(place)
+                    .is_some_and(|record| record.subnet.is_some())
+            }
+        };
+        (!holds).then(|| NO_SUBNET.to_string())
+    }
+
     /// Opens a view of the net numbered `index` of `token`, in `place` of
     /// the net in process or of the view `within`'s net, holds and returns
     /// it, or holds the view of that net already open. A child view holds
@@ -355,12 +483,51 @@ impl LocalViews {
             .and_then(|above| above.nested(place, token))
             .and_then(|nets| nets.into_iter().nth(index))
             .ok_or_else(|| IN_A_BODY.to_string())?;
+        Ok(self.hold_or_open(within, place, Held::Token(token), name, inner))
+    }
+
+    /// Opens a view of the subnet of the subnet place `place`, a place of
+    /// the net in process or of the view `within`'s net, holds and returns
+    /// it, or holds the view of that subnet already open (DESIGN §3.12).
+    pub(crate) fn open_subnet(
+        &mut self,
+        outer: &Net,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+    ) -> Result<InnerViewId, String> {
+        if let Some(reason) = self.subnet_blocker(outer, within, place) {
+            return Err(reason);
+        }
+        let above = match within {
+            None => Some(outer),
+            Some(view) => self.resolve(outer, view),
+        };
+        let above = above.ok_or_else(|| IN_A_BODY.to_string())?;
+        let inner = above.subnet(place).ok_or_else(|| NO_SUBNET.to_string())?;
+        let name = above
+            .places()
+            .find(|(id, _)| *id == place)
+            .map(|(_, info)| info.name)
+            .unwrap_or_default();
+        Ok(self.hold_or_open(within, place, Held::Subnet, name, inner))
+    }
+
+    /// Holds the view of `inner` already open, or opens one, held once, its
+    /// mirror read now; a new child view holds its parent.
+    fn hold_or_open(
+        &mut self,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+        held: Held,
+        name: &str,
+        inner: &Net,
+    ) -> InnerViewId {
         let net_id = inner.id().get();
         if let Some(id) = self.view_of(net_id)
             && let Some(view) = self.views.get_mut(&id)
         {
             view.holds += 1;
-            return Ok(id);
+            return id;
         }
         if let Some(parent) = within.and_then(|parent| self.views.get_mut(&parent)) {
             parent.holds += 1;
@@ -376,7 +543,8 @@ impl LocalViews {
                 name: name.to_string(),
                 parent: within,
                 place,
-                token,
+                held,
+                told: 0,
                 net,
                 epoch: Epoch::Local {
                     net: inner.id(),
@@ -393,7 +561,7 @@ impl LocalViews {
             },
         );
         self.revision += 1;
-        Ok(id)
+        id
     }
 
     /// Releases one hold of a view, which closes with the last, releasing
@@ -439,7 +607,27 @@ impl LocalViews {
         token: TokenId,
         index: usize,
     ) -> bool {
-        match self.open(outer, self.canvas_view(), place, token, index) {
+        let opened = self.open(outer, self.canvas_view(), place, token, index);
+        self.shown_or_notice(opened)
+    }
+
+    /// Why a descend into the subnet of `place`, a place of the net the
+    /// canvas shows, would do nothing.
+    pub(crate) fn descend_subnet_blocker(&self, outer: &Net, place: PlaceId) -> Option<String> {
+        self.subnet_blocker(outer, self.canvas_view(), place)
+    }
+
+    /// Shows the subnet of `place`, a subnet place of the net the canvas
+    /// shows, on the canvas: one level further down. Returns whether it
+    /// does; the notice says why not.
+    pub(crate) fn descend_subnet(&mut self, outer: &Net, place: PlaceId) -> bool {
+        let opened = self.open_subnet(outer, self.canvas_view(), place);
+        self.shown_or_notice(opened)
+    }
+
+    /// The canvas goes down to the view `opened` opened, or says why not.
+    fn shown_or_notice(&mut self, opened: Result<InnerViewId, String>) -> bool {
+        match opened {
             Ok(id) => {
                 self.shown.push(id);
                 self.notice = None;
@@ -558,7 +746,15 @@ impl LocalViews {
                 }
                 self.claim_pending(level, Some(name));
             }
+            // What a token's net, or the subnet of a subnet place, logged:
+            // the view of that net takes it, by its id, and walks it in
+            // turn. A change the subnet made itself through the program
+            // (`subnet_scope`) is a touch from outside, as one made in a
+            // token's net is.
             Event::Nested {
+                nested_id, event, ..
+            }
+            | Event::Subnet {
                 nested_id, event, ..
             } => {
                 if let Some(view) = self.view_of(nested_id.get()) {
@@ -569,13 +765,9 @@ impl LocalViews {
                     self.walk(outer, Some(view), event);
                 }
             }
-            // What the subnet of a subnet place logged. Routed to nothing:
-            // no view is opened on a subnet yet, and this is where one would
-            // get its events, by its nested id, as a token's net gets them
-            // above.
-            Event::Subnet { .. } => {}
             _ => {}
         }
+        self.tell_ports(outer, level, event);
         if matches!(
             event,
             Event::Fired { .. } | Event::Distributed { .. } | Event::Failed { .. }
@@ -589,6 +781,59 @@ impl LocalViews {
                 }
             }
         }
+    }
+
+    /// Hands every change of a port that the net at `level` (the net in
+    /// process for `None`) told, naming the port by the place it has for it,
+    /// to the view of the port's subnet, if one is open: as an `Added`,
+    /// `Removed` or `Mutated` of the port in the subnet's own ids, a touch
+    /// by that net's firing under way, and one more for the view's version
+    /// (DESIGN §3.12). The subnet tells none of these itself: a change is
+    /// told once, by the net whose transition made it.
+    fn tell_ports(&mut self, outer: &Net, level: Option<InnerViewId>, event: &Event) {
+        for (window, token, change) in changes(event) {
+            let Some((view, place)) = self.port_target(outer, level, window) else {
+                continue;
+            };
+            let told = match change {
+                Change::Added => Event::Added { place, token },
+                Change::Removed => Event::Removed { place, token },
+                Change::Mutated => Event::Mutated { place, token },
+            };
+            if let Some(open) = self.views.get_mut(&view) {
+                open.net.mirror.events.push(told.clone());
+                open.told += 1;
+            }
+            self.touch(view, &told);
+        }
+    }
+
+    /// The open view of the subnet whose port the place `window` of the
+    /// net at `level` is, and the port's place in that subnet; `None` for a
+    /// place that is no port, or a subnet no view is open on.
+    fn port_target(
+        &self,
+        outer: &Net,
+        level: Option<InnerViewId>,
+        window: PlaceId,
+    ) -> Option<(InnerViewId, PlaceId)> {
+        let (subnet, place) = match level {
+            None => {
+                let (_, info) = outer.places().find(|(id, _)| *id == window)?;
+                let subnet = outer.subnet(info.port_of?)?;
+                (subnet.id().get(), subnet.place_named(info.name)?)
+            }
+            Some(view) => {
+                let mirror = &self.views.get(&view)?.net.mirror;
+                let record = mirror.place(window)?;
+                let PlaceKind::Port(holder) = record.kind else {
+                    return None;
+                };
+                let subnet = mirror.place(holder)?.subnet.as_ref()?;
+                (subnet.nested_id.parse::<u32>().ok()?, record.port_in?)
+            }
+        };
+        Some((self.view_of(subnet)?, place))
     }
 
     /// Notes a change inside a view's net that is not one of its own
@@ -692,11 +937,13 @@ impl LocalViews {
             net: inner.id(),
             topology: inner.topology_counter(),
         };
-        if view.read_at != inner.state_counter() || view.epoch != epoch {
+        let version = version_of(inner, view.told);
+        if view.read_at != version || view.epoch != epoch {
             let events = std::mem::take(&mut view.net.mirror.events);
             view.net.mirror = Mirror::from_local(inner, &view.name);
+            view.net.mirror.marking_version = version;
             view.net.mirror.events = events;
-            view.read_at = inner.state_counter();
+            view.read_at = version;
             view.epoch = epoch;
             self.revision += 1;
         }
@@ -898,5 +1145,119 @@ mod tests {
         );
         views.new_frame();
         assert!(views.events(id).is_empty(), "kept for one frame");
+    }
+
+    /// A world whose `Level 1` holds a `Floor` of its own: a door into the
+    /// level's `Hall`, a port, and stairs from the hall into the floor's
+    /// `Stairs`, its port. With the world's door, the level and its hall.
+    fn tower() -> (Net, PlaceId, PlaceId, PlaceId) {
+        let mut floor = NetBuilder::new();
+        let stairs = floor.place::<u32>("Stairs");
+        floor.port(stairs);
+        let floor = floor.build().expect("a floor");
+        let mut level = NetBuilder::new();
+        let hall = level.place::<u32>("Hall");
+        level.port(hall);
+        let up = level.subnet_place("Floor", floor);
+        let stairs = level.port_of::<u32>(up, "Stairs");
+        level.transition("Go Up", (TakeEdge(hall),), (stairs,), |n: u32| (n,));
+        let level = level.build().expect("a level");
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let level_1 = b.subnet_place("Level 1", level);
+        let hall = b.port_of::<u32>(level_1, "Hall");
+        b.seed(door, [7]);
+        b.transition("Enter", (TakeEdge(door),), (hall,), |n: u32| (n,));
+        (
+            b.build().expect("a world"),
+            door.id(),
+            level_1.id(),
+            hall.id(),
+        )
+    }
+
+    #[test]
+    fn a_subnets_view_is_opened_by_its_place_alone_at_any_depth_and_named_by_its_places() {
+        let (net, door, level, _) = tower();
+        let mut views = LocalViews::default();
+        assert_eq!(
+            views.subnet_blocker(&net, None, door),
+            Some(NO_SUBNET.to_string())
+        );
+        let id = views.open_subnet(&net, None, level).expect("opens");
+        assert_eq!(views.open_subnet(&net, None, level), Ok(id), "held again");
+        assert_eq!(views.name(id), Some("Level 1"));
+        // The floor, a subnet place of the level's net, from the level's view.
+        let floor = PlaceId::new(1);
+        let below = views.open_subnet(&net, Some(id), floor).expect("opens");
+        assert_eq!(
+            views.breadcrumb(&net, below).as_deref(),
+            Some("Level 1 > Floor")
+        );
+        assert_eq!(
+            views.net_view(&net, below).map(|view| view.places().len()),
+            Some(1)
+        );
+        // The canvas goes down to it, and back up.
+        assert!(views.descend_subnet(&net, level));
+        assert_eq!(views.canvas_view(), Some(id));
+        assert!(
+            !views.descend_subnet(&net, PlaceId::new(0)),
+            "the hall holds no subnet"
+        );
+        assert_eq!(views.notice(), Some(NO_SUBNET));
+        assert!(views.ascend());
+        assert_eq!(
+            views.status(id),
+            Some(InnerStatus::Live),
+            "held by the open above"
+        );
+    }
+
+    #[test]
+    fn a_port_change_the_net_around_tells_reaches_the_subnets_view_in_its_own_ids() {
+        let (mut net, _, level, hall) = tower();
+        let mut views = LocalViews::default();
+        let id = views.open_subnet(&net, None, level).expect("opens");
+        let before = views
+            .net_view(&net, id)
+            .map(|view| view.version())
+            .expect("a view");
+        views.new_frame();
+        // `Enter` puts the hero into the hall, told by the world alone.
+        net.step().expect("Enter fires");
+        let events: Vec<Event> = net.drain_events().collect();
+        assert!(matches!(&events[..], [Event::Fired { produced, .. }] if produced[0].0 == hall));
+        views.route(&net, &events);
+        views.follow(&net);
+        let inner_hall = PlaceId::new(0);
+        assert!(
+            matches!(views.events(id), [Event::Added { place, .. }] if *place == inner_hall),
+            "{:?}",
+            views.events(id)
+        );
+        let view = views.net_view(&net, id).expect("a view");
+        assert_eq!(view.count(inner_hall), 1, "read again");
+        assert_eq!(view.version(), before + 1, "one change, one version");
+        let touch = views.outer_touch(id).expect("touched from above");
+        assert_eq!(
+            (touch.transition.as_deref(), &touch.places[..]),
+            (Some("Enter"), &[inner_hall][..])
+        );
+        // The level's own firing takes it on: told by the level, lifted
+        // into the world's log, routed to the view as the level's own.
+        views.new_frame();
+        net.step_deep().expect("Go Up fires");
+        let events: Vec<Event> = net.drain_events().collect();
+        assert!(matches!(&events[..], [Event::Subnet { place, .. }] if *place == level));
+        views.route(&net, &events);
+        views.follow(&net);
+        assert!(matches!(views.events(id), [Event::Fired { .. }]));
+        let view = views.net_view(&net, id).expect("a view");
+        assert_eq!(view.count(inner_hall), 0);
+        assert_eq!(
+            view.subnet(PlaceId::new(1)).map(|floor| floor.count),
+            Some(1)
+        );
     }
 }

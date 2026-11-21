@@ -46,6 +46,17 @@ at the top-left draws ([below](#a-nets-own-controls)): `+ Car` adds a car,
 named as typed, and `Change` turns the light. The light's token is drawn in
 its lamp's colour, and its place filled with it.
 
+```
+cargo run --example levels
+```
+
+A small world of two levels, in process: each level is a subnet place, a
+place that holds a net of its own, built from one definition. Heroes at
+the door enter the first level by its lobby, climb from its exit hall into
+the lobby of the second, and leave its exit hall for outside. Each level is
+drawn closed, as a box with a circle for each port; select one and press
+`Enter` to see inside it ([below](#subnet-places)).
+
 ## Controls
 
 | Control | What it does |
@@ -63,12 +74,12 @@ its lamp's colour, and its place filled with it.
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
 | **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides (`, projected` while the net is projected through it). One click clears it. |
 | **Project** button, in the filter bar | Remote nets only, on a pipe or on petritype-server: project the net shown through the token filter on the connection, so that the far end stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over a connection that takes no `set_filter`, or while no filter is set ([below](#keys-and-the-token-filter)). |
-| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. In the side panel, select within the inner net it shows. |
-| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. |
+| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a subnet place's box, select the subnet place; on a port's circle in the box, the port. In the side panel, select within the inner net it shows. |
+| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. On a subnet place's box: descend into its subnet. |
 | `Escape` | Clear the selection. |
-| **Descend** button, or `Enter` | With a token that holds nets selected, show the first of its nets on the canvas in place of the net shown: one level further down, at whatever level the canvas is. There for a remote net, and for a net in process with a nested place: dim, and lit in the theme's active colour while such a token is hovered or selected. Works in a read-only view. |
-| **Window** button | Open the selected token's first inner net in a window of its own, titled with its path and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
-| **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default) and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. |
+| **Descend** button, or `Enter` | With a token that holds nets selected, show the first of its nets on the canvas in place of the net shown: one level further down, at whatever level the canvas is. With a subnet place selected, show its subnet the same way. There for a remote net, and for a net in process with a nested place or a subnet place: dim, and lit in the theme's active colour while such a token, or a subnet place, is hovered or selected. Works in a read-only view. |
+| **Window** button | Open the selected token's first inner net, or the selected subnet place's subnet, in a window of its own, titled with where it is and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
+| **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default), or the subnet of the selected subnet place, and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. |
 | **Up** button, or `Backspace` | One level back up after a descend. The button is there only while descended. Works in a read-only view. |
 | Legend header, **`v Controls (2)`**, or `L` | Fold or unfold the legend: the controls the net declares, in a panel under the bar at the left (right of the filter bar while that is open). There only while the net declares a control; open at first. Works in a read-only view. |
 | `M` | Hide or show the thumbnail panel at the canvas's bottom-right corner ([below](#the-activity-thumbnail)). Shown at first. Works in a read-only view. |
@@ -79,11 +90,11 @@ its lamp's colour, and its place filled with it.
 | `,` and `.`, or the steps in the thumbnail's controls | One bin, or one entry, back and on, turning the history on at the newest first if it is off. |
 | The thumbnail's controls, above the panel while the pointer is over it or them | A slider across the top, which a click or a drag moves the history along; then seven buttons: **«** to the oldest kept, **‹** a step back, **play** (a triangle, two bars while playing, lit then) from where it stands, a bin by the replay speed or an entry a step, stopping at the newest, **›** a step forward, **»** to the newest, which is the live thumbnail, the history off, then the mode (an hourglass by time, a ladder by event) and the cog; and a line saying what is shown, or `live`. The slider, play, the steps and the jump to the oldest turn the history on at the newest first. Each symbol is drawn, the bundled font being plain ASCII. Works in a read-only view. |
 | `1` to `9` | Press the legend's rows, in order: a button is pressed, a toggle flipped, a select moved on to its next option, and a slider's or a text control's box typed in ([below](#a-nets-own-controls)). Off while a box is typed in, and in a read-only view. |
-| Inspector's **Descend**, **Window**, **Panel** | Under each net a selected token holds: show that net on the canvas, in a window, or in the side panel. Each chooses it for the panel. |
+| Inspector's **Descend**, **Window**, **Panel** | Under each net a selected token holds: show that net on the canvas, in a window, or in the side panel. Each chooses it for the panel. Under a selected subnet place, the same for its subnet. |
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, or the activity settings window, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
 | Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The thumbnail's controls say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden). Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
+| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
 many transitions are `in flight`, the token filter if one is active
@@ -114,7 +125,11 @@ parameters. For a token: its place, its keys, its full label, and, with this
 crate's `serde` feature, its JSON if the place is serializable; for a token
 that holds nets, its nets, each with Descend, Window and Panel buttons, and
 a peek inside the one the side panel shows (`Inside cabin`: each place with
-its count, then the fireable transitions). The selected
+its count, then the fireable transitions). For a subnet place: its
+template's name, its stepping rule, the count of tokens inside, each port
+with its count, and its subnet with Descend, Window and Panel buttons. For a
+port: its name, the subnet place it belongs to, and the rest as for any
+place, its tokens listed under the subnet's ids. The selected
 node gets a ring in the theme's selection colour. While a token filter is
 active, a place lists only its matching tokens and says how many are
 hidden, and a hidden token cannot be selected.
@@ -397,6 +412,45 @@ a car to `Waiting` named as typed, or `Car N` when nothing is, and
 and `Light` is filled with it. In the example the controls are the only
 input: cars arrive by `+ Car`, and the light changes by `Change` or by
 Step.
+
+## Subnet places
+
+A subnet place holds a net of its own, its subnet, which the net around it
+reaches only through the subnet's port places (`NetBuilder::subnet_place`,
+`port_of`). `cargo run --example levels` shows one.
+
+- **Closed.** The subnet place is drawn as a box with rounded corners: its
+  name as the title, the count of tokens inside under it (its ports
+  included), and a small circle for each port with that port's count beside
+  it, on the side of the box that faces the transitions it joins. The net's
+  arrows on a port end at its circle. A port's tokens are the subnet's, so
+  no disc is drawn in its circle: a token put into a port travels the arrow
+  into the circle and goes out of sight, and one taken leaves from it. The
+  box flashes when a transition fires inside it, and a port a firing inside
+  took from or put into lights up. A click on the box selects the subnet
+  place; one on a circle, the port. The tooltip names a port.
+- **Opened.** With the subnet place selected, `Enter`, a double-click or
+  **Descend** shows the subnet on the canvas, **Window** in a window and
+  **Panel** in the side panel, as for a token that holds nets; `Backspace`
+  goes back up. Inside, each port is drawn as a place with a second ring,
+  the border of the subnet. A subnet place inside the subnet opens the same
+  way, at any depth, and the breadcrumb names each level by its subnet
+  place, `Level 1 > Floor`. A subnet lives as long as its net, so its view
+  closes only on a reset.
+- **Both views of a port.** A port is in both nets. A change of it is told
+  once, by the net whose transition made it, and the viewer applies it to
+  both views: a hero the net around puts into a lobby shows inside the
+  opened level at once, and one the level takes out leaves the lobby's
+  count outside.
+- **The rest.** The thumbnail gives a closed subnet place one cell, lit by
+  what happens at its ports and inside it; the history shows counts at the
+  ports' circles. The token filter treats a port as a place, its count
+  reading `1/3` under a filter, and a cluster filter shows a box with all
+  its ports.
+
+Subnet places are drawn for a net in process. The runners this viewer is
+built against answer `unsupported` to the `load` of a net with a subnet
+place, so a remote one is not shown yet.
 
 ## A net in another process
 

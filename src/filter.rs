@@ -445,6 +445,7 @@ pub(crate) fn count_hidden(
     mut left: RemovedComponents<TokenView>,
     hidden: Query<&TokenView, (With<FilteredOut>, Without<InPane>)>,
     mut projected: Local<Option<(u64, u64)>>,
+    mut ports: Local<Option<u64>>,
 ) {
     let unmarked = unmarked.read().count() > 0;
     let left = left.read().count() > 0;
@@ -452,21 +453,43 @@ pub(crate) fn count_hidden(
     let net = net.view();
     let remote = net.remote().filter(|remote| remote.is_projected());
     let moved = remote.map(|remote| (net.version(), remote.revision()));
+    // A port's tokens have no entities to mark: they are judged from the
+    // net whenever it moves (DESIGN §3.12).
+    let ported = (active && !index.windows.is_empty()).then(|| net.version());
     let changed = filter.is_changed()
         || index.is_changed()
         || !marked.is_empty()
         || unmarked
         || left
         || counts.active != active
-        || *projected != moved;
+        || *projected != moved
+        || *ports != ported;
     if !changed {
         return;
     }
     *projected = moved;
+    *ports = ported;
     let mut per_place: HashMap<PlaceId, usize> = HashMap::new();
     for view in &hidden {
         if index.places.contains_key(&view.place) {
             *per_place.entry(view.place).or_default() += 1;
+        }
+    }
+    if active {
+        let effective = filter.effective();
+        for &place in index
+            .windows
+            .iter()
+            .filter(|place| index.places.contains_key(place))
+        {
+            let hidden = net
+                .tokens(place)
+                .into_iter()
+                .filter(|&token| !net.matches(&effective, place, token))
+                .count();
+            if hidden > 0 {
+                per_place.insert(place, hidden);
+            }
         }
     }
     if active {

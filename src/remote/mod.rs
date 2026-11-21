@@ -880,7 +880,42 @@ impl RemoteNet {
             self.revision += 1;
             return false;
         }
-        match self.open_inner_net(self.canvas_net(), place, token, net) {
+        let opened = self.open_inner_net(self.canvas_net(), place, token, net);
+        self.descend_to(opened)
+    }
+
+    /// Why [`descend_subnet`](RemoteNet::descend_subnet) into the subnet
+    /// of `place`, a place of the net the canvas shows, would do nothing,
+    /// or `None` if it would descend (DESIGN §3.12).
+    pub fn descend_subnet_blocker(&self, place: PlaceId) -> Option<String> {
+        if !self.transport.addresses_inner_nets() {
+            return Some(inner::CANNOT_NAME_INNER_NETS.to_string());
+        }
+        if self.shown.last() != self.canvas_net().as_ref() {
+            return Some(inner::WAITING.to_string());
+        }
+        self.subnet_blocker(self.canvas_net(), place)
+    }
+
+    /// Shows the subnet of the subnet place `place` of the net shown on
+    /// the canvas, one level further down, as
+    /// [`descend_net`](RemoteNet::descend_net) shows a token's net, and
+    /// returns whether it will (DESIGN §3.12).
+    pub fn descend_subnet(&mut self, place: PlaceId) -> bool {
+        if let Some(reason) = self.descend_subnet_blocker(place) {
+            info!("not descending: {reason}");
+            self.notice = Some(reason);
+            self.revision += 1;
+            return false;
+        }
+        let opened = self.open_subnet(self.canvas_net(), place);
+        self.descend_to(opened)
+    }
+
+    /// The canvas goes one level down, to the view `opened` opened, once
+    /// its state is in; or says why not.
+    fn descend_to(&mut self, opened: Result<InnerViewId, String>) -> bool {
+        match opened {
             Ok(id) => {
                 info!(
                     "descending into {}",
@@ -1979,10 +2014,10 @@ impl RemoteNet {
                 return;
             }
         };
-        if net.mirror.tokens.contains_key(&token) {
+        if let Some(place) = net.mirror.place_of(token) {
             // The answer lists the token in full, and is later than every
             // `nested` read before it.
-            net.mirror.set_nets(token, decoded.nets);
+            net.mirror.set_nets(place, token, decoded.nets);
         }
         let value = match (decoded.kind.as_str(), decoded.value, decoded.text) {
             ("json", Some(value), _) => TokenValue::Json(value),

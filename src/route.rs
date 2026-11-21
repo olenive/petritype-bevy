@@ -33,10 +33,29 @@ const _: () = assert!(CURVE_SEGMENTS + 3 <= Tween::MAX_POINTS);
 /// The outline of a node, as far as an arrow is concerned.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Shape {
-    /// A place or a ghost, of this radius.
+    /// A place, a port's circle or a ghost, of this radius.
     Circle(f32),
     /// A transition.
     Box,
+    /// A subnet place's box, of these half sizes (DESIGN §3.12). No edge
+    /// names a subnet place, so no arrow ends on one; it is here so that
+    /// every place has a shape.
+    Rect(Vec2),
+}
+
+impl Shape {
+    /// The outline of `place` as the layout drew it: its own radius, which
+    /// for a port in its subnet place's box is the port's circle's, or the
+    /// box of a subnet place.
+    pub(crate) fn place(layout: &Layout, place: PlaceId) -> Shape {
+        match layout.radius_of_place(place) {
+            Some(radius) => Shape::Circle(radius),
+            None => match layout.subnet_box(place) {
+                Some(drawn) => Shape::Rect(drawn.size.to_bevy() / 2.0),
+                None => Shape::Circle(layout.place_radius),
+            },
+        }
+    }
 }
 
 /// Where a ray from a node's centre toward `toward` leaves the node's
@@ -50,7 +69,10 @@ pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2
     let reach = if let Shape::Circle(radius) = shape {
         radius
     } else {
-        let half = layout.transition_size.to_bevy() / 2.0;
+        let half = match shape {
+            Shape::Rect(half) => half,
+            _ => layout.transition_size.to_bevy() / 2.0,
+        };
         let along_x = if direction.x.abs() > f32::EPSILON {
             half.x / direction.x.abs()
         } else {
@@ -119,7 +141,7 @@ pub(crate) fn edge_arrow(
         Some(ghost) => (ghost.to_bevy(), Shape::Circle(layout.ghost_radius)),
         None => (
             layout.position_of_place(place)?.to_bevy(),
-            Shape::Circle(layout.place_radius),
+            Shape::place(layout, place),
         ),
     };
     let centre = layout.position_of_transition(transition)?.to_bevy();
@@ -410,7 +432,7 @@ mod tests {
             .run_system_once(
                 |layout: Res<LayoutRes>,
                  edges: Query<&EdgeView>,
-                 nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
+                 nodes: Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
                  places: Query<&PlaceView>,
                  ghosts: Query<&GhostView>,
                  transitions: Query<&TransitionView>| {
@@ -516,5 +538,50 @@ mod tests {
             [centre]
         );
         assert!(route_in(&layout, Vec2::ONE, stranger, TransitionId::new(9)).is_none());
+    }
+
+    #[test]
+    fn an_arrow_on_a_port_ends_on_its_circle_and_a_token_goes_in_there() {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut level = NetBuilder::new();
+        let lobby = level.place::<u32>("Lobby");
+        level.port(lobby);
+        let level = level.build().expect("a level");
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let level_1 = b.subnet_place("Level 1", level);
+        let lobby = b.port_of::<u32>(level_1, "Lobby");
+        let enter = b
+            .transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,))
+            .id();
+        let net = b.build().expect("a world");
+        let mut layout = Layout::default();
+        layout.compute(&net);
+        let circle = layout
+            .position_of_place(lobby.id())
+            .expect("a circle")
+            .to_bevy();
+        assert_eq!(
+            Shape::place(&layout, lobby.id()),
+            Shape::Circle(layout.port_radius)
+        );
+        assert_eq!(
+            Shape::place(&layout, door.id()),
+            Shape::Circle(layout.place_radius)
+        );
+        let arrow = edge_arrow(&layout, lobby.id(), enter, GhostSide::Output).expect("an arrow");
+        let tip = *arrow.last().expect("a tip");
+        assert!(
+            (tip.distance(circle) - (layout.port_radius + 2.0)).abs() < 1e-3,
+            "the tip is on the port's circle, not a place's"
+        );
+        let route = route_out(&layout, enter, lobby.id(), GhostSide::Output).expect("a route");
+        assert_eq!(route.last().copied(), Some(tip));
+        // A subnet place's own shape is its box.
+        let drawn = layout.subnet_box(level_1.id()).expect("a box");
+        assert_eq!(
+            Shape::place(&layout, level_1.id()),
+            Shape::Rect(drawn.size.to_bevy() / 2.0)
+        );
     }
 }

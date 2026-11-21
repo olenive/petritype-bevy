@@ -18,6 +18,7 @@ use petritype::{
     EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, PressError,
     Stepping, TokenId, TransitionId, TransitionInfo,
 };
+use petritype_layout::{LayoutPlace, PlaceKind};
 use serde_json::json;
 
 use crate::local_views::LocalViews;
@@ -82,6 +83,30 @@ pub struct PlaceSummary {
     /// The keys it derives from its tokens, in declaration order; empty for
     /// a place that declares none (DESIGN §3.6).
     pub key_names: Vec<String>,
+    /// What kind of place it is, as the layout is told (DESIGN §3.12): an
+    /// ordinary place, a subnet place, which holds a net of its own and no
+    /// tokens, or the place this net has for a port of one of its subnet
+    /// places, [`PlaceKind::Port`] naming that subnet place. A port's
+    /// [`name`](PlaceSummary::name) is the port's own, unique only among
+    /// its subnet place's ports.
+    pub kind: PlaceKind,
+    /// Whether this net's definition marks the place a port, for a net
+    /// around it to reach it through a subnet place: the port seen from
+    /// inside, which is drawn with a second ring.
+    pub port: bool,
+}
+
+impl PlaceSummary {
+    /// The place as the layout takes it: its id, its name and its kind.
+    pub fn layout_place(&self) -> LayoutPlace {
+        LayoutPlace::new(self.id, self.name.clone(), self.kind)
+    }
+
+    /// Whether this is the place a net has for a port of one of its subnet
+    /// places: its tokens are the subnet's, under the subnet's ids.
+    pub fn is_window(&self) -> bool {
+        matches!(self.kind, PlaceKind::Port(_))
+    }
 }
 
 /// One net a token holds, as every source can describe it (DESIGN §3.5).
@@ -647,6 +672,76 @@ impl<'a> NetView<'a> {
         }
     }
 
+    /// The subnet a subnet place holds (DESIGN §3.12), as the fields a
+    /// token's net has: its name is the subnet place's, its nested id the
+    /// subnet's `NetId` for a net in process and the protocol's nested id
+    /// for a remote one, and `count` the tokens in its places, its ports
+    /// included and the subnets inside it left to their own counts. `None`
+    /// for a place that holds no subnet, or one the source cannot describe.
+    pub fn subnet(&self, place: PlaceId) -> Option<InnerNet> {
+        match self.source {
+            Source::Local(net) => {
+                let subnet = net.subnet(place)?;
+                let name = net
+                    .places()
+                    .find(|(id, _)| *id == place)
+                    .map(|(_, info)| info.name.to_string())
+                    .unwrap_or_default();
+                Some(InnerNet {
+                    name,
+                    nested_id: subnet.id().to_string(),
+                    path: None,
+                    template: local_template(subnet),
+                    count: tokens_in(subnet),
+                })
+            }
+            Source::Mirror { net, remote, .. } => {
+                let record = net.mirror.place(place)?;
+                let subnet = record.subnet.as_ref()?;
+                Some(InnerNet {
+                    name: record.name.clone(),
+                    nested_id: subnet.nested_id.clone(),
+                    // A net in process has no paths.
+                    path: remote.map(|_| subnet.path.clone()),
+                    template: subnet.template.clone(),
+                    count: subnet.count,
+                })
+            }
+        }
+    }
+
+    /// The places this net has for the ports of the subnet place
+    /// `subnet`, in the subnet's declaration order; empty for any other
+    /// place.
+    pub fn ports(&self, subnet: PlaceId) -> Vec<PlaceId> {
+        self.places()
+            .into_iter()
+            .filter(|place| place.kind == PlaceKind::Port(subnet))
+            .map(|place| place.id)
+            .collect()
+    }
+
+    /// The place this net has for the port that is the place `inner` of
+    /// the subnet of `subnet`: what an event the subnet told, in its own
+    /// ids, is about out here. `None` for a place of the subnet that is not
+    /// a port, and for a source that cannot say.
+    pub(crate) fn window_of(&self, subnet: PlaceId, inner: PlaceId) -> Option<PlaceId> {
+        match self.source {
+            Source::Local(net) => {
+                let name = net
+                    .subnet(subnet)?
+                    .places()
+                    .find(|(id, _)| *id == inner)?
+                    .1
+                    .name;
+                net.places()
+                    .find(|(_, info)| info.port_of == Some(subnet) && info.name == name)
+                    .map(|(id, _)| id)
+            }
+            Source::Mirror { net, .. } => net.mirror.window_of(subnet, inner),
+        }
+    }
+
     /// Whether the transition's switch is on.
     pub fn is_enabled(&self, transition: TransitionId) -> bool {
         match self.source {
@@ -791,12 +886,37 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
         nested: info.nested,
         stepping: info.stepping,
         key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
+        kind: kind_of(&info),
+        port: info.port,
     }
 }
 
-/// How many tokens a net in process holds, over all its places.
+/// What kind of place a net in process says a place is.
+pub(crate) fn kind_of(info: &PlaceInfo<'_>) -> PlaceKind {
+    match (info.subnet, info.port_of) {
+        (true, _) => PlaceKind::Subnet,
+        (false, Some(subnet)) => PlaceKind::Port(subnet),
+        (false, None) => PlaceKind::Ordinary,
+    }
+}
+
+/// The place of its subnet that the port `window` of a net in process is,
+/// in the subnet's own ids: the subnet's place of the port's name, names
+/// being unique within the subnet.
+pub(crate) fn port_in(net: &Net, window: PlaceId) -> Option<PlaceId> {
+    let (_, info) = net.places().find(|(id, _)| *id == window)?;
+    net.subnet(info.port_of?)?.place_named(info.name)
+}
+
+/// How many tokens a net in process holds, over all its places: its ports
+/// included, the places it has for the ports of its own subnet places left
+/// out, since those tokens are their subnets' and counted there (protocol
+/// §12.7).
 pub(crate) fn tokens_in(net: &Net) -> usize {
-    net.places().map(|(_, info)| info.count).sum()
+    net.places()
+        .filter(|(_, info)| info.port_of.is_none())
+        .map(|(_, info)| info.count)
+        .sum()
 }
 
 /// The template that built a net in process, which the core keeps only

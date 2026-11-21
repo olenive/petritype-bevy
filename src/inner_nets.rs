@@ -62,6 +62,22 @@ impl InnerNetsMut<'_> {
     }
 }
 
+/// What holds an inner net in a place of the net that holds it (DESIGN
+/// §3.5, §3.12): one of a token's nets, by its number in the token's own
+/// order, or the subnet of a subnet place, which the place holds alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Holder {
+    /// The net numbered `net` of `token`.
+    Token {
+        /// The token.
+        token: TokenId,
+        /// Which of its nets, from 0.
+        net: usize,
+    },
+    /// The place's subnet.
+    Subnet,
+}
+
 /// What a peek into a token's net has found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Peeked {
@@ -90,13 +106,14 @@ impl<'a> Inners<'a> {
 
     /// Whether the controls about inner nets are offered: always for a
     /// remote net, which learns of its nested places only once loaded; for a
-    /// net in process, when it has a nested place or the canvas shows an
-    /// inner net.
+    /// net in process, when it has a nested place or a subnet place, or the
+    /// canvas shows an inner net.
     pub(crate) fn offers_views(self) -> bool {
         match self {
             Inners::Remote(_) => true,
             Inners::Local { views, net } => {
-                views.canvas_view().is_some() || net.places().any(|(_, info)| info.nested)
+                views.canvas_view().is_some()
+                    || net.places().any(|(_, info)| info.nested || info.subnet)
             }
         }
     }
@@ -246,6 +263,25 @@ impl<'a> Inners<'a> {
         }
     }
 
+    /// Why a descend into the subnet of `place`, a place of the net the
+    /// canvas shows, would do nothing; what a window and the side panel ask
+    /// too (DESIGN §3.12).
+    pub(crate) fn subnet_blocker(self, place: PlaceId) -> Option<String> {
+        match self {
+            Inners::Remote(remote) => remote.descend_subnet_blocker(place),
+            Inners::Local { views, net } => views.descend_subnet_blocker(net, place),
+        }
+    }
+
+    /// Why a descend into the net `holder` names in `place` of the net the
+    /// canvas shows would do nothing, whichever kind of holder it is.
+    pub(crate) fn blocker(self, place: PlaceId, holder: Holder) -> Option<String> {
+        match holder {
+            Holder::Token { token, net } => self.descend_blocker(place, token, net),
+            Holder::Subnet => self.subnet_blocker(place),
+        }
+    }
+
     /// What a peek into the net `nested_id` of `token`, in `place` of the
     /// net the canvas shows, has found: a remote peek's last answer, or a
     /// net in process read now.
@@ -307,6 +343,24 @@ impl InnersMut<'_> {
         }
     }
 
+    /// Shows the subnet of the subnet place `place` of the net the canvas
+    /// shows on the canvas, one level down; whether it will (DESIGN §3.12).
+    pub(crate) fn descend_subnet(&mut self, place: PlaceId) -> bool {
+        match self {
+            InnersMut::Remote(remote) => remote.descend_subnet(place),
+            InnersMut::Local { views, net } => views.descend_subnet(net, place),
+        }
+    }
+
+    /// Shows the net `holder` names in `place` of the net the canvas shows,
+    /// one level down, whichever kind of holder it is.
+    pub(crate) fn descend_to(&mut self, place: PlaceId, holder: Holder) -> bool {
+        match holder {
+            Holder::Token { token, net } => self.descend(place, token, net),
+            Holder::Subnet => self.descend_subnet(place),
+        }
+    }
+
     /// Goes one level back up; whether the canvas showed an inner net.
     pub(crate) fn ascend(&mut self) -> bool {
         match self {
@@ -336,6 +390,48 @@ impl InnersMut<'_> {
                 let within = views.canvas_view();
                 views.open(outer, within, place, token, net)
             }
+        }
+    }
+
+    /// Opens, or holds, a view of the subnet of the subnet place `place` of
+    /// the net the canvas shows: what the side panel and a window hold for
+    /// a selected subnet place (DESIGN §3.12).
+    pub(crate) fn open_subnet(&mut self, place: PlaceId) -> Result<InnerViewId, String> {
+        if let Some(reason) = self.as_ref().subnet_blocker(place) {
+            return Err(reason);
+        }
+        match self {
+            InnersMut::Remote(remote) => {
+                let within = remote.canvas_net();
+                remote.open_subnet(within, place)
+            }
+            InnersMut::Local { views, net: outer } => {
+                let within = views.canvas_view();
+                views.open_subnet(outer, within, place)
+            }
+        }
+    }
+
+    /// Opens, or holds, a view of the net `holder` names in `place` of the
+    /// net the canvas shows, whichever kind of holder it is.
+    pub(crate) fn open_at(
+        &mut self,
+        place: PlaceId,
+        holder: Holder,
+    ) -> Result<InnerViewId, String> {
+        match holder {
+            Holder::Token { token, net } => self.open(place, token, net),
+            Holder::Subnet => self.open_subnet(place),
+        }
+    }
+
+    /// Opens, or holds, a view of the subnet of the subnet place `place` of
+    /// the loaded net, or the net in process, whatever the canvas shows:
+    /// what an [`OpenSubnetWindow`](crate::OpenSubnetWindow) asks.
+    pub(crate) fn open_outer_subnet(&mut self, place: PlaceId) -> Result<InnerViewId, String> {
+        match self {
+            InnersMut::Remote(remote) => remote.open_subnet(None, place),
+            InnersMut::Local { views, net: outer } => views.open_subnet(outer, None, place),
         }
     }
 

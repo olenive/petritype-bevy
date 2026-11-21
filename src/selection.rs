@@ -233,7 +233,8 @@ pub(crate) fn refuse_filtered_selection(
 ///
 /// A second click on the same token that holds nets within
 /// [`DOUBLE_CLICK`] is a double-click, which descends into it, as `Enter`
-/// does (DESIGN §3.5).
+/// does (DESIGN §3.5); so is one on the same subnet place, which descends
+/// into its subnet (DESIGN §3.12).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
@@ -281,21 +282,33 @@ pub(crate) fn select_at(
         let double = last
             .is_some_and(|(at, before)| before == picked && now.saturating_sub(at) <= DOUBLE_CLICK);
         *last = Some((now, picked));
-        if let (true, Selection::Token { place, token }, Some(mut inner)) =
-            (double, picked, inner.get())
-            && inner.as_ref().canvas().inner_count(place, token).is_some()
-        {
-            // The first of its nets, as `Enter` takes.
-            inner.descend(place, token, 0);
-            *last = None;
+        let (true, Some(mut inner)) = (double, inner.get()) else {
+            continue;
+        };
+        match picked {
+            Selection::Token { place, token }
+                if inner.as_ref().canvas().inner_count(place, token).is_some() =>
+            {
+                // The first of its nets, as `Enter` takes.
+                inner.descend(place, token, 0);
+                *last = None;
+            }
+            Selection::Place(place) if inner.as_ref().canvas().subnet(place).is_some() => {
+                inner.descend_subnet(place);
+                *last = None;
+            }
+            _ => {}
         }
     }
 }
 
 /// What is at `world`: the nearest drawn token within reach, else a
-/// transition whose box contains it, else a place whose circle does, else
-/// the place a ghost whose circle does is a ghost of. Tokens come first
-/// because they sit on top of their places.
+/// transition whose box contains it, else a place whose circle does, each
+/// by its own radius (a port's circle in its subnet place's box is
+/// smaller), else the place a ghost whose circle does is a ghost of, else a
+/// subnet place whose box does. Tokens come first because they sit on top
+/// of their places; a box comes last, so that a port's circle in it wins
+/// over it, and so does anything else drawn over it (DESIGN §3.12).
 ///
 /// The hover tooltip and the click share this, so what the tooltip
 /// describes is what a click selects.
@@ -325,14 +338,27 @@ pub(crate) fn pick(
         }
     }
 
-    for (place, at) in places {
-        if at.distance(world) <= layout.place_radius {
+    let places: Vec<(PlaceId, Vec2)> = places.into_iter().collect();
+    for &(place, at) in &places {
+        if layout
+            .radius_of_place(place)
+            .is_some_and(|radius| at.distance(world) <= radius)
+        {
             return Selection::Place(place);
         }
     }
     for (place, at) in ghosts {
         if at.distance(world) <= layout.ghost_radius {
             return Selection::Place(place);
+        }
+    }
+    for &(place, at) in &places {
+        if let Some(drawn) = layout.subnet_box(place) {
+            let half = drawn.size.to_bevy() / 2.0;
+            let offset = (world - at).abs();
+            if offset.x <= half.x && offset.y <= half.y {
+                return Selection::Place(place);
+            }
         }
     }
     Selection::None
@@ -366,5 +392,57 @@ mod tests {
             [(place, at)],
         );
         assert_eq!(missed, Selection::None);
+    }
+
+    #[test]
+    fn a_ports_circle_is_picked_over_its_box_and_the_box_elsewhere_in_it() {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut level = NetBuilder::new();
+        let lobby = level.place::<u32>("Lobby");
+        let exit = level.place::<u32>("Exit Hall");
+        level.port(lobby);
+        level.port(exit);
+        level.transition("Fight", (TakeEdge(lobby),), (exit,), |n: u32| (n,));
+        let level = level.build().expect("a level");
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let level_1 = b.subnet_place("Level 1", level);
+        let lobby = b.port_of::<u32>(level_1, "Lobby");
+        let exit = b.port_of::<u32>(level_1, "Exit Hall");
+        let outside = b.place::<u32>("Outside");
+        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
+        b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
+        let net = b.build().expect("a world");
+        let mut layout = Layout::default();
+        layout.compute(&net);
+        let at = |place: PlaceId| layout.position_of_place(place).expect("placed").to_bevy();
+        let places: Vec<(PlaceId, Vec2)> = net.places().map(|(id, _)| (id, at(id))).collect();
+        let pick_at = |world: Vec2| {
+            pick(
+                &layout,
+                world,
+                std::iter::empty(),
+                std::iter::empty(),
+                places.iter().copied(),
+                std::iter::empty(),
+            )
+        };
+        let drawn = layout.subnet_box(level_1.id()).expect("a box").clone();
+        // On a port's circle: the port, though the box is under it too.
+        for port in [lobby.id(), exit.id()] {
+            let circle = at(port);
+            assert!(drawn.bounds().contains(circle.to_array().into()));
+            assert_eq!(pick_at(circle), Selection::Place(port));
+            let edge = circle + Vec2::new(layout.port_radius - 1.0, 0.0);
+            assert_eq!(pick_at(edge), Selection::Place(port), "by its own radius");
+        }
+        // On the box's title, away from the circles: the subnet place.
+        let title = drawn.title.center().to_bevy();
+        assert_eq!(pick_at(title), Selection::Place(level_1.id()));
+        // Just outside the box: nothing.
+        let outside_box = drawn.centre.to_bevy() + Vec2::new(drawn.size.x / 2.0 + 2.0, 0.0);
+        assert_eq!(pick_at(outside_box), Selection::None);
+        // A place is still picked within its own radius.
+        assert_eq!(pick_at(at(door.id())), Selection::Place(door.id()));
     }
 }

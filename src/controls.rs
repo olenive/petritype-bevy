@@ -16,13 +16,17 @@
 //! it is, and `Backspace` (and an Up button, there only while an inner net
 //! is shown) goes one level back up; the Window button opens the selected
 //! token's first inner net in a window of its own, and `P` and the Panel
-//! button unfold and fold the side panel (DESIGN §3.5). They are always
-//! there for a remote net, and for a net in process that has a nested
-//! place: dim when nothing they could act on is hovered or selected, lit in
-//! the theme's active colour when a token that holds nets is, so that a
-//! user learns the net allows it. None of them drives the net, so they work
-//! in a read-only view too. The inspector has the same for each of a
-//! token's nets.
+//! button unfold and fold the side panel (DESIGN §3.5). On a selected
+//! subnet place each does the same with its subnet (DESIGN §3.12): `Enter`,
+//! a double-click on its box and Descend show the subnet on the canvas,
+//! Window opens it in a window, and the side panel shows it. They are
+//! always there for a remote net, and for a net in process that has a
+//! nested place or a subnet place: dim when nothing they could act on is
+//! hovered or selected, lit in the theme's active colour when a token that
+//! holds nets, or a subnet place, is, so that a user learns the net allows
+//! it. None of them drives the net, so they work in a read-only view too.
+//! The inspector has the same for each of a token's nets and for a subnet
+//! place's subnet.
 //!
 //! `K` and the Filter button show or hide the filter bar. While the
 //! [`TokenFilter`] is active, a banner button before the status line says
@@ -59,6 +63,8 @@ use std::time::Duration;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use petritype::PlaceId;
+use petritype_layout::PlaceKind;
 
 use crate::activity_window::ActivityWindow;
 use crate::camera::{UiPointer, ViewCamera};
@@ -68,7 +74,7 @@ use crate::filter::{
 };
 use crate::filter_bar::FilterButton;
 use crate::history_view::HiddenForHistory;
-use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
+use crate::inner_nets::{Holder, InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
 use crate::inner_views::{Hovered, InnerWindows, SidePanel};
 use crate::legend::{Legend, LegendDraft};
 use crate::mirror::{LayoutRes, MirrorSystems};
@@ -122,11 +128,14 @@ pub(crate) enum ControlButton {
     /// Shows or hides the inspector panel.
     Inspector,
     /// Shows the selected token's inner net on the canvas:
-    /// [`RemoteNet::descend`]. Lit while a token it would descend into is
-    /// hovered or selected.
+    /// [`RemoteNet::descend`], or the selected subnet place's subnet:
+    /// [`RemoteNet::descend_subnet`]. Lit while a token or a subnet place it
+    /// would descend into is hovered or selected.
     Descend,
-    /// Opens the selected token's inner net in a window of its own:
-    /// [`OpenInnerWindow`](crate::OpenInnerWindow), for the net the canvas
+    /// Opens the selected token's inner net, or the selected subnet place's
+    /// subnet, in a window of its own:
+    /// [`OpenInnerWindow`](crate::OpenInnerWindow) and
+    /// [`OpenSubnetWindow`](crate::OpenSubnetWindow), for the net the canvas
     /// shows. Lit by the same rule as Descend.
     Window,
     /// Goes back up to the outer net: [`RemoteNet::ascend`].
@@ -568,7 +577,8 @@ fn sync_nest_controls(
 }
 
 /// Whether Descend and Window would act on a token hovered or selected on
-/// the canvas: one that holds nets, which the canvas could descend into.
+/// the canvas, one that holds nets, or on a subnet place (DESIGN §3.12),
+/// which the canvas could descend into.
 fn nest_lit(inner: Option<Inners>, selection: Selection, hovered: Selection) -> bool {
     let Some(inner) = inner else {
         return false;
@@ -579,8 +589,29 @@ fn nest_lit(inner: Option<Inners>, selection: Selection, hovered: Selection) -> 
             net.inner_count(place, token).is_some()
                 && inner.descend_blocker(place, token, 0).is_none()
         }
+        Selection::Place(place) => {
+            net.subnet(place).is_some() && inner.subnet_blocker(place).is_none()
+        }
         _ => false,
     })
+}
+
+/// What a selection on the canvas names that holds an inner net: a token,
+/// its first net, or a subnet place, its subnet; `None` for anything else,
+/// a place that holds no subnet among them.
+fn held_by(selection: Selection, inner: Inners) -> Option<(PlaceId, Holder)> {
+    match selection {
+        Selection::Token { place, token } => Some((place, Holder::Token { token, net: 0 })),
+        Selection::Place(place)
+            if inner
+                .canvas()
+                .place(place)
+                .is_some_and(|info| info.kind == PlaceKind::Subnet) =>
+        {
+            Some((place, Holder::Subnet))
+        }
+        _ => None,
+    }
 }
 
 /// Spawns the filter banner just before the status line while the token
@@ -640,23 +671,33 @@ fn sync_filter_banner(
     commands.entity(bar).insert_children(at, &[banner]);
 }
 
-/// Shows the selected token's first inner net, one level down, or says on
-/// the status line why not.
+/// Shows the selected token's first inner net, or the selected subnet
+/// place's subnet, one level down, or says on the status line why not.
 fn descend_selected(selection: Selection, inner: Option<InnersMut>) {
-    if let (Selection::Token { place, token }, Some(mut inner)) = (selection, inner) {
-        inner.descend(place, token, 0);
+    let Some(mut inner) = inner else {
+        return;
+    };
+    if let Some((place, holder)) = held_by(selection, inner.as_ref()) {
+        inner.descend_to(place, holder);
     }
 }
 
-/// Asks for a window on the selected token's first inner net, at whatever
-/// level the canvas is, by the rule Descend follows, or says on the status
-/// line why not.
+/// Asks for a window on the selected token's first inner net, or on the
+/// selected subnet place's subnet, at whatever level the canvas is, by the
+/// rule Descend follows, or says on the status line why not.
 fn window_on_selected(selection: Selection, inner: Option<InnersMut>, windows: &mut InnerWindows) {
-    if let (Selection::Token { place, token }, Some(mut inner)) = (selection, inner) {
-        match inner.as_ref().descend_blocker(place, token, 0) {
-            Some(reason) => inner.set_notice(reason),
-            None => windows.ask(place, token, 0),
-        }
+    let Some(mut inner) = inner else {
+        return;
+    };
+    let Some((place, holder)) = held_by(selection, inner.as_ref()) else {
+        return;
+    };
+    match inner.as_ref().blocker(place, holder) {
+        Some(reason) => inner.set_notice(reason),
+        None => match holder {
+            Holder::Token { token, net } => windows.ask(place, token, net),
+            Holder::Subnet => windows.ask_subnet(place),
+        },
     }
 }
 
@@ -814,8 +855,9 @@ fn press_buttons(
 /// activity settings window, `H` turns the thumbnail's history on and off,
 /// `E` flips it between bins and entries, `,` and `.` step it a bin or an
 /// entry back and on, turning it on at the newest first, `Enter` shows the
-/// selected token's first inner net and `Backspace` goes one level back
-/// up, `-` makes a move 100 ms longer and `+` (`=`) 100 ms shorter. (`F`,
+/// selected token's first inner net, or the selected subnet place's
+/// subnet, and `Backspace` goes one level back up, `-` makes a move 100 ms
+/// longer and `+` (`=`) 100 ms shorter. (`F`,
 /// which frames the net, is read by the camera.) Under
 /// [`ViewMode::ReadOnly`], `Space`, `Right` and `R` do nothing. Keys
 /// pressed in an inner window are not the bar's, nor are any while the
@@ -1421,23 +1463,45 @@ fn describe(
                 None => format!("{name}\n{}", state_label(state_of(id))),
             })
         }
-        Selection::Place(id) => Some(match history {
-            Some(fold) => {
+        Selection::Place(id) => Some(match (history, subnet_tip(net, id)) {
+            (_, Some(tip)) => tip,
+            (Some(fold), None) => {
                 let name = net.place(id).map(|info| info.name).unwrap_or_default();
                 let count = fold.place(id).map_or(0, |p| p.count);
                 format!("{name}\n{}", count_text(count))
             }
-            None => place_tip(net, hidden, id),
+            (None, None) => place_tip(net, hidden, id),
         }),
     }
 }
 
+/// What the tooltip says of a subnet place, `Level 1\n3 tokens inside`, the
+/// count inside its subnet (DESIGN §3.12); `None` for any other place.
+fn subnet_tip(net: &NetView, place: PlaceId) -> Option<String> {
+    let subnet = net.subnet(place)?;
+    Some(format!(
+        "{}\n{} inside",
+        subnet.name,
+        count_text(subnet.count)
+    ))
+}
+
 /// What the tooltip says of a place: its name and count, `Forest\n2
 /// tokens`; while a token filter is active, `Forest\n1 / 2 tokens\n1 hidden
-/// by the token filter`.
+/// by the token filter`. A port of a subnet place, whose name is unique
+/// only among its subnet place's ports, says whose it is: `Lobby\n1
+/// token\nport of Level 1`.
 fn place_tip(net: &NetView, hidden: &HiddenTokens, place: petritype::PlaceId) -> String {
-    let name = net.place(place).map(|info| info.name).unwrap_or_default();
+    let info = net.place(place);
+    let name = info
+        .as_ref()
+        .map(|info| info.name.clone())
+        .unwrap_or_default();
     let mut tip = format!("{name}\n{}", count_label(hidden, net, place));
+    if let Some(PlaceKind::Port(subnet)) = info.map(|info| info.kind) {
+        let of = net.place(subnet).map(|info| info.name).unwrap_or_default();
+        tip.push_str(&format!("\nport of {of}"));
+    }
     if hidden.is_active() {
         tip.push_str(&format!(
             "\n{} hidden by the token filter",

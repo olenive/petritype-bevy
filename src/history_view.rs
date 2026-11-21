@@ -63,7 +63,7 @@ use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 use petritype::{PlaceId, TokenId, TransitionId};
 use petritype_activity::{Activity, Entry};
-use petritype_layout::{GhostSide, Layout};
+use petritype_layout::{GhostSide, Layout, LayoutNode};
 
 use crate::camera::{canvas_left_inset, canvas_right_inset};
 use crate::controls::{BAR_FONT_SIZE, BAR_HEIGHT, TOOLTIP_CHARS, truncate};
@@ -619,8 +619,13 @@ fn settle(all: &mut Vec<Disc>, fold: &Activity, layout: &Layout, index: &ViewInd
     );
 }
 
-/// How many of `count` tokens `place` has slots to draw.
+/// How many of `count` tokens `place` has slots to draw: none for a port
+/// drawn in its subnet place's box, which is no node of the layout and
+/// holds no discs, as it holds no tokens out there (DESIGN §3.12).
 fn drawn(layout: &Layout, place: PlaceId, count: usize) -> usize {
+    if layout.placement(LayoutNode::Place(place)).is_none() {
+        return 0;
+    }
     (0..count)
         .take_while(|&slot| layout.position_of_token(place, slot).is_some())
         .count()

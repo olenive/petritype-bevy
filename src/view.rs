@@ -6,7 +6,7 @@
 //! They hold no rendering of their own, so the whole mirror runs under
 //! `MinimalPlugins` and the tests need no window.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use bevy::prelude::*;
@@ -156,6 +156,38 @@ pub struct Departing {
     /// The token it stood for, which is no longer in its place.
     pub token: TokenId,
 }
+
+/// A token on its way out of a transition into a port of a subnet place,
+/// whose circle holds no tokens of its own (DESIGN §3.12): it travels the
+/// arrow to the circle and is despawned when its [`Tween`] ends there. It
+/// stands for no token the view keeps: the port's tokens are the subnet's,
+/// under the subnet's ids.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entering {
+    /// The port it goes into.
+    pub place: PlaceId,
+}
+
+/// A countdown on a subnet place whose subnet, or a net inside it, just
+/// fired a transition (DESIGN §3.12): its box is ringed in the theme's
+/// firing colour until it runs out.
+#[derive(Component, Debug)]
+pub struct SubnetFlash(
+    /// The countdown, ticked with `Time::delta`.
+    pub Timer,
+);
+
+impl Default for SubnetFlash {
+    fn default() -> Self {
+        Self(Timer::new(FLASH_DURATION, TimerMode::Once))
+    }
+}
+
+/// A place its own net's definition marks a port (DESIGN §3.12): the port
+/// seen from inside its subnet, drawn with a second ring so that the border
+/// of the subnet shows from inside.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PortRing;
 
 /// An entity of a pane's drawing rather than the canvas's: a place,
 /// transition, edge or token of the inner net a pane shows (the side panel
@@ -585,14 +617,17 @@ impl ViewFilter {
 /// Rebuilt from scratch whenever the net's [`Epoch`] moves or the
 /// [`ViewFilter`] changes, and holding only what the filter shows; the token map
 /// is kept exact by the event mirror, so after every frame its keys are
-/// precisely the tokens of the shown places.
+/// precisely the tokens of the shown places, the ports of subnet places
+/// aside: their tokens are the subnets', under the subnets' ids, and are
+/// never drawn as discs in the net around them (DESIGN §3.12).
 #[derive(Resource, Debug, Default)]
 pub struct ViewIndex {
-    /// One entity per place.
+    /// One entity per place: a subnet place's is its box, and each of its
+    /// ports has one too, at its circle.
     pub places: HashMap<PlaceId, Entity>,
     /// One entity per transition.
     pub transitions: HashMap<TransitionId, Entity>,
-    /// One entity per token currently in the net.
+    /// One entity per token currently in the net's own shown places.
     pub tokens: HashMap<TokenId, Entity>,
     /// One entity per edge, in the order the source reported them.
     pub edges: Vec<Entity>,
@@ -605,6 +640,9 @@ pub struct ViewIndex {
     pub place_order: Vec<PlaceId>,
     /// The transitions in declaration order.
     pub transition_order: Vec<TransitionId>,
+    /// The places this net has for ports of its subnet places, shown or
+    /// not, whose tokens the view does not draw.
+    pub(crate) windows: HashSet<PlaceId>,
     /// The epoch this view was built from, or `None` before the first build
     /// and after a reset.
     pub(crate) epoch: Option<Epoch>,

@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
-use petritype_layout::{Clustering, GhostSide, Layout, LayoutNode};
+use petritype_layout::{Clustering, GhostSide, Layout, LayoutNode, PlaceKind};
 
 use crate::convert::ToBevy;
 use crate::filter;
 use crate::inner_views;
 use crate::local_views::{self, LocalViews};
 use crate::pane;
-use crate::reader::{self, Epoch, NetEvents, NetReader, NetView};
+use crate::reader::{self, Epoch, NetEvents, NetReader, NetView, PlaceSummary};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
 use crate::route;
@@ -26,13 +26,15 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, Flash, GhostView, InPane,
-    PlaceFlash, PlaceState, PlaceView, TokenColour, TokenOverflow, TokenView, TransitionState,
-    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
+    ClusterView, Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostView,
+    InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow,
+    TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
 pub(crate) const NODE_Z: f32 = 0.0;
+/// The z a port's circle is drawn at: in front of its subnet place's box.
+pub(crate) const PORT_Z: f32 = 0.1;
 /// The z a token is drawn at: in front of the place holding it and of the
 /// transition absorbing it.
 pub(crate) const TOKEN_Z: f32 = 2.0;
@@ -377,10 +379,14 @@ pub(crate) fn spawn_view(
             entity.insert((InPane(root), ChildOf(root)));
         }
     };
-    let places: Vec<(PlaceId, String)> = view
-        .places()
-        .into_iter()
-        .map(|info| (info.id, info.name))
+    let places = view.places();
+    // Every port of the net, shown or not: its tokens carry its subnet's
+    // ids, which the net's own tokens may carry too, so none of them is
+    // ever looked up by id among the net's (DESIGN §3.12).
+    index.windows = places
+        .iter()
+        .filter(|place| place.is_window())
+        .map(|place| place.id)
         .collect();
     let transitions: Vec<(TransitionId, String)> = view
         .transitions()
@@ -388,11 +394,13 @@ pub(crate) fn spawn_view(
         .map(|info| (info.id, info.name))
         .collect();
     let all_edges = view.edges();
+    // Each place goes to the layout with its kind, so that a subnet place
+    // is one node, a box holding the circles of its ports (DESIGN §3.12).
     let (places, transitions, edges) =
         match shown(filter, layout, &places, &transitions, &all_edges) {
             Some(part) => {
                 layout.compute_subgraph(
-                    part.0.iter().cloned(),
+                    part.0.iter().map(PlaceSummary::layout_place),
                     part.1.iter().cloned(),
                     part.2.iter().cloned(),
                     all_edges.iter().cloned(),
@@ -402,7 +410,7 @@ pub(crate) fn spawn_view(
             }
             None => {
                 layout.compute_named(
-                    places.iter().cloned(),
+                    places.iter().map(PlaceSummary::layout_place),
                     transitions.iter().cloned(),
                     all_edges.iter().cloned(),
                 );
@@ -430,24 +438,35 @@ pub(crate) fn spawn_view(
         index.clusters.push(entity);
     }
 
-    for (place, name) in &places {
+    for summary in &places {
+        let (place, name) = (&summary.id, &summary.name);
         // A ghosted place of another cluster has no home node in a filtered
         // view: its ghosts stand for it.
         let Some(centre) = layout.position_of_place(*place).map(ToBevy::to_bevy) else {
             continue;
         };
+        // A port's circle is drawn over its subnet place's box.
+        let z = if summary.is_window() { PORT_Z } else { NODE_Z };
         let mut entity = commands.spawn((
             PlaceView {
                 id: *place,
                 state: PlaceState::Idle,
             },
             Name::new(format!("place {name}")),
-            Transform::from_translation(centre.extend(NODE_Z)),
+            Transform::from_translation(centre.extend(z)),
         ));
+        if summary.port {
+            entity.insert(PortRing);
+        }
         in_pane(&mut entity);
         let entity = entity.id();
         index.places.insert(*place, entity);
         index.place_order.push(*place);
+        // A port of a subnet place shows its count at its circle, and its
+        // tokens, the subnet's, are not drawn out here.
+        if summary.is_window() {
+            continue;
+        }
 
         for (k, token) in view.tokens(*place).into_iter().enumerate() {
             let label = view.label(*place, token).unwrap_or_default();
@@ -499,8 +518,8 @@ pub(crate) fn spawn_view(
     for (key, at) in ghosts {
         let name = places
             .iter()
-            .find(|(id, _)| *id == key.0)
-            .map(|(_, name)| name.as_str())
+            .find(|place| place.id == key.0)
+            .map(|place| place.name.as_str())
             .unwrap_or_default();
         let mut entity = commands.spawn((
             GhostView {
@@ -584,17 +603,21 @@ pub(crate) fn spawn_view(
 
 /// The places, transitions and edges a filter shows.
 type Part = (
-    Vec<(PlaceId, String)>,
+    Vec<PlaceSummary>,
     Vec<(TransitionId, String)>,
     Vec<EdgeInfo>,
 );
 
 /// What a [`ViewFilter`] shows, as places, transitions and edges in
 /// declaration order, or `None` for the whole net.
+///
+/// A subnet place and its ports are one node (DESIGN §3.12): a port is in
+/// the cluster of its subnet place, whatever its own name, and a part that
+/// shows either shows the box with every one of its ports.
 fn shown(
     filter: &ViewFilter,
     layout: &Layout,
-    places: &[(PlaceId, String)],
+    places: &[PlaceSummary],
     transitions: &[(TransitionId, String)],
     edges: &[EdgeInfo],
 ) -> Option<Part> {
@@ -602,6 +625,16 @@ fn shown(
         return None;
     }
     let in_cluster = |name: &str| filter.includes(layout.clustering.prefix_of(name).unwrap_or(""));
+    // The name a place is clustered by: a port's, its subnet place's.
+    fn cluster_name<'a>(places: &'a [PlaceSummary], place: &'a PlaceSummary) -> &'a str {
+        match place.kind {
+            PlaceKind::Port(subnet) => places
+                .iter()
+                .find(|other| other.id == subnet)
+                .map_or(place.name.as_str(), |other| other.name.as_str()),
+            _ => place.name.as_str(),
+        }
+    }
     let own: HashSet<TransitionId> = transitions
         .iter()
         .filter(|(_, name)| in_cluster(name))
@@ -609,8 +642,8 @@ fn shown(
         .collect();
     let mut keep: HashSet<PlaceId> = places
         .iter()
-        .filter(|(_, name)| in_cluster(name))
-        .map(|(id, _)| *id)
+        .filter(|place| in_cluster(cluster_name(places, place)))
+        .map(|place| place.id)
         .collect();
     if own.is_empty() && keep.is_empty() {
         return None;
@@ -630,10 +663,30 @@ fn shown(
             keep.insert(*place);
         }
     }
+    // A port shown brings its box, and a box all its ports.
+    let boxes: HashSet<PlaceId> = places
+        .iter()
+        .filter_map(|place| match place.kind {
+            PlaceKind::Port(subnet) if keep.contains(&place.id) => Some(subnet),
+            PlaceKind::Subnet if keep.contains(&place.id) => Some(place.id),
+            _ => None,
+        })
+        .collect();
+    for place in places {
+        match place.kind {
+            PlaceKind::Subnet if boxes.contains(&place.id) => {
+                keep.insert(place.id);
+            }
+            PlaceKind::Port(subnet) if boxes.contains(&subnet) => {
+                keep.insert(place.id);
+            }
+            _ => {}
+        }
+    }
     Some((
         places
             .iter()
-            .filter(|(id, _)| keep.contains(id))
+            .filter(|place| keep.contains(&place.id))
             .cloned()
             .collect(),
         transitions
@@ -700,6 +753,15 @@ impl Apply<'_, '_, '_> {
     fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<(TransitionId, GhostSide)>) {
         // A place the view does not show has no tokens to draw.
         if !self.index.places.contains_key(&place) {
+            return;
+        }
+        // A port's tokens are not drawn out here: one coming out of a
+        // transition goes along the arrow into the port's circle, and no
+        // further.
+        if self.index.windows.contains(&place) {
+            if let Some((transition, side)) = from {
+                self.enter_port(place, transition, side);
+            }
             return;
         }
         self.dirty.0.insert(place);
@@ -774,6 +836,12 @@ impl Apply<'_, '_, '_> {
     /// and a transition the view does not show (it is filtered out) takes
     /// the token without a journey.
     fn depart(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
+        // A port's tokens have no discs: one taken leaves from the port's
+        // circle along the arrow.
+        if self.index.windows.contains(&place) {
+            self.leave_port(place, token, transition);
+            return;
+        }
         self.dirty.0.insert(place);
         let Some(entity) = self.index.tokens.remove(&token) else {
             return;
@@ -828,9 +896,92 @@ impl Apply<'_, '_, '_> {
 
     /// Despawns the entity for a token taken out from outside the net.
     fn vanish(&mut self, place: PlaceId, token: TokenId) {
+        if self.index.windows.contains(&place) {
+            return;
+        }
         self.dirty.0.insert(place);
         if let Some(entity) = self.index.tokens.remove(&token) {
             self.commands.entity(entity).despawn();
+        }
+    }
+
+    /// A token travelling out of `transition` along the arrow on `side`
+    /// into the circle of the port `place`, where it goes out of sight
+    /// ([`Entering`]): the output edge for a produced token, the input edge
+    /// backwards for one a failed firing gave back. Nothing without an
+    /// arrow to travel.
+    fn enter_port(&mut self, place: PlaceId, transition: TransitionId, side: GhostSide) {
+        let Some(route) = route::route_out(self.layout, transition, place, side) else {
+            return;
+        };
+        let start = route.first().copied().unwrap_or_default();
+        let mut entity = self.commands.spawn((
+            Entering { place },
+            Name::new("token entering a port"),
+            Transform::from_translation(start.extend(TOKEN_Z)),
+            Tween::along(route, self.tween).delayed(self.hold),
+        ));
+        if let Some(root) = self.root {
+            entity.insert((InPane(root), ChildOf(root)));
+        }
+    }
+
+    /// A token taken from the port `place` by `transition`: it leaves the
+    /// port's circle along the input arrow to the transition's centre, as
+    /// a [`Departing`] token, which a step waits for as for any other.
+    fn leave_port(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
+        let Some(at) = self.layout.position_of_place(place).map(ToBevy::to_bevy) else {
+            return;
+        };
+        let Some(route) = route::route_in(self.layout, at, place, transition) else {
+            return;
+        };
+        let mut entity = self.commands.spawn((
+            Departing { transition, token },
+            Name::new("token leaving a port"),
+            Transform::from_translation(at.extend(TOKEN_Z)),
+            Tween::along(route, self.tween),
+        ));
+        if let Some(root) = self.root {
+            entity.insert((InPane(root), ChildOf(root)));
+        }
+    }
+
+    /// Something happened inside the subnet of the subnet place `place`,
+    /// told in the subnet's own ids (DESIGN §3.12): the box flashes when a
+    /// transition fired in there, at whatever depth, and a port the event
+    /// took from or put into lights up as a place a firing touches does.
+    fn subnet_event(&mut self, place: PlaceId, event: &NetEvent) {
+        if fires(event)
+            && let Some(&entity) = self.index.places.get(&place)
+        {
+            self.commands.entity(entity).insert(SubnetFlash::default());
+        }
+        let (taken, put): (Vec<PlaceId>, Vec<PlaceId>) = match event {
+            NetEvent::Fired {
+                consumed, produced, ..
+            } => (
+                consumed.iter().map(|(p, _)| *p).collect(),
+                produced.iter().map(|(p, _)| *p).collect(),
+            ),
+            NetEvent::Launched { consumed, .. } => {
+                (consumed.iter().map(|(p, _)| *p).collect(), Vec::new())
+            }
+            NetEvent::Distributed { produced, .. } => {
+                (Vec::new(), produced.iter().map(|(p, _)| *p).collect())
+            }
+            NetEvent::Removed { place, .. } => (vec![*place], Vec::new()),
+            NetEvent::Added { place, .. } => (Vec::new(), vec![*place]),
+            _ => (Vec::new(), Vec::new()),
+        };
+        for (inner, state) in taken
+            .into_iter()
+            .map(|p| (p, PlaceState::InputSelected))
+            .chain(put.into_iter().map(|p| (p, PlaceState::OutputSelected)))
+        {
+            if let Some(window) = self.view.window_of(place, inner) {
+                self.highlight(window, state);
+            }
         }
     }
 
@@ -983,22 +1134,34 @@ impl Apply<'_, '_, '_> {
             NetEvent::Added { place, token } => self.arrive(*place, *token, None),
             NetEvent::Removed { place, token } => self.vanish(*place, *token),
             // Something happened inside a token's net (a net in process
-            // says so as it happens): its badge is read again.
-            NetEvent::Mutated { token, .. } | NetEvent::Nested { token, .. } => {
-                if let Some(&entity) = self.index.tokens.get(token) {
+            // says so as it happens): its badge is read again. A port's
+            // token has no disc out here, and its id is its subnet's.
+            NetEvent::Mutated { place, token } | NetEvent::Nested { place, token, .. } => {
+                if !self.index.windows.contains(place)
+                    && let Some(&entity) = self.index.tokens.get(token)
+                {
                     self.commands.entity(entity).insert(StaleLabel);
                 }
             }
             // Something happened inside the subnet of a subnet place, told
-            // in the subnet's own ids. Applied to nothing: subnet places are
-            // drawn in a step of their own, and this is where what happens
-            // inside one reaches the canvas.
-            NetEvent::Subnet { .. } => {}
+            // in the subnet's own ids: its box flashes, and its ports light
+            // up. Their counts are read from the net, which sees the ports.
+            NetEvent::Subnet { place, event, .. } => self.subnet_event(*place, event),
             // `Toggled` is read straight off the net when the transition's
             // state is derived; `ParamChanged` names a type, not a node; and
             // `Event` is `#[non_exhaustive]`.
             _ => {}
         }
+    }
+}
+
+/// Whether `event` is a transition firing, here or in a net inside, at any
+/// depth: what flashes a subnet place's box.
+pub(crate) fn fires(event: &NetEvent) -> bool {
+    match event {
+        NetEvent::Fired { .. } | NetEvent::Launched { .. } | NetEvent::Failed { .. } => true,
+        NetEvent::Subnet { event, .. } | NetEvent::Nested { event, .. } => fires(event),
+        _ => false,
     }
 }
 
@@ -1233,16 +1396,17 @@ fn tick_tweens(
         &mut Tween,
         &mut Transform,
         Has<Departing>,
+        Has<Entering>,
         Option<&ViaGhost>,
         Option<&TokenView>,
     )>,
 ) {
-    for (entity, mut tween, mut transform, departing, via, token) in &mut tweens {
+    for (entity, mut tween, mut transform, departing, entering, via, token) in &mut tweens {
         tween.elapsed += time.delta();
         let z = transform.translation.z;
         transform.translation = tween.position().extend(z);
         if tween.is_finished() {
-            if departing {
+            if departing || entering {
                 commands.entity(entity).despawn();
             } else if let (Some(_), Some(token)) = (via, token) {
                 // Arrived at the ghost: it belongs to its place now, and
@@ -1277,12 +1441,24 @@ fn mirror_ghost_states(
     }
 }
 
-/// Times out the failure flashes.
-fn tick_flash(mut commands: Commands, time: Res<Time>, mut flashing: Query<(Entity, &mut Flash)>) {
+/// Times out the failure flashes, and the flashes of the boxes whose
+/// subnets fired.
+fn tick_flash(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut flashing: Query<(Entity, &mut Flash)>,
+    mut boxes: Query<(Entity, &mut SubnetFlash)>,
+) {
     for (entity, mut flash) in &mut flashing {
         flash.0.tick(time.delta());
         if flash.0.is_finished() {
             commands.entity(entity).remove::<Flash>();
+        }
+    }
+    for (entity, mut flash) in &mut boxes {
+        flash.0.tick(time.delta());
+        if flash.0.is_finished() {
+            commands.entity(entity).remove::<SubnetFlash>();
         }
     }
 }

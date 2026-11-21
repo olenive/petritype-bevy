@@ -29,7 +29,7 @@ use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::camera::{RenderTarget, Viewport};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowRef, WindowResolution};
-use petritype_layout::LayoutNode;
+use petritype_layout::{LayoutNode, PlaceKind};
 
 use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::MouseWheel;
@@ -40,7 +40,7 @@ use crate::camera::{
 };
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
 use crate::convert::ToBevy;
-use crate::filter::{HiddenTokens, count_label};
+use crate::filter::HiddenTokens;
 use crate::inner_nets::InnerNets;
 use crate::inner_views::{InnerWindows, PaneClick, SidePanel};
 use crate::legend::LegendDraft;
@@ -48,13 +48,13 @@ use crate::mirror::MirrorSystems;
 use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
 use crate::remote::InnerViewId;
 use crate::render::{
-    PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, outer_ring, place_visuals,
-    transition_visuals,
+    PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, outer_ring, place_count, place_outline,
+    place_visuals, transition_visuals,
 };
 use crate::selection::{Inspector, Selection};
 use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
-use crate::view::{EdgeView, GhostView, InPane, PlaceView, TransitionView};
+use crate::view::{EdgeView, GhostView, InPane, PlaceView, PortRing, SubnetFlash, TransitionView};
 
 /// The render layer a pane's drawing is on, which only the panes' cameras
 /// see. Keep it free of anything else.
@@ -247,10 +247,11 @@ fn layer_panes(mut commands: Commands, panes: Query<Entity, Added<Pane>>) {
 /// A pane's places and transitions get their circles, boxes, names and
 /// counts as the canvas's do, read from the pane's view and laid out by
 /// its layout.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn attach_pane_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
     theme: Res<Theme>,
     inner: InnerNets,
     panes: Query<&Pane>,
@@ -273,14 +274,18 @@ fn attach_pane_visuals(
             .layout()
             .display_name(LayoutNode::Place(view.id), &name)
             .to_owned();
-        let count = count_label(&HiddenTokens::default(), &net, view.id);
+        let count = place_count(&HiddenTokens::default(), &net, view.id);
+        let kind = net
+            .place(view.id)
+            .map_or(PlaceKind::Ordinary, |info| info.kind);
         place_visuals(
             &mut commands,
             &assets,
+            &mut meshes,
             pane.layout(),
             palette.label,
             entity,
-            view,
+            (view, kind),
             name,
             count,
         );
@@ -323,7 +328,7 @@ fn update_pane_counts(
         else {
             continue;
         };
-        let count = count_label(&HiddenTokens::default(), &net, view.id);
+        let count = place_count(&HiddenTokens::default(), &net, view.id);
         if text.0 != count {
             text.0 = count;
         }
@@ -679,8 +684,15 @@ fn draw_panes(
     panel: Res<SidePanel>,
     panes: Query<(Entity, &Pane)>,
     edges: Query<(&EdgeView, &InPane)>,
-    nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
-    places: Query<(&GlobalTransform, &InPane, Has<OuterFlash>), With<PlaceView>>,
+    nodes: Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    places: Query<(
+        &GlobalTransform,
+        &PlaceView,
+        &InPane,
+        Has<OuterFlash>,
+        Has<SubnetFlash>,
+        Has<PortRing>,
+    )>,
     drawn: Query<&GlobalTransform>,
 ) {
     let palette = theme.palette();
@@ -698,16 +710,17 @@ fn draw_panes(
             &nodes,
             places
                 .iter()
-                .filter(|(_, in_pane, _)| mine(in_pane))
-                .map(|(at, _, _)| at.translation().truncate()),
+                .filter(|(_, _, in_pane, ..)| mine(in_pane))
+                .map(|(at, view, _, _, _, ring)| (view.id, at.translation().truncate(), ring)),
             std::iter::empty(),
             pane.origin(),
         );
-        for (at, in_pane, flashing) in &places {
-            if flashing && mine(in_pane) {
+        for (at, view, in_pane, touched, fired, _) in &places {
+            if (touched || fired) && mine(in_pane) {
                 outer_ring(
                     &mut gizmos,
                     pane.layout(),
+                    view.id,
                     at.translation().truncate(),
                     palette.firing(),
                 );
@@ -734,10 +747,8 @@ fn draw_panes(
     for k in 0..3 {
         let k = k as f32;
         match panel.selection {
-            Selection::Place(_) => {
-                gizmos
-                    .circle_2d(centre, layout.place_radius + 5.0 + k, colour)
-                    .resolution(64);
+            Selection::Place(place) => {
+                place_outline(&mut gizmos, layout, place, centre, 5.0 + k, colour);
             }
             Selection::Transition(_) => {
                 gizmos.rect_2d(

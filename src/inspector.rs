@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, Stepping, TokenId, TransitionId};
+use petritype_layout::PlaceKind;
 
 use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
@@ -32,8 +33,9 @@ use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked};
 use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{Pane, fired_text};
-use crate::reader::{Epoch, NetReader, NetView};
+use crate::reader::{Epoch, NetReader, NetView, PlaceSummary};
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
+use crate::render::place_outline;
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -502,6 +504,25 @@ fn press_net_buttons(
     mut windows: ResMut<InnerWindows>,
     mut inner: InnerNetsMut,
 ) {
+    // A subnet place's one net, its subnet (DESIGN §3.12): the side panel
+    // follows the selection to it.
+    if let Selection::Place(place) = *selection {
+        for (interaction, button) in &buttons {
+            if *interaction != Interaction::Pressed {
+                continue;
+            }
+            match *button {
+                NetButton::Descend(_) => {
+                    if let Some(mut inner) = inner.get() {
+                        inner.descend_subnet(place);
+                    }
+                }
+                NetButton::Window(_) => windows.ask_subnet(place),
+                NetButton::Panel(_) => panel.open = true,
+            }
+        }
+        return;
+    }
     let Selection::Token { place, token } = *selection else {
         return;
     };
@@ -532,20 +553,31 @@ fn style_net_buttons(
     mut buttons: Query<(&Interaction, &NetButton, &mut BackgroundColor)>,
 ) {
     let palette = theme.palette();
-    let Selection::Token { place, token } = *selection else {
+    let selected = *selection;
+    if !matches!(selected, Selection::Token { .. } | Selection::Place(_)) {
         return;
-    };
+    }
     let inner = inner.get();
     for (interaction, button, mut background) in &mut buttons {
         let net = button.net();
+        // Whether it would do nothing, and whether the panel shows its net:
+        // a token's net by its number, or a subnet place's subnet.
+        let (blocked, shown) = match selected {
+            Selection::Token { place, token } => (
+                inner.is_none_or(|inner| inner.descend_blocker(place, token, net).is_some()),
+                panel.chosen(place, token) == net && panel.following() == Some((place, token)),
+            ),
+            Selection::Place(place) => (
+                inner.is_none_or(|inner| inner.subnet_blocker(place).is_some()),
+                panel.following_subnet() == Some(place),
+            ),
+            _ => (true, false),
+        };
         let dim = match button {
             NetButton::Panel(_) => false,
-            _ => inner.is_none_or(|inner| inner.descend_blocker(place, token, net).is_some()),
+            _ => blocked,
         };
-        let lit = matches!(button, NetButton::Panel(_))
-            && panel.open
-            && panel.chosen(place, token) == net
-            && panel.following() == Some((place, token));
+        let lit = matches!(button, NetButton::Panel(_)) && panel.open && shown;
         let colour = match interaction {
             _ if dim => palette.button_idle.with_alpha(0.35),
             Interaction::Pressed => palette.button_active,
@@ -642,10 +674,8 @@ fn draw_selection(
     for k in 0..3 {
         let k = k as f32;
         match *selection {
-            Selection::Place(_) => {
-                gizmos
-                    .circle_2d(centre, layout.place_radius + 5.0 + k, colour)
-                    .resolution(64);
+            Selection::Place(place) => {
+                place_outline(&mut gizmos, &layout, place, centre, 5.0 + k, colour);
             }
             Selection::Transition(_) => {
                 gizmos.rect_2d(
@@ -783,7 +813,29 @@ fn panel_rows(
                 rows.push(body("This place is not in the net.".to_string()));
                 return rows;
             };
-            rows.push(Row::new(RowKind::Title, format!("Place: {}", info.name)));
+            if info.kind == PlaceKind::Subnet {
+                rows.extend(subnet_rows(net, info, views, inner));
+                return rows;
+            }
+            match info.kind {
+                // A port is named by its pair: its subnet place, and its own
+                // name, unique among that place's ports (DESIGN §3.12).
+                PlaceKind::Port(subnet) => {
+                    rows.push(Row::new(RowKind::Title, format!("Port: {}", info.name)));
+                    rows.push(body(format!("of: {}", place_name(subnet))));
+                    rows.push(body(
+                        "its tokens are its subnet's, numbered by the subnet".to_string(),
+                    ));
+                }
+                _ => {
+                    rows.push(Row::new(RowKind::Title, format!("Place: {}", info.name)));
+                    if info.port {
+                        rows.push(body(
+                            "port: yes, the net around this one reaches it".to_string(),
+                        ));
+                    }
+                }
+            }
             rows.push(body(format!(
                 "token type: {}",
                 truncate(&info.type_name, TYPE_CHARS)
@@ -1087,6 +1139,69 @@ fn panel_rows(
     rows
 }
 
+/// The rows for a subnet place (DESIGN §3.12): its name, its template's,
+/// its stepping rule, the count inside, each port with its count, and the
+/// subnet itself with the Descend, Window and Panel buttons a token's net
+/// has, on the canvas's net, then `Enter: descend` or why not.
+fn subnet_rows(
+    net: &NetView,
+    info: &PlaceSummary,
+    views: Option<Inners>,
+    inner: Option<InnerViewId>,
+) -> Vec<Row> {
+    let body = |text: String| Row::new(RowKind::Body, text);
+    let mut rows = vec![Row::new(
+        RowKind::Title,
+        format!("Subnet place: {}", info.name),
+    )];
+    let subnet = net.subnet(info.id);
+    rows.push(body(
+        match subnet.as_ref().and_then(|s| s.template.as_deref()) {
+            Some(template) => format!("template: {template}"),
+            None => "template: none known".to_string(),
+        },
+    ));
+    if let Some(stepping) = info.stepping {
+        rows.push(body(format!("stepping: {}", stepping_text(stepping))));
+    }
+    let count = subnet.as_ref().map_or(0, |subnet| subnet.count);
+    rows.push(body(format!(
+        "inside: {}",
+        crate::filter::count_text(count)
+    )));
+    rows.push(Row::new(RowKind::Heading, "Ports"));
+    let ports = net.ports(info.id);
+    if ports.is_empty() {
+        rows.push(body("none".to_string()));
+    }
+    for port in ports {
+        let name = net.place(port).map(|port| port.name).unwrap_or_default();
+        rows.push(body(format!(
+            "{name}: {}",
+            crate::filter::count_text(net.count(port))
+        )));
+    }
+    rows.push(Row::new(RowKind::Heading, "Subnet"));
+    // The canvas's place: its subnet can be descended into, opened in a
+    // window and shown in the panel. The side panel's is the canvas's to
+    // descend from.
+    let blocker = match (views, inner) {
+        (Some(_), Some(_)) => Some("descend into it from the canvas".to_string()),
+        (Some(views), None) => views.subnet_blocker(info.id),
+        (None, _) => Some("no inner views here".to_string()),
+    };
+    let buttons = views.is_some() && inner.is_none();
+    rows.push(Row::new(
+        RowKind::Net(0, buttons),
+        format!("{}: {}", info.name, crate::filter::count_text(count)),
+    ));
+    rows.push(body(match blocker {
+        None => "Enter: descend".to_string(),
+        Some(why) => why,
+    }));
+    rows
+}
+
 /// A place's stepping rule in plain words, as the inspector shows it: when
 /// the nets the place holds fire, beside the net around them (protocol
 /// §12.3).
@@ -1383,6 +1498,56 @@ mod tests {
             0,
         );
         texts(&rows).into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_subnet_place_shows_its_rule_template_ports_and_count_inside_and_a_port_whose_it_is() {
+        use petritype::{NetBuilder, Stepping, TakeEdge};
+        let mut level = NetBuilder::new();
+        let lobby = level.place::<u32>("Lobby");
+        let arena = level.place::<u32>("Arena");
+        level.port(lobby);
+        level.seed(arena, [1, 2]);
+        let level = level.build().expect("a level");
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let level_1 = b.subnet_place("Level 1", level);
+        let lobby = b.port_of::<u32>(level_1, "Lobby");
+        b.stepping(level_1, Stepping::TakeTurns);
+        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
+        let net = b.build().expect("a world");
+        let view = NetView::of_local(&net);
+        let rows = place_rows(&view, level_1.id());
+        for row in [
+            "Subnet place: Level 1",
+            "template: none known",
+            "stepping: take turns: its nets and this net fire in turn",
+            "inside: 2 tokens",
+            "Ports",
+            "Lobby: 0 tokens",
+            "Level 1: 2 tokens",
+            "no inner views here",
+        ] {
+            assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
+        }
+        let rows = place_rows(&view, lobby.id());
+        for row in [
+            "Port: Lobby",
+            "of: Level 1",
+            "its tokens are its subnet's, numbered by the subnet",
+            "Filled by",
+            "Enter (output 0)",
+        ] {
+            assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
+        }
+        // Inside, the lobby is a port, seen from in there.
+        let inside = NetView::of_local(net.subnet(level_1.id()).expect("a subnet"));
+        let rows = place_rows(&inside, PlaceId::new(0));
+        assert!(
+            rows.iter()
+                .any(|r| r == "port: yes, the net around this one reaches it"),
+            "{rows:?}"
+        );
     }
 
     #[test]

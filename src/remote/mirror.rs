@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use petritype::control::{Action, ControlKind, Node, Value as ControlValue};
 use petritype::style::PlaceStyle;
+use petritype_layout::PlaceKind;
 
 use super::PathStep;
 use super::wire::{self, NetRef, Notification, PlaceTokens, State};
@@ -57,6 +58,43 @@ pub(crate) struct RemotePlace {
     pub(crate) matching: Option<usize>,
     /// The tokens the mirror knows, oldest first.
     pub(crate) tokens: VecDeque<TokenId>,
+    /// What kind of place it is: ordinary, a subnet place, or the place
+    /// this net has for a port of one of its subnet places, named by the
+    /// pair of that subnet place and the port's own name (DESIGN §3.12).
+    pub(crate) kind: PlaceKind,
+    /// Whether this net's definition marks it a port: the port seen from
+    /// inside its subnet.
+    pub(crate) port: bool,
+    /// For a subnet place, its subnet as a token's net is listed: its
+    /// nested id, path, template and the count of tokens inside.
+    pub(crate) subnet: Option<NetRef>,
+    /// For a port of a subnet place, the port's place in its subnet's own
+    /// ids, when the source gives them: what the subnet's events name it
+    /// by. A net in process gives them; the protocol names a port by its
+    /// name.
+    pub(crate) port_in: Option<PlaceId>,
+}
+
+impl RemotePlace {
+    /// An ordinary place called `name`, empty, with nothing else known.
+    pub(crate) fn named(name: String) -> Self {
+        Self {
+            name,
+            type_name: None,
+            serializable: false,
+            nested: false,
+            stepping: None,
+            key_names: Vec::new(),
+            style: None,
+            count: 0,
+            matching: None,
+            tokens: VecDeque::new(),
+            kind: PlaceKind::Ordinary,
+            port: false,
+            subnet: None,
+            port_in: None,
+        }
+    }
 }
 
 /// One transition as the mirror knows it.
@@ -141,13 +179,30 @@ impl fmt::Display for Gap {
 }
 
 /// The mirrored net.
+///
+/// A net with subnet places (DESIGN §3.12) has a place of its own for each
+/// port of each of them, whose tokens are the subnet's, under the subnet's
+/// ids, which may equal the ids of this net's own tokens. So a port is
+/// named by its pair, its subnet place and its own name
+/// ([`port_id`](Mirror::port_id)), and its tokens are kept apart from this
+/// net's own, by their subnet place and their id: every read and write of
+/// a token goes through the place it is in, and the two can never be taken
+/// for each other.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mirror {
     pub(crate) places: Vec<RemotePlace>,
+    /// This net's own places by name; a port is not among them.
     place_ids: HashMap<String, PlaceId>,
+    /// The places this net has for ports, by their subnet place and the
+    /// port's own name.
+    port_ids: HashMap<(PlaceId, String), PlaceId>,
     pub(crate) transitions: Vec<RemoteTransition>,
     transition_ids: HashMap<String, TransitionId>,
+    /// The tokens of this net's own places.
     pub(crate) tokens: HashMap<TokenId, RemoteToken>,
+    /// The tokens of the ports of its subnet places, by subnet place and
+    /// id: ids the subnets mint.
+    port_tokens: HashMap<(PlaceId, TokenId), RemoteToken>,
     /// The tokens a launched firing took, by transition, so that a failure
     /// that restores them can put them back with their labels.
     airborne: HashMap<TransitionId, Vec<(TokenId, RemoteToken)>>,
@@ -168,8 +223,9 @@ pub(crate) struct Mirror {
     /// For an inner net: its path and template, as its state said.
     pub(crate) path: Option<Vec<PathStep>>,
     pub(crate) template: Option<String>,
-    /// Which known token holds each inner net, by nested id.
-    holders: HashMap<String, TokenId>,
+    /// Which known token holds each inner net, by nested id, with the place
+    /// it is in.
+    holders: HashMap<String, (PlaceId, TokenId)>,
     /// Tokens whose inner counts changed with no event of their own, for the
     /// view to redraw their badges; drained by the view.
     pub(crate) touched: Vec<TokenId>,
@@ -304,16 +360,13 @@ impl Mirror {
                 .as_deref()
                 .and_then(|rule| stepping(&place.name, rule));
             mirror.places.push(RemotePlace {
-                name: place.name,
                 type_name: place.type_name,
                 serializable: place.serializable,
                 nested: place.nested,
                 stepping: rule,
                 key_names: place.key_names,
                 style,
-                count: 0,
-                matching: None,
-                tokens: VecDeque::new(),
+                ..RemotePlace::named(place.name)
             });
         }
         for (i, transition) in state.topology.transitions.into_iter().enumerate() {
@@ -370,7 +423,7 @@ impl Mirror {
                 };
                 let keys = mirror.keys_of(place, token.keys);
                 mirror.put_back(place, id, token.label, token.color, keys);
-                mirror.set_nets(id, token.nets);
+                mirror.set_nets(place, id, token.nets);
             }
             // The true count, which the listed tokens may fall short of,
             // and under a projection how many match.
@@ -400,7 +453,39 @@ impl Mirror {
         };
         mirror.progress.step_count = net.fired_count();
         for (id, info) in net.places() {
-            mirror.place_ids.insert(info.name.to_string(), id);
+            let kind = crate::reader::kind_of(&info);
+            // A port is named by its pair: two subnet places built from one
+            // template have ports of the same names.
+            match kind {
+                PlaceKind::Port(subnet) => {
+                    mirror.port_ids.insert((subnet, info.name.to_string()), id);
+                }
+                _ => {
+                    mirror.place_ids.insert(info.name.to_string(), id);
+                }
+            }
+            // The record goes in first, so that its tokens are kept by the
+            // kind of place they are in.
+            mirror.places.push(RemotePlace {
+                type_name: Some(info.type_name.to_string()),
+                serializable: info.serializable,
+                nested: info.nested,
+                stepping: info.stepping,
+                key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
+                style: info.style,
+                count: info.count,
+                kind,
+                port: info.port,
+                subnet: net.subnet(id).map(|subnet| NetRef {
+                    name: info.name.to_string(),
+                    nested_id: subnet.id().to_string(),
+                    path: Vec::new(),
+                    template: crate::reader::local_template(subnet),
+                    count: crate::reader::tokens_in(subnet),
+                }),
+                port_in: crate::reader::port_in(net, id),
+                ..RemotePlace::named(info.name.to_string())
+            });
             let tokens: VecDeque<TokenId> = net.tokens(id).map(|(token, _)| token).collect();
             for &token in &tokens {
                 let nets = net.nested(id, token).map(|nets| {
@@ -425,20 +510,11 @@ impl Mirror {
                     keys: net.keys(id, token),
                 };
                 mirror.index(token, &known);
-                mirror.tokens.insert(token, known);
+                mirror.insert_known(token, known);
             }
-            mirror.places.push(RemotePlace {
-                name: info.name.to_string(),
-                type_name: Some(info.type_name.to_string()),
-                serializable: info.serializable,
-                nested: info.nested,
-                stepping: info.stepping,
-                key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
-                style: info.style,
-                count: info.count,
-                matching: None,
-                tokens,
-            });
+            if let Some(record) = mirror.place_mut(id) {
+                record.tokens = tokens;
+            }
         }
         for (id, info) in net.transitions() {
             mirror.transition_ids.insert(info.name.to_string(), id);
@@ -688,6 +764,75 @@ impl Mirror {
         self.places.get_mut(place.index() as usize)
     }
 
+    /// The place this net has for the port called `port` of the subnet
+    /// place `subnet`: a port is named by the pair, never by its name
+    /// alone. What a reader of the protocol's `{place, port}` names a port
+    /// by (protocol §12.7), which this version does not read yet.
+    #[allow(dead_code)]
+    pub(crate) fn port_id(&self, subnet: PlaceId, port: &str) -> Option<PlaceId> {
+        self.port_ids.get(&(subnet, port.to_string())).copied()
+    }
+
+    /// The place this net has for the port that is the place `inner` of the
+    /// subnet of `subnet`, in the subnet's own ids, when the source gave
+    /// them.
+    pub(crate) fn window_of(&self, subnet: PlaceId, inner: PlaceId) -> Option<PlaceId> {
+        self.places
+            .iter()
+            .position(|record| {
+                record.kind == PlaceKind::Port(subnet) && record.port_in == Some(inner)
+            })
+            .and_then(|at| u32::try_from(at).ok())
+            .map(PlaceId::new)
+    }
+
+    /// The subnet place whose ids the tokens of `place` carry: for a port,
+    /// its subnet place; `None` for this net's own places.
+    fn owner(&self, place: PlaceId) -> Option<PlaceId> {
+        match self.place(place)?.kind {
+            PlaceKind::Port(subnet) => Some(subnet),
+            _ => None,
+        }
+    }
+
+    /// What the mirror knows of `token`, if it knows it to be in `place`:
+    /// one of this net's own tokens, or of a port, by the place it is in.
+    fn record_of(&self, place: PlaceId, token: TokenId) -> Option<&RemoteToken> {
+        match self.owner(place) {
+            Some(subnet) => self.port_tokens.get(&(subnet, token)),
+            None => self.tokens.get(&token),
+        }
+        .filter(|known| known.place == place)
+    }
+
+    /// The same, to change.
+    fn record_of_mut(&mut self, place: PlaceId, token: TokenId) -> Option<&mut RemoteToken> {
+        match self.owner(place) {
+            Some(subnet) => self.port_tokens.get_mut(&(subnet, token)),
+            None => self.tokens.get_mut(&token),
+        }
+        .filter(|known| known.place == place)
+    }
+
+    /// Keeps what is known of `token`, among the tokens of the net whose
+    /// ids it carries; returns what was kept under that id before.
+    fn insert_known(&mut self, token: TokenId, known: RemoteToken) -> Option<RemoteToken> {
+        match self.owner(known.place) {
+            Some(subnet) => self.port_tokens.insert((subnet, token), known),
+            None => self.tokens.insert(token, known),
+        }
+    }
+
+    /// Forgets `token`, if the mirror knows it to be in `place`, returning
+    /// what was known of it.
+    fn remove_known(&mut self, place: PlaceId, token: TokenId) -> Option<RemoteToken> {
+        self.record_of(place, token)?;
+        match self.owner(place) {
+            Some(subnet) => self.port_tokens.remove(&(subnet, token)),
+            None => self.tokens.remove(&token),
+        }
+    }
+
     /// A transition's record.
     pub(crate) fn transition(&self, transition: TransitionId) -> Option<&RemoteTransition> {
         self.transitions.get(transition.index() as usize)
@@ -725,7 +870,7 @@ impl Mirror {
 
     /// Whether the mirror knows `token` to be in `place`.
     fn holds(&self, place: PlaceId, token: TokenId) -> bool {
-        self.tokens.get(&token).is_some_and(|t| t.place == place)
+        self.record_of(place, token).is_some()
     }
 
     /// Appends a token to the back of its place.
@@ -737,13 +882,11 @@ impl Mirror {
         color: Option<String>,
         keys: Option<Keys>,
     ) {
-        if self.holds(place, token) {
-            if let Some(known) = self.tokens.get_mut(&token) {
-                known.label = label;
-                known.color = color;
-                if keys.is_some() {
-                    known.keys = keys;
-                }
+        if let Some(known) = self.record_of_mut(place, token) {
+            known.label = label;
+            known.color = color;
+            if keys.is_some() {
+                known.keys = keys;
             }
             return;
         }
@@ -756,7 +899,7 @@ impl Mirror {
         if let Some(matching) = record.matching.as_mut() {
             *matching += 1;
         }
-        self.tokens.insert(
+        self.insert_known(
             token,
             RemoteToken {
                 place,
@@ -784,7 +927,7 @@ impl Mirror {
         if let Some(at) = record.tokens.iter().position(|t| *t == token) {
             record.tokens.remove(at);
         }
-        let known = self.tokens.remove(&token)?;
+        let known = self.remove_known(place, token)?;
         self.unindex(&known);
         Some(known)
     }
@@ -801,14 +944,15 @@ impl Mirror {
             *matching += 1;
         }
         self.index(token, &known);
-        self.tokens.insert(token, known);
+        self.insert_known(token, known);
     }
 
     /// Records which token holds each of `known`'s inner nets.
     fn index(&mut self, token: TokenId, known: &RemoteToken) {
         for net in known.nets.iter().flatten() {
             if !net.nested_id.is_empty() {
-                self.holders.insert(net.nested_id.clone(), token);
+                self.holders
+                    .insert(net.nested_id.clone(), (known.place, token));
             }
         }
     }
@@ -830,26 +974,32 @@ impl Mirror {
         }
     }
 
-    /// Sets the nets a known token holds, from a full listing of it: an
-    /// empty list is none. The view redraws its badge.
-    pub(crate) fn set_nets(&mut self, token: TokenId, nets: Option<Vec<NetRef>>) {
-        let Some(mut known) = self.tokens.remove(&token) else {
+    /// Sets the nets a token known to be in `place` holds, from a full
+    /// listing of it: an empty list is none. The view redraws its badge.
+    pub(crate) fn set_nets(&mut self, place: PlaceId, token: TokenId, nets: Option<Vec<NetRef>>) {
+        let Some(mut known) = self.remove_known(place, token) else {
             return;
         };
         self.unindex(&known);
         known.nets = nets.filter(|nets| !nets.is_empty());
         self.index(token, &known);
-        self.tokens.insert(token, known);
+        self.insert_known(token, known);
         self.landed_nested.retain(|t| *t != token);
         self.touched.push(token);
+    }
+
+    /// The place one of this net's own tokens is in, if the mirror knows
+    /// the token: what an answer naming a token by its id alone, a
+    /// `get_token`, is about. A port's tokens are read through their
+    /// subnet (protocol §12.7), so none of them is found here.
+    pub(crate) fn place_of(&self, token: TokenId) -> Option<PlaceId> {
+        self.tokens.get(&token).map(|known| known.place)
     }
 
     /// The nets a token holds, if it is in `place` and holds any the mirror
     /// knows of.
     pub(crate) fn inner_nets(&self, place: PlaceId, token: TokenId) -> Option<&[NetRef]> {
-        self.tokens
-            .get(&token)
-            .filter(|known| known.place == place)
+        self.record_of(place, token)
             .and_then(|known| known.nets.as_deref())
     }
 
@@ -862,7 +1012,7 @@ impl Mirror {
 
     /// The token the mirror knows to hold the inner net `nested_id`.
     pub(crate) fn holder(&self, nested_id: &str) -> Option<TokenId> {
-        self.holders.get(nested_id).copied()
+        self.holders.get(nested_id).map(|&(_, token)| token)
     }
 
     /// Keeps the count of the inner net `nested_id` from one of its events,
@@ -873,7 +1023,7 @@ impl Mirror {
     /// inner `reloaded` says the net was replaced wholesale, and the count
     /// can only be read again.
     pub(crate) fn apply_nested(&mut self, nested_id: &str, event: &Notification) -> Touch {
-        let Some(token) = self.holder(nested_id) else {
+        let Some(&(place, token)) = self.holders.get(nested_id) else {
             return Touch::Nobody;
         };
         let delta: isize = match event {
@@ -894,8 +1044,7 @@ impl Mirror {
         };
         if delta != 0 {
             let net = self
-                .tokens
-                .get_mut(&token)
+                .record_of_mut(place, token)
                 .and_then(|known| known.nets.as_mut())
                 .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id));
             if let Some(net) = net {
@@ -1112,7 +1261,7 @@ impl Mirror {
                 let keys = self.keys_of(p, keys);
                 if !self.holds(p, token) {
                     unknown.push((p, id));
-                } else if let Some(known) = self.tokens.get_mut(&token) {
+                } else if let Some(known) = self.record_of_mut(p, token) {
                     if let Some(label) = label {
                         known.label = label;
                     }
@@ -1206,7 +1355,9 @@ impl Mirror {
     /// added entry carries no `nets` (protocol §12.2), so they are read.
     fn note_landed(&mut self, place: PlaceId, token: TokenId) {
         let nested = self.place(place).is_some_and(|record| record.nested);
-        let unknown = self.tokens.get(&token).is_some_and(|t| t.nets.is_none());
+        let unknown = self
+            .record_of(place, token)
+            .is_some_and(|t| t.nets.is_none());
         if nested && unknown && !self.landed_nested.contains(&token) {
             self.landed_nested.push(token);
         }
@@ -1291,7 +1442,7 @@ impl Mirror {
         }
         let keep: HashSet<TokenId> = fresh.iter().map(|(id, ..)| *id).collect();
         for token in old.iter().filter(|t| !keep.contains(t)) {
-            if let Some(known) = self.tokens.remove(token) {
+            if let Some(known) = self.remove_known(place, *token) {
                 self.unindex(&known);
             }
             self.events.push(Event::Removed {
@@ -1302,17 +1453,22 @@ impl Mirror {
         let mut order = VecDeque::with_capacity(fresh.len());
         for (token, label, color, nets, keys) in fresh {
             order.push_back(token);
-            match self.tokens.get_mut(&token) {
-                Some(known) if known.place == place => {
-                    if known.label != label || known.keys != keys || known.color != color {
-                        known.label = label;
-                        known.keys = keys;
-                        known.color = color;
-                        self.events.push(Event::Mutated { place, token });
-                    }
+            // Whether a token known there changed, or `None` for one not
+            // known there.
+            let moved = self.record_of_mut(place, token).map(|known| {
+                let moved = known.label != label || known.keys != keys || known.color != color;
+                if moved {
+                    known.label.clone_from(&label);
+                    known.keys.clone_from(&keys);
+                    known.color.clone_from(&color);
                 }
-                _ => {
-                    let replaced = self.tokens.insert(
+                moved
+            });
+            match moved {
+                Some(true) => self.events.push(Event::Mutated { place, token }),
+                Some(false) => {}
+                None => {
+                    let replaced = self.insert_known(
                         token,
                         RemoteToken {
                             place,
@@ -1329,7 +1485,7 @@ impl Mirror {
                 }
             }
             // A page lists a token in full, its nets included.
-            self.set_nets(token, nets);
+            self.set_nets(place, token, nets);
         }
         if let Some(record) = self.place_mut(place) {
             record.tokens = order;
@@ -1363,18 +1519,14 @@ impl Mirror {
 
     /// A known token's label, if it is in `place`.
     pub(crate) fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
-        self.tokens
-            .get(&token)
-            .filter(|known| known.place == place)
+        self.record_of(place, token)
             .map(|known| known.label.clone())
     }
 
     /// A known token's colour as the wire spells it, if it is in `place`
     /// and its last listing gave one.
     pub(crate) fn colour(&self, place: PlaceId, token: TokenId) -> Option<&str> {
-        self.tokens
-            .get(&token)
-            .filter(|known| known.place == place)
+        self.record_of(place, token)
             .and_then(|known| known.color.as_deref())
     }
 
@@ -1439,9 +1591,7 @@ impl Mirror {
 
     /// A known token's keys, if it is in `place` and an entry gave some.
     pub(crate) fn keys(&self, place: PlaceId, token: TokenId) -> Option<&Keys> {
-        self.tokens
-            .get(&token)
-            .filter(|known| known.place == place)
+        self.record_of(place, token)
             .and_then(|known| known.keys.as_ref())
     }
 
@@ -1463,11 +1613,13 @@ impl Mirror {
     /// answers (protocol §13.3).
     pub(crate) fn distinct(&self, key: &str) -> Vec<KeyValue> {
         let mut values: Vec<KeyValue> = Vec::new();
-        for record in &self.places {
+        for (at, record) in self.places.iter().enumerate() {
+            let Ok(at) = u32::try_from(at) else {
+                break;
+            };
             for token in &record.tokens {
                 let value = self
-                    .tokens
-                    .get(token)
+                    .record_of(PlaceId::new(at), *token)
                     .and_then(|known| known.keys.as_ref())
                     .and_then(|keys| keys.get(key));
                 if let Some(value) = value
@@ -1500,6 +1652,8 @@ impl Mirror {
             nested: record.nested,
             stepping: record.stepping,
             key_names: record.key_names.clone(),
+            kind: record.kind,
+            port: record.port,
         })
     }
 
@@ -1816,5 +1970,99 @@ mod tests {
         assert_eq!(mirror.apply(launched(6, "1")), Ok(Applied { queued: 1 }));
         assert_eq!(mirror.marking_version, 6);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)), [TokenId::new(2)]);
+    }
+
+    /// A world of two levels built from one definition, each with a
+    /// `Lobby` port, and a token in the world's `Door` and one in each
+    /// lobby: three tokens of the same id, minted by three nets.
+    fn world() -> Net {
+        use petritype::{NetBuilder, TakeEdge};
+        let level = |hero: &str| {
+            let mut b = NetBuilder::new();
+            let lobby = b.place::<String>("Lobby");
+            let arena = b.place::<String>("Arena");
+            b.port(lobby);
+            b.seed(lobby, [hero.to_string()]);
+            b.transition("Fight", (TakeEdge(lobby),), (arena,), |h: String| (h,));
+            b.build().expect("a level")
+        };
+        let mut b = NetBuilder::new();
+        let door = b.place::<String>("Door");
+        b.seed(door, ["Ada".to_string()]);
+        let one = b.subnet_place("Level 1", level("Bram"));
+        let two = b.subnet_place("Level 2", level("Cato"));
+        let lobby_1 = b.port_of::<String>(one, "Lobby");
+        let lobby_2 = b.port_of::<String>(two, "Lobby");
+        b.transition("Enter", (TakeEdge(door),), (lobby_1,), |h: String| (h,));
+        b.transition("Climb", (TakeEdge(lobby_1),), (lobby_2,), |h: String| (h,));
+        b.build().expect("a world")
+    }
+
+    #[test]
+    fn a_net_with_subnet_places_is_read_with_its_ports_by_their_pairs_and_their_tokens_apart() {
+        let net = world();
+        let mirror = Mirror::from_local(&net, "world");
+        let (door, level_1, lobby_1, level_2, lobby_2) = (
+            PlaceId::new(0),
+            PlaceId::new(1),
+            PlaceId::new(2),
+            PlaceId::new(3),
+            PlaceId::new(4),
+        );
+        let kinds: Vec<PlaceKind> = mirror.places.iter().map(|place| place.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                PlaceKind::Ordinary,
+                PlaceKind::Subnet,
+                PlaceKind::Port(level_1),
+                PlaceKind::Subnet,
+                PlaceKind::Port(level_2),
+            ]
+        );
+        // Two ports of one name, each found by its pair, neither by its
+        // name alone.
+        assert_eq!(mirror.port_id(level_1, "Lobby"), Some(lobby_1));
+        assert_eq!(mirror.port_id(level_2, "Lobby"), Some(lobby_2));
+        assert!(mirror.place_id("Lobby").is_err());
+        assert_eq!(mirror.place_id("Door"), Ok(door));
+        // One id, three tokens, each read through the place it is in.
+        let id = TokenId::new(0);
+        for (place, hero) in [(door, "Ada"), (lobby_1, "Bram"), (lobby_2, "Cato")] {
+            assert_eq!(mirror.tokens_of(place), [id]);
+            assert_eq!(mirror.label(place, id), Some(format!("{hero:?}")));
+        }
+        assert_eq!(
+            mirror.place_of(id),
+            Some(door),
+            "a token named by its id alone"
+        );
+        // A subnet place's record, and each port's place in its subnet.
+        let subnet = mirror.place(level_1).and_then(|p| p.subnet.as_ref());
+        assert_eq!(
+            subnet.map(|s| (s.name.as_str(), s.count)),
+            Some(("Level 1", 1))
+        );
+        assert_eq!(
+            subnet.map(|s| s.nested_id.clone()),
+            net.subnet(level_1).map(|s| s.id().to_string())
+        );
+        let inner_lobby = PlaceId::new(0);
+        assert_eq!(mirror.window_of(level_1, inner_lobby), Some(lobby_1));
+        assert_eq!(mirror.window_of(level_2, inner_lobby), Some(lobby_2));
+        assert_eq!(
+            mirror.window_of(level_1, PlaceId::new(1)),
+            None,
+            "the arena"
+        );
+        let summary = mirror.place_summary(lobby_2).expect("a summary");
+        assert_eq!(
+            (summary.name.as_str(), summary.kind),
+            ("Lobby", PlaceKind::Port(level_2))
+        );
+        // Seen from inside, the lobby is a port.
+        let inside = Mirror::from_local(net.subnet(level_1).expect("a subnet"), "Level 1");
+        let lobby = inside.place_summary(inner_lobby).expect("the lobby");
+        assert!(lobby.port && lobby.kind == PlaceKind::Ordinary);
     }
 }

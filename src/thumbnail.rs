@@ -46,7 +46,7 @@
 //! The panel paints each pane's picture beside it with the same painter,
 //! from that pane's live model and grid.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -61,12 +61,12 @@ use petritype_activity::{
     Activity, ActivitySettings, Entry, EventLog, EventPlayer, Grid, Player, Record, Recorder,
     Thumbnail,
 };
-use petritype_layout::{Clustering, Direction, Ghosting, Layout, LayoutNode};
+use petritype_layout::{Clustering, Direction, Ghosting, Layout, LayoutNode, PlaceKind};
 
 use crate::history_view;
 use crate::inner_nets::InnerNets;
 use crate::mirror::{LayoutRes, MirrorSystems, PetritypeEvent};
-use crate::reader::{Epoch, NetReader, NetView};
+use crate::reader::{Epoch, NetReader, NetView, PlaceSummary};
 use crate::remote::InnerViewId;
 use crate::run::RunMode;
 use crate::theme::{NODE_ALPHA, Theme};
@@ -689,6 +689,9 @@ pub struct NetActivity {
     activity: Activity,
     layout: Layout,
     grid: Grid,
+    /// The subnet place of each port of a subnet place, by the place the
+    /// net has for the port: whose cell a change at the port lights.
+    windows: HashMap<PlaceId, PlaceId>,
     epoch: Epoch,
     shape: Shape,
     /// The view's version when the counts were last read from it.
@@ -712,10 +715,19 @@ impl NetActivity {
     /// and in-flight transitions read from the view, its layout computed
     /// whole with `config`'s configuration.
     fn build(view: &NetView, config: &Layout, settings: ActivitySettings) -> Self {
-        let places: Vec<(PlaceId, String)> = view
-            .places()
-            .into_iter()
-            .map(|info| (info.id, info.name))
+        let summaries = view.places();
+        let places: Vec<(PlaceId, String)> = summaries
+            .iter()
+            .map(|info| (info.id, info.name.clone()))
+            .collect();
+        // The subnet place of each port: a closed subnet place is one cell,
+        // and its ports have none of their own (DESIGN §3.12).
+        let windows: HashMap<PlaceId, PlaceId> = summaries
+            .iter()
+            .filter_map(|info| match info.kind {
+                PlaceKind::Port(subnet) => Some((info.id, subnet)),
+                _ => None,
+            })
             .collect();
         let transitions: Vec<(TransitionId, String)> = view
             .transitions()
@@ -724,7 +736,7 @@ impl NetActivity {
             .collect();
         let mut layout = config.clone();
         layout.compute_named(
-            places.iter().cloned(),
+            summaries.iter().map(PlaceSummary::layout_place),
             transitions.iter().cloned(),
             view.edges(),
         );
@@ -734,6 +746,7 @@ impl NetActivity {
             activity: Activity::named(places, transitions, settings),
             layout,
             grid,
+            windows,
             epoch: view.epoch(),
             shape: Shape::of(config),
             version: view.version(),
@@ -816,10 +829,51 @@ impl NetActivity {
                 log.push(entry, self.applied, at);
             }
             self.applied += 1;
+            // A closed subnet place's one cell is lit by what happens at its
+            // ports and inside it, in the live model.
+            for subnet in self.subnets_touched(event) {
+                self.activity.mutated(subnet, 1);
+            }
         }
         if view.version() != self.version {
             self.read_state(view, at);
         }
+    }
+
+    /// The subnet places an event touched (DESIGN §3.12): the one a
+    /// subnet's own event is lifted from, and the one of each port its
+    /// tokens went into or out of, once each.
+    fn subnets_touched(&self, event: &petritype::Event) -> Vec<PlaceId> {
+        use petritype::Event;
+        let mut touched: Vec<PlaceId> = Vec::new();
+        let mut add = |subnet: PlaceId| {
+            if !touched.contains(&subnet) {
+                touched.push(subnet);
+            }
+        };
+        let entries: Vec<PlaceId> = match event {
+            Event::Subnet { place, .. } => {
+                add(*place);
+                Vec::new()
+            }
+            Event::Fired {
+                consumed, produced, ..
+            } => consumed.iter().chain(produced).map(|(p, _)| *p).collect(),
+            Event::Launched { consumed, .. } | Event::Failed { consumed, .. } => {
+                consumed.iter().map(|(p, _)| *p).collect()
+            }
+            Event::Distributed { produced, .. } => produced.iter().map(|(p, _)| *p).collect(),
+            Event::Added { place, .. }
+            | Event::Removed { place, .. }
+            | Event::Mutated { place, .. } => vec![*place],
+            _ => Vec::new(),
+        };
+        for place in entries {
+            if let Some(&subnet) = self.windows.get(&place) {
+                add(subnet);
+            }
+        }
+        touched
     }
 
     /// The log while recording is on, started on the model as it stands,

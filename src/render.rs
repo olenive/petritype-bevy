@@ -27,11 +27,12 @@ use std::collections::{HashMap, HashSet};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget};
 use bevy::gizmos::gizmos::GizmoBuffer;
+use bevy::mesh::ConvexPolygonMeshBuilder;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::PlaceId;
 use petritype::style::Fill;
-use petritype_layout::{Direction, Layout, LayoutNode};
+use petritype_layout::{Direction, Layout, LayoutNode, PlaceKind, PortCircle};
 
 use crate::camera::CameraPlugin;
 use crate::controls;
@@ -49,8 +50,9 @@ use crate::route::{self, Shape};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, FilteredOut, GhostView, InPane, PlaceState,
-    PlaceView, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ClusterView, Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, InPane,
+    PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView,
+    TransitionState, TransitionView, Tween,
 };
 
 /// How long an arrowhead is.
@@ -104,6 +106,8 @@ struct HasEdgeCamera;
 #[derive(Resource, Debug)]
 pub(crate) struct ViewAssets {
     place_mesh: Handle<Mesh>,
+    /// A port's circle, inside its subnet place's box (DESIGN §3.12).
+    port_mesh: Handle<Mesh>,
     token_mesh: Handle<Mesh>,
     ghost_mesh: Handle<Mesh>,
     ghost_idle: Handle<ColorMaterial>,
@@ -294,6 +298,7 @@ fn setup_render(
     let palette = theme.palette();
     commands.insert_resource(ViewAssets {
         place_mesh: meshes.add(Circle::new(layout.place_radius)),
+        port_mesh: meshes.add(Circle::new(layout.port_radius)),
         token_mesh: meshes.add(Circle::new(layout.token_radius)),
         ghost_mesh: meshes.add(Circle::new(layout.ghost_radius)),
         ghost_idle: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_fill))),
@@ -378,11 +383,13 @@ fn follow_edge_cameras(
 
 /// A filled circle, with the place's name and token count beside it: to
 /// the left in a top-down layout, where nothing else is, and above and
-/// below in a left-right one.
+/// below in a left-right one. A subnet place is its box, and a port of one
+/// its circle in the box (DESIGN §3.12).
 #[allow(clippy::type_complexity)]
 fn attach_place_visuals(
     mut commands: Commands,
     assets: Res<ViewAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
     net: NetReader,
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
@@ -395,32 +402,153 @@ fn attach_place_visuals(
         let name = layout
             .display_name(LayoutNode::Place(view.id), &name)
             .to_owned();
-        let count = count_label(&HiddenTokens::default(), &net, view.id);
+        let count = place_count(&HiddenTokens::default(), &net, view.id);
+        let kind = net
+            .place(view.id)
+            .map_or(PlaceKind::Ordinary, |info| info.kind);
         place_visuals(
             &mut commands,
             &assets,
+            &mut meshes,
             &layout,
             label,
             entity,
-            view,
+            (view, kind),
             name,
             count,
         );
     }
 }
 
-/// A place's circle, its name and its count text, on `entity`.
+/// What the count beside a place says (DESIGN §3.12): for a subnet place,
+/// the tokens inside its subnet, `3 tokens`; for a port in its box, the
+/// bare number the room beside its circle holds, `3`, or under a token
+/// filter `1/3`; for every other place, its count as
+/// [`count_label`] gives it.
+pub(crate) fn place_count(hidden: &HiddenTokens, net: &NetView, place: PlaceId) -> String {
+    let Some(summary) = net.place(place) else {
+        return count_label(hidden, net, place);
+    };
+    match summary.kind {
+        PlaceKind::Subnet => count_text(net.subnet(place).map_or(0, |subnet| subnet.count)),
+        PlaceKind::Port(_) if hidden.is_active() => {
+            format!("{}/{}", hidden.matching(net, place), net.count(place))
+        }
+        PlaceKind::Port(_) => net.count(place).to_string(),
+        PlaceKind::Ordinary => count_label(hidden, net, place),
+    }
+}
+
+/// The circle a port is drawn as in its subnet place's box, or `None` for
+/// any other place, and for a port whose box the layout did not draw (a
+/// part of the net without it), which is drawn as a place.
+pub(crate) fn port_circle(layout: &Layout, place: PlaceId, kind: PlaceKind) -> Option<&PortCircle> {
+    let PlaceKind::Port(subnet) = kind else {
+        return None;
+    };
+    layout
+        .subnet_box(subnet)?
+        .ports
+        .iter()
+        .find(|circle| circle.place == place)
+}
+
+/// A filled box with rounded corners, `size` across and its corners of
+/// radius `corner`: a subnet place's box. Convex, so a fan from its first
+/// corner fills it.
+pub(crate) fn rounded_box_mesh(size: Vec2, corner: f32) -> Mesh {
+    const STEPS: usize = 8;
+    let half = size / 2.0;
+    let r = corner.clamp(0.0, half.x.min(half.y));
+    let quarter = std::f32::consts::FRAC_PI_2;
+    // Counter-clockwise, each corner's arc from where the side before it
+    // ends.
+    let corners = [
+        (Vec2::new(half.x - r, half.y - r), 0.0),
+        (Vec2::new(r - half.x, half.y - r), quarter),
+        (Vec2::new(r - half.x, r - half.y), 2.0 * quarter),
+        (Vec2::new(half.x - r, r - half.y), 3.0 * quarter),
+    ];
+    let vertices = corners
+        .into_iter()
+        .flat_map(|(centre, from)| {
+            (0..=STEPS).map(move |k| {
+                centre + Vec2::from_angle(from + quarter * k as f32 / STEPS as f32) * r
+            })
+        })
+        .collect();
+    ConvexPolygonMeshBuilder { vertices }.build()
+}
+
+/// A place's circle, its name and its count text, on `entity`: for a
+/// subnet place its box, with its title and the count inside within it,
+/// and for a port in a box its circle with its count beside it, toward the
+/// middle of the box (DESIGN §3.12). A port has no name drawn: the box has
+/// no room for one, and the tooltip names it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place_visuals(
     commands: &mut Commands,
     assets: &ViewAssets,
+    meshes: &mut Assets<Mesh>,
     layout: &Layout,
     label: Color,
     entity: Entity,
-    view: &PlaceView,
+    (view, kind): (&PlaceView, PlaceKind),
     name: String,
     count: String,
 ) {
+    if let (PlaceKind::Subnet, Some(drawn)) = (kind, layout.subnet_box(view.id)) {
+        let centre = drawn.centre.to_bevy();
+        let mesh = meshes.add(rounded_box_mesh(drawn.size.to_bevy(), drawn.corner_radius));
+        commands.entity(entity).insert((
+            Mesh2d(mesh),
+            MeshMaterial2d(assets.place_material(view.state)),
+        ));
+        commands.spawn((
+            Text2d::new(name),
+            TextFont::from_font_size(15.0),
+            TextColor(label),
+            Paint::Label,
+            Anchor::CENTER,
+            Transform::from_translation((drawn.title.center().to_bevy() - centre).extend(1.0)),
+            ChildOf(entity),
+            Name::new("subnet place title"),
+        ));
+        commands.spawn((
+            PlaceCountText,
+            Text2d::new(count),
+            TextFont::from_font_size(12.0),
+            TextColor(label),
+            Paint::Label,
+            Anchor::CENTER,
+            Transform::from_translation((drawn.count.center().to_bevy() - centre).extend(1.0)),
+            ChildOf(entity),
+            Name::new("subnet place count"),
+        ));
+        return;
+    }
+    let circle = port_circle(layout, view.id, kind).cloned();
+    if let Some(circle) = circle {
+        // In front of its box, which is at the same z.
+        commands.entity(entity).insert((
+            Mesh2d(assets.port_mesh.clone()),
+            MeshMaterial2d(assets.place_material(view.state)),
+        ));
+        commands.spawn((
+            PlaceCountText,
+            Text2d::new(count),
+            TextFont::from_font_size(10.0),
+            TextColor(label),
+            Paint::Label,
+            Anchor::CENTER,
+            Transform::from_translation(
+                (circle.count.center().to_bevy() - circle.centre.to_bevy()).extend(1.0),
+            ),
+            ChildOf(entity),
+            Name::new("port count"),
+        ));
+        return;
+    }
     let r = layout.place_radius;
     let (name_at, count_at, anchor) = match layout.direction {
         Direction::TopDown => (
@@ -623,6 +751,7 @@ fn attach_token_visuals(
             Or<(
                 With<TokenView>,
                 With<Departing>,
+                With<Entering>,
                 With<HistoryDisc>,
                 With<InFlightDisc>,
                 With<Motion>,
@@ -1086,7 +1215,7 @@ fn token_visibility(
             Has<HiddenForHistory>,
             Option<&Tween>,
         ),
-        Or<(With<TokenView>, With<Departing>)>,
+        Or<(With<TokenView>, With<Departing>, With<Entering>)>,
     >,
 ) {
     for (mut visibility, overflow, filtered, history, tween) in &mut tokens {
@@ -1121,12 +1250,29 @@ fn update_place_counts(
             continue;
         };
         let count = match history {
-            Some(fold) => count_text(fold.place(view.id).map_or(0, |p| p.count)),
-            None => count_label(&hidden, &net, view.id),
+            Some(fold) => history_count(&net, fold, view.id),
+            None => place_count(&hidden, &net, view.id),
         };
         if text.0 != count {
             text.0 = count;
         }
+    }
+}
+
+/// What the count beside a place says while the drawing follows the
+/// history: the fold's count, plainly, a port's as a bare number. A subnet
+/// place's tokens inside are not in the record, so its box says how many
+/// there are now.
+pub(crate) fn history_count(
+    net: &NetView,
+    fold: &petritype_activity::Activity,
+    place: PlaceId,
+) -> String {
+    let count = fold.place(place).map_or(0, |p| p.count);
+    match net.place(place).map(|info| info.kind) {
+        Some(PlaceKind::Port(_)) => count.to_string(),
+        Some(PlaceKind::Subnet) => place_count(&HiddenTokens::default(), net, place),
+        _ => count_text(count),
     }
 }
 
@@ -1141,8 +1287,8 @@ fn draw_edges(
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
     edges: Query<&EdgeView, Without<InPane>>,
-    nodes: Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
-    places: Query<&GlobalTransform, (With<PlaceView>, Without<InPane>)>,
+    nodes: Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    places: Query<(&GlobalTransform, &PlaceView, Has<PortRing>), Without<InPane>>,
     ghosts: Query<&GlobalTransform, (With<GhostView>, Without<InPane>)>,
 ) {
     draw_net(
@@ -1152,7 +1298,9 @@ fn draw_edges(
         &theme.palette(),
         edges.iter(),
         &nodes,
-        places.iter().map(|at| at.translation().truncate()),
+        places
+            .iter()
+            .map(|(at, view, ring)| (view.id, at.translation().truncate(), ring)),
         ghosts.iter().map(|at| at.translation().truncate()),
         Vec2::ZERO,
     );
@@ -1174,8 +1322,8 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     layout: &Layout,
     palette: &Palette,
     edges: impl Iterator<Item = &'a EdgeView>,
-    nodes: &Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
-    places: impl Iterator<Item = Vec2>,
+    nodes: &Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    places: impl Iterator<Item = (PlaceId, Vec2, bool)>,
     ghosts: impl Iterator<Item = Vec2>,
     origin: Vec2,
 ) {
@@ -1190,10 +1338,19 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
                 .corner_radius(14.0);
         }
     }
-    for place in places {
-        outlines
-            .circle_2d(place, layout.place_radius, palette.place_outline)
-            .resolution(64);
+    for (place, centre, ring) in places {
+        place_outline(outlines, layout, place, centre, 0.0, palette.place_outline);
+        // A port seen from inside its subnet: a second ring, the border.
+        if ring {
+            place_outline(
+                outlines,
+                layout,
+                place,
+                centre,
+                PORT_RING_GAP,
+                palette.place_outline,
+            );
+        }
     }
     // A ghost's outline is dashed, and thinner than a place's.
     let outline = palette.place_outline.with_alpha(0.7);
@@ -1214,6 +1371,42 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
         };
         let points: Vec<Vec2> = points.into_iter().map(|point| origin + point).collect();
         draw_edge(edges_with, edge.kind, &points, edge_colour(palette, edge));
+    }
+}
+
+/// How far outside a port's own outline its second ring is drawn, inside
+/// its subnet (DESIGN §3.12).
+const PORT_RING_GAP: f32 = 5.0;
+
+/// The outline of `place` at `centre`, grown by `grow` all round: a circle
+/// of the place's own radius (a port's circle's is smaller than a place's),
+/// or a subnet place's box with its rounded corners (DESIGN §3.12). What
+/// every ring around a place is drawn with: its outline, the selection, a
+/// lit node, an outer touch.
+pub(crate) fn place_outline<G: GizmoConfigGroup>(
+    gizmos: &mut Gizmos<G>,
+    layout: &Layout,
+    place: PlaceId,
+    centre: Vec2,
+    grow: f32,
+    colour: Color,
+) {
+    match layout.subnet_box(place) {
+        Some(drawn) => {
+            gizmos
+                .rounded_rect_2d(
+                    Isometry2d::from_translation(centre),
+                    drawn.size.to_bevy() + Vec2::splat(2.0 * grow),
+                    colour,
+                )
+                .corner_radius(drawn.corner_radius + grow);
+        }
+        None => {
+            let radius = layout.radius_of_place(place).unwrap_or(layout.place_radius);
+            gizmos
+                .circle_2d(centre, radius + grow, colour)
+                .resolution(64);
+        }
     }
 }
 
@@ -1327,13 +1520,15 @@ pub(crate) fn draw_edge<G: GizmoConfigGroup>(
 pub(crate) fn drawn_arrow(
     layout: &Layout,
     edge: &EdgeView,
-    nodes: &Query<(&Transform, Has<PlaceView>, Has<GhostView>)>,
+    nodes: &Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
 ) -> Option<Vec<Vec2>> {
-    let shape_of = |is_place: bool, is_ghost: bool| {
+    // Each place by its own shape: a port's circle is smaller than a
+    // place's (DESIGN §3.12).
+    let shape_of = |place: Option<&PlaceView>, is_ghost: bool| {
         if is_ghost {
             Shape::Circle(layout.ghost_radius)
-        } else if is_place {
-            Shape::Circle(layout.place_radius)
+        } else if let Some(place) = place {
+            Shape::place(layout, place.id)
         } else {
             Shape::Box
         }
@@ -1352,35 +1547,44 @@ pub(crate) fn drawn_arrow(
 
 /// A ring in the theme's firing colour around every place of the canvas an
 /// outer firing just touched, inside the inner net the canvas shows
-/// (DESIGN §3.5); none while the drawing follows the history, the flash
-/// being a live thing.
+/// (DESIGN §3.5), and around every subnet place's box a firing inside it
+/// just flashed ([`SubnetFlash`], DESIGN §3.12); none while the drawing
+/// follows the history, the flash being a live thing.
+#[allow(clippy::type_complexity)]
 fn draw_outer_flashes(
     mut gizmos: Gizmos,
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
     source: DrawingSource,
-    places: Query<&GlobalTransform, (With<OuterFlash>, Without<InPane>)>,
+    places: Query<(&GlobalTransform, &PlaceView), (With<OuterFlash>, Without<InPane>)>,
+    boxes: Query<(&GlobalTransform, &PlaceView), (With<SubnetFlash>, Without<InPane>)>,
 ) {
     if source.follows_history() {
         return;
     }
     let colour = theme.palette().firing();
-    for at in &places {
-        outer_ring(&mut gizmos, &layout, at.translation().truncate(), colour);
+    for (at, view) in places.iter().chain(&boxes) {
+        outer_ring(
+            &mut gizmos,
+            &layout,
+            view.id,
+            at.translation().truncate(),
+            colour,
+        );
     }
 }
 
-/// The ring an outer touch puts around a place.
+/// The ring an outer touch, or a firing inside a subnet place, puts around
+/// a place, by its own shape.
 pub(crate) fn outer_ring<G: GizmoConfigGroup>(
     gizmos: &mut Gizmos<G>,
     layout: &Layout,
+    place: PlaceId,
     centre: Vec2,
     colour: Color,
 ) {
     for k in 0..2 {
-        gizmos
-            .circle_2d(centre, layout.place_radius + 9.0 + k as f32, colour)
-            .resolution(64);
+        place_outline(gizmos, layout, place, centre, 9.0 + k as f32, colour);
     }
 }
 
@@ -1459,12 +1663,59 @@ mod tests {
     }
 
     #[test]
+    fn a_box_is_filled_with_rounded_corners_and_its_counts_say_what_is_inside() {
+        use bevy::mesh::VertexAttributeValues;
+        use petritype::{NetBuilder, TakeEdge};
+        let mesh = rounded_box_mesh(Vec2::new(200.0, 80.0), 12.0);
+        let Some(VertexAttributeValues::Float32x3(points)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("positions");
+        };
+        let (mut low, mut high) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for [x, y, _] in points {
+            low = low.min(Vec2::new(*x, *y));
+            high = high.max(Vec2::new(*x, *y));
+        }
+        assert!((low - Vec2::new(-100.0, -40.0)).length() < 1e-3);
+        assert!((high - Vec2::new(100.0, 40.0)).length() < 1e-3);
+        // No point reaches a corner of the square: they are rounded.
+        assert!(
+            points
+                .iter()
+                .all(|[x, y, _]| x.abs() < 100.0 - 1.0 || y.abs() < 40.0 - 1.0)
+        );
+
+        let mut level = NetBuilder::new();
+        let lobby = level.place::<u32>("Lobby");
+        level.port(lobby);
+        level.seed(lobby, [1, 2, 3]);
+        let level = level.build().expect("a level");
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let level_1 = b.subnet_place("Level 1", level);
+        let lobby = b.port_of::<u32>(level_1, "Lobby");
+        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
+        let net = b.build().expect("a world");
+        let view = NetView::of_local(&net);
+        let hidden = HiddenTokens::default();
+        assert_eq!(place_count(&hidden, &view, level_1.id()), "3 tokens");
+        assert_eq!(
+            place_count(&hidden, &view, lobby.id()),
+            "3",
+            "a bare number"
+        );
+        assert_eq!(place_count(&hidden, &view, door.id()), "0 tokens");
+    }
+
+    #[test]
     fn a_token_that_holds_nets_gets_a_badge_that_follows_its_count() {
         let mut world = World::new();
         world.init_resource::<Theme>();
         world.init_resource::<LayoutRes>();
         world.insert_resource(ViewAssets {
             place_mesh: Handle::default(),
+            port_mesh: Handle::default(),
             token_mesh: Handle::default(),
             ghost_mesh: Handle::default(),
             ghost_idle: Handle::default(),
@@ -1512,6 +1763,7 @@ mod tests {
             .add(ColorMaterial::from_color(token));
         world.insert_resource(ViewAssets {
             place_mesh: Handle::default(),
+            port_mesh: Handle::default(),
             token_mesh: Handle::default(),
             ghost_mesh: Handle::default(),
             ghost_idle: Handle::default(),
@@ -1588,6 +1840,7 @@ mod tests {
             .add(ColorMaterial::from_color(palette.token));
         world.insert_resource(ViewAssets {
             place_mesh: Handle::default(),
+            port_mesh: Handle::default(),
             token_mesh: Handle::default(),
             ghost_mesh: Handle::default(),
             ghost_idle: Handle::default(),
@@ -1917,6 +2170,7 @@ mod tests {
         );
         app.insert_resource(ViewAssets {
             place_mesh: Handle::default(),
+            port_mesh: Handle::default(),
             token_mesh: Handle::default(),
             ghost_mesh: Handle::default(),
             ghost_idle: Handle::default(),
@@ -2230,6 +2484,7 @@ mod tests {
         let mut material = |colour: Color| materials.add(ColorMaterial::from_color(colour));
         let assets = ViewAssets {
             place_mesh: Handle::default(),
+            port_mesh: Handle::default(),
             token_mesh: Handle::default(),
             ghost_mesh: Handle::default(),
             ghost_idle: Handle::default(),
