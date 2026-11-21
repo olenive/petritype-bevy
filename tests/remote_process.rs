@@ -44,8 +44,8 @@
 //! out, both levels' views open, the two views of each port agreeing after
 //! every step. Under the Python runner its command line is
 //! `PETRITYPE_PYTHON_RUNNER` with the module swapped for
-//! `tests.protocol_nets.levels`; under the Rust runner it is ignored until
-//! the example binary carries the net.
+//! `tests.protocol_nets.levels`; under the Rust runner the example binary
+//! carries the net.
 //! The tests at the end need no runner.
 
 mod common;
@@ -341,12 +341,9 @@ fn python_presses_the_traffic_light() {
 
 /// On `levels`, the conformance net of subnet places (protocol §11,
 /// §12.7): a hero through both levels and out, both levels' views open.
-/// The Rust runner carries the net in its transcript tests' registry and
-/// not yet in its example binary, so this waits for that binary;
-/// `tests/remote_subnets.rs` drives the same net under the Rust runner's
-/// state machine in process meanwhile.
+/// Under the Rust runner's example binary; `tests/remote_subnets.rs` drives
+/// the same net under the Rust runner's state machine in process.
 #[test]
-#[ignore = "until the Rust runner's example binary serves levels"]
 fn rust_climbs_the_levels() {
     run(rust_runner(), "climbs_the_levels", climbs_the_levels);
 }
