@@ -265,6 +265,7 @@ impl Plugin for RenderPlugin {
                     attach_group_visuals,
                     attach_ghost_visuals,
                     restyle_places,
+                    restyle_group_boxes.after(attach_group_visuals),
                     restyle_ghosts,
                     restyle_transitions,
                     recolour_materials,
@@ -1134,9 +1135,7 @@ fn restyle_places(
                 &mut materials,
                 entity,
                 glow,
-                shown,
-                view.id,
-                theme,
+                shown.place_colour(view.id, &drawing_palette(theme)),
             ),
             (None, _) => match view.state {
                 PlaceState::Idle if tinted => match token {
@@ -1152,18 +1151,16 @@ fn restyle_places(
     }
 }
 
-/// A canvas place's own material, made the first time the drawing takes its
-/// levels from a model, coloured by the place's levels in `shown` now.
+/// A canvas place's own material, or a closed group's box's, made the
+/// first time the drawing takes its levels from a model, in `colour`, the
+/// node's levels now.
 fn glow_fill(
     commands: &mut Commands,
     materials: &mut Assets<ColorMaterial>,
     entity: Entity,
     glow: Option<&GlowFill>,
-    shown: Drawing,
-    place: PlaceId,
-    theme: Theme,
+    colour: Color,
 ) -> Handle<ColorMaterial> {
-    let colour = shown.place_colour(place, &drawing_palette(theme));
     let Some(GlowFill(handle)) = glow else {
         let handle = materials.add(ColorMaterial::from_color(colour));
         commands.entity(entity).insert(GlowFill(handle.clone()));
@@ -1175,6 +1172,60 @@ fn glow_fill(
         material.color = colour;
     }
     handle.clone()
+}
+
+/// While the drawing follows the history, fills each closed group's box on
+/// the canvas as the history marks the transitions hidden in it, from the
+/// fold's levels ([`Drawing::group_colour`], DESIGN §3.13): a box whose
+/// transition fired flashes and fades as the transition would, one with a
+/// transition in flight takes the running colour, and one with a fresh
+/// failure the failed colour; at rest it is a place's fill. In a material
+/// of its own ([`GlowFill`]), and the shared place fill again when the
+/// history stops. A pane's boxes are live, as the panes are; the live
+/// decay under Activate leaves a box as it is.
+#[allow(clippy::type_complexity)]
+fn restyle_group_boxes(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    layout: Res<LayoutRes>,
+    (theme, source): (Option<Res<Theme>>, DrawingSource),
+    mut following: Local<bool>,
+    mut boxes: Query<
+        (
+            Entity,
+            &GroupView,
+            &mut MeshMaterial2d<ColorMaterial>,
+            Option<&GlowFill>,
+        ),
+        Without<InPane>,
+    >,
+) {
+    let history = source.history().map(Drawing::History);
+    let switched = *following != history.is_some();
+    *following = history.is_some();
+    if history.is_none() && !switched {
+        return;
+    }
+    let palette = drawing_palette(theme.map_or_else(Theme::default, |theme| *theme));
+    for (entity, view, mut material, glow) in &mut boxes {
+        if !view.closed {
+            continue;
+        }
+        let wanted = match history {
+            Some(shown) => glow_fill(
+                &mut commands,
+                &mut materials,
+                entity,
+                glow,
+                shown.group_colour(&view.name, &layout, &palette),
+            ),
+            None => assets.place_material(PlaceState::Idle),
+        };
+        if material.0 != wanted {
+            material.0 = wanted;
+        }
+    }
 }
 
 /// The colour a place filled by its token is tinted with: its one token's,
@@ -2494,6 +2545,138 @@ mod tests {
         app.world_mut().resource_mut::<History>().toggle();
         app.update();
         assert_eq!(texts(&mut app), shown("Road", "2 tokens"));
+    }
+
+    #[test]
+    fn a_closed_groups_box_takes_the_mark_the_history_gives_the_transitions_hidden_in_it() {
+        use petritype::{NetBuilder, TakeEdge};
+
+        use crate::mirror::NetRes;
+        use crate::thumbnail::{Drawing, History};
+        use crate::view::ViewIndex;
+
+        // `Home -Leave-> On Road`, `Leave` and `On Road` in `Road`, closed
+        // at the start; three at home.
+        let mut b = NetBuilder::new();
+        let road = b.group("Road");
+        let home = b.place::<u32>("Home");
+        let on_road = b.place::<u32>("On Road");
+        b.in_group(road, on_road);
+        b.seed(home, [1, 2, 3]);
+        let leave = b
+            .transition("Leave", (TakeEdge(home),), (on_road,), |n: u32| (n,))
+            .group(road)
+            .id();
+        let mut app = drawn_app(b.build().expect("the net builds"));
+        app.init_resource::<Assets<Mesh>>().add_systems(
+            Update,
+            (attach_group_visuals, restyle_group_boxes)
+                .chain()
+                .after(ThumbnailSystems)
+                .after(history_view::follow_tokens),
+        );
+        app.update();
+        let entity = app.world().resource::<ViewIndex>().groups[0];
+        let fill = |app: &App| {
+            let handle = &app
+                .world()
+                .get::<MeshMaterial2d<ColorMaterial>>(entity)
+                .expect("a fill")
+                .0;
+            let colour = app
+                .world()
+                .resource::<Assets<ColorMaterial>>()
+                .get(handle)
+                .expect("the material")
+                .color;
+            (handle.clone(), colour)
+        };
+        let idle = app
+            .world()
+            .resource::<ViewAssets>()
+            .place_material(PlaceState::Idle);
+        let at_rest = Theme::default().palette().place_fill;
+        assert_eq!(fill(&app), (idle.clone(), at_rest), "live, a place's fill");
+
+        // Two fired, then a third launched and in flight.
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .step()
+                .expect("Leave fires");
+            app.update();
+        }
+        let firing = app
+            .world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .launch(leave)
+            .expect("Leave can fire");
+        app.update();
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.toggle();
+            history.toggle_mode();
+        }
+        app.update();
+        app.update();
+        let palette = drawing_palette(Theme::default());
+        let fold = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<History>()
+                .fold()
+                .cloned()
+                .expect("a fold")
+        };
+        let layout = app.world().resource::<LayoutRes>().0.clone();
+
+        // At the launch, the newest entry: `Leave` in flight in the fold,
+        // and the box in the running colour, as `Leave` would be drawn.
+        let shown = fold(&mut app);
+        let running = Drawing::History(&shown).transition_colour(leave, &palette);
+        assert_eq!(
+            running,
+            Drawing::History(&shown).group_colour("Road", &layout, &palette)
+        );
+        assert_eq!(fill(&app).1, running, "in flight");
+        assert_ne!(fill(&app).0, idle, "a material of its own");
+
+        // At the second firing, before the launch: lit by the firing, as
+        // `Leave` flashes and fades, and no longer in the running colour.
+        let (first, last) = app.world().resource::<History>().range().expect("a range");
+        let fired = (first..last)
+            .rev()
+            .find(|&k| {
+                matches!(
+                    app.world()
+                        .resource::<History>()
+                        .events()
+                        .unwrap()
+                        .get(k)
+                        .map(|logged| &logged.entry),
+                    Some(petritype_activity::Entry::Fired { .. })
+                )
+            })
+            .expect("a firing before the launch");
+        app.world_mut().resource_mut::<History>().seek(fired);
+        app.update();
+        let shown = fold(&mut app);
+        let lit = Drawing::History(&shown).group_colour("Road", &layout, &palette);
+        assert_eq!(fill(&app).1, lit);
+        assert_ne!(lit, running);
+        assert_ne!(lit, at_rest, "lit by the firing");
+
+        // The history off: the shared place fill again.
+        app.world_mut().resource_mut::<History>().toggle();
+        app.update();
+        assert_eq!(fill(&app), (idle, at_rest));
+        let completed = firing.run();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .distribute(completed)
+            .unwrap();
     }
 
     #[test]

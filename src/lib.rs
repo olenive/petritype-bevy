@@ -50,7 +50,8 @@
 //!   arrows ([`MergedArrow`]) stand for its members' edges, the members
 //!   having no entity of their own. A token going in travels its arrow and
 //!   vanishes at the box, one coming out starts there, and the box flashes
-//!   when one of its transitions fires ([`GroupFlash`]). Each view, the
+//!   when one of its transitions fires, or a transition inside a subnet
+//!   place it hides ([`GroupFlash`]). Each view, the
 //!   canvas, the side panel and every inner window, keeps its own
 //!   [`ClosedGroups`], with every group closed at the start unless
 //!   [`GroupsAtStart::Open`] asks for all open; a click on a closed box or
@@ -204,7 +205,10 @@
 //!   [`RecordSettings::motion`] is on, a step by event moves the discs of
 //!   the entry stepped over along the arrows, each with a [`Motion`] over
 //!   [`STEP_MOTION`] or a dwell under play, a launch leaving
-//!   [`InFlightDisc`]s on its transition. A frame in the
+//!   [`InFlightDisc`]s on its transition. Across a closed group's arrow a
+//!   disc goes as a live token does, vanishing at the box or starting from
+//!   it, and none rests on a transition the box hides; a box is lit as the
+//!   fold's levels light the transitions it hides. A frame in the
 //!   theme's active colour runs along the canvas's edge, under the bar,
 //!   right of the filter bar while it is open and left of the inspector and
 //!   the side panel while they are open, with the history's position

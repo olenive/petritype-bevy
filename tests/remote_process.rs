@@ -53,7 +53,10 @@
 //! opened frames them where the net in process does; the side panel does
 //! the same with the box's own group. Under the Python runner its command
 //! line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
-//! `tests.protocol_nets.groups`.
+//! `tests.protocol_nets.groups`. A second on the same net, under both
+//! runners, steps the letter into the box and seals it there: `Packing`'s
+//! box flashes for the firing inside the box it hides, and with every group
+//! open the box's own outline flashes instead.
 //! The tests at the end need no runner.
 
 mod common;
@@ -65,10 +68,10 @@ use common::*;
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
 use petritype::style::PlaceStyle;
 use petritype_bevy::{
-    CanvasClick, ChildTransport, ClosedGroups, FilteredOut, GroupView, HiddenTokens, InnerStatus,
-    InnerViewId, InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents, OpenInnerWindow,
-    OuterNotes, Pane, PathStep, PressAnswer, PressStatus, ResetNet, RunMode, SidePanel, StepPhase,
-    Stepper, ToBevy, TokenFilter,
+    CanvasClick, ChildTransport, ClosedGroups, FilteredOut, GroupFlash, GroupView, GroupsAtStart,
+    HiddenTokens, InnerStatus, InnerViewId, InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents,
+    OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer, PressStatus, ResetNet, RunMode,
+    SidePanel, StepPhase, Stepper, SubnetFlash, ToBevy, TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -394,6 +397,27 @@ fn python_draws_the_groups() {
         python_runner_for(GROUPS_MODULE),
         "draws_the_groups",
         draws_the_groups,
+    );
+}
+
+/// On `groups` again: `Seal` fires inside the box, which the closed
+/// `Packing` hides, and `Packing`'s box flashes for it.
+#[test]
+fn rust_flashes_the_box_for_a_firing_inside() {
+    run(
+        rust_runner(),
+        "flashes_the_box_for_a_firing_inside",
+        flashes_the_box_for_a_firing_inside,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.groups`.
+#[test]
+fn python_flashes_the_box_for_a_firing_inside() {
+    run(
+        python_runner_for(GROUPS_MODULE),
+        "flashes_the_box_for_a_firing_inside",
+        flashes_the_box_for_a_firing_inside,
     );
 }
 
@@ -1545,6 +1569,69 @@ fn draws_the_groups(runner: &Runner) {
     assert_eq!(frames_of(pane.layout()), frames_of(&inside));
     // The canvas kept its own: every group open.
     assert!(app.world().resource::<ClosedGroups>().closed().is_empty());
+}
+
+/// The conformance net `groups` against the real process, every group
+/// closed at the start and then every group open: two steps take the
+/// letter into the box's port, `Sort` and `Pack`, and the third, the box
+/// stepping inner first, seals it inside the box (`Seal`). Closed, the box
+/// is hidden in `Packing`, whose box flashes for the firing inside it as
+/// for its own `Pack`, and no subnet place flashes; open, the box's own
+/// outline flashes, and no group's box.
+fn flashes_the_box_for_a_firing_inside(runner: &Runner) {
+    // Whether `Packing`'s box flashes on the canvas, and whether a subnet
+    // place does.
+    let flashes = |app: &mut App| {
+        let mut boxes = app
+            .world_mut()
+            .query_filtered::<&GroupView, (With<GroupFlash>, Without<InPane>)>();
+        let packing = boxes.iter(app.world()).any(|view| view.name == "Packing");
+        let mut own = app
+            .world_mut()
+            .query_filtered::<(), (With<SubnetFlash>, Without<InPane>)>();
+        (packing, own.iter(app.world()).count() > 0)
+    };
+    let clear = |app: &mut App| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<Entity, Or<(With<GroupFlash>, With<SubnetFlash>)>>();
+        let flashed: Vec<Entity> = query.iter(app.world()).collect();
+        for entity in flashed {
+            app.world_mut()
+                .entity_mut(entity)
+                .remove::<(GroupFlash, SubnetFlash)>();
+        }
+    };
+    // The box's port, `Tray`, as the net around the box has it.
+    let on_the_tray = |app: &mut App| read(app, |view| view.count(PlaceId::new(3)));
+    for (start, expected) in [
+        (GroupsAtStart::Closed, (true, false)),
+        (GroupsAtStart::Open, (false, true)),
+    ] {
+        let mut app = spawn_net(runner, "groups", json!({}));
+        app.insert_resource(start);
+        if !live_or_skip(&mut app, "groups") {
+            return;
+        }
+        wait_for(&mut app, "the net's view", |app| {
+            app.world().resource::<ViewIndex>().groups.len() == 2
+        });
+        let mut step = step_over_the_pipe();
+        step(&mut app);
+        step(&mut app);
+        wait_for(&mut app, "the letter on the box's tray", |app| {
+            on_the_tray(app) == 1
+        });
+        clear(&mut app);
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        wait_for(&mut app, "the flash for the sealing", |app| {
+            flashes(app) != (false, false)
+        });
+        assert_eq!(flashes(&mut app), expected, "{start:?}");
+        wait_for(&mut app, "the letter sealed", |app| {
+            step_phase(app) == StepPhase::Ready && on_the_tray(app) == 0
+        });
+    }
 }
 
 /// One step over the pipe, waiting until the view has the firing.

@@ -261,7 +261,13 @@ firing's leave their places, pause on the transition and go on to the
 places it put to, a launch's gather on the transition while it is in
 flight and its distribution takes them on, a failure's come back or fade on
 the transition, and a disc that appears or disappears otherwise fades in
-place. A step's motion takes 350 ms, and under play each takes the event
+place. Across a closed group's box a disc goes as a live token of the same
+event does: one going in travels the box's arrow and vanishes at its edge,
+one coming out starts there, one between two boxes goes from edge to edge,
+a firing wholly inside a box moves nothing and changes its count, and no
+disc waits on a transition the box hides. The box takes the colour the
+history gives the transitions it hides: it flashes and fades when one
+fires, and takes the running colour while one is in flight. A step's motion takes 350 ms, and under play each takes the event
 step, so that the discs arrive as the next entry begins and a played log
 reads as one replay; a step back plays the entry the other way, a new step
 finishes the motion before it at once, and a jump, by the slider or to an
@@ -646,8 +652,10 @@ to watch the ferry's deck in a window of its own while you do.
 The conformance net of groups, which both runners carry, starts with its
 two groups, `Sorting` and `Packing`, closed: a box each, counting the tokens
 in its places, beside `Inbox`, in no group, the letter in it. A Step takes
-the letter into `Sorting`'s box, whose count says so; `]` opens both into
-their frames, and `--open-groups` starts them open. Select the subnet place
+the letter into `Sorting`'s box, whose count says so, a second into
+`Packing`'s, and a third seals it inside the subnet place `Box`, hidden in
+`Packing`, whose box flashes for it; `]` opens both into their frames, and
+`--open-groups` starts them open. Select the subnet place
 `Box` (open `Packing` first, or start open) and press `P` to see the box's
 own group, `Sealing`, in the side panel, closed there too until you open it
 with the pointer over the panel ([Groups](#groups)):
@@ -844,7 +852,9 @@ ending at its edge, one per direction and node however many edges it
 stands for, and an edge wholly inside the group is not drawn. A token going
 in travels its arrow and vanishes at the box, one coming out starts at the
 box, and a firing wholly inside shows as the box's flash, in the firing
-colour, and its changed count. A ghosted place joined to a closed group
+colour, and its changed count. A subnet place hidden in the box has no box
+of its own, so a firing inside it flashes the group's box too, in every
+view. A ghosted place joined to a closed group
 gets one ghost beside the box on each side it needs.
 
 A click on a closed box, or on an open frame's title, selects the group; `O`
@@ -865,7 +875,9 @@ the app runs to start every group open, as the `remote` example's
 `Pane::closed_groups` a pane's; `GroupView::closed` says how a group's
 entity is drawn, `GroupFlash` is its flash, `NetView::group_count` its
 count, and `Selection::Group` a selected group. While the drawing follows
-the history, a box counts what the history's fold has at the moment shown.
+the history, a box counts what the history's fold has at the moment shown,
+the history's discs cross it as the live tokens do, and it is lit as the
+history lights the transitions it hides.
 The thumbnail takes no notice of closed: it packs every group open, and a
 click on a hidden node's cell pans to its box.
 
@@ -1058,13 +1070,17 @@ following the history (the discs, the live tokens hidden and shown again,
 a live step underneath, a click, the setting off, and the discs moving
 over a step by event, back, under play, through a launch and its
 distribution, a jump and the motion off; the colours, the counts, the
-frame, the panes' veils, each kind of entry's journey and the fades are
-tested in the crate, beside the systems that draw them),
+frame, the panes' veils, each kind of entry's journey and the fades, and
+the discs crossing a closed box along the live tokens' paths, are tested
+in the crate, beside the systems that draw them),
 `tests/empty_places.rs` for the drain and survey edges, `tests/groups.rs`
 for groups open and closed in every view (the boxes, their arrows, counts,
-flashes and ghosts, tokens into and out of a box, closing and opening per
-view with tokens in flight, the clicks, the filter, a subnet place in a
-closed group, the Rust runner's state machine and the examples),
+flashes and ghosts, a firing inside a hidden subnet place flashing its
+group's box on the canvas, in the side panel and in a window, tokens into
+and out of a box, the history's discs through a box with the box opened
+and closed under them, closing and opening per view with tokens in
+flight, the clicks, the filter, a subnet place in a closed group, the Rust
+runner's state machine and the examples),
 through the shop's script (the survey) and the traffic light's (the
 drain), and on a light with `Go` guarded on green alone, whose drain fires
 on an empty `Waiting`. The legend's tests are in the crate (`src/legend.rs`),

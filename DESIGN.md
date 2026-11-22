@@ -35,7 +35,9 @@ level by the versions each notification gives (§3.12). Slice 18 (§9), on
 2026-11-22: groups, read from the net and drawn in a frame in every view,
 in place of clusters by name prefix (§3.13). Slice 19 (§9), the same day:
 closing and opening groups, each view its own, every group closed at the
-start (§3.13).** This document
+start (§3.13). Slice 20 (§9), the same day: the history's discs through a
+closed box as the live tokens go, and a firing inside a subnet place
+hidden in a box flashing the box (§3.13).** This document
 covers one change: letting the visualiser show a net it does not own.
 The first cut of the crate is described in `../petritype-rs/DESIGN.md`
 §15, the interop decisions in §19 of the same file, and the protocol
@@ -1471,13 +1473,13 @@ around it reaches only through the subnet's port places (protocol §12.7).
 
 ### 3.13 Groups
 
-As built 2026-11-22, in slices 18 and 19, the viewer's two commits for
-step 5 of `../petritype-rs/dev-docs/group-spec.md` (its §5). A group is a
-named set of places and transitions of one net, set in its definition,
-that only drawings read. It replaces the clusters by name prefix, which
-went with their separator and the shortening of names inside a frame. A
-group is drawn open, in a frame, or closed, as one box; every group starts
-closed.
+As built 2026-11-22, in slices 18, 19 and 20, the viewer's three commits
+for step 5 of `../petritype-rs/dev-docs/group-spec.md` (its §5). A group
+is a named set of places and transitions of one net, set in its
+definition, that only drawings read. It replaces the clusters by name
+prefix, which went with their separator and the shortening of names
+inside a frame. A group is drawn open, in a frame, or closed, as one box;
+every group starts closed.
 
 - **Reading.** `NetView::groups` lists the net's groups in declared order,
   and `PlaceSummary::group` and `TransitionSummary::group` say each node's;
@@ -1568,7 +1570,12 @@ closed.
   travels to the box's edge or the port's circle as an `Entering` token. An
   edge wholly inside a box moves nothing. A `Launched`, `Fired` or `Failed`
   of a hidden transition puts a `GroupFlash` on its box, ringed in the
-  firing colour for `FLASH_DURATION`. A rebuild despawns the canvas's
+  firing colour for `FLASH_DURATION`, and so does a firing inside a subnet
+  place hidden in a box, which has no box of its own to flash
+  (`Apply::subnet_activity`, the one place the canvas and every pane go
+  through, for a net in process's `Event::Subnet` and a remote mirror's
+  `SubnetActivity` alike; `Apply::flash_group` takes the hidden node); the
+  ports, hidden with it, light nothing. A rebuild despawns the canvas's
   `Entering` tokens with its `Departing` ones.
 - **Selecting.** `Selection::Group(name)`, so `Selection` and `Hovered` are
   no longer `Copy`. `pick` ends with the groups, read from the layout: a
@@ -1592,10 +1599,43 @@ closed.
   box.
 - **Elsewhere.** The thumbnail and the activity grid take no notice of
   closed (`NetActivity::build` empties `closed`); a click on a hidden node's
-  cell pans to its box. The history's discs are drawn in the places drawn,
-  and its motion skips a journey whose transition is hidden. The view
+  cell pans to its box. The history's discs are drawn in the places drawn
+  and cross a box as the live tokens do (**The history**, below). The view
   filter's focused groups are drawn open whatever the view closes; another
   group of the part is a box if the view closes it.
+- **The history** (slice 20). A step of the history by event moves its
+  discs as the live drawing moves the tokens of the same event with the
+  same groups closed, through the same functions: `route::through_box`
+  says whether an edge is a box's arrow, `route::ghost_beside` which ghost
+  a token comes through, and `history_view::leg_out` takes
+  `route::merged_route_out` or `route::route_out` as they say, its way in
+  the same way back. A disc a hidden transition takes from a drawn place
+  leaves its slot, or the place's ghost beside the box, travels the box's
+  arrow and vanishes at the box's edge as its leg in ends; one a hidden
+  transition puts into a drawn place starts at the edge as the leg out
+  begins and goes on to its slot, through the ghost when the place has
+  one; one a drawn transition takes from a hidden place starts at the
+  edge, and one it puts into a hidden place goes to the edge and is gone;
+  between two boxes a disc goes from edge to edge; an edge inside one box
+  moves nothing, and the box's count shows the change. `plan` goes through
+  a `Through`: a drawn transition's centre (`through_centre`, the pairing
+  of before) or a box (`through_box`), where no disc pauses or rests, so a
+  launch through a box leaves no `InFlightDisc` and its distribution brings
+  new discs out of the box, and a lost token stepped back comes out of the
+  box. `Replay::in_flight` counts every transition, the hidden ones too,
+  for a failure stepped over. Opening or closing a group while a step is
+  shown lays the canvas out again, which ends every motion and draws the
+  fold as it stands, with no disc on a transition; turning the history off
+  leaves no disc. The history marks a transition by the fold's levels: it
+  flashes and fades when it fires, and takes the running colour in flight.
+  A closed box on the canvas takes the same mark from the transitions it
+  hides (`Drawing::group_colour`, `restyle_group_boxes`): their brightest
+  glow and freshest failure, the running colour while one is in flight,
+  from a place's fill at rest, in a material of its own (`GlowFill`), and
+  the shared place fill again when the history stops. The live decay under
+  Activate leaves a box as it was, and a pane's boxes stay live, as the
+  panes do. A net with no groups, or with every group open, moves exactly
+  as before.
 
 ## 4. Applying the protocol
 
@@ -2646,6 +2686,40 @@ Slices, each with tests, each approved before it starts:
    fill, title and count live and from the history (`render.rs`), the
    arrows and routes of a box (`route.rs`) and the picking of a box and a
    title (`selection.rs`).
+20. **The history and inner firings at a closed box** (§3.13), a third
+   viewer commit for step 5 of `../petritype-rs/dev-docs/group-spec.md`,
+   on the same libraries
+   (petritype-rs `89670d6`, petritype `d9bd178`). Done 2026-11-22. A firing
+   inside a subnet place hidden in a closed group's box flashes the box, in
+   the canvas, the side panel and the inner windows, for a net in process
+   and a remote one. The history's discs cross a closed box as the live
+   tokens do, and a box is lit as the history lights the transitions it
+   hides. Changed: `Apply::through_box` moved to `route::through_box`, with
+   `route::ghost_beside` beside it, both read by the mirror and the
+   history; `Apply::flash_group` takes a node; `leg_out` takes an optional
+   slot, and `leg_in` turns it round; `plan` goes through `Through`,
+   `through_centre` and `through_box`; `Replay::in_flight` counts every
+   transition; `glow_fill` takes a colour; `Motion::via` may be a point on
+   a box's edge. Choices: through a hidden transition a disc going in is
+   gone as its leg in ends and one coming out appears as its leg out
+   begins, nothing being drawn during the pause, since tokens are not drawn
+   inside a box; a disc from a hidden place shows from its start at the
+   edge; a box's mark is the brightest glow and the freshest failure of
+   the transitions it hides, and the running colour while one is in
+   flight, mixed from a place's fill at rest so that a quiet box looks as
+   before; the mark is the history's alone. Tests: `tests/groups.rs` (a
+   firing inside the box hidden in `Packing` flashing its box on the
+   canvas, and the box's own outline with every group open; in the side
+   panel and a window on a crate holding the box, one of them opened; under
+   the Rust runner's state machine; and the trip's history stepped back
+   and forward through `Road`'s box, opened and closed under a step, and
+   turned off); `tests/remote_process.rs` (`groups` under both real
+   runners, sealed inside the hidden box, closed and open); unit tests of
+   the discs' paths against the live tokens' paths on a depot with every
+   kind of box arrow, forward and back, each kind of entry through a
+   hidden transition, a firing inside one box, and the box's counts
+   through the steps (`history_view.rs`), and of the box's mark
+   (`render.rs`).
 
 ## 10. Decisions of this pass
 

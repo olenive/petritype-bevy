@@ -1136,6 +1136,41 @@ impl<'a> Drawing<'a> {
         let in_flight = matches!(self, Drawing::History(_)) && level.is_some_and(|t| t.in_flight);
         fill(palette.transition(glow, failure, in_flight))
     }
+
+    /// The colour the drawing fills the box of the closed group called
+    /// `group` in `layout` with (DESIGN §3.13): as it fills the transitions
+    /// hidden in the box, by their brightest glow and freshest failure, and
+    /// in the running colour while the history's fold has one of them in
+    /// flight; at rest, a place's colour at rest, since a box is filled as
+    /// a place is. So a box whose transition fired flashes and fades as the
+    /// transition would.
+    pub(crate) fn group_colour(
+        self,
+        group: &str,
+        layout: &Layout,
+        palette: &petritype_activity::Palette,
+    ) -> Color {
+        let activity = self.activity();
+        let (mut glow, mut failure, mut in_flight) = (0.0_f32, 0.0_f32, false);
+        let transitions = (0..activity.transition_count())
+            .filter_map(|k| u32::try_from(k).ok())
+            .map(TransitionId::new);
+        for transition in transitions {
+            let node = LayoutNode::Transition(transition);
+            if layout.hidden_in(node) != Some(group) {
+                continue;
+            }
+            let level = activity.transition(transition).unwrap_or_default();
+            glow = glow.max(activity.glow(node));
+            failure = failure.max(level.failure);
+            in_flight |= matches!(self, Drawing::History(_)) && level.in_flight;
+        }
+        let palette = petritype_activity::Palette {
+            transition_dim: palette.place_dim,
+            ..*palette
+        };
+        fill(palette.transition(glow, failure * activity.freshness(), in_flight))
+    }
 }
 
 /// The canvas's thumbnail as a texture, a pixel per cell, once

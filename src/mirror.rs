@@ -900,7 +900,7 @@ impl Apply<'_, '_, '_> {
     /// travels the box's arrow instead ([`arrive_through_box`](Apply::arrive_through_box)).
     fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<(TransitionId, GhostSide)>) {
         if let Some((transition, side)) = from
-            && self.through_box(place, transition)
+            && route::through_box(self.layout, place, transition)
         {
             self.arrive_through_box(place, token, transition, side);
             return;
@@ -924,21 +924,10 @@ impl Apply<'_, '_, '_> {
         }
         let route = from
             .and_then(|(transition, side)| route::route_out(self.layout, transition, place, side));
-        let via = from
-            .and_then(|(transition, side)| self.layout.ghost_position(place, transition, side))
-            .map(ToBevy::to_bevy);
+        let via = from.and_then(|(transition, side)| {
+            route::ghost_beside(self.layout, place, transition, side)
+        });
         self.spawn_arriving(place, token, route, via);
-    }
-
-    /// Whether the edge between `place` and `transition` has an end hidden
-    /// in a closed group's box, and so is drawn as one of the box's arrows
-    /// or, with both ends in one box, not at all (DESIGN §3.13).
-    fn through_box(&self, place: PlaceId, transition: TransitionId) -> bool {
-        self.layout.hidden_in(LayoutNode::Place(place)).is_some()
-            || self
-                .layout
-                .hidden_in(LayoutNode::Transition(transition))
-                .is_some()
     }
 
     /// A token `transition` put into `place` (`side` being
@@ -974,11 +963,7 @@ impl Apply<'_, '_, '_> {
         if self.index.tokens.contains_key(&token) {
             return;
         }
-        let via = self
-            .layout
-            .hidden_in(LayoutNode::Transition(transition))
-            .and_then(|group| self.layout.group_ghost_position(place, group, side))
-            .map(ToBevy::to_bevy);
+        let via = route::ghost_beside(self.layout, place, transition, side);
         self.spawn_arriving(place, token, Some(route), via);
     }
 
@@ -1071,23 +1056,14 @@ impl Apply<'_, '_, '_> {
         let Some(entity) = self.index.tokens.remove(&token) else {
             return;
         };
-        let boxed = self
-            .layout
-            .hidden_in(LayoutNode::Transition(transition))
-            .map(str::to_owned);
-        if self.layout.position_of_transition(transition).is_none() && boxed.is_none() {
+        // The place is drawn, so the edge is a box's arrow when a box hides
+        // the transition.
+        let boxed = route::through_box(self.layout, place, transition);
+        if self.layout.position_of_transition(transition).is_none() && !boxed {
             self.commands.entity(entity).despawn();
             return;
         }
-        let ghost = match &boxed {
-            Some(group) => self
-                .layout
-                .group_ghost_position(place, group, GhostSide::Input),
-            None => self
-                .layout
-                .ghost_position(place, transition, GhostSide::Input),
-        }
-        .map(ToBevy::to_bevy);
+        let ghost = route::ghost_beside(self.layout, place, transition, GhostSide::Input);
         // The way it still has to go to reach its place, and how long it
         // has yet to wait before going.
         let (mut route, wait) = match (ghost, self.transforms.get(entity)) {
@@ -1106,9 +1082,10 @@ impl Apply<'_, '_, '_> {
         };
         let from = route.first().copied().unwrap_or_default();
         let reached = route.last().copied().unwrap_or_default();
-        let onward = match boxed {
-            Some(_) => route::merged_route_in(self.layout, Some(reached), place, transition),
-            None => route::route_in(self.layout, reached, place, transition),
+        let onward = if boxed {
+            route::merged_route_in(self.layout, Some(reached), place, transition)
+        } else {
+            route::route_in(self.layout, reached, place, transition)
         }
         .unwrap_or_default();
         route.extend(onward.into_iter().skip(1));
@@ -1181,7 +1158,7 @@ impl Apply<'_, '_, '_> {
     /// of one box nothing travels.
     fn leave_unseen(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
         let at = self.layout.position_of_place(place).map(ToBevy::to_bevy);
-        let route = if self.through_box(place, transition) {
+        let route = if route::through_box(self.layout, place, transition) {
             route::merged_route_in(self.layout, at, place, transition)
         } else {
             at.and_then(|at| route::route_in(self.layout, at, place, transition))
@@ -1236,12 +1213,19 @@ impl Apply<'_, '_, '_> {
     /// What the subnet of the subnet place `activity.place` did (DESIGN
     /// §3.12), whether a net in process logged it or a remote one's mirror
     /// kept it: the box flashes for a firing, and each port it took from or
-    /// put into lights up as a place a firing touches does.
+    /// put into lights up as a place a firing touches does. A subnet place
+    /// hidden in a closed group's box has no box of its own, so the group's
+    /// box flashes for the firing instead, as for one of the group's own
+    /// transitions (DESIGN §3.13); its ports are hidden with it, and light
+    /// nothing.
     pub(crate) fn subnet_activity(&mut self, activity: &SubnetActivity) {
-        if activity.fired
-            && let Some(&entity) = self.index.places.get(&activity.place)
-        {
-            self.commands.entity(entity).insert(SubnetFlash::default());
+        if activity.fired {
+            match self.index.places.get(&activity.place) {
+                Some(&entity) => {
+                    self.commands.entity(entity).insert(SubnetFlash::default());
+                }
+                None => self.flash_group(LayoutNode::Place(activity.place)),
+            }
         }
         for &window in &activity.taken {
             self.highlight(window, PlaceState::InputSelected);
@@ -1362,10 +1346,11 @@ fn mirror_events(
 }
 
 impl Apply<'_, '_, '_> {
-    /// Flashes the box of the closed group hiding `transition`, which just
-    /// fired, if one does (DESIGN §3.13).
-    fn flash_group(&mut self, transition: TransitionId) {
-        if let Some(group) = self.layout.hidden_in(LayoutNode::Transition(transition))
+    /// Flashes the box of the closed group hiding `node`, if one does
+    /// (DESIGN §3.13): a transition that just fired, or a subnet place a
+    /// transition just fired inside.
+    fn flash_group(&mut self, node: LayoutNode) {
+        if let Some(group) = self.layout.hidden_in(node)
             && let Some(&entity) = self.index.by_group.get(group)
         {
             self.commands.entity(entity).insert(GroupFlash::default());
@@ -1380,7 +1365,7 @@ impl Apply<'_, '_, '_> {
                 consumed,
                 produced,
             } => {
-                self.flash_group(*transition);
+                self.flash_group(LayoutNode::Transition(*transition));
                 self.consumed(*transition, consumed);
                 self.produced(*transition, produced);
             }
@@ -1388,7 +1373,7 @@ impl Apply<'_, '_, '_> {
                 transition,
                 consumed,
             } => {
-                self.flash_group(*transition);
+                self.flash_group(LayoutNode::Transition(*transition));
                 self.consumed(*transition, consumed);
             }
             NetEvent::Distributed {
@@ -1415,7 +1400,7 @@ impl Apply<'_, '_, '_> {
                 if let Some(&entity) = self.index.transitions.get(transition) {
                     self.commands.entity(entity).insert(Flash::default());
                 }
-                self.flash_group(*transition);
+                self.flash_group(LayoutNode::Transition(*transition));
             }
             NetEvent::Added { place, token } => self.arrive(*place, *token, None),
             NetEvent::Removed { place, token } => self.vanish(*place, *token),

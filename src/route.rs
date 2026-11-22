@@ -21,7 +21,9 @@
 //! the box's arrows, which may stand for several edges ([`merged_arrow`],
 //! DESIGN §3.13), and a token crossing it travels that arrow: one going
 //! into the box vanishes at its edge, and one coming out starts there
-//! ([`merged_route_in`], [`merged_route_out`]).
+//! ([`merged_route_in`], [`merged_route_out`]). Which way a token goes, and
+//! whether through a ghost, is [`through_box`]'s and [`ghost_beside`]'s to
+//! say, for the live tokens and the history's discs alike.
 
 use bevy::prelude::*;
 use petritype::{PlaceId, TransitionId};
@@ -333,6 +335,37 @@ pub(crate) fn merged_route_out(
         route.push(ghost.to_bevy());
     }
     Some(route)
+}
+
+/// Whether the edge between `place` and `transition` has an end hidden in a
+/// closed group's box, and so is drawn as one of the box's arrows or, with
+/// both ends in one box, not at all (DESIGN §3.13): a token crossing it
+/// takes [`merged_route_in`] or [`merged_route_out`], and otherwise
+/// [`route_in`] or [`route_out`]. The live tokens and the history's discs
+/// both ask here.
+pub(crate) fn through_box(layout: &Layout, place: PlaceId, transition: TransitionId) -> bool {
+    layout.hidden_in(LayoutNode::Place(place)).is_some()
+        || layout
+            .hidden_in(LayoutNode::Transition(transition))
+            .is_some()
+}
+
+/// The centre of the ghost of `place` that a token crossing the edge on
+/// `side` between `place` and `transition` comes through: the place's
+/// ghost beside the transition, or beside the box of the closed group
+/// hiding the transition. `None` when the place has no such ghost, as for
+/// a place drawn as itself.
+pub(crate) fn ghost_beside(
+    layout: &Layout,
+    place: PlaceId,
+    transition: TransitionId,
+    side: GhostSide,
+) -> Option<Vec2> {
+    match layout.hidden_in(LayoutNode::Transition(transition)) {
+        Some(group) => layout.group_ghost_position(place, group, side),
+        None => layout.ghost_position(place, transition, side),
+    }
+    .map(ToBevy::to_bevy)
 }
 
 #[cfg(test)]

@@ -22,12 +22,16 @@
 mod common;
 
 use common::*;
+use std::collections::HashMap;
+
 use petritype::{EdgeKind, SnapshotEdge};
+use petritype_activity::Entry;
 use petritype_bevy::{
     CanvasClick, ClosedGroups, DOUBLE_CLICK, EdgeView, EdgeViewKind, Entering, Executor,
     FLASH_DURATION, GhostBeside, GhostSide, GhostView, Ghosting, GroupFlash, GroupView,
-    GroupsAtStart, InnerWindows, Inspector, Layout, LayoutNode, LayoutRes, NetRes,
-    OpenSubnetWindow, Pane, RunMode, SidePanel, Stepper, ToBevy, Tween, ViewFilter,
+    GroupsAtStart, History, HistoryDisc, InFlightDisc, InnerWindows, Inspector, Layout, LayoutNode,
+    LayoutRes, Motion, NetRes, OpenSubnetWindow, Pane, RunMode, SidePanel, Stepper, SubnetFlash,
+    ThumbnailPlugin, ToBevy, Tween, ViewFilter,
 };
 
 /// The Rust runner's example nets, the conformance net `groups` among them
@@ -831,6 +835,210 @@ fn a_closed_box_flashes_when_one_of_its_transitions_fires() {
     assert_eq!(how_many::<GroupFlash>(&mut app), 0);
 }
 
+// ----- a firing inside a subnet place hidden in a closed group -----------------------
+
+/// One deep step of the net in process, as the run modes take it, and the
+/// frame that shows it.
+fn deep_step(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .step_deep()
+        .expect("it steps")
+        .expect("something fires");
+    update(app);
+}
+
+/// Takes every flash off, a group's box's and a subnet place's, so that the
+/// next check sees only what comes after.
+fn clear_flashes(app: &mut App) {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<Entity, Or<(With<GroupFlash>, With<SubnetFlash>)>>();
+    let flashed: Vec<Entity> = query.iter(app.world()).collect();
+    for entity in flashed {
+        app.world_mut()
+            .entity_mut(entity)
+            .remove::<(GroupFlash, SubnetFlash)>();
+    }
+}
+
+/// The names of the canvas's groups whose boxes flash.
+fn flashing_on_the_canvas(app: &mut App) -> Vec<String> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&GroupView, (With<GroupFlash>, Without<InPane>)>();
+    query
+        .iter(app.world())
+        .map(|view| view.name.clone())
+        .collect()
+}
+
+/// The names of the groups whose boxes flash in the pane whose root is
+/// `root`.
+fn flashing_in(app: &App, root: Entity) -> Vec<String> {
+    let pane = app.world().get::<Pane>(root).expect("a pane");
+    pane.index()
+        .groups
+        .iter()
+        .filter(|&&entity| app.world().get::<GroupFlash>(entity).is_some())
+        .map(|&entity| app.world().get::<GroupView>(entity).unwrap().name.clone())
+        .collect()
+}
+
+#[test]
+fn a_firing_inside_a_subnet_place_hidden_in_a_closed_group_flashes_the_groups_box() {
+    let mut app = closed();
+    // `Sort`, then `Pack` into the box's port, each flashing its own box.
+    deep_step(&mut app);
+    assert_eq!(flashing_on_the_canvas(&mut app), ["Sorting"]);
+    clear_flashes(&mut app);
+    deep_step(&mut app);
+    assert_eq!(flashing_on_the_canvas(&mut app), ["Packing"]);
+    clear_flashes(&mut app);
+
+    // `Seal`, inside the box, the box stepping inner first: the box is
+    // hidden in `Packing`, whose box flashes for it as for its own `Pack`.
+    deep_step(&mut app);
+    let net = &app.world().resource::<NetRes>().0;
+    assert_eq!(
+        net.subnet(BOX).expect("the box's net").count(SEALED),
+        1,
+        "sealed inside the box"
+    );
+    assert_eq!(flashing_on_the_canvas(&mut app), ["Packing"]);
+    assert_eq!(how_many::<SubnetFlash>(&mut app), 0, "no box of its own");
+    let frames = FLASH_DURATION.as_millis() / FRAME.as_millis() + 2;
+    for _ in 0..frames {
+        update(&mut app);
+    }
+    assert!(flashing_on_the_canvas(&mut app).is_empty(), "then stops");
+
+    // With every group open, the subnet place's own box flashes, as before,
+    // and no group's.
+    let mut app = in_process();
+    for _ in 0..2 {
+        deep_step(&mut app);
+    }
+    clear_flashes(&mut app);
+    deep_step(&mut app);
+    let the_box = app.world().resource::<ViewIndex>().places[&BOX];
+    assert!(app.world().get::<SubnetFlash>(the_box).is_some());
+    assert_eq!(how_many::<GroupFlash>(&mut app), 0);
+}
+
+/// A crate holding the box: the subnet place `Crate`, in no group, whose
+/// net has the subnet place `Box` in its group `Packing`, and nothing
+/// else; inside the box, `Tray -Seal-> Sealed`, with two letters on the
+/// tray. Every firing is `Seal`, two levels down.
+fn crate_of_the_box() -> Net {
+    let mut inside = NetBuilder::new();
+    let tray = inside.place::<String>("Tray");
+    let sealed = inside.place::<String>("Sealed");
+    inside.seed(tray, ["Letter 1".to_owned(), "Letter 2".to_owned()]);
+    inside.transition("Seal", (TakeEdge(tray),), (sealed,), |letter: String| {
+        (letter,)
+    });
+    let the_box = inside.build().expect("the box builds");
+    let mut middle = NetBuilder::new();
+    let packing = middle.group("Packing");
+    let box_place = middle.subnet_place("Box", the_box);
+    middle.in_group(packing, box_place);
+    let the_crate = middle.build().expect("the crate builds");
+    let mut b = NetBuilder::new();
+    b.subnet_place("Crate", the_crate);
+    b.build().expect("the net builds")
+}
+
+/// The crate, and the box inside its net.
+const CRATE: PlaceId = PlaceId::new(0);
+const BOX_IN_THE_CRATE: PlaceId = PlaceId::new(0);
+
+#[test]
+fn a_firing_inside_a_hidden_subnet_place_flashes_the_groups_box_in_the_side_panel_and_a_window() {
+    let mut app = app_on(
+        crate_of_the_box(),
+        GroupsAtStart::Closed,
+        Layout::default(),
+        Duration::ZERO,
+    );
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    *app.world_mut().resource_mut::<Selection>() = Selection::Place(CRATE);
+    app.world_mut()
+        .write_message(OpenSubnetWindow { place: CRATE });
+    for _ in 0..4 {
+        app.update();
+    }
+    let panel = app.world().resource::<SidePanel>().pane().expect("a panel");
+    let window = app
+        .world()
+        .resource::<InnerWindows>()
+        .iter()
+        .next()
+        .expect("a window")
+        .pane;
+    for root in [panel, window] {
+        assert_eq!(pane_groups(&app, root), groups(&[("Packing", true)]));
+    }
+
+    // `Seal` fires inside the box, hidden in the crate's closed `Packing`:
+    // that box flashes in both panes, and the crate on the canvas, as ever.
+    deep_step(&mut app);
+    let the_crate = app.world().resource::<ViewIndex>().places[&CRATE];
+    assert!(app.world().get::<SubnetFlash>(the_crate).is_some());
+    for root in [panel, window] {
+        assert_eq!(flashing_in(&app, root), ["Packing"], "{root:?}");
+    }
+
+    // Opened in the side panel alone: there the box flashes, as before, and
+    // the window's `Packing` still does.
+    app.world_mut()
+        .get_mut::<Pane>(panel)
+        .expect("the panel")
+        .closed_groups_mut()
+        .open_all();
+    update(&mut app);
+    clear_flashes(&mut app);
+    deep_step(&mut app);
+    let pane = app.world().get::<Pane>(panel).expect("the panel");
+    let the_box = pane.index().places[&BOX_IN_THE_CRATE];
+    assert!(app.world().get::<SubnetFlash>(the_box).is_some());
+    assert!(flashing_in(&app, panel).is_empty());
+    assert_eq!(flashing_in(&app, window), ["Packing"]);
+}
+
+#[test]
+fn under_the_rust_runner_a_firing_inside_the_hidden_box_flashes_packings_box() {
+    // Steps until the stepper is ready again, and says whether the box of
+    // `Packing` flashed on the canvas meanwhile, and whether a subnet place
+    // did.
+    let step = |app: &mut App| {
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        let (mut boxed, mut own) = (false, false);
+        for _ in 0..20 {
+            update(app);
+            boxed |= flashing_on_the_canvas(app) == ["Packing"];
+            own |= how_many::<SubnetFlash>(app) > 0;
+        }
+        (boxed, own)
+    };
+    // Closed: `Sort`, `Pack`, then `Seal` inside the box.
+    let mut app = under_the_rust_runner(GroupsAtStart::Closed);
+    step(&mut app);
+    assert_eq!(step(&mut app), (true, false), "Pack, Packing's own");
+    assert_eq!(read(&mut app, |view| view.count(TRAY)), 1, "on the tray");
+    clear_flashes(&mut app);
+    assert_eq!(step(&mut app), (true, false), "Seal, inside the box");
+    assert_eq!(read(&mut app, |view| view.count(TRAY)), 0, "sealed");
+
+    // Open: the subnet place flashes, and no group's box.
+    let mut app = under_the_rust_runner(GroupsAtStart::Open);
+    step(&mut app);
+    step(&mut app);
+    clear_flashes(&mut app);
+    assert_eq!(step(&mut app), (false, true), "Seal, the box's own flash");
+}
+
 #[test]
 fn repeat_step_through_a_closed_box_takes_every_traveller_in_and_out_and_leaves_nothing_behind() {
     let mut app = app_on(
@@ -1137,6 +1345,216 @@ fn the_filter_draws_the_groups_it_shows_open_and_leaves_the_closed_ones_alone() 
     *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::All;
     app.update();
     assert_the_net_is_boxed(&app);
+}
+
+// ----- the history through a closed box -------------------------------------------
+
+/// An app on `net` in process with the thumbnail's model beside the
+/// mirror, so that the history can be played: its groups as `start` says,
+/// bodies inline and moves instant.
+fn recorded(net: Net, start: GroupsAtStart) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+        .init_resource::<Assets<Image>>()
+        .add_plugins((MirrorPlugin, ThumbnailPlugin))
+        .insert_resource(NetRes(net))
+        .insert_resource(start)
+        .insert_resource(Executor::Inline)
+        .insert_resource(Pace {
+            step_tween: Duration::ZERO,
+            activate_tween: Duration::ZERO,
+        });
+    app.update();
+    app
+}
+
+/// Every history disc in motion, as its motion.
+fn motions(app: &mut App) -> Vec<Motion> {
+    let mut query = app.world_mut().query::<&Motion>();
+    query.iter(app.world()).copied().collect()
+}
+
+/// Runs frames until no history disc is in motion, then asserts what the
+/// discs at rest show: in each place drawn, as many as the history's fold
+/// counts there, at the place's slots; none on a transition hidden in a
+/// box; and the places hidden in a box drawing none.
+#[track_caller]
+fn assert_history_at_rest(app: &mut App) {
+    for _ in 0..60 {
+        if motions(app).is_empty() {
+            break;
+        }
+        app.update();
+    }
+    assert!(motions(app).is_empty(), "the motion ends");
+    let fold = app
+        .world_mut()
+        .resource_mut::<History>()
+        .fold()
+        .cloned()
+        .expect("a fold");
+    let layout = app.world().resource::<LayoutRes>().0.clone();
+    let drawn: Vec<PlaceId> = app
+        .world()
+        .resource::<ViewIndex>()
+        .places
+        .keys()
+        .copied()
+        .collect();
+    let mut discs = app.world_mut().query::<(&HistoryDisc, &Transform)>();
+    let mut counts: HashMap<PlaceId, usize> = HashMap::new();
+    for (disc, at) in discs.iter(app.world()) {
+        assert!(drawn.contains(&disc.place), "{disc:?} in a place drawn");
+        let slot = layout
+            .position_of_token(disc.place, disc.slot)
+            .expect("a slot")
+            .to_bevy();
+        assert!(
+            at.translation.truncate().distance(slot) < 1e-3,
+            "{disc:?} at its slot"
+        );
+        *counts.entry(disc.place).or_default() += 1;
+    }
+    for place in drawn {
+        let expected = fold.place(place).map_or(0, |p| p.count);
+        assert_eq!(
+            counts.get(&place).copied().unwrap_or(0),
+            expected,
+            "{place:?}"
+        );
+    }
+    let mut held = app.world_mut().query::<&InFlightDisc>();
+    for disc in held.iter(app.world()) {
+        assert!(
+            layout.position_of_transition(disc.transition).is_some(),
+            "{disc:?}: none on a hidden transition"
+        );
+    }
+}
+
+#[test]
+fn the_history_moves_its_discs_through_a_closed_box_and_leaves_none_behind_when_the_box_opens_or_closes()
+ {
+    // The trip, `Road` closed, walked to the end under Repeat Step: a launch
+    // and a distribution for each leg of each traveller.
+    let mut app = recorded(trip(), GroupsAtStart::Closed);
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    for _ in 0..400 {
+        update(&mut app);
+        if *app.world().resource::<RunMode>() == RunMode::Idle {
+            break;
+        }
+    }
+    assert_eq!(app.world().resource::<NetRes>().0.count(OUT), 2);
+    {
+        let mut history = app.world_mut().resource_mut::<History>();
+        history.toggle();
+        history.toggle_mode();
+    }
+    update(&mut app);
+    let (first, last) = app.world().resource::<History>().range().expect("a range");
+    let road = box_of(&app, "Road");
+
+    // Back from the newest to the oldest, and forward again: each disc that
+    // moves goes into the box or comes out of it at its edge, and at rest
+    // the discs are the fold's.
+    let mut through = 0;
+    for forward in [false, true] {
+        for _ in first..last {
+            let mut history = app.world_mut().resource_mut::<History>();
+            if forward {
+                history.step_forward();
+            } else {
+                history.step_back();
+            }
+            update(&mut app);
+            for motion in motions(&mut app) {
+                if let Some(via) = motion.via {
+                    assert!(on_the_edge(road, via), "{motion:?} at the box's edge");
+                    through += 1;
+                }
+            }
+            assert_history_at_rest(&mut app);
+        }
+    }
+    // Two into the box and two out of it, each way, less the oldest entry,
+    // which no step goes over.
+    assert!(
+        through >= 6,
+        "into and out of the box, both ways: {through}"
+    );
+
+    // A step that takes a traveller from `Home` into the box, opened half
+    // way: the motion ends at once, the drawing laid out again with the
+    // fold's discs in every place, `On Road` among them, and none on `Leave`
+    // though the fold has it in flight.
+    let events = app
+        .world()
+        .resource::<History>()
+        .events()
+        .expect("a log")
+        .clone();
+    let launch = (first + 1..=last)
+        .find(|&k| {
+            matches!(
+                events.get(k).map(|logged| &logged.entry),
+                Some(Entry::Launched { transition, .. }) if *transition == LEAVE
+            )
+        })
+        .expect("a launch of Leave");
+    app.world_mut().resource_mut::<History>().seek(launch - 1);
+    update(&mut app);
+    assert_history_at_rest(&mut app);
+    app.world_mut().resource_mut::<History>().step_forward();
+    update(&mut app);
+    for _ in 0..5 {
+        update(&mut app);
+    }
+    assert_eq!(motions(&mut app).len(), 1, "on its way into the box");
+    app.world_mut().resource_mut::<ClosedGroups>().open("Road");
+    update(&mut app);
+    assert!(motions(&mut app).is_empty(), "finished at once");
+    assert!(
+        app.world()
+            .resource::<ViewIndex>()
+            .places
+            .contains_key(&ON_ROAD),
+        "opened"
+    );
+    assert_history_at_rest(&mut app);
+    let mut held = app.world_mut().query::<&InFlightDisc>();
+    assert_eq!(
+        held.iter(app.world()).count(),
+        0,
+        "a jump draws none in flight"
+    );
+
+    // Open, the next step moves through the transitions' centres, as for a
+    // net with no groups; closed half way, nothing is left behind.
+    app.world_mut().resource_mut::<History>().step_forward();
+    update(&mut app);
+    let layout = app.world().resource::<LayoutRes>().0.clone();
+    let centres = [LEAVE, ARRIVE].map(|t| layout.position_of_transition(t).unwrap().to_bevy());
+    let moving = motions(&mut app);
+    assert!(!moving.is_empty());
+    for motion in moving {
+        if let Some(via) = motion.via {
+            assert!(centres.contains(&via), "{motion:?} through a centre");
+        }
+    }
+    update(&mut app);
+    app.world_mut().resource_mut::<ClosedGroups>().close("Road");
+    update(&mut app);
+    assert!(motions(&mut app).is_empty(), "finished at once");
+    assert_history_at_rest(&mut app);
+
+    // The history off: no disc of any kind remains.
+    app.world_mut().resource_mut::<History>().toggle();
+    update(&mut app);
+    assert_eq!(how_many::<HistoryDisc>(&mut app), 0);
+    assert_eq!(how_many::<InFlightDisc>(&mut app), 0);
+    assert_eq!(how_many::<Motion>(&mut app), 0);
 }
 
 // ----- under the Rust runner -------------------------------------------------------
