@@ -722,7 +722,7 @@ const OUTER_ONLY: [&str; 7] = [
 /// left out. An inner net's `path` and `nested_id` go where the server
 /// takes them, after the method's own parameters: in a body as they are,
 /// the path as its list of steps, and in a query the nested id as it is
-/// and the path as the JSON text of its list (protocol §12.1), each
+/// and the path as the JSON text of its list (protocol §9.1), each
 /// percent-encoded; `client` goes on the reads the server projects and on
 /// the filter route, last.
 fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static str, String)> {
