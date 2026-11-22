@@ -1338,6 +1338,7 @@ fn save_record(
 
 /// The name of the event log's file beside a record's file named
 /// `record`: the same stem, `.events.json` in place of `.record.json`.
+#[cfg(feature = "serde")]
 fn events_name(record: &str) -> String {
     let stem = record.strip_suffix(".record.json").unwrap_or(record);
     format!("{stem}.events.json")
