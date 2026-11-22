@@ -19,8 +19,8 @@ mod common;
 use common::*;
 use petritype::{EdgeInfo, EdgeKind, Filter, KeyValue};
 use petritype_bevy::{
-    CanvasClick, EdgeView, EdgeViewKind, Executor, FilterBar, FilteredOut, HiddenTokens, LayoutRes,
-    NetRes, StepPhase, Stepper, ToBevy, TokenFilter, ViewFilter,
+    CanvasClick, EdgeView, EdgeViewKind, Executor, FilterBar, FilteredOut, GroupsAtStart,
+    HiddenTokens, LayoutRes, NetRes, StepPhase, Stepper, ToBevy, TokenFilter, ViewFilter,
 };
 
 const FOREST: PlaceId = PlaceId::new(0);
@@ -156,7 +156,17 @@ fn live() -> (App, ScriptedHandle) {
 }
 
 fn live_with(listed: usize, group: fn(&str) -> Option<&'static str>) -> (App, ScriptedHandle) {
+    live_starting(listed, group, GroupsAtStart::default())
+}
+
+/// The same, its groups as `start` says.
+fn live_starting(
+    listed: usize,
+    group: fn(&str) -> Option<&'static str>,
+    start: GroupsAtStart,
+) -> (App, ScriptedHandle) {
     let (mut app, handle) = scripted(Some("wildlife"));
+    app.insert_resource(start);
     connect(
         &mut app,
         &handle,
@@ -515,7 +525,8 @@ fn wild_and_cold(name: &str) -> Option<&'static str> {
 
 #[test]
 fn the_token_filter_composes_with_the_view_filter() {
-    let (mut app, _handle) = live_with(usize::MAX, wild_and_cold);
+    // The open drawing: every shown place's tokens drawn as discs.
+    let (mut app, _handle) = live_starting(usize::MAX, wild_and_cold, GroupsAtStart::Open);
     filter(&mut app).toggle("class", "Bird".into());
     update(&mut app);
     assert_eq!(drawn(&mut app).len(), 3);
@@ -567,7 +578,7 @@ fn a_hidden_token_cannot_be_selected_and_one_that_becomes_hidden_is_deselected()
         place: FOREST,
         token: token(0),
     };
-    *app.world_mut().resource_mut::<Selection>() = robin;
+    *app.world_mut().resource_mut::<Selection>() = robin.clone();
     update(&mut app);
     assert_eq!(*app.world().resource::<Selection>(), Selection::None);
     assert!(
@@ -602,7 +613,7 @@ fn a_hidden_token_cannot_be_selected_and_one_that_becomes_hidden_is_deselected()
         place: FOREST,
         token: token(1),
     };
-    *app.world_mut().resource_mut::<Selection>() = fox;
+    *app.world_mut().resource_mut::<Selection>() = fox.clone();
     update(&mut app);
     assert_eq!(*app.world().resource::<Selection>(), fox);
     {
@@ -614,7 +625,7 @@ fn a_hidden_token_cannot_be_selected_and_one_that_becomes_hidden_is_deselected()
     assert_eq!(*app.world().resource::<Selection>(), Selection::None);
 
     // A selected token that is gone stays selected, as before.
-    *app.world_mut().resource_mut::<Selection>() = robin;
+    *app.world_mut().resource_mut::<Selection>() = robin.clone();
     update(&mut app);
     notify(
         &handle,

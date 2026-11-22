@@ -33,7 +33,9 @@ fill (§3.12). Slice 17 (§9), the same day: the remote side of subnet
 places, the wire's ports by their pairs and the two views of a port kept
 level by the versions each notification gives (§3.12). Slice 18 (§9), on
 2026-11-22: groups, read from the net and drawn in a frame in every view,
-in place of clusters by name prefix (§3.13).** This document
+in place of clusters by name prefix (§3.13). Slice 19 (§9), the same day:
+closing and opening groups, each view its own, every group closed at the
+start (§3.13).** This document
 covers one change: letting the visualiser show a net it does not own.
 The first cut of the crate is described in `../petritype-rs/DESIGN.md`
 §15, the interop decisions in §19 of the same file, and the protocol
@@ -1469,11 +1471,13 @@ around it reaches only through the subnet's port places (protocol §12.7).
 
 ### 3.13 Groups
 
-As built 2026-11-22 (slice 18), the first of the viewer's two commits for
+As built 2026-11-22, in slices 18 and 19, the viewer's two commits for
 step 5 of `../petritype-rs/dev-docs/group-spec.md` (its §5). A group is a
 named set of places and transitions of one net, set in its definition,
 that only drawings read. It replaces the clusters by name prefix, which
-went with their separator and the shortening of names inside a frame.
+went with their separator and the shortening of names inside a frame. A
+group is drawn open, in a frame, or closed, as one box; every group starts
+closed.
 
 - **Reading.** `NetView::groups` lists the net's groups in declared order,
   and `PlaceSummary::group` and `TransitionSummary::group` say each node's;
@@ -1489,10 +1493,10 @@ went with their separator and the shortening of names inside a frame.
 - **Laid out.** `spawn_view` gives the layout each node's group and the
   net's order (`compute_named`, `compute_subgraph`), so the canvas, every
   pane and the thumbnail's whole-net layout lay out groups with no setting
-  to ask for them. Every group is open: `spawn_view` empties
-  `Layout::closed` before it lays out. An open group is laid out on its own
-  in a frame, and the nodes in no group come first, with no frame. A net
-  with no groups lays out exactly as before.
+  to ask for them. It sets `Layout::closed` from the view's own closed set
+  before it lays out. An open group is laid out on its own in a frame, and
+  the nodes in no group come first, with no frame; a closed group is one
+  node among them. A net with no groups lays out exactly as before.
 - **Drawn.** Each open group is a `GroupView` entity just inside its
   frame's top-left corner, at `GROUP_Z` behind the nodes, listed in
   `ViewIndex::groups` in the layout's order; in a pane it is a child of
@@ -1519,10 +1523,79 @@ went with their separator and the shortening of names inside a frame.
   (`NetActivity::build` empties `closed` on its copy of the
   configuration); which groups a view closes is not part of the grid's
   `Shape`.
-- **Next.** Closing and opening a group in place, per view, with every
-  group closed at the start, is the second commit of step 5. A view's
-  closed groups go on its layout's `closed` where `spawn_view` now empties
-  it: the canvas's layout is `LayoutRes`, a pane's is `Pane::layout`.
+- **The closed state, per view.** A `ClosedGroups` per view: the canvas's
+  is a resource of `MirrorPlugin`, and each pane, the side panel and every
+  inner window, has its own (`Pane::closed_groups`). It holds the view's
+  groups in declared order, as it last read them, and the closed ones; its
+  `close`, `open`, `toggle`, `close_all` and `open_all` act on the view's
+  groups only. It is the viewer's alone: not in the definition, not on the
+  wire, not saved. `ViewIndex` keeps the set the view was built with, and
+  a view is built again when its set differs, as for its epoch or the
+  canvas's filter, so a change lays that view out again in place and leaves
+  the others alone. Each build follows the view's net (`ClosedGroups::follow`):
+  a net other than the last, by its epoch less a remote net's whole-state
+  fetches (`sync`) and the inner view shown, starts every group as
+  `GroupsAtStart` says, `Closed` by default, `Open` for all open, and so
+  does a group the view had not read before (the remote canvas's first,
+  empty view has none); a group the net no longer has is forgotten. So a
+  reset, a reload, a descend or ascend, and a pane following another inner
+  view start closed again, and a refetch of the same net keeps what was
+  open.
+- **Drawn closed.** A closed group's `GroupView` (`closed: true`) sits at
+  its box's centre, with a fill as a place's and its name and count as
+  children, where the layout left room for them; `draw_net` draws the box's
+  outline with `dashed_rounded_rect` in `Palette::place_outline`, over the
+  fill. The count is `NetView::group_count`: every token in the group's
+  places, a subnet place's being those its ports hold, the token filter not
+  applied; while the canvas follows the history, the fold's count of the
+  same places. Its members have no entity: no place, port, transition,
+  token or ghost of their own, the transitions skipped where they once
+  landed at the origin. Each merged arrow of the layout is one `EdgeView`
+  between the box's entity and the node's, the ghost beside the box of a
+  ghosted place (`GhostView::beside` is `GhostBeside::Group`, in
+  `ViewIndex::group_ghosts`), or the other box; it is drawn as the edges it
+  stands for when they are all of one kind, and as `EdgeViewKind::Merged`,
+  plainly, when not. `drawn_arrow` takes a box's shape from its size, and
+  `route::merged_arrow` gives the same points from the layout.
+- **Tokens and flashes.** A token crossing an edge with an end in a box
+  travels the box's arrow (`route::merged_route_in`, `merged_route_out`):
+  one taken from a drawn place by a hidden transition goes from where it is
+  to the box's edge and vanishes there, a `Departing` token the step waits
+  for; one taken from a hidden place by a drawn transition starts at the
+  box's edge; one put into a drawn place by a hidden transition starts at
+  the box's edge and goes on to its slot, through the place's ghost beside
+  the box when it is ghosted; one put into a hidden place, or a port,
+  travels to the box's edge or the port's circle as an `Entering` token. An
+  edge wholly inside a box moves nothing. A `Launched`, `Fired` or `Failed`
+  of a hidden transition puts a `GroupFlash` on its box, ringed in the
+  firing colour for `FLASH_DURATION`. A rebuild despawns the canvas's
+  `Entering` tokens with its `Departing` ones.
+- **Selecting.** `Selection::Group(name)`, so `Selection` and `Hovered` are
+  no longer `Copy`. `pick` ends with the groups, read from the layout: a
+  closed box anywhere in it, an open frame's title along its top. A click
+  on either selects the group, on the canvas and in the side panel; a
+  second click on the same group within `DOUBLE_CLICK` opens or closes it
+  in that view. `O` toggles the selected group, `[` closes every group and
+  `]` opens every one, of the view the keys are for (`PaneAim::keys`, as
+  `F`): the canvas, the side panel under the pointer, or the focused inner
+  window, which takes no clicks and so has no selected group. They are in
+  `KEYS`, read by `group_keys` rather than `keyboard`, and work in a
+  read-only view. A selected node hidden in a closed box stays selected
+  (`forget_hidden_selection`), and the box is ringed for it, so closing a
+  group leaves a side panel following a subnet place in it as it was.
+- **Shown.** The inspector, for a group: its name, how many places and
+  transitions the definition puts in it (a subnet place one place), and the
+  count inside. The tooltip over a box or a title: the name, the count and
+  how to open or close it. The selection ring, the legend's lit node and a
+  box's flash ring a box by its rounded outline, an open group by its
+  frame (`group_outline`); a legend row's node hidden in a box lights the
+  box.
+- **Elsewhere.** The thumbnail and the activity grid take no notice of
+  closed (`NetActivity::build` empties `closed`); a click on a hidden node's
+  cell pans to its box. The history's discs are drawn in the places drawn,
+  and its motion skips a journey whose transition is hidden. The view
+  filter's focused groups are drawn open whatever the view closes; another
+  group of the part is a box if the view closes it.
 
 ## 4. Applying the protocol
 
@@ -2533,6 +2606,46 @@ Slices, each with tests, each approved before it starts:
    first and each group apart, all open); unit tests of the dashed frame
    and of whole names and titles (`render.rs`) and of the filter
    (`view.rs`).
+19. **Closing and opening groups** (§3.13), the second and last of the
+   viewer's commits for step 5 of `../petritype-rs/dev-docs/group-spec.md`,
+   on the same libraries (petritype-rs `08f00a5`). Done 2026-11-22. Each
+   view, the canvas, the side panel and every inner window, keeps its own
+   `ClosedGroups`, every group closed at the start unless `GroupsAtStart::Open`
+   asks for all open (the `remote` example's `--open-groups`); a change lays
+   that view out again in place. A closed group is a dashed box with its
+   name and the count of the tokens in its places, its arrows standing for
+   its members' edges, tokens vanishing at it and starting from it, and a
+   flash when one of its transitions fires. `Selection::Group`, a click on a
+   box or a title, `O` and a double-click to toggle, `[` and `]` to close
+   and open all; the inspector, the tooltip, the legend's lit node and the
+   history's count. Changed: `GroupView` gains `closed`; `GhostView`'s
+   `transition` is `beside`, a `GhostBeside`, since a ghost may sit beside
+   a box, and it is no longer `Copy`, nor are `Selection` and `Hovered`;
+   `EdgeViewKind` gains `Merged`; `ViewIndex` gains `group_ghosts`;
+   `Entering` stands for a token going into a box too. Choices: the keys
+   `O`, `[`, `]`; the configuration `GroupsAtStart` and the flag
+   `--open-groups`; a box counts every token of its places and its subnet
+   places' ports, the token filter not applied; a merged arrow is drawn as
+   its edges' one kind, or plainly; a refetch of the same net keeps the
+   state and a reset or reload does not; a selected node hidden in a box
+   stays selected; the box is filled as a place is and outlined in the
+   places' outline colour. Tests: `tests/groups.rs` (closed at the start
+   and all open by configuration, a reset closed again, the boxes and their
+   arrows, a ghost beside a box, the counts and tokens into and out of a
+   box, the flash, Repeat Step through a box, closing and opening with
+   tokens in flight, a subnet place in a closed group, each view on its
+   own, the clicks and double-clicks on the canvas and in the side panel,
+   the filter, the Rust runner's state machine closed, the hike closed, and
+   the `remote` example's flag); `tests/remote_process.rs` (`groups` under
+   both real runners closed, a step counted in its box, then opened, on the
+   canvas and in the side panel); `tests/remote.rs` (closed once the state
+   is in, a refetch keeping what was opened, a reload closing again);
+   `tests/inspect.rs` (the camera framing a box); the open-drawing tests of
+   slice 18 ask for all open; unit tests of the closed state
+   (`groups.rs`), the keys (`controls.rs`), the inspector's rows, the box's
+   fill, title and count live and from the history (`render.rs`), the
+   arrows and routes of a box (`route.rs`) and the picking of a box and a
+   title (`selection.rs`).
 
 ## 10. Decisions of this pass
 

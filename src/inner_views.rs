@@ -164,7 +164,7 @@ pub struct PaneClick {
 /// the Descend and Window buttons light up over a token they would act on,
 /// so that a user learns the net allows it. Kept by the tooltip under
 /// [`RenderPlugin`](crate::RenderPlugin); `Selection::None` otherwise.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hovered(pub Selection);
 
 /// Asks for an inner window on the first net of `token`, in `place` of the
@@ -363,17 +363,23 @@ pub(crate) fn follow_selection(
 /// Turns each [`PaneClick`] in the side panel into its
 /// [`selection`](SidePanel::selection), and has the inspector show it,
 /// opening the inspector when the click picked something. A click on the
-/// canvas has the inspector show the canvas's selection again.
+/// canvas has the inspector show the canvas's selection again. A second
+/// click on the same group of the panel within
+/// [`DOUBLE_CLICK`](crate::DOUBLE_CLICK), its open frame's title or its
+/// closed box, opens or closes it in the panel, as `O` does with the
+/// pointer over the panel (DESIGN §3.13).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_in_panes(
     mut clicks: MessageReader<PaneClick>,
     mut canvas_clicks: MessageReader<CanvasClick>,
+    time: Res<Time>,
     mut panel: ResMut<SidePanel>,
     mut inspector: ResMut<Inspector>,
-    panes: Query<&Pane>,
+    mut panes: Query<&mut Pane>,
     tokens: Query<(&TokenView, &Transform, &InPane), Without<TokenOverflow>>,
     transitions: Query<(&TransitionView, &Transform, &InPane)>,
     places: Query<(&PlaceView, &Transform, &InPane)>,
+    mut last: Local<Option<(std::time::Duration, Selection)>>,
 ) {
     if canvas_clicks.read().count() > 0 && panel.inspecting {
         panel.inspecting = false;
@@ -382,7 +388,7 @@ pub(crate) fn select_in_panes(
         if Some(click.pane) != panel.pane {
             continue;
         }
-        let Ok(pane) = panes.get(click.pane) else {
+        let Ok(mut pane) = panes.get_mut(click.pane) else {
             continue;
         };
         let here = |in_pane: &InPane| in_pane.0 == click.pane;
@@ -403,11 +409,20 @@ pub(crate) fn select_in_panes(
                 .map(|(view, at, _)| (view.id, at.translation.truncate())),
             std::iter::empty(),
         );
-        panel.selection = picked;
-        panel.inspecting = true;
         if picked != Selection::None && !inspector.open {
             inspector.open = true;
         }
+        let now = time.elapsed();
+        let double = last.as_ref().is_some_and(|(at, before)| {
+            *before == picked && now.saturating_sub(*at) <= crate::DOUBLE_CLICK
+        });
+        *last = Some((now, picked.clone()));
+        if let (true, Selection::Group(group)) = (double, &picked) {
+            pane.closed_groups_mut().toggle(group);
+            *last = None;
+        }
+        panel.selection = picked;
+        panel.inspecting = true;
     }
 }
 
@@ -415,9 +430,9 @@ pub(crate) fn select_in_panes(
 /// `get_token {nested_id}`, once per token.
 pub(crate) fn fetch_panel_token(panel: Res<SidePanel>, mut remote: ResMut<RemoteNet>) {
     if let (true, Some(view), Selection::Token { token, .. }) =
-        (panel.inspecting, panel.view, panel.selection)
+        (panel.inspecting, panel.view, &panel.selection)
     {
-        remote.fetch_inner_token(view, token);
+        remote.fetch_inner_token(view, *token);
     }
 }
 

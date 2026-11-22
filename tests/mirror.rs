@@ -22,9 +22,9 @@ use bevy::time::TimeUpdateStrategy;
 use petritype::{Net, NetBuilder, PlaceId, PlaceRef, TakeAllEdge, TakeEdge, TokenId, TransitionId};
 use petritype_bevy::{
     Departing, Direction, EdgeView, Epoch, Executor, FiringStats, Generation, GhostSide, GhostView,
-    Ghosting, GroupView, Layout, LayoutNode, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace,
-    Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase, Stepper,
-    TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView, TransitionState,
+    Ghosting, GroupView, GroupsAtStart, Layout, LayoutNode, LayoutRes, MirrorPlugin, NetFactory,
+    NetRes, Pace, Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase,
+    Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView, TransitionState,
     TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
@@ -1459,7 +1459,9 @@ fn a_net_with_groups_spawns_one_group_entity_per_group_in_declared_order() {
         .group(group_b)
         .id();
     let net = b.build().expect("the net builds");
+    // The open drawing: each group in its frame.
     let mut app = headless(net);
+    app.insert_resource(GroupsAtStart::Open);
     update(&mut app);
 
     assert_eq!(frames(&app), ["B", "A"], "in declared order");
@@ -1692,14 +1694,19 @@ fn split() -> Split {
     }
 }
 
+/// The split under `filter`, moves taking `tween`, with every group open:
+/// the filter's tests are about the open drawing, each group in its frame
+/// (DESIGN §3.13).
 fn split_app(filter: ViewFilter, tween: Duration) -> (App, Split) {
     let mut sp = split();
     let net = std::mem::replace(&mut sp.net, NetBuilder::new().build().unwrap());
     let mut app = headless(net);
-    app.insert_resource(filter).insert_resource(Pace {
-        step_tween: tween,
-        activate_tween: tween,
-    });
+    app.insert_resource(filter)
+        .insert_resource(GroupsAtStart::Open)
+        .insert_resource(Pace {
+            step_tween: tween,
+            activate_tween: tween,
+        });
     app.update();
     (app, sp)
 }
@@ -1738,7 +1745,7 @@ fn a_group_filter_shows_its_transitions_and_the_places_they_touch() {
 
 /// `In A -> Go A -> Out A -> Go B -> Out B -> Go C -> Out C`, each node in
 /// the group its name ends with, and `Lone -> Go Lone -> Lone Out` in no
-/// group.
+/// group, under `filter`, with every group open.
 fn trio_app(filter: ViewFilter) -> App {
     let mut b = NetBuilder::new();
     let [a, group_b, c] = ["A", "B", "C"].map(|name| b.group(name));
@@ -1761,7 +1768,8 @@ fn trio_app(filter: ViewFilter) -> App {
         .group(c);
     b.transition("Go Lone", (TakeEdge(lone),), (lone_out,), |n: u32| (n,));
     let mut app = headless(b.build().expect("the net builds"));
-    app.insert_resource(filter);
+    app.insert_resource(filter)
+        .insert_resource(GroupsAtStart::Open);
     app.update();
     app
 }
@@ -1931,10 +1939,13 @@ fn a_filtered_view_has_no_home_node_for_a_foreign_hub_but_keeps_its_ghosts() {
         .group(group_a)
         .id();
     let mut app = headless(b.build().unwrap());
+    // The open drawing: `B`, outside the filter, unframed rather than a
+    // box.
     app.insert_resource(LayoutRes(
         Layout::default().with_ghosting(Ghosting::named(["Hub"])),
     ))
-    .insert_resource(ViewFilter::group("A"));
+    .insert_resource(ViewFilter::group("A"))
+    .insert_resource(GroupsAtStart::Open);
     app.update();
     let index = app.world().resource::<ViewIndex>();
     assert!(

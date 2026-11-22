@@ -5,11 +5,13 @@
 //! `parcel` example, for a net whose bodies may be Python or Rust. Which
 //! runtime it is makes no difference to the viewer.
 //!
-//! `cargo run --example remote -- [--net NAME] [--param KEY=VALUE]... --
-//! COMMAND [ARGS...]`. `--net` picks the net to load, the first one the
-//! process describes by default; each `--param` is one load parameter, its
-//! value read as JSON when it is JSON and as a string otherwise. The
-//! conformance net under the Python runner:
+//! `cargo run --example remote -- [--net NAME] [--param KEY=VALUE]...
+//! [--open-groups] -- COMMAND [ARGS...]`. `--net` picks the net to load,
+//! the first one the process describes by default; each `--param` is one
+//! load parameter, its value read as JSON when it is JSON and as a string
+//! otherwise; `--open-groups` starts every group of every view open,
+//! where by default each starts closed. The conformance net under the
+//! Python runner:
 //!
 //! ```text
 //! cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
@@ -33,12 +35,12 @@
 //! Window button in a window of its own, and the inspector peeks inside.
 //!
 //! A world whose two levels are subnet places, each a net of its own that
-//! the world reaches through its ports, is the conformance net `levels`
-//! under the Python runner (the Rust runner's example binary does not carry
-//! it yet):
+//! the world reaches through its ports, is the conformance net `levels`,
+//! under either runner:
 //!
 //! ```text
 //! cargo run --example remote -- --net levels -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.levels
+//! cargo run --example remote -- --net levels -- ../petritype-rs/target/debug/examples/parcel_runner
 //! ```
 //!
 //! Each level is drawn as a box with a circle per port, and with the box
@@ -47,14 +49,19 @@
 //! puts into a lobby shows inside at once.
 //!
 //! A net's groups, named sets of its places and transitions that only
-//! drawings read, come with the net and are drawn in every view, each in a
-//! frame with a dashed outline, with no flag to ask for them. The
-//! conformance net `groups` has two, and a box whose net has one of its
+//! drawings read, come with the net and are drawn in every view, with no
+//! flag to ask for them. Each starts closed, one box with a dashed outline,
+//! its name and the count of the tokens in its places; `--open-groups`
+//! starts each open instead, in a frame with a dashed outline. A click on a
+//! box or on a frame's title selects the group, `O` or a double-click opens
+//! or closes it, `[` closes every group of the view and `]` opens every one.
+//! The conformance net `groups` has two, and a box whose net has one of its
 //! own, under either runner:
 //!
 //! ```text
 //! cargo run --example remote -- --net groups -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.groups
 //! cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
+//! cargo run --example remote -- --net groups --open-groups -- ../petritype-rs/target/debug/examples/parcel_runner
 //! ```
 //!
 //! The view is empty for the moment it takes the process to load the net;
@@ -93,11 +100,12 @@
 use std::process::{Command, ExitCode};
 
 use bevy::prelude::*;
-use petritype_bevy::{PetritypePlugin, RemoteNet, ViewMode};
+use petritype_bevy::{GroupsAtStart, PetritypePlugin, RemoteNet, ViewMode};
 use serde_json::{Map, Value};
 
-/// What the command line asks for.
-struct Args {
+/// What the command line asks for. Crate-visible, with [`parse`], so that
+/// `tests/groups.rs` can include this file and read a command line.
+pub(crate) struct Args {
     net: Option<String>,
     params: Map<String, Value>,
     command: Vec<String>,
@@ -105,13 +113,15 @@ struct Args {
     server: Option<String>,
     /// The address a program hosting its own net listens on, for the third.
     attach: Option<String>,
+    /// Whether every group starts open, in every form.
+    pub(crate) open_groups: bool,
 }
 
 /// What to print when the command line is not understood.
 const USAGE: &str = "\
-usage: cargo run --example remote -- [--net NAME] [--param KEY=VALUE]... -- COMMAND [ARGS...]
-       cargo run --example remote --features http -- --server URL --net NET_ID
-       cargo run --example remote -- --attach ADDRESS
+usage: cargo run --example remote -- [--net NAME] [--param KEY=VALUE]... [--open-groups] -- COMMAND [ARGS...]
+       cargo run --example remote --features http -- --server URL --net NET_ID [--open-groups]
+       cargo run --example remote -- --attach ADDRESS [--open-groups]
 
 Spawns COMMAND as a net process, loads NAME (or the first net it describes)
 with the given parameters, and shows it. A VALUE that is JSON is read as
@@ -124,7 +134,10 @@ no --param, and needs the http feature.
 
 With --attach, shows the net a running program hosts at ADDRESS (for example
 127.0.0.1:7878), read-only: the program fires it, the view watches. It takes
-nothing else.
+nothing else but --open-groups.
+
+A net's groups start closed, each one box with its name and the tokens inside;
+with --open-groups, in every form, each starts open in its frame.
 
 The conformance net under the Python runner, its world of two levels, and
 its net of groups:
@@ -138,6 +151,7 @@ then:
   cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
+  cargo run --example remote -- --net levels -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
 
 Keys: Right steps, Space toggles Repeat Step, R resets, T switches the theme,
@@ -145,21 +159,23 @@ F frames the net, I shows the inspector, Escape clears the selection. A token
 that holds nets (transit's vehicles) is badged with the tokens inside: select
 it and press Enter to show its inner net, Backspace to go back up, over a
 pipe or --server alike. A subnet place (levels' levels) is a box: select it
-and press Enter to show its subnet. A net's groups are framed, each under
-its name.
+and press Enter to show its subnet. A net's groups start closed, each a
+dashed box: click one, or a frame's title, and press O (or double-click it)
+to open or close it; [ closes every group, ] opens every one.
 
 A net on a server:
   PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID";
 
 /// Reads the command line, or says why it cannot: `Err(true)` for
 /// `--help`, `Err(false)` for anything not understood.
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
+pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
     let mut parsed = Args {
         net: None,
         params: Map::new(),
         command: Vec::new(),
         server: None,
         attach: None,
+        open_groups: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -167,6 +183,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool> {
             "--net" => parsed.net = Some(args.next().ok_or(false)?),
             "--server" => parsed.server = Some(args.next().ok_or(false)?),
             "--attach" => parsed.attach = Some(args.next().ok_or(false)?),
+            "--open-groups" => parsed.open_groups = true,
             "--param" => {
                 let pair = args.next().ok_or(false)?;
                 let (key, value) = pair.split_once('=').ok_or(false)?;
@@ -280,6 +297,11 @@ fn main() -> ExitCode {
         }))
         .add_plugins(PetritypePlugin)
         .insert_resource(view_mode)
+        .insert_resource(if args.open_groups {
+            GroupsAtStart::Open
+        } else {
+            GroupsAtStart::Closed
+        })
         // In place of a `NetRes`: the net lives in the process (or on the
         // server), and Reset asks it, so no `NetFactory` either.
         .insert_resource(remote)

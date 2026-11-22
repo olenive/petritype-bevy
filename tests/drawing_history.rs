@@ -287,7 +287,7 @@ fn a_click_on_a_transition_selects_it_and_fires_nothing_with_the_drawing_followi
         app.world_mut().write_message(CanvasClick { world });
         update(app);
         update(app);
-        *app.world().resource::<Selection>()
+        app.world().resource::<Selection>().clone()
     };
 
     by_event(&mut app);

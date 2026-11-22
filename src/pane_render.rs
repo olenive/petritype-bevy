@@ -48,13 +48,15 @@ use crate::mirror::MirrorSystems;
 use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
 use crate::remote::InnerViewId;
 use crate::render::{
-    PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, outer_ring, place_count, place_outline,
-    place_visuals, transition_visuals,
+    ArrowNodes, PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, group_outline, outer_ring,
+    place_count, place_outline, place_visuals, transition_visuals,
 };
 use crate::selection::{Inspector, Selection};
 use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
-use crate::view::{EdgeView, GhostView, InPane, PlaceView, PortRing, SubnetFlash, TransitionView};
+use crate::view::{
+    EdgeView, GroupFlash, GroupView, InPane, PlaceView, PortRing, SubnetFlash, TransitionView,
+};
 
 /// The render layer a pane's drawing is on, which only the panes' cameras
 /// see. Keep it free of anything else.
@@ -670,8 +672,8 @@ pub(crate) fn fit_pane_cameras(
 }
 
 /// Draws every pane's outlines and edges, the ring around what is selected
-/// in the side panel, and the flashes of the places an outer firing
-/// touched.
+/// in the side panel, the flashes of the places an outer firing touched,
+/// and those of the closed groups' boxes one of whose transitions fired.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw_panes(
     mut gizmos: Gizmos<PaneGizmos>,
@@ -680,7 +682,7 @@ fn draw_panes(
     panel: Res<SidePanel>,
     panes: Query<(Entity, &Pane)>,
     edges: Query<(&EdgeView, &InPane)>,
-    nodes: Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    nodes: ArrowNodes,
     places: Query<(
         &GlobalTransform,
         &PlaceView,
@@ -689,6 +691,7 @@ fn draw_panes(
         Has<SubnetFlash>,
         Has<PortRing>,
     )>,
+    flashed: Query<(&GroupView, &InPane), With<GroupFlash>>,
     drawn: Query<&GlobalTransform>,
 ) {
     let palette = theme.palette();
@@ -722,6 +725,18 @@ fn draw_panes(
                 );
             }
         }
+        for (view, _) in flashed.iter().filter(|(_, in_pane)| mine(in_pane)) {
+            for k in 0..2 {
+                group_outline(
+                    &mut gizmos,
+                    pane.layout(),
+                    &view.name,
+                    pane.origin(),
+                    9.0 + k as f32,
+                    palette.firing(),
+                );
+            }
+        }
     }
     // What is selected in the side panel.
     let Some((_, pane)) = panel.pane().and_then(|root| panes.get(root).ok()) else {
@@ -729,22 +744,38 @@ fn draw_panes(
     };
     let index = pane.index();
     let layout = pane.layout();
-    let entity = match panel.selection {
-        Selection::None => None,
-        Selection::Place(place) => index.places.get(&place),
-        Selection::Transition(transition) => index.transitions.get(&transition),
-        Selection::Token { token, .. } => index.tokens.get(&token),
+    let colour = palette.of(Paint::Selection);
+    // A group is ringed round its box or its frame.
+    if let Selection::Group(group) = &panel.selection {
+        if index.by_group.contains_key(group) {
+            for k in 0..3 {
+                group_outline(
+                    &mut gizmos,
+                    layout,
+                    group,
+                    pane.origin(),
+                    5.0 + k as f32,
+                    colour,
+                );
+            }
+        }
+        return;
+    }
+    let entity = match &panel.selection {
+        Selection::None | Selection::Group(_) => None,
+        Selection::Place(place) => index.places.get(place),
+        Selection::Transition(transition) => index.transitions.get(transition),
+        Selection::Token { token, .. } => index.tokens.get(token),
     };
     let Some(at) = entity.and_then(|&entity| drawn.get(entity).ok()) else {
         return;
     };
     let centre = at.translation().truncate();
-    let colour = palette.of(Paint::Selection);
     for k in 0..3 {
         let k = k as f32;
-        match panel.selection {
+        match &panel.selection {
             Selection::Place(place) => {
-                place_outline(&mut gizmos, layout, place, centre, 5.0 + k, colour);
+                place_outline(&mut gizmos, layout, *place, centre, 5.0 + k, colour);
             }
             Selection::Transition(_) => {
                 gizmos.rect_2d(
@@ -758,7 +789,7 @@ fn draw_panes(
                     .circle_2d(centre, layout.token_radius + 2.0 + k, colour)
                     .resolution(32);
             }
-            Selection::None => {}
+            Selection::None | Selection::Group(_) => {}
         }
     }
 }

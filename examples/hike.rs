@@ -1,5 +1,6 @@
 //! A hike, on screen, in process: one walker's energy, shared by two
-//! concerns, each a group drawn in a frame of its own.
+//! concerns, each a group, closed into one box or open in a frame of its
+//! own.
 //!
 //! The net is the one of `petritype/examples/hike.rs` in the sibling
 //! checkout, built here again: that example keeps its net in functions of
@@ -13,16 +14,22 @@
 //! net's definition that only drawings read, and `Energy` is in none.
 //!
 //! `cargo run --example hike`. It starts idle, four legs on the trail and
-//! two meals in the pack. Each group is drawn in a frame with a dashed
-//! outline and the group's name as its title; `Energy` sits outside both,
-//! and the arrows from it into each frame are drawn fainter, since they
-//! cross a frame.
+//! two meals in the pack, and each group closed: a box with a dashed
+//! outline, the group's name and the count of the tokens in its places
+//! (`Walk` 4, `Eat` 2), with `Energy` beside both and an arrow from it into
+//! each box. Opened, each group is drawn in a frame with a dashed outline
+//! and the group's name as its title; `Energy` sits outside both, and the
+//! arrows from it into each frame are drawn fainter, since they cross a
+//! frame.
 //!
+//! - A click on a box, or on a frame's title, selects the group; `O` or a
+//!   double-click opens or closes it, `]` opens both and `[` closes both.
 //! - **Step** (or `Right`) fires one transition; **Repeat Step** (or
 //!   `Space`) walks the whole trail, eating whenever a leg costs more than
-//!   is left.
+//!   is left. A closed box flashes when one of its transitions fires.
 //! - A click on a place or a transition opens it in the inspector.
-//! - **Reset** (or `R`) builds the hike again from `build`.
+//! - **Reset** (or `R`) builds the hike again from `build`, every group
+//!   closed again.
 
 use bevy::prelude::*;
 use petritype::{BuildError, MutateEdge, Net, NetBuilder, PlaceId, TakeEdge};

@@ -29,13 +29,14 @@ use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
 use crate::convert::ToBevy;
 use crate::filter::{TokenFilter, filter_text};
+use crate::groups::{group_count, group_members};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked};
 use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{Pane, fired_text};
 use crate::reader::{Epoch, NetReader, NetView, PlaceSummary};
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
-use crate::render::place_outline;
+use crate::render::{group_outline, place_outline};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -190,7 +191,7 @@ impl Row {
 
 /// Everything the panel's content depends on besides [`FiringStats`],
 /// compared each frame to decide whether to refresh.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct PanelKey {
     selection: Selection,
     /// The side panel's inner view, while the inspector shows its
@@ -300,8 +301,8 @@ fn refresh_panel(
         .and_then(|pane| panes.get(pane).ok())
         .map(Pane::index);
     let (net, selection, index) = match (inner, pane_index) {
-        (Some((_, net)), Some(pane_index)) => (net, side_panel.selection, pane_index),
-        _ => (net.view(), *selection, &*index),
+        (Some((_, net)), Some(pane_index)) => (net, side_panel.selection.clone(), pane_index),
+        _ => (net.view(), selection.clone(), &*index),
     };
     let inner = inner.map(|(view, _)| view);
     let state_of = |t: TransitionId| {
@@ -320,7 +321,7 @@ fn refresh_panel(
         _ => 0,
     };
     let key = PanelKey {
-        selection,
+        selection: selection.clone(),
         inner,
         epoch: net.epoch(),
         version: net.version(),
@@ -335,9 +336,10 @@ fn refresh_panel(
             .map(|_| net.version()),
         follows: source.follows_history(),
     };
-    if *shown == Some(key) && !stats.is_changed() && !token_filter.is_changed() {
+    if shown.as_ref() == Some(&key) && !stats.is_changed() && !token_filter.is_changed() {
         return;
     }
+    let follows = key.follows;
     *shown = Some(key);
 
     // The canvas's firing statistics and token filter are not the inner
@@ -359,7 +361,7 @@ fn refresh_panel(
         inner_views,
         chosen,
     );
-    if key.follows {
+    if follows {
         content.insert(0, Row::new(RowKind::Live, "live"));
     }
     let palette = theme.palette();
@@ -553,7 +555,7 @@ fn style_net_buttons(
     mut buttons: Query<(&Interaction, &NetButton, &mut BackgroundColor)>,
 ) {
     let palette = theme.palette();
-    let selected = *selection;
+    let selected = selection.clone();
     if !matches!(selected, Selection::Token { .. } | Selection::Place(_)) {
         return;
     }
@@ -656,8 +658,46 @@ fn draw_selection(
             }
         }
     }
+    // A group is ringed round its closed box or its open frame (DESIGN
+    // §3.13).
+    if let Selection::Group(group) = &*selection {
+        if index.by_group.contains_key(group) {
+            for k in 0..3 {
+                group_outline(
+                    &mut gizmos,
+                    &layout,
+                    group,
+                    Vec2::ZERO,
+                    5.0 + k as f32,
+                    colour,
+                );
+            }
+        }
+        return;
+    }
+    // A node hidden in a closed group's box: the box, which stands for it.
+    let node = match *selection {
+        Selection::Place(place) | Selection::Token { place, .. } => {
+            Some(crate::LayoutNode::Place(place))
+        }
+        Selection::Transition(transition) => Some(crate::LayoutNode::Transition(transition)),
+        Selection::None | Selection::Group(_) => None,
+    };
+    if let Some(group) = node.and_then(|node| layout.hidden_in(node)) {
+        for k in 0..3 {
+            group_outline(
+                &mut gizmos,
+                &layout,
+                group,
+                Vec2::ZERO,
+                5.0 + k as f32,
+                colour,
+            );
+        }
+        return;
+    }
     let entity = match *selection {
-        Selection::None => None,
+        Selection::None | Selection::Group(_) => None,
         Selection::Place(p) => index.places.get(&p),
         Selection::Transition(t) => index.transitions.get(&t),
         Selection::Token { token, .. } => index.tokens.get(&token),
@@ -689,7 +729,7 @@ fn draw_selection(
                     .circle_2d(centre, layout.token_radius + 2.0 + k, colour)
                     .resolution(32);
             }
-            Selection::None => {}
+            Selection::None | Selection::Group(_) => {}
         }
     }
 }
@@ -806,6 +846,26 @@ fn panel_rows(
                 )));
             }
             rows.push(Row::new(RowKind::Heading, "Click a place or transition."));
+        }
+        // A group, open or closed (DESIGN §3.13): what it gathers, and what
+        // its box counts.
+        Selection::Group(group) => {
+            rows.push(Row::new(RowKind::Title, format!("Group: {group}")));
+            if !net.groups().contains(&group) {
+                rows.push(body("This group is not in the net.".to_string()));
+                return rows;
+            }
+            let (places, transitions) = group_members(net, &group);
+            rows.push(body(format!("places: {places}")));
+            rows.push(body(format!("transitions: {transitions}")));
+            rows.push(body(format!(
+                "inside: {}",
+                crate::filter::count_text(group_count(net, &group))
+            )));
+            rows.push(Row::new(
+                RowKind::Heading,
+                "O or a double-click opens or closes it.",
+            ));
         }
         Selection::Place(place) => {
             let Some(info) = places.iter().find(|info| info.id == place) else {
@@ -1501,6 +1561,77 @@ mod tests {
     }
 
     #[test]
+    fn a_group_shows_its_name_its_places_and_transitions_and_the_tokens_inside() {
+        use petritype::{NetBuilder, TakeEdge};
+        // `Walk`: `Trail`, `Paid` and `Fund`, and the subnet place `Hut`
+        // whose port `Bed` holds one token; `Energy` in no group.
+        let mut hut = NetBuilder::new();
+        let bed = hut.place::<u32>("Bed");
+        hut.port(bed);
+        hut.seed(bed, [9]);
+        let hut = hut.build().expect("the hut");
+        let mut b = NetBuilder::new();
+        let walk = b.group("Walk");
+        let trail = b.place::<u32>("Trail");
+        let paid = b.place::<u32>("Paid");
+        let energy = b.place::<u32>("Energy");
+        let hut = b.subnet_place("Hut", hut);
+        b.port_of::<u32>(hut, "Bed");
+        for place in [trail, paid] {
+            b.in_group(walk, place);
+        }
+        b.in_group(walk, hut);
+        b.seed(trail, [1, 2]);
+        b.seed(energy, [3]);
+        b.transition("Fund", (TakeEdge(trail),), (paid,), |n: u32| (n,))
+            .group(walk);
+        let net = b.build().expect("the walk");
+        let view = NetView::of_local(&net);
+        let rows = panel_rows(
+            &view,
+            Selection::Group("Walk".into()),
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        assert_eq!(rows[0].kind, RowKind::Title);
+        // Three places, the hut one of them and its port not; the two in
+        // the trail and the one in the hut's port inside, not the energy.
+        assert_eq!(
+            texts(&rows),
+            [
+                "Group: Walk",
+                "places: 3",
+                "transitions: 1",
+                "inside: 3 tokens",
+                "O or a double-click opens or closes it."
+            ]
+        );
+        assert_eq!(view.group_count("Walk"), 3);
+        let rows = panel_rows(
+            &view,
+            Selection::Group("Nope".into()),
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        assert_eq!(
+            texts(&rows),
+            ["Group: Nope", "This group is not in the net."]
+        );
+    }
+
+    #[test]
     fn a_subnet_place_shows_its_rule_template_ports_and_count_inside_and_a_port_whose_it_is() {
         use petritype::{NetBuilder, Stepping, TakeEdge};
         let mut level = NetBuilder::new();
@@ -1636,7 +1767,7 @@ mod tests {
         let rows = |remote: &RemoteNet, chosen| {
             panel_rows(
                 &NetView::of_remote(remote),
-                bus,
+                bus.clone(),
                 &FiringStats::default(),
                 None,
                 RunMode::Idle,
@@ -1927,7 +2058,7 @@ mod tests {
         let rows = |remote: &RemoteNet| {
             panel_rows(
                 &NetView::of_remote(remote),
-                bus,
+                bus.clone(),
                 &FiringStats::default(),
                 None,
                 RunMode::Idle,

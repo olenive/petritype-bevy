@@ -16,10 +16,16 @@
 //! from its end on the place's outline to the token's slot, which the
 //! mirror adds once it knows it. A token that comes through a ghost goes to
 //! the ghost's centre instead, and snaps into its slot from there.
+//!
+//! An edge with an end hidden in a closed group's box is drawn as one of
+//! the box's arrows, which may stand for several edges ([`merged_arrow`],
+//! DESIGN §3.13), and a token crossing it travels that arrow: one going
+//! into the box vanishes at its edge, and one coming out starts there
+//! ([`merged_route_in`], [`merged_route_out`]).
 
 use bevy::prelude::*;
 use petritype::{PlaceId, TransitionId};
-use petritype_layout::{GhostSide, Layout, LayoutNode};
+use petritype_layout::{ArrowEnd, GhostSide, Layout, LayoutNode, MergedArrow};
 
 use crate::convert::ToBevy;
 use crate::view::Tween;
@@ -206,6 +212,124 @@ pub(crate) fn route_out(
     let mut route = vec![centre];
     route.extend(arrow);
     if let Some(ghost) = layout.ghost_position(place, transition, side) {
+        route.push(ghost.to_bevy());
+    }
+    Some(route)
+}
+
+/// Where one end of a closed group's arrow is drawn, and its outline: the
+/// box of the closed group, the ghost of a ghosted place beside the box at
+/// the other end (an input ghost at the arrow's start, `side` being
+/// [`GhostSide::Input`], an output ghost at its end), a place or a port's
+/// circle, or a transition. `None` for an end the layout did not place.
+fn arrow_end(
+    layout: &Layout,
+    end: &ArrowEnd,
+    other: &ArrowEnd,
+    side: GhostSide,
+) -> Option<(Vec2, Shape)> {
+    match end {
+        ArrowEnd::Group(group) => {
+            let drawn = layout.group_box(group)?;
+            Some((
+                drawn.centre.to_bevy(),
+                Shape::Rect(drawn.size.to_bevy() / 2.0),
+            ))
+        }
+        ArrowEnd::Node(LayoutNode::Transition(transition)) => Some((
+            layout.position_of_transition(*transition)?.to_bevy(),
+            Shape::Box,
+        )),
+        ArrowEnd::Node(LayoutNode::Place(place)) => {
+            if let ArrowEnd::Group(group) = other
+                && let Some(ghost) = layout.group_ghost_position(*place, group, side)
+            {
+                return Some((ghost.to_bevy(), Shape::Circle(layout.ghost_radius)));
+            }
+            Some((
+                layout.position_of_place(*place)?.to_bevy(),
+                Shape::place(layout, *place),
+            ))
+        }
+    }
+}
+
+/// The points a closed group's arrow is drawn through (DESIGN §3.13), from
+/// its start on the outline of the box or node at its `from` end to its tip
+/// on the one at its `to` end, as [`arrow`] gives them for those two:
+/// curved when the layout set it aside to break a cycle, the bow taken
+/// from the box's centre. `None` when the layout did not place an end.
+pub(crate) fn merged_arrow(layout: &Layout, merged: &MergedArrow) -> Option<Vec<Vec2>> {
+    let (from, from_shape) = arrow_end(layout, &merged.from, &merged.to, GhostSide::Input)?;
+    let (to, to_shape) = arrow_end(layout, &merged.to, &merged.from, GhostSide::Output)?;
+    Some(arrow(layout, from, from_shape, to, to_shape, merged.back))
+}
+
+/// The route a token consumed from `place` takes into `transition` when
+/// the edge between them is drawn as a closed group's arrow (DESIGN
+/// §3.13): from `at`, where it is while its place is drawn (its slot, the
+/// ghost it leaves from, a port's circle), or from the edge of the box
+/// hiding its place, along the arrow to the transition's centre, or to the
+/// edge of the box hiding the transition, where it vanishes. `None` when
+/// the edge is drawn as itself, or is inside one closed group and not
+/// drawn at all.
+pub(crate) fn merged_route_in(
+    layout: &Layout,
+    at: Option<Vec2>,
+    place: PlaceId,
+    transition: TransitionId,
+) -> Option<Vec<Vec2>> {
+    let merged =
+        layout.merged_arrow_for(LayoutNode::Place(place), LayoutNode::Transition(transition))?;
+    let points = merged_arrow(layout, merged)?;
+    let mut route = Vec::new();
+    if matches!(merged.from, ArrowEnd::Node(_)) {
+        route.extend(at);
+    }
+    route.extend(points);
+    if matches!(merged.to, ArrowEnd::Node(_)) {
+        route.push(layout.position_of_transition(transition)?.to_bevy());
+    }
+    Some(route)
+}
+
+/// The route a token takes out of `transition` toward `place` when the
+/// edge between them is drawn as a closed group's arrow, as [`route_out`]
+/// gives it for an edge drawn as itself: from the transition's centre, or
+/// from the edge of the box hiding it, along the arrow (the output edge's
+/// for a produced token, `side` being [`GhostSide::Output`]; the input
+/// edge's backwards for one a failed firing gave back), to the place's
+/// outline, on to the centre of its ghost beside the box when it has one,
+/// or to the edge of the box hiding the place, where it vanishes. `None`
+/// when the edge is drawn as itself, or is not drawn at all.
+pub(crate) fn merged_route_out(
+    layout: &Layout,
+    transition: TransitionId,
+    place: PlaceId,
+    side: GhostSide,
+) -> Option<Vec<Vec2>> {
+    let (place_node, transition_node) =
+        (LayoutNode::Place(place), LayoutNode::Transition(transition));
+    let merged = match side {
+        GhostSide::Output => layout.merged_arrow_for(transition_node, place_node),
+        GhostSide::Input => layout.merged_arrow_for(place_node, transition_node),
+    }?;
+    let mut points = merged_arrow(layout, merged)?;
+    let (start, end) = match side {
+        GhostSide::Output => (&merged.from, &merged.to),
+        GhostSide::Input => {
+            points.reverse();
+            (&merged.to, &merged.from)
+        }
+    };
+    let mut route = Vec::new();
+    if matches!(start, ArrowEnd::Node(_)) {
+        route.push(layout.position_of_transition(transition)?.to_bevy());
+    }
+    route.extend(points);
+    if let (ArrowEnd::Node(_), ArrowEnd::Group(group)) = (end, start)
+        && let Some(ghost) = layout.group_ghost_position(place, group, side)
+    {
         route.push(ghost.to_bevy());
     }
     Some(route)
@@ -424,7 +548,7 @@ mod tests {
 
     #[test]
     fn the_renderer_draws_every_edge_through_the_points_the_tokens_move_along() {
-        use crate::render::drawn_arrow;
+        use crate::render::{ArrowNodes, drawn_arrow};
         use crate::view::{EdgeView, EdgeViewKind, GhostView, PlaceView, TransitionView};
         use bevy::ecs::system::RunSystemOnce;
         let mut app = looped_app();
@@ -433,7 +557,7 @@ mod tests {
             .run_system_once(
                 |layout: Res<LayoutRes>,
                  edges: Query<&EdgeView>,
-                 nodes: Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+                 nodes: ArrowNodes,
                  places: Query<&PlaceView>,
                  ghosts: Query<&GhostView>,
                  transitions: Query<&TransitionView>| {
@@ -457,6 +581,7 @@ mod tests {
                                 transitions.get(edge.from).unwrap().id,
                                 GhostSide::Output,
                             ),
+                            EdgeViewKind::Merged => panic!("this net has no groups"),
                         };
                         let drawn = drawn_arrow(&layout, edge, &nodes).expect("drawn");
                         assert_eq!(
@@ -584,5 +709,90 @@ mod tests {
             Shape::place(&layout, level_1.id()),
             Shape::Rect(drawn.size.to_bevy() / 2.0)
         );
+    }
+
+    #[test]
+    fn a_closed_groups_arrow_ends_on_its_boxs_outline_and_a_token_crosses_it() {
+        use petritype::{NetBuilder, TakeEdge};
+        // `Home -Leave-> On Road -Arrive-> Out`, the transitions and `On
+        // Road` in `Road`, closed.
+        let mut b = NetBuilder::new();
+        let road = b.group("Road");
+        let home = b.place::<u32>("Home");
+        let on_road = b.place::<u32>("On Road");
+        let out = b.place::<u32>("Out");
+        b.in_group(road, on_road);
+        let leave = b
+            .transition("Leave", (TakeEdge(home),), (on_road,), |n: u32| (n,))
+            .group(road)
+            .id();
+        let arrive = b
+            .transition("Arrive", (TakeEdge(on_road),), (out,), |n: u32| (n,))
+            .group(road)
+            .id();
+        let net = b.build().expect("the trip builds");
+        let mut layout = Layout::default().with_closed(["Road"]);
+        layout.compute(&net);
+        let drawn = layout.group_box("Road").expect("a box");
+        let (centre, half) = (drawn.centre.to_bevy(), drawn.size.to_bevy() / 2.0);
+        let at = |place: PlaceId| layout.position_of_place(place).unwrap().to_bevy();
+        let (home, on_road, out) = (home.id(), on_road.id(), out.id());
+
+        // Into the box: from `Home`'s outline to the box's.
+        let into = layout
+            .merged_arrow_for(LayoutNode::Place(home), LayoutNode::Transition(leave))
+            .expect("an arrow");
+        let points = merged_arrow(&layout, into).expect("drawn");
+        assert_eq!(
+            points,
+            arrow(
+                &layout,
+                at(home),
+                Shape::place(&layout, home),
+                centre,
+                Shape::Rect(half),
+                false
+            )
+        );
+        assert_eq!(
+            points.last().copied(),
+            Some(boundary(&layout, centre, Shape::Rect(half), at(home))),
+            "the tip on the box's outline"
+        );
+        // A token taken: from its slot along the arrow to the box's edge,
+        // where it vanishes.
+        let slot = layout.position_of_token(home, 0).unwrap().to_bevy();
+        assert_eq!(
+            merged_route_in(&layout, Some(slot), home, leave).unwrap(),
+            [slot, points[0], points[1]]
+        );
+        // One a failed firing gives back: out of the box along the same
+        // arrow, the other way.
+        let mut back = points.clone();
+        back.reverse();
+        assert_eq!(
+            merged_route_out(&layout, leave, home, GhostSide::Input).unwrap(),
+            back
+        );
+
+        // Out of the box: from its edge to `Out`'s outline, the slot the
+        // caller's to add.
+        let outward = layout
+            .merged_arrow_for(LayoutNode::Transition(arrive), LayoutNode::Place(out))
+            .expect("an arrow");
+        let route = merged_route_out(&layout, arrive, out, GhostSide::Output).unwrap();
+        assert_eq!(route, merged_arrow(&layout, outward).unwrap());
+        assert_eq!(
+            route[0],
+            boundary(&layout, centre, Shape::Rect(half), at(out))
+        );
+
+        // Inside the box: no arrow, and nothing travels.
+        assert!(merged_route_in(&layout, None, on_road, arrive).is_none());
+        assert!(merged_route_out(&layout, leave, on_road, GhostSide::Output).is_none());
+        // An edge drawn as itself has no merged route.
+        let mut open = Layout::default();
+        open.compute(&net);
+        assert!(merged_route_in(&open, Some(slot), home, leave).is_none());
     }
 }

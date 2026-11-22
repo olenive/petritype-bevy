@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
-use petritype_layout::Layout;
+use petritype_layout::{Layout, LayoutNode};
 
 use crate::convert::ToBevy;
 use crate::filter::TokenFilter;
+use crate::groups::ClosedGroups;
 use crate::history_view::HiddenForHistory;
 use crate::inner_nets::InnerNetsMut;
 use crate::mirror::{LayoutRes, PetritypeEvent};
@@ -30,13 +31,15 @@ use crate::view::{
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// What the inspector is showing: nothing in particular, or one place,
-/// transition or token.
+/// transition, token or group.
 ///
-/// A click on a node sets it; a click on empty canvas, or `Escape`, clears
-/// it. It is cleared too when the net is replaced (a reset) or its topology
-/// changes, because ids from one net mean nothing in another. A selected
-/// token that is consumed stays selected, and the inspector says it is gone.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// A click on a node sets it, and so does a click on an open group's title
+/// or on a closed group's box (DESIGN §3.13); a click on empty canvas, or
+/// `Escape`, clears it. It is cleared too when the net is replaced (a
+/// reset) or its topology changes, because ids from one net mean nothing in
+/// another. A selected token that is consumed stays selected, and the
+/// inspector says it is gone.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum Selection {
     /// Nothing is selected: the inspector shows the net as a whole.
     #[default]
@@ -54,6 +57,9 @@ pub enum Selection {
         /// The token.
         token: TokenId,
     },
+    /// A group of the net, by its name, open or closed: `O` or a
+    /// double-click opens or closes it.
+    Group(String),
 }
 
 /// Whether the inspector panel is showing.
@@ -135,6 +141,7 @@ pub(crate) fn build(app: &mut App) {
     app.init_resource::<Selection>()
         .init_resource::<Inspector>()
         .init_resource::<FiringStats>()
+        .init_resource::<ClosedGroups>()
         .add_message::<CanvasClick>();
 }
 
@@ -185,18 +192,35 @@ pub(crate) fn forget_stale_selection(
 
 /// Clears a selection of something the view no longer shows, which is what
 /// a [`ViewFilter`](crate::ViewFilter) change does to the nodes it hides.
-pub(crate) fn forget_hidden_selection(index: Res<ViewIndex>, mut selection: ResMut<Selection>) {
+/// A node hidden in a closed group's box is still shown, by the box, and
+/// stays selected (DESIGN §3.13): closing a group leaves the selection, and
+/// a side panel following a subnet place in it, as they were.
+pub(crate) fn forget_hidden_selection(
+    index: Res<ViewIndex>,
+    layout: Res<LayoutRes>,
+    mut selection: ResMut<Selection>,
+) {
     if index.epoch().is_none() {
         return;
     }
-    let shown = match *selection {
+    let boxed = |node: LayoutNode| layout.hidden_in(node).is_some();
+    let shown = match &*selection {
         Selection::None => true,
         // A place with no home node is still shown by its ghosts.
         Selection::Place(place) => {
-            index.places.contains_key(&place) || index.ghosts.keys().any(|k| k.0 == place)
+            index.places.contains_key(place)
+                || index.ghosts.keys().any(|k| k.0 == *place)
+                || index.group_ghosts.keys().any(|k| k.0 == *place)
+                || boxed(LayoutNode::Place(*place))
         }
-        Selection::Transition(transition) => index.transitions.contains_key(&transition),
-        Selection::Token { place, .. } => index.places.contains_key(&place),
+        Selection::Transition(transition) => {
+            index.transitions.contains_key(transition) || boxed(LayoutNode::Transition(*transition))
+        }
+        Selection::Token { place, .. } => {
+            index.places.contains_key(place) || boxed(LayoutNode::Place(*place))
+        }
+        // A group is shown while it is drawn, open or closed.
+        Selection::Group(group) => index.by_group.contains_key(group),
     };
     if !shown {
         *selection = Selection::None;
@@ -234,7 +258,8 @@ pub(crate) fn refuse_filtered_selection(
 /// A second click on the same token that holds nets within
 /// [`DOUBLE_CLICK`] is a double-click, which descends into it, as `Enter`
 /// does (DESIGN §3.5); so is one on the same subnet place, which descends
-/// into its subnet (DESIGN §3.12).
+/// into its subnet (DESIGN §3.12). One on the same group, its open frame's
+/// title or its closed box, opens or closes it, as `O` does (DESIGN §3.13).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
@@ -243,6 +268,7 @@ pub(crate) fn select_at(
     mut selection: ResMut<Selection>,
     mut inspector: ResMut<Inspector>,
     mut inner: InnerNetsMut,
+    mut closed: ResMut<ClosedGroups>,
     mut last: Local<Option<(Duration, Selection)>>,
     tokens: Query<
         (&TokenView, &Transform),
@@ -274,14 +300,20 @@ pub(crate) fn select_at(
                 .iter()
                 .map(|(view, at)| (view.place, at.translation.truncate())),
         );
-        selection.set_if_neq(picked);
+        selection.set_if_neq(picked.clone());
         if picked != Selection::None && !inspector.open {
             inspector.open = true;
         }
         let now = time.elapsed();
-        let double = last
-            .is_some_and(|(at, before)| before == picked && now.saturating_sub(at) <= DOUBLE_CLICK);
-        *last = Some((now, picked));
+        let double = last.as_ref().is_some_and(|(at, before)| {
+            *before == picked && now.saturating_sub(*at) <= DOUBLE_CLICK
+        });
+        *last = Some((now, picked.clone()));
+        if let (true, Selection::Group(group)) = (double, &picked) {
+            closed.toggle(group);
+            *last = None;
+            continue;
+        }
         let (true, Some(mut inner)) = (double, inner.get()) else {
             continue;
         };
@@ -306,9 +338,12 @@ pub(crate) fn select_at(
 /// transition whose box contains it, else a place whose circle does, each
 /// by its own radius (a port's circle in its subnet place's box is
 /// smaller), else the place a ghost whose circle does is a ghost of, else a
-/// subnet place whose box does. Tokens come first because they sit on top
-/// of their places; a box comes last, so that a port's circle in it wins
-/// over it, and so does anything else drawn over it (DESIGN §3.12).
+/// subnet place whose box does, else a group: a closed one whose box
+/// contains it, or an open one whose title does (DESIGN §3.13). Tokens come
+/// first because they sit on top of their places; a box comes last, so
+/// that a port's circle in it wins over it, and so does anything else
+/// drawn over it (DESIGN §3.12). The groups are read from the layout, whose
+/// boxes and titles nothing else is drawn over.
 ///
 /// The hover tooltip and the click share this, so what the tooltip
 /// describes is what a click selects.
@@ -361,7 +396,37 @@ pub(crate) fn pick(
             }
         }
     }
+    for group in layout.group_names() {
+        let room = match (layout.group_box(group), layout.group_bounds(group)) {
+            (Some(drawn), _) => drawn.bounds().to_bevy(),
+            (None, Some(frame)) => title_room(frame.to_bevy(), group),
+            (None, None) => continue,
+        };
+        if room.contains(world) {
+            return Selection::Group(group.to_string());
+        }
+    }
     Selection::None
+}
+
+/// The height of an open group's title, from the top of its frame: the
+/// title starts 8 below it, in 18-unit type.
+const TITLE_HEIGHT: f32 = 30.0;
+/// How wide one character of a group's title is taken to be, for the room
+/// a click on it lands in.
+const TITLE_CHAR_WIDTH: f32 = 11.0;
+
+/// Where a click on the title of the open group `group`, framed by
+/// `frame`, lands: along the frame's top, from its left edge to past the
+/// title's end, within the frame.
+pub(crate) fn title_room(frame: Rect, group: &str) -> Rect {
+    let width = 24.0 + group.chars().count() as f32 * TITLE_CHAR_WIDTH;
+    Rect::new(
+        frame.min.x,
+        frame.max.y - TITLE_HEIGHT.min(frame.height()),
+        (frame.min.x + width).min(frame.max.x),
+        frame.max.y,
+    )
 }
 
 #[cfg(test)]
@@ -444,5 +509,63 @@ mod tests {
         assert_eq!(pick_at(outside_box), Selection::None);
         // A place is still picked within its own radius.
         assert_eq!(pick_at(at(door.id())), Selection::Place(door.id()));
+    }
+
+    #[test]
+    fn a_closed_box_and_an_open_frames_title_pick_their_group_and_the_rest_of_the_frame_does_not() {
+        use petritype::{NetBuilder, TakeEdge};
+        // `Trail -Hike-> Summit` in `Walk`, open; `Pack -Eat-> Eaten` in
+        // `Eat`, closed.
+        let mut b = NetBuilder::new();
+        let walk = b.group("Walk");
+        let eat = b.group("Eat");
+        let trail = b.place::<u32>("Trail");
+        let summit = b.place::<u32>("Summit");
+        let pack = b.place::<u32>("Pack");
+        let eaten = b.place::<u32>("Eaten");
+        b.in_group(walk, trail);
+        b.in_group(walk, summit);
+        b.in_group(eat, pack);
+        b.in_group(eat, eaten);
+        b.transition("Hike", (TakeEdge(trail),), (summit,), |n: u32| (n,))
+            .group(walk);
+        b.transition("Eat", (TakeEdge(pack),), (eaten,), |n: u32| (n,))
+            .group(eat);
+        let net = b.build().expect("the net builds");
+        let mut layout = Layout::default().with_closed(["Eat"]);
+        layout.compute(&net);
+        let pick_at = |world: Vec2| {
+            pick(
+                &layout,
+                world,
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+            )
+        };
+        let drawn = layout.group_box("Eat").expect("a box");
+        assert_eq!(
+            pick_at(drawn.centre.to_bevy()),
+            Selection::Group("Eat".into())
+        );
+        let frame = layout.group_bounds("Walk").expect("a frame").to_bevy();
+        let title = Vec2::new(frame.min.x + 20.0, frame.max.y - 12.0);
+        assert_eq!(pick_at(title), Selection::Group("Walk".into()));
+        assert!(title_room(frame, "Walk").contains(title));
+        // Inside the frame, below its title: nothing.
+        let below = Vec2::new(frame.max.x - 5.0, frame.min.y + 5.0);
+        assert_eq!(pick_at(below), Selection::None);
+        // A node drawn wins over its frame.
+        let trail_at = layout.position_of_place(trail.id()).unwrap().to_bevy();
+        let picked = pick(
+            &layout,
+            trail_at,
+            std::iter::empty(),
+            std::iter::empty(),
+            [(trail.id(), trail_at)],
+            std::iter::empty(),
+        );
+        assert_eq!(picked, Selection::Place(trail.id()));
     }
 }

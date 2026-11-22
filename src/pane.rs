@@ -28,6 +28,7 @@ use bevy::prelude::*;
 use petritype::{Event as NetEvent, PlaceId, TransitionId};
 use petritype_layout::Layout;
 
+use crate::groups::{ClosedGroups, GroupsAtStart, shown_net};
 use crate::inner_nets::{InnerNets, Inners};
 use crate::mirror::{
     Apply, DirtyPlaces, SlottedTokens, StaleLabel, light_up, place_tokens, refresh_label,
@@ -60,9 +61,11 @@ pub struct Pane {
     /// Which entity stands for which part of the view's net.
     index: ViewIndex,
     /// The pane's own layout of that net: the defaults, with the groups
-    /// the net declares drawn in their frames (DESIGN §3.13), and no
-    /// filter.
+    /// the net declares, those of [`closed`](Pane::closed_groups) each a
+    /// box and the rest in their frames (DESIGN §3.13), and no filter.
     layout: Layout,
+    /// The groups the pane draws closed, its own.
+    closed: ClosedGroups,
     /// The places whose tokens must be laid out again.
     dirty: DirtyPlaces,
     /// The view and the epoch the drawing was built from.
@@ -78,6 +81,7 @@ impl Pane {
             view,
             index: ViewIndex::default(),
             layout: Layout::default(),
+            closed: ClosedGroups::default(),
             dirty: DirtyPlaces::default(),
             built: None,
             slot,
@@ -102,6 +106,19 @@ impl Pane {
     /// Its layout of the view's net.
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// The groups it draws closed (DESIGN §3.13): its own, apart from the
+    /// canvas's and every other pane's. Every group of a view it starts
+    /// showing is closed, unless [`GroupsAtStart`] says otherwise.
+    pub fn closed_groups(&self) -> &ClosedGroups {
+        &self.closed
+    }
+
+    /// The same, to close or open its groups: the pane is laid out again in
+    /// place in the next frame.
+    pub fn closed_groups_mut(&mut self) -> &mut ClosedGroups {
+        &mut self.closed
     }
 
     /// Where its drawing sits in the world: its root's translation, which
@@ -250,14 +267,17 @@ pub(crate) fn fired_text(inner: u64, outer: u64) -> String {
     format!("fired: {inner} inner | {outer} outer")
 }
 
-/// Rebuilds a pane's drawing when the view it draws, or that view's epoch,
-/// is not the one it was built from: every child of its root despawned,
-/// the view's net laid out with the pane's own layout, and an entity
-/// spawned per place, transition, edge and token, as the canvas's
-/// `build_view` does. A pane whose view is not live draws nothing.
+/// Rebuilds a pane's drawing when the view it draws, that view's epoch, or
+/// the groups the pane closes, are not the ones it was built from: every
+/// child of its root despawned, the view's net laid out with the pane's own
+/// layout and closed groups, and an entity spawned per place, transition,
+/// edge, group and token drawn, as the canvas's `build_view` does. A view
+/// the pane had not shown before starts with its groups as
+/// [`GroupsAtStart`] says. A pane whose view is not live draws nothing.
 pub(crate) fn build_panes(
     mut commands: Commands,
     inner: InnerNets,
+    start: Res<GroupsAtStart>,
     mut panes: Query<(Entity, &mut Pane, Option<&Children>)>,
 ) {
     let Some(remote) = inner.get() else {
@@ -267,7 +287,9 @@ pub(crate) fn build_panes(
         let wanted = pane
             .view
             .and_then(|id| remote.net_view(id).map(|net| (id, net.epoch())));
-        if wanted == pane.built {
+        // A pane with nothing to draw has no groups to close.
+        if wanted == pane.built && (wanted.is_none() || pane.index.closed == *pane.closed.closed())
+        {
             continue;
         }
         for child in children.into_iter().flatten() {
@@ -279,11 +301,14 @@ pub(crate) fn build_panes(
         if let Some((id, epoch)) = wanted
             && let Some(net) = remote.net_view(id)
         {
+            pane.closed
+                .follow(shown_net(epoch, Some(id)), net.groups(), *start);
             pane.index = spawn_view(
                 &mut commands,
                 &net,
                 &mut pane.layout,
                 &ViewFilter::All,
+                pane.closed.closed(),
                 Some(root),
             );
             pane.index.epoch = Some(epoch);

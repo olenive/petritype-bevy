@@ -98,15 +98,23 @@ pub fn read<T: Send + 'static>(app: &mut App, ask: fn(NetView) -> T) -> T {
 }
 
 /// Every token the mirror knows, over every place but the ports of subnet
-/// places, whose tokens are their subnets' and are not drawn out here.
+/// places, whose tokens are their subnets' and are not drawn out here, and
+/// the places the canvas hides in a closed group's box, which counts their
+/// tokens instead of drawing them (DESIGN §3.13). With every group open,
+/// that is every place but the ports.
 pub fn marking(app: &mut App) -> HashSet<TokenId> {
-    read(app, |view| {
-        view.places()
-            .iter()
-            .filter(|place| !place.is_window())
-            .flat_map(|place| view.tokens(place.id))
-            .collect()
-    })
+    use petritype_bevy::{LayoutNode, LayoutRes};
+    app.world_mut()
+        .run_system_once(|net: NetReader, layout: Res<LayoutRes>| {
+            let view = net.view();
+            view.places()
+                .iter()
+                .filter(|place| !place.is_window())
+                .filter(|place| layout.hidden_in(LayoutNode::Place(place.id)).is_none())
+                .flat_map(|place| view.tokens(place.id))
+                .collect::<HashSet<TokenId>>()
+        })
+        .expect("the reader runs")
 }
 
 pub fn tokens_of(app: &mut App, place: PlaceId) -> Vec<TokenId> {

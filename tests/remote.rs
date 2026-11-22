@@ -12,7 +12,9 @@
 mod common;
 
 use common::*;
-use petritype_bevy::{FiringStats, GroupView, LayoutNode, LayoutRes, NetRes, TokenColour};
+use petritype_bevy::{
+    ClosedGroups, FiringStats, GroupView, GroupsAtStart, LayoutNode, LayoutRes, NetRes, TokenColour,
+};
 
 // ----- the handshake -------------------------------------------------------------
 
@@ -668,6 +670,8 @@ fn python_state_in_groups(generation: u64) -> Value {
 #[test]
 fn a_remote_nets_groups_are_read_from_its_topology_and_framed() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
+    // The open drawing: each group in its frame.
+    app.insert_resource(GroupsAtStart::Open);
     // The first frames build a view from the empty state: no groups yet.
     update(&mut app);
     assert!(app.world().resource::<ViewIndex>().groups.is_empty());
@@ -717,6 +721,89 @@ fn a_remote_net_with_no_groups_is_drawn_with_no_frame() {
     assert!(read(&mut app, |view| view.groups()).is_empty());
     assert!(app.world().resource::<ViewIndex>().groups.is_empty());
     assert_eq!(app.world().resource::<LayoutRes>().group_names().count(), 0);
+    assert!(app.world().resource::<ClosedGroups>().groups().is_empty());
+}
+
+/// The canvas's groups, each by its name and whether it is closed.
+fn drawn_groups(app: &App) -> Vec<(String, bool)> {
+    app.world()
+        .resource::<ViewIndex>()
+        .groups
+        .iter()
+        .map(|&entity| {
+            let view = app.world().get::<GroupView>(entity).unwrap();
+            (view.name.clone(), view.closed)
+        })
+        .collect()
+}
+
+#[test]
+fn a_remote_nets_groups_start_closed_a_refetch_keeps_what_was_opened_and_a_reload_closes_them() {
+    let (mut app, handle) = scripted(Some("parcel-distribution"));
+    // The first frames build a view from the empty state, with no groups:
+    // the groups the state brings are new, and start closed.
+    update(&mut app);
+    connect(
+        &mut app,
+        &handle,
+        python_describe(),
+        python_load(1),
+        python_state_in_groups(1),
+    );
+    let closed = app.world().resource::<ClosedGroups>();
+    assert_eq!(closed.groups(), ["Dock", "Yard"]);
+    assert_eq!(closed.closed().len(), 2);
+    assert_eq!(
+        drawn_groups(&app),
+        [("Dock".to_string(), true), ("Yard".to_string(), true)]
+    );
+    let mut places: Vec<PlaceId> = app
+        .world()
+        .resource::<ViewIndex>()
+        .places
+        .keys()
+        .copied()
+        .collect();
+    places.sort();
+    assert_eq!(places, [RECEIVING, STAGING], "the places in no group");
+
+    // `Yard` opened, then a gap: the whole state again, of the same net,
+    // which keeps it open.
+    app.world_mut().resource_mut::<ClosedGroups>().open("Yard");
+    update(&mut app);
+    notify(&handle, "fired", sort_fired(2, 1, 9));
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_state");
+    respond(&handle, &id, python_state_in_groups(1));
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live);
+    assert_eq!(
+        epoch(&app),
+        Some(Epoch::Remote {
+            generation: 1,
+            sync: 2
+        })
+    );
+    assert_eq!(
+        drawn_groups(&app),
+        [("Dock".to_string(), true), ("Yard".to_string(), false)]
+    );
+
+    // A reload is a new net: every group closed again.
+    notify(
+        &handle,
+        "reloaded",
+        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+    );
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_state");
+    respond(&handle, &id, python_state_in_groups(2));
+    update(&mut app);
+    assert_eq!(remote(&app).generation(), 2);
+    assert_eq!(
+        drawn_groups(&app),
+        [("Dock".to_string(), true), ("Yard".to_string(), true)]
+    );
 }
 
 // ----- token colours ---------------------------------------------------------------

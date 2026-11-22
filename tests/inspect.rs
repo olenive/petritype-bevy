@@ -20,7 +20,7 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
 use petritype_bevy::{
-    BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, FitMargin,
+    BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, FitMargin, GroupsAtStart,
     INSPECTOR_WIDTH, Inspector, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet,
     RunMode, Selection, ToBevy, TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room, fit_view,
     screen_to_world, zoom_about,
@@ -105,7 +105,7 @@ fn with_camera(net: Net) -> App {
 }
 
 fn selection(app: &App) -> Selection {
-    *app.world().resource::<Selection>()
+    app.world().resource::<Selection>().clone()
 }
 
 fn click(app: &mut App, world: Vec2) {
@@ -551,7 +551,9 @@ fn the_camera_frames_every_group_and_the_nodes_in_none() {
     b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
         .group(group_a);
     let lone = lone.id();
+    // The open drawing: the frame and the place in no group.
     let mut app = with_camera(b.build().unwrap());
+    app.insert_resource(GroupsAtStart::Open);
     app.update();
     app.update();
     let layout = app.world().resource::<LayoutRes>();
@@ -566,6 +568,32 @@ fn the_camera_frames_every_group_and_the_nodes_in_none() {
     let half = WINDOW / 2.0 * scale;
     let shown = Rect::from_center_half_size(centre, half);
     assert!(shown.contains(frame.min) && shown.contains(frame.max));
+    assert!(shown.contains(lone_at));
+}
+
+#[test]
+fn the_camera_frames_a_closed_groups_box_and_the_nodes_in_none() {
+    // `Lone` in no group beside the group `A`, closed at the start.
+    let mut b = NetBuilder::new();
+    let group_a = b.group("A");
+    let a = b.place::<u32>("In A");
+    let out = b.place::<u32>("Out A");
+    let lone = b.place::<u32>("Lone");
+    b.in_group(group_a, a);
+    b.in_group(group_a, out);
+    b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
+        .group(group_a);
+    let lone = lone.id();
+    let mut app = with_camera(b.build().unwrap());
+    app.update();
+    app.update();
+    let layout = app.world().resource::<LayoutRes>();
+    let drawn = layout.group_box("A").expect("the box").bounds().to_bevy();
+    let lone_at = layout.position_of_place(lone).unwrap().to_bevy();
+    let (centre, scale) = camera(&mut app);
+    let half = WINDOW / 2.0 * scale;
+    let shown = Rect::from_center_half_size(centre, half);
+    assert!(shown.contains(drawn.min) && shown.contains(drawn.max));
     assert!(shown.contains(lone_at));
 }
 

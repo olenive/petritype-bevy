@@ -699,7 +699,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
         token: token(1),
     };
 
-    select(&mut app, one);
+    select(&mut app, one.clone());
     update(&mut app);
     let (id, params) = one_request(&handle, "get_token");
     assert_eq!(params, json!({"id": "1"}));
@@ -722,7 +722,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
 
     select(&mut app, Selection::None);
     update(&mut app);
-    select(&mut app, one);
+    select(&mut app, one.clone());
     update(&mut app);
     assert!(take_requests(&handle).is_empty(), "known already");
 

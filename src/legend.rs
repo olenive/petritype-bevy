@@ -164,7 +164,7 @@ pub(crate) struct LegendRows {
 impl LegendRows {
     /// The node the row under the pointer acts on, which the canvas lights.
     pub(crate) fn lit(&self) -> Option<Selection> {
-        self.lit
+        self.lit.clone()
     }
 }
 
@@ -978,10 +978,10 @@ fn hover_rows(
         .filter(|_| net.shows_outer())
         .and_then(|row| rows.controls.get(row)?.node)
         .and_then(node_selection);
-    if let Some(node) = wanted {
-        hovered.set_if_neq(Hovered(node));
-    } else if let Some(lit) = rows.lit
-        && hovered.0 == lit
+    if let Some(node) = &wanted {
+        hovered.set_if_neq(Hovered(node.clone()));
+    } else if let Some(lit) = &rows.lit
+        && hovered.0 == *lit
     {
         hovered.set_if_neq(Hovered(Selection::None));
     }
@@ -1239,7 +1239,8 @@ fn box_text(rows: &LegendRows, draft: &LegendDraft, row: usize) -> (String, bool
 }
 
 /// A ring around the node the row under the pointer acts on, in the
-/// theme's active colour, so that the canvas lights it. Drawn by
+/// theme's active colour, so that the canvas lights it; around the box of
+/// the closed group hiding it, when one does (DESIGN §3.13). Drawn by
 /// [`RenderPlugin`](crate::RenderPlugin), which has gizmos.
 pub(crate) fn draw_lit_node(
     mut gizmos: Gizmos,
@@ -1253,6 +1254,24 @@ pub(crate) fn draw_lit_node(
         return;
     };
     let colour = theme.palette().button_active;
+    let node = match lit {
+        Selection::Place(place) => Some(crate::LayoutNode::Place(place)),
+        Selection::Transition(transition) => Some(crate::LayoutNode::Transition(transition)),
+        _ => None,
+    };
+    if let Some(group) = node.and_then(|node| layout.hidden_in(node)) {
+        for k in 0..2 {
+            crate::render::group_outline(
+                &mut gizmos,
+                &layout,
+                group,
+                Vec2::ZERO,
+                5.0 + k as f32,
+                colour,
+            );
+        }
+        return;
+    }
     let entity = match lit {
         Selection::Place(place) => index.places.get(&place),
         Selection::Transition(transition) => index.transitions.get(&transition),

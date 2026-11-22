@@ -540,6 +540,14 @@ impl<'a> NetView<'a> {
         }
     }
 
+    /// How many tokens the group called `group` holds (DESIGN §3.13): every
+    /// token in its places, a subnet place's being those its ports hold, as
+    /// its closed box counts them. Zero for a name that is no group of the
+    /// net.
+    pub fn group_count(&self, group: &str) -> usize {
+        crate::groups::group_count(self, group)
+    }
+
     /// The tokens in `place`, oldest first. For a remote net, the ones the
     /// mirror knows: a place holding more than the state listed knows only
     /// its oldest, and [`count`](NetView::count) says how many there are.

@@ -44,12 +44,25 @@
 //!   its definition, that only drawings read) on its own, in a frame with a
 //!   dashed outline and the group's name as its title ([`GroupView`]), and
 //!   the nodes in no group together with no frame, in every view of every
-//!   net. With [`Ghosting`] it draws hub places as small ghosts beside each
-//!   transition that uses them ([`GhostView`]). The [`ViewFilter`] resource
+//!   net. A group may be closed instead: one box with a dashed outline, its
+//!   name and the count of the tokens in its places
+//!   ([`NetView::group_count`]), ranked among the nodes in no group, whose
+//!   arrows ([`MergedArrow`]) stand for its members' edges, the members
+//!   having no entity of their own. A token going in travels its arrow and
+//!   vanishes at the box, one coming out starts there, and the box flashes
+//!   when one of its transitions fires ([`GroupFlash`]). Each view, the
+//!   canvas, the side panel and every inner window, keeps its own
+//!   [`ClosedGroups`], with every group closed at the start unless
+//!   [`GroupsAtStart::Open`] asks for all open; a click on a closed box or
+//!   an open frame's title selects the group ([`Selection::Group`]), and a
+//!   change lays that view out again in place. With [`Ghosting`] it draws
+//!   hub places as small ghosts beside each transition that uses them, or
+//!   beside a closed box ([`GhostView`]). The [`ViewFilter`] resource
 //!   narrows the view to one group, laid out on its own, or to a set of
-//!   them, each in its frame. The layout is the `petritype-layout` crate,
-//!   re-exported here, and gives positions as its own [`Point`] and frames
-//!   as [`Bounds`]; [`ToBevy`] turns them into Bevy's `Vec2` and `Rect`.
+//!   them, each in its frame and open. The layout is the `petritype-layout`
+//!   crate, re-exported here, and gives positions as its own [`Point`] and
+//!   frames as [`Bounds`]; [`ToBevy`] turns them into Bevy's `Vec2` and
+//!   `Rect`.
 //! - Every system reads the net through a [`NetReader`], which hands out a
 //!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
 //!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
@@ -214,8 +227,9 @@
 //!   it back on. [`FitMargin`] reserves screen room, on top of the control
 //!   bar and the inspector, for an app's own overlay. Neither the wheel nor a drag starts over the UI.
 //! - The inspector is a read-only panel on the right, [`INSPECTOR_WIDTH`]
-//!   wide: the net's overview, or the place, transition or token in the
-//!   [`Selection`]. [`Inspector`] says whether it is open; [`FiringStats`]
+//!   wide: the net's overview, or the place, transition, token or group in
+//!   the [`Selection`], a group with its places, transitions and the tokens
+//!   inside. [`Inspector`] says whether it is open; [`FiringStats`]
 //!   counts each transition's firings and keeps its last failure. All three
 //!   are headless state kept by [`MirrorPlugin`], so they are tested
 //!   without a window. With the `serde` feature, a token of a serializable
@@ -253,6 +267,11 @@
 //! `P` unfolds or folds the side panel, read-only or not, for a remote net
 //! and for a net in process alike. Over the side panel or in an inner
 //! window, the wheel and a drag zoom and pan that pane, and `F` fits it.
+//! `O` (or a double-click on it) opens the selected group if it is closed
+//! and closes it if it is open, `[` closes every group of the view and `]`
+//! opens every one: of the view the keys are for, as `F` fits it, the
+//! canvas, the side panel under the pointer or the inner window that has
+//! the focus, which has no selected group for `O`.
 //!
 //! # Read-only
 //!
@@ -261,7 +280,7 @@
 //! are not spawned and `Space`, `Right` and `R` do nothing; Speed, Theme,
 //! Fit, Inspector, Filter, the thumbnail panel, its history and the
 //! settings window, their keys (`-`, `+`, `T`, `F`, `I`, `K`, `M`, `G`,
-//! `H`, `E`, `,`, `.`) and
+//! `H`, `E`, `,`, `.`), the groups' (`O`, `[`, `]`) and
 //! `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
 //! `start`, `stop` or `reset`. The legend stays, and folds with `L`, but
@@ -285,6 +304,7 @@ mod controls;
 mod convert;
 mod filter;
 mod filter_bar;
+mod groups;
 mod history_view;
 mod inner_nets;
 mod inner_views;
@@ -318,6 +338,7 @@ pub use controls::BAR_HEIGHT;
 pub use convert::ToBevy;
 pub use filter::{FilterBar, HiddenTokens, TokenFilter};
 pub use filter_bar::FILTER_BAR_WIDTH;
+pub use groups::{ClosedGroups, GroupsAtStart};
 pub use history_view::{HistoryDisc, InFlightDisc, Motion, STEP_MOTION};
 pub use inner_views::{
     Hovered, InnerWindow, InnerWindows, OpenInnerWindow, OpenSubnetWindow, PaneClick, SidePanel,
@@ -331,8 +352,9 @@ pub use pane_render::{
     PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
 };
 pub use petritype_layout::{
-    Bounds, Direction, GhostSide, Ghosting, Layout, LayoutNode, LayoutPlace, LayoutTransition,
-    PlaceKind, Placement, Point, PortCircle, SubnetBox, TOKEN_CAPACITY,
+    ArrowEnd, Bounds, Direction, GhostSide, Ghosting, GroupBox, Layout, LayoutNode, LayoutPlace,
+    LayoutTransition, MergedArrow, PlaceKind, Placement, Point, PortCircle, SubnetBox,
+    TOKEN_CAPACITY,
 };
 pub use reader::{
     ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
@@ -359,10 +381,10 @@ pub use thumbnail::{
 };
 pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
-    Departing, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash, GhostView,
-    GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour,
-    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewFilter,
-    ViewIndex,
+    Departing, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash, GhostBeside,
+    GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing,
+    SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and

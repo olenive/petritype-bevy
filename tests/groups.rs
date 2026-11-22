@@ -1,25 +1,33 @@
 //! Groups, headless (DESIGN §3.13): a group is a named set of places and
 //! transitions of one net, set in its definition, that only drawings read.
-//! Every view draws each group of the net it shows in a frame titled with
-//! the group's name, with no setting to turn them on: the canvas, the side
-//! panel and an inner window, for a net in process and for a remote one.
-//! The nodes in no group have no frame.
+//! Every view draws each group of the net it shows, with no setting to turn
+//! them on: the canvas, the side panel and an inner window, for a net in
+//! process and for a remote one. Open, a group is a frame titled with its
+//! name; closed, one box with its name and the count of the tokens in its
+//! places, whose arrows stand for its members' edges. Every group is closed
+//! at the start unless [`GroupsAtStart::Open`] asks for all open, and each
+//! view closes and opens its own. The nodes in no group have no frame.
 //!
-//! The net is the protocol's conformance net `groups` (§11), built by the
-//! Rust runner's example nets, included by path: `Inbox`, in no group;
-//! `Sorted` and `Sort` in the group `Sorting`; the subnet place `Box` and
-//! `Pack` in `Packing`, `Pack` putting the letter into the box's port
+//! The net of most tests is the protocol's conformance net `groups` (§11),
+//! built by the Rust runner's example nets, included by path: `Inbox`, in no
+//! group; `Sorted` and `Sort` in the group `Sorting`; the subnet place `Box`
+//! and `Pack` in `Packing`, `Pack` putting the letter into the box's port
 //! `Tray`. Inside the box, its own group `Sealing` holds `Tray` and `Seal`,
 //! and `Sealed` is in none. The same net is drawn in process and from the
-//! Rust runner's state machine in process, and gives the same frames;
-//! `tests/remote_process.rs` draws it from both real runners.
+//! Rust runner's state machine in process, and gives the same frames and
+//! boxes; `tests/remote_process.rs` draws it from both real runners. The
+//! tokens going into and out of a box travel a small trip of this file's
+//! own, [`trip`].
 
 mod common;
 
 use common::*;
+use petritype::{EdgeKind, SnapshotEdge};
 use petritype_bevy::{
-    CanvasClick, EdgeView, GroupView, InnerWindows, LayoutNode, LayoutRes, NetRes,
-    OpenSubnetWindow, Pane, SidePanel, ToBevy, ViewFilter,
+    CanvasClick, ClosedGroups, DOUBLE_CLICK, EdgeView, EdgeViewKind, Entering, Executor,
+    FLASH_DURATION, GhostBeside, GhostSide, GhostView, Ghosting, GroupFlash, GroupView,
+    GroupsAtStart, InnerWindows, Inspector, Layout, LayoutNode, LayoutRes, NetRes,
+    OpenSubnetWindow, Pane, RunMode, SidePanel, Stepper, ToBevy, Tween, ViewFilter,
 };
 
 /// The Rust runner's example nets, the conformance net `groups` among them
@@ -45,6 +53,14 @@ const INNER_TRAY: PlaceId = PlaceId::new(0);
 const SEALED: PlaceId = PlaceId::new(1);
 const SEAL: TransitionId = TransitionId::new(0);
 
+/// The trip's places and transitions ([`trip`]).
+const HOME: PlaceId = PlaceId::new(0);
+const ON_ROAD: PlaceId = PlaceId::new(1);
+const OUT: PlaceId = PlaceId::new(2);
+const MAP: PlaceId = PlaceId::new(3);
+const LEAVE: TransitionId = TransitionId::new(0);
+const ARRIVE: TransitionId = TransitionId::new(1);
+
 /// One frame as a view draws it: the group's name, and its frame in the
 /// view's own coordinates.
 type Frame = (String, Rect);
@@ -54,30 +70,86 @@ fn groups_net() -> Net {
     nets::groups::groups(&Params::new()).expect("the net builds")
 }
 
-/// An app on the net in process, bodies inline and moves instant.
-fn in_process() -> App {
+/// A trip: `Home -Leave-> On Road -Arrive-> Out`, with `Leave`, `On Road`
+/// and `Arrive` in the group `Road`, and `Map`, in no group, read by both
+/// transitions through a snapshot. Two travellers at home.
+fn trip() -> Net {
+    let mut b = NetBuilder::new();
+    let road = b.group("Road");
+    let home = b.place::<u32>("Home");
+    let on_road = b.place::<u32>("On Road");
+    let out = b.place::<u32>("Out");
+    let map = b.place::<u32>("Map");
+    b.in_group(road, on_road);
+    b.seed(home, [1, 2]);
+    b.seed(map, [0]);
+    b.transition(
+        "Leave",
+        (TakeEdge(home), SnapshotEdge(map)),
+        (on_road,),
+        |n: u32, _: u32| (n,),
+    )
+    .group(road);
+    b.transition(
+        "Arrive",
+        (TakeEdge(on_road), SnapshotEdge(map)),
+        (out,),
+        |n: u32, _: u32| (n,),
+    )
+    .group(road);
+    b.build().expect("the trip builds")
+}
+
+/// An app on `net` in process, its groups as `start` says, laid out with
+/// `layout`, bodies inline and every move taking `tween`.
+fn app_on(net: Net, start: GroupsAtStart, layout: Layout, tween: Duration) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .add_plugins(MirrorPlugin)
-        .insert_resource(NetRes(groups_net()))
-        .insert_resource(petritype_bevy::Executor::Inline)
+        .insert_resource(NetRes(net))
+        .insert_resource(start)
+        .insert_resource(LayoutRes(layout))
+        .insert_resource(Executor::Inline)
         .insert_resource(Pace {
-            step_tween: Duration::ZERO,
-            activate_tween: Duration::ZERO,
+            step_tween: tween,
+            activate_tween: tween,
         });
     app.update();
     app
 }
 
+/// The net in process with every group open, moves instant: the open
+/// drawing.
+fn in_process() -> App {
+    app_on(
+        groups_net(),
+        GroupsAtStart::Open,
+        Layout::default(),
+        Duration::ZERO,
+    )
+}
+
+/// The net in process as the viewer starts it, every group closed, moves
+/// instant.
+fn closed() -> App {
+    app_on(
+        groups_net(),
+        GroupsAtStart::Closed,
+        Layout::default(),
+        Duration::ZERO,
+    )
+}
+
 /// An app live on the net under the Rust runner's state machine, in
-/// process.
-fn under_the_rust_runner() -> App {
+/// process, its groups as `start` says.
+fn under_the_rust_runner(start: GroupsAtStart) -> App {
     let mut app = headless(RemoteNet::connect(
         OwnerTransport::carrying(nets::groups_registry()),
         Some("groups"),
         json!({}),
     ));
+    app.insert_resource(start);
     for _ in 0..4 {
         update(&mut app);
     }
@@ -128,6 +200,47 @@ fn pane_frames(app: &App, root: Entity) -> Vec<Frame> {
         .collect()
 }
 
+/// The groups `entities` draw, each by its name and whether it is closed.
+fn drawn(app: &App, entities: &[Entity]) -> Vec<(String, bool)> {
+    entities
+        .iter()
+        .map(|&entity| {
+            let view = app.world().get::<GroupView>(entity).expect("a group");
+            (view.name.clone(), view.closed)
+        })
+        .collect()
+}
+
+/// The canvas's groups, each by its name and whether it is closed.
+fn canvas_groups(app: &App) -> Vec<(String, bool)> {
+    drawn(app, &app.world().resource::<ViewIndex>().groups)
+}
+
+/// The groups of the pane whose root is `root`.
+fn pane_groups(app: &App, root: Entity) -> Vec<(String, bool)> {
+    let pane = app.world().get::<Pane>(root).expect("a pane");
+    drawn(app, &pane.index().groups)
+}
+
+/// The canvas's entity for the group called `name`.
+fn group_entity(app: &App, name: &str) -> Entity {
+    app.world()
+        .resource::<ViewIndex>()
+        .groups
+        .iter()
+        .copied()
+        .find(|&entity| app.world().get::<GroupView>(entity).unwrap().name == name)
+        .unwrap_or_else(|| panic!("no group {name}"))
+}
+
+/// `(name, closed)` pairs, for comparing with [`drawn`].
+fn groups(pairs: &[(&str, bool)]) -> Vec<(String, bool)> {
+    pairs
+        .iter()
+        .map(|(name, closed)| (name.to_string(), *closed))
+        .collect()
+}
+
 /// The names of `frames`.
 fn names(frames: &[Frame]) -> Vec<&str> {
     frames.iter().map(|(name, _)| name.as_str()).collect()
@@ -136,6 +249,36 @@ fn names(frames: &[Frame]) -> Vec<&str> {
 /// Whether `inner` lies within `outer`.
 fn within(outer: Rect, inner: Rect) -> bool {
     outer.contains(inner.min) && outer.contains(inner.max)
+}
+
+/// Whether `point` is where an arrow meets the box `bounds`: on its
+/// outline, a hair outside it.
+fn on_the_edge(bounds: Rect, point: Vec2) -> bool {
+    bounds.inflate(3.0).contains(point) && !bounds.contains(point)
+}
+
+/// The box of the canvas's closed group called `name`, in world
+/// coordinates.
+fn box_of(app: &App, name: &str) -> Rect {
+    app.world()
+        .resource::<LayoutRes>()
+        .group_box(name)
+        .unwrap_or_else(|| panic!("{name} is closed"))
+        .bounds()
+        .to_bevy()
+}
+
+/// How many tokens a box of the group called `name` counts.
+fn count(app: &mut App, name: &'static str) -> usize {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| net.view().group_count(name))
+        .expect("the reader runs")
+}
+
+/// How many entities have a `C`.
+fn how_many<C: Component>(app: &mut App) -> usize {
+    let mut query = app.world_mut().query_filtered::<(), With<C>>();
+    query.iter(app.world()).count()
 }
 
 /// The side panel unfolded on the box, as a click on it and `P` open it:
@@ -152,10 +295,40 @@ fn panel_on_the_box(app: &mut App) -> Entity {
         .expect("the panel's pane")
 }
 
-/// Asserts what a view of the net itself draws: a frame for each group in
-/// declared order, its members inside it, the box in its group's frame
-/// with its port, `Inbox` outside every frame, and the edges from `Inbox`
-/// and out of `Sorted` crossing a frame.
+/// An inner window opened on the box: its pane's root.
+fn window_on_the_box(app: &mut App) -> Entity {
+    app.world_mut()
+        .write_message(OpenSubnetWindow { place: BOX });
+    for _ in 0..3 {
+        app.update();
+    }
+    app.world()
+        .resource::<InnerWindows>()
+        .iter()
+        .next()
+        .expect("a window")
+        .pane
+}
+
+/// A click on the canvas at `world`, and the frame that takes it.
+fn click(app: &mut App, world: Vec2) {
+    app.world_mut().write_message(CanvasClick { world });
+    app.update();
+}
+
+/// Enough frames for a click to be a click of its own, not the second of a
+/// double-click.
+fn rest(app: &mut App) {
+    let frames = DOUBLE_CLICK.as_millis() / FRAME.as_millis() + 2;
+    for _ in 0..frames {
+        app.update();
+    }
+}
+
+/// Asserts what a view of the net itself draws with every group open: a
+/// frame for each group in declared order, its members inside it, the box
+/// in its group's frame with its port, `Inbox` outside every frame, and the
+/// edges from `Inbox` and out of `Sorted` crossing a frame.
 #[track_caller]
 fn assert_the_net_is_framed(app: &App) {
     let frames = canvas_frames(app);
@@ -214,10 +387,46 @@ fn assert_the_net_is_framed(app: &App) {
     );
 }
 
-/// Asserts what a view of the box's own net draws: its one group,
-/// `Sealing`, framed round the port and `Seal`, and `Sealed` outside it.
+/// Asserts what a view of the net itself draws with every group closed: a
+/// box for each group in declared order, at its entity, where the layout
+/// put it; no entity for any member, the box and its port among them; and
+/// `Inbox`, in no group, drawn with its letter.
 #[track_caller]
-fn assert_the_box_is_framed(frames: &[Frame], layout: &petritype_bevy::Layout) {
+fn assert_the_net_is_boxed(app: &App) {
+    assert_eq!(
+        canvas_groups(app),
+        groups(&[("Sorting", true), ("Packing", true)])
+    );
+    let layout = app.world().resource::<LayoutRes>();
+    let index = app.world().resource::<ViewIndex>();
+    for &entity in &index.groups {
+        let view = app.world().get::<GroupView>(entity).unwrap();
+        let drawn = layout.group_box(&view.name).expect("a box");
+        assert!(layout.group_bounds(&view.name).is_none(), "no frame");
+        let at = app.world().get::<Transform>(entity).unwrap().translation;
+        assert_eq!(at.truncate(), drawn.centre.to_bevy(), "{}", view.name);
+    }
+    for (node, group) in [
+        (LayoutNode::Place(SORTED), "Sorting"),
+        (LayoutNode::Transition(SORT), "Sorting"),
+        (LayoutNode::Place(BOX), "Packing"),
+        (LayoutNode::Place(TRAY), "Packing"),
+        (LayoutNode::Transition(PACK), "Packing"),
+    ] {
+        assert_eq!(layout.hidden_in(node), Some(group), "{node:?}");
+        assert_eq!(layout.position_of(node), None, "{node:?}");
+    }
+    assert!(layout.subnet_box(BOX).is_none(), "the box is hidden too");
+    assert_eq!(index.places.keys().collect::<Vec<_>>(), [&INBOX]);
+    assert!(index.transitions.is_empty());
+    assert_eq!(index.tokens.len(), 1, "the letter in Inbox");
+}
+
+/// Asserts what a view of the box's own net draws with its group open: its
+/// one group, `Sealing`, framed round the port and `Seal`, and `Sealed`
+/// outside it.
+#[track_caller]
+fn assert_the_box_is_framed(frames: &[Frame], layout: &Layout) {
     assert_eq!(names(frames), ["Sealing"]);
     assert_eq!(
         layout.group_of(LayoutNode::Place(INNER_TRAY)),
@@ -235,7 +444,7 @@ fn assert_the_box_is_framed(frames: &[Frame], layout: &petritype_bevy::Layout) {
     assert!(!frame.contains(at(LayoutNode::Place(SEALED))));
 }
 
-// ----- in process ------------------------------------------------------------------
+// ----- in process, open ------------------------------------------------------------
 
 #[test]
 fn the_canvas_frames_each_group_of_a_net_in_process_and_its_box_inside_its_frame() {
@@ -248,20 +457,6 @@ fn the_canvas_frames_each_group_of_a_net_in_process_and_its_box_inside_its_frame
             .collect()
     });
     assert_eq!(groups, [Some("Sorting".into()), Some("Packing".into())]);
-    assert_the_net_is_framed(&app);
-}
-
-#[test]
-fn every_group_is_drawn_open_whatever_the_layout_resource_asks() {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
-        .add_plugins(MirrorPlugin)
-        .insert_resource(NetRes(groups_net()))
-        .insert_resource(LayoutRes(
-            petritype_bevy::Layout::default().with_closed(["Sorting", "Packing"]),
-        ));
-    app.update();
     assert_the_net_is_framed(&app);
 }
 
@@ -279,20 +474,9 @@ fn the_side_panel_frames_the_boxs_own_group() {
 #[test]
 fn an_inner_window_frames_the_boxs_own_group() {
     let mut app = in_process();
-    app.world_mut()
-        .write_message(OpenSubnetWindow { place: BOX });
-    for _ in 0..3 {
-        app.update();
-    }
-    let window = app
-        .world()
-        .resource::<InnerWindows>()
-        .iter()
-        .next()
-        .cloned()
-        .expect("a window");
-    let frames = pane_frames(&app, window.pane);
-    let pane = app.world().get::<Pane>(window.pane).expect("its pane");
+    let window = window_on_the_box(&mut app);
+    let frames = pane_frames(&app, window);
+    let pane = app.world().get::<Pane>(window).expect("its pane");
     assert_the_box_is_framed(&frames, pane.layout());
 }
 
@@ -347,12 +531,620 @@ fn the_filter_shows_one_group_and_the_places_its_transitions_touch() {
     );
 }
 
+// ----- closed at the start, and all open by configuration --------------------------
+
+#[test]
+fn every_group_starts_closed_a_box_each_beside_the_nodes_in_no_group() {
+    let app = closed();
+    let closed = app.world().resource::<ClosedGroups>();
+    assert_eq!(closed.groups(), ["Sorting", "Packing"]);
+    assert!(closed.is_closed("Sorting") && closed.is_closed("Packing"));
+    assert_the_net_is_boxed(&app);
+}
+
+#[test]
+fn every_group_starts_closed_whatever_the_layout_resource_closes() {
+    let app = app_on(
+        groups_net(),
+        GroupsAtStart::default(),
+        Layout::default().with_closed(["Sorting"]),
+        Duration::ZERO,
+    );
+    assert_the_net_is_boxed(&app);
+}
+
+#[test]
+fn all_open_by_configuration_whatever_the_layout_resource_closes() {
+    let app = app_on(
+        groups_net(),
+        GroupsAtStart::Open,
+        Layout::default().with_closed(["Sorting", "Packing"]),
+        Duration::ZERO,
+    );
+    assert!(app.world().resource::<ClosedGroups>().closed().is_empty());
+    assert_the_net_is_framed(&app);
+}
+
+#[test]
+fn a_reset_net_starts_closed_again() {
+    let mut app = closed();
+    app.world_mut().resource_mut::<ClosedGroups>().open_all();
+    app.update();
+    assert_the_net_is_framed(&app);
+    // A new net, as a reset builds one: every group closed again.
+    app.world_mut().resource_mut::<NetRes>().0 = groups_net();
+    app.update();
+    assert_the_net_is_boxed(&app);
+}
+
+// ----- the closed drawing ----------------------------------------------------------
+
+#[test]
+fn a_closed_groups_arrows_end_at_its_box_one_per_direction_and_node() {
+    let app = closed();
+    let index = app.world().resource::<ViewIndex>();
+    let layout = app.world().resource::<LayoutRes>();
+    let (sorting, packing) = (group_entity(&app, "Sorting"), group_entity(&app, "Packing"));
+    let arrows: Vec<(Entity, Entity, EdgeViewKind, bool)> = index
+        .edges
+        .iter()
+        .map(|&entity| {
+            let edge = app.world().get::<EdgeView>(entity).unwrap();
+            (edge.from, edge.to, edge.kind, edge.cross_group)
+        })
+        .collect();
+    // `Inbox` into `Sorting`'s box, and one box into the other, each drawn
+    // as the take it stands for; `Sort -> Sorted` and `Pack -> Tray` are
+    // inside their boxes, and not drawn.
+    let take = EdgeViewKind::Input(EdgeKind::Take);
+    assert_eq!(
+        arrows,
+        [
+            (index.places[&INBOX], sorting, take, false),
+            (sorting, packing, take, false),
+        ]
+    );
+    let merged: Vec<Vec<(LayoutNode, LayoutNode)>> = layout
+        .merged_arrows()
+        .map(|arrow| arrow.edges.clone())
+        .collect();
+    assert_eq!(
+        merged,
+        [
+            vec![(LayoutNode::Place(INBOX), LayoutNode::Transition(SORT))],
+            vec![(LayoutNode::Place(SORTED), LayoutNode::Transition(PACK))],
+        ]
+    );
+    assert!(
+        layout
+            .merged_arrow_for(LayoutNode::Transition(PACK), LayoutNode::Place(TRAY))
+            .is_none()
+    );
+}
+
+#[test]
+fn the_merged_arrows_of_several_edges_and_a_ghost_beside_the_box() {
+    // `Map`, read by both of `Road`'s transitions, ghosted.
+    let ghosted = Layout::default().with_ghosting(Ghosting::named(["Map"]));
+    let mut app = app_on(trip(), GroupsAtStart::Closed, ghosted, Duration::ZERO);
+    let road = group_entity(&app, "Road");
+    let index = app.world().resource::<ViewIndex>();
+    // One ghost beside the box, for both edges, and none beside a hidden
+    // transition; `Map` keeps its home node.
+    assert!(index.ghosts.is_empty());
+    let key = (MAP, "Road".to_string(), GhostSide::Input);
+    assert_eq!(
+        index.group_ghosts.keys().collect::<Vec<_>>(),
+        [&key],
+        "one ghost beside the box"
+    );
+    let ghost = index.group_ghosts[&key];
+    let view = app.world().get::<GhostView>(ghost).expect("a ghost");
+    assert_eq!(view.beside, GhostBeside::Group("Road".into()));
+    let layout = app.world().resource::<LayoutRes>();
+    assert_eq!(
+        app.world()
+            .get::<Transform>(ghost)
+            .unwrap()
+            .translation
+            .truncate(),
+        layout
+            .group_ghost_position(MAP, "Road", GhostSide::Input)
+            .unwrap()
+            .to_bevy()
+    );
+    assert!(index.places.contains_key(&MAP));
+    // Three arrows: `Home` in, `Map`'s two snapshots as one from its
+    // ghost, drawn as the reads they are, and out to `Out`.
+    let arrows: Vec<(Entity, Entity, EdgeViewKind)> = index
+        .edges
+        .iter()
+        .map(|&entity| {
+            let edge = app.world().get::<EdgeView>(entity).unwrap();
+            (edge.from, edge.to, edge.kind)
+        })
+        .collect();
+    assert_eq!(
+        arrows,
+        [
+            (
+                index.places[&HOME],
+                road,
+                EdgeViewKind::Input(EdgeKind::Take)
+            ),
+            (ghost, road, EdgeViewKind::Input(EdgeKind::Snapshot)),
+            (road, index.places[&OUT], EdgeViewKind::Output { slot: 0 }),
+        ]
+    );
+    let map_arrow = layout
+        .merged_arrow_for(LayoutNode::Place(MAP), LayoutNode::Transition(LEAVE))
+        .expect("an arrow");
+    assert_eq!(map_arrow.edges.len(), 2, "both snapshots");
+
+    // Open, a ghost beside each transition and none beside a box.
+    app.world_mut().resource_mut::<ClosedGroups>().open("Road");
+    app.update();
+    let index = app.world().resource::<ViewIndex>();
+    assert!(index.group_ghosts.is_empty());
+    let mut ghosts: Vec<_> = index.ghosts.keys().copied().collect();
+    ghosts.sort_by_key(|key| key.1);
+    assert_eq!(
+        ghosts,
+        [
+            (MAP, LEAVE, GhostSide::Input),
+            (MAP, ARRIVE, GhostSide::Input)
+        ]
+    );
+    assert_eq!(index.edges.len(), 6, "every edge drawn as itself");
+}
+
+#[test]
+fn a_closed_box_counts_its_tokens_and_they_vanish_at_it_and_start_from_it() {
+    // Moves of a second, so that a token is seen on its way.
+    let mut app = app_on(
+        trip(),
+        GroupsAtStart::Closed,
+        Layout::default(),
+        Duration::from_secs(1),
+    );
+    let edge = box_of(&app, "Road");
+    assert_eq!(count(&mut app, "Road"), 0);
+
+    // `Leave` takes a traveller from `Home` along the arrow into the box,
+    // to its edge, where it vanishes.
+    let slot = app
+        .world()
+        .resource::<LayoutRes>()
+        .position_of_token(HOME, 0)
+        .unwrap()
+        .to_bevy();
+    let firing = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(LEAVE)
+        .expect("Leave can fire");
+    update(&mut app);
+    let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+    let (gone, tween) = departing.single(app.world()).expect("one on its way");
+    assert_eq!(gone.transition, LEAVE);
+    assert_eq!(tween.from, slot, "from its slot");
+    assert!(
+        on_the_edge(edge, tween.to),
+        "to the box's edge: {:?}",
+        tween.to
+    );
+    assert_eq!(count(&mut app, "Road"), 0, "in flight, in no place");
+    for _ in 0..70 {
+        update(&mut app);
+    }
+    assert_eq!(how_many::<Departing>(&mut app), 0, "vanished at the box");
+    let completed = firing.run();
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .distribute(completed)
+        .unwrap();
+    update(&mut app);
+    assert_eq!(app.world().resource::<NetRes>().0.count(ON_ROAD), 1);
+    assert_eq!(count(&mut app, "Road"), 1, "on the road, in the box");
+    assert_eq!(how_many::<Entering>(&mut app), 0, "made inside the box");
+
+    // `Arrive` takes it inside the box, where nothing travels, and puts it
+    // into `Out`: it comes out of the box's edge and goes to its slot.
+    let firing = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(ARRIVE)
+        .expect("Arrive can fire");
+    update(&mut app);
+    assert_eq!(how_many::<Departing>(&mut app), 0, "taken inside the box");
+    assert_eq!(count(&mut app, "Road"), 0);
+    let completed = firing.run();
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .distribute(completed)
+        .unwrap();
+    update(&mut app);
+    let index = app.world().resource::<ViewIndex>();
+    let out = app
+        .world()
+        .resource::<NetRes>()
+        .0
+        .tokens(OUT)
+        .next()
+        .unwrap()
+        .0;
+    let entity = index.tokens[&out];
+    let tween = app.world().get::<Tween>(entity).expect("on its way out");
+    assert!(
+        on_the_edge(edge, tween.from),
+        "from the box's edge: {:?}",
+        tween.from
+    );
+    let slot = app
+        .world()
+        .resource::<LayoutRes>()
+        .position_of_token(OUT, 0)
+        .unwrap()
+        .to_bevy();
+    assert_eq!(tween.to, slot, "to its slot in Out");
+    for _ in 0..70 {
+        update(&mut app);
+    }
+    assert!(app.world().get::<Tween>(entity).is_none(), "arrived");
+}
+
+#[test]
+fn a_closed_box_flashes_when_one_of_its_transitions_fires() {
+    let mut app = app_on(
+        trip(),
+        GroupsAtStart::Closed,
+        Layout::default(),
+        Duration::ZERO,
+    );
+    let road = group_entity(&app, "Road");
+    assert!(app.world().get::<GroupFlash>(road).is_none());
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .step()
+        .expect("Leave fires");
+    update(&mut app);
+    assert!(app.world().get::<GroupFlash>(road).is_some(), "it flashes");
+    let frames = FLASH_DURATION.as_millis() / FRAME.as_millis() + 2;
+    for _ in 0..frames {
+        update(&mut app);
+    }
+    assert!(app.world().get::<GroupFlash>(road).is_none(), "then stops");
+    // Open, its transitions flash on their own, and the frame does not.
+    app.world_mut().resource_mut::<ClosedGroups>().open_all();
+    update(&mut app);
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .step()
+        .expect("it fires");
+    update(&mut app);
+    assert_eq!(how_many::<GroupFlash>(&mut app), 0);
+}
+
+#[test]
+fn repeat_step_through_a_closed_box_takes_every_traveller_in_and_out_and_leaves_nothing_behind() {
+    let mut app = app_on(
+        trip(),
+        GroupsAtStart::Closed,
+        Layout::default(),
+        Duration::from_millis(100),
+    );
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    for _ in 0..2000 {
+        update(&mut app);
+        if *app.world().resource::<RunMode>() == RunMode::Idle {
+            break;
+        }
+    }
+    assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+    let net = &app.world().resource::<NetRes>().0;
+    assert_eq!(net.count(OUT), 2, "both arrived");
+    assert_eq!(net.fired_count(), 4);
+    for _ in 0..20 {
+        update(&mut app);
+    }
+    assert_eq!(how_many::<Departing>(&mut app), 0);
+    assert_eq!(how_many::<Entering>(&mut app), 0);
+    assert_eq!(how_many::<Tween>(&mut app), 0);
+    assert_eq!(count(&mut app, "Road"), 0);
+}
+
+#[test]
+fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
+    let mut app = app_on(
+        trip(),
+        GroupsAtStart::Open,
+        Layout::default(),
+        Duration::from_secs(1),
+    );
+    let firing = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(LEAVE)
+        .expect("Leave can fire");
+    for _ in 0..20 {
+        update(&mut app);
+    }
+    assert_eq!(how_many::<Departing>(&mut app), 1, "on its way to Leave");
+    // Closed with the traveller half-way: laid out again from the net's
+    // state, the token in flight dropped, no node of the box left.
+    app.world_mut().resource_mut::<ClosedGroups>().close("Road");
+    update(&mut app);
+    assert_eq!(how_many::<Departing>(&mut app), 0);
+    assert_eq!(how_many::<TransitionView>(&mut app), 0);
+    assert_eq!(app.world().resource::<ViewIndex>().edges.len(), 3);
+    assert_eq!(how_many::<EdgeView>(&mut app), 3, "no edge left over");
+    // The firing lands inside the box: nothing travels, the count says it.
+    let completed = firing.run();
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .distribute(completed)
+        .unwrap();
+    update(&mut app);
+    assert_eq!(count(&mut app, "Road"), 1);
+    assert_eq!(how_many::<Entering>(&mut app), 0);
+
+    // Out of the box into `Out`, and opened with it on its way.
+    let firing = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(ARRIVE)
+        .expect("Arrive can fire");
+    update(&mut app);
+    let completed = firing.run();
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .distribute(completed)
+        .unwrap();
+    for _ in 0..10 {
+        update(&mut app);
+    }
+    assert_eq!(how_many::<Tween>(&mut app), 1, "out of the box, on its way");
+    app.world_mut().resource_mut::<ClosedGroups>().open("Road");
+    update(&mut app);
+    assert_eq!(how_many::<Tween>(&mut app), 0, "in its slot at once");
+    assert_eq!(how_many::<TransitionView>(&mut app), 2);
+    assert_eq!(how_many::<EdgeView>(&mut app), 6);
+    assert_eq!(how_many::<GroupView>(&mut app), 1);
+    for _ in 0..70 {
+        update(&mut app);
+    }
+}
+
+#[test]
+fn a_subnet_place_in_a_closed_group_is_hidden_with_its_port_and_its_opened_views_stay() {
+    let mut app = in_process();
+    let panel = panel_on_the_box(&mut app);
+    let shown = app.world().resource::<SidePanel>().view().expect("a view");
+    let window = window_on_the_box(&mut app);
+    app.world_mut()
+        .resource_mut::<ClosedGroups>()
+        .close("Packing");
+    for _ in 0..3 {
+        app.update();
+    }
+    let index = app.world().resource::<ViewIndex>();
+    assert!(!index.places.contains_key(&BOX) && !index.places.contains_key(&TRAY));
+    let layout = app.world().resource::<LayoutRes>();
+    assert!(layout.subnet_box(BOX).is_none());
+    assert_eq!(layout.hidden_in(LayoutNode::Place(TRAY)), Some("Packing"));
+    // The box stays selected, shown by the box of its group, and the views
+    // opened on its net stay as they are.
+    assert_eq!(*app.world().resource::<Selection>(), Selection::Place(BOX));
+    assert_eq!(app.world().resource::<SidePanel>().view(), Some(shown));
+    let pane = app.world().get::<Pane>(panel).expect("the panel");
+    assert_the_box_is_framed(&pane_frames(&app, panel), pane.layout());
+    let pane = app.world().get::<Pane>(window).expect("the window");
+    assert_the_box_is_framed(&pane_frames(&app, window), pane.layout());
+}
+
+// ----- closing and opening, per view -----------------------------------------------
+
+#[test]
+fn each_view_closes_and_opens_its_own_groups_in_place_and_leaves_the_others_alone() {
+    let mut app = in_process();
+    let panel = panel_on_the_box(&mut app);
+    let window = window_on_the_box(&mut app);
+    let pane_entities = |app: &App, root: Entity| {
+        app.world()
+            .get::<Pane>(root)
+            .expect("a pane")
+            .index()
+            .groups
+            .clone()
+    };
+    assert_eq!(
+        canvas_groups(&app),
+        groups(&[("Sorting", false), ("Packing", false)])
+    );
+    assert_eq!(pane_groups(&app, panel), groups(&[("Sealing", false)]));
+    assert_eq!(pane_groups(&app, window), groups(&[("Sealing", false)]));
+    let (in_panel, in_window) = (pane_entities(&app, panel), pane_entities(&app, window));
+
+    // The canvas closes `Sorting`, laid out again; the panes are not.
+    app.world_mut()
+        .resource_mut::<ClosedGroups>()
+        .close("Sorting");
+    app.update();
+    assert_eq!(
+        canvas_groups(&app),
+        groups(&[("Sorting", true), ("Packing", false)])
+    );
+    let layout = app.world().resource::<LayoutRes>();
+    assert_eq!(layout.hidden_in(LayoutNode::Place(SORTED)), Some("Sorting"));
+    assert!(layout.group_bounds("Packing").is_some());
+    assert_eq!(pane_entities(&app, panel), in_panel, "the panel as it was");
+    assert_eq!(pane_entities(&app, window), in_window, "the window too");
+
+    // The panel closes `Sealing`; the canvas and the window as they were.
+    let on_canvas = app.world().resource::<ViewIndex>().groups.clone();
+    app.world_mut()
+        .get_mut::<Pane>(panel)
+        .unwrap()
+        .closed_groups_mut()
+        .close("Sealing");
+    app.update();
+    assert_eq!(pane_groups(&app, panel), groups(&[("Sealing", true)]));
+    let pane = app.world().get::<Pane>(panel).unwrap();
+    assert_eq!(
+        pane.layout().hidden_in(LayoutNode::Place(INNER_TRAY)),
+        Some("Sealing")
+    );
+    assert!(pane.closed_groups().is_closed("Sealing"));
+    assert_eq!(app.world().resource::<ViewIndex>().groups, on_canvas);
+    assert_eq!(pane_entities(&app, window), in_window);
+
+    // The window closes all and opens all, on its own.
+    let in_panel = pane_entities(&app, panel);
+    app.world_mut()
+        .get_mut::<Pane>(window)
+        .unwrap()
+        .closed_groups_mut()
+        .close_all();
+    app.update();
+    assert_eq!(pane_groups(&app, window), groups(&[("Sealing", true)]));
+    app.world_mut()
+        .get_mut::<Pane>(window)
+        .unwrap()
+        .closed_groups_mut()
+        .open_all();
+    app.update();
+    let pane = app.world().get::<Pane>(window).unwrap();
+    assert_the_box_is_framed(&pane_frames(&app, window), pane.layout());
+    assert_eq!(pane_entities(&app, panel), in_panel);
+    assert_eq!(app.world().resource::<ViewIndex>().groups, on_canvas);
+
+    // The canvas opens all: framed as at the start.
+    app.world_mut().resource_mut::<ClosedGroups>().open_all();
+    app.update();
+    assert_the_net_is_framed(&app);
+}
+
+#[test]
+fn a_click_on_a_title_or_a_box_selects_the_group_and_a_double_click_opens_or_closes_it() {
+    let mut app = in_process();
+    let title = |app: &App| {
+        let frame = app
+            .world()
+            .resource::<LayoutRes>()
+            .group_bounds("Sorting")
+            .expect("a frame")
+            .to_bevy();
+        Vec2::new(frame.min.x + 20.0, frame.max.y - 12.0)
+    };
+    let selection = |app: &App| app.world().resource::<Selection>().clone();
+    let sorting = Selection::Group("Sorting".into());
+
+    let at = title(&app);
+    click(&mut app, at);
+    assert_eq!(selection(&app), sorting, "the title selects it");
+    assert!(app.world().resource::<Inspector>().open);
+    assert!(!app.world().resource::<ClosedGroups>().is_closed("Sorting"));
+    // Off it, on empty canvas: nothing.
+    rest(&mut app);
+    click(&mut app, Vec2::splat(1.0e5));
+    assert_eq!(selection(&app), Selection::None);
+
+    // A double-click on the title closes it; it stays selected.
+    rest(&mut app);
+    click(&mut app, at);
+    click(&mut app, at);
+    assert!(app.world().resource::<ClosedGroups>().is_closed("Sorting"));
+    assert_eq!(
+        canvas_groups(&app),
+        groups(&[("Sorting", true), ("Packing", false)])
+    );
+    assert_eq!(selection(&app), sorting);
+
+    // A click on its box selects it; a double-click opens it again.
+    rest(&mut app);
+    let centre = box_of(&app, "Sorting").center();
+    click(&mut app, Vec2::splat(1.0e5));
+    rest(&mut app);
+    click(&mut app, centre);
+    assert_eq!(selection(&app), sorting, "the box selects it");
+    click(&mut app, centre);
+    assert!(!app.world().resource::<ClosedGroups>().is_closed("Sorting"));
+    assert_the_net_is_framed(&app);
+}
+
+#[test]
+fn a_double_click_in_the_side_panel_opens_or_closes_the_panels_group_alone() {
+    use petritype_bevy::PaneClick;
+    let mut app = in_process();
+    let root = panel_on_the_box(&mut app);
+    let title = {
+        let pane = app.world().get::<Pane>(root).unwrap();
+        let frame = pane.layout().group_bounds("Sealing").unwrap().to_bevy();
+        Vec2::new(frame.min.x + 20.0, frame.max.y - 12.0)
+    };
+    for _ in 0..2 {
+        app.world_mut().write_message(PaneClick {
+            pane: root,
+            at: title,
+        });
+        app.update();
+    }
+    // Laid out again in the next frame.
+    app.update();
+    let panel = app.world().resource::<SidePanel>();
+    assert_eq!(panel.selection, Selection::Group("Sealing".into()));
+    assert_eq!(pane_groups(&app, root), groups(&[("Sealing", true)]));
+    // The canvas's selection and groups are its own.
+    assert_eq!(*app.world().resource::<Selection>(), Selection::Place(BOX));
+    assert!(app.world().resource::<ClosedGroups>().closed().is_empty());
+}
+
+#[test]
+fn the_filter_draws_the_groups_it_shows_open_and_leaves_the_closed_ones_alone() {
+    let mut app = closed();
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("Packing");
+    app.update();
+    // `Packing` alone, a plain drawing: `Pack`, and the box with its port.
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(index.transitions.keys().collect::<Vec<_>>(), [&PACK]);
+    assert!(index.places.contains_key(&BOX) && index.places.contains_key(&TRAY));
+    // `Sorted`, which `Pack` takes from, is in `Sorting`, which the canvas
+    // closes: its box, and the arrow from it.
+    assert_eq!(canvas_groups(&app), groups(&[("Sorting", true)]));
+    let sorting = group_entity(&app, "Sorting");
+    let index = app.world().resource::<ViewIndex>();
+    assert!(index.edges.iter().any(|&entity| {
+        let edge = app.world().get::<EdgeView>(entity).unwrap();
+        edge.from == sorting && edge.to == index.transitions[&PACK]
+    }));
+
+    // Both shown: both open, each in its frame.
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::groups(["Sorting", "Packing"]);
+    app.update();
+    assert_eq!(names(&canvas_frames(&app)), ["Sorting", "Packing"]);
+    // The canvas still closes both, for when the filter goes.
+    assert_eq!(app.world().resource::<ClosedGroups>().closed().len(), 2);
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::All;
+    app.update();
+    assert_the_net_is_boxed(&app);
+}
+
 // ----- under the Rust runner -------------------------------------------------------
 
 #[test]
 fn the_rust_runner_draws_the_frames_the_net_in_process_draws() {
     let here = in_process();
-    let mut app = under_the_rust_runner();
+    let mut app = under_the_rust_runner(GroupsAtStart::Open);
     assert_eq!(read(&mut app, |view| view.groups()), ["Sorting", "Packing"]);
     let groups: Vec<Option<String>> = read(&mut app, |view| {
         view.places().into_iter().map(|place| place.group).collect()
@@ -370,7 +1162,7 @@ fn the_rust_runner_draws_the_frames_the_net_in_process_draws() {
 fn the_rust_runner_frames_the_boxs_own_group_in_the_side_panel_and_on_the_canvas() {
     let mut here = in_process();
     let here_root = panel_on_the_box(&mut here);
-    let mut app = under_the_rust_runner();
+    let mut app = under_the_rust_runner(GroupsAtStart::Open);
     let root = panel_on_the_box(&mut app);
     for _ in 0..4 {
         update(&mut app);
@@ -397,7 +1189,103 @@ fn the_rust_runner_frames_the_boxs_own_group_in_the_side_panel_and_on_the_canvas
     assert_the_net_is_framed(&app);
 }
 
-// ----- the example -----------------------------------------------------------------
+#[test]
+fn the_rust_runner_starts_closed_counts_a_step_and_opens_as_the_net_in_process_does() {
+    let here = closed();
+    let boxes = |app: &App| -> Vec<(String, Rect)> {
+        let layout = app.world().resource::<LayoutRes>();
+        layout
+            .group_names()
+            .map(|name| {
+                let drawn = layout.group_box(name).expect("a box");
+                (name.to_string(), drawn.bounds().to_bevy())
+            })
+            .collect()
+    };
+    let mut app = under_the_rust_runner(GroupsAtStart::Closed);
+    assert_the_net_is_boxed(&app);
+    assert_eq!(boxes(&app), boxes(&here));
+
+    // A step: `Sort` takes the letter from `Inbox` into the closed
+    // `Sorting`, whose box counts it.
+    app.world_mut().resource_mut::<Stepper>().request_step();
+    for _ in 0..20 {
+        update(&mut app);
+        if count(&mut app, "Sorting") == 1 {
+            break;
+        }
+    }
+    assert_eq!(count(&mut app, "Sorting"), 1);
+    assert!(app.world().resource::<ViewIndex>().tokens.is_empty());
+    for _ in 0..4 {
+        update(&mut app);
+    }
+    assert_eq!(how_many::<Departing>(&mut app), 0);
+
+    // The side panel on the box, whose own group starts closed there.
+    let root = panel_on_the_box(&mut app);
+    for _ in 0..4 {
+        update(&mut app);
+    }
+    assert_eq!(pane_groups(&app, root), groups(&[("Sealing", true)]));
+    app.world_mut()
+        .get_mut::<Pane>(root)
+        .unwrap()
+        .closed_groups_mut()
+        .open_all();
+    update(&mut app);
+    let pane = app.world().get::<Pane>(root).unwrap();
+    assert_the_box_is_framed(&pane_frames(&app, root), pane.layout());
+    assert_the_net_is_boxed_but_for_the_letter(&app);
+
+    // Opened on the canvas: the frames the net in process draws, the
+    // letter in `Sorted`.
+    app.world_mut().resource_mut::<ClosedGroups>().open_all();
+    update(&mut app);
+    assert_the_net_is_framed(&app);
+    assert_eq!(app.world().resource::<ViewIndex>().tokens.len(), 1);
+}
+
+/// The canvas still draws both boxes, after the letter left `Inbox`.
+#[track_caller]
+fn assert_the_net_is_boxed_but_for_the_letter(app: &App) {
+    assert_eq!(
+        canvas_groups(app),
+        groups(&[("Sorting", true), ("Packing", true)])
+    );
+    assert!(app.world().resource::<ViewIndex>().tokens.is_empty());
+}
+
+// ----- the examples ----------------------------------------------------------------
+
+/// The `remote` example, whose `--open-groups` asks for every group open.
+#[path = "../examples/remote.rs"]
+#[allow(dead_code)]
+mod remote_example;
+
+#[test]
+fn the_remote_examples_open_groups_flag_is_read_in_every_form() {
+    let open = |line: &str| {
+        remote_example::parse(line.split_whitespace().map(str::to_string))
+            .map(|args| args.open_groups)
+    };
+    assert_eq!(open("--net groups -- parcel_runner"), Ok(false));
+    assert_eq!(
+        open("--net groups --open-groups -- parcel_runner"),
+        Ok(true)
+    );
+    assert_eq!(
+        open("--server https://example --net 7 --open-groups"),
+        Ok(true)
+    );
+    assert_eq!(open("--open-groups --attach 127.0.0.1:7878"), Ok(true));
+    // After `--`, it is the command's.
+    assert_eq!(
+        open("--net groups -- parcel_runner --open-groups"),
+        Ok(false)
+    );
+    assert_eq!(open("--open-groups"), Err(false), "no net to show");
+}
 
 /// The `hike` example, whose net is a walker's energy shared by two groups.
 #[path = "../examples/hike.rs"]
@@ -406,17 +1294,12 @@ mod hike;
 
 #[test]
 fn the_hike_example_frames_its_two_groups_round_the_energy_they_share() {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
-        .add_plugins(MirrorPlugin)
-        .insert_resource(NetRes(hike::build().expect("the hike builds")))
-        .insert_resource(petritype_bevy::Executor::Inline)
-        .insert_resource(Pace {
-            step_tween: Duration::ZERO,
-            activate_tween: Duration::ZERO,
-        });
-    app.update();
+    let mut app = app_on(
+        hike::build().expect("the hike builds"),
+        GroupsAtStart::Open,
+        Layout::default(),
+        Duration::ZERO,
+    );
     let frames = canvas_frames(&app);
     assert_eq!(names(&frames), ["Walk", "Eat"]);
     let net = &app.world().resource::<NetRes>().0;
@@ -427,15 +1310,59 @@ fn the_hike_example_frames_its_two_groups_round_the_energy_they_share() {
     assert!(frames.iter().all(|(_, frame)| !frame.contains(at)));
 
     // Walked to the end, the frames as they were.
-    *app.world_mut().resource_mut::<petritype_bevy::RunMode>() =
-        petritype_bevy::RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
     for _ in 0..200 {
         app.update();
-        if *app.world().resource::<petritype_bevy::RunMode>() == petritype_bevy::RunMode::Idle {
+        if *app.world().resource::<RunMode>() == RunMode::Idle {
             break;
         }
     }
     let net = &app.world().resource::<NetRes>().0;
     assert_eq!(net.count(net.place_named("Walked").unwrap()), 4);
     assert_eq!(canvas_frames(&app), frames);
+}
+
+#[test]
+fn the_hike_example_starts_as_two_boxes_and_the_energy_they_share() {
+    let mut app = app_on(
+        hike::build().expect("the hike builds"),
+        GroupsAtStart::Closed,
+        Layout::default(),
+        Duration::ZERO,
+    );
+    assert_eq!(
+        canvas_groups(&app),
+        groups(&[("Walk", true), ("Eat", true)])
+    );
+    let net = &app.world().resource::<NetRes>().0;
+    let energy = net.place_named("Energy").expect("Energy");
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(index.places.keys().collect::<Vec<_>>(), [&energy]);
+    // An arrow from the energy into each box, the mutations they stand for.
+    let (walk, eat) = (group_entity(&app, "Walk"), group_entity(&app, "Eat"));
+    let arrows: HashSet<(Entity, Entity)> = index
+        .edges
+        .iter()
+        .map(|&entity| {
+            let edge = app.world().get::<EdgeView>(entity).unwrap();
+            assert_eq!(edge.kind, EdgeViewKind::Input(EdgeKind::Mutate));
+            (edge.from, edge.to)
+        })
+        .collect();
+    let at = index.places[&energy];
+    assert_eq!(arrows, HashSet::from([(at, walk), (at, eat)]));
+    assert_eq!((count(&mut app, "Walk"), count(&mut app, "Eat")), (4, 2));
+
+    // Walked to the end inside the boxes: the counts hold, every leg and
+    // meal still inside.
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    for _ in 0..200 {
+        update(&mut app);
+        if *app.world().resource::<RunMode>() == RunMode::Idle {
+            break;
+        }
+    }
+    let net = &app.world().resource::<NetRes>().0;
+    assert_eq!(net.count(net.place_named("Walked").unwrap()), 4);
+    assert_eq!((count(&mut app, "Walk"), count(&mut app, "Eat")), (4, 2));
 }

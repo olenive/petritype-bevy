@@ -28,6 +28,12 @@
 //! The inspector has the same for each of a token's nets and for a subnet
 //! place's subnet.
 //!
+//! `O` opens or closes the selected group, `[` closes every group and `]`
+//! opens every one (DESIGN §3.13), of the view the keys are for: the
+//! canvas, the side panel under the pointer, or the inner window that has
+//! the focus, as `F` fits it ([`group_keys`]). They have no buttons, and
+//! work in a read-only view.
+//!
 //! `K` and the Filter button show or hide the filter bar. While the
 //! [`TokenFilter`] is active, a banner button before the status line says
 //! how many tokens it hides, and one click on it clears the filter; the
@@ -67,18 +73,19 @@ use petritype::PlaceId;
 use petritype_layout::PlaceKind;
 
 use crate::activity_window::ActivityWindow;
-use crate::camera::{UiPointer, ViewCamera};
+use crate::camera::{Aim, PaneAim, UiPointer, ViewCamera};
 use crate::filter::{
     FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, count_text, filter_text,
     project_blocker,
 };
 use crate::filter_bar::FilterButton;
+use crate::groups::{ClosedGroups, group_count, history_group_count};
 use crate::history_view::HiddenForHistory;
 use crate::inner_nets::{Holder, InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
 use crate::inner_views::{Hovered, InnerWindows, SidePanel};
 use crate::legend::{Legend, LegendDraft};
 use crate::mirror::{LayoutRes, MirrorSystems};
-use crate::pane::{OuterNotes, fired_text};
+use crate::pane::{OuterNotes, Pane, fired_text};
 use crate::pane_render::IsInnerWindow;
 use crate::reader::{InnerNet, NetReader, NetView};
 use crate::remote::{Peek, RemoteNet};
@@ -198,15 +205,26 @@ pub(crate) enum ControlButton {
     /// thumbnail, the history off ([`History::jump_newest`]). It has no
     /// key.
     HistoryNewest,
+    /// `O`: opens the selected group if it is closed and closes it if it is
+    /// open ([`ClosedGroups::toggle`]), in the view the keys are for (DESIGN
+    /// §3.13). A key only, with no button, read by [`group_keys`].
+    ToggleGroup,
+    /// `[`: closes every group of the view the keys are for
+    /// ([`ClosedGroups::close_all`]). A key only, read by [`group_keys`].
+    CloseGroups,
+    /// `]`: opens every group of the view the keys are for
+    /// ([`ClosedGroups::open_all`]). A key only, read by [`group_keys`].
+    OpenGroups,
 }
 
 /// The keys the bar's buttons answer to, by button, with the name each
 /// button's tooltip gives them: the one place a key is bound to a button.
 /// [`keyboard`] reads them all but Fit's, which the camera reads (it fits
-/// the pane under the pointer with it too), so that a tooltip cannot name
-/// a key that does not do what its button does. `Escape`, which clears the
-/// selection, has no button.
-pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 19] = [
+/// the pane under the pointer with it too), and the groups' three, which
+/// [`group_keys`] reads for the view the keys are for, so that a tooltip
+/// cannot name a key that does not do what its button does. `Escape`,
+/// which clears the selection, has no button.
+pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 22] = [
     (
         ControlButton::Descend,
         &[KeyCode::Enter, KeyCode::NumpadEnter],
@@ -238,7 +256,19 @@ pub(crate) const KEYS: [(ControlButton, &[KeyCode], &str); 19] = [
         &[KeyCode::Equal, KeyCode::NumpadAdd],
         "+",
     ),
+    (ControlButton::ToggleGroup, &[KeyCode::KeyO], "O"),
+    (ControlButton::CloseGroups, &[KeyCode::BracketLeft], "["),
+    (ControlButton::OpenGroups, &[KeyCode::BracketRight], "]"),
 ];
+
+/// Whether `button` is one of the groups' keys, which [`group_keys`] reads
+/// for the view the keys are for rather than [`keyboard`] for the canvas.
+fn is_group_key(button: ControlButton) -> bool {
+    matches!(
+        button,
+        ControlButton::ToggleGroup | ControlButton::CloseGroups | ControlButton::OpenGroups
+    )
+}
 
 /// The name `button`'s tooltip gives the key it answers to, if it has one.
 fn key_name(button: ControlButton) -> Option<&'static str> {
@@ -312,6 +342,7 @@ pub(crate) fn build(app: &mut App) {
             // typed before the click acts.
             (
                 keyboard.before(speed::edit_number),
+                group_keys.before(speed::edit_number),
                 press_buttons.after(speed::edit_number),
             )
                 .after(MirrorSystems::Build)
@@ -769,9 +800,9 @@ impl BarActions<'_> {
             ControlButton::Theme => *self.theme = self.theme.toggled(),
             ControlButton::Fit => self.view.fit(),
             ControlButton::Inspector => self.inspector.open = !self.inspector.open,
-            ControlButton::Descend => descend_selected(*self.selection, self.inner.get()),
+            ControlButton::Descend => descend_selected(self.selection.clone(), self.inner.get()),
             ControlButton::Window => {
-                window_on_selected(*self.selection, self.inner.get(), &mut self.windows);
+                window_on_selected(self.selection.clone(), self.inner.get(), &mut self.windows);
             }
             ControlButton::Panel => self.panel.open = !self.panel.open,
             ControlButton::Up => {
@@ -815,6 +846,10 @@ impl BarActions<'_> {
                 self.history.jump_oldest();
             }
             ControlButton::HistoryNewest => self.history.jump_newest(),
+            // Keys with no button, read by `group_keys` for whichever view
+            // the keys are for, as the camera reads Fit's.
+            ControlButton::ToggleGroup | ControlButton::CloseGroups | ControlButton::OpenGroups => {
+            }
         }
     }
 
@@ -858,7 +893,8 @@ fn press_buttons(
 /// selected token's first inner net, or the selected subnet place's
 /// subnet, and `Backspace` goes one level back up, `-` makes a move 100 ms
 /// longer and `+` (`=`) 100 ms shorter. (`F`,
-/// which frames the net, is read by the camera.) Under
+/// which frames the net, is read by the camera, and `O`, `[` and `]`, which
+/// open and close groups, by [`group_keys`].) Under
 /// [`ViewMode::ReadOnly`], `Space`, `Right` and `R` do nothing. Keys
 /// pressed in an inner window are not the bar's, nor are any while the
 /// speed control's box or a legend row's box is typed in, where `Enter`
@@ -877,12 +913,84 @@ pub(crate) fn keyboard(
         return;
     }
     for &(button, _, _) in &KEYS {
-        if button != ControlButton::Fit && key_pressed(&keys, button) {
+        if button != ControlButton::Fit && !is_group_key(button) && key_pressed(&keys, button) {
             act.press(button);
         }
     }
     if keys.just_pressed(KeyCode::Escape) {
         act.selection.set_if_neq(Selection::None);
+    }
+}
+
+/// The groups' keys (DESIGN §3.13), for the view the keys are for: the
+/// canvas, the side panel's drawing with the pointer over it, or the inner
+/// window that has the focus, as `F` fits that view. `O` opens the
+/// selected group if it is closed and closes it if it is open, `[` closes
+/// every group of the view and `]` opens every one. The canvas's selected
+/// group is [`Selection`]'s, the side panel's [`SidePanel::selection`]'s;
+/// an inner window takes no clicks, so it has none, and `O` does nothing
+/// there. None of them drives the net, so they work in a read-only view
+/// too. Off while the speed control's box or a legend row's box is typed
+/// in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn group_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    aim: Option<Res<PaneAim>>,
+    draft: Option<Res<SpeedDraft>>,
+    legend: Option<Res<LegendDraft>>,
+    selection: Res<Selection>,
+    panel: Res<SidePanel>,
+    windows: Res<InnerWindows>,
+    mut canvas: ResMut<ClosedGroups>,
+    mut panes: Query<&mut Pane>,
+) {
+    let typing =
+        draft.is_some_and(|draft| draft.editing()) || legend.is_some_and(|draft| draft.editing());
+    let pressed = [
+        ControlButton::ToggleGroup,
+        ControlButton::CloseGroups,
+        ControlButton::OpenGroups,
+    ]
+    .into_iter()
+    .filter(|&button| key_pressed(&keys, button));
+    let pressed: Vec<ControlButton> = pressed.collect();
+    if typing || pressed.is_empty() {
+        return;
+    }
+    // The view, and the group selected in it.
+    let aim = aim.map_or(Aim::Canvas, |aim| aim.keys);
+    let (pane, selected) = match aim {
+        Aim::Canvas => (None, Some(&*selection)),
+        Aim::Panel => (panel.pane(), Some(&panel.selection)),
+        Aim::Window(window) => (
+            windows
+                .iter()
+                .find(|entry| entry.window == Some(window))
+                .map(|entry| entry.pane),
+            None,
+        ),
+    };
+    let selected = match selected {
+        Some(Selection::Group(group)) => Some(group.clone()),
+        _ => None,
+    };
+    let mut in_pane = pane.and_then(|pane| panes.get_mut(pane).ok());
+    let closed = match (&aim, in_pane.as_mut()) {
+        (Aim::Canvas, _) => &mut *canvas,
+        (_, Some(pane)) => pane.closed_groups_mut(),
+        (_, None) => return,
+    };
+    for button in pressed {
+        match button {
+            ControlButton::ToggleGroup => {
+                if let Some(group) = &selected {
+                    closed.toggle(group);
+                }
+            }
+            ControlButton::CloseGroups => closed.close_all(),
+            ControlButton::OpenGroups => closed.open_all(),
+            _ => {}
+        }
     }
 }
 
@@ -915,7 +1023,7 @@ fn style_buttons(
     let palette = theme.palette();
     let net = net.view();
     let reset_off = reset_blocker(factory.is_some(), &net).is_some();
-    let nest_on = nest_lit(inner.get(), *selection, hovered.0);
+    let nest_on = nest_lit(inner.get(), selection.clone(), hovered.0.clone());
     for (interaction, button, mut background) in &mut buttons {
         let on = match button {
             // Lit while a single step is under way.
@@ -946,7 +1054,10 @@ fn style_buttons(
             | ControlButton::HistoryBack
             | ControlButton::HistoryForward
             | ControlButton::HistoryOldest
-            | ControlButton::HistoryNewest => false,
+            | ControlButton::HistoryNewest
+            | ControlButton::ToggleGroup
+            | ControlButton::CloseGroups
+            | ControlButton::OpenGroups => false,
         };
         let dim = match button {
             ControlButton::Reset => reset_off,
@@ -1191,7 +1302,7 @@ pub(crate) fn hover(
             places.iter().map(|(v, t)| (v.id, at(t))),
             ghosts.iter().map(|(v, t)| (v.place, at(t))),
         );
-        over = picked;
+        over = picked.clone();
         let state = |id| {
             transitions
                 .iter()
@@ -1430,6 +1541,7 @@ fn describe(
 ) -> Option<String> {
     match picked {
         Selection::None => None,
+        Selection::Group(group) => Some(group_tip(net, &group, history)),
         Selection::Token { place, token } => {
             tokens
                 .iter()
@@ -1473,6 +1585,23 @@ fn describe(
             (None, None) => place_tip(net, hidden, id),
         }),
     }
+}
+
+/// What the tooltip says of a group, over its open frame's title or its
+/// closed box (DESIGN §3.13): its name, the count of tokens in its places,
+/// as its box counts them, and how to open or close it, `Walk\n3 tokens
+/// inside\ngroup: O or a double-click opens or closes it`. While the
+/// drawing follows the history, the count is the history's fold's.
+fn group_tip(net: &NetView, group: &str, history: Option<&petritype_activity::Activity>) -> String {
+    let count = match history {
+        Some(fold) => history_group_count(net, fold, group),
+        None => group_count(net, group),
+    };
+    format!(
+        "{group}\n{} inside\ngroup: {} or a double-click opens or closes it",
+        count_text(count),
+        key_name(ControlButton::ToggleGroup).unwrap_or_default()
+    )
 }
 
 /// What the tooltip says of a subnet place, `Level 1\n3 tokens inside`, the
@@ -1892,7 +2021,7 @@ mod tests {
             );
         }
         // Hovered: lit, so that a user learns the net allows it.
-        app.world_mut().resource_mut::<Hovered>().0 = bus;
+        app.world_mut().resource_mut::<Hovered>().0 = bus.clone();
         app.update();
         for kind in [ControlButton::Descend, ControlButton::Window] {
             assert_eq!(colour_of(&mut app, kind), palette.button_active, "{kind:?}");
@@ -2601,7 +2730,7 @@ mod tests {
         let mut app = speed_app(ViewMode::Interactive);
         click(&mut app, ControlButton::Speed);
         let place = Selection::Place(PlaceId::new(0));
-        *app.world_mut().resource_mut::<Selection>() = place;
+        *app.world_mut().resource_mut::<Selection>() = place.clone();
         click(&mut app, ControlButton::Millis);
         let before = effects(&app);
         for (code, key) in [
@@ -2908,10 +3037,13 @@ mod tests {
             (ControlButton::HistoryMode, "E"),
             (ControlButton::HistoryBack, ","),
             (ControlButton::HistoryForward, "."),
+            (ControlButton::ToggleGroup, "O"),
+            (ControlButton::CloseGroups, "["),
+            (ControlButton::OpenGroups, "]"),
         ] {
             assert!(names.contains(&named), "{named:?}");
         }
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 22);
         for (button, codes, name) in KEYS {
             assert!(!codes.is_empty() && !name.is_empty(), "{button:?}");
             let tip = button_tip(button, HistoryMode::Bins, None).expect("a tooltip");
@@ -2947,9 +3079,11 @@ mod tests {
             "a dim reason alone"
         );
 
-        // Each key does what its button does. Fit's is the camera's.
+        // Each key does what its button does. Fit's is the camera's, and
+        // the groups' have no button: `group_keys` reads them for the view
+        // the keys are for, tested on their own.
         for (button, codes, _) in KEYS {
-            if button == ControlButton::Fit {
+            if button == ControlButton::Fit || is_group_key(button) {
                 continue;
             }
             let mut by_button = speed_app(ViewMode::Interactive);
@@ -2968,6 +3102,146 @@ mod tests {
                 assert_eq!(effects(&by_key), after, "{code:?} as {button:?}");
             }
         }
+    }
+
+    /// The bar, the keyboard and the mirror, headless, on a net in process
+    /// with a group, `Walk` (`Trail` and `Hike`), and the subnet place
+    /// `Hut`, in none, whose own net has the group `Rest` (its port `Bed`
+    /// and `Sleep`). Returns the app and the hut.
+    fn grouped_bar_app() -> (App, PlaceId) {
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+        use petritype::{NetBuilder, TakeEdge};
+        let mut inside = NetBuilder::new();
+        let rest = inside.group("Rest");
+        let bed = inside.place::<u32>("Bed");
+        let slept = inside.place::<u32>("Slept");
+        inside.port(bed);
+        inside.in_group(rest, bed);
+        inside
+            .transition("Sleep", (TakeEdge(bed),), (slept,), |n: u32| (n,))
+            .group(rest);
+        let inside = inside.build().expect("the hut builds");
+        let mut b = NetBuilder::new();
+        let walk = b.group("Walk");
+        let trail = b.place::<u32>("Trail");
+        let hut = b.subnet_place("Hut", inside);
+        let bed = b.port_of::<u32>(hut, "Bed");
+        b.in_group(walk, trail);
+        b.seed(trail, [1]);
+        b.transition("Hike", (TakeEdge(trail),), (bed,), |n: u32| (n,))
+            .group(walk);
+        let net = b.build().expect("the walk builds");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Inline)
+            .insert_resource(Pace {
+                step_tween: std::time::Duration::ZERO,
+                activate_tween: std::time::Duration::ZERO,
+            })
+            .insert_resource(ViewMode::ReadOnly)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Theme>()
+            .init_resource::<Inspector>()
+            .init_resource::<ViewCamera>()
+            .init_resource::<UiPointer>();
+        build(&mut app);
+        app.update();
+        (app, hut.id())
+    }
+
+    #[test]
+    fn o_opens_or_closes_the_selected_group_and_the_brackets_close_and_open_all_in_the_view_the_keys_are_for()
+     {
+        use crate::inner_views::OpenSubnetWindow;
+        use std::collections::BTreeSet;
+        let (mut app, hut) = grouped_bar_app();
+        let canvas = |app: &App| app.world().resource::<ClosedGroups>().closed().clone();
+        let walk = BTreeSet::from(["Walk".to_string()]);
+        let rest = BTreeSet::from(["Rest".to_string()]);
+        // Closed at the start; `O` with no group selected does nothing.
+        assert_eq!(canvas(&app), walk);
+        press(&mut app, KeyCode::KeyO);
+        assert_eq!(canvas(&app), walk);
+        // The group selected, read-only too: `O` opens it, again closes it.
+        *app.world_mut().resource_mut::<Selection>() = Selection::Group("Walk".into());
+        press(&mut app, KeyCode::KeyO);
+        assert!(canvas(&app).is_empty());
+        press(&mut app, KeyCode::KeyO);
+        assert_eq!(canvas(&app), walk);
+        // `]` opens every group, `[` closes every one.
+        press(&mut app, KeyCode::BracketRight);
+        assert!(canvas(&app).is_empty());
+        press(&mut app, KeyCode::BracketLeft);
+        assert_eq!(canvas(&app), walk);
+
+        // The side panel on the hut, its own group closed at the start
+        // there; with the pointer over it, the keys are its.
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        *app.world_mut().resource_mut::<Selection>() = Selection::Place(hut);
+        for _ in 0..4 {
+            app.update();
+        }
+        let root = app.world().resource::<SidePanel>().pane().expect("a pane");
+        let panel = |app: &App| {
+            app.world()
+                .get::<Pane>(root)
+                .expect("the panel")
+                .closed_groups()
+                .closed()
+                .clone()
+        };
+        assert_eq!(panel(&app), rest);
+        app.insert_resource(PaneAim {
+            pointer: Aim::Panel,
+            keys: Aim::Panel,
+        });
+        press(&mut app, KeyCode::BracketRight);
+        assert!(panel(&app).is_empty(), "the panel's opened");
+        assert_eq!(canvas(&app), walk, "the canvas's left alone");
+        // The panel's selected group, not the canvas's.
+        app.world_mut().resource_mut::<SidePanel>().selection = Selection::Group("Rest".into());
+        press(&mut app, KeyCode::KeyO);
+        assert_eq!(panel(&app), rest);
+        assert_eq!(canvas(&app), walk);
+
+        // An inner window on the hut, which has the focus: its own groups,
+        // and no selected group there for `O`.
+        app.world_mut()
+            .write_message(OpenSubnetWindow { place: hut });
+        for _ in 0..3 {
+            app.update();
+        }
+        let window = app.world_mut().spawn(Window::default()).id();
+        let pane = {
+            let mut windows = app.world_mut().resource_mut::<InnerWindows>();
+            let entry = windows.iter_mut().next().expect("a window");
+            entry.window = Some(window);
+            entry.pane
+        };
+        let in_window = |app: &App| {
+            app.world()
+                .get::<Pane>(pane)
+                .expect("the window's pane")
+                .closed_groups()
+                .closed()
+                .clone()
+        };
+        assert_eq!(in_window(&app), rest);
+        app.insert_resource(PaneAim {
+            pointer: Aim::Window(window),
+            keys: Aim::Window(window),
+        });
+        press(&mut app, KeyCode::BracketRight);
+        assert!(in_window(&app).is_empty());
+        press(&mut app, KeyCode::KeyO);
+        assert!(in_window(&app).is_empty(), "no group selected in a window");
+        press(&mut app, KeyCode::BracketLeft);
+        assert_eq!(in_window(&app), rest);
+        assert_eq!((panel(&app), canvas(&app)), (rest, walk), "theirs alone");
     }
 
     #[test]

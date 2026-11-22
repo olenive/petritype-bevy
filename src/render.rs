@@ -32,26 +32,28 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::PlaceId;
 use petritype::style::Fill;
-use petritype_layout::{Direction, Layout, PlaceKind, PortCircle};
+use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, PortCircle};
 
 use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::convert::ToBevy;
 use crate::filter::{HiddenTokens, count_label, count_text};
 use crate::filter_bar::FilterBarPlugin;
+use crate::groups::{group_count, history_group_count};
 use crate::history_view::{self, HiddenForHistory, HistoryDisc, InFlightDisc, Motion};
+use crate::inner_nets::InnerNets;
 use crate::inspector::InspectorPlugin;
 use crate::legend::{self, LegendPlugin};
 use crate::mirror::{LayoutRes, MirrorSystems};
-use crate::pane::OuterFlash;
+use crate::pane::{OuterFlash, Pane};
 use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
 use crate::reader::{Epoch, NetReader, NetView};
 use crate::route::{self, Shape};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
-    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, GroupView, InPane,
-    PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView,
+    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, GroupFlash, GroupView,
+    InPane, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView,
     TransitionState, TransitionView, Tween,
 };
 
@@ -270,6 +272,7 @@ impl Plugin for RenderPlugin {
                     // token is judged in the frame it is first drawn.
                     token_visibility.after(attach_token_visuals),
                     update_place_counts,
+                    update_group_counts.after(attach_group_visuals),
                     // After the token's mesh, so the badge is drawn with it.
                     badge_tokens.after(attach_token_visuals),
                     draw_edges,
@@ -493,8 +496,9 @@ pub(crate) fn rounded_outline(size: Vec2, corner: f32) -> Vec<Vec2> {
 
 /// Draws the outline of a box of `size` centred on `centre`, its corners
 /// rounded to `corner`, dashed: [`FRAME_DASH`] on, [`FRAME_DASH`] off, all
-/// the way round. A group's frame (DESIGN §3.13), dashed so that it does not
-/// read as a subnet place's box, whose outline is solid.
+/// the way round. A group's frame, or a closed group's box (DESIGN §3.13),
+/// dashed so that it does not read as a subnet place's box, whose outline
+/// is solid.
 pub(crate) fn dashed_rounded_rect<G: GizmoConfigGroup>(
     gizmos: &mut GizmoBuffer<G, ()>,
     centre: Vec2,
@@ -696,26 +700,182 @@ fn restyle_ghosts(
     }
 }
 
-/// A group's title, its name whole, at the top-left corner of its frame:
-/// on the canvas and in a pane alike, a pane's entities carrying the
-/// pane's render layer from their root.
+/// An open group's title, its name whole, at the top-left corner of its
+/// frame; a closed group's box, filled as a place is, with its name as its
+/// title and the count of the tokens in its places under it (DESIGN
+/// §3.13). On the canvas and in a pane alike, a pane's entities carrying
+/// the pane's render layer from their root, and its box laid out by the
+/// pane's layout and counted from the pane's net.
+#[allow(clippy::too_many_arguments)]
 fn attach_group_visuals(
     mut commands: Commands,
+    assets: Res<ViewAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
     theme: Res<Theme>,
-    groups: Query<(Entity, &GroupView), Added<GroupView>>,
+    (layout, net, inner): (Res<LayoutRes>, NetReader, InnerNets),
+    panes: Query<&Pane>,
+    groups: Query<(Entity, &GroupView, Option<&InPane>), Added<GroupView>>,
 ) {
-    let colour = theme.palette().group_title;
-    for (entity, view) in &groups {
-        commands.entity(entity).insert((
-            Text2d::new(view.name.clone()),
-            TextFont::from_font_size(18.0),
-            TextColor(colour),
-            Paint::GroupTitle,
-            Anchor::TOP_LEFT,
-            // Inside the frame, off its corner.
-            Visibility::Inherited,
-        ));
+    let palette = theme.palette();
+    let canvas = net.view();
+    for (entity, view, in_pane) in &groups {
+        if !view.closed {
+            commands.entity(entity).insert((
+                Text2d::new(view.name.clone()),
+                TextFont::from_font_size(18.0),
+                TextColor(palette.group_title),
+                Paint::GroupTitle,
+                Anchor::TOP_LEFT,
+                // Inside the frame, off its corner.
+                Visibility::Inherited,
+            ));
+            continue;
+        }
+        let pane = in_pane.and_then(|in_pane| panes.get(in_pane.0).ok());
+        let pane_net = pane
+            .and_then(Pane::built)
+            .and_then(|id| inner.get()?.net_view(id));
+        let (layout, net) = match (pane, &pane_net) {
+            (Some(pane), Some(net)) => (pane.layout(), net),
+            (Some(_), None) => continue,
+            (None, _) => (&**layout, &canvas),
+        };
+        let Some(drawn) = layout.group_box(&view.name) else {
+            continue;
+        };
+        let count = count_text(group_count(net, &view.name));
+        group_box_visuals(
+            &mut commands,
+            &assets,
+            &mut meshes,
+            drawn,
+            palette.label,
+            entity,
+            (view.name.clone(), count),
+        );
     }
+}
+
+/// The text inside a closed group's box saying how many tokens its places
+/// hold (DESIGN §3.13).
+#[derive(Component, Debug)]
+pub(crate) struct GroupCountText;
+
+/// A closed group's box on `entity`, which sits at its centre: a fill with
+/// rounded corners, under the dashed outline `draw_net` draws, the group's
+/// name as its title and the count under it, where the layout left room
+/// for them.
+fn group_box_visuals(
+    commands: &mut Commands,
+    assets: &ViewAssets,
+    meshes: &mut Assets<Mesh>,
+    drawn: &GroupBox,
+    label: Color,
+    entity: Entity,
+    (name, count): (String, String),
+) {
+    let centre = drawn.centre.to_bevy();
+    let mesh = meshes.add(rounded_box_mesh(drawn.size.to_bevy(), drawn.corner_radius));
+    commands.entity(entity).insert((
+        Mesh2d(mesh),
+        MeshMaterial2d(assets.place_material(PlaceState::Idle)),
+    ));
+    commands.spawn((
+        Text2d::new(name),
+        TextFont::from_font_size(15.0),
+        TextColor(label),
+        Paint::Label,
+        Anchor::CENTER,
+        Transform::from_translation((drawn.title.center().to_bevy() - centre).extend(1.0)),
+        ChildOf(entity),
+        Name::new("closed group title"),
+    ));
+    commands.spawn((
+        GroupCountText,
+        Text2d::new(count),
+        TextFont::from_font_size(12.0),
+        TextColor(label),
+        Paint::Label,
+        Anchor::CENTER,
+        Transform::from_translation((drawn.count.center().to_bevy() - centre).extend(1.0)),
+        ChildOf(entity),
+        Name::new("closed group count"),
+    ));
+}
+
+/// Keeps the count inside each closed group's box equal to the tokens its
+/// places hold (DESIGN §3.13): on the canvas, from the net it shows, or,
+/// while the drawing follows the history, from the history's fold at the
+/// moment shown; in a pane, from the pane's net, live.
+fn update_group_counts(
+    net: NetReader,
+    inner: InnerNets,
+    source: DrawingSource,
+    panes: Query<&Pane>,
+    groups: Query<(&GroupView, Option<&InPane>)>,
+    mut texts: Query<(&ChildOf, &mut Text2d), With<GroupCountText>>,
+) {
+    let canvas = net.view();
+    let history = source.history();
+    for (parent, mut text) in &mut texts {
+        let Ok((view, in_pane)) = groups.get(parent.parent()) else {
+            continue;
+        };
+        let count = match in_pane {
+            None => match history {
+                Some(fold) => history_group_count(&canvas, fold, &view.name),
+                None => group_count(&canvas, &view.name),
+            },
+            Some(in_pane) => {
+                let Some(net) = panes
+                    .get(in_pane.0)
+                    .ok()
+                    .and_then(Pane::built)
+                    .and_then(|id| inner.get()?.net_view(id))
+                else {
+                    continue;
+                };
+                group_count(&net, &view.name)
+            }
+        };
+        let count = count_text(count);
+        if text.0 != count {
+            text.0 = count;
+        }
+    }
+}
+
+/// The outline of the group called `group` in `layout`, grown by `grow`
+/// all round and shifted by `origin`: a closed group's box with its
+/// rounded corners, or an open group's frame. What the selection, a lit
+/// node hidden in a box and a closed box's flash ring a group with.
+pub(crate) fn group_outline<G: GizmoConfigGroup>(
+    gizmos: &mut Gizmos<G>,
+    layout: &Layout,
+    group: &str,
+    origin: Vec2,
+    grow: f32,
+    colour: Color,
+) {
+    let (centre, size, corner) = match (layout.group_box(group), layout.group_bounds(group)) {
+        (Some(drawn), _) => (
+            drawn.centre.to_bevy(),
+            drawn.size.to_bevy(),
+            drawn.corner_radius,
+        ),
+        (None, Some(frame)) => {
+            let frame = frame.to_bevy();
+            (frame.center(), frame.size(), FRAME_CORNER)
+        }
+        (None, None) => return,
+    };
+    gizmos
+        .rounded_rect_2d(
+            Isometry2d::from_translation(origin + centre),
+            size + Vec2::splat(2.0 * grow),
+            colour,
+        )
+        .corner_radius(corner + grow);
 }
 
 /// A box with the transition's name on it.
@@ -1315,7 +1475,7 @@ fn draw_edges(
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
     edges: Query<&EdgeView, Without<InPane>>,
-    nodes: Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    nodes: ArrowNodes,
     places: Query<(&GlobalTransform, &PlaceView, Has<PortRing>), Without<InPane>>,
     ghosts: Query<&GlobalTransform, (With<GhostView>, Without<InPane>)>,
 ) {
@@ -1334,15 +1494,16 @@ fn draw_edges(
     );
 }
 
-/// Draws one drawing's group frames, dashed, place and ghost outlines (with
-/// `outlines`) and edges (with `edges_with`), its layout's positions
-/// shifted by `origin`: the canvas's at the world's origin, a pane's at
-/// its own.
+/// Draws one drawing's group frames and closed groups' boxes, dashed,
+/// place and ghost outlines (with `outlines`) and edges (with
+/// `edges_with`), its layout's positions shifted by `origin`: the canvas's
+/// at the world's origin, a pane's at its own.
 ///
 /// Each edge is drawn through the points [`route::arrow`] gives for its
 /// two nodes, read from their own translations, which are their layout
 /// positions: the points a token travelling the edge moves through, so the
-/// two cannot disagree (DESIGN §3.8).
+/// two cannot disagree (DESIGN §3.8). A closed group's arrow is drawn the
+/// same way, from or to its box.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     outlines: &mut Gizmos<A>,
@@ -1350,13 +1511,15 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     layout: &Layout,
     palette: &Palette,
     edges: impl Iterator<Item = &'a EdgeView>,
-    nodes: &Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    nodes: &ArrowNodes,
     places: impl Iterator<Item = (PlaceId, Vec2, bool)>,
     ghosts: impl Iterator<Item = Vec2>,
     origin: Vec2,
 ) {
     // An open group's frame, dashed so that it does not read as a subnet
-    // place's box (DESIGN §3.13).
+    // place's box, under the nodes; a closed group's box, dashed too, over
+    // its fill, in the places' outline colour, since it stands for nodes
+    // (DESIGN §3.13).
     for name in layout.group_names() {
         if let Some(bounds) = layout.group_bounds(name).map(ToBevy::to_bevy) {
             dashed_rounded_rect(
@@ -1365,6 +1528,14 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
                 bounds.size(),
                 FRAME_CORNER,
                 palette.group_frame,
+            );
+        } else if let Some(drawn) = layout.group_box(name) {
+            dashed_rounded_rect(
+                outlines,
+                origin + drawn.centre.to_bevy(),
+                drawn.size.to_bevy(),
+                drawn.corner_radius,
+                palette.place_outline,
             );
         }
     }
@@ -1543,43 +1714,62 @@ pub(crate) fn draw_edge<G: GizmoConfigGroup>(
     }
 }
 
+/// The entities an edge's arrow can end at, as [`drawn_arrow`] reads them:
+/// where each is, and what it is, a place, a ghost, a closed group's box or
+/// else a transition.
+pub(crate) type ArrowNodes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Transform,
+        Option<&'static PlaceView>,
+        Has<GhostView>,
+        Option<&'static GroupView>,
+    ),
+>;
+
 /// The points an edge is drawn through, in its drawing's own coordinates
 /// (a pane's relative to its root): [`route::arrow`] between its two nodes,
-/// from their own translations, which are their layout positions. `None`
-/// for an edge whose nodes are gone.
+/// from their own translations, which are their layout positions, a closed
+/// group's box at its centre (DESIGN §3.13). `None` for an edge whose nodes
+/// are gone.
 pub(crate) fn drawn_arrow(
     layout: &Layout,
     edge: &EdgeView,
-    nodes: &Query<(&Transform, Option<&PlaceView>, Has<GhostView>)>,
+    nodes: &ArrowNodes,
 ) -> Option<Vec<Vec2>> {
     // Each place by its own shape: a port's circle is smaller than a
-    // place's (DESIGN §3.12).
-    let shape_of = |place: Option<&PlaceView>, is_ghost: bool| {
+    // place's (DESIGN §3.12); a closed group's box by its size.
+    let shape_of = |place: Option<&PlaceView>, is_ghost: bool, group: Option<&GroupView>| {
         if is_ghost {
             Shape::Circle(layout.ghost_radius)
         } else if let Some(place) = place {
             Shape::place(layout, place.id)
+        } else if let Some(drawn) = group.and_then(|group| layout.group_box(&group.name)) {
+            Shape::Rect(drawn.size.to_bevy() / 2.0)
         } else {
             Shape::Box
         }
     };
-    let (from, from_place, from_ghost) = nodes.get(edge.from).ok()?;
-    let (to, to_place, to_ghost) = nodes.get(edge.to).ok()?;
+    let (from, from_place, from_ghost, from_group) = nodes.get(edge.from).ok()?;
+    let (to, to_place, to_ghost, to_group) = nodes.get(edge.to).ok()?;
     Some(route::arrow(
         layout,
         from.translation.truncate(),
-        shape_of(from_place, from_ghost),
+        shape_of(from_place, from_ghost, from_group),
         to.translation.truncate(),
-        shape_of(to_place, to_ghost),
+        shape_of(to_place, to_ghost, to_group),
         edge.back,
     ))
 }
 
 /// A ring in the theme's firing colour around every place of the canvas an
 /// outer firing just touched, inside the inner net the canvas shows
-/// (DESIGN §3.5), and around every subnet place's box a firing inside it
-/// just flashed ([`SubnetFlash`], DESIGN §3.12); none while the drawing
-/// follows the history, the flash being a live thing.
+/// (DESIGN §3.5), around every subnet place's box a firing inside it just
+/// flashed ([`SubnetFlash`], DESIGN §3.12), and around every closed
+/// group's box one of whose transitions just fired ([`GroupFlash`], DESIGN
+/// §3.13); none while the drawing follows the history, the flash being a
+/// live thing.
 #[allow(clippy::type_complexity)]
 fn draw_outer_flashes(
     mut gizmos: Gizmos,
@@ -1588,11 +1778,24 @@ fn draw_outer_flashes(
     source: DrawingSource,
     places: Query<(&GlobalTransform, &PlaceView), (With<OuterFlash>, Without<InPane>)>,
     boxes: Query<(&GlobalTransform, &PlaceView), (With<SubnetFlash>, Without<InPane>)>,
+    groups: Query<&GroupView, (With<GroupFlash>, Without<InPane>)>,
 ) {
     if source.follows_history() {
         return;
     }
     let colour = theme.palette().firing();
+    for view in &groups {
+        for k in 0..2 {
+            group_outline(
+                &mut gizmos,
+                &layout,
+                &view.name,
+                Vec2::ZERO,
+                9.0 + k as f32,
+                colour,
+            );
+        }
+    }
     for (at, view) in places.iter().chain(&boxes) {
         outer_ring(
             &mut gizmos,
@@ -2172,6 +2375,11 @@ mod tests {
         b.transition("Walk/Leg", (TakeEdge(trail),), (paid,), |n: u32| (n,))
             .group(walk);
         let mut app = drawn_app(b.build().expect("the net builds"));
+        // The open drawing: every group in its frame.
+        app.world_mut()
+            .resource_mut::<crate::ClosedGroups>()
+            .open_all();
+        app.update();
         app.init_resource::<Assets<Mesh>>();
         let world = app.world_mut();
         world.run_system_once(attach_place_visuals).unwrap();
@@ -2203,6 +2411,89 @@ mod tests {
                 (String::new(), Paint::GroupTitle)
             ]
         );
+    }
+
+    #[test]
+    fn a_closed_groups_box_is_filled_titled_and_counts_its_tokens_live_and_from_the_history() {
+        use petritype::{NetBuilder, TakeEdge};
+
+        use crate::mirror::NetRes;
+        use crate::thumbnail::History;
+        use crate::view::ViewIndex;
+
+        // `Home -Leave-> On Road`, `Leave` and `On Road` in `Road`, closed
+        // at the start; three at home.
+        let mut b = NetBuilder::new();
+        let road = b.group("Road");
+        let home = b.place::<u32>("Home");
+        let on_road = b.place::<u32>("On Road");
+        b.in_group(road, on_road);
+        b.seed(home, [1, 2, 3]);
+        b.transition("Leave", (TakeEdge(home),), (on_road,), |n: u32| (n,))
+            .group(road);
+        let mut app = drawn_app(b.build().expect("the net builds"));
+        app.init_resource::<Assets<Mesh>>().add_systems(
+            Update,
+            (attach_group_visuals, update_group_counts)
+                .chain()
+                .after(ThumbnailSystems)
+                .after(history_view::follow_tokens),
+        );
+        app.update();
+        let entity = app.world().resource::<ViewIndex>().groups[0];
+        assert!(app.world().get::<GroupView>(entity).unwrap().closed);
+        assert!(app.world().get::<Mesh2d>(entity).is_some(), "filled");
+        let texts = |app: &mut App| {
+            let world = app.world_mut();
+            let mut texts: Vec<(String, String)> = world
+                .query::<(&Text2d, &Name, &ChildOf)>()
+                .iter(world)
+                .filter(|(_, _, parent)| parent.parent() == entity)
+                .map(|(text, name, _)| (name.as_str().to_string(), text.0.clone()))
+                .collect();
+            texts.sort();
+            texts
+        };
+        let shown = |title: &str, count: &str| {
+            vec![
+                ("closed group count".to_string(), count.to_string()),
+                ("closed group title".to_string(), title.to_string()),
+            ]
+        };
+        assert_eq!(texts(&mut app), shown("Road", "0 tokens"));
+
+        // Two on the road: the box counts them.
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .step()
+                .expect("Leave fires");
+            app.update();
+        }
+        app.update();
+        assert_eq!(texts(&mut app), shown("Road", "2 tokens"));
+
+        // The history at its first entry: the box counts what the fold has
+        // there, one, and the live count again when it stops.
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.toggle();
+            history.toggle_mode();
+        }
+        app.update();
+        let first = app
+            .world()
+            .resource::<History>()
+            .range()
+            .expect("a range")
+            .0;
+        app.world_mut().resource_mut::<History>().seek(first);
+        app.update();
+        assert_eq!(texts(&mut app), shown("Road", "1 token"));
+        app.world_mut().resource_mut::<History>().toggle();
+        app.update();
+        assert_eq!(texts(&mut app), shown("Road", "2 tokens"));
     }
 
     #[test]

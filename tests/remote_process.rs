@@ -47,11 +47,13 @@
 //! `tests.protocol_nets.levels`; under the Rust runner the example binary
 //! carries the net.
 //! One more runs under both runners on the conformance net of groups,
-//! `groups` (protocol §11, §5.1): the canvas frames the net's two groups
-//! and the side panel the box's own, each frame where a net in process
-//! built by the Rust runner's example nets has it. Under the Python runner
-//! its command line is `PETRITYPE_PYTHON_RUNNER` with the module swapped
-//! for `tests.protocol_nets.groups`.
+//! `groups` (protocol §11, §5.1): the canvas starts with the net's two
+//! groups closed, each a box where a net in process built by the Rust
+//! runner's example nets has it, counts a step's letter in its box, and
+//! opened frames them where the net in process does; the side panel does
+//! the same with the box's own group. Under the Python runner its command
+//! line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
+//! `tests.protocol_nets.groups`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -63,10 +65,10 @@ use common::*;
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
 use petritype::style::PlaceStyle;
 use petritype_bevy::{
-    CanvasClick, ChildTransport, FilteredOut, GroupView, HiddenTokens, InnerStatus, InnerViewId,
-    InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents, OpenInnerWindow, OuterNotes, Pane,
-    PathStep, PressAnswer, PressStatus, ResetNet, RunMode, SidePanel, StepPhase, Stepper, ToBevy,
-    TokenFilter,
+    CanvasClick, ChildTransport, ClosedGroups, FilteredOut, GroupView, HiddenTokens, InnerStatus,
+    InnerViewId, InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents, OpenInnerWindow,
+    OuterNotes, Pane, PathStep, PressAnswer, PressStatus, ResetNet, RunMode, SidePanel, StepPhase,
+    Stepper, ToBevy, TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -377,9 +379,9 @@ fn python_climbs_the_levels() {
 }
 
 /// On `groups`, the conformance net of groups (protocol §11, §5.1): the
-/// net's frames on the canvas and the box's in the side panel, as a net in
-/// process has them. `tests/groups.rs` draws the same net in process and
-/// under the Rust runner's state machine.
+/// net's boxes and frames on the canvas and the box's in the side panel, as
+/// a net in process has them. `tests/groups.rs` draws the same net in
+/// process and under the Rust runner's state machine.
 #[test]
 fn rust_draws_the_groups() {
     run(rust_runner(), "draws_the_groups", draws_the_groups);
@@ -1431,6 +1433,17 @@ fn climbs_the_levels(runner: &Runner) {
     assert_eq!(whereabouts(&mut app, views), levels_story()[8].1);
 }
 
+/// Each closed group's name and box, in the order the layout draws them.
+fn boxes_of(layout: &Layout) -> Vec<(String, Rect)> {
+    layout
+        .group_names()
+        .map(|name| {
+            let drawn = layout.group_box(name).expect("a closed group's box");
+            (name.to_string(), drawn.bounds().to_bevy())
+        })
+        .collect()
+}
+
 /// Each group's name and frame, in the order the layout draws them.
 fn frames_of(layout: &Layout) -> Vec<(String, Rect)> {
     layout
@@ -1451,31 +1464,55 @@ fn group_entities(app: &App, entities: &[Entity]) -> Vec<String> {
 }
 
 /// The conformance net `groups` against the real process (protocol §11,
-/// §5.1): the topology's groups read, a frame each on the canvas in
-/// declared order where the net laid out in process has it, `Inbox` in
-/// none; then the side panel on the box, whose own group `Sealing` is
-/// framed where the box's net laid out in process has it. Whichever runner
-/// serves the net, the frames are the same.
+/// §5.1): the topology's groups read, every group closed at the start, a
+/// box each on the canvas in declared order where the net laid out in
+/// process with both closed has it, `Inbox` in none; a step takes the
+/// letter into the closed `Sorting`, whose box counts it; opened, a frame
+/// each where the net laid out in process has it. Then the side panel on
+/// the box, whose own group `Sealing` starts closed in the panel and opened
+/// is framed where the box's net laid out in process has it. Whichever
+/// runner serves the net, the boxes and the frames are the same.
 fn draws_the_groups(runner: &Runner) {
     let mut app = spawn_net(runner, "groups", json!({}));
     if !live_or_skip(&mut app, "groups") {
         return;
     }
     wait_for(&mut app, "the net's view", |app| {
-        app.world().resource::<ViewIndex>().places.len() == 4
+        app.world().resource::<ViewIndex>().groups.len() == 2
     });
     let net = nets::groups::groups(&Params::new()).expect("the net builds");
+    let mut closed = Layout::default().with_closed(["Sorting", "Packing"]);
+    closed.compute(&net);
     let mut here = Layout::default();
     here.compute(&net);
     assert_eq!(read(&mut app, |view| view.groups()), ["Sorting", "Packing"]);
     let index = app.world().resource::<ViewIndex>();
     assert_eq!(group_entities(&app, &index.groups), ["Sorting", "Packing"]);
+    assert_eq!(index.places.len(), 1, "Inbox alone has a place of its own");
     let layout = app.world().resource::<LayoutRes>();
-    assert_eq!(frames_of(layout), frames_of(&here));
+    assert_eq!(boxes_of(layout), boxes_of(&closed));
     let inbox = net.place_named("Inbox").expect("Inbox");
     assert_eq!(layout.group_of(LayoutNode::Place(inbox)), None);
 
-    // The box's own group, in the side panel.
+    // A step: `Sort` takes the letter from `Inbox` into `Sorted`, in the
+    // closed `Sorting`, whose box counts it.
+    step_over_the_pipe()(&mut app);
+    wait_for(&mut app, "the letter counted in Sorting's box", |app| {
+        read(app, |view| view.group_count("Sorting")) == 1
+    });
+    assert!(app.world().resource::<ViewIndex>().tokens.is_empty());
+
+    // Opened, every group in its frame, the letter in `Sorted`.
+    app.world_mut().resource_mut::<ClosedGroups>().open_all();
+    wait_for(&mut app, "the frames", |app| {
+        app.world().resource::<ViewIndex>().places.len() == 4
+    });
+    let layout = app.world().resource::<LayoutRes>();
+    assert_eq!(frames_of(layout), frames_of(&here));
+    assert_eq!(app.world().resource::<ViewIndex>().tokens.len(), 1);
+
+    // The box's own group, in the side panel: closed at the start there
+    // too, then opened in the panel alone.
     let the_box = net.place_named("Box").expect("the box");
     app.world_mut().resource_mut::<SidePanel>().open = true;
     *app.world_mut().resource_mut::<Selection>() = Selection::Place(the_box);
@@ -1489,9 +1526,25 @@ fn draws_the_groups(runner: &Runner) {
     let root = app.world().resource::<SidePanel>().pane().expect("a pane");
     let pane = app.world().get::<Pane>(root).expect("the pane");
     assert_eq!(group_entities(&app, &pane.index().groups), ["Sealing"]);
+    let mut inside_closed = Layout::default().with_closed(["Sealing"]);
+    inside_closed.compute(net.subnet(the_box).expect("the box's net"));
+    assert_eq!(boxes_of(pane.layout()), boxes_of(&inside_closed));
+    app.world_mut()
+        .get_mut::<Pane>(root)
+        .expect("the pane")
+        .closed_groups_mut()
+        .open_all();
+    wait_for(&mut app, "the box's group open in the side panel", |app| {
+        app.world()
+            .get::<Pane>(root)
+            .is_some_and(|pane| pane.layout().group_bounds("Sealing").is_some())
+    });
+    let pane = app.world().get::<Pane>(root).expect("the pane");
     let mut inside = Layout::default();
     inside.compute(net.subnet(the_box).expect("the box's net"));
     assert_eq!(frames_of(pane.layout()), frames_of(&inside));
+    // The canvas kept its own: every group open.
+    assert!(app.world().resource::<ClosedGroups>().closed().is_empty());
 }
 
 /// One step over the pipe, waiting until the view has the firing.

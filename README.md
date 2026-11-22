@@ -63,8 +63,11 @@ cargo run --example hike
 
 A walker on a hike, in process: walking and eating both read and change one
 place, the walker's `Energy`. The two concerns are groups, `Walk` and `Eat`,
-each drawn in a frame of its own with a dashed outline and its name as the
-title, and `Energy`, which both change, is in neither ([below](#groups)).
+and `Energy`, which both change, is in neither. Each group starts closed, one
+box with a dashed outline, its name and the count of the tokens in its
+places, with an arrow from `Energy` into each; click a box and press `O` (or
+double-click it) to open it into a frame of its own with its name as the
+title, or press `]` to open both ([below](#groups)).
 
 ## Controls
 
@@ -83,8 +86,10 @@ title, and `Energy`, which both change, is in neither ([below](#groups)).
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
 | **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides (`, projected` while the net is projected through it). One click clears it. |
 | **Project** button, in the filter bar | Remote nets only, on a pipe or on petritype-server: project the net shown through the token filter on the connection, so that the far end stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over a connection that takes no `set_filter`, or while no filter is set ([below](#keys-and-the-token-filter)). |
-| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a subnet place's box, select the subnet place; on a port's circle in the box, the port. In the side panel, select within the inner net it shows. |
-| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. On a subnet place's box: descend into its subnet. |
+| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a subnet place's box, select the subnet place; on a port's circle in the box, the port. On a closed group's box, or on an open group's title, select the group. In the side panel, select within the inner net it shows. |
+| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. On a subnet place's box: descend into its subnet. On a group's box or title: open or close it, as `O` does, on the canvas or in the side panel. |
+| `O` | Open the selected group if it is closed, and close it if it is open ([below](#groups)): on the canvas, or with the pointer over the side panel the group selected there. An inner window takes no clicks, so it has no selected group. Works in a read-only view. |
+| `[` and `]` | Close every group, and open every group, of the view the keys are for: the canvas, the side panel with the pointer over it, or the inner window that has the focus. Each view keeps its own. Works in a read-only view. |
 | `Escape` | Clear the selection. |
 | **Descend** button, or `Enter` | With a token that holds nets selected, show the first of its nets on the canvas in place of the net shown: one level further down, at whatever level the canvas is. With a subnet place selected, show its subnet the same way. There for a remote net, and for a net in process with a nested place or a subnet place: dim, and lit in the theme's active colour while such a token, or a subnet place, is hovered or selected. Works in a read-only view. |
 | **Window** button | Open the selected token's first inner net, or the selected subnet place's subnet, in a window of its own, titled with where it is and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
@@ -103,7 +108,7 @@ title, and `Energy`, which both change, is in neither ([below](#groups)).
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, or the activity settings window, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
 | Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The thumbnail's controls say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
+| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`; over a closed group's box or an open group's title, the group's name, the count of the tokens in its places and how to open or close it, `Walk`, `3 tokens inside` and `group: O or a double-click opens or closes it`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
 many transitions are `in flight`, the token filter if one is active
@@ -138,8 +143,12 @@ its count, then the fireable transitions). For a subnet place: its
 template's name, its stepping rule, the count of tokens inside, each port
 with its count, and its subnet with Descend, Window and Panel buttons. For a
 port: its name, the subnet place it belongs to, and the rest as for any
-place, its tokens listed under the subnet's ids. The selected
-node gets a ring in the theme's selection colour. While a token filter is
+place, its tokens listed under the subnet's ids. For a group: its name, how
+many places and transitions it has, and the count of the tokens inside, a
+subnet place's being those its ports hold. The selected
+node gets a ring in the theme's selection colour; a selected group, its box
+or its frame, and a selected node hidden in a closed group, the box that
+stands for it. While a token filter is
 active, a place lists only its matching tokens and says how many are
 hidden, and a hidden token cannot be selected.
 
@@ -458,18 +467,19 @@ reaches only through the subnet's port places (`NetBuilder::subnet_place`,
   its ports.
 
 A remote net's subnet places are drawn and opened the same way, over every
-transport. The conformance net `levels` under the Python runner:
+transport. The conformance net `levels`, under the Python runner and under
+the Rust runner's example binary:
 
 ```text
 cargo run --example remote -- --net levels -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.levels
+cargo run --example remote -- --net levels -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
 Its view of a subnet is the subnet's own, read once by the subnet's nested
 id and kept from the subnet's events. The net around a subnet and the
 subnet each tell a change of a port once, and each notification of such a
 change gives the new version of both nets, so the viewer applies it to
-both views and neither of them reads its state again (protocol §12.7). The
-Rust runner's example binary does not carry `levels` yet.
+both views and neither of them reads its state again (protocol §12.7).
 
 ## A net in another process
 
@@ -615,7 +625,9 @@ cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/exam
 Everything after `--` is the command; `--net` picks the net (the first one
 the process describes by default) and each `--param KEY=VALUE` is one load
 parameter, read as JSON when it is JSON (`trucks=3` is a number) and as a
-string otherwise. The same net runs under either runtime, and the viewer
+string otherwise. `--open-groups`, before the `--` and in every form of the
+example (`--server` and `--attach` too), starts every group of every view
+open, where by default each starts closed ([Groups](#groups)). The same net runs under either runtime, and the viewer
 does not care which. The last is the nets-as-tokens conformance net, a city
 whose vehicles carry cabins. Every cabin has `Doors Open` and `Doors
 Closed` places holding one token per door (`Front` on the bus, `Bow` and
@@ -631,14 +643,19 @@ passengers are in `Arrived`, and the vehicles go round empty. Double-click
 the bus (or press `Enter`) to follow its cabin on the canvas, or **Window**
 to watch the ferry's deck in a window of its own while you do.
 
-The conformance net of groups, which both runners carry, draws its two
-groups, `Sorting` and `Packing`, each in its frame, with `Inbox` in no
-group; select its box, `Box`, and press `P` to see the box's own group,
-`Sealing`, framed in the side panel ([Groups](#groups)):
+The conformance net of groups, which both runners carry, starts with its
+two groups, `Sorting` and `Packing`, closed: a box each, counting the tokens
+in its places, beside `Inbox`, in no group, the letter in it. A Step takes
+the letter into `Sorting`'s box, whose count says so; `]` opens both into
+their frames, and `--open-groups` starts them open. Select the subnet place
+`Box` (open `Packing` first, or start open) and press `P` to see the box's
+own group, `Sealing`, in the side panel, closed there too until you open it
+with the pointer over the panel ([Groups](#groups)):
 
 ```
 cargo run --example remote -- --net groups -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.groups
 cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net groups --open-groups -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
 `ScriptedTransport` records what the app sends and hands back whatever a
@@ -754,6 +771,7 @@ An edge is drawn by what it does to its place, and the styles combine:
 | with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` reads them all) |
 | curved | a back-edge, set aside to break a cycle |
 | at under half its opacity | an edge that crosses a group's frame |
+| from or to a closed group's dashed box, ending at its edge | one arrow of the box: every edge in one direction between the box and one node, or another box, drawn as those edges are when they are all of one kind, and plainly, solid with an open head in the edge colour, when they are not |
 
 So a drain is a take-all's colour with a hollow head, and a survey a
 snapshot's. The inspector names each input edge's kind, `Waiting
@@ -796,7 +814,7 @@ would with none.
 
 The groups come with the net, so every view draws them, with no setting to
 turn them on: the canvas, the side panel and the inner windows, for a net in
-process and for a remote one alike. Each group is laid out by the layered
+process and for a remote one alike. An open group is laid out by the layered
 algorithm over only its own edges, in a frame with a faint dashed outline
 (dashed, so that it does not read as a subnet place's box) and the group's
 name as its title, under the nodes. The nodes in no group are laid out
@@ -814,6 +832,43 @@ and each framed group is a `GroupView` entity. A net with no groups is drawn
 as it always was. `cargo run --example hike` shows two groups round the
 place they share.
 
+A group is drawn **closed** or **open**, and every group starts closed, so
+that a large net first shows as a few named boxes and the nodes in no group.
+Closed, a group is one box with a dashed outline in the places' outline
+colour, its name, and the count of the tokens in its places (a subnet
+place's being those its ports hold; the token filter is not applied),
+ranked among the nodes in no group as a place would be. Its members are not
+drawn and have no entity, a subnet place among them with its ports. An edge
+between a member and a node outside is drawn as one of the box's arrows,
+ending at its edge, one per direction and node however many edges it
+stands for, and an edge wholly inside the group is not drawn. A token going
+in travels its arrow and vanishes at the box, one coming out starts at the
+box, and a firing wholly inside shows as the box's flash, in the firing
+colour, and its changed count. A ghosted place joined to a closed group
+gets one ghost beside the box on each side it needs.
+
+A click on a closed box, or on an open frame's title, selects the group; `O`
+or a double-click opens or closes it, `[` closes every group of the view and
+`]` opens every one. Each view keeps its own: the canvas, the side panel and
+each inner window, the keys acting on the view they are for as `F` does (an
+inner window takes no clicks, so `O` has nothing selected there). Closing or
+opening lays that view out again in place, and the others stay as they are;
+tokens in flight in it are dropped, as for a change of the view filter. The
+state is the viewer's alone, not in the definition, not on the wire and not
+saved: a view of another net, or of its net after a reset or a reload,
+starts closed again, while a whole-state fetch of the same net (a gap in
+its notifications, a reopened event stream) keeps what was open. A selected
+node hidden in a closed box stays selected, and so a side panel following a
+subnet place in it stays where it is. Insert `GroupsAtStart::Open` before
+the app runs to start every group open, as the `remote` example's
+`--open-groups` does. `ClosedGroups` is the canvas's state, a resource, and
+`Pane::closed_groups` a pane's; `GroupView::closed` says how a group's
+entity is drawn, `GroupFlash` is its flash, `NetView::group_count` its
+count, and `Selection::Group` a selected group. While the drawing follows
+the history, a box counts what the history's fold has at the moment shown.
+The thumbnail takes no notice of closed: it packs every group open, and a
+click on a hidden node's cell pans to its box.
+
 ### Ghosts
 
 A hub place that dozens of transitions read or write puts a long edge across
@@ -823,7 +878,8 @@ The place keeps one home node, in its group's frame if it is in one, holding its
 each transition it is joined to gets a small, faint, dashed-outline ghost of
 it instead, above the transition for an input edge and below for an output
 one (left and right in a left-right layout), and the edge runs between the
-two. Ghosts and their edges are left out of ranking and ordering, so a hub no
+two; joined to a closed group, it gets one ghost beside the box on each side
+it needs, and the box's arrow runs from or to it. Ghosts and their edges are left out of ranking and ordering, so a hub no
 longer distorts the layout, and the layout leaves room for them.
 
 ```rust
@@ -847,7 +903,9 @@ touch (other groups' places and the places in no group are drawn like any
 other, and ghost rules still apply). That part is laid out on its own, with
 no other groups packed around it, and the camera frames it again.
 `ViewFilter::groups(["Def", "Board"])` shows a set of groups together, each
-in its frame. The filter names groups only: the nodes in no group are shown
+in its frame. A group the filter shows is drawn open whatever the view
+closes; another group a shown transition touches is drawn as its box when
+the view closes it. The filter names groups only: the nodes in no group are shown
 where a shown transition touches them. Set it from any system:
 
 ```rust
@@ -943,7 +1001,9 @@ firings, and the zebra never leaves the grass.
 `PetritypePlugin` is `MirrorPlugin` + `ThumbnailPlugin` + `RenderPlugin`.
 
 - **`MirrorPlugin`** needs no window. It owns `NetRes`, the `Layout` in `LayoutRes`, the
-  run modes (`RunMode`, `Pace`, `Executor`, `Stepper`), the `ViewIndex`, and
+  run modes (`RunMode`, `Pace`, `Executor`, `Stepper`), the `ViewIndex`, the
+  canvas's closed groups (`ClosedGroups`, and `GroupsAtStart` for how every
+  view starts), and
   the systems that keep `PlaceView`, `TransitionView`, `TokenView` and
   `EdgeView` equal to the net and move tokens with `Tween`s. They are named by
   the `MirrorSystems` set, so your own systems can order against them. Each
@@ -1000,7 +1060,11 @@ over a step by event, back, under play, through a launch and its
 distribution, a jump and the motion off; the colours, the counts, the
 frame, the panes' veils, each kind of entry's journey and the fades are
 tested in the crate, beside the systems that draw them),
-`tests/empty_places.rs` for the drain and survey edges,
+`tests/empty_places.rs` for the drain and survey edges, `tests/groups.rs`
+for groups open and closed in every view (the boxes, their arrows, counts,
+flashes and ghosts, tokens into and out of a box, closing and opening per
+view with tokens in flight, the clicks, the filter, a subnet place in a
+closed group, the Rust runner's state machine and the examples),
 through the shop's script (the survey) and the traffic light's (the
 drain), and on a light with `Go` guarded on green alone, whose drain fires
 on an empty `Waiting`. The legend's tests are in the crate (`src/legend.rs`),

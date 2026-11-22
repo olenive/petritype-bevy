@@ -5,15 +5,16 @@
 //! Nothing here touches a window, a mesh or a font, so [`MirrorPlugin`] runs
 //! under `MinimalPlugins` and every rule it enforces is testable without one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
-use petritype_layout::{GhostSide, Layout, LayoutNode, LayoutTransition, PlaceKind};
+use petritype_layout::{ArrowEnd, GhostSide, Layout, LayoutNode, LayoutTransition, PlaceKind};
 
 use crate::convert::ToBevy;
 use crate::filter;
+use crate::groups::{self, ClosedGroups, GroupsAtStart};
 use crate::inner_views;
 use crate::local_views::{self, LocalViews};
 use crate::pane;
@@ -28,9 +29,10 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostView, GroupView, InPane,
-    PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow,
-    TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
+    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostBeside, GhostView,
+    GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash,
+    TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
+    ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -194,6 +196,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<ViewIndex>()
             .init_resource::<LayoutRes>()
             .init_resource::<ViewFilter>()
+            .init_resource::<GroupsAtStart>()
             .init_resource::<ViewMode>()
             .init_resource::<DirtyPlaces>()
             .init_resource::<LocalViews>()
@@ -304,26 +307,30 @@ impl Plugin for MirrorPlugin {
 /// Lays the net out, spawns one entity per place, transition, edge and
 /// token, and records them in [`ViewIndex`].
 ///
-/// A no-op unless the net's [`Epoch`], or the [`ViewFilter`], differs from
-/// the one the view was built from, which is how it can sit in both `Startup` and `Update`.
-/// A rebuild despawns everything first. The fresh view was read from the
+/// A no-op unless the net's [`Epoch`], the [`ViewFilter`] or the canvas's
+/// [`ClosedGroups`] differs from the one the view was built from, which is
+/// how it can sit in both `Startup` and `Update`. A rebuild despawns
+/// everything first, the tokens on their way into a transition, a port or
+/// a closed group's box among them. The fresh view was read from the
 /// state the pending events led to, so they are not applied: when the net is
-/// a new one they are discarded, and when only the filter changed they are
-/// re-emitted as [`PetritypeEvent`]s for whoever counts them.
-#[allow(clippy::too_many_arguments)]
+/// a new one they are discarded, and when only the filter or the closed
+/// groups changed they are re-emitted as [`PetritypeEvent`]s for whoever
+/// counts them. A net the canvas had not shown before starts with its
+/// groups as [`GroupsAtStart`] says (DESIGN §3.13).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_view(
     mut commands: Commands,
     mut net: NetEvents,
     mut index: ResMut<ViewIndex>,
     mut layout: ResMut<LayoutRes>,
     mut dirty: ResMut<DirtyPlaces>,
-    departing: Query<Entity, (With<Departing>, Without<InPane>)>,
-    filter: Res<ViewFilter>,
+    departing: Query<Entity, (Or<(With<Departing>, With<Entering>)>, Without<InPane>)>,
+    (filter, mut closed, start): (Res<ViewFilter>, ResMut<ClosedGroups>, Res<GroupsAtStart>),
     mut out: MessageWriter<PetritypeEvent>,
 ) {
     let epoch = net.view().epoch();
     let same_net = index.epoch == Some(epoch);
-    if same_net && index.filter == *filter {
+    if same_net && index.filter == *filter && index.closed == *closed.closed() {
         return;
     }
     // Drained first: for a net in process whose canvas shows an inner net,
@@ -347,7 +354,16 @@ fn build_view(
         commands.entity(entity).despawn();
     }
     dirty.0.clear();
-    *index = spawn_view(&mut commands, &view, &mut layout, &filter, None);
+    let shown = groups::shown_net(epoch, view.remote().and_then(RemoteNet::canvas_net));
+    closed.follow(shown, view.groups(), *start);
+    *index = spawn_view(
+        &mut commands,
+        &view,
+        &mut layout,
+        &filter,
+        closed.closed(),
+        None,
+    );
 
     index.epoch = Some(epoch);
     index.filter = filter.clone();
@@ -362,9 +378,15 @@ fn build_view(
 }
 
 /// Lays out the part of `view` the `filter` shows, with the groups the
-/// net declares, and spawns one entity per place, transition, edge, ghost,
-/// open group and token, returning the index of them (its epoch and filter
-/// left for the caller to set).
+/// net declares and those named in `closed` drawn closed, and spawns one
+/// entity per place, transition, edge, ghost, group and token drawn,
+/// returning the index of them (its epoch and filter left for the caller
+/// to set).
+///
+/// A node hidden in a closed group's box has no entity, nor do the tokens
+/// of a place hidden there: the box is one entity, a [`GroupView`], and
+/// each of its arrows one [`EdgeView`], standing for every edge in one
+/// direction between the box and one node or another box (DESIGN §3.13).
 ///
 /// With a `root`, every entity is a child of it and carries [`InPane`]: a
 /// pane's drawing of an inner view, which the canvas's systems leave
@@ -374,6 +396,7 @@ pub(crate) fn spawn_view(
     view: &NetView,
     layout: &mut Layout,
     filter: &ViewFilter,
+    closed: &BTreeSet<String>,
     root: Option<Entity>,
 ) -> ViewIndex {
     let mut index = ViewIndex::default();
@@ -401,8 +424,10 @@ pub(crate) fn spawn_view(
     // framed in it (DESIGN §3.13).
     let groups = view.groups();
     let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
-    // Every group is drawn open, in its frame.
-    layout.closed.clear();
+    // The view's own closed groups, each one box; a group the filter shows
+    // is drawn open whatever this says.
+    layout.closed.clone_from(closed);
+    index.closed = closed.clone();
     // Each place goes to the layout with its kind, so that a subnet place
     // is one node, a box holding the circles of its ports (DESIGN §3.12),
     // and each node with its group.
@@ -430,26 +455,33 @@ pub(crate) fn spawn_view(
     };
 
     for name in layout.group_names().map(str::to_owned).collect::<Vec<_>>() {
-        // An open group has a frame; nothing else does.
-        let Some(bounds) = layout.group_bounds(&name) else {
-            continue;
+        // An open group's entity is just inside its frame's top-left
+        // corner, where the title starts; a closed one's at its box's
+        // centre.
+        let (at, closed) = match (layout.group_bounds(&name), layout.group_box(&name)) {
+            (Some(bounds), _) => (Vec2::new(bounds.min.x + 12.0, bounds.max.y - 8.0), false),
+            (None, Some(drawn)) => (drawn.centre.to_bevy(), true),
+            (None, None) => continue,
         };
-        // Just inside the frame's top-left corner, where the title starts.
-        let corner = Vec2::new(bounds.min.x + 12.0, bounds.max.y - 8.0);
         let mut entity = commands.spawn((
             Name::new(format!("group {name}")),
-            Transform::from_translation(corner.extend(GROUP_Z)),
-            GroupView { name },
+            Transform::from_translation(at.extend(GROUP_Z)),
+            GroupView {
+                name: name.clone(),
+                closed,
+            },
         ));
         in_pane(&mut entity);
         let entity = entity.id();
         index.groups.push(entity);
+        index.by_group.insert(name, entity);
     }
 
     for summary in &places {
         let (place, name) = (&summary.id, &summary.name);
         // A ghosted place of another group has no home node in a filtered
-        // view: its ghosts stand for it.
+        // view: its ghosts stand for it. A place hidden in a closed group's
+        // box has none either, nor do its tokens.
         let Some(centre) = layout.position_of_place(*place).map(ToBevy::to_bevy) else {
             continue;
         };
@@ -506,10 +538,13 @@ pub(crate) fn spawn_view(
         ..
     } in &transitions
     {
-        let centre = layout
+        // One hidden in a closed group's box has no entity.
+        let Some(centre) = layout
             .position_of_transition(*transition)
-            .unwrap_or_default()
-            .to_bevy();
+            .map(ToBevy::to_bevy)
+        else {
+            continue;
+        };
         let mut entity = commands.spawn((
             TransitionView {
                 id: *transition,
@@ -528,27 +563,56 @@ pub(crate) fn spawn_view(
         .ghosts()
         .filter_map(|key| Some((key, layout.ghost_position(key.0, key.1, key.2)?.to_bevy())))
         .collect();
-    for (key, at) in ghosts {
-        let name = places
+    let name_of = |place: PlaceId| {
+        places
             .iter()
-            .find(|place| place.id == key.0)
-            .map(|place| place.name.as_str())
-            .unwrap_or_default();
+            .find(|summary| summary.id == place)
+            .map(|summary| summary.name.clone())
+            .unwrap_or_default()
+    };
+    for (key, at) in ghosts {
         let mut entity = commands.spawn((
             GhostView {
                 place: key.0,
-                transition: key.1,
+                beside: GhostBeside::Transition(key.1),
                 side: key.2,
                 state: PlaceState::Idle,
             },
-            Name::new(format!("ghost {name}")),
+            Name::new(format!("ghost {}", name_of(key.0))),
             Transform::from_translation(at.extend(NODE_Z)),
         ));
         in_pane(&mut entity);
         let entity = entity.id();
         index.ghosts.insert(key, entity);
     }
+    // A ghosted place joined to a closed group: one ghost on each side of
+    // the box it needs.
+    let group_ghosts: Vec<_> = layout
+        .group_ghosts()
+        .filter_map(|(place, group, side)| {
+            let at = layout.group_ghost_position(place, group, side)?.to_bevy();
+            Some(((place, group.to_owned(), side), at))
+        })
+        .collect();
+    for ((place, group, side), at) in group_ghosts {
+        let mut entity = commands.spawn((
+            GhostView {
+                place,
+                beside: GhostBeside::Group(group.clone()),
+                side,
+                state: PlaceState::Idle,
+            },
+            Name::new(format!("ghost {}", name_of(place))),
+            Transform::from_translation(at.extend(NODE_Z)),
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
+        index.group_ghosts.insert((place, group, side), entity);
+    }
 
+    // How each edge of the part is drawn, by its ends, for the closed
+    // groups' arrows that stand for it.
+    let mut kinds: HashMap<(LayoutNode, LayoutNode), EdgeViewKind> = HashMap::new();
     for edge in edges {
         let (from, to, kind) = match edge {
             EdgeInfo::Input {
@@ -574,6 +638,12 @@ pub(crate) fn spawn_view(
             // does not know about is simply not drawn.
             _ => continue,
         };
+        kinds.insert((from, to), kind);
+        // An edge with an end hidden in a closed group's box is drawn as
+        // one of its arrows, below, and one inside a box not at all.
+        if layout.hidden_in(from).is_some() || layout.hidden_in(to).is_some() {
+            continue;
+        }
         let ghosted_edge = [from, to]
             .iter()
             .any(|n| matches!(n, LayoutNode::Place(p) if layout.is_ghosted(*p)));
@@ -610,7 +680,74 @@ pub(crate) fn spawn_view(
         let entity = entity.id();
         index.edges.push(entity);
     }
+
+    // Each arrow of a closed group's box, between the box and the entity
+    // of the node, the ghost beside the box of a ghosted place, or the
+    // other box.
+    for merged in layout.merged_arrows() {
+        let entity_of = |end: &ArrowEnd, other: &ArrowEnd, side: GhostSide| match end {
+            ArrowEnd::Group(group) => index.by_group.get(group).copied(),
+            ArrowEnd::Node(LayoutNode::Transition(t)) => index.transitions.get(t).copied(),
+            ArrowEnd::Node(LayoutNode::Place(p)) => match other {
+                ArrowEnd::Group(group) if layout.is_ghosted(*p) => index
+                    .group_ghosts
+                    .get(&(*p, group.clone(), side))
+                    .or_else(|| index.places.get(p))
+                    .copied(),
+                _ => index.places.get(p).copied(),
+            },
+        };
+        let (Some(from), Some(to)) = (
+            entity_of(&merged.from, &merged.to, GhostSide::Input),
+            entity_of(&merged.to, &merged.from, GhostSide::Output),
+        ) else {
+            continue;
+        };
+        let ghosted = [&merged.from, &merged.to].into_iter().any(
+            |end| matches!(end, ArrowEnd::Node(LayoutNode::Place(p)) if layout.is_ghosted(*p)),
+        );
+        // A box is among the nodes drawn without a frame; an arrow from it
+        // into an open group crosses that group's frame.
+        let part = |end: &ArrowEnd| match end {
+            ArrowEnd::Group(_) => None,
+            ArrowEnd::Node(node) => layout.group_of(*node),
+        };
+        let mut entity = commands.spawn((
+            EdgeView {
+                from,
+                to,
+                kind: merged_kind(merged.edges.iter().filter_map(|edge| kinds.get(edge))),
+                back: merged.back,
+                cross_group: !ghosted && part(&merged.from) != part(&merged.to),
+            },
+            Name::new("closed group's arrow"),
+            Transform::from_xyz(0.0, 0.0, EDGE_Z),
+        ));
+        in_pane(&mut entity);
+        let entity = entity.id();
+        index.edges.push(entity);
+    }
     index
+}
+
+/// How a closed group's arrow is drawn, from the kinds of the edges it
+/// stands for: as they are when they are all of one kind (input edges
+/// reading their place one way, or output edges), and plainly,
+/// [`EdgeViewKind::Merged`], otherwise.
+fn merged_kind<'a>(mut kinds: impl Iterator<Item = &'a EdgeViewKind>) -> EdgeViewKind {
+    let Some(&first) = kinds.next() else {
+        return EdgeViewKind::Merged;
+    };
+    let alike = |kind: &EdgeViewKind| match (first, kind) {
+        (EdgeViewKind::Input(a), EdgeViewKind::Input(b)) => a == *b,
+        (EdgeViewKind::Output { .. }, EdgeViewKind::Output { .. }) => true,
+        _ => false,
+    };
+    if kinds.all(alike) {
+        first
+    } else {
+        EdgeViewKind::Merged
+    }
 }
 
 /// The places, transitions and edges a filter shows.
@@ -758,7 +895,16 @@ impl Apply<'_, '_, '_> {
     ///
     /// Through a ghost of the place, the token travels the arrow to the
     /// ghost, and only then belongs to its slot.
+    ///
+    /// Across an edge with an end hidden in a closed group's box, the token
+    /// travels the box's arrow instead ([`arrive_through_box`](Apply::arrive_through_box)).
     fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<(TransitionId, GhostSide)>) {
+        if let Some((transition, side)) = from
+            && self.through_box(place, transition)
+        {
+            self.arrive_through_box(place, token, transition, side);
+            return;
+        }
         // A place the view does not show has no tokens to draw.
         if !self.index.places.contains_key(&place) {
             return;
@@ -778,10 +924,76 @@ impl Apply<'_, '_, '_> {
         }
         let route = from
             .and_then(|(transition, side)| route::route_out(self.layout, transition, place, side));
-        let origin = route.as_ref().and_then(|route| route.first().copied());
         let via = from
             .and_then(|(transition, side)| self.layout.ghost_position(place, transition, side))
             .map(ToBevy::to_bevy);
+        self.spawn_arriving(place, token, route, via);
+    }
+
+    /// Whether the edge between `place` and `transition` has an end hidden
+    /// in a closed group's box, and so is drawn as one of the box's arrows
+    /// or, with both ends in one box, not at all (DESIGN §3.13).
+    fn through_box(&self, place: PlaceId, transition: TransitionId) -> bool {
+        self.layout.hidden_in(LayoutNode::Place(place)).is_some()
+            || self
+                .layout
+                .hidden_in(LayoutNode::Transition(transition))
+                .is_some()
+    }
+
+    /// A token `transition` put into `place` (`side` being
+    /// [`GhostSide::Output`]), or a failed firing gave back to it
+    /// ([`GhostSide::Input`]), across an edge with an end hidden in a
+    /// closed group's box (DESIGN §3.13). It travels the box's arrow, from
+    /// the transition's centre or from the edge of the box hiding the
+    /// transition ([`route::merged_route_out`]). Into a place hidden in a
+    /// box, or a port, it vanishes at the edge of the box or at the port's
+    /// circle; into a place drawn, it goes on to its slot, through the
+    /// place's ghost beside the box when it is ghosted. With both ends in
+    /// one box nothing travels: the box's count says what changed.
+    fn arrive_through_box(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        transition: TransitionId,
+        side: GhostSide,
+    ) {
+        let Some(route) = route::merged_route_out(self.layout, transition, place, side) else {
+            return;
+        };
+        let hidden = self.layout.hidden_in(LayoutNode::Place(place)).is_some();
+        if hidden || self.index.windows.contains(&place) {
+            self.spawn_entering(place, route);
+            return;
+        }
+        // A place the view does not show has no tokens to draw.
+        if !self.index.places.contains_key(&place) {
+            return;
+        }
+        self.dirty.0.insert(place);
+        if self.index.tokens.contains_key(&token) {
+            return;
+        }
+        let via = self
+            .layout
+            .hidden_in(LayoutNode::Transition(transition))
+            .and_then(|group| self.layout.group_ghost_position(place, group, side))
+            .map(ToBevy::to_bevy);
+        self.spawn_arriving(place, token, Some(route), via);
+    }
+
+    /// Spawns the entity for a token now in `place`: along `route` to its
+    /// slot, which the layout pass adds, after waiting
+    /// [`hold`](Apply::hold), through the ghost at `via` when it comes
+    /// through one; without a route, snapping into its slot.
+    fn spawn_arriving(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        route: Option<Vec<Vec2>>,
+        via: Option<Vec2>,
+    ) {
+        let origin = route.as_ref().and_then(|route| route.first().copied());
         let label = self.view.label(place, token).unwrap_or_default();
         let start = origin
             .or_else(|| self.layout.position_of_place(place).map(ToBevy::to_bevy))
@@ -842,26 +1054,40 @@ impl Apply<'_, '_, '_> {
     ///
     /// Through a ghost of the place it starts at the ghost, not at its slot,
     /// and a transition the view does not show (it is filtered out) takes
-    /// the token without a journey.
+    /// the token without a journey. A transition hidden in a closed group's
+    /// box takes it along the box's arrow to the edge of the box, where it
+    /// vanishes, from the place's ghost beside the box when the place is
+    /// ghosted (DESIGN §3.13).
     fn depart(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
-        // A port's tokens have no discs: one taken leaves from the port's
-        // circle along the arrow.
-        if self.index.windows.contains(&place) {
-            self.leave_port(place, token, transition);
+        // A port's tokens have no discs, nor do a hidden place's: one taken
+        // leaves from the port's circle, or the box's edge, along the arrow.
+        if self.index.windows.contains(&place)
+            || self.layout.hidden_in(LayoutNode::Place(place)).is_some()
+        {
+            self.leave_unseen(place, token, transition);
             return;
         }
         self.dirty.0.insert(place);
         let Some(entity) = self.index.tokens.remove(&token) else {
             return;
         };
-        if self.layout.position_of_transition(transition).is_none() {
+        let boxed = self
+            .layout
+            .hidden_in(LayoutNode::Transition(transition))
+            .map(str::to_owned);
+        if self.layout.position_of_transition(transition).is_none() && boxed.is_none() {
             self.commands.entity(entity).despawn();
             return;
         }
-        let ghost = self
-            .layout
-            .ghost_position(place, transition, GhostSide::Input)
-            .map(ToBevy::to_bevy);
+        let ghost = match &boxed {
+            Some(group) => self
+                .layout
+                .group_ghost_position(place, group, GhostSide::Input),
+            None => self
+                .layout
+                .ghost_position(place, transition, GhostSide::Input),
+        }
+        .map(ToBevy::to_bevy);
         // The way it still has to go to reach its place, and how long it
         // has yet to wait before going.
         let (mut route, wait) = match (ghost, self.transforms.get(entity)) {
@@ -880,7 +1106,11 @@ impl Apply<'_, '_, '_> {
         };
         let from = route.first().copied().unwrap_or_default();
         let reached = route.last().copied().unwrap_or_default();
-        let onward = route::route_in(self.layout, reached, place, transition).unwrap_or_default();
+        let onward = match boxed {
+            Some(_) => route::merged_route_in(self.layout, Some(reached), place, transition),
+            None => route::route_in(self.layout, reached, place, transition),
+        }
+        .unwrap_or_default();
         route.extend(onward.into_iter().skip(1));
         let mut entity = self.commands.entity(entity);
         entity
@@ -922,10 +1152,18 @@ impl Apply<'_, '_, '_> {
         let Some(route) = route::route_out(self.layout, transition, place, side) else {
             return;
         };
+        self.spawn_entering(place, route);
+    }
+
+    /// A token travelling `route` into `place`, whose tokens the view does
+    /// not draw, a port or a place hidden in a closed group's box, and
+    /// going out of sight at its end ([`Entering`]), after waiting
+    /// [`hold`](Apply::hold).
+    fn spawn_entering(&mut self, place: PlaceId, route: Vec<Vec2>) {
         let start = route.first().copied().unwrap_or_default();
         let mut entity = self.commands.spawn((
             Entering { place },
-            Name::new("token entering a port"),
+            Name::new("token entering"),
             Transform::from_translation(start.extend(TOKEN_Z)),
             Tween::along(route, self.tween).delayed(self.hold),
         ));
@@ -934,20 +1172,28 @@ impl Apply<'_, '_, '_> {
         }
     }
 
-    /// A token taken from the port `place` by `transition`: it leaves the
-    /// port's circle along the input arrow to the transition's centre, as
-    /// a [`Departing`] token, which a step waits for as for any other.
-    fn leave_port(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
-        let Some(at) = self.layout.position_of_place(place).map(ToBevy::to_bevy) else {
+    /// A token taken by `transition` from `place`, whose tokens the view
+    /// does not draw: a port's circle (DESIGN §3.12), or a place hidden in
+    /// a closed group's box (DESIGN §3.13). It leaves the circle, or the
+    /// edge of the box, along the arrow to the transition's centre, or to
+    /// the edge of the box hiding the transition, as a [`Departing`]
+    /// token, which a step waits for as for any other. Between two nodes
+    /// of one box nothing travels.
+    fn leave_unseen(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
+        let at = self.layout.position_of_place(place).map(ToBevy::to_bevy);
+        let route = if self.through_box(place, transition) {
+            route::merged_route_in(self.layout, at, place, transition)
+        } else {
+            at.and_then(|at| route::route_in(self.layout, at, place, transition))
+        };
+        let Some(route) = route else {
             return;
         };
-        let Some(route) = route::route_in(self.layout, at, place, transition) else {
-            return;
-        };
+        let start = route.first().copied().unwrap_or_default();
         let mut entity = self.commands.spawn((
             Departing { transition, token },
-            Name::new("token leaving a port"),
-            Transform::from_translation(at.extend(TOKEN_Z)),
+            Name::new("token leaving"),
+            Transform::from_translation(start.extend(TOKEN_Z)),
             Tween::along(route, self.tween),
         ));
         if let Some(root) = self.root {
@@ -1116,6 +1362,16 @@ fn mirror_events(
 }
 
 impl Apply<'_, '_, '_> {
+    /// Flashes the box of the closed group hiding `transition`, which just
+    /// fired, if one does (DESIGN §3.13).
+    fn flash_group(&mut self, transition: TransitionId) {
+        if let Some(group) = self.layout.hidden_in(LayoutNode::Transition(transition))
+            && let Some(&entity) = self.index.by_group.get(group)
+        {
+            self.commands.entity(entity).insert(GroupFlash::default());
+        }
+    }
+
     /// Applies one event to the drawing.
     pub(crate) fn event(&mut self, event: &NetEvent) {
         match event {
@@ -1124,13 +1380,17 @@ impl Apply<'_, '_, '_> {
                 consumed,
                 produced,
             } => {
+                self.flash_group(*transition);
                 self.consumed(*transition, consumed);
                 self.produced(*transition, produced);
             }
             NetEvent::Launched {
                 transition,
                 consumed,
-            } => self.consumed(*transition, consumed),
+            } => {
+                self.flash_group(*transition);
+                self.consumed(*transition, consumed);
+            }
             NetEvent::Distributed {
                 transition,
                 produced,
@@ -1155,6 +1415,7 @@ impl Apply<'_, '_, '_> {
                 if let Some(&entity) = self.index.transitions.get(transition) {
                     self.commands.entity(entity).insert(Flash::default());
                 }
+                self.flash_group(*transition);
             }
             NetEvent::Added { place, token } => self.arrive(*place, *token, None),
             NetEvent::Removed { place, token } => self.vanish(*place, *token),
@@ -1466,14 +1727,21 @@ fn mirror_ghost_states(
     }
 }
 
-/// Times out the failure flashes, and the flashes of the boxes whose
-/// subnets fired.
+/// Times out the failure flashes, the flashes of the boxes whose subnets
+/// fired, and those of the closed groups' boxes.
 fn tick_flash(
     mut commands: Commands,
     time: Res<Time>,
     mut flashing: Query<(Entity, &mut Flash)>,
     mut boxes: Query<(Entity, &mut SubnetFlash)>,
+    mut groups: Query<(Entity, &mut GroupFlash)>,
 ) {
+    for (entity, mut flash) in &mut groups {
+        flash.0.tick(time.delta());
+        if flash.0.is_finished() {
+            commands.entity(entity).remove::<GroupFlash>();
+        }
+    }
     for (entity, mut flash) in &mut flashing {
         flash.0.tick(time.delta());
         if flash.0.is_finished() {

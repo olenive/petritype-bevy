@@ -157,14 +157,16 @@ pub struct Departing {
     pub token: TokenId,
 }
 
-/// A token on its way out of a transition into a port of a subnet place,
-/// whose circle holds no tokens of its own (DESIGN §3.12): it travels the
-/// arrow to the circle and is despawned when its [`Tween`] ends there. It
-/// stands for no token the view keeps: the port's tokens are the subnet's,
-/// under the subnet's ids.
+/// A token on its way into a place whose tokens the view does not draw: a
+/// port of a subnet place, whose circle holds no tokens of its own (DESIGN
+/// §3.12), or a place hidden in a closed group's box (DESIGN §3.13). It
+/// travels the arrow to the circle, or to the edge of the box, and is
+/// despawned when its [`Tween`] ends there. It stands for no token the view
+/// keeps: the port's tokens are the subnet's, under the subnet's ids, and a
+/// closed group's are counted on its box.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entering {
-    /// The port it goes into.
+    /// The place it goes into: the port, or the place hidden in the box.
     pub place: PlaceId,
 }
 
@@ -178,6 +180,21 @@ pub struct SubnetFlash(
 );
 
 impl Default for SubnetFlash {
+    fn default() -> Self {
+        Self(Timer::new(FLASH_DURATION, TimerMode::Once))
+    }
+}
+
+/// A countdown on a closed group's box, one of whose transitions just fired
+/// (DESIGN §3.13): the box is ringed in the theme's firing colour until it
+/// runs out.
+#[derive(Component, Debug)]
+pub struct GroupFlash(
+    /// The countdown, ticked with `Time::delta`.
+    pub Timer,
+);
+
+impl Default for GroupFlash {
     fn default() -> Self {
         Self(Timer::new(FLASH_DURATION, TimerMode::Once))
     }
@@ -434,21 +451,35 @@ impl Tween {
 }
 
 /// The entity for one ghost of a ghosted place: a small copy of it beside one
-/// transition, which the edge between the two runs to instead of the place.
+/// transition, which the edge between the two runs to instead of the place,
+/// or beside a closed group's box, which the arrow between the place and
+/// the box runs from or to (DESIGN §3.13).
 ///
 /// A ghost holds no tokens. It mirrors the highlight of the place it
 /// belongs to, and hovering or selecting it is hovering or selecting that
 /// place. See [`Ghosting`](crate::Ghosting).
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct GhostView {
     /// The place this is a ghost of.
     pub place: PlaceId,
-    /// The transition it sits beside.
-    pub transition: TransitionId,
-    /// Which side of the transition: the ghost of an input or of an output.
+    /// What it sits beside.
+    pub beside: GhostBeside,
+    /// Which side of the transition or the box: the ghost of an input or
+    /// of an output.
     pub side: GhostSide,
     /// The home place's highlight, copied every frame.
     pub state: PlaceState,
+}
+
+/// What a [`GhostView`] sits beside.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GhostBeside {
+    /// A transition joined to the place.
+    Transition(TransitionId),
+    /// The box of the closed group of this name, whose members are joined
+    /// to the place: one ghost on each side the place needs, whatever the
+    /// number of members.
+    Group(String),
 }
 
 /// A token on its way through a ghosted edge into its place: it travels to
@@ -460,28 +491,39 @@ pub struct ViaGhost(
     pub Vec2,
 );
 
-/// The entity for one open group of the [`Layout`](crate::Layout) a view
-/// is drawn with: the frame the renderer draws, with a dashed outline,
-/// around the group's places and transitions, and its title (DESIGN
-/// §3.13).
+/// The entity for one group of the [`Layout`](crate::Layout) a view is
+/// drawn with (DESIGN §3.13): an open group's frame, or a closed group's
+/// box.
 ///
 /// A group is a named set of places and transitions of one net, set in its
-/// definition, that only drawings read. It sits just inside the frame's
-/// top-left corner, where the title starts; the frame itself is read from
-/// the layout with [`group_bounds`](crate::Layout::group_bounds). The nodes
-/// in no group have no frame and no entity of this kind.
+/// definition, that only drawings read. Open, it is the frame the renderer
+/// draws with a dashed outline around the group's places and transitions,
+/// and its title: the entity sits just inside the frame's top-left corner,
+/// where the title starts, and the frame itself is read from the layout
+/// with [`group_bounds`](crate::Layout::group_bounds). Closed, it is one
+/// box with a dashed outline, the group's name and the count of tokens in
+/// its places, which the arrows of its members end at: the entity sits at
+/// the box's centre, read from the layout with
+/// [`group_box`](crate::Layout::group_box), and the members have no entity
+/// of their own. The nodes in no group have no entity of this kind.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct GroupView {
     /// The group's name, as the net declares it, whole: any string, the
     /// empty one included.
     pub name: String,
+    /// Whether the view draws it closed, as one box.
+    pub closed: bool,
 }
 
-/// The entity for one edge, between the two entities it joins.
+/// The entity for one edge, between the two entities it joins, or for one
+/// arrow of a closed group's box, which stands for every edge in one
+/// direction between the box and one node or between two boxes (DESIGN
+/// §3.13).
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeView {
     /// Where the arrow starts: the place (or its ghost, if the place is
-    /// ghosted) for an input edge, the transition for an output one.
+    /// ghosted) for an input edge, the transition for an output one, or a
+    /// closed group's box ([`GroupView`]).
     pub from: Entity,
     /// Where the arrow ends.
     pub to: Entity,
@@ -497,7 +539,13 @@ pub struct EdgeView {
     pub cross_group: bool,
 }
 
-/// The two directions an [`EdgeView`] can have, carrying what each one knows.
+/// The two directions an [`EdgeView`] can have, carrying what each one
+/// knows, and the arrow of a closed group that stands for edges of both.
+///
+/// A closed group's arrow is drawn as the edges it stands for would be
+/// when they are all of one kind: input edges that read their place in one
+/// way, or output edges, its slot then its first edge's. Otherwise it is
+/// [`Merged`](EdgeViewKind::Merged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EdgeViewKind {
     /// place → transition, with how the transition reads the place.
@@ -507,6 +555,10 @@ pub enum EdgeViewKind {
         /// The place's index among the transition's declared outputs.
         slot: usize,
     },
+    /// A closed group's arrow standing for edges of more than one kind,
+    /// between two boxes or between a box and a node: drawn plainly, solid,
+    /// in the edge colour with an open head.
+    Merged,
 }
 
 /// Which part of the net the view shows.
@@ -532,6 +584,10 @@ pub enum EdgeViewKind {
 /// With a set, the ghosting rules apply to the set as a whole. A ghosted
 /// place of a group outside the set has ghosts and no home node; one inside
 /// the set keeps its home. Every node is drawn under its whole name.
+///
+/// A group the filter shows is drawn open whatever the view closes
+/// ([`ClosedGroups`](crate::ClosedGroups)); another group of the part that
+/// the view closes is drawn as its box, as the layout draws it.
 ///
 /// A group the net does not have shows everything, and so does an empty
 /// set or one none of whose names match anything, so a typo does not blank
@@ -637,12 +693,18 @@ pub struct ViewIndex {
     pub tokens: HashMap<TokenId, Entity>,
     /// One entity per edge, in the order the source reported them.
     pub edges: Vec<Entity>,
-    /// One entity per ghost, by the place, the transition and the side.
+    /// One entity per ghost beside a transition, by the place, the
+    /// transition and the side.
     pub ghosts: HashMap<(PlaceId, TransitionId, GhostSide), Entity>,
-    /// One entity per open group drawn in a frame, in the layout's order:
-    /// the order the net declares its groups in. Empty for a net with no
-    /// groups.
+    /// One entity per ghost beside a closed group's box, by the place, the
+    /// group and the side.
+    pub group_ghosts: HashMap<(PlaceId, String, GhostSide), Entity>,
+    /// One entity per group drawn, an open one's frame or a closed one's
+    /// box, in the layout's order: the order the net declares its groups
+    /// in. Empty for a net with no groups.
     pub groups: Vec<Entity>,
+    /// The same entities, by the group's name.
+    pub(crate) by_group: HashMap<String, Entity>,
     /// The places in declaration order.
     pub place_order: Vec<PlaceId>,
     /// The transitions in declaration order.
@@ -655,6 +717,8 @@ pub struct ViewIndex {
     pub(crate) epoch: Option<Epoch>,
     /// The filter this view was built with.
     pub(crate) filter: ViewFilter,
+    /// The groups this view was built with closed (DESIGN §3.13).
+    pub(crate) closed: BTreeSet<String>,
 }
 
 impl ViewIndex {

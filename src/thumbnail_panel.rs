@@ -78,7 +78,8 @@
 //! framing its net by itself until its next Fit, as a pan with the mouse
 //! does. A click on the canvas's picture pans the canvas's camera, the node
 //! at the centre of the canvas; a node the drawing does not show, under a
-//! [`ViewFilter`](crate::ViewFilter), is not panned to. A click on a pane's
+//! [`ViewFilter`](crate::ViewFilter), is not panned to, and one hidden in a
+//! closed group's box pans to the box (DESIGN §3.13). A click on a pane's
 //! picture pans that pane's own camera, the side panel's or the inner
 //! window's, the node at the centre of the room the pane's fit frames its
 //! drawing in; panes have no view filter. The side panel and an inner
@@ -99,6 +100,7 @@ use crate::camera::{FitMargin, ViewCamera, canvas_right_inset, canvas_room, cent
 use crate::controls::{BAR_HEIGHT, ControlButton, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
+use crate::groups::drawn_at;
 use crate::inner_nets::{InnerNets, Inners};
 use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::LayoutRes;
@@ -1520,7 +1522,8 @@ pub(crate) fn cell_at(at: Vec2, columns: usize, rows: usize) -> Option<(usize, u
 /// net by itself until its next Fit, as a pan with the mouse does. For the
 /// canvas's picture, the canvas's camera, the node at the centre of the
 /// room the drawing has; a node the drawing does not show is not panned
-/// to. For a pane's picture, the pane's own camera, the side panel's or an
+/// to, and one hidden in a closed group's box pans to the box, in a pane as
+/// on the canvas. For a pane's picture, the pane's own camera, the side panel's or an
 /// inner window's, the node at the centre of the room its fit frames the
 /// drawing in ([`pane_room`]); when the side panel and an inner window show
 /// the same inner net they share its view and its picture, and both pan. A
@@ -1576,7 +1579,8 @@ fn click_thumbnail(
         };
         match picture.of {
             PictureOf::Canvas => {
-                let Some(target) = layout.position_of(node).map(ToBevy::to_bevy) else {
+                // A node hidden in a closed group's box: the box.
+                let Some(target) = drawn_at(&layout, node).map(ToBevy::to_bevy) else {
                     continue;
                 };
                 view.auto_fit = false;
@@ -1607,7 +1611,7 @@ fn click_thumbnail(
                     if pane.view() != Some(id) {
                         continue;
                     }
-                    let Some(position) = pane.layout().position_of(node) else {
+                    let Some(position) = drawn_at(pane.layout(), node) else {
                         continue;
                     };
                     let target = pane.origin() + position.to_bevy();
