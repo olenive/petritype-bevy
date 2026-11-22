@@ -831,10 +831,10 @@ declares them, packed in rows into the shape that fills a landscape window
 best, `Layout::group_gap` apart. An edge that crosses a frame is drawn
 straight, fainter, and plays no part in ranking. A subnet place in a group
 is drawn inside its frame as anywhere else. Every node is drawn under its
-whole name: no character in a name means anything. Setting
-`Layout::fit_labels` also spaces the nodes of a rank so that the name beside
-each (estimated from its length) fits between it and its neighbour, which
-the default does not. `Layout::group_names`, `group_bounds` and `group_of`
+whole name: no character in a name means anything. The nodes of a rank are
+spaced so that the name beside each (estimated from its length) fits between
+it and its neighbour; setting `Layout::fit_labels` to `false` spaces them
+evenly whatever their names. `Layout::group_names`, `group_bounds` and `group_of`
 expose the result (the bounds include room for labels and a title strip),
 and each framed group is a `GroupView` entity. A net with no groups is drawn
 as it always was. `cargo run --example hike` shows two groups round the
