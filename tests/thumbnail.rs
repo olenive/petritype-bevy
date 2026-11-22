@@ -9,11 +9,11 @@ mod common;
 use common::*;
 use petritype::style::Rgb;
 use petritype::{BuildError, Marking};
-use petritype_activity::{Delta, Entry, EventLog, Record, Thumbnail};
+use petritype_activity::{Delta, Entry, EventLog, Grid, Record, Thumbnail};
 use petritype_bevy::{
-    Activities, Executor, History, HistoryMode, LastSave, LayoutNode, NetActivity, NetFactory,
-    NetRes, RecordSettings, ResetNet, RunMode, SaveRecord, StepPhase, Stepper, Theme,
-    ThumbnailImage, ThumbnailPlugin,
+    Activities, Executor, Ghosting, History, HistoryMode, LastSave, Layout, LayoutNode, LayoutRes,
+    NetActivity, NetFactory, NetRes, RecordSettings, ResetNet, RunMode, SaveRecord, StepPhase,
+    Stepper, Theme, ThumbnailImage, ThumbnailPlugin,
 };
 
 /// `A -> Move -> B -> Pass -> C`, seeded into `A`, resettable.
@@ -65,6 +65,103 @@ fn local(net: Net) -> App {
         });
     app.update();
     app
+}
+
+/// Two groups and a hub: `In A -> Go A -> Out A` in the group `A`, `In B
+/// -> Go B -> Mid B -> Next B -> Out B` in `B`, and `Hub`, in no group,
+/// read by both `Go`s.
+fn grouped() -> Net {
+    let mut b = NetBuilder::new();
+    let a = b.group("A");
+    let group_b = b.group("B");
+    let a_in = b.place::<u32>("In A");
+    let a_out = b.place::<u32>("Out A");
+    let b_in = b.place::<u32>("In B");
+    let b_mid = b.place::<u32>("Mid B");
+    let b_out = b.place::<u32>("Out B");
+    let hub = b.place::<u32>("Hub");
+    for place in [a_in, a_out] {
+        b.in_group(a, place);
+    }
+    for place in [b_in, b_mid, b_out] {
+        b.in_group(group_b, place);
+    }
+    b.transition(
+        "Go A",
+        (TakeEdge(a_in), TakeEdge(hub)),
+        (a_out,),
+        |n: u32, _: u32| (n,),
+    )
+    .group(a);
+    b.transition(
+        "Go B",
+        (TakeEdge(b_in), TakeEdge(hub)),
+        (b_mid,),
+        |n: u32, _: u32| (n,),
+    )
+    .group(group_b);
+    b.transition("Next B", (TakeEdge(b_mid),), (b_out,), |n: u32| (n,))
+        .group(group_b);
+    b.build().expect("the net builds")
+}
+
+#[test]
+fn the_grid_packs_the_nodes_in_no_group_first_and_then_each_group_apart_all_open() {
+    let net = grouped();
+    let ghosted = || Layout::default().with_ghosting(Ghosting::named(["Hub"]));
+    // The canvas's layout asks for `B` closed: the grid is the overview,
+    // and packs every group open whatever a view closes.
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+        .add_plugins((MirrorPlugin, ThumbnailPlugin))
+        .insert_resource(NetRes(grouped()))
+        .insert_resource(LayoutRes(ghosted().with_closed(["B"])));
+    app.update();
+    let grid = shown(&app).grid();
+    let mut whole = ghosted();
+    whole.compute(&net);
+    assert_eq!(*grid, Grid::from_layout(&whole, &net.topology()));
+    assert_eq!(
+        grid.cells().len(),
+        net.places().count() + net.transitions().count(),
+        "a cell for every node"
+    );
+    // The hub, in no group, first, at the top left; each group's cells
+    // apart from the others'.
+    let hub = grid
+        .cell_of(place(net.place_named("Hub").unwrap()))
+        .unwrap();
+    assert_eq!((hub.column, hub.row), (0, 0));
+    let group_of = |name: &str| name.rsplit_once(' ').map(|(_, group)| group.to_owned());
+    let mut boxes: std::collections::HashMap<Option<String>, (usize, usize, usize, usize)> =
+        Default::default();
+    for cell in grid.cells() {
+        let group = if cell.name == "Hub" {
+            None
+        } else {
+            group_of(&cell.name)
+        };
+        let b = boxes
+            .entry(group)
+            .or_insert((cell.column, cell.row, cell.column, cell.row));
+        *b = (
+            b.0.min(cell.column),
+            b.1.min(cell.row),
+            b.2.max(cell.column),
+            b.3.max(cell.row),
+        );
+    }
+    assert_eq!(boxes.len(), 3, "A, B and the nodes in none");
+    let list: Vec<_> = boxes.values().collect();
+    for (i, a) in list.iter().enumerate() {
+        for b in &list[i + 1..] {
+            assert!(
+                a.2 < b.0 || b.2 < a.0 || a.3 < b.1 || b.3 < a.1,
+                "{a:?} {b:?}"
+            );
+        }
+    }
 }
 
 fn shown(app: &App) -> &NetActivity {

@@ -46,6 +46,17 @@
 //! level's own net, its ports drawn with a second ring; a hero the world
 //! puts into a lobby shows inside at once.
 //!
+//! A net's groups, named sets of its places and transitions that only
+//! drawings read, come with the net and are drawn in every view, each in a
+//! frame with a dashed outline, with no flag to ask for them. The
+//! conformance net `groups` has two, and a box whose net has one of its
+//! own, under either runner:
+//!
+//! ```text
+//! cargo run --example remote -- --net groups -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.groups
+//! cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
+//! ```
+//!
 //! The view is empty for the moment it takes the process to load the net;
 //! the status line says how far it has got. Then the controls ask the
 //! process to do what the `parcel` example does itself: **Step** and
@@ -115,9 +126,11 @@ With --attach, shows the net a running program hosts at ADDRESS (for example
 127.0.0.1:7878), read-only: the program fires it, the view watches. It takes
 nothing else.
 
-The conformance net under the Python runner, and its world of two levels:
+The conformance net under the Python runner, its world of two levels, and
+its net of groups:
   cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
   cargo run --example remote -- --net levels -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.levels
+  cargo run --example remote -- --net groups -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.groups
 
 Under the Rust runner's example binary, built first with
   cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
@@ -125,13 +138,15 @@ then:
   cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
+  cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
 
 Keys: Right steps, Space toggles Repeat Step, R resets, T switches the theme,
 F frames the net, I shows the inspector, Escape clears the selection. A token
 that holds nets (transit's vehicles) is badged with the tokens inside: select
 it and press Enter to show its inner net, Backspace to go back up, over a
 pipe or --server alike. A subnet place (levels' levels) is a box: select it
-and press Enter to show its subnet.
+and press Enter to show its subnet. A net's groups are framed, each under
+its name.
 
 A net on a server:
   PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID";

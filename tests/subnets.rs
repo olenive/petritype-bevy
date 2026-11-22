@@ -21,8 +21,8 @@ mod common;
 use common::*;
 use petritype::KeyValue;
 use petritype_bevy::{
-    Activities, CanvasClick, Clustering, Entering, InnerWindows, Layout, LayoutNode, LayoutRes,
-    NetRes, OpenSubnetWindow, Pane, PlaceKind, PlaceView, PortRing, RunMode, SidePanel, Stepper,
+    Activities, CanvasClick, Entering, InnerWindows, LayoutNode, LayoutRes, NetRes,
+    OpenSubnetWindow, Pane, PlaceKind, PlaceView, PortRing, RunMode, SidePanel, Stepper,
     SubnetFlash, ThumbnailPlugin, ToBevy, TokenFilter, Tween, ViewFilter,
 };
 
@@ -63,12 +63,23 @@ struct World {
 
 /// The world, `heroes` at its door, resettable.
 fn world(heroes: u32) -> (Net, World) {
+    world_with(heroes, None)
+}
+
+/// The world, with both levels in the group `levels` names when it names
+/// one, and every other node in no group.
+fn world_with(heroes: u32, levels: Option<&str>) -> (Net, World) {
     let mut b = NetBuilder::new();
     b.resettable();
+    let group = levels.map(|name| b.group(name));
     let door = b.place::<u32>("Door");
     let outside = b.place::<u32>("Outside");
     let level_1 = b.subnet_place("Level 1", level());
     let level_2 = b.subnet_place("Level 2", level());
+    if let Some(group) = group {
+        b.in_group(group, level_1);
+        b.in_group(group, level_2);
+    }
     let lobby_1 = b.port_of::<u32>(level_1, "Lobby");
     let exit_1 = b.port_of::<u32>(level_1, "Exit Hall");
     let lobby_2 = b.port_of::<u32>(level_2, "Lobby");
@@ -572,22 +583,18 @@ fn a_subnet_inside_a_subnet_opens_from_the_opened_one_and_runs_two_levels_down()
 }
 
 #[test]
-fn a_cluster_filter_shows_a_box_with_all_its_ports() {
-    let (net, w) = world(1);
+fn a_group_filter_shows_a_box_with_all_its_ports() {
+    // `Level 1` and `Level 2` in the group `Levels`; `Door`, `Outside` and
+    // the transitions in none. A port is in its box's group.
+    let (net, w) = world_with(1, Some("Levels"));
     let mut app = in_process(net);
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix(' ')),
-    ));
-    // `Level 1` and `Level 2` cluster under `Level`; `Door` and `Outside`
-    // in the unnamed one. A port is in its box's cluster.
-    app.insert_resource(ViewFilter::cluster("Level"));
+    app.insert_resource(ViewFilter::group("Levels"));
     tick(&mut app);
     let index = app.world().resource::<ViewIndex>();
     for place in [w.level_1, w.lobby_1, w.exit_1, w.level_2, w.lobby_2] {
         assert!(index.places.contains_key(&place), "{place:?} is shown");
     }
-    // The world's transitions are of the unnamed cluster: their places
-    // are not shown.
+    // The world's transitions are in no group: their places are not shown.
     assert!(!index.places.contains_key(&w.door));
 }
 
@@ -708,21 +715,28 @@ fn the_world_runs_to_its_end_under_either_mode_drawn_as_it_goes() {
 
 #[test]
 fn a_port_the_view_filter_hides_never_takes_a_shown_token_of_the_same_id() {
-    // `Shown/Yard` holds the world's token 0; the level's lobby holds the
-    // level's token 0, which `Hidden/Take` takes, in a cluster not shown.
+    // `Yard`, in the group `Shown`, holds the world's token 0; the level's
+    // lobby holds the level's token 0, which `Take` takes, in the group
+    // `Hidden`, which is not shown.
     let mut level = NetBuilder::new();
     let lobby = level.place::<u32>("Lobby");
     level.port(lobby);
     level.seed(lobby, [9]);
     let level = level.build().expect("a level");
     let mut b = NetBuilder::new();
-    let yard = b.place::<u32>("Shown/Yard");
+    let shown = b.group("Shown");
+    let hidden = b.group("Hidden");
+    let yard = b.place::<u32>("Yard");
+    b.in_group(shown, yard);
     b.seed(yard, [1]);
-    let out = b.place::<u32>("Hidden/Out");
-    let inside = b.subnet_place("Hidden/Level", level);
+    let out = b.place::<u32>("Out");
+    b.in_group(hidden, out);
+    let inside = b.subnet_place("Level", level);
+    b.in_group(hidden, inside);
     let lobby = b.port_of::<u32>(inside, "Lobby");
     b.stepping(inside, petritype::Stepping::Passive);
-    b.transition("Hidden/Take", (TakeEdge(lobby),), (out,), |n: u32| (n,));
+    b.transition("Take", (TakeEdge(lobby),), (out,), |n: u32| (n,))
+        .group(hidden);
     let net = b.build().expect("a world");
     assert_eq!(
         net.tokens(yard.id()).next().map(|(id, _)| id),
@@ -733,10 +747,7 @@ fn a_port_the_view_filter_hides_never_takes_a_shown_token_of_the_same_id() {
         Some(token(0))
     );
     let mut app = in_process(net);
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix('/')),
-    ));
-    app.insert_resource(ViewFilter::cluster("Shown"));
+    app.insert_resource(ViewFilter::group("Shown"));
     tick(&mut app);
     assert_eq!(
         canvas_tokens(&mut app),

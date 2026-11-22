@@ -19,8 +19,8 @@ mod common;
 use common::*;
 use petritype::{EdgeInfo, EdgeKind, Filter, KeyValue};
 use petritype_bevy::{
-    CanvasClick, Clustering, EdgeView, EdgeViewKind, Executor, FilterBar, FilteredOut,
-    HiddenTokens, Layout, LayoutRes, NetRes, StepPhase, Stepper, ToBevy, TokenFilter, ViewFilter,
+    CanvasClick, EdgeView, EdgeViewKind, Executor, FilterBar, FilteredOut, HiddenTokens, LayoutRes,
+    NetRes, StepPhase, Stepper, ToBevy, TokenFilter, ViewFilter,
 };
 
 const FOREST: PlaceId = PlaceId::new(0);
@@ -72,9 +72,10 @@ fn rust_describe() -> Value {
 }
 
 /// The seed as `get_state` sends it at `version`, each place and
-/// transition named by `name` from its usual name. `listed` caps how many
+/// transition in the group `group` gives for its name, if any, the groups
+/// declared in the order of their first members. `listed` caps how many
 /// tokens of each place are listed, the counts staying true.
-fn wildlife_state(version: u64, listed: usize, name: fn(&str) -> String) -> Value {
+fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'static str>) -> Value {
     let mut marking = serde_json::Map::new();
     for habitat in HABITATS {
         let tokens: Vec<Value> = (0..SEED.len())
@@ -83,48 +84,70 @@ fn wildlife_state(version: u64, listed: usize, name: fn(&str) -> String) -> Valu
             .collect();
         let count = tokens.len();
         let tokens: Vec<Value> = tokens.into_iter().take(listed).collect();
-        marking.insert(name(habitat), json!({"count": count, "tokens": tokens}));
+        marking.insert(
+            habitat.to_string(),
+            json!({"count": count, "tokens": tokens}),
+        );
     }
+    let mut groups: Vec<&str> = Vec::new();
+    let mut node = |name: &str, fields: Value| {
+        let mut node = fields;
+        node["name"] = json!(name);
+        if let Some(group) = group(name) {
+            node["group"] = json!(group);
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        node
+    };
     let places: Vec<Value> = HABITATS
         .iter()
         .map(|habitat| {
-            json!({"name": name(habitat), "type_name": "wildlife::Species",
-                   "serializable": true, "key_names": ["species", "class", "diet"]})
+            node(
+                habitat,
+                json!({"type_name": "wildlife::Species", "serializable": true,
+                       "key_names": ["species", "class", "diet"]}),
+            )
         })
         .collect();
-    let p = name;
+    let transitions: Vec<Value> = ["Migrate", "Settle", "Spread", "Decline"]
+        .into_iter()
+        .map(|transition| node(transition, json!({})))
+        .collect();
+    let mut topology = json!({
+        "places": places,
+        "transitions": transitions,
+        "edges": [
+            {"place": "Forest", "transition": "Migrate", "direction": "in",
+             "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
+            {"place": "Migrating", "transition": "Migrate", "direction": "out"},
+            {"place": "Migrating", "transition": "Settle", "direction": "in", "kind": "take"},
+            {"place": "Forest", "transition": "Settle", "direction": "out", "slot": 0},
+            {"place": "Wetland", "transition": "Settle", "direction": "out", "slot": 1},
+            {"place": "Savanna", "transition": "Spread", "direction": "in",
+             "kind": "mutate_where", "filter": {"clauses": [{"key": "class", "param": "season"}],
+                                                "places": ["Savanna", "Nowhere"]}},
+            {"place": "Reef", "transition": "Spread", "direction": "out"},
+            {"place": "Forest", "transition": "Decline", "direction": "in", "kind": "mutate"},
+        ],
+    });
+    if !groups.is_empty() {
+        topology["groups"] = json!(groups);
+    }
     json!({
         "protocol_version": 2, "runtime": "rust", "net": "wildlife", "generation": 1,
         "marking_version": version, "running": false,
-        "topology": {
-            "places": places,
-            "transitions": [
-                {"name": p("Migrate")}, {"name": p("Settle")},
-                {"name": p("Spread")}, {"name": p("Decline")},
-            ],
-            "edges": [
-                {"place": p("Forest"), "transition": p("Migrate"), "direction": "in",
-                 "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
-                {"place": p("Migrating"), "transition": p("Migrate"), "direction": "out"},
-                {"place": p("Migrating"), "transition": p("Settle"), "direction": "in", "kind": "take"},
-                {"place": p("Forest"), "transition": p("Settle"), "direction": "out", "slot": 0},
-                {"place": p("Wetland"), "transition": p("Settle"), "direction": "out", "slot": 1},
-                {"place": p("Savanna"), "transition": p("Spread"), "direction": "in",
-                 "kind": "mutate_where", "filter": {"clauses": [{"key": "class", "param": "season"}],
-                                                    "places": [p("Savanna"), "Nowhere"]}},
-                {"place": p("Reef"), "transition": p("Spread"), "direction": "out"},
-                {"place": p("Forest"), "transition": p("Decline"), "direction": "in", "kind": "mutate"},
-            ],
-        },
+        "topology": topology,
         "transitions": {},
         "marking": {"places": marking},
         "progress": {"step_count": 0, "fired_counts": {}},
     })
 }
 
-/// The usual names.
-fn plain(name: &str) -> String {
-    name.to_string()
+/// Every place and transition in no group, as `wildlife` declares them.
+fn plain(_: &str) -> Option<&'static str> {
+    None
 }
 
 /// An app live on the scripted seed, every token listed.
@@ -132,14 +155,14 @@ fn live() -> (App, ScriptedHandle) {
     live_with(usize::MAX, plain)
 }
 
-fn live_with(listed: usize, name: fn(&str) -> String) -> (App, ScriptedHandle) {
+fn live_with(listed: usize, group: fn(&str) -> Option<&'static str>) -> (App, ScriptedHandle) {
     let (mut app, handle) = scripted(Some("wildlife"));
     connect(
         &mut app,
         &handle,
         rust_describe(),
         python_load(1),
-        wildlife_state(0, listed, name),
+        wildlife_state(0, listed, group),
     );
     (app, handle)
 }
@@ -481,21 +504,18 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
     assert_eq!(app.world().resource::<HiddenTokens>().total(), 7);
 }
 
-/// Every habitat and transition in the cluster `Wild`, but `Tundra` in
+/// Every habitat and transition in the group `Wild`, but `Tundra` in
 /// `Cold`, which no transition of `Wild` touches.
-fn wild_and_cold(name: &str) -> String {
+fn wild_and_cold(name: &str) -> Option<&'static str> {
     match name {
-        "Tundra" => "Cold/Tundra".to_string(),
-        other => format!("Wild/{other}"),
+        "Tundra" => Some("Cold"),
+        _ => Some("Wild"),
     }
 }
 
 #[test]
 fn the_token_filter_composes_with_the_view_filter() {
     let (mut app, _handle) = live_with(usize::MAX, wild_and_cold);
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix('/')),
-    ));
     filter(&mut app).toggle("class", "Bird".into());
     update(&mut app);
     assert_eq!(drawn(&mut app).len(), 3);
@@ -508,7 +528,7 @@ fn the_token_filter_composes_with_the_view_filter() {
     // The view filter takes Tundra out of the view: its tokens have no
     // entities (so the mirror's tokens are no longer all drawn), and are
     // neither drawn nor counted as hidden.
-    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("Wild");
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("Wild");
     app.update();
     assert!(
         !app.world()

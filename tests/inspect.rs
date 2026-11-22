@@ -21,9 +21,9 @@ use bevy::window::{PrimaryWindow, WindowResolution};
 use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
 use petritype_bevy::{
     BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, FitMargin,
-    INSPECTOR_WIDTH, Inspector, Layout, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace,
-    ResetNet, RunMode, Selection, ToBevy, TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room,
-    fit_view, screen_to_world, zoom_about,
+    INSPECTOR_WIDTH, Inspector, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet,
+    RunMode, Selection, ToBevy, TokenView, ViewCamera, ViewFilter, ZOOM_RANGE, fit_room, fit_view,
+    screen_to_world, zoom_about,
 };
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -499,15 +499,7 @@ fn the_camera_reframes_when_the_inspector_opens_while_fitting() {
 
 #[test]
 fn changing_the_view_filter_frames_the_net_again() {
-    let mut b = NetBuilder::new();
-    let a = b.place::<u32>("A/In");
-    let out = b.place::<u32>("B/Out");
-    b.seed(a, [1]);
-    b.transition("A/Go", (TakeEdge(a),), (out,), |n: u32| (n,));
-    let mut app = with_camera(b.build().unwrap());
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
-    ));
+    let mut app = with_camera(two_groups());
     app.update();
     app.update();
     let whole = camera(&mut app);
@@ -518,25 +510,63 @@ fn changing_the_view_filter_frames_the_net_again() {
     wheel(&mut app, MouseScrollUnit::Line, 3.0);
     app.update();
     assert!(!view(&app).auto_fit);
-    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("A");
     app.update();
     app.update();
     assert!(view(&app).auto_fit);
     assert_ne!(camera(&mut app), whole, "a different drawing, framed anew");
 }
 
-/// A camera app with a clustered two-subsystem net and a hand-set auto-fit.
-fn filter_app() -> App {
+/// `In A -Go A-> Out B`, with `In A` and `Go A` in the group `A` and `Out
+/// B` in `B`.
+fn two_groups() -> Net {
     let mut b = NetBuilder::new();
-    let a = b.place::<u32>("A/In");
-    let out = b.place::<u32>("B/Out");
+    let group_a = b.group("A");
+    let group_b = b.group("B");
+    let a = b.place::<u32>("In A");
+    let out = b.place::<u32>("Out B");
+    b.in_group(group_a, a);
+    b.in_group(group_b, out);
     b.seed(a, [1]);
-    b.transition("A/Go", (TakeEdge(a),), (out,), |n: u32| (n,));
+    b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
+        .group(group_a);
+    b.build().unwrap()
+}
+
+/// A camera app with a net of two groups and a hand-set auto-fit.
+fn filter_app() -> App {
+    with_camera(two_groups())
+}
+
+#[test]
+fn the_camera_frames_every_group_and_the_nodes_in_none() {
+    // `Lone` in no group beside the two groups' frames.
+    let mut b = NetBuilder::new();
+    let group_a = b.group("A");
+    let a = b.place::<u32>("In A");
+    let out = b.place::<u32>("Out A");
+    let lone = b.place::<u32>("Lone");
+    b.in_group(group_a, a);
+    b.in_group(group_a, out);
+    b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
+        .group(group_a);
+    let lone = lone.id();
     let mut app = with_camera(b.build().unwrap());
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
-    ));
-    app
+    app.update();
+    app.update();
+    let layout = app.world().resource::<LayoutRes>();
+    let frame = layout.group_bounds("A").expect("the frame").to_bevy();
+    let lone_at = layout.position_of_place(lone).unwrap().to_bevy();
+    assert!(
+        !frame.contains(lone_at),
+        "the place in no group has no frame"
+    );
+    // What the camera shows holds the frame and the place in no group.
+    let (centre, scale) = camera(&mut app);
+    let half = WINDOW / 2.0 * scale;
+    let shown = Rect::from_center_half_size(centre, half);
+    assert!(shown.contains(frame.min) && shown.contains(frame.max));
+    assert!(shown.contains(lone_at));
 }
 
 #[test]
@@ -554,7 +584,7 @@ fn writing_an_equal_filter_every_frame_leaves_the_camera_alone() {
     let mut app = filter_app();
     app.update();
     app.update();
-    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("A");
     app.update();
     app.update();
 
@@ -564,17 +594,17 @@ fn writing_an_equal_filter_every_frame_leaves_the_camera_alone() {
     assert!(!view(&app).auto_fit);
     for _ in 0..3 {
         // The same value, through `ResMut`: flagged as changed, not different.
-        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("A");
         app.update();
     }
     assert!(!view(&app).auto_fit, "an equal write is not a new filter");
 }
 
 #[test]
-fn changing_from_one_cluster_to_a_set_refits_the_camera() {
+fn changing_from_one_group_to_a_set_refits_the_camera() {
     let mut app = filter_app();
     app.update();
-    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("A");
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("A");
     app.update();
     app.update();
 
@@ -582,7 +612,7 @@ fn changing_from_one_cluster_to_a_set_refits_the_camera() {
     wheel(&mut app, MouseScrollUnit::Line, 3.0);
     app.update();
     assert!(!view(&app).auto_fit);
-    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::clusters(["A", "B"]);
+    *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::groups(["A", "B"]);
     app.update();
     app.update();
     assert!(view(&app).auto_fit, "a different drawing, framed anew");

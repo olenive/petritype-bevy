@@ -47,7 +47,8 @@ pub(crate) const NOTHING_TO_SHOW_SUBNETS: &str =
 /// the view cannot be opened (over a transport that cannot name an inner
 /// net) it says why, and when its net is gone, that it is gone.
 ///
-/// Its drawing has its own layout and its own fit: the cluster filter
+/// Its drawing has its own layout, with the inner net's own groups framed
+/// as the canvas frames its net's, and its own fit: the view filter
 /// ([`ViewFilter`](crate::ViewFilter)) and the token filter
 /// ([`TokenFilter`](crate::TokenFilter)) apply to the canvas only. A click
 /// in it selects within the inner net, [`selection`](SidePanel::selection),

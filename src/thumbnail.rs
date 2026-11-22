@@ -61,12 +61,12 @@ use petritype_activity::{
     Activity, ActivitySettings, Entry, EventLog, EventPlayer, Grid, Player, Record, Recorder,
     Thumbnail,
 };
-use petritype_layout::{Clustering, Direction, Ghosting, Layout, LayoutNode, PlaceKind};
+use petritype_layout::{Direction, Ghosting, Layout, LayoutNode, LayoutTransition, PlaceKind};
 
 use crate::history_view;
 use crate::inner_nets::InnerNets;
 use crate::mirror::{LayoutRes, MirrorSystems, PetritypeEvent};
-use crate::reader::{Epoch, NetReader, NetView, PlaceSummary};
+use crate::reader::{Epoch, NetReader, NetView, PlaceSummary, TransitionSummary};
 use crate::remote::InnerViewId;
 use crate::run::RunMode;
 use crate::theme::{NODE_ALPHA, Theme};
@@ -664,11 +664,12 @@ pub(crate) fn clock_text(time: Duration) -> String {
 }
 
 /// The layout configuration a grid depends on: a change to any of these
-/// moves cells, so the model's whole-net layout is computed again.
+/// moves cells, so the model's whole-net layout is computed again. Which
+/// groups a view draws closed is not among them: the grid packs every
+/// group open, as the net declares them (DESIGN §3.13).
 #[derive(Debug, Clone, PartialEq)]
 struct Shape {
     direction: Direction,
-    clustering: Clustering,
     ghosting: Ghosting,
 }
 
@@ -676,7 +677,6 @@ impl Shape {
     fn of(layout: &Layout) -> Self {
         Self {
             direction: layout.direction,
-            clustering: layout.clustering,
             ghosting: layout.ghosting.clone(),
         }
     }
@@ -713,7 +713,8 @@ pub struct NetActivity {
 impl NetActivity {
     /// A fresh model of the net `view` shows, every level at 0, its counts
     /// and in-flight transitions read from the view, its layout computed
-    /// whole with `config`'s configuration.
+    /// whole with `config`'s configuration and every group of the net open,
+    /// packed in the order the net declares them.
     fn build(view: &NetView, config: &Layout, settings: ActivitySettings) -> Self {
         let summaries = view.places();
         let places: Vec<(PlaceId, String)> = summaries
@@ -729,16 +730,25 @@ impl NetActivity {
                 _ => None,
             })
             .collect();
-        let transitions: Vec<(TransitionId, String)> = view
+        let laid: Vec<LayoutTransition> = view
             .transitions()
-            .into_iter()
-            .map(|info| (info.id, info.name))
+            .iter()
+            .map(TransitionSummary::layout_transition)
             .collect();
+        let transitions: Vec<(TransitionId, String)> = laid
+            .iter()
+            .map(|transition| (transition.id, transition.name.clone()))
+            .collect();
+        let groups = view.groups();
+        let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
         let mut layout = config.clone();
+        // The overview, whatever a view closes.
+        layout.closed.clear();
         layout.compute_named(
             summaries.iter().map(PlaceSummary::layout_place),
-            transitions.iter().cloned(),
+            laid,
             view.edges(),
+            &groups,
         );
         let grid =
             Grid::from_layout_named(&layout, places.iter().cloned(), transitions.iter().cloned());

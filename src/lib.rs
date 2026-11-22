@@ -39,11 +39,14 @@
 //!   moves along the arrow drawn for its edge, a [`Tween`] through the
 //!   arrow's own points, and every move takes the time [`Pace`] gives it
 //!   whatever its length.
-//! - [`Layout`] positions the nodes in ranks; with [`Clustering`] it groups
-//!   them into framed clusters by name prefix, each laid out on its own, and
-//!   with [`Ghosting`] it draws hub places as small ghosts beside each
+//! - [`Layout`] positions the nodes in ranks. It lays out each group the
+//!   net declares (a named set of places and transitions of one net, set in
+//!   its definition, that only drawings read) on its own, in a frame with a
+//!   dashed outline and the group's name as its title ([`GroupView`]), and
+//!   the nodes in no group together with no frame, in every view of every
+//!   net. With [`Ghosting`] it draws hub places as small ghosts beside each
 //!   transition that uses them ([`GhostView`]). The [`ViewFilter`] resource
-//!   narrows the view to one cluster, laid out on its own, or to a set of
+//!   narrows the view to one group, laid out on its own, or to a set of
 //!   them, each in its frame. The layout is the `petritype-layout` crate,
 //!   re-exported here, and gives positions as its own [`Point`] and frames
 //!   as [`Bounds`]; [`ToBevy`] turns them into Bevy's `Vec2` and `Rect`.
@@ -328,8 +331,8 @@ pub use pane_render::{
     PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
 };
 pub use petritype_layout::{
-    Bounds, Clustering, Direction, GhostSide, Ghosting, Layout, LayoutNode, LayoutPlace, PlaceKind,
-    Placement, Point, PortCircle, SubnetBox, TOKEN_CAPACITY,
+    Bounds, Direction, GhostSide, Ghosting, Layout, LayoutNode, LayoutPlace, LayoutTransition,
+    PlaceKind, Placement, Point, PortCircle, SubnetBox, TOKEN_CAPACITY,
 };
 pub use reader::{
     ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
@@ -356,8 +359,8 @@ pub use thumbnail::{
 };
 pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash,
-    GhostView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour,
+    Departing, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash, GhostView,
+    GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour,
     TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewFilter,
     ViewIndex,
 };

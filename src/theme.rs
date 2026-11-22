@@ -92,11 +92,11 @@ pub struct Palette {
     pub tooltip: Color,
     /// The ring around the node or token the inspector is showing.
     pub selection: Color,
-    /// The outline of a cluster's frame: faint, so it groups without
-    /// competing with the nodes.
-    pub cluster_frame: Color,
-    /// A cluster's title.
-    pub cluster_title: Color,
+    /// The dashed outline of a group's frame: faint, so it gathers the
+    /// group's nodes without competing with them.
+    pub group_frame: Color,
+    /// A group's title.
+    pub group_title: Color,
 }
 
 impl Palette {
@@ -125,8 +125,8 @@ impl Palette {
         button_text: Color::srgb_u8(26, 32, 44),
         tooltip: Color::srgb_u8(255, 255, 255),
         selection: Color::srgb_u8(184, 50, 128),
-        cluster_frame: Color::srgba_u8(43, 108, 176, 90),
-        cluster_title: Color::srgba_u8(43, 108, 176, 200),
+        group_frame: Color::srgba_u8(43, 108, 176, 90),
+        group_title: Color::srgba_u8(43, 108, 176, 200),
     };
 
     /// The dark palette.
@@ -154,8 +154,8 @@ impl Palette {
         button_text: Color::srgb_u8(247, 250, 252),
         tooltip: Color::srgb_u8(45, 55, 72),
         selection: Color::srgb_u8(246, 135, 179),
-        cluster_frame: Color::srgba_u8(99, 179, 237, 80),
-        cluster_title: Color::srgba_u8(99, 179, 237, 200),
+        group_frame: Color::srgba_u8(99, 179, 237, 80),
+        group_title: Color::srgba_u8(99, 179, 237, 200),
     };
 
     /// The disc of the badge on a token that holds nets: the place
@@ -204,7 +204,7 @@ impl Palette {
             Paint::Bar => self.bar,
             Paint::Tooltip => self.tooltip,
             Paint::Selection => self.selection,
-            Paint::ClusterTitle => self.cluster_title,
+            Paint::GroupTitle => self.group_title,
             Paint::Panel => self.panel(),
             Paint::Active => self.button_active,
         }
@@ -233,8 +233,8 @@ pub enum Paint {
     /// frame in `palette.of(Paint::Selection)`, so it follows the theme
     /// without any entity carrying this role.
     Selection,
-    /// [`Palette::cluster_title`]: the name over a cluster's frame.
-    ClusterTitle,
+    /// [`Palette::group_title`]: the name over a group's frame.
+    GroupTitle,
     /// [`Palette::panel`]: the side panel's backdrop.
     Panel,
     /// [`Palette::button_active`]: the colour of what the history lights,

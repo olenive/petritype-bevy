@@ -31,7 +31,9 @@ inspector and followed by the local run modes through the core's deep step
 and opened, for a net in process, the model shaped for the remote side to
 fill (§3.12). Slice 17 (§9), the same day: the remote side of subnet
 places, the wire's ports by their pairs and the two views of a port kept
-level by the versions each notification gives (§3.12).** This document
+level by the versions each notification gives (§3.12). Slice 18 (§9), on
+2026-11-22: groups, read from the net and drawn in a frame in every view,
+in place of clusters by name prefix (§3.13).** This document
 covers one change: letting the visualiser show a net it does not own.
 The first cut of the crate is described in `../petritype-rs/DESIGN.md`
 §15, the interop decisions in §19 of the same file, and the protocol
@@ -588,10 +590,11 @@ the cabin meant losing it.
      every box that could not fire gone into it.
      Since slice 9 the token may be one of an inner net the canvas shows,
      and the panel shows the net of it the inspector chose. It has its
-     own `Pane`: its own index and layout (the defaults, no clusters, no
-     ghosts) and its own fit; the cluster filter and the token filter apply
-     to the canvas only. Firings inside animate there as on the canvas
-     (the outputs of a firing in one piece wait for its inputs). A click in
+     own `Pane`: its own index and layout (the defaults, with the inner
+     net's own groups framed, no ghosts) and its own fit; the view filter
+     and the token filter apply to the canvas only. Firings inside animate
+     there as on the canvas (the outputs of a firing in one piece wait for
+     its inputs). A click in
      it (`PaneClick`) selects within the inner net, `SidePanel::selection`,
      and the inspector shows that selection, asking `get_token {nested_id}`
      for a token, until the next click on the canvas.
@@ -815,9 +818,9 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   set is as small as the nets watched. `NetView::keys(place, token)`
   answers from either source, and `PlaceSummary::key_names` lists a
   place's.
-- **`TokenFilter`, beside `ViewFilter`.** `ViewFilter` (§10) says which
-  places and transitions are laid out, by cluster; `TokenFilter` says which
-  tokens of the shown places are drawn, by their keys. It holds a core
+- **`TokenFilter`, beside `ViewFilter`.** `ViewFilter` (§10, §3.13) says
+  which places and transitions are laid out, by group; `TokenFilter` says
+  which tokens of the shown places are drawn, by their keys. It holds a core
   `Filter` (clauses by key and values; `places` and `prefix` unused by the
   bar, honoured for code that sets them), `tabs`, the key whose values are
   tabs, and `tab`, the chosen value (`None` is "all"). The effective filter
@@ -1315,7 +1318,7 @@ around it reaches only through the subnet's port places (protocol §12.7).
   count a badge shows, leaves out the places a net has for the ports of
   its subnet places, whose tokens are counted in their subnets.
 - **The layout** is given each place with its kind (`LayoutPlace`), on the
-  canvas, in a pane, in the thumbnail's whole-net layout and in a cluster
+  canvas, in a pane, in the thumbnail's whole-net layout and in a group
   filter's part: a subnet place is one node, a box. Every place uses its
   own radius, `Layout::radius_of_place` (a port's circle's is a ghost's,
   smaller than a place's), for the arrows (`route::Shape::place`), the hit
@@ -1453,8 +1456,8 @@ around it reaches only through the subnet's port places (protocol §12.7).
   treats a port as a place: its tokens, which have no entities to mark,
   are judged from the net whenever it moves (`HiddenTokens` counts them),
   and a port's count, its tooltip and its inspector panel read `matching /
-  count`. The view filter clusters a port by its subnet place's name, and a
-  part that shows a box or a port shows the box with every one of its
+  count`. The view filter puts a port in its subnet place's group (§3.13),
+  and a part that shows a box or a port shows the box with every one of its
   ports. The keys, the help text and the side panel's idle line
   (`Select a token that holds nets, or a subnet place, to see inside it.`
   on a net that has one) say what they do on a subnet place. Nothing
@@ -1463,6 +1466,63 @@ around it reaches only through the subnet's port places (protocol §12.7).
   inside a port, followed in a view below the subnet's, when the net
   around takes the token: it is asked after when that firing lands, as
   at any level, but its view stays below the subnet's.
+
+### 3.13 Groups
+
+As built 2026-11-22 (slice 18), the first of the viewer's two commits for
+step 5 of `../petritype-rs/dev-docs/group-spec.md` (its §5). A group is a
+named set of places and transitions of one net, set in its definition,
+that only drawings read. It replaces the clusters by name prefix, which
+went with their separator and the shortening of names inside a frame.
+
+- **Reading.** `NetView::groups` lists the net's groups in declared order,
+  and `PlaceSummary::group` and `TransitionSummary::group` say each node's;
+  `layout_place` and `layout_transition` hand them to the layout. A net in
+  process answers from `Net::groups`, `PlaceInfo::group` and
+  `TransitionInfo::group`. The mirror (§3.3) keeps `Mirror::groups` and a
+  `group` on each record, read from the topology's `groups` and `group`
+  (protocol §5.1), or, for a mirror of an inner net in process, from that
+  net. Every net's view reads its own: a subnet, or a net a token holds,
+  has groups of its own. The place a net has for a port of one of its
+  subnet places is in no group, from either source, since it goes where
+  its box goes.
+- **Laid out.** `spawn_view` gives the layout each node's group and the
+  net's order (`compute_named`, `compute_subgraph`), so the canvas, every
+  pane and the thumbnail's whole-net layout lay out groups with no setting
+  to ask for them. Every group is open: `spawn_view` empties
+  `Layout::closed` before it lays out. An open group is laid out on its own
+  in a frame, and the nodes in no group come first, with no frame. A net
+  with no groups lays out exactly as before.
+- **Drawn.** Each open group is a `GroupView` entity just inside its
+  frame's top-left corner, at `GROUP_Z` behind the nodes, listed in
+  `ViewIndex::groups` in the layout's order; in a pane it is a child of
+  the pane's root, as the rest of the drawing is. Its title is its name,
+  whole, in `Palette::group_title` (`Paint::GroupTitle`). `draw_net` draws
+  its frame, the layout's `group_bounds` with corners rounded to 14, with
+  `dashed_rounded_rect`, in dashes of 14 world units in
+  `Palette::group_frame`: dashed, so that it does not read as a subnet
+  place's box, whose outline is solid. Every node is drawn under its whole
+  name. An edge whose ends are in different parts of the layout, two
+  frames or a frame and the nodes in no group, is `EdgeView::cross_group`
+  and drawn at under half its opacity. The camera frames the frames and
+  the nodes in no group with room for their labels (`framed_bounds`).
+- **The view filter** names groups (`ViewFilter::Group`, `Groups`,
+  `group`, `groups`, `includes`, `group_names`, `group_name`). Of each
+  shown group it shows the transitions, the places and the places those
+  transitions touch, a port in its subnet place's group. A group's name
+  may be any string, the empty one included, so no name stands for the
+  nodes in no group: they are shown where a shown transition touches them,
+  as the part's layout draws them. One group alone is a plain drawing, and
+  two or more keep their frames, as clusters did.
+- **The thumbnail** packs the nodes in no group first and then each group,
+  as the layout does, from a whole-net layout with every group open
+  (`NetActivity::build` empties `closed` on its copy of the
+  configuration); which groups a view closes is not part of the grid's
+  `Shape`.
+- **Next.** Closing and opening a group in place, per view, with every
+  group closed at the start, is the second commit of step 5. A view's
+  closed groups go on its layout's `closed` where `spawn_view` now empties
+  it: the canvas's layout is `LayoutRes`, a pane's is `Pane::layout`.
 
 ## 4. Applying the protocol
 
@@ -2433,6 +2493,46 @@ Slices, each with tests, each approved before it starts:
    changes and the counts inside (`remote/mirror.rs`). `tests/common`'s
    invariant leaves the ports out, whose tokens have no entities, and
    checks both views of every port (`assert_ports_agree`).
+18. **Groups in every view** (§3.13), the first of the viewer's two commits
+   for step 5 of `../petritype-rs/dev-docs/group-spec.md`, on the finished
+   libraries (petritype-rs `08f00a5`, petritype `d9bd178`). Done
+   2026-11-22. The model reads each net's groups, from a net in process and
+   from the wire, for the canvas, the side panel and the inner windows;
+   every group is laid out and drawn open, in a frame with a dashed
+   outline and its name as its title, and the nodes in no group with no
+   frame. Clusters by name prefix are gone, with their configuration
+   (`Layout::clustering`), the shortening of names and the unnamed
+   cluster; `ClusterView` is `GroupView`, `ViewIndex::clusters` is
+   `groups`, `EdgeView::cross_cluster` is `cross_group`, the palette's
+   `cluster_frame` and `cluster_title` are `group_frame` and
+   `group_title`, `Paint::ClusterTitle` is `Paint::GroupTitle`, and the
+   view filter names groups. The `hike` example draws the core's hike net,
+   two groups round the place they share; the `remote` example's help
+   names the conformance net `groups` under both runners. Choices: the
+   frame's dashes are twice a keyed edge's, since a frame is large; the
+   camera frames the union of the frames and the nodes with room for their
+   labels; the filter passes the names it holds to the layout as the
+   part's focus, as before, so a set with one unmatched name keeps its
+   frames; `spawn_view` empties `Layout::closed`, so that every group is
+   open whatever the configuration says. Tests: `tests/groups.rs` (the
+   conformance net `groups` built by the Rust runner's example nets: its
+   frames on the canvas in declared order, the box inside its group's
+   frame, `Inbox` in none and the crossing edges; the box's own group in
+   the side panel, in a window and on the canvas inside the box; the
+   filter; every group open; the same frames under the Rust runner's state
+   machine in process, in the side panel and on the canvas inside the box;
+   the `hike` example); `tests/remote_process.rs` (`groups` under both real
+   runners, its frames those of the net laid out in process);
+   `tests/mirror.rs` (a net with no groups laid out as before with no frame,
+   one frame per group in declared order, the filter by one group and by a
+   set, the empty name a group like any other); `tests/remote.rs` (groups
+   read from a scripted topology and framed, a net with none); the moved
+   filter tests in `tests/keys.rs`, `tests/inspect.rs` (and the camera
+   framing the groups and the nodes in none), `tests/subnets.rs` and the
+   legend's; `tests/thumbnail.rs` (the grid packing the nodes in no group
+   first and each group apart, all open); unit tests of the dashed frame
+   and of whole names and titles (`render.rs`) and of the filter
+   (`view.rs`).
 
 ## 10. Decisions of this pass
 
@@ -2498,7 +2598,10 @@ Slices, each with tests, each approved before it starts:
   members. An empty or unmatched set shows everything, as a typo in one name
   already did. `ViewFilter::cluster_name` stays (`None` for a set, said in
   its doc) rather than breaking callers; `Layout::compute_subgraph`'s
-  `focus` became `Option<&[&str]>`, the one breaking change.
+  `focus` became `Option<&[&str]>`, the one breaking change. Since
+  2026-11-22 the filter names declared groups (§3.13): `ViewFilter::Group`,
+  `Groups`, `group`, `groups`, `group_names` and `group_name`, and names
+  are no longer shortened.
 - **Read-only is a resource, checked every frame** (2026-10-07).
   `ViewMode` (default `Interactive`) is read by the controls, the drive
   systems and the stepper, rather than being a plugin option or a cargo
@@ -2881,8 +2984,8 @@ Slices, each with tests, each approved before it starts:
   every resync, since a whole state read again moves the epoch and the
   model is built afresh from it. A model is built afresh whenever the
   net's `Epoch` moves (a rebuild for another net, a descend or ascend, a
-  reload, a resync, a reset) and when the layout's direction, clustering
-  or ghosting changes, and the frame's events are dropped then, since they
+  reload, a resync, a reset) and when the layout's direction or ghosting
+  changes, and the frame's events are dropped then, since they
   may be the old net's. A change of the view filter alone keeps it: the
   thumbnail is of the whole net, from a whole-net layout each model keeps
   beside it, computed with `LayoutRes`'s configuration but never read

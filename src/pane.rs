@@ -59,7 +59,8 @@ pub struct Pane {
     view: Option<InnerViewId>,
     /// Which entity stands for which part of the view's net.
     index: ViewIndex,
-    /// The pane's own layout of that net: the defaults, no clusters, no
+    /// The pane's own layout of that net: the defaults, with the groups
+    /// the net declares drawn in their frames (DESIGN §3.13), and no
     /// filter.
     layout: Layout,
     /// The places whose tokens must be laid out again.

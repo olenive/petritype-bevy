@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use petritype_bevy::{Clustering, FiringStats, Layout, LayoutRes, NetRes, TokenColour};
+use petritype_bevy::{FiringStats, GroupView, LayoutNode, LayoutRes, NetRes, TokenColour};
 
 // ----- the handshake -------------------------------------------------------------
 
@@ -651,25 +651,72 @@ fn the_rust_runner_in_process_steps_resets_and_takes_an_injection() {
     assert!(label.contains("id: 9"), "{label}");
 }
 
+/// The Python-shaped conformance state with `Sorting` and `Stage` in the
+/// group `Yard`, and `Dispatched` and `Dispatch Truck` in `Dock`, `Dock`
+/// declared first; `Receiving`, `Sort` and `Staging Area` in no group.
+fn python_state_in_groups(generation: u64) -> Value {
+    let mut state = python_state(generation);
+    let topology = &mut state["topology"];
+    topology["groups"] = json!(["Dock", "Yard"]);
+    topology["places"][1]["group"] = json!("Yard");
+    topology["places"][3]["group"] = json!("Dock");
+    topology["transitions"][1]["group"] = json!("Yard");
+    topology["transitions"][2]["group"] = json!("Dock");
+    state
+}
+
 #[test]
-fn a_clustered_layout_survives_a_remote_net_whose_view_starts_empty() {
+fn a_remote_nets_groups_are_read_from_its_topology_and_framed() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix('/')),
-    ));
-    // The first frames build a view from the empty state.
+    // The first frames build a view from the empty state: no groups yet.
     update(&mut app);
+    assert!(app.world().resource::<ViewIndex>().groups.is_empty());
     connect(
         &mut app,
         &handle,
         python_describe(),
         python_load(1),
-        python_state(1),
+        python_state_in_groups(1),
     );
+    assert_eq!(read(&mut app, |view| view.groups()), ["Dock", "Yard"]);
+    let groups: Vec<Option<String>> = read(&mut app, |view| {
+        view.places().into_iter().map(|place| place.group).collect()
+    });
+    assert_eq!(
+        groups,
+        [None, Some("Yard".into()), None, Some("Dock".into())]
+    );
+    let groups: Vec<Option<String>> = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|transition| transition.group)
+            .collect()
+    });
+    assert_eq!(groups, [None, Some("Yard".into()), Some("Dock".into())]);
     let index = app.world().resource::<ViewIndex>();
     assert_eq!(index.places.len(), 4);
-    // None of the parcel net's names has a prefix: one unnamed cluster.
-    assert_eq!(index.clusters.len(), 1);
+    let names: Vec<String> = index
+        .groups
+        .iter()
+        .map(|&entity| app.world().get::<GroupView>(entity).unwrap().name.clone())
+        .collect();
+    assert_eq!(names, ["Dock", "Yard"], "a frame each, in declared order");
+    let layout = app.world().resource::<LayoutRes>();
+    assert_eq!(layout.group_of(LayoutNode::Place(SORTING)), Some("Yard"));
+    assert_eq!(layout.group_of(LayoutNode::Transition(STAGE)), Some("Yard"));
+    assert_eq!(layout.group_of(LayoutNode::Place(RECEIVING)), None);
+    assert_eq!(
+        layout.group_of(LayoutNode::Transition(DISPATCH)),
+        Some("Dock")
+    );
+}
+
+#[test]
+fn a_remote_net_with_no_groups_is_drawn_with_no_frame() {
+    let (mut app, _handle) = live_python();
+    assert!(read(&mut app, |view| view.groups()).is_empty());
+    assert!(app.world().resource::<ViewIndex>().groups.is_empty());
+    assert_eq!(app.world().resource::<LayoutRes>().group_names().count(), 0);
 }
 
 // ----- token colours ---------------------------------------------------------------

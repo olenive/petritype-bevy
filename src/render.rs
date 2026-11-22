@@ -32,7 +32,7 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::PlaceId;
 use petritype::style::Fill;
-use petritype_layout::{Direction, Layout, LayoutNode, PlaceKind, PortCircle};
+use petritype_layout::{Direction, Layout, PlaceKind, PortCircle};
 
 use crate::camera::CameraPlugin;
 use crate::controls;
@@ -50,7 +50,7 @@ use crate::route::{self, Shape};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, InPane,
+    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, GroupView, InPane,
     PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView,
     TransitionState, TransitionView, Tween,
 };
@@ -59,13 +59,18 @@ use crate::view::{
 const TIP_LENGTH: f32 = 10.0;
 /// How much of a place's fill alpha its ghosts keep.
 const GHOST_FILL: f32 = 0.45;
-/// How much of an edge's alpha an edge between clusters keeps.
-const CROSS_CLUSTER_ALPHA: f32 = 0.45;
+/// How much of an edge's alpha an edge that crosses a group's frame keeps.
+const CROSS_GROUP_ALPHA: f32 = 0.45;
 /// How many dashes a ghost's outline is drawn with.
 const GHOST_DASHES: usize = 10;
 /// How long one dash of a keyed edge is, and the gap after it, in world
 /// units.
 const DASH: f32 = 7.0;
+/// How long one dash of a group's frame is, and the gap after it, in world
+/// units: longer than a keyed edge's, since a frame is much larger.
+const FRAME_DASH: f32 = 14.0;
+/// The radius of the rounded corners of a group's frame.
+const FRAME_CORNER: f32 = 14.0;
 /// How much larger than a token its badge's disc is. The transit city
 /// fits a 1280 by 720 window at about 1.6 world units a pixel, so the
 /// default disc is about 11 pixels across and its digits about 8 pixels
@@ -255,7 +260,7 @@ impl Plugin for RenderPlugin {
                     attach_token_visuals,
                     restyle_token_colours.after(attach_token_visuals),
                     fade_history_discs.after(attach_token_visuals),
-                    attach_cluster_visuals,
+                    attach_group_visuals,
                     attach_ghost_visuals,
                     restyle_places,
                     restyle_ghosts,
@@ -399,9 +404,6 @@ fn attach_place_visuals(
     let label = theme.palette().label;
     for (entity, view) in &places {
         let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
-        let name = layout
-            .display_name(LayoutNode::Place(view.id), &name)
-            .to_owned();
         let count = place_count(&HiddenTokens::default(), &net, view.id);
         let kind = net
             .place(view.id)
@@ -457,27 +459,57 @@ pub(crate) fn port_circle(layout: &Layout, place: PlaceId, kind: PlaceKind) -> O
 /// radius `corner`: a subnet place's box. Convex, so a fan from its first
 /// corner fills it.
 pub(crate) fn rounded_box_mesh(size: Vec2, corner: f32) -> Mesh {
+    ConvexPolygonMeshBuilder {
+        vertices: rounded_outline(size, corner),
+    }
+    .build()
+}
+
+/// The outline of a box of `size` centred on the origin, with corners
+/// rounded to `corner` (no more than half its shorter side), as points
+/// counter-clockwise from the top of its right side: each corner's arc
+/// from where the side before it ends. The last point is not the first
+/// again.
+pub(crate) fn rounded_outline(size: Vec2, corner: f32) -> Vec<Vec2> {
     const STEPS: usize = 8;
     let half = size / 2.0;
     let r = corner.clamp(0.0, half.x.min(half.y));
     let quarter = std::f32::consts::FRAC_PI_2;
-    // Counter-clockwise, each corner's arc from where the side before it
-    // ends.
     let corners = [
         (Vec2::new(half.x - r, half.y - r), 0.0),
         (Vec2::new(r - half.x, half.y - r), quarter),
         (Vec2::new(r - half.x, r - half.y), 2.0 * quarter),
         (Vec2::new(half.x - r, r - half.y), 3.0 * quarter),
     ];
-    let vertices = corners
+    corners
         .into_iter()
         .flat_map(|(centre, from)| {
             (0..=STEPS).map(move |k| {
                 centre + Vec2::from_angle(from + quarter * k as f32 / STEPS as f32) * r
             })
         })
+        .collect()
+}
+
+/// Draws the outline of a box of `size` centred on `centre`, its corners
+/// rounded to `corner`, dashed: [`FRAME_DASH`] on, [`FRAME_DASH`] off, all
+/// the way round. A group's frame (DESIGN §3.13), dashed so that it does not
+/// read as a subnet place's box, whose outline is solid.
+pub(crate) fn dashed_rounded_rect<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    centre: Vec2,
+    size: Vec2,
+    corner: f32,
+    colour: Color,
+) {
+    let mut points: Vec<Vec2> = rounded_outline(size, corner)
+        .into_iter()
+        .map(|point| centre + point)
         .collect();
-    ConvexPolygonMeshBuilder { vertices }.build()
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    dashes(gizmos, &points, FRAME_DASH, colour);
 }
 
 /// A place's circle, its name and its count text, on `entity`: for a
@@ -664,22 +696,21 @@ fn restyle_ghosts(
     }
 }
 
-/// A cluster's title, at the top-left corner of its frame.
-fn attach_cluster_visuals(
+/// A group's title, its name whole, at the top-left corner of its frame:
+/// on the canvas and in a pane alike, a pane's entities carrying the
+/// pane's render layer from their root.
+fn attach_group_visuals(
     mut commands: Commands,
     theme: Res<Theme>,
-    clusters: Query<(Entity, &ClusterView), Added<ClusterView>>,
+    groups: Query<(Entity, &GroupView), Added<GroupView>>,
 ) {
-    let colour = theme.palette().cluster_title;
-    for (entity, view) in &clusters {
-        if view.name.is_empty() {
-            continue;
-        }
+    let colour = theme.palette().group_title;
+    for (entity, view) in &groups {
         commands.entity(entity).insert((
             Text2d::new(view.name.clone()),
             TextFont::from_font_size(18.0),
             TextColor(colour),
-            Paint::ClusterTitle,
+            Paint::GroupTitle,
             Anchor::TOP_LEFT,
             // Inside the frame, off its corner.
             Visibility::Inherited,
@@ -703,9 +734,6 @@ fn attach_transition_visuals(
             .transition(view.id)
             .map(|info| info.name)
             .unwrap_or_default();
-        let name = layout
-            .display_name(LayoutNode::Transition(view.id), &name)
-            .to_owned();
         transition_visuals(&mut commands, &layout, &palette, entity, view, name);
     }
 }
@@ -1306,7 +1334,7 @@ fn draw_edges(
     );
 }
 
-/// Draws one drawing's cluster frames, place and ghost outlines (with
+/// Draws one drawing's group frames, dashed, place and ghost outlines (with
 /// `outlines`) and edges (with `edges_with`), its layout's positions
 /// shifted by `origin`: the canvas's at the world's origin, a pane's at
 /// its own.
@@ -1327,15 +1355,17 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     ghosts: impl Iterator<Item = Vec2>,
     origin: Vec2,
 ) {
-    for name in layout.cluster_names() {
-        if let Some(bounds) = layout.cluster_bounds(name).map(ToBevy::to_bevy) {
-            edges_with
-                .rounded_rect_2d(
-                    Isometry2d::from_translation(origin + bounds.center()),
-                    bounds.size(),
-                    palette.cluster_frame,
-                )
-                .corner_radius(14.0);
+    // An open group's frame, dashed so that it does not read as a subnet
+    // place's box (DESIGN §3.13).
+    for name in layout.group_names() {
+        if let Some(bounds) = layout.group_bounds(name).map(ToBevy::to_bevy) {
+            dashed_rounded_rect(
+                edges_with,
+                origin + bounds.center(),
+                bounds.size(),
+                FRAME_CORNER,
+                palette.group_frame,
+            );
         }
     }
     for (place, centre, ring) in places {
@@ -1413,14 +1443,14 @@ pub(crate) fn place_outline<G: GizmoConfigGroup>(
 /// The colour `edge` is drawn in: the palette's edge colour for one that
 /// moves tokens, its read colour for an input edge that leaves them where
 /// they are (a snapshot, a mutation, a survey), and either fainter for an
-/// edge between clusters.
+/// edge that crosses a group's frame.
 pub(crate) fn edge_colour(palette: &Palette, edge: &EdgeView) -> Color {
     let colour = match edge.kind {
         EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
         _ => palette.edge,
     };
-    if edge.cross_cluster {
-        colour.with_alpha(colour.alpha() * CROSS_CLUSTER_ALPHA)
+    if edge.cross_group {
+        colour.with_alpha(colour.alpha() * CROSS_GROUP_ALPHA)
     } else {
         colour
     }
@@ -1502,7 +1532,7 @@ pub(crate) fn draw_edge<G: GizmoConfigGroup>(
         _ => (points[..points.len() - 1].to_vec(), last),
     };
     if keyed {
-        dashes(gizmos, &body, colour);
+        dashes(gizmos, &body, DASH, colour);
     } else if !body.is_empty() {
         gizmos.linestrip_2d(body, colour);
     }
@@ -1588,9 +1618,14 @@ pub(crate) fn outer_ring<G: GizmoConfigGroup>(
     }
 }
 
-/// Draws the polyline through `points` dashed: [`DASH`] on, [`DASH`] off,
+/// Draws the polyline through `points` dashed: `dash` on, `dash` off,
 /// carried across its corners.
-fn dashes<G: GizmoConfigGroup>(gizmos: &mut GizmoBuffer<G, ()>, points: &[Vec2], colour: Color) {
+fn dashes<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    points: &[Vec2],
+    dash: f32,
+    colour: Color,
+) {
     // How far into the current dash or gap the pen is, and whether it is
     // drawing.
     let mut into = 0.0;
@@ -1600,7 +1635,7 @@ fn dashes<G: GizmoConfigGroup>(gizmos: &mut GizmoBuffer<G, ()>, points: &[Vec2],
         let mut left = from.distance(to);
         let direction = (to - from).normalize_or_zero();
         while left > 0.0 {
-            let step = (DASH - into).min(left);
+            let step = (dash - into).min(left);
             let next = from + direction * step;
             if on {
                 gizmos.line_2d(from, next, colour);
@@ -1608,7 +1643,7 @@ fn dashes<G: GizmoConfigGroup>(gizmos: &mut GizmoBuffer<G, ()>, points: &[Vec2],
             into += step;
             left -= step;
             from = next;
-            if into >= DASH {
+            if into >= dash {
                 into = 0.0;
                 on = !on;
             }
@@ -2044,6 +2079,132 @@ mod tests {
         assert!(has_line(&lines, Vec2::new(0.0, TIP_LENGTH), tip));
     }
 
+    /// How far `point` is from the polyline through `points`.
+    fn off(points: &[Vec2], point: Vec2) -> f32 {
+        points
+            .windows(2)
+            .map(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                let along = ((point - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+                point.distance(a + (b - a) * along)
+            })
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn a_groups_frame_is_dashed_all_the_way_round_its_rounded_outline() {
+        let (centre, size) = (Vec2::new(50.0, -20.0), Vec2::new(300.0, 120.0));
+        let mut gizmos = GizmoBuffer::<EdgeGizmos, ()>::new();
+        dashed_rounded_rect(&mut gizmos, centre, size, FRAME_CORNER, Color::WHITE);
+        let lines: Vec<[Vec2; 2]> = gizmos
+            .list_positions
+            .chunks(2)
+            .map(|ends| [ends[0].truncate(), ends[1].truncate()])
+            .collect();
+        assert!(gizmos.strip_positions.is_empty(), "dashes, no strip");
+        let mut outline: Vec<Vec2> = rounded_outline(size, FRAME_CORNER)
+            .into_iter()
+            .map(|point| centre + point)
+            .collect();
+        outline.push(outline[0]);
+        // Every dash lies on the rounded outline, which keeps clear of the
+        // square corners.
+        for [a, b] in &lines {
+            assert!(off(&outline, *a) < 1e-3 && off(&outline, *b) < 1e-3);
+            assert!(off(&outline, a.lerp(*b, 0.5)) < 0.5, "{a} {b}");
+        }
+        let corner = centre + size / 2.0;
+        assert!(
+            lines
+                .iter()
+                .all(|[a, b]| a.distance(corner) > 3.0 && b.distance(corner) > 3.0)
+        );
+        // As much drawn as left out, all the way round.
+        let perimeter: f32 = outline
+            .windows(2)
+            .map(|pair| pair[0].distance(pair[1]))
+            .sum();
+        let drawn: f32 = lines.iter().map(|[a, b]| a.distance(*b)).sum();
+        assert!(
+            (drawn / perimeter - 0.5).abs() < 0.05,
+            "{drawn} of {perimeter}"
+        );
+        for side in [
+            centre + Vec2::new(0.0, size.y / 2.0),
+            centre + Vec2::new(size.x / 2.0, 0.0),
+            centre - Vec2::new(0.0, size.y / 2.0),
+            centre - Vec2::new(size.x / 2.0, 0.0),
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|[a, b]| a.distance(side) < 2.0 * FRAME_DASH
+                        || b.distance(side) < 2.0 * FRAME_DASH),
+                "a dash near {side}"
+            );
+        }
+        // Many dashes, each no longer than one dash.
+        let gaps = lines
+            .windows(2)
+            .filter(|pair| pair[0][1] != pair[1][0])
+            .count();
+        assert!(
+            gaps as f32 > perimeter / (2.0 * FRAME_DASH) - 2.0,
+            "{gaps} gaps"
+        );
+    }
+
+    #[test]
+    fn a_groups_title_and_its_nodes_names_are_drawn_whole() {
+        use petritype::{NetBuilder, TakeEdge};
+
+        use crate::view::ViewIndex;
+
+        // No character in a name means anything: the slashes stay, and the
+        // empty name is a group's like any other.
+        let mut b = NetBuilder::new();
+        let walk = b.group("Walk/Eat");
+        let unnamed = b.group("");
+        let trail = b.place::<u32>("Walk/Trail");
+        let paid = b.place::<u32>("Walk Paid");
+        b.in_group(walk, trail);
+        b.in_group(unnamed, paid);
+        b.transition("Walk/Leg", (TakeEdge(trail),), (paid,), |n: u32| (n,))
+            .group(walk);
+        let mut app = drawn_app(b.build().expect("the net builds"));
+        app.init_resource::<Assets<Mesh>>();
+        let world = app.world_mut();
+        world.run_system_once(attach_place_visuals).unwrap();
+        world.run_system_once(attach_transition_visuals).unwrap();
+        world.run_system_once(attach_group_visuals).unwrap();
+        let mut labels: Vec<String> = world
+            .query::<(&Text2d, &Name)>()
+            .iter(world)
+            .filter(|(_, name)| ["place name", "transition name"].contains(&name.as_str()))
+            .map(|(text, _)| text.0.clone())
+            .collect();
+        labels.sort();
+        assert_eq!(labels, ["Walk Paid", "Walk/Leg", "Walk/Trail"]);
+        let titles: Vec<(String, Paint)> = world
+            .resource::<ViewIndex>()
+            .groups
+            .iter()
+            .map(|&entity| {
+                (
+                    world.get::<Text2d>(entity).expect("a title").0.clone(),
+                    *world.get::<Paint>(entity).expect("painted"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Walk/Eat".to_string(), Paint::GroupTitle),
+                (String::new(), Paint::GroupTitle)
+            ]
+        );
+    }
+
     #[test]
     fn a_hollow_head_is_drawn_in_its_edges_colour_in_either_theme() {
         let edge = |kind| EdgeView {
@@ -2051,7 +2212,7 @@ mod tests {
             to: Entity::PLACEHOLDER,
             kind: EdgeViewKind::Input(kind),
             back: false,
-            cross_cluster: false,
+            cross_group: false,
         };
         let points = [Vec2::new(0.0, 100.0), Vec2::ZERO];
         for theme in [Theme::Light, Theme::Dark] {

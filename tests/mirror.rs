@@ -21,10 +21,10 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use petritype::{Net, NetBuilder, PlaceId, PlaceRef, TakeAllEdge, TakeEdge, TokenId, TransitionId};
 use petritype_bevy::{
-    Clustering, Departing, Direction, EdgeView, Epoch, Executor, FiringStats, Generation,
-    GhostSide, GhostView, Ghosting, Layout, LayoutNode, LayoutRes, MirrorPlugin, NetFactory,
-    NetRes, Pace, Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase,
-    Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView, TransitionState,
+    Departing, Direction, EdgeView, Epoch, Executor, FiringStats, Generation, GhostSide, GhostView,
+    Ghosting, GroupView, Layout, LayoutNode, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace,
+    Paint, Palette, PlaceState, PlaceView, ResetNet, RunMode, Selection, StepPhase, Stepper,
+    TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView, TransitionState,
     TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
@@ -1388,22 +1388,122 @@ fn a_resettable_net_with_a_factory_resets() {
     assert_eq!(app.world().resource::<Generation>().current(), 1);
 }
 
-#[test]
-fn a_clustered_layout_spawns_one_cluster_entity_per_cluster() {
-    let c = chain([1]);
-    let mut app = headless(c.net);
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(petritype_bevy::Clustering::NamePrefix('/')),
-    ));
-    update(&mut app);
-    // The chain's names carry no prefix: one unnamed cluster.
+/// The names of the group entities of the canvas, in the index's order.
+fn frames(app: &App) -> Vec<String> {
     let index = app.world().resource::<ViewIndex>();
-    assert_eq!(index.clusters.len(), 1);
-    let view = app
+    index
+        .groups
+        .iter()
+        .map(|&entity| app.world().get::<GroupView>(entity).unwrap().name.clone())
+        .collect()
+}
+
+#[test]
+fn a_net_with_no_groups_is_laid_out_as_before_with_no_frame() {
+    let c = chain([1]);
+    let mut expected = Layout::default();
+    expected.compute(&c.net);
+    let nodes: Vec<LayoutNode> = c
+        .net
+        .places()
+        .map(|(id, _)| LayoutNode::Place(id))
+        .chain(
+            c.net
+                .transitions()
+                .map(|(id, _)| LayoutNode::Transition(id)),
+        )
+        .collect();
+    let mut app = headless(c.net);
+    update(&mut app);
+    assert!(app.world().resource::<ViewIndex>().groups.is_empty());
+    assert_eq!(count_of::<GroupView>(&mut app), 0);
+    assert_eq!(layout(&app).group_names().count(), 0);
+    for node in nodes {
+        assert_eq!(
+            layout(&app).placement(node),
+            expected.placement(node),
+            "{node:?}"
+        );
+        assert_eq!(layout(&app).group_of(node), None);
+    }
+    let edges: Vec<EdgeView> = app
         .world()
-        .get::<petritype_bevy::ClusterView>(index.clusters[0])
-        .unwrap();
-    assert_eq!(view.name, "");
+        .resource::<ViewIndex>()
+        .edges
+        .iter()
+        .map(|&e| *app.world().get::<EdgeView>(e).unwrap())
+        .collect();
+    assert!(edges.iter().all(|edge| !edge.cross_group));
+}
+
+#[test]
+fn a_net_with_groups_spawns_one_group_entity_per_group_in_declared_order() {
+    // `In A -> Go A -> Out A -> Go B -> Out B`, `B` declared before `A`,
+    // and `Spare` in no group.
+    let mut b = NetBuilder::new();
+    let group_b = b.group("B");
+    let group_a = b.group("A");
+    let a_in = b.place::<u32>("In A");
+    let a_out = b.place::<u32>("Out A");
+    let b_out = b.place::<u32>("Out B");
+    let spare = b.place::<u32>("Spare");
+    b.in_group(group_a, a_in);
+    b.in_group(group_a, a_out);
+    b.in_group(group_b, b_out);
+    let go_a = b
+        .transition("Go A", (TakeEdge(a_in),), (a_out,), |n: u32| (n,))
+        .group(group_a)
+        .id();
+    let go_b = b
+        .transition("Go B", (TakeEdge(a_out),), (b_out,), |n: u32| (n,))
+        .group(group_b)
+        .id();
+    let net = b.build().expect("the net builds");
+    let mut app = headless(net);
+    update(&mut app);
+
+    assert_eq!(frames(&app), ["B", "A"], "in declared order");
+    let index = app.world().resource::<ViewIndex>();
+    for &entity in &index.groups {
+        let view = app.world().get::<GroupView>(entity).unwrap();
+        let bounds = layout(&app)
+            .group_bounds(&view.name)
+            .expect("an open group's frame")
+            .to_bevy();
+        // The title's corner, just inside the frame's top-left corner.
+        let at = app.world().get::<Transform>(entity).unwrap().translation;
+        assert!(bounds.contains(at.truncate()), "{} at {at}", view.name);
+        assert!(at.z < 0.0, "behind the nodes");
+    }
+    // Every member inside its frame; the place in no group in none.
+    for (node, group) in [
+        (LayoutNode::Place(a_in.id()), Some("A")),
+        (LayoutNode::Place(a_out.id()), Some("A")),
+        (LayoutNode::Transition(go_a), Some("A")),
+        (LayoutNode::Place(b_out.id()), Some("B")),
+        (LayoutNode::Transition(go_b), Some("B")),
+        (LayoutNode::Place(spare.id()), None),
+    ] {
+        assert_eq!(layout(&app).group_of(node), group, "{node:?}");
+        let at = layout(&app).position_of(node).unwrap().to_bevy();
+        if let Some(group) = group {
+            let frame = layout(&app).group_bounds(group).unwrap().to_bevy();
+            assert!(frame.contains(at), "{node:?} in {group}");
+        }
+    }
+    // `Out A -> Go B` crosses from one frame to the other, drawn fainter;
+    // the edges inside a frame do not.
+    let crossing: Vec<(Entity, Entity)> = index
+        .edges
+        .iter()
+        .map(|&e| *app.world().get::<EdgeView>(e).unwrap())
+        .filter(|edge| edge.cross_group)
+        .map(|edge| (edge.from, edge.to))
+        .collect();
+    assert_eq!(
+        crossing,
+        [(index.places[&a_out.id()], index.transitions[&go_b])]
+    );
 }
 
 // ----- ghosts -------------------------------------------------------------
@@ -1553,8 +1653,8 @@ fn a_token_put_through_a_ghost_flies_to_it_then_snaps_into_its_place() {
 
 // ----- filtered views -----------------------------------------------------
 
-/// `A/In -> A/Go -> A/Out -> B/Go -> B/Out`, one token in `A/In` and one in
-/// `A/Out`.
+/// `In A -> Go A -> Out A -> Go B -> Out B`, one token in `In A` and one in
+/// `Out A`, each node in the group its name ends with.
 struct Split {
     net: Net,
     a_out: PlaceRef<u32>,
@@ -1565,16 +1665,23 @@ struct Split {
 
 fn split() -> Split {
     let mut b = NetBuilder::new();
-    let a_in = b.place::<u32>("A/In");
-    let a_out = b.place::<u32>("A/Out");
-    let b_out = b.place::<u32>("B/Out");
+    let group_a = b.group("A");
+    let group_b = b.group("B");
+    let a_in = b.place::<u32>("In A");
+    let a_out = b.place::<u32>("Out A");
+    let b_out = b.place::<u32>("Out B");
+    b.in_group(group_a, a_in);
+    b.in_group(group_a, a_out);
+    b.in_group(group_b, b_out);
     b.seed(a_in, [1]);
     b.seed(a_out, [2]);
     let a_go = b
-        .transition("A/Go", (TakeEdge(a_in),), (a_out,), |n: u32| (n,))
+        .transition("Go A", (TakeEdge(a_in),), (a_out,), |n: u32| (n,))
+        .group(group_a)
         .id();
     let b_go = b
-        .transition("B/Go", (TakeEdge(a_out),), (b_out,), |n: u32| (n,))
+        .transition("Go B", (TakeEdge(a_out),), (b_out,), |n: u32| (n,))
+        .group(group_b)
         .id();
     Split {
         net: b.build().expect("the net builds"),
@@ -1589,11 +1696,7 @@ fn split_app(filter: ViewFilter, tween: Duration) -> (App, Split) {
     let mut sp = split();
     let net = std::mem::replace(&mut sp.net, NetBuilder::new().build().unwrap());
     let mut app = headless(net);
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix('/')),
-    ))
-    .insert_resource(filter)
-    .insert_resource(Pace {
+    app.insert_resource(filter).insert_resource(Pace {
         step_tween: tween,
         activate_tween: tween,
     });
@@ -1606,8 +1709,8 @@ fn set_filter(app: &mut App, filter: ViewFilter) {
 }
 
 #[test]
-fn a_cluster_filter_shows_its_transitions_and_the_places_they_touch() {
-    let (mut app, sp) = split_app(ViewFilter::cluster("B"), Duration::ZERO);
+fn a_group_filter_shows_its_transitions_and_the_places_they_touch() {
+    let (mut app, sp) = split_app(ViewFilter::group("B"), Duration::ZERO);
     let index = app.world().resource::<ViewIndex>();
     let mut places: Vec<_> = index.places.keys().copied().collect();
     places.sort_by_key(|p| p.index());
@@ -1620,70 +1723,113 @@ fn a_cluster_filter_shows_its_transitions_and_the_places_they_touch() {
     assert_eq!(
         index.tokens.len(),
         1,
-        "only A/Out's token is in a shown place"
+        "only Out A's token is in a shown place"
     );
-    // Laid out on its own: no clusters, no frames.
-    assert_eq!(layout(&app).cluster_names().count(), 0);
-    assert!(index.clusters.is_empty());
+    // Laid out on its own: no frames.
+    assert_eq!(layout(&app).group_names().count(), 0);
+    assert!(index.groups.is_empty());
 
-    // Everything again, clustered.
+    // Everything again, each group in its frame.
     set_filter(&mut app, ViewFilter::All);
     update(&mut app);
-    assert_eq!(layout(&app).cluster_names().count(), 2);
+    assert_eq!(frames(&app), ["A", "B"]);
     assert_eq!(app.world().resource::<ViewIndex>().places.len(), 3);
 }
 
-/// `A/In -> A/Go -> A/Out -> B/Go -> B/Out -> C/Go -> C/Out`.
+/// `In A -> Go A -> Out A -> Go B -> Out B -> Go C -> Out C`, each node in
+/// the group its name ends with, and `Lone -> Go Lone -> Lone Out` in no
+/// group.
 fn trio_app(filter: ViewFilter) -> App {
     let mut b = NetBuilder::new();
-    let a_in = b.place::<u32>("A/In");
-    let a_out = b.place::<u32>("A/Out");
-    let b_out = b.place::<u32>("B/Out");
-    let c_out = b.place::<u32>("C/Out");
+    let [a, group_b, c] = ["A", "B", "C"].map(|name| b.group(name));
+    let a_in = b.place::<u32>("In A");
+    let a_out = b.place::<u32>("Out A");
+    let b_out = b.place::<u32>("Out B");
+    let c_out = b.place::<u32>("Out C");
+    let lone = b.place::<u32>("Lone");
+    let lone_out = b.place::<u32>("Lone Out");
+    b.in_group(a, a_in);
+    b.in_group(a, a_out);
+    b.in_group(group_b, b_out);
+    b.in_group(c, c_out);
     b.seed(a_in, [1]);
-    b.transition("A/Go", (TakeEdge(a_in),), (a_out,), |n: u32| (n,));
-    b.transition("B/Go", (TakeEdge(a_out),), (b_out,), |n: u32| (n,));
-    b.transition("C/Go", (TakeEdge(b_out),), (c_out,), |n: u32| (n,));
+    b.transition("Go A", (TakeEdge(a_in),), (a_out,), |n: u32| (n,))
+        .group(a);
+    b.transition("Go B", (TakeEdge(a_out),), (b_out,), |n: u32| (n,))
+        .group(group_b);
+    b.transition("Go C", (TakeEdge(b_out),), (c_out,), |n: u32| (n,))
+        .group(c);
+    b.transition("Go Lone", (TakeEdge(lone),), (lone_out,), |n: u32| (n,));
     let mut app = headless(b.build().expect("the net builds"));
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix('/')),
-    ))
-    .insert_resource(filter);
+    app.insert_resource(filter);
     app.update();
     app
 }
 
 #[test]
-fn a_set_of_clusters_shows_their_transitions_each_in_its_own_frame() {
-    let mut app = trio_app(ViewFilter::clusters(["A", "C"]));
+fn a_set_of_groups_shows_their_transitions_each_in_its_own_frame() {
+    let mut app = trio_app(ViewFilter::groups(["A", "C"]));
     let index = app.world().resource::<ViewIndex>();
-    // A/Go and C/Go, with every place they touch: B/Out is foreign.
+    // Go A and Go C, with every place they touch: Out B is foreign, and
+    // nothing in no group is touched.
     assert_eq!(index.transitions.len(), 2);
     assert_eq!(index.places.len(), 4);
     assert_eq!(index.edges.len(), 4);
-    assert_eq!(index.clusters.len(), 2, "one frame per member of the set");
-    assert_eq!(layout(&app).cluster_names().collect::<Vec<_>>(), ["A", "C"]);
+    assert_eq!(index.groups.len(), 2, "one frame per member of the set");
+    assert_eq!(layout(&app).group_names().collect::<Vec<_>>(), ["A", "C"]);
+    assert_eq!(frames(&app), ["A", "C"]);
 
-    // Everything again: all three frames.
+    // Everything again: all three frames, and the nodes in no group
+    // with none.
     set_filter(&mut app, ViewFilter::All);
     update(&mut app);
-    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 3);
-    assert_eq!(layout(&app).cluster_names().count(), 3);
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 4);
+    assert_eq!(frames(&app), ["A", "B", "C"]);
 }
 
 #[test]
 fn a_set_with_no_match_shows_everything_and_one_with_some_shows_those() {
-    let app = trio_app(ViewFilter::clusters(["X", "Y"]));
-    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 3);
-    let app = trio_app(ViewFilter::Clusters(Default::default()));
-    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 3);
-    let app = trio_app(ViewFilter::clusters(["B", "Nope"]));
+    let app = trio_app(ViewFilter::groups(["X", "Y"]));
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 4);
+    let app = trio_app(ViewFilter::Groups(Default::default()));
+    assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 4);
+    let app = trio_app(ViewFilter::groups(["B", "Nope"]));
     assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 1);
 }
 
 #[test]
-fn a_filter_naming_no_cluster_shows_everything() {
-    let (app, _) = split_app(ViewFilter::cluster("Nope"), Duration::ZERO);
+fn the_empty_name_is_a_group_like_any_other_and_never_the_nodes_in_none() {
+    // `In -> Go -> Out` in the group called `""`, and `Lone -> Go Lone ->
+    // Lone Out` in no group.
+    let mut b = NetBuilder::new();
+    let unnamed = b.group("");
+    let place_in = b.place::<u32>("In");
+    let out = b.place::<u32>("Out");
+    let lone = b.place::<u32>("Lone");
+    let lone_out = b.place::<u32>("Lone Out");
+    b.in_group(unnamed, place_in);
+    b.in_group(unnamed, out);
+    b.transition("Go", (TakeEdge(place_in),), (out,), |n: u32| (n,))
+        .group(unnamed);
+    let lonely = b
+        .transition("Go Lone", (TakeEdge(lone),), (lone_out,), |n: u32| (n,))
+        .id();
+    let mut app = headless(b.build().expect("the net builds"));
+    update(&mut app);
+    assert_eq!(frames(&app), [""], "a frame, titled with the empty name");
+
+    // The filter on `""` shows that group, not the nodes in no group.
+    set_filter(&mut app, ViewFilter::group(""));
+    update(&mut app);
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(index.transitions.len(), 1);
+    assert!(!index.transitions.contains_key(&lonely));
+    assert_eq!(index.places.len(), 2);
+}
+
+#[test]
+fn a_filter_naming_no_group_shows_everything() {
+    let (app, _) = split_app(ViewFilter::group("Nope"), Duration::ZERO);
     assert_eq!(app.world().resource::<ViewIndex>().places.len(), 3);
     let (app, _) = split_app(ViewFilter::All, Duration::ZERO);
     assert_eq!(app.world().resource::<ViewIndex>().transitions.len(), 2);
@@ -1691,8 +1837,8 @@ fn a_filter_naming_no_cluster_shows_everything() {
 
 #[test]
 fn a_hidden_transitions_firing_just_changes_the_shown_tokens() {
-    let (mut app, sp) = split_app(ViewFilter::cluster("B"), FRAME * 10);
-    // A/Go is hidden: it takes A/In's token (hidden) and puts one into A/Out
+    let (mut app, sp) = split_app(ViewFilter::group("B"), FRAME * 10);
+    // Go A is hidden: it takes In A's token (hidden) and puts one into Out A
     // (shown).
     fire(&mut app, sp.a_go);
     app.update();
@@ -1708,7 +1854,7 @@ fn a_hidden_transitions_firing_just_changes_the_shown_tokens() {
         "the new token just appears"
     );
 
-    // B/Go is shown: its input flies to it as usual.
+    // Go B is shown: its input flies to it as usual.
     fire(&mut app, sp.b_go);
     app.update();
     assert_eq!(count_of::<Departing>(&mut app), 1);
@@ -1717,9 +1863,9 @@ fn a_hidden_transitions_firing_just_changes_the_shown_tokens() {
 
 #[test]
 fn a_shown_token_taken_by_a_hidden_transition_just_vanishes() {
-    // Filter A: A/Go is shown, B/Out is hidden. B/Go (hidden) takes from A/Out
+    // Filter A: Go A is shown, Out B is hidden. Go B (hidden) takes from Out A
     // (shown): the token vanishes without travelling.
-    let (mut app, sp) = split_app(ViewFilter::cluster("A"), FRAME * 10);
+    let (mut app, sp) = split_app(ViewFilter::group("A"), FRAME * 10);
     fire(&mut app, sp.b_go);
     app.update();
     assert_eq!(count_of::<Departing>(&mut app), 0);
@@ -1739,47 +1885,56 @@ fn changing_the_filter_clears_a_selection_it_hides_and_keeps_the_stats() {
     *app.world_mut().resource_mut::<Selection>() = Selection::Transition(sp.a_go);
     fire(&mut app, sp.a_go);
     // Same frame: the filter changes before the mirror sees the firing.
-    set_filter(&mut app, ViewFilter::cluster("B"));
+    set_filter(&mut app, ViewFilter::group("B"));
     app.update();
     assert_eq!(*app.world().resource::<Selection>(), Selection::None);
     assert_eq!(app.world().resource::<FiringStats>().fired(sp.a_go), 1);
 }
 
 #[test]
-fn an_empty_net_builds_a_clustered_view_without_panicking() {
+fn a_net_whose_groups_hold_nothing_builds_a_view_without_panicking() {
+    let mut b = NetBuilder::new();
+    b.group("Empty");
+    let net = b.build().expect("a net with an empty group builds");
+    let mut app = headless(net);
+    update(&mut app);
+    update(&mut app);
+    assert!(app.world().resource::<ViewIndex>().groups.is_empty());
     let net = NetBuilder::new().build().expect("an empty net builds");
     let mut app = headless(net);
-    app.insert_resource(LayoutRes(
-        Layout::default().with_clustering(Clustering::NamePrefix('/')),
-    ));
+    app.insert_resource(ViewFilter::group("Empty"));
     update(&mut app);
     update(&mut app);
-    assert!(app.world().resource::<ViewIndex>().clusters.is_empty());
+    assert!(app.world().resource::<ViewIndex>().groups.is_empty());
 }
 
 #[test]
 fn a_filtered_view_has_no_home_node_for_a_foreign_hub_but_keeps_its_ghosts() {
     let mut b = NetBuilder::new();
-    let a_in = b.place::<u32>("A/In");
-    let hub = b.place::<u32>("B/Hub");
-    let a_out = b.place::<u32>("A/Out");
+    let group_a = b.group("A");
+    let group_b = b.group("B");
+    let a_in = b.place::<u32>("In A");
+    let hub = b.place::<u32>("Hub");
+    let a_out = b.place::<u32>("Out A");
+    b.in_group(group_a, a_in);
+    b.in_group(group_b, hub);
+    b.in_group(group_a, a_out);
     b.seed(a_in, [1]);
     b.seed(hub, [2]);
     let go = b
         .transition(
-            "A/Go",
+            "Go A",
             (TakeEdge(a_in), TakeEdge(hub)),
             (a_out,),
             |n: u32, _: u32| (n,),
         )
+        .group(group_a)
         .id();
     let mut app = headless(b.build().unwrap());
     app.insert_resource(LayoutRes(
-        Layout::default()
-            .with_clustering(Clustering::NamePrefix('/'))
-            .with_ghosting(Ghosting::named(["B/Hub"])),
+        Layout::default().with_ghosting(Ghosting::named(["Hub"])),
     ))
-    .insert_resource(ViewFilter::cluster("A"));
+    .insert_resource(ViewFilter::group("A"));
     app.update();
     let index = app.world().resource::<ViewIndex>();
     assert!(

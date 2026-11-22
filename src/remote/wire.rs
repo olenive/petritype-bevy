@@ -267,6 +267,10 @@ pub(crate) struct Topology {
     /// version cannot read is dropped with a warning and the rest kept.
     #[serde(default, deserialize_with = "controls")]
     pub(crate) controls: Vec<Control>,
+    /// The net's groups, in declared order (§5.1); absent when it declares
+    /// none.
+    #[serde(default)]
+    pub(crate) groups: Vec<String>,
 }
 
 /// A control in [`Topology`] (protocol §5.1): what the net asks the viewer
@@ -399,6 +403,10 @@ pub(crate) struct Place {
     /// subnet's own topology (§12.7).
     #[serde(default)]
     pub(crate) port: bool,
+    /// The group it is in (§5.1), absent for a place in no group and for a
+    /// port in a subnet place's `ports`, whose group is its subnet's.
+    #[serde(default)]
+    pub(crate) group: Option<String>,
 }
 
 /// A transition in [`Topology`].
@@ -409,6 +417,9 @@ pub(crate) struct Transition {
     /// The runtime's free introspection object.
     #[serde(default)]
     pub(crate) detail: Option<Value>,
+    /// The group it is in (§5.1), absent for a transition in no group.
+    #[serde(default)]
+    pub(crate) group: Option<String>,
 }
 
 /// An edge in [`Topology`].

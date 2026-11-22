@@ -3739,8 +3739,12 @@ mod tests {
     /// of 1280 by 720 with the pointer in it, over UI, so that the canvas's
     /// tooltip says nothing.
     fn transit_app() -> (App, ScriptedHandle) {
-        use crate::remote::testing::city_with_hold;
-        let (remote, handle) = live_on(city_with_hold(3, 2));
+        transit_app_on(crate::remote::testing::city_with_hold(3, 2))
+    }
+
+    /// [`transit_app`] live on `state` instead.
+    fn transit_app_on(state: Json) -> (App, ScriptedHandle) {
+        let (remote, handle) = live_on(state);
         handle.take_sent();
         let mut app = legend_app(
             move |app| {
@@ -4168,7 +4172,12 @@ mod tests {
     /// it, and the canvas's camera the UI's, as `RenderPlugin` makes it
     /// before a pane's camera is spawned.
     fn pane_app() -> (App, ScriptedHandle) {
-        let (mut app, handle) = transit_app();
+        pane_app_on(crate::remote::testing::city_with_hold(3, 2))
+    }
+
+    /// [`pane_app`] live on `state` instead.
+    fn pane_app_on(state: Json) -> (App, ScriptedHandle) {
+        let (mut app, handle) = transit_app_on(state);
         app.add_systems(Update, crate::pane_render::fit_pane_cameras);
         let canvas = canvas_camera(&mut app).0;
         app.world_mut().entity_mut(canvas).insert(IsDefaultUiCamera);
@@ -4621,7 +4630,12 @@ mod tests {
         use crate::thumbnail_panel::PictureOf;
         use crate::view::ViewFilter;
         const DEPOT_NODE: LayoutNode = LayoutNode::Place(DEPOT);
-        let (mut app, handle) = pane_app();
+        // `Platform@Depot` in a group of its own, `Platform`, and the rest
+        // in none.
+        let mut city = crate::remote::testing::city_with_hold(3, 2);
+        city["topology"]["groups"] = json!(["Platform"]);
+        city["topology"]["places"][1]["group"] = json!("Platform");
+        let (mut app, handle) = pane_app_on(city);
         let (_, _, panel) = open_panel(&mut app, &handle, crate::remote::testing::cabin(2));
         let canvas = canvas_camera(&mut app).0;
         let cameras = |app: &App| [standing(app, canvas), standing(app, panel)];
@@ -4633,11 +4647,10 @@ mod tests {
         };
         assert_eq!(fits(&app), (true, true), "both frame their nets");
 
-        // A view filter showing `Platform@Depot` alone leaves `Depot` out of
-        // the drawing; the picture is of the whole net, so its cell is
-        // there, and a press on it moves nothing.
-        app.world_mut().resource_mut::<LayoutRes>().clustering = crate::Clustering::NamePrefix('@');
-        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::cluster("Platform");
+        // A view filter showing the group `Platform` alone leaves `Depot`
+        // out of the drawing; the picture is of the whole net, so its cell
+        // is there, and a press on it moves nothing.
+        *app.world_mut().resource_mut::<ViewFilter>() = ViewFilter::group("Platform");
         app.update();
         assert_eq!(
             app.world().resource::<LayoutRes>().position_of(DEPOT_NODE),

@@ -57,6 +57,15 @@ the lobby of the second, and leave its exit hall for outside. Each level is
 drawn closed, as a box with a circle for each port; select one and press
 `Enter` to see inside it ([below](#subnet-places)).
 
+```
+cargo run --example hike
+```
+
+A walker on a hike, in process: walking and eating both read and change one
+place, the walker's `Energy`. The two concerns are groups, `Walk` and `Eat`,
+each drawn in a frame of its own with a dashed outline and its name as the
+title, and `Energy`, which both change, is in neither ([below](#groups)).
+
 ## Controls
 
 | Control | What it does |
@@ -143,7 +152,7 @@ reaches them as a `CanvasClick` message.
 The thumbnail panel at the canvas's bottom-right corner (left of the
 inspector and the side panel while they are open) shows each net on screen
 in small, the canvas's first: one square cell per place and transition, laid out by rank and order the way the
-drawing is, top down or left to right, with clusters packed apart, and lit
+drawing is, top down or left to right, with groups packed apart, and lit
 by what the net is doing. A firing lights its transition, and every token
 taken or added lights its place; a light fades fast (the *pulse*, a
 half-life of 300 ms) and leaves a trace that fades slowly (the *ember*, 20
@@ -445,7 +454,7 @@ reaches only through the subnet's port places (`NetBuilder::subnet_place`,
 - **The rest.** The thumbnail gives a closed subnet place one cell, lit by
   what happens at its ports and inside it; the history shows counts at the
   ports' circles. The token filter treats a port as a place, its count
-  reading `1/3` under a filter, and a cluster filter shows a box with all
+  reading `1/3` under a filter, and a group filter shows a box with all
   its ports.
 
 A remote net's subnet places are drawn and opened the same way, over every
@@ -622,6 +631,16 @@ passengers are in `Arrived`, and the vehicles go round empty. Double-click
 the bus (or press `Enter`) to follow its cabin on the canvas, or **Window**
 to watch the ferry's deck in a window of its own while you do.
 
+The conformance net of groups, which both runners carry, draws its two
+groups, `Sorting` and `Packing`, each in its frame, with `Inbox` in no
+group; select its box, `Box`, and press `P` to see the box's own group,
+`Sealing`, framed in the side panel ([Groups](#groups)):
+
+```
+cargo run --example remote -- --net groups -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.groups
+cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
+```
+
 `ScriptedTransport` records what the app sends and hands back whatever a
 test pushes through its `ScriptedHandle`, which is how `tests/remote.rs` and
 `tests/remote_drive.rs` play both runtimes; they drive the Rust runner's own
@@ -734,7 +753,7 @@ An edge is drawn by what it does to its place, and the styles combine:
 | dashed | a keyed edge, which takes or mutates the oldest token its filter accepts (`TakeWhereEdge`, `MutateWhereEdge`) |
 | with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` reads them all) |
 | curved | a back-edge, set aside to break a cycle |
-| at under half its opacity | an edge between two clusters |
+| at under half its opacity | an edge that crosses a group's frame |
 
 So a drain is a take-all's colour with a hollow head, and a survey a
 snapshot's. The inspector names each input edge's kind, `Waiting
@@ -763,39 +782,44 @@ Tokens, orders and promotions and cars, reach both through the protocol's
 `inject`, which the viewer's controls do not send. (On 2026-10-16 the
 light went from three places to one place, and then to two transitions.)
 
-### Clusters
+### Groups
 
 A net with several subsystems is unreadable as one layered drawing: each
 subsystem is stretched over the full height and the edges between them cross
-everything. Set `Layout::clustering` to `Clustering::NamePrefix('/')` and
-nodes are grouped by the text of their name before the first `/` (`Def` in
-`Def/Board`; names without it share one unnamed cluster). Each cluster is
-laid out by the layered algorithm over only its own edges, and the clusters
-are packed in rows, in order of first declaration, into the shape that fills a
-landscape window best, `Layout::cluster_gap` apart. Edges between clusters are
-drawn straight and play no part in ranking. The renderer draws a faint
-rounded frame and a title around each cluster, under the nodes.
-In a clustered layout a node is drawn with its name minus its own cluster's
-prefix (`Board`, not `Def/Board`), which `Layout::display_name` gives; the
-tooltip and the inspector keep the full name. Setting `Layout::fit_labels`
-also spaces the nodes of a rank so that the name beside each (estimated from
-its length) fits between it and its neighbour, which the default does not.
-`Layout::cluster_names`, `cluster_bounds` and `cluster_of` expose the result
-(the bounds include room for labels and a title strip), and each cluster is a
-`ClusterView` entity. It is off by default:
+everything. A *group* is a named set of places and transitions of one net,
+set in its definition, that only drawings read: `NetBuilder::group(name)`,
+`in_group` and `TransitionBuilder::group` in the core, `group=` on a node in
+Python, and `groups` and `group` in the topology on the wire. A node is in
+one group or in none, and a subnet, or a net a token holds, has groups of
+its own. The engine never reads them: the net fires, steps and saves as it
+would with none.
 
-```rust
-.insert_resource(LayoutRes(
-    Layout::default().with_clustering(Clustering::NamePrefix('/')),
-))
-```
+The groups come with the net, so every view draws them, with no setting to
+turn them on: the canvas, the side panel and the inner windows, for a net in
+process and for a remote one alike. Each group is laid out by the layered
+algorithm over only its own edges, in a frame with a faint dashed outline
+(dashed, so that it does not read as a subnet place's box) and the group's
+name as its title, under the nodes. The nodes in no group are laid out
+together first, with no frame, and the groups follow in the order the net
+declares them, packed in rows into the shape that fills a landscape window
+best, `Layout::group_gap` apart. An edge that crosses a frame is drawn
+straight, fainter, and plays no part in ranking. A subnet place in a group
+is drawn inside its frame as anywhere else. Every node is drawn under its
+whole name: no character in a name means anything. Setting
+`Layout::fit_labels` also spaces the nodes of a rank so that the name beside
+each (estimated from its length) fits between it and its neighbour, which
+the default does not. `Layout::group_names`, `group_bounds` and `group_of`
+expose the result (the bounds include room for labels and a title strip),
+and each framed group is a `GroupView` entity. A net with no groups is drawn
+as it always was. `cargo run --example hike` shows two groups round the
+place they share.
 
 ### Ghosts
 
 A hub place that dozens of transitions read or write puts a long edge across
 the drawing for each one. Name it in `Layout::ghosting` (or ghost every place
 with at least some number of edges) and those edges are not drawn to it.
-The place keeps one home node, in its cluster, holding its tokens and count;
+The place keeps one home node, in its group's frame if it is in one, holding its tokens and count;
 each transition it is joined to gets a small, faint, dashed-outline ghost of
 it instead, above the transition for an input edge and below for an output
 one (left and right in a left-right layout), and the edge runs between the
@@ -803,9 +827,7 @@ two. Ghosts and their edges are left out of ranking and ordering, so a hub no
 longer distorts the layout, and the layout leaves room for them.
 
 ```rust
-Layout::default()
-    .with_clustering(Clustering::NamePrefix('/'))
-    .with_ghosting(Ghosting::named(["Out/Events", "Core/Dice"]))
+Layout::default().with_ghosting(Ghosting::named(["Events", "Dice"]))
 ```
 
 A ghost shows its home place's highlight, and hovering or selecting it is
@@ -819,16 +841,19 @@ expose the result, and each ghost is a `GhostView` entity.
 ### Filtered views
 
 The `ViewFilter` resource says which part of the net the view shows. The
-default is everything; `ViewFilter::cluster("Def")` shows one cluster's
-transitions, the places of that cluster, and the places those transitions
-touch (other clusters' places are drawn like any other, and ghost rules still
-apply). That part is laid out on its own, with no other clusters packed
-around it, and the camera frames it again. Set it from any system:
+default is everything; `ViewFilter::group("Def")` shows one group's
+transitions, the places of that group, and the places those transitions
+touch (other groups' places and the places in no group are drawn like any
+other, and ghost rules still apply). That part is laid out on its own, with
+no other groups packed around it, and the camera frames it again.
+`ViewFilter::groups(["Def", "Board"])` shows a set of groups together, each
+in its frame. The filter names groups only: the nodes in no group are shown
+where a shown transition touches them. Set it from any system:
 
 ```rust
 fn show_def(mut filter: ResMut<ViewFilter>) {
     // Writing an equal filter is harmless, but `set_if_neq` says so.
-    filter.set_if_neq(ViewFilter::cluster("Def"));
+    filter.set_if_neq(ViewFilter::group("Def"));
 }
 ```
 
@@ -838,10 +863,10 @@ had to learn about the filter. A firing of a hidden transition does not
 animate across the view: the tokens it adds to or removes from a shown place
 just appear or vanish. Tokens in flight at the moment of a switch are
 dropped, and a selection the filter hides is cleared. In a filtered view a
-ghosted place that belongs to another cluster has no home node of its own:
-its ghosts stand for it. The filtered cluster's own nodes get short names,
-and other clusters' places and all ghosts keep their full names. A cluster name the
-layout does not have, or a layout without `Clustering`, shows everything.
+ghosted place that belongs to another group has no home node of its own:
+its ghosts stand for it. A group name the net does not have shows
+everything. The filter is the canvas's: the side panel and the inner
+windows show their nets whole.
 
 Tokens are small circles packed inside their place: one in the centre, a ring
 of 6, then a ring of 12. A place holding more than 19 draws 19 and its count

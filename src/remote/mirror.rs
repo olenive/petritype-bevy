@@ -80,6 +80,9 @@ pub(crate) struct RemotePlace {
     /// by. A net in process gives them; the protocol names a port by its
     /// name, and a remote mirror leaves this `None`.
     pub(crate) port_in: Option<PlaceId>,
+    /// The group it is in, or `None`; always `None` for the place this net
+    /// has for a port of one of its subnet places.
+    pub(crate) group: Option<String>,
 }
 
 impl RemotePlace {
@@ -100,6 +103,7 @@ impl RemotePlace {
             port: false,
             subnet: None,
             port_in: None,
+            group: None,
         }
     }
 }
@@ -113,6 +117,8 @@ pub(crate) struct RemoteTransition {
     pub(crate) priority: Option<f64>,
     /// The runtime's `detail`, flattened into rows.
     pub(crate) detail: Vec<(String, String)>,
+    /// The group it is in, or `None`.
+    pub(crate) group: Option<String>,
 }
 
 /// One known token.
@@ -405,6 +411,10 @@ pub(crate) struct Mirror {
     /// The controls the net declares, in declaration order, read as the
     /// core's kinds (DESIGN §3.11).
     pub(crate) controls: Vec<ControlInfo>,
+    /// The net's groups, in declared order (DESIGN §3.13): what its places
+    /// and transitions are drawn under. Its subnets and the nets its tokens
+    /// hold have their own, in their own mirrors.
+    pub(crate) groups: Vec<String>,
     pub(crate) generation: u64,
     pub(crate) marking_version: u64,
     pub(crate) running: bool,
@@ -505,6 +515,7 @@ fn remote_place(place: wire::Place) -> RemotePlace {
         key_names: place.key_names,
         style,
         port: place.port,
+        group: place.group,
         ..RemotePlace::named(place.name)
     }
 }
@@ -567,6 +578,7 @@ impl Mirror {
             net_name: Some(state.net),
             path: state.path,
             template: state.template,
+            groups: state.topology.groups,
             ..Mirror::default()
         };
         // A subnet place, and right after it the places this net has for
@@ -605,8 +617,10 @@ impl Mirror {
                 }
                 mirror.places.push(RemotePlace {
                     kind: PlaceKind::Port(id),
-                    // Seen from out here, the port is the subnet's.
+                    // Seen from out here, the port is the subnet's, and
+                    // so is any group it is in: it goes where its box goes.
                     port: false,
+                    group: None,
                     ..remote_place(port)
                 });
             }
@@ -629,6 +643,7 @@ impl Mirror {
             }
             mirror.transitions.push(RemoteTransition {
                 detail: detail_rows(transition.detail.as_ref()),
+                group: transition.group,
                 name: transition.name,
                 enabled: live.is_none_or(|t| t.enabled),
                 in_flight: live.is_some_and(|t| t.in_flight),
@@ -750,6 +765,7 @@ impl Mirror {
                     count: crate::reader::tokens_in(subnet),
                 }),
                 port_in: crate::reader::port_in(net, id),
+                group: info.group.map(str::to_string),
                 ..RemotePlace::named(info.name.to_string())
             });
             let tokens: VecDeque<TokenId> = net.tokens(id).map(|(token, _)| token).collect();
@@ -790,11 +806,13 @@ impl Mirror {
                 in_flight: info.in_flight,
                 priority: Some(net.priority_of(id)),
                 detail: Vec::new(),
+                group: info.group.map(str::to_string),
             });
         }
         mirror.fireable = net.fireable().into_iter().collect();
         mirror.edges = net.edges().collect();
         mirror.controls = ControlInfo::of_net(net);
+        mirror.groups = net.groups().map(str::to_string).collect();
         mirror
     }
 
@@ -2200,6 +2218,7 @@ impl Mirror {
             key_names: record.key_names.clone(),
             kind: record.kind,
             port: record.port,
+            group: record.group.clone(),
         })
     }
 
@@ -2245,6 +2264,7 @@ impl Mirror {
             outputs: outputs.into_iter().map(|(_, place)| place).collect(),
             params: None,
             detail: record.detail.clone(),
+            group: record.group.clone(),
         })
     }
 }

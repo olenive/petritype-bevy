@@ -29,7 +29,7 @@ use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::camera::{RenderTarget, Viewport};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowRef, WindowResolution};
-use petritype_layout::{LayoutNode, PlaceKind};
+use petritype_layout::PlaceKind;
 
 use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::MouseWheel;
@@ -270,10 +270,6 @@ fn attach_pane_visuals(
             continue;
         };
         let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
-        let name = pane
-            .layout()
-            .display_name(LayoutNode::Place(view.id), &name)
-            .to_owned();
         let count = place_count(&HiddenTokens::default(), &net, view.id);
         let kind = net
             .place(view.id)

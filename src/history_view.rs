@@ -1746,6 +1746,7 @@ mod tests {
                     slot: 0,
                 },
             ],
+            &[],
         );
         let mut index = ViewIndex::default();
         index.places.insert(a, Entity::PLACEHOLDER);

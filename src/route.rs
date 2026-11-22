@@ -255,6 +255,7 @@ mod tests {
             [input(a), output(b, 0), output(a, 1)]
                 .into_iter()
                 .chain(ghosted.then(|| input(hub))),
+            &[],
         );
         (layout, a, b, hub, t)
     }

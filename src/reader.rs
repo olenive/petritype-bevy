@@ -18,7 +18,7 @@ use petritype::{
     EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, PressError,
     Stepping, TokenId, TransitionId, TransitionInfo,
 };
-use petritype_layout::{LayoutPlace, PlaceKind};
+use petritype_layout::{LayoutPlace, LayoutTransition, PlaceKind};
 use serde_json::json;
 
 use crate::local_views::LocalViews;
@@ -94,12 +94,22 @@ pub struct PlaceSummary {
     /// around it to reach it through a subnet place: the port seen from
     /// inside, which is drawn with a second ring.
     pub port: bool,
+    /// The name of the group the net's definition puts it in, or `None` for
+    /// a place in no group (DESIGN §3.13). The place a net has for a port
+    /// of one of its subnet places is in none: it is drawn in its subnet
+    /// place's box, and goes where the box goes.
+    pub group: Option<String>,
 }
 
 impl PlaceSummary {
-    /// The place as the layout takes it: its id, its name and its kind.
+    /// The place as the layout takes it: its id, its name, its kind and
+    /// its group.
     pub fn layout_place(&self) -> LayoutPlace {
-        LayoutPlace::new(self.id, self.name.clone(), self.kind)
+        let place = LayoutPlace::new(self.id, self.name.clone(), self.kind);
+        match &self.group {
+            Some(group) => place.in_group(group.clone()),
+            None => place,
+        }
     }
 
     /// Whether this is the place a net has for a port of one of its subnet
@@ -302,6 +312,21 @@ pub struct TransitionSummary {
     pub params: Option<Vec<String>>,
     /// Free key and value rows the source attaches, shown as they are.
     pub detail: Vec<(String, String)>,
+    /// The name of the group the net's definition puts it in, or `None` for
+    /// a transition in no group (DESIGN §3.13).
+    pub group: Option<String>,
+}
+
+impl TransitionSummary {
+    /// The transition as the layout takes it: its id, its name and its
+    /// group.
+    pub fn layout_transition(&self) -> LayoutTransition {
+        let transition = LayoutTransition::new(self.id, self.name.clone());
+        match &self.group {
+            Some(group) => transition.in_group(group.clone()),
+            None => transition,
+        }
+    }
 }
 
 /// Where a [`NetView`] reads from.
@@ -482,6 +507,18 @@ impl<'a> NetView<'a> {
                 .find(|(t, _)| *t == id)
                 .map(|(id, info)| transition_summary(id, info)),
             Source::Mirror { net, .. } => net.mirror.transition_summary(id),
+        }
+    }
+
+    /// The names of the net's groups, in the order its definition declares
+    /// them (DESIGN §3.13): what the drawings frame its places and
+    /// transitions under. Empty for a net that declares none. A subnet, or
+    /// a net a token holds, has groups of its own, which its own view
+    /// reads.
+    pub fn groups(&self) -> Vec<String> {
+        match self.source {
+            Source::Local(net) => net.groups().map(str::to_string).collect(),
+            Source::Mirror { net, .. } => net.mirror.groups.clone(),
         }
     }
 
@@ -918,6 +955,7 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
         key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
         kind: kind_of(&info),
         port: info.port,
+        group: info.group.map(str::to_string),
     }
 }
 
@@ -974,6 +1012,7 @@ fn transition_summary(id: TransitionId, info: TransitionInfo<'_>) -> TransitionS
         outputs: info.outputs.to_vec(),
         params: Some(info.params.iter().map(|p| p.to_string()).collect()),
         detail: Vec::new(),
+        group: info.group.map(str::to_string),
     }
 }
 

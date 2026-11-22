@@ -10,14 +10,16 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
-use petritype_layout::{Clustering, GhostSide, Layout, LayoutNode, PlaceKind};
+use petritype_layout::{GhostSide, Layout, LayoutNode, LayoutTransition, PlaceKind};
 
 use crate::convert::ToBevy;
 use crate::filter;
 use crate::inner_views;
 use crate::local_views::{self, LocalViews};
 use crate::pane;
-use crate::reader::{self, Epoch, NetEvents, NetReader, NetView, PlaceSummary, SubnetActivity};
+use crate::reader::{
+    self, Epoch, NetEvents, NetReader, NetView, PlaceSummary, SubnetActivity, TransitionSummary,
+};
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
 use crate::route;
@@ -26,8 +28,8 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    ClusterView, Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostView,
-    InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow,
+    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostView, GroupView, InPane,
+    PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow,
     TokenView, TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
@@ -40,8 +42,8 @@ pub(crate) const PORT_Z: f32 = 0.1;
 pub(crate) const TOKEN_Z: f32 = 2.0;
 /// The z an edge entity sits at: behind everything else.
 pub(crate) const EDGE_Z: f32 = -1.0;
-/// The z a cluster's title is drawn at: behind the nodes.
-pub(crate) const CLUSTER_Z: f32 = -0.5;
+/// The z a group's title is drawn at: behind the nodes.
+pub(crate) const GROUP_Z: f32 = -0.5;
 
 /// The net itself, as a Bevy resource: the in-process source.
 ///
@@ -76,18 +78,18 @@ pub struct NetRes(
 /// petritype-layout and `Resource` in Bevy. The mirror starts from the
 /// default; insert one with the layout's configuration set before the app
 /// runs, and the mirror computes the positions with it whenever it builds
-/// the view:
+/// the view, with the groups the net declares (DESIGN §3.13):
 ///
 /// ```no_run
 /// # use bevy::prelude::*;
 /// # use petritype::NetBuilder;
-/// # use petritype_bevy::{Clustering, Layout, LayoutRes, NetRes, PetritypePlugin};
+/// # use petritype_bevy::{Direction, Layout, LayoutRes, NetRes, PetritypePlugin};
 /// # let net = NetBuilder::new().build().unwrap();
 /// App::new()
 ///     .add_plugins((DefaultPlugins, PetritypePlugin))
 ///     .insert_resource(NetRes(net))
 ///     .insert_resource(LayoutRes(
-///         Layout::default().with_clustering(Clustering::NamePrefix('/')),
+///         Layout::default().with_direction(Direction::LeftRight),
 ///     ))
 ///     .run();
 /// ```
@@ -337,7 +339,7 @@ fn build_view(
         .chain(index.transitions.values())
         .chain(index.tokens.values())
         .chain(index.edges.iter())
-        .chain(index.clusters.iter())
+        .chain(index.groups.iter())
         .chain(index.ghosts.values())
         .copied()
         .chain(departing.iter())
@@ -359,9 +361,10 @@ fn build_view(
     }
 }
 
-/// Lays out the part of `view` the `filter` shows and spawns one entity
-/// per place, transition, edge, ghost, cluster and token, returning the
-/// index of them (its epoch and filter left for the caller to set).
+/// Lays out the part of `view` the `filter` shows, with the groups the
+/// net declares, and spawns one entity per place, transition, edge, ghost,
+/// open group and token, returning the index of them (its epoch and filter
+/// left for the caller to set).
 ///
 /// With a `root`, every entity is a child of it and carries [`InPane`]: a
 /// pane's drawing of an inner view, which the canvas's systems leave
@@ -388,59 +391,64 @@ pub(crate) fn spawn_view(
         .filter(|place| place.is_window())
         .map(|place| place.id)
         .collect();
-    let transitions: Vec<(TransitionId, String)> = view
+    let transitions: Vec<LayoutTransition> = view
         .transitions()
-        .into_iter()
-        .map(|info| (info.id, info.name))
+        .iter()
+        .map(TransitionSummary::layout_transition)
         .collect();
     let all_edges = view.edges();
+    // The net's groups, in the order it declares them: the open ones are
+    // framed in it (DESIGN §3.13).
+    let groups = view.groups();
+    let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
+    // Every group is drawn open, in its frame.
+    layout.closed.clear();
     // Each place goes to the layout with its kind, so that a subnet place
-    // is one node, a box holding the circles of its ports (DESIGN §3.12).
-    let (places, transitions, edges) =
-        match shown(filter, layout, &places, &transitions, &all_edges) {
-            Some(part) => {
-                layout.compute_subgraph(
-                    part.0.iter().map(PlaceSummary::layout_place),
-                    part.1.iter().cloned(),
-                    part.2.iter().cloned(),
-                    all_edges.iter().cloned(),
-                    filter.cluster_names().as_deref(),
-                );
-                part
-            }
-            None => {
-                layout.compute_named(
-                    places.iter().map(PlaceSummary::layout_place),
-                    transitions.iter().cloned(),
-                    all_edges.iter().cloned(),
-                );
-                (places, transitions, all_edges)
-            }
-        };
+    // is one node, a box holding the circles of its ports (DESIGN §3.12),
+    // and each node with its group.
+    let (places, transitions, edges) = match shown(filter, &places, &transitions, &all_edges) {
+        Some(part) => {
+            layout.compute_subgraph(
+                part.0.iter().map(PlaceSummary::layout_place),
+                part.1.iter().cloned(),
+                part.2.iter().cloned(),
+                all_edges.iter().cloned(),
+                &groups,
+                filter.group_names().as_deref(),
+            );
+            part
+        }
+        None => {
+            layout.compute_named(
+                places.iter().map(PlaceSummary::layout_place),
+                transitions.iter().cloned(),
+                all_edges.iter().cloned(),
+                &groups,
+            );
+            (places, transitions, all_edges)
+        }
+    };
 
-    for name in layout
-        .cluster_names()
-        .map(str::to_owned)
-        .collect::<Vec<_>>()
-    {
-        let Some(bounds) = layout.cluster_bounds(&name) else {
+    for name in layout.group_names().map(str::to_owned).collect::<Vec<_>>() {
+        // An open group has a frame; nothing else does.
+        let Some(bounds) = layout.group_bounds(&name) else {
             continue;
         };
         // Just inside the frame's top-left corner, where the title starts.
         let corner = Vec2::new(bounds.min.x + 12.0, bounds.max.y - 8.0);
         let mut entity = commands.spawn((
-            Name::new(format!("cluster {name}")),
-            Transform::from_translation(corner.extend(CLUSTER_Z)),
-            ClusterView { name },
+            Name::new(format!("group {name}")),
+            Transform::from_translation(corner.extend(GROUP_Z)),
+            GroupView { name },
         ));
         in_pane(&mut entity);
         let entity = entity.id();
-        index.clusters.push(entity);
+        index.groups.push(entity);
     }
 
     for summary in &places {
         let (place, name) = (&summary.id, &summary.name);
-        // A ghosted place of another cluster has no home node in a filtered
+        // A ghosted place of another group has no home node in a filtered
         // view: its ghosts stand for it.
         let Some(centre) = layout.position_of_place(*place).map(ToBevy::to_bevy) else {
             continue;
@@ -492,7 +500,12 @@ pub(crate) fn spawn_view(
         }
     }
 
-    for (transition, name) in &transitions {
+    for LayoutTransition {
+        id: transition,
+        name,
+        ..
+    } in &transitions
+    {
         let centre = layout
             .position_of_transition(*transition)
             .unwrap_or_default()
@@ -586,10 +599,9 @@ pub(crate) fn spawn_view(
                 to: to_entity,
                 kind,
                 back: layout.is_back_edge(from, to),
-                cross_cluster: !ghosted_edge
-                    && layout
-                        .cluster_of(from)
-                        .is_some_and(|a| layout.cluster_of(to).is_some_and(|b| a != b)),
+                // Its ends in two frames, or one in a frame and one among
+                // the nodes in no group.
+                cross_group: !ghosted_edge && layout.group_of(from) != layout.group_of(to),
             },
             Name::new("edge"),
             Transform::from_xyz(0.0, 0.0, EDGE_Z),
@@ -602,47 +614,43 @@ pub(crate) fn spawn_view(
 }
 
 /// The places, transitions and edges a filter shows.
-type Part = (
-    Vec<PlaceSummary>,
-    Vec<(TransitionId, String)>,
-    Vec<EdgeInfo>,
-);
+type Part = (Vec<PlaceSummary>, Vec<LayoutTransition>, Vec<EdgeInfo>);
 
 /// What a [`ViewFilter`] shows, as places, transitions and edges in
 /// declaration order, or `None` for the whole net.
 ///
-/// A subnet place and its ports are one node (DESIGN §3.12): a port is in
-/// the cluster of its subnet place, whatever its own name, and a part that
+/// The filter names groups (DESIGN §3.13): a node in no group is in no
+/// group it names. A subnet place and its ports are one node (DESIGN
+/// §3.12): a port is in the group of its subnet place, and a part that
 /// shows either shows the box with every one of its ports.
 fn shown(
     filter: &ViewFilter,
-    layout: &Layout,
     places: &[PlaceSummary],
-    transitions: &[(TransitionId, String)],
+    transitions: &[LayoutTransition],
     edges: &[EdgeInfo],
 ) -> Option<Part> {
-    if filter.cluster_names()?.is_empty() || layout.clustering == Clustering::None {
+    if filter.group_names()?.is_empty() {
         return None;
     }
-    let in_cluster = |name: &str| filter.includes(layout.clustering.prefix_of(name).unwrap_or(""));
-    // The name a place is clustered by: a port's, its subnet place's.
-    fn cluster_name<'a>(places: &'a [PlaceSummary], place: &'a PlaceSummary) -> &'a str {
+    let in_shown = |group: Option<&str>| group.is_some_and(|group| filter.includes(group));
+    // The group a place is in: a port's, its subnet place's.
+    fn group_of<'a>(places: &'a [PlaceSummary], place: &'a PlaceSummary) -> Option<&'a str> {
         match place.kind {
             PlaceKind::Port(subnet) => places
                 .iter()
                 .find(|other| other.id == subnet)
-                .map_or(place.name.as_str(), |other| other.name.as_str()),
-            _ => place.name.as_str(),
+                .and_then(|other| other.group.as_deref()),
+            _ => place.group.as_deref(),
         }
     }
     let own: HashSet<TransitionId> = transitions
         .iter()
-        .filter(|(_, name)| in_cluster(name))
-        .map(|(id, _)| *id)
+        .filter(|transition| in_shown(transition.group.as_deref()))
+        .map(|transition| transition.id)
         .collect();
     let mut keep: HashSet<PlaceId> = places
         .iter()
-        .filter(|place| in_cluster(cluster_name(places, place)))
+        .filter(|place| in_shown(group_of(places, place)))
         .map(|place| place.id)
         .collect();
     if own.is_empty() && keep.is_empty() {
@@ -691,7 +699,7 @@ fn shown(
             .collect(),
         transitions
             .iter()
-            .filter(|(id, _)| own.contains(id))
+            .filter(|transition| own.contains(&transition.id))
             .cloned()
             .collect(),
         mine,

@@ -460,16 +460,20 @@ pub struct ViaGhost(
     pub Vec2,
 );
 
-/// The entity for one cluster of a clustered [`Layout`](crate::Layout): the
-/// frame the renderer draws around a subsystem, and its title.
+/// The entity for one open group of the [`Layout`](crate::Layout) a view
+/// is drawn with: the frame the renderer draws, with a dashed outline,
+/// around the group's places and transitions, and its title (DESIGN
+/// §3.13).
 ///
-/// It sits just inside the frame's top-left corner, where the title starts;
-/// the frame itself is read from the layout with
-/// [`cluster_bounds`](crate::Layout::cluster_bounds).
+/// A group is a named set of places and transitions of one net, set in its
+/// definition, that only drawings read. It sits just inside the frame's
+/// top-left corner, where the title starts; the frame itself is read from
+/// the layout with [`group_bounds`](crate::Layout::group_bounds). The nodes
+/// in no group have no frame and no entity of this kind.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
-pub struct ClusterView {
-    /// The cluster's name: the text before the separator, `""` for the
-    /// unnamed one.
+pub struct GroupView {
+    /// The group's name, as the net declares it, whole: any string, the
+    /// empty one included.
     pub name: String,
 }
 
@@ -486,10 +490,11 @@ pub struct EdgeView {
     /// Whether the layout set this edge aside to break a cycle, in which
     /// case it is drawn as a curve bowing out to one side.
     pub back: bool,
-    /// Whether it joins a place and a transition of different clusters of a
-    /// clustered layout, so it crosses between frames: drawn fainter, since
-    /// it took no part in the layout. Never true for an edge to a ghost.
-    pub cross_cluster: bool,
+    /// Whether it crosses a group's frame: its place and its transition are
+    /// drawn in different parts of the layout, one open group and another,
+    /// or an open group and the nodes in no group. It took no part in the
+    /// layout, and is drawn fainter. Never true for an edge to a ghost.
+    pub cross_group: bool,
 }
 
 /// The two directions an [`EdgeView`] can have, carrying what each one knows.
@@ -506,30 +511,31 @@ pub enum EdgeViewKind {
 
 /// Which part of the net the view shows.
 ///
-/// The default shows everything. [`Cluster`](ViewFilter::Cluster) shows one
-/// subsystem and [`Clusters`](ViewFilter::Clusters) a set of them together
-/// (build one with [`ViewFilter::clusters`], which turns no names into `All`
-/// and one into `Cluster`). Of each shown subsystem the view has the transitions of that [cluster](crate::Clustering), the places
-/// of that cluster, and the places those transitions touch, which may belong to
-/// other clusters and are drawn like any other place (a [ghosted](crate::Ghosting)
-/// one still as a home node with ghosts at the transitions). The edges drawn
-/// are those of the shown transitions. The shown part is laid out on its own
-/// by [`Layout::compute_subgraph`](crate::Layout::compute_subgraph): one
-/// cluster is a plain drawing with no frame and no packing of the others;
-/// two or more are packed side by side, each in its own frame, and the
-/// foreign places the shown transitions touch sit in a frameless block of
-/// their own. The camera frames the part again when the filter changes.
+/// The default shows everything. [`Group`](ViewFilter::Group) shows one
+/// group of the net and [`Groups`](ViewFilter::Groups) a set of them
+/// together (build one with [`ViewFilter::groups`], which turns no names
+/// into `All` and one into `Group`). Of each shown group the view has the
+/// transitions of that group, its places, and the places those transitions
+/// touch, which may be in other groups or in none and are drawn like any
+/// other place (a [ghosted](crate::Ghosting) one still as a home node with
+/// ghosts at the transitions). A port of a subnet place is in its subnet
+/// place's group. The filter names groups only: a node in no group is
+/// shown when a shown transition touches it, as the part's layout shows
+/// it. The edges drawn are those of the shown transitions. The shown part
+/// is laid out on its own by
+/// [`Layout::compute_subgraph`](crate::Layout::compute_subgraph): one group
+/// is a plain drawing with no frame and no packing of the others; two or
+/// more are packed side by side, each in its own frame, and the foreign
+/// places the shown transitions touch sit in a frameless block of their
+/// own. The camera frames the part again when the filter changes.
 ///
 /// With a set, the ghosting rules apply to the set as a whole. A ghosted
-/// place of a cluster outside the set has ghosts and no home node; one inside
-/// the set keeps its home. A foreign place that is not ghosted is drawn under
-/// its full name, and names are shortened only for members of the set.
+/// place of a group outside the set has ghosts and no home node; one inside
+/// the set keeps its home. Every node is drawn under its whole name.
 ///
-/// A cluster the layout does not have (or any filter while
-/// [`Layout::clustering`](crate::Layout::clustering) is off) shows
-/// everything, and so does an empty set or one none of whose names match
-/// anything, so a typo does not blank the view. A set with some unmatched
-/// names shows the ones that match.
+/// A group the net does not have shows everything, and so does an empty
+/// set or one none of whose names match anything, so a typo does not blank
+/// the view. A set with some unmatched names shows the ones that match.
 ///
 /// # How hidden nodes stay hidden
 ///
@@ -552,62 +558,62 @@ pub enum ViewFilter {
     /// Everything.
     #[default]
     All,
-    /// One cluster, by name: `""` is the unnamed one.
-    Cluster(String),
-    /// A set of clusters, by name, shown together. Prefer
-    /// [`ViewFilter::clusters`], which keeps the filter in its canonical
-    /// form: a set built directly from one name is not equal to the `Cluster`
+    /// One group, by name.
+    Group(String),
+    /// A set of groups, by name, shown together. Prefer
+    /// [`ViewFilter::groups`], which keeps the filter in its canonical
+    /// form: a set built directly from one name is not equal to the `Group`
     /// of that name, so changing between the two refits the camera.
-    Clusters(BTreeSet<String>),
+    Groups(BTreeSet<String>),
 }
 
 impl ViewFilter {
-    /// A filter showing the cluster called `name`.
-    pub fn cluster(name: impl Into<String>) -> Self {
-        Self::Cluster(name.into())
+    /// A filter showing the group called `name`.
+    pub fn group(name: impl Into<String>) -> Self {
+        Self::Group(name.into())
     }
 
-    /// A filter showing the clusters called `names` together: no names give
-    /// [`All`](ViewFilter::All), one gives [`Cluster`](ViewFilter::Cluster),
+    /// A filter showing the groups called `names` together: no names give
+    /// [`All`](ViewFilter::All), one gives [`Group`](ViewFilter::Group),
     /// and a repeated name counts once.
-    pub fn clusters<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
+    pub fn groups<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Self {
         let mut set: BTreeSet<String> = names.into_iter().map(Into::into).collect();
         match set.len() {
             0 => Self::All,
-            1 => Self::Cluster(set.pop_first().unwrap_or_default()),
-            _ => Self::Clusters(set),
+            1 => Self::Group(set.pop_first().unwrap_or_default()),
+            _ => Self::Groups(set),
         }
     }
 
-    /// Whether the cluster called `prefix` is shown (`""` is the unnamed
-    /// one). An empty `Clusters` set shows everything, as the mirror does.
-    pub fn includes(&self, prefix: &str) -> bool {
+    /// Whether the group called `group` is shown. Everything is shown under
+    /// [`All`](ViewFilter::All), and under an empty `Groups` set, as the
+    /// mirror does.
+    pub fn includes(&self, group: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Cluster(name) => name == prefix,
-            Self::Clusters(set) => set.is_empty() || set.contains(prefix),
+            Self::Group(name) => name == group,
+            Self::Groups(set) => set.is_empty() || set.contains(group),
         }
     }
 
-    /// The clusters this filter shows, in name order, or `None` for
-    /// everything. An empty `Clusters` set gives `Some` of nothing, which the
+    /// The groups this filter shows, in name order, or `None` for
+    /// everything. An empty `Groups` set gives `Some` of nothing, which the
     /// mirror treats as everything.
-    pub fn cluster_names(&self) -> Option<Vec<&str>> {
+    pub fn group_names(&self) -> Option<Vec<&str>> {
         match self {
             Self::All => None,
-            Self::Cluster(name) => Some(vec![name]),
-            Self::Clusters(set) => Some(set.iter().map(String::as_str).collect()),
+            Self::Group(name) => Some(vec![name]),
+            Self::Groups(set) => Some(set.iter().map(String::as_str).collect()),
         }
     }
 
-    /// The one cluster this filter shows, or `None` for everything **and for
-    /// a [`Clusters`](ViewFilter::Clusters) set**. Kept so existing callers
-    /// compile; use [`cluster_names`](ViewFilter::cluster_names) to cover
-    /// sets.
-    pub fn cluster_name(&self) -> Option<&str> {
+    /// The one group this filter shows, or `None` for everything **and for
+    /// a [`Groups`](ViewFilter::Groups) set**; use
+    /// [`group_names`](ViewFilter::group_names) to cover sets.
+    pub fn group_name(&self) -> Option<&str> {
         match self {
-            Self::Cluster(name) => Some(name),
-            Self::All | Self::Clusters(_) => None,
+            Self::Group(name) => Some(name),
+            Self::All | Self::Groups(_) => None,
         }
     }
 }
@@ -633,9 +639,10 @@ pub struct ViewIndex {
     pub edges: Vec<Entity>,
     /// One entity per ghost, by the place, the transition and the side.
     pub ghosts: HashMap<(PlaceId, TransitionId, GhostSide), Entity>,
-    /// One entity per cluster, in the layout's packing order. Empty unless
-    /// the layout is clustered.
-    pub clusters: Vec<Entity>,
+    /// One entity per open group drawn in a frame, in the layout's order:
+    /// the order the net declares its groups in. Empty for a net with no
+    /// groups.
+    pub groups: Vec<Entity>,
     /// The places in declaration order.
     pub place_order: Vec<PlaceId>,
     /// The transitions in declaration order.
@@ -663,20 +670,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_set_of_clusters_is_normalised_and_asked_by_prefix() {
-        assert_eq!(ViewFilter::clusters(Vec::<String>::new()), ViewFilter::All);
-        assert_eq!(ViewFilter::clusters(["A", "A"]), ViewFilter::cluster("A"));
-        let both = ViewFilter::clusters(["B", "A"]);
-        assert_eq!(both, ViewFilter::clusters(["A", "B"]));
-        assert_eq!(both.cluster_names(), Some(vec!["A", "B"]));
-        assert_eq!(both.cluster_name(), None);
-        assert_eq!(ViewFilter::cluster("A").cluster_names(), Some(vec!["A"]));
-        assert_eq!(ViewFilter::cluster("A").cluster_name(), Some("A"));
-        assert_eq!(ViewFilter::All.cluster_names(), None);
+    fn a_set_of_groups_is_normalised_and_asked_by_name() {
+        assert_eq!(ViewFilter::groups(Vec::<String>::new()), ViewFilter::All);
+        assert_eq!(ViewFilter::groups(["A", "A"]), ViewFilter::group("A"));
+        let both = ViewFilter::groups(["B", "A"]);
+        assert_eq!(both, ViewFilter::groups(["A", "B"]));
+        assert_eq!(both.group_names(), Some(vec!["A", "B"]));
+        assert_eq!(both.group_name(), None);
+        assert_eq!(ViewFilter::group("A").group_names(), Some(vec!["A"]));
+        assert_eq!(ViewFilter::group("A").group_name(), Some("A"));
+        assert_eq!(ViewFilter::All.group_names(), None);
         assert!(both.includes("A") && both.includes("B") && !both.includes("C"));
-        assert!(ViewFilter::cluster("").includes("") && !ViewFilter::cluster("").includes("A"));
+        // A name is whole: the empty one is a group's name like any other.
+        assert!(ViewFilter::group("").includes("") && !ViewFilter::group("").includes("A"));
+        assert!(!ViewFilter::group("A/B").includes("A"));
         assert!(ViewFilter::All.includes("anything"));
-        assert!(ViewFilter::Clusters(BTreeSet::new()).includes("A"));
+        assert!(ViewFilter::Groups(BTreeSet::new()).includes("A"));
     }
 
     #[test]

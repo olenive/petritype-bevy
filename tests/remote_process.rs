@@ -46,6 +46,12 @@
 //! `PETRITYPE_PYTHON_RUNNER` with the module swapped for
 //! `tests.protocol_nets.levels`; under the Rust runner the example binary
 //! carries the net.
+//! One more runs under both runners on the conformance net of groups,
+//! `groups` (protocol §11, §5.1): the canvas frames the net's two groups
+//! and the side panel the box's own, each frame where a net in process
+//! built by the Rust runner's example nets has it. Under the Python runner
+//! its command line is `PETRITYPE_PYTHON_RUNNER` with the module swapped
+//! for `tests.protocol_nets.groups`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -57,9 +63,10 @@ use common::*;
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
 use petritype::style::PlaceStyle;
 use petritype_bevy::{
-    CanvasClick, ChildTransport, FilteredOut, HiddenTokens, InnerStatus, InnerViewId, InnerWindows,
-    NetEvents, OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer, PressStatus, ResetNet,
-    RunMode, SidePanel, StepPhase, Stepper, TokenFilter,
+    CanvasClick, ChildTransport, FilteredOut, GroupView, HiddenTokens, InnerStatus, InnerViewId,
+    InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents, OpenInnerWindow, OuterNotes, Pane,
+    PathStep, PressAnswer, PressStatus, ResetNet, RunMode, SidePanel, StepPhase, Stepper, ToBevy,
+    TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -80,6 +87,17 @@ const SHOP_MODULE: &str = "tests.protocol_nets.shop";
 const TRAFFIC_LIGHT_MODULE: &str = "tests.protocol_nets.traffic_light";
 /// The Python module carrying the conformance net `levels` alone.
 const LEVELS_MODULE: &str = "tests.protocol_nets.levels";
+/// The Python module carrying the conformance net `groups` alone.
+const GROUPS_MODULE: &str = "tests.protocol_nets.groups";
+
+/// The Rust runner's example nets, the conformance net `groups` among them,
+/// included by path to build the net in process and lay it out, as the
+/// viewer lays out a net in process. It belongs to petritype-rs, so `cargo
+/// fmt` here leaves it alone.
+#[path = "../../petritype-rs/petritype-runner/examples/parcel_runner/nets.rs"]
+#[allow(dead_code, unreachable_pub, unused_imports, clippy::all)]
+#[rustfmt::skip]
+mod nets;
 
 // ----- the runners -----------------------------------------------------------------
 
@@ -355,6 +373,25 @@ fn python_climbs_the_levels() {
         python_runner_for(LEVELS_MODULE),
         "climbs_the_levels",
         climbs_the_levels,
+    );
+}
+
+/// On `groups`, the conformance net of groups (protocol §11, §5.1): the
+/// net's frames on the canvas and the box's in the side panel, as a net in
+/// process has them. `tests/groups.rs` draws the same net in process and
+/// under the Rust runner's state machine.
+#[test]
+fn rust_draws_the_groups() {
+    run(rust_runner(), "draws_the_groups", draws_the_groups);
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.groups`.
+#[test]
+fn python_draws_the_groups() {
+    run(
+        python_runner_for(GROUPS_MODULE),
+        "draws_the_groups",
+        draws_the_groups,
     );
 }
 
@@ -1392,6 +1429,69 @@ fn climbs_the_levels(runner: &Runner) {
     step_until(&mut app, "a step that fires nothing", |_| true);
     assert_eq!(read(&mut app, |view| view.fired_count()), fired);
     assert_eq!(whereabouts(&mut app, views), levels_story()[8].1);
+}
+
+/// Each group's name and frame, in the order the layout draws them.
+fn frames_of(layout: &Layout) -> Vec<(String, Rect)> {
+    layout
+        .group_names()
+        .map(|name| {
+            let frame = layout.group_bounds(name).expect("an open group's frame");
+            (name.to_string(), frame.to_bevy())
+        })
+        .collect()
+}
+
+/// The names of the group entities among `entities`.
+fn group_entities(app: &App, entities: &[Entity]) -> Vec<String> {
+    entities
+        .iter()
+        .map(|&entity| app.world().get::<GroupView>(entity).unwrap().name.clone())
+        .collect()
+}
+
+/// The conformance net `groups` against the real process (protocol §11,
+/// §5.1): the topology's groups read, a frame each on the canvas in
+/// declared order where the net laid out in process has it, `Inbox` in
+/// none; then the side panel on the box, whose own group `Sealing` is
+/// framed where the box's net laid out in process has it. Whichever runner
+/// serves the net, the frames are the same.
+fn draws_the_groups(runner: &Runner) {
+    let mut app = spawn_net(runner, "groups", json!({}));
+    if !live_or_skip(&mut app, "groups") {
+        return;
+    }
+    wait_for(&mut app, "the net's view", |app| {
+        app.world().resource::<ViewIndex>().places.len() == 4
+    });
+    let net = nets::groups::groups(&Params::new()).expect("the net builds");
+    let mut here = Layout::default();
+    here.compute(&net);
+    assert_eq!(read(&mut app, |view| view.groups()), ["Sorting", "Packing"]);
+    let index = app.world().resource::<ViewIndex>();
+    assert_eq!(group_entities(&app, &index.groups), ["Sorting", "Packing"]);
+    let layout = app.world().resource::<LayoutRes>();
+    assert_eq!(frames_of(layout), frames_of(&here));
+    let inbox = net.place_named("Inbox").expect("Inbox");
+    assert_eq!(layout.group_of(LayoutNode::Place(inbox)), None);
+
+    // The box's own group, in the side panel.
+    let the_box = net.place_named("Box").expect("the box");
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    *app.world_mut().resource_mut::<Selection>() = Selection::Place(the_box);
+    wait_for(&mut app, "the box's view in the side panel", |app| {
+        app.world()
+            .resource::<SidePanel>()
+            .pane()
+            .and_then(|root| app.world().get::<Pane>(root))
+            .is_some_and(|pane| !pane.index().groups.is_empty())
+    });
+    let root = app.world().resource::<SidePanel>().pane().expect("a pane");
+    let pane = app.world().get::<Pane>(root).expect("the pane");
+    assert_eq!(group_entities(&app, &pane.index().groups), ["Sealing"]);
+    let mut inside = Layout::default();
+    inside.compute(net.subnet(the_box).expect("the box's net"));
+    assert_eq!(frames_of(pane.layout()), frames_of(&inside));
 }
 
 /// One step over the pipe, waiting until the view has the firing.
