@@ -3,14 +3,15 @@
 //!
 //! Everything here needs `DefaultPlugins`. Places are filled circles with an
 //! outline, transitions are boxes coloured by [`TransitionState`], tokens are
-//! small circles packed inside their place (one that holds nets carries a
-//! badge at its corner with the number of tokens inside; one the token
-//! filter hides is not drawn, and its place's count reads `matching /
-//! count`), and edges are gizmo arrows — straight for forward edges, curved
-//! for the back-edges the layout set aside, dashed for a keyed edge, which
-//! takes or mutates the oldest token its filter accepts, and with a hollow
-//! head for an edge that accepts an empty place, a drain or a survey
-//! ([`Arrowhead`]). Every colour comes from the [`Theme`]'s palette.
+//! small circles packed inside their place (one that holds nets has a thin
+//! ring round it, and while it is hovered or selected a badge at its corner
+//! with the number of tokens inside; one the token filter hides is not
+//! drawn, and its place's count reads `matching / count`), and edges are
+//! gizmo arrows: straight for forward edges, curved for the back-edges the
+//! layout set aside, dashed for a keyed edge, which takes or mutates the
+//! oldest token its filter accepts, and with a hollow head for an edge that
+//! accepts an empty place, a drain or a survey ([`Arrowhead`]). Every
+//! colour comes from the [`Theme`]'s palette.
 //!
 //! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
@@ -19,8 +20,9 @@
 //! projection. The view's camera then draws on top without clearing, and
 //! the node fills and labels are slightly see-through, so an edge passing
 //! under a node still shows faintly. The camera is
-//! framed, panned and zoomed by [`CameraPlugin`], and the inspector panel
-//! is [`InspectorPlugin`].
+//! framed, panned and zoomed by [`CameraPlugin`], the inspector panel
+//! is [`InspectorPlugin`], and the lines that set its width and the side
+//! panel's are [`DividerPlugin`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,31 +32,34 @@ use bevy::gizmos::gizmos::GizmoBuffer;
 use bevy::mesh::ConvexPolygonMeshBuilder;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
-use petritype::PlaceId;
 use petritype::style::Fill;
-use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, PortCircle};
+use petritype::{PlaceId, TokenId};
+use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, PortCircle, TOKEN_CAPACITY};
 
 use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::convert::ToBevy;
+use crate::dividers::DividerPlugin;
 use crate::filter::{HiddenTokens, count_label, count_text};
 use crate::filter_bar::FilterBarPlugin;
 use crate::groups::{group_count, history_group_count};
 use crate::history_view::{self, HiddenForHistory, HistoryDisc, InFlightDisc, Motion};
 use crate::inner_nets::InnerNets;
+use crate::inner_views::{Hovered, SidePanel};
 use crate::inspector::InspectorPlugin;
 use crate::legend::{self, LegendPlugin};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterFlash, Pane};
-use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneRenderPlugin};
+use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneHover, PaneRenderPlugin};
 use crate::reader::{Epoch, NetReader, NetView};
 use crate::route::{self, Shape};
+use crate::selection::{BADGE_OUTLINE, Selection, badge_disc};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
-    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, GroupFlash, GroupView,
-    InPane, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView,
-    TransitionState, TransitionView, Tween,
+    CountShown, Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, GroupFlash,
+    GroupView, InPane, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow,
+    TokenView, TransitionState, TransitionView, Tween, ViewIndex,
 };
 
 /// How long an arrowhead is.
@@ -73,12 +78,21 @@ const DASH: f32 = 7.0;
 const FRAME_DASH: f32 = 14.0;
 /// The radius of the rounded corners of a group's frame.
 const FRAME_CORNER: f32 = 14.0;
-/// How much larger than a token its badge's disc is. The transit city
-/// fits a 1280 by 720 window at about 1.6 world units a pixel, so the
-/// default disc is about 11 pixels across and its digits about 8 pixels
-/// tall, as large as the transitions' names.
-const BADGE_GROWTH: f32 = 3.0;
-/// The badge's font size, in world units, for one or two digits.
+/// How wide the ring round a token that holds nets is, in world units: at
+/// the transit city's fit, about 1.6 world units a pixel, a little over a
+/// pixel, and two and a half on a display of two pixels a point. Its outer
+/// edge is at [`token_room`], half a unit past the token's, so the rest
+/// lies over the token's own rim.
+const RING_WIDTH: f32 = 2.0;
+/// How far above its token the ring is drawn, so that it covers the
+/// token's rim and stays under the token's badge.
+const RING_Z: f32 = 0.05;
+/// How far above its token the badge is drawn: above the token's
+/// neighbours in the place too, since it is one token's and passing.
+const BADGE_Z: f32 = 0.5;
+/// The badge's font size, in world units, for one or two digits: about 8
+/// pixels tall at the transit city's fit, as large as the transitions'
+/// names.
 const BADGE_FONT: f32 = 13.0;
 /// The badge's font size for three characters (`99+`), which then still
 /// fit the disc.
@@ -124,12 +138,18 @@ pub(crate) struct ViewAssets {
     place_input: Handle<ColorMaterial>,
     place_output: Handle<ColorMaterial>,
     token: Handle<ColorMaterial>,
+    /// The ring round a token that holds nets ([`nets_ring`]), and its
+    /// colour, [`Palette::nets_ring`].
+    nets_ring_mesh: Handle<Mesh>,
+    nets_ring: Handle<ColorMaterial>,
+    /// The badge's disc, in [`Palette::badge`], and the outline behind it,
+    /// in [`Palette::badge_text`].
     badge_mesh: Handle<Mesh>,
-    badge_ring_mesh: Handle<Mesh>,
+    badge_outline_mesh: Handle<Mesh>,
     badge: Handle<ColorMaterial>,
-    badge_ring: Handle<ColorMaterial>,
-    /// The ring behind a coloured token, in the theme's token colour.
-    token_ring_mesh: Handle<Mesh>,
+    badge_outline: Handle<ColorMaterial>,
+    /// The outline behind a coloured token, in the theme's token colour.
+    token_outline_mesh: Handle<Mesh>,
     /// One material per token colour met, by its sRGB bytes: shared by
     /// every token of that colour, and never repainted by the theme.
     token_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
@@ -140,6 +160,67 @@ pub(crate) struct ViewAssets {
 }
 
 impl ViewAssets {
+    /// The meshes for `layout`'s sizes and the materials in `palette`'s
+    /// colours.
+    fn new(
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<ColorMaterial>,
+        layout: &Layout,
+        palette: &Palette,
+    ) -> Self {
+        let mut material = |colour: Color| materials.add(ColorMaterial::from_color(colour));
+        let (_, badge) = badge_disc(layout);
+        ViewAssets {
+            place_mesh: meshes.add(Circle::new(layout.place_radius)),
+            port_mesh: meshes.add(Circle::new(layout.port_radius)),
+            token_mesh: meshes.add(Circle::new(layout.token_radius)),
+            ghost_mesh: meshes.add(Circle::new(layout.ghost_radius)),
+            ghost_idle: material(ghost_fill(palette.place_fill)),
+            ghost_input: material(ghost_fill(palette.place_input)),
+            ghost_output: material(ghost_fill(palette.place_output)),
+            place_idle: material(palette.place_fill),
+            place_input: material(palette.place_input),
+            place_output: material(palette.place_output),
+            token: material(palette.token),
+            nets_ring_mesh: meshes.add(nets_ring(layout)),
+            nets_ring: material(palette.nets_ring()),
+            badge_mesh: meshes.add(Circle::new(badge)),
+            badge_outline_mesh: meshes.add(Circle::new(badge + BADGE_OUTLINE)),
+            badge: material(palette.badge()),
+            badge_outline: material(palette.badge_text()),
+            token_outline_mesh: meshes.add(Circle::new(layout.token_radius + OUTLINE_WIDTH)),
+            token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
+        }
+    }
+
+    /// Every handle the default one, for a test that draws nothing.
+    #[cfg(test)]
+    fn blank() -> Self {
+        ViewAssets {
+            place_mesh: Handle::default(),
+            port_mesh: Handle::default(),
+            token_mesh: Handle::default(),
+            ghost_mesh: Handle::default(),
+            ghost_idle: Handle::default(),
+            ghost_input: Handle::default(),
+            ghost_output: Handle::default(),
+            place_idle: Handle::default(),
+            place_input: Handle::default(),
+            place_output: Handle::default(),
+            token: Handle::default(),
+            nets_ring_mesh: Handle::default(),
+            nets_ring: Handle::default(),
+            badge_mesh: Handle::default(),
+            badge_outline_mesh: Handle::default(),
+            badge: Handle::default(),
+            badge_outline: Handle::default(),
+            token_outline_mesh: Handle::default(),
+            token_fills: HashMap::new(),
+            place_fills: HashMap::new(),
+        }
+    }
+
     pub(crate) fn place_material(&self, state: PlaceState) -> Handle<ColorMaterial> {
         match state {
             PlaceState::Idle => self.place_idle.clone(),
@@ -203,7 +284,13 @@ fn ghost_fill(colour: Color) -> Color {
 #[derive(Component, Debug)]
 pub(crate) struct PlaceCountText;
 
-/// The badge on a token that holds nets: a disc at its corner, a child of
+/// The ring round a token that holds nets, so that it reads as one that
+/// opens: a child of the token entity, so it moves and hides with it.
+#[derive(Component, Debug)]
+struct NetsRing;
+
+/// The badge on a token that holds nets while it is hovered or selected: a
+/// disc at its corner with the number of tokens its nets hold, a child of
 /// the token entity, so it moves and hides with it.
 #[derive(Component, Debug)]
 struct TokenBadge;
@@ -244,9 +331,16 @@ impl Plugin for RenderPlugin {
             InspectorPlugin,
             FilterBarPlugin,
             PaneRenderPlugin,
+            DividerPlugin,
             LegendPlugin,
         ));
         app.init_gizmo_group::<EdgeGizmos>();
+        app.add_systems(
+            Update,
+            ring_history_discs
+                .after(attach_token_visuals)
+                .after(history_view::follow_tokens),
+        );
         app.add_systems(Startup, setup_render)
             .add_systems(
                 PostUpdate,
@@ -261,7 +355,9 @@ impl Plugin for RenderPlugin {
                     attach_transition_visuals,
                     attach_token_visuals,
                     restyle_token_colours.after(attach_token_visuals),
-                    fade_history_discs.after(attach_token_visuals),
+                    fade_history_discs
+                        .after(attach_token_visuals)
+                        .after(restyle_token_colours),
                     attach_group_visuals,
                     attach_ghost_visuals,
                     restyle_places,
@@ -274,8 +370,14 @@ impl Plugin for RenderPlugin {
                     token_visibility.after(attach_token_visuals),
                     update_place_counts,
                     update_group_counts.after(attach_group_visuals),
-                    // After the token's mesh, so the badge is drawn with it.
-                    badge_tokens.after(attach_token_visuals),
+                    // After the token's mesh, so the ring and the badge are
+                    // drawn with it; the badge after the hovers, so that it
+                    // follows the pointer in the frame it moves.
+                    ring_tokens.after(attach_token_visuals),
+                    show_badges
+                        .after(attach_token_visuals)
+                        .after(controls::hover)
+                        .after(crate::pane_render::hover_panes),
                     draw_edges,
                     draw_outer_flashes,
                     legend::draw_lit_node,
@@ -305,26 +407,12 @@ fn setup_render(
     let (edge_gizmos, _) = gizmo_store.config_mut::<EdgeGizmos>();
     edge_gizmos.render_layers = RenderLayers::layer(EDGE_LAYER);
     let palette = theme.palette();
-    commands.insert_resource(ViewAssets {
-        place_mesh: meshes.add(Circle::new(layout.place_radius)),
-        port_mesh: meshes.add(Circle::new(layout.port_radius)),
-        token_mesh: meshes.add(Circle::new(layout.token_radius)),
-        ghost_mesh: meshes.add(Circle::new(layout.ghost_radius)),
-        ghost_idle: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_fill))),
-        ghost_input: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_input))),
-        ghost_output: materials.add(ColorMaterial::from_color(ghost_fill(palette.place_output))),
-        place_idle: materials.add(ColorMaterial::from_color(palette.place_fill)),
-        place_input: materials.add(ColorMaterial::from_color(palette.place_input)),
-        place_output: materials.add(ColorMaterial::from_color(palette.place_output)),
-        token: materials.add(ColorMaterial::from_color(palette.token)),
-        badge_mesh: meshes.add(Circle::new(badge_radius(&layout))),
-        badge_ring_mesh: meshes.add(Circle::new(badge_radius(&layout) + 1.0)),
-        badge: materials.add(ColorMaterial::from_color(palette.badge())),
-        badge_ring: materials.add(ColorMaterial::from_color(palette.badge_text())),
-        token_ring_mesh: meshes.add(Circle::new(layout.token_radius + OUTLINE_WIDTH)),
-        token_fills: HashMap::new(),
-        place_fills: HashMap::new(),
-    });
+    commands.insert_resource(ViewAssets::new(
+        &mut meshes,
+        &mut materials,
+        &layout,
+        &palette,
+    ));
     if cameras.is_empty() {
         // The UI is the canvas camera's: a pane's camera, drawn after it in
         // the panel's viewport, must not take it over.
@@ -670,8 +758,9 @@ fn attach_ghost_visuals(
 
 /// Swaps a ghost's material when the highlight it mirrors changes. While
 /// the drawing follows the history a canvas ghost is drawn at rest, the
-/// highlight being a live thing, and every one again when that starts or
-/// stops.
+/// live highlight being a live thing, or by event in the highlight the
+/// entry shown gives its place, as live it mirrors its place's; every one
+/// again when that starts or stops, and every frame while it lasts.
 fn restyle_ghosts(
     assets: Res<ViewAssets>,
     source: DrawingSource,
@@ -686,11 +775,11 @@ fn restyle_ghosts(
     let switched = *following != follows;
     *following = follows;
     for (view, mut material, in_pane) in &mut ghosts {
-        if !view.is_changed() && !switched {
+        if !view.is_changed() && !switched && !follows {
             continue;
         }
         let state = if follows && !in_pane {
-            PlaceState::Idle
+            source.highlight(view.place).unwrap_or(PlaceState::Idle)
         } else {
             view.state
         };
@@ -964,7 +1053,7 @@ fn attach_token_visuals(
 fn spawn_outline(commands: &mut Commands, assets: &ViewAssets, token: Entity) {
     commands.spawn((
         TokenOutline,
-        Mesh2d(assets.token_ring_mesh.clone()),
+        Mesh2d(assets.token_outline_mesh.clone()),
         MeshMaterial2d(assets.token.clone()),
         Transform::from_xyz(0.0, 0.0, -0.05),
         Visibility::Inherited,
@@ -1022,35 +1111,44 @@ fn restyle_token_colours(
 }
 
 /// Fades each history disc whose [`Motion`] has it appear or disappear: a
-/// material of its own while it fades, the theme's token colour at the
-/// motion's opacity, and the shared token material again once it is whole.
-/// A disc not shown at all is hidden by `ThumbnailPlugin`, headless, and
-/// keeps the material it has.
+/// material of its own while it fades, its colour at the motion's opacity,
+/// and its shared material again once it is whole: the colour its token
+/// had at the moment shown ([`TokenColour`], kept by `ThumbnailPlugin` with
+/// the disc's [`HistoryToken`](crate::HistoryToken)), or the theme's. A disc
+/// not shown at all is hidden by `ThumbnailPlugin`, headless, and keeps the
+/// material it has.
 #[allow(clippy::type_complexity)]
 fn fade_history_discs(
     time: Res<Time>,
     theme: Res<Theme>,
-    assets: Res<ViewAssets>,
+    mut assets: ResMut<ViewAssets>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut discs: Query<
-        (Option<&Motion>, &mut MeshMaterial2d<ColorMaterial>),
+        (
+            Option<&Motion>,
+            Option<&TokenColour>,
+            &mut MeshMaterial2d<ColorMaterial>,
+        ),
         Or<(With<HistoryDisc>, With<InFlightDisc>, With<Motion>)>,
     >,
 ) {
-    let token = theme.palette().token;
-    for (motion, mut material) in &mut discs {
+    for (motion, coloured, mut material) in &mut discs {
         let opacity = motion.map_or(1.0, |motion| motion.opacity(time.elapsed()));
         if opacity <= 0.0 {
             continue;
         }
+        let whole = assets.token_material(coloured, &mut materials);
         if opacity >= 1.0 {
-            if material.0 != assets.token {
-                material.0 = assets.token.clone();
+            if material.0 != whole {
+                material.0 = whole;
             }
             continue;
         }
+        let token = coloured.map_or(theme.palette().token, |colour| colour.0);
         let colour = token.with_alpha(token.alpha() * opacity);
-        if material.0 == assets.token {
+        let shared = material.0 == assets.token
+            || assets.token_fills.values().any(|fill| *fill == material.0);
+        if shared {
             material.0 = materials.add(ColorMaterial::from_color(colour));
         } else if let Some(mut own) = materials.get_mut(&material.0)
             && own.color != colour
@@ -1081,8 +1179,11 @@ pub(crate) struct GlowFill(Handle<ColorMaterial>);
 /// tinted by its flow, every frame, in a material of its own
 /// ([`GlowFill`]); a place filled by its token keeps its token's colour.
 /// While the drawing follows the history, every canvas place is filled by
-/// the fold's levels so, whatever its style: its token is a live thing. The
-/// highlights are not drawn then, and come back when the decay or the
+/// the fold's levels so, whatever its style: its token is a live thing; by
+/// event, the places the entry shown took from and put into take the
+/// input and the output colour instead, as a live firing lights them
+/// ([`DrawingSource::highlight`]), for as long as that entry is shown. The
+/// live highlights are not drawn then, and come back when the decay or the
 /// history stops.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn restyle_places(
@@ -1128,16 +1229,20 @@ fn restyle_places(
             continue;
         }
         let token = tinted.then(|| token_fill(&net, view.id)).flatten();
-        let wanted = match (drawing, token) {
-            (Some(Drawing::Decay(_)), Some(colour)) => assets.place_fill(colour, &mut materials),
-            (Some(shown), _) => glow_fill(
+        let lit = source.highlight(view.id);
+        let wanted = match (drawing, token, lit) {
+            (Some(Drawing::Decay(_)), Some(colour), _) => assets.place_fill(colour, &mut materials),
+            // By event, a place the entry shown took from or put into, as a
+            // live firing lights it, whatever its style.
+            (Some(Drawing::History(_)), _, Some(state)) => assets.place_material(state),
+            (Some(shown), _, _) => glow_fill(
                 &mut commands,
                 &mut materials,
                 entity,
                 glow,
                 shown.place_colour(view.id, &drawing_palette(theme)),
             ),
-            (None, _) => match view.state {
+            (None, _, _) => match view.state {
                 PlaceState::Idle if tinted => match token {
                     Some(colour) => assets.place_fill(colour, &mut materials),
                     None => assets.place_material(PlaceState::Idle),
@@ -1154,7 +1259,7 @@ fn restyle_places(
 /// A canvas place's own material, or a closed group's box's, made the
 /// first time the drawing takes its levels from a model, in `colour`, the
 /// node's levels now.
-fn glow_fill(
+pub(crate) fn glow_fill(
     commands: &mut Commands,
     materials: &mut Assets<ColorMaterial>,
     entity: Entity,
@@ -1244,20 +1349,33 @@ fn token_fill(net: &NetView, place: PlaceId) -> Option<Color> {
 /// Under Activate, with the activity's
 /// [`decay_in_drawing`](petritype_activity::ActivitySettings::decay_in_drawing)
 /// on, and while the drawing follows the history, every canvas transition
-/// is recoloured every frame: by its glow, see [`decaying_colour`].
+/// is recoloured every frame: by its glow, see [`decaying_colour`]. A pane's
+/// transition while the pane follows the history is too, by its net's fold
+/// at the moment (DESIGN §3.14).
 fn restyle_transitions(
     theme: Res<Theme>,
     source: DrawingSource,
+    (folds, panes): (Res<crate::pane_history::PaneFolds>, Query<&crate::Pane>),
     mut decayed: Local<bool>,
-    mut transitions: Query<(Ref<TransitionView>, &mut Sprite, Has<InPane>)>,
+    mut transitions: Query<(Ref<TransitionView>, &mut Sprite, Option<&InPane>)>,
 ) {
     let palette = theme.palette();
     let drawing = source.get();
-    // Every transition once more when the decay starts or stops.
-    let switched = *decayed != drawing.is_some();
-    *decayed = drawing.is_some();
+    // Every transition once more when the decay starts or stops, or the
+    // panes start or stop following the history.
+    let following = drawing.is_some() || folds.following();
+    let switched = *decayed != following;
+    *decayed = following;
     for (view, mut sprite, in_pane) in &mut transitions {
-        let decays = drawing.filter(|_| !in_pane);
+        let decays = match in_pane {
+            None => drawing,
+            Some(in_pane) => panes
+                .get(in_pane.0)
+                .ok()
+                .and_then(crate::Pane::built)
+                .and_then(|id| folds.of_view(id))
+                .map(|fold| Drawing::History(&fold.activity)),
+        };
         if decays.is_none() && !view.is_changed() && !theme.is_changed() && !switched {
             continue;
         }
@@ -1326,8 +1444,9 @@ fn recolour_materials(
         (&assets.place_input, palette.place_input),
         (&assets.place_output, palette.place_output),
         (&assets.token, palette.token),
+        (&assets.nets_ring, palette.nets_ring()),
         (&assets.badge, palette.badge()),
-        (&assets.badge_ring, palette.badge_text()),
+        (&assets.badge_outline, palette.badge_text()),
     ] {
         if let Some(mut material) = materials.get_mut(handle) {
             material.color = colour;
@@ -1335,10 +1454,33 @@ fn recolour_materials(
     }
 }
 
-/// How big a token's badge is: a little larger than the token, so its count
-/// reads at the fitted zoom.
-fn badge_radius(layout: &Layout) -> f32 {
-    layout.token_radius + BADGE_GROWTH
+/// How far from its centre the drawing of a token at rest may reach: half
+/// the distance between the two nearest slots of a place, so that no part
+/// of one token's drawing covers another's. Neighbours sit one diameter
+/// and a unit apart, so with the default layout this is half a unit past
+/// the token's edge.
+pub(crate) fn token_room(layout: &Layout) -> f32 {
+    let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+        .filter_map(|slot| layout.token_offset(slot))
+        .map(|offset| offset.to_bevy())
+        .collect();
+    let nearest = slots
+        .iter()
+        .enumerate()
+        .flat_map(|(k, a)| slots[k + 1..].iter().map(move |b| a.distance(*b)))
+        .fold(f32::INFINITY, f32::min);
+    if nearest.is_finite() {
+        nearest / 2.0
+    } else {
+        layout.token_radius
+    }
+}
+
+/// The ring round a token that holds nets: [`RING_WIDTH`] wide, its outer
+/// edge at [`token_room`], the rest over the token's own rim.
+pub(crate) fn nets_ring(layout: &Layout) -> Annulus {
+    let outer = token_room(layout);
+    Annulus::new((outer - RING_WIDTH).max(0.0), outer)
 }
 
 /// What a badge says: the count, or `99+`.
@@ -1359,19 +1501,163 @@ fn badge_font(text: &str) -> f32 {
     }
 }
 
-/// Gives a token that holds nets its badge, keeps the count on it, and
-/// takes it off a token that no longer holds any: a disc in the palette's
-/// badge colour, ringed in the badge text's colour so it stands off the
-/// token and the place, at the token's top-right, with the number of tokens
-/// its nets hold (DESIGN §3.5).
+/// Rings a token that holds nets, and takes the ring off one that no
+/// longer holds any (DESIGN §3.5): [`nets_ring`] in
+/// [`Palette::nets_ring`], over the token's rim and within the room the
+/// layout gives it ([`token_room`]), a child of the token, so that it
+/// moves and hides with it. Every view's tokens are ringed, the canvas's
+/// and the panes'; a history disc, which stands for no token, never is. A
+/// ring whose token went before it was put on is taken away.
 #[allow(clippy::type_complexity)]
-fn badge_tokens(
+fn ring_tokens(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    tokens: Query<(Entity, &TokenView, Option<&Children>), Changed<TokenView>>,
+    rings: Query<(), With<NetsRing>>,
+    orphans: Query<Entity, (With<NetsRing>, Without<ChildOf>)>,
+) {
+    for orphan in &orphans {
+        commands.entity(orphan).despawn();
+    }
+    for (entity, view, children) in &tokens {
+        let ring = children
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|child| rings.contains(*child));
+        match (view.inner_count, ring) {
+            (Some(_), None) => {
+                commands.spawn((
+                    NetsRing,
+                    Mesh2d(assets.nets_ring_mesh.clone()),
+                    MeshMaterial2d(assets.nets_ring.clone()),
+                    Transform::from_xyz(0.0, 0.0, RING_Z),
+                    Visibility::Inherited,
+                    ChildOf(entity),
+                    Name::new("token ring"),
+                ));
+            }
+            (None, Some(ring)) => commands.entity(ring).despawn(),
+            _ => {}
+        }
+    }
+}
+
+/// Rings a history disc whose token held nets at the moment the history
+/// shows ([`HistoryToken::nets`](crate::HistoryToken::nets)), as a live
+/// token that holds nets is ringed, and takes the ring off when the disc
+/// stands for another token or none.
+#[allow(clippy::type_complexity)]
+fn ring_history_discs(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    discs: Query<
+        (Entity, Option<&crate::HistoryToken>, Option<&Children>),
+        (
+            With<HistoryDisc>,
+            Or<(Changed<crate::HistoryToken>, Added<Mesh2d>)>,
+        ),
+    >,
+    plain: Query<(Entity, Option<&Children>), (With<HistoryDisc>, Without<crate::HistoryToken>)>,
+    mut lost: RemovedComponents<crate::HistoryToken>,
+    rings: Query<(), With<NetsRing>>,
+) {
+    let ring_of = |children: Option<&Children>| {
+        children
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|child| rings.contains(*child))
+    };
+    for (entity, token, children) in &discs {
+        let wanted = token.is_some_and(|token| !token.nets.is_empty());
+        match (wanted, ring_of(children)) {
+            (true, None) => {
+                commands.spawn((
+                    NetsRing,
+                    Mesh2d(assets.nets_ring_mesh.clone()),
+                    MeshMaterial2d(assets.nets_ring.clone()),
+                    Transform::from_xyz(0.0, 0.0, RING_Z),
+                    Visibility::Inherited,
+                    ChildOf(entity),
+                    Name::new("history disc ring"),
+                ));
+            }
+            (false, Some(ring)) => commands.entity(ring).despawn(),
+            _ => {}
+        }
+    }
+    for entity in lost.read() {
+        if let Ok((_, children)) = plain.get(entity)
+            && let Some(ring) = ring_of(children)
+        {
+            commands.entity(ring).despawn();
+        }
+    }
+}
+
+/// The tokens whose badges are wanted now, with the count each shows: of
+/// the tokens that hold nets, the one hovered on the canvas and the one
+/// selected there, the one selected in the side panel and the one under
+/// the pointer in a pane ([`PaneHover`]).
+fn wanted_badges(
+    selection: &Selection,
+    hovered: &Hovered,
+    panel: &SidePanel,
+    pane_hover: &PaneHover,
+    index: &ViewIndex,
+    panes: &Query<&Pane>,
+    tokens: &Query<&TokenView>,
+) -> HashMap<Entity, usize> {
+    let token_of = |picked: &Selection| match picked {
+        Selection::Token { token, .. } => Some(*token),
+        _ => None,
+    };
+    let mut wanted = HashMap::new();
+    let mut want = |index: &ViewIndex, token: Option<TokenId>| {
+        if let Some(&entity) = token.and_then(|token| index.tokens.get(&token))
+            && let Some(count) = tokens.get(entity).ok().and_then(|view| view.inner_count)
+        {
+            wanted.insert(entity, count);
+        }
+    };
+    want(index, token_of(selection));
+    want(index, token_of(&hovered.0));
+    if let Some(pane) = panel.pane().and_then(|root| panes.get(root).ok()) {
+        want(pane.index(), token_of(&panel.selection));
+    }
+    if let Some((root, token)) = pane_hover.0
+        && let Ok(pane) = panes.get(root)
+    {
+        want(pane.index(), Some(token));
+    }
+    wanted
+}
+
+/// Shows the badge of a token that holds nets while it is hovered or
+/// selected, in any view ([`wanted_badges`]), keeps its count, and takes it
+/// off once the token is neither or holds no nets: a disc in the palette's
+/// badge colour, outlined in the badge text's colour so that it stands off
+/// the token and the place, at the token's top-right and above its
+/// neighbours, with the number of tokens its nets hold (DESIGN §3.5). The
+/// token carries a [`CountShown`] while its badge is drawn, so that a click
+/// on the badge picks it. A badge whose token went is taken away.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn show_badges(
     mut commands: Commands,
     assets: Res<ViewAssets>,
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
-    tokens: Query<(Entity, &TokenView, Option<&Children>), Changed<TokenView>>,
-    badges: Query<&Children, With<TokenBadge>>,
+    (selection, hovered, panel, pane_hover): (
+        Res<Selection>,
+        Res<Hovered>,
+        Res<SidePanel>,
+        Res<PaneHover>,
+    ),
+    index: Res<ViewIndex>,
+    panes: Query<&Pane>,
+    tokens: Query<&TokenView>,
+    badges: Query<(Entity, Option<&ChildOf>, Option<&Children>), With<TokenBadge>>,
     mut texts: Query<(&mut Text2d, &mut TextFont, &mut TextColor), With<BadgeText>>,
 ) {
     let colour = theme.palette().badge_text();
@@ -1380,62 +1666,65 @@ fn badge_tokens(
             text_colour.0 = colour;
         }
     }
-    for (entity, view, children) in &tokens {
-        let badge = children
+    let mut wanted = wanted_badges(
+        &selection,
+        &hovered,
+        &panel,
+        &pane_hover,
+        &index,
+        &panes,
+        &tokens,
+    );
+    for (badge, token, parts) in &badges {
+        let token = token.map(ChildOf::parent);
+        let Some(count) = token.and_then(|token| wanted.remove(&token)) else {
+            commands.entity(badge).despawn();
+            if let Some(token) = token {
+                commands.entity(token).try_remove::<CountShown>();
+            }
+            continue;
+        };
+        let wanted = badge_text(count);
+        let text = parts
             .into_iter()
             .flatten()
             .copied()
-            .find(|child| badges.contains(*child));
-        match (view.inner_count, badge) {
-            (None, None) => {}
-            (None, Some(badge)) => commands.entity(badge).despawn(),
-            (Some(count), Some(badge)) => {
-                let wanted = badge_text(count);
-                let child = badges
-                    .get(badge)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .find(|child| texts.contains(*child));
-                if let Some((mut text, mut font, _)) = child.and_then(|c| texts.get_mut(c).ok())
-                    && text.0 != wanted
-                {
-                    font.font_size = bevy::text::FontSize::Px(badge_font(&wanted));
-                    text.0 = wanted;
-                }
-            }
-            (Some(count), None) => {
-                // Over the token's top-right, leaving most of it in sight.
-                let corner = Vec2::splat(layout.token_radius);
-                let text = badge_text(count);
-                // Above the token, which is at `TOKEN_Z`, and above its
-                // neighbours in the place.
-                commands
-                    .spawn((
-                        TokenBadge,
-                        Mesh2d(assets.badge_mesh.clone()),
-                        MeshMaterial2d(assets.badge.clone()),
-                        Transform::from_translation(corner.extend(0.5)),
-                        Visibility::Inherited,
-                        ChildOf(entity),
-                        Name::new("token badge"),
-                    ))
-                    .with_children(|badge| {
-                        badge.spawn((
-                            Mesh2d(assets.badge_ring_mesh.clone()),
-                            MeshMaterial2d(assets.badge_ring.clone()),
-                            Transform::from_xyz(0.0, 0.0, -0.05),
-                        ));
-                        badge.spawn((
-                            BadgeText,
-                            TextFont::from_font_size(badge_font(&text)),
-                            Text2d::new(text),
-                            TextColor(colour),
-                            Transform::from_xyz(0.0, 0.0, 0.1),
-                        ));
-                    });
-            }
+            .find(|part| texts.contains(*part));
+        if let Some((mut text, mut font, _)) = text.and_then(|part| texts.get_mut(part).ok())
+            && text.0 != wanted
+        {
+            font.font_size = bevy::text::FontSize::Px(badge_font(&wanted));
+            text.0 = wanted;
         }
+    }
+    let (corner, _) = badge_disc(&layout);
+    for (token, count) in wanted {
+        let text = badge_text(count);
+        commands.entity(token).try_insert(CountShown);
+        commands
+            .spawn((
+                TokenBadge,
+                Mesh2d(assets.badge_mesh.clone()),
+                MeshMaterial2d(assets.badge.clone()),
+                Transform::from_translation(corner.extend(BADGE_Z)),
+                Visibility::Inherited,
+                ChildOf(token),
+                Name::new("token badge"),
+            ))
+            .with_children(|badge| {
+                badge.spawn((
+                    Mesh2d(assets.badge_outline_mesh.clone()),
+                    MeshMaterial2d(assets.badge_outline.clone()),
+                    Transform::from_xyz(0.0, 0.0, -0.05),
+                ));
+                badge.spawn((
+                    BadgeText,
+                    TextFont::from_font_size(badge_font(&text)),
+                    Text2d::new(text),
+                    TextColor(colour),
+                    Transform::from_xyz(0.0, 0.0, 0.1),
+                ));
+            });
     }
 }
 
@@ -1997,45 +2286,215 @@ mod tests {
         assert_eq!(place_count(&hidden, &view, door.id()), "0 tokens");
     }
 
-    #[test]
-    fn a_token_that_holds_nets_gets_a_badge_that_follows_its_count() {
+    /// Whether `token` has the ring of a token that holds nets.
+    fn ringed(world: &World, token: Entity) -> bool {
+        world
+            .get::<Children>(token)
+            .is_some_and(|children| children.iter().any(|c| world.get::<NetsRing>(c).is_some()))
+    }
+
+    /// How many entities of the kind `C` there are.
+    fn how_many<C: Component>(world: &mut World) -> usize {
+        world.query_filtered::<(), With<C>>().iter(world).count()
+    }
+
+    /// The canvas's token `id` in place 0, holding nets with `inner_count`
+    /// tokens between them, indexed as the mirror indexes it.
+    fn indexed_token(world: &mut World, id: u64, inner_count: Option<usize>, at: Vec2) -> Entity {
+        let entity = world
+            .spawn((
+                TokenView {
+                    id: TokenId::new(id),
+                    place: PlaceId::new(0),
+                    label: String::new(),
+                    inner_count,
+                },
+                Transform::from_translation(at.extend(crate::mirror::TOKEN_Z)),
+                Visibility::Inherited,
+            ))
+            .id();
+        world
+            .resource_mut::<ViewIndex>()
+            .tokens
+            .insert(TokenId::new(id), entity);
+        entity
+    }
+
+    /// A world with what the ring and the badge read: no handles, nothing
+    /// hovered or selected, no pane.
+    fn badge_world() -> World {
         let mut world = World::new();
         world.init_resource::<Theme>();
         world.init_resource::<LayoutRes>();
-        world.insert_resource(ViewAssets {
-            place_mesh: Handle::default(),
-            port_mesh: Handle::default(),
-            token_mesh: Handle::default(),
-            ghost_mesh: Handle::default(),
-            ghost_idle: Handle::default(),
-            ghost_input: Handle::default(),
-            ghost_output: Handle::default(),
-            place_idle: Handle::default(),
-            place_input: Handle::default(),
-            place_output: Handle::default(),
-            token: Handle::default(),
-            badge_mesh: Handle::default(),
-            badge_ring_mesh: Handle::default(),
-            badge: Handle::default(),
-            badge_ring: Handle::default(),
-            token_ring_mesh: Handle::default(),
-            token_fills: HashMap::new(),
-            place_fills: HashMap::new(),
-        });
-        let plain = token(&mut world, None, false);
-        let bus = token(&mut world, None, false);
-        world.get_mut::<TokenView>(bus).unwrap().inner_count = Some(3);
-        world.run_system_once(badge_tokens).unwrap();
-        assert_eq!(badge_on(&mut world, plain), None);
+        world.init_resource::<ViewIndex>();
+        world.init_resource::<Selection>();
+        world.init_resource::<Hovered>();
+        world.init_resource::<SidePanel>();
+        world.init_resource::<PaneHover>();
+        world.insert_resource(ViewAssets::blank());
+        world
+    }
+
+    /// Rings and badges the tokens of `world`, as `RenderPlugin` does each
+    /// frame.
+    fn draw_rings_and_badges(world: &mut World) {
+        world.run_system_once(ring_tokens).unwrap();
+        world.run_system_once(show_badges).unwrap();
+    }
+
+    #[test]
+    fn a_token_that_holds_nets_is_ringed_and_shows_its_badge_only_while_hovered_or_selected() {
+        let mut world = badge_world();
+        let plain = indexed_token(&mut world, 1, None, Vec2::ZERO);
+        let bus = indexed_token(&mut world, 2, Some(3), Vec2::new(13.0, 0.0));
+        let on = |token: u64| Selection::Token {
+            place: PlaceId::new(0),
+            token: TokenId::new(token),
+        };
+        draw_rings_and_badges(&mut world);
+        assert!(ringed(&world, bus), "a token that holds nets is ringed");
+        assert!(!ringed(&world, plain), "a token without nets is not");
+        assert_eq!(badge_on(&mut world, bus), None, "at rest, no count");
+        assert!(world.get::<CountShown>(bus).is_none());
+
+        // Hovered: the badge, and the token says so, for the click.
+        world.resource_mut::<Hovered>().0 = on(2);
+        draw_rings_and_badges(&mut world);
         assert_eq!(badge_on(&mut world, bus).as_deref(), Some("3"));
+        assert!(world.get::<CountShown>(bus).is_some());
+        // The pointer moves to the plain token: the badge goes, and the
+        // plain token has none to show.
+        world.resource_mut::<Hovered>().0 = on(1);
+        draw_rings_and_badges(&mut world);
+        assert_eq!(badge_on(&mut world, bus), None);
+        assert_eq!(badge_on(&mut world, plain), None);
+        assert!(world.get::<CountShown>(bus).is_none());
+        world.resource_mut::<Hovered>().0 = Selection::None;
 
+        // Selected: the badge, which follows the count.
+        *world.resource_mut::<Selection>() = on(2);
+        draw_rings_and_badges(&mut world);
+        assert_eq!(badge_on(&mut world, bus).as_deref(), Some("3"));
         world.get_mut::<TokenView>(bus).unwrap().inner_count = Some(140);
-        world.run_system_once(badge_tokens).unwrap();
+        draw_rings_and_badges(&mut world);
         assert_eq!(badge_on(&mut world, bus).as_deref(), Some("99+"));
+        assert_eq!(how_many::<TokenBadge>(&mut world), 1, "one badge");
+        // The selection moves on: it goes.
+        *world.resource_mut::<Selection>() = on(1);
+        draw_rings_and_badges(&mut world);
+        assert_eq!(badge_on(&mut world, bus), None);
 
+        // Selected while it stops holding nets: ring and badge go; and come
+        // back when it starts again.
+        *world.resource_mut::<Selection>() = on(2);
+        draw_rings_and_badges(&mut world);
         world.get_mut::<TokenView>(bus).unwrap().inner_count = None;
-        world.run_system_once(badge_tokens).unwrap();
+        draw_rings_and_badges(&mut world);
+        assert!(!ringed(&world, bus), "no nets, no ring");
         assert_eq!(badge_on(&mut world, bus), None, "no nets, no badge");
+        world.get_mut::<TokenView>(bus).unwrap().inner_count = Some(1);
+        draw_rings_and_badges(&mut world);
+        assert!(ringed(&world, bus));
+        assert_eq!(badge_on(&mut world, bus).as_deref(), Some("1"));
+
+        // Its entity going takes its ring and badge with it.
+        world.despawn(bus);
+        draw_rings_and_badges(&mut world);
+        assert_eq!(how_many::<NetsRing>(&mut world), 0);
+        assert_eq!(how_many::<TokenBadge>(&mut world), 0);
+        assert_eq!(how_many::<BadgeText>(&mut world), 0);
+    }
+
+    #[test]
+    fn five_ringed_tokens_in_one_place_overlap_nowhere_and_each_is_picked_at_its_own_centre() {
+        use crate::selection::pick;
+        use bevy::mesh::VertexAttributeValues;
+
+        let layout = Layout::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<ColorMaterial>::default();
+        let palette = Theme::default().palette();
+        let assets = ViewAssets::new(&mut meshes, &mut materials, &layout, &palette);
+        // How far a mesh reaches from its centre, as drawn.
+        let reach = |handle: &Handle<Mesh>| {
+            let Some(VertexAttributeValues::Float32x3(points)) = meshes
+                .get(handle)
+                .expect("a mesh")
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("positions");
+            };
+            points
+                .iter()
+                .map(|[x, y, _]| Vec2::new(*x, *y).length())
+                .fold(0.0, f32::max)
+        };
+        let room = token_room(&layout);
+        let ring = nets_ring(&layout);
+        assert!(
+            ring.inner_circle.radius < layout.token_radius
+                && layout.token_radius < ring.outer_circle.radius,
+            "round the token's rim: {ring:?}"
+        );
+        assert!((ring.thickness() - RING_WIDTH).abs() < 1e-4);
+        assert!(reach(&assets.nets_ring_mesh) <= room + 1e-4);
+        assert!(reach(&assets.token_mesh) <= room + 1e-4);
+        // Every two slots of a place are two rooms apart or more.
+        let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+            .map(|k| layout.token_offset(k).expect("a slot").to_bevy())
+            .collect();
+        for (k, a) in slots.iter().enumerate() {
+            for b in &slots[k + 1..] {
+                assert!(a.distance(*b) >= 2.0 * room - 1e-4, "{a} and {b}");
+            }
+        }
+
+        // Five in a place: each ringed and nothing else at rest.
+        let mut world = badge_world();
+        let five: Vec<Entity> = (0..5)
+            .map(|k| indexed_token(&mut world, k as u64, Some(3), slots[k]))
+            .collect();
+        draw_rings_and_badges(&mut world);
+        for token in &five {
+            let children: Vec<Entity> = world
+                .get::<Children>(*token)
+                .map(|c| c.iter().collect())
+                .unwrap_or_default();
+            assert_eq!(children.len(), 1, "only its ring");
+            assert!(world.get::<NetsRing>(children[0]).is_some());
+        }
+        assert_eq!(how_many::<TokenBadge>(&mut world), 0);
+
+        // Each is picked at its centre, and at its ring's edge toward its
+        // nearest neighbour.
+        let drawn: Vec<(PlaceId, TokenId, Vec2, bool)> = (0..5)
+            .map(|k| (PlaceId::new(0), TokenId::new(k as u64), slots[k], false))
+            .collect();
+        let at = |world: Vec2| {
+            pick(
+                &layout,
+                world,
+                drawn.iter().copied(),
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+            )
+        };
+        for (k, centre) in slots.iter().take(5).enumerate() {
+            let token = Selection::Token {
+                place: PlaceId::new(0),
+                token: TokenId::new(k as u64),
+            };
+            assert_eq!(at(*centre), token);
+            let nearest = slots
+                .iter()
+                .take(5)
+                .filter(|other| *other != centre)
+                .min_by(|a, b| a.distance(*centre).total_cmp(&b.distance(*centre)))
+                .expect("a neighbour");
+            let edge = *centre + (*nearest - *centre).normalize() * (room - 0.05);
+            assert_eq!(at(edge), token, "the edge of its ring is its own");
+        }
     }
 
     #[test]
@@ -2051,24 +2510,8 @@ mod tests {
             .resource_mut::<Assets<ColorMaterial>>()
             .add(ColorMaterial::from_color(token));
         world.insert_resource(ViewAssets {
-            place_mesh: Handle::default(),
-            port_mesh: Handle::default(),
-            token_mesh: Handle::default(),
-            ghost_mesh: Handle::default(),
-            ghost_idle: Handle::default(),
-            ghost_input: Handle::default(),
-            ghost_output: Handle::default(),
-            place_idle: Handle::default(),
-            place_input: Handle::default(),
-            place_output: Handle::default(),
             token: shared.clone(),
-            badge_mesh: Handle::default(),
-            badge_ring_mesh: Handle::default(),
-            badge: Handle::default(),
-            badge_ring: Handle::default(),
-            token_ring_mesh: Handle::default(),
-            token_fills: HashMap::new(),
-            place_fills: HashMap::new(),
+            ..ViewAssets::blank()
         });
         let second = Duration::from_secs(1);
         let disc = world
@@ -2128,24 +2571,8 @@ mod tests {
             .resource_mut::<Assets<ColorMaterial>>()
             .add(ColorMaterial::from_color(palette.token));
         world.insert_resource(ViewAssets {
-            place_mesh: Handle::default(),
-            port_mesh: Handle::default(),
-            token_mesh: Handle::default(),
-            ghost_mesh: Handle::default(),
-            ghost_idle: Handle::default(),
-            ghost_input: Handle::default(),
-            ghost_output: Handle::default(),
-            place_idle: Handle::default(),
-            place_input: Handle::default(),
-            place_output: Handle::default(),
             token: token_material.clone(),
-            badge_mesh: Handle::default(),
-            badge_ring_mesh: Handle::default(),
-            badge: Handle::default(),
-            badge_ring: Handle::default(),
-            token_ring_mesh: Handle::default(),
-            token_fills: HashMap::new(),
-            place_fills: HashMap::new(),
+            ..ViewAssets::blank()
         });
         let red = Color::srgb_u8(0xd9, 0x4f, 0x4f);
         let plain = token(&mut world, None, false);
@@ -2530,7 +2957,6 @@ mod tests {
         {
             let mut history = app.world_mut().resource_mut::<History>();
             history.toggle();
-            history.toggle_mode();
         }
         app.update();
         let first = app
@@ -2617,7 +3043,6 @@ mod tests {
         {
             let mut history = app.world_mut().resource_mut::<History>();
             history.toggle();
-            history.toggle_mode();
         }
         app.update();
         app.update();
@@ -2804,24 +3229,10 @@ mod tests {
             material(palette.place_output),
         );
         app.insert_resource(ViewAssets {
-            place_mesh: Handle::default(),
-            port_mesh: Handle::default(),
-            token_mesh: Handle::default(),
-            ghost_mesh: Handle::default(),
-            ghost_idle: Handle::default(),
-            ghost_input: Handle::default(),
-            ghost_output: Handle::default(),
             place_idle: idle.clone(),
             place_input: input.clone(),
             place_output: output,
-            token: Handle::default(),
-            badge_mesh: Handle::default(),
-            badge_ring_mesh: Handle::default(),
-            badge: Handle::default(),
-            badge_ring: Handle::default(),
-            token_ring_mesh: Handle::default(),
-            token_fills: HashMap::new(),
-            place_fills: HashMap::new(),
+            ..ViewAssets::blank()
         })
         .add_systems(
             Update,
@@ -3094,6 +3505,12 @@ mod tests {
     /// systems that colour the canvas's places and transitions and write
     /// their counts, as `RenderPlugin` orders them, headless.
     fn drawn_app(net: petritype::Net) -> App {
+        drawn_app_in(net, Theme::default())
+    }
+
+    /// [`drawn_app`] under `theme`, its materials in that theme's colours,
+    /// and an `Assets<Image>` for the thumbnail's texture.
+    fn drawn_app_in(net: petritype::Net, theme: Theme) -> App {
         use bevy::time::TimeUpdateStrategy;
 
         use crate::mirror::{MirrorPlugin, NetRes};
@@ -3105,6 +3522,7 @@ mod tests {
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
                 16,
             )))
+            .init_resource::<Assets<Image>>()
             .add_plugins((MirrorPlugin, ThumbnailPlugin))
             .insert_resource(NetRes(net))
             .insert_resource(Executor::Inline)
@@ -3112,30 +3530,17 @@ mod tests {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
             })
-            .init_resource::<Theme>()
+            .insert_resource(theme)
             .init_resource::<Assets<ColorMaterial>>();
-        let palette = Theme::default().palette();
+        let palette = theme.palette();
         let mut materials = app.world_mut().resource_mut::<Assets<ColorMaterial>>();
         let mut material = |colour: Color| materials.add(ColorMaterial::from_color(colour));
         let assets = ViewAssets {
-            place_mesh: Handle::default(),
-            port_mesh: Handle::default(),
-            token_mesh: Handle::default(),
-            ghost_mesh: Handle::default(),
-            ghost_idle: Handle::default(),
-            ghost_input: Handle::default(),
-            ghost_output: Handle::default(),
             place_idle: material(palette.place_fill),
             place_input: material(palette.place_input),
             place_output: material(palette.place_output),
             token: material(palette.token),
-            badge_mesh: Handle::default(),
-            badge_ring_mesh: Handle::default(),
-            badge: Handle::default(),
-            badge_ring: Handle::default(),
-            token_ring_mesh: Handle::default(),
-            token_fills: HashMap::new(),
-            place_fills: HashMap::new(),
+            ..ViewAssets::blank()
         };
         app.insert_resource(assets).add_systems(
             Update,
@@ -3228,7 +3633,6 @@ mod tests {
         {
             let mut history = app.world_mut().resource_mut::<History>();
             history.toggle();
-            history.toggle_mode();
         }
         app.update();
         assert_eq!(
@@ -3253,8 +3657,12 @@ mod tests {
             .clone();
         let theme = Theme::default();
         let (palette, colours) = (theme.palette(), drawing_palette(theme));
+        // The entry shown is Move's firing: its places in the input and the
+        // output colour, as live; every other place from the fold.
+        let lit = [palette.place_input, palette.place_output];
+        assert_eq!(&places[..2], &lit, "A taken from, B put into");
         let index = app.world().resource::<ViewIndex>();
-        for (k, id) in index.place_order.iter().enumerate() {
+        for (k, id) in index.place_order.iter().enumerate().skip(2) {
             let shown = Drawing::History(&fold).place_colour(*id, &colours);
             assert_eq!(places[k], shown, "{id:?} is drawn from the fold");
             let decayed = Drawing::Decay(&live).place_colour(*id, &colours);
@@ -3314,7 +3722,6 @@ mod tests {
         {
             let mut history = app.world_mut().resource_mut::<History>();
             history.toggle();
-            history.toggle_mode();
         }
         app.update();
         let first = app
@@ -3426,5 +3833,530 @@ mod tests {
                 .collect()
         };
         assert_eq!(counts, live_counts);
+    }
+
+    /// The fill of each canvas place as drawn, by id in the view's order.
+    fn place_fills(app: &mut App) -> Vec<Color> {
+        drawn(app).0
+    }
+
+    /// The thumbnail's texture, as painted.
+    fn thumbnail_pixels(app: &App) -> Vec<u8> {
+        let handle = app
+            .world()
+            .resource::<crate::thumbnail::ThumbnailImage>()
+            .handle()
+            .cloned()
+            .expect("a texture");
+        app.world()
+            .resource::<Assets<Image>>()
+            .get(&handle)
+            .and_then(|image| image.data.clone())
+            .expect("pixels")
+    }
+
+    /// The thumbnail of the history's fold under `theme`, as the painter
+    /// paints it: what the thumbnail shows while the history is on.
+    fn fold_pixels(app: &mut App, theme: Theme) -> Vec<u8> {
+        use crate::thumbnail::{Activities, History, cell_palette};
+        let fold = app
+            .world_mut()
+            .resource_mut::<History>()
+            .fold()
+            .cloned()
+            .expect("a fold");
+        let activities = app.world().resource::<Activities>();
+        let grid = activities.canvas().expect("the canvas's activity").grid();
+        petritype_activity::Thumbnail::new(&fold, grid, fold.settings().hue, &cell_palette(theme))
+            .cells()
+            .flat_map(|(_, _, c)| [c.0, c.1, c.2, 255])
+            .collect()
+    }
+
+    #[test]
+    fn by_event_the_entry_shown_fills_its_places_as_a_live_firing_does_and_a_step_moves_the_colours_on()
+     {
+        use crate::mirror::NetRes;
+        use crate::thumbnail::{Drawing, History, HistoryMode};
+
+        for theme in [Theme::Light, Theme::Dark] {
+            // One token: Move takes it from A to B, then Pass from B to C.
+            let mut app = drawn_app_in(chain(1), theme);
+            for _ in 0..2 {
+                app.world_mut()
+                    .resource_mut::<NetRes>()
+                    .0
+                    .step()
+                    .expect("it fires");
+                app.update();
+            }
+            let palette = theme.palette();
+            let colours = drawing_palette(theme);
+            let (input, output) = (palette.place_input, palette.place_output);
+            {
+                let mut history = app.world_mut().resource_mut::<History>();
+                history.toggle();
+            }
+            app.update();
+            let (first, last) = app.world().resource::<History>().range().expect("a range");
+            assert_eq!(last, first + 1, "{theme:?}: two firings in one piece");
+            let fold_colour = |app: &mut App, place: u32| {
+                let mut history = app.world_mut().resource_mut::<History>();
+                let fold = history.fold().expect("a fold").clone();
+                Drawing::History(&fold).place_colour(PlaceId::new(place), &colours)
+            };
+
+            // Move's entry: A taken from, B put into, C from the fold; and
+            // so it stays while the history stands still.
+            app.world_mut().resource_mut::<History>().seek(first);
+            app.update();
+            let c = fold_colour(&mut app, 2);
+            assert_eq!(place_fills(&mut app), [input, output, c], "{theme:?}");
+            for _ in 0..30 {
+                app.update();
+            }
+            let c = fold_colour(&mut app, 2);
+            assert_eq!(
+                place_fills(&mut app),
+                [input, output, c],
+                "{theme:?}: no fade while it stands"
+            );
+            assert_eq!(thumbnail_pixels(&app), fold_pixels(&mut app, theme));
+
+            // A step on: Pass's places take the colours, and A's are gone.
+            app.world_mut().resource_mut::<History>().step_forward();
+            app.update();
+            let a = fold_colour(&mut app, 0);
+            assert_eq!(place_fills(&mut app), [a, input, output], "{theme:?}");
+            assert_ne!(a, input);
+            assert_eq!(thumbnail_pixels(&app), fold_pixels(&mut app, theme));
+
+            // By time: every place from the fold, as before.
+            app.world_mut().resource_mut::<History>().toggle_mode();
+            app.update();
+            assert_eq!(app.world().resource::<History>().mode(), HistoryMode::Bins);
+            let folded: Vec<Color> = (0..3).map(|place| fold_colour(&mut app, place)).collect();
+            assert_eq!(place_fills(&mut app), folded, "{theme:?}: by time");
+            assert!(!folded.contains(&input) && !folded.contains(&output));
+            assert_eq!(thumbnail_pixels(&app), fold_pixels(&mut app, theme));
+
+            // Off: the live colours again, each place's own highlight or the
+            // theme's fill.
+            app.world_mut().resource_mut::<History>().toggle_mode();
+            app.update();
+            app.world_mut().resource_mut::<History>().toggle();
+            app.update();
+            let live: Vec<Color> = {
+                let index = app.world().resource::<crate::view::ViewIndex>();
+                index
+                    .place_order
+                    .iter()
+                    .map(|id| {
+                        match app
+                            .world()
+                            .get::<PlaceView>(index.places[id])
+                            .expect("a view")
+                            .state
+                        {
+                            PlaceState::Idle => palette.place_fill,
+                            PlaceState::InputSelected => input,
+                            PlaceState::OutputSelected => output,
+                        }
+                    })
+                    .collect()
+            };
+            assert_eq!(place_fills(&mut app), live, "{theme:?}: live");
+        }
+    }
+
+    #[test]
+    fn a_place_filled_by_its_token_takes_the_entrys_colour_and_a_place_both_taken_from_and_put_into_the_output_colour()
+     {
+        use petritype::NetBuilder;
+        use petritype::style::{PlaceStyle, Rgb, Style};
+
+        use crate::mirror::NetRes;
+        use crate::thumbnail::History;
+
+        // A lamp filled by its one token's colour, which `Change` takes and
+        // puts back.
+        let mut b = NetBuilder::new();
+        let lamp = b.place::<String>("Lamp");
+        b.seed(lamp, ["red".to_string()]);
+        b.style(lamp, |_: &String| {
+            Style::default().with_colour(Rgb(0xff, 0x63, 0x47))
+        });
+        b.place_style(lamp, PlaceStyle::fill_token());
+        b.transition(
+            "Change",
+            (petritype::TakeEdge(lamp),),
+            (lamp,),
+            |c: String| (c,),
+        );
+        let mut app = drawn_app(b.build().expect("the lamp builds"));
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .step()
+            .expect("it fires");
+        app.update();
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.toggle();
+        }
+        app.update();
+        // A live firing lights it as taken from and then as put into, the
+        // last winning over its token's colour: so does the entry.
+        let palette = Theme::default().palette();
+        assert_eq!(place_fills(&mut app), [palette.place_output]);
+    }
+
+    // ----- the ring and the badge in a view -----------------------------------------
+
+    /// A yard of five ships, each a net holding two tokens in its `Cargo`,
+    /// and a `Gate` with one plain token, which `Leave` takes to `Road`.
+    fn yard_of_five() -> petritype::Net {
+        use petritype::{Net, NetBuilder, TakeEdge};
+        let ships: Vec<Net> = (0..5)
+            .map(|_| {
+                let mut ship = NetBuilder::new();
+                let cargo = ship.place::<u32>("Cargo");
+                ship.seed(cargo, [1, 2]);
+                ship.build().expect("a ship")
+            })
+            .collect();
+        let mut b = NetBuilder::new();
+        let yard = b.place_nested::<Net>("Yard");
+        let gate = b.place::<u32>("Gate");
+        let road = b.place::<u32>("Road");
+        b.seed(yard, ships);
+        b.seed(gate, [7]);
+        b.transition("Leave", (TakeEdge(gate),), (road,), |n: u32| (n,));
+        b.build().expect("the yard builds")
+    }
+
+    /// The mirror and the thumbnail's model on `net` in process, with the
+    /// systems that ring the tokens that hold nets and show their badges,
+    /// after the clicks and the history, as `RenderPlugin` orders them,
+    /// headless.
+    fn ringed_app(net: petritype::Net) -> App {
+        use bevy::time::TimeUpdateStrategy;
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::Executor;
+        use crate::thumbnail::ThumbnailPlugin;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Inline)
+            .init_resource::<Theme>()
+            .init_resource::<PaneHover>()
+            .insert_resource(ViewAssets::blank())
+            .add_systems(
+                Update,
+                (ring_tokens, show_badges)
+                    .after(MirrorSystems::Refresh)
+                    .after(ThumbnailSystems)
+                    .after(history_view::follow_tokens),
+            );
+        app.update();
+        app
+    }
+
+    /// The tokens a view draws in `place`, the canvas's (`pane` `None`) or
+    /// a pane's, by id, with their entities and centres in the view's own
+    /// coordinates.
+    fn drawn_tokens(
+        app: &mut App,
+        pane: Option<Entity>,
+        place: PlaceId,
+    ) -> Vec<(TokenId, Entity, Vec2)> {
+        let mut query = app
+            .world_mut()
+            .query::<(Entity, &TokenView, &Transform, Option<&InPane>)>();
+        let mut tokens: Vec<(TokenId, Entity, Vec2)> = query
+            .iter(app.world())
+            .filter(|(_, view, _, in_pane)| view.place == place && in_pane.map(|p| p.0) == pane)
+            .map(|(entity, view, at, _)| (view.id, entity, at.translation.truncate()))
+            .collect();
+        tokens.sort_by_key(|(id, _, _)| *id);
+        tokens
+    }
+
+    /// A point on the badge of the token at `at` that no token's disc and
+    /// ring reach, `others` the centres of the tokens around it.
+    fn lone_point_on_badge(layout: &Layout, at: Vec2, others: &[Vec2]) -> Vec2 {
+        let (corner, radius) = badge_disc(layout);
+        let reach = layout.token_radius + 1.0;
+        (0..32)
+            .map(|k| {
+                let angle = k as f32 * std::f32::consts::TAU / 32.0;
+                at + corner + Vec2::from_angle(angle) * radius * 0.8
+            })
+            .find(|point| {
+                others
+                    .iter()
+                    .chain([&at])
+                    .all(|centre| centre.distance(*point) > reach + 0.5)
+            })
+            .expect("a point on the badge clear of every token")
+    }
+
+    #[test]
+    fn a_badge_shows_for_the_hovered_and_the_selected_token_and_a_click_on_it_picks_that_token() {
+        use crate::selection::CanvasClick;
+
+        let mut app = ringed_app(yard_of_five());
+        let (yard, gate) = (PlaceId::new(0), PlaceId::new(1));
+        let layout = app.world().resource::<LayoutRes>().0.clone();
+        let ships = drawn_tokens(&mut app, None, yard);
+        assert_eq!(ships.len(), 5);
+        let (plain, _, _) = drawn_tokens(&mut app, None, gate)[0];
+        let entity_of = |app: &App, id: TokenId| app.world().resource::<ViewIndex>().tokens[&id];
+        for (_, ship, _) in &ships {
+            assert!(ringed(app.world(), *ship));
+        }
+        assert!(!ringed(app.world(), entity_of(&app, plain)));
+        assert_eq!(how_many::<TokenBadge>(app.world_mut()), 0, "none at rest");
+        let on = |token: TokenId| Selection::Token { place: yard, token };
+        let centres: Vec<Vec2> = ships.iter().map(|(_, _, at)| *at).collect();
+
+        // Hovered: its badge alone, and gone when the pointer leaves.
+        let (first, first_entity, first_at) = ships[1];
+        app.world_mut().resource_mut::<Hovered>().0 = on(first);
+        app.update();
+        assert_eq!(
+            badge_on(app.world_mut(), first_entity).as_deref(),
+            Some("2")
+        );
+        assert_eq!(how_many::<TokenBadge>(app.world_mut()), 1);
+        app.world_mut().resource_mut::<Hovered>().0 = Selection::None;
+        app.update();
+        assert_eq!(how_many::<TokenBadge>(app.world_mut()), 0);
+
+        // Selected by a click on it: its badge, and a click on the badge,
+        // where no token's own disc reaches, keeps it selected. Far enough
+        // apart not to be a double-click.
+        let apart = |app: &mut App| {
+            let frames = crate::selection::DOUBLE_CLICK.as_millis() / 16 + 2;
+            for _ in 0..frames {
+                app.update();
+            }
+        };
+        app.world_mut()
+            .write_message(CanvasClick { world: first_at });
+        app.update();
+        assert_eq!(*app.world().resource::<Selection>(), on(first));
+        assert_eq!(
+            badge_on(app.world_mut(), first_entity).as_deref(),
+            Some("2")
+        );
+        apart(&mut app);
+        let on_first = lone_point_on_badge(&layout, first_at, &centres);
+        app.world_mut()
+            .write_message(CanvasClick { world: on_first });
+        app.update();
+        assert_eq!(*app.world().resource::<Selection>(), on(first));
+        assert_eq!(
+            crate::selection::pick(
+                &layout,
+                on_first,
+                ships.iter().map(|(id, _, at)| (yard, *id, *at, false)),
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+            ),
+            Selection::None,
+            "without its badge, no token's drawing is there"
+        );
+        apart(&mut app);
+
+        // Another hovered beside it: both badges. A click on the hovered
+        // one's badge selects it, and the first's goes.
+        let (second, second_entity, second_at) = ships[3];
+        app.world_mut().resource_mut::<Hovered>().0 = on(second);
+        app.update();
+        assert_eq!(how_many::<TokenBadge>(app.world_mut()), 2);
+        let on_second = lone_point_on_badge(&layout, second_at, &centres);
+        app.world_mut().resource_mut::<Hovered>().0 = Selection::None;
+        app.world_mut()
+            .write_message(CanvasClick { world: on_second });
+        app.update();
+        assert_eq!(*app.world().resource::<Selection>(), on(second));
+        assert_eq!(badge_on(app.world_mut(), first_entity), None);
+        assert_eq!(
+            badge_on(app.world_mut(), second_entity).as_deref(),
+            Some("2")
+        );
+
+        // A double-click there does what one on the token does: the canvas
+        // shows its net, and nothing of the yard's drawing is left.
+        app.world_mut()
+            .write_message(CanvasClick { world: on_second });
+        app.update();
+        app.update();
+        let names: Vec<String> = app
+            .world_mut()
+            .run_system_once(|net: NetReader| {
+                net.view()
+                    .places()
+                    .into_iter()
+                    .map(|place| place.name)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(names, ["Cargo"]);
+        assert_eq!(how_many::<NetsRing>(app.world_mut()), 0);
+        assert_eq!(how_many::<TokenBadge>(app.world_mut()), 0);
+    }
+
+    #[test]
+    fn a_badge_never_shows_on_a_token_the_filter_hides_nor_on_the_historys_discs() {
+        use crate::filter::TokenFilter;
+        use crate::mirror::NetRes;
+        use crate::thumbnail::History;
+
+        let mut app = ringed_app(yard_of_five());
+        let yard = PlaceId::new(0);
+        let ships = drawn_tokens(&mut app, None, yard);
+        let (ship, entity, _) = ships[0];
+        let on = Selection::Token {
+            place: yard,
+            token: ship,
+        };
+        *app.world_mut().resource_mut::<Selection>() = on.clone();
+        app.world_mut().resource_mut::<Hovered>().0 = on;
+        app.update();
+        assert!(badge_on(app.world_mut(), entity).is_some());
+
+        // The history drawn: its discs, one per ship, have neither ring
+        // nor badge.
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .step()
+            .expect("Leave fires");
+        app.update();
+        app.world_mut().resource_mut::<History>().toggle();
+        app.update();
+        app.update();
+        let mut discs = app
+            .world_mut()
+            .query_filtered::<(Entity, &HistoryDisc), ()>();
+        let in_yard: Vec<Entity> = discs
+            .iter(app.world())
+            .filter(|(_, disc)| disc.place == yard)
+            .map(|(disc, _)| disc)
+            .collect();
+        assert_eq!(in_yard.len(), 5, "a disc per ship");
+        for disc in in_yard {
+            assert!(!ringed(app.world(), disc), "no ring on a disc");
+            assert_eq!(badge_on(app.world_mut(), disc), None, "no badge on a disc");
+        }
+        app.world_mut().resource_mut::<History>().toggle();
+        app.update();
+
+        // A token filter that hides the ships: the selection is refused,
+        // and the badge goes with it.
+        let mut filter = TokenFilter::default();
+        filter.toggle("class", "Bird".into());
+        *app.world_mut().resource_mut::<TokenFilter>() = filter;
+        app.world_mut().resource_mut::<Hovered>().0 = Selection::None;
+        app.update();
+        app.update();
+        assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+        assert_eq!(badge_on(app.world_mut(), entity), None);
+    }
+
+    #[test]
+    fn in_the_side_panel_a_token_that_holds_nets_is_ringed_and_its_badge_shows_and_takes_clicks() {
+        use petritype::{Net, NetBuilder};
+
+        use crate::inner_views::PaneClick;
+
+        // A desk holding a net with a `Drawers` place, whose drawer holds
+        // three papers, and a plain token in `Todo`.
+        let mut drawer = NetBuilder::new();
+        let papers = drawer.place::<u32>("Papers");
+        drawer.seed(papers, [7, 8, 9]);
+        let drawer = drawer.build().expect("the drawer builds");
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        let drawers = inner.place_nested::<Net>("Drawers");
+        inner.seed(todo, [1]);
+        inner.seed(drawers, [drawer]);
+        let inner = inner.build().expect("the desk's net builds");
+        let mut b = NetBuilder::new();
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(desk, [inner]);
+        let mut app = ringed_app(b.build().expect("the net builds"));
+
+        let (desk_token, _, _) = drawn_tokens(&mut app, None, desk.id())[0];
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: desk.id(),
+            token: desk_token,
+        };
+        for _ in 0..3 {
+            app.update();
+        }
+        let pane = app
+            .world()
+            .resource::<SidePanel>()
+            .pane()
+            .expect("the panel's pane");
+        let [(drawer, drawer_entity, drawer_at)] =
+            drawn_tokens(&mut app, Some(pane), drawers.id())[..]
+        else {
+            panic!("one drawer in the pane");
+        };
+        let [(_, plain_entity, plain_at)] = drawn_tokens(&mut app, Some(pane), todo.id())[..]
+        else {
+            panic!("one plain token in the pane");
+        };
+        assert!(ringed(app.world(), drawer_entity), "ringed in the pane");
+        assert!(!ringed(app.world(), plain_entity));
+        assert_eq!(badge_on(app.world_mut(), drawer_entity), None, "at rest");
+
+        // Selected in the panel: its badge; the selection gone, the badge.
+        let on = Selection::Token {
+            place: drawers.id(),
+            token: drawer,
+        };
+        app.world_mut().resource_mut::<SidePanel>().selection = on.clone();
+        app.update();
+        assert_eq!(
+            badge_on(app.world_mut(), drawer_entity).as_deref(),
+            Some("3")
+        );
+        app.world_mut().resource_mut::<SidePanel>().selection = Selection::None;
+        app.update();
+        assert_eq!(badge_on(app.world_mut(), drawer_entity), None);
+
+        // Under the pointer in the pane: its badge, which a click picks.
+        app.world_mut().resource_mut::<PaneHover>().0 = Some((pane, drawer));
+        app.update();
+        assert_eq!(
+            badge_on(app.world_mut(), drawer_entity).as_deref(),
+            Some("3")
+        );
+        let layout = app.world().get::<Pane>(pane).unwrap().layout().clone();
+        let at = lone_point_on_badge(&layout, drawer_at, &[plain_at]);
+        app.world_mut().write_message(PaneClick { pane, at });
+        app.update();
+        assert_eq!(app.world().resource::<SidePanel>().selection, on);
+        app.world_mut().resource_mut::<PaneHover>().0 = None;
+        app.world_mut().resource_mut::<SidePanel>().selection = Selection::None;
+        app.update();
+        assert_eq!(badge_on(app.world_mut(), drawer_entity), None);
+        // The canvas's desk, selected all along, has its own badge there.
+        let desk_entity = app.world().resource::<ViewIndex>().tokens[&desk_token];
+        assert!(ringed(app.world(), desk_entity));
+        assert_eq!(badge_on(app.world_mut(), desk_entity).as_deref(), Some("2"));
     }
 }

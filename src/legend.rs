@@ -54,6 +54,7 @@ use crate::controls::{
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
 use crate::inner_views::Hovered;
+use crate::key_sheet::{SheetHeading, SheetRow};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::OuterNotes;
 use crate::pane_render::IsInnerWindow;
@@ -94,6 +95,12 @@ const DIGITS: [[KeyCode; 2]; 9] = [
     [KeyCode::Digit8, KeyCode::Numpad8],
     [KeyCode::Digit9, KeyCode::Numpad9],
 ];
+/// The digits' row of the key sheet: [`act_on_legend`] reads them.
+pub(crate) const DIGITS_ROW: SheetRow = SheetRow {
+    keys: "1 to 9",
+    words: "press the legend's rows, in order",
+    heading: SheetHeading::NetControls,
+};
 
 /// Whether the legend is unfolded, its rows shown under its header. Open
 /// at first; its header and `L` fold and unfold it. The legend itself is
@@ -2232,6 +2239,11 @@ mod tests {
     /// `bevy_ui`'s own layout tests set it up: where each node is, how big,
     /// and what clips it. (No text is measured: a text node has no size.)
     fn with_ui_layout(app: &mut App) {
+        with_ui_layout_at(app, UVec2::new(1280, 720));
+    }
+
+    /// [`with_ui_layout`] on a target `size` big.
+    fn with_ui_layout_at(app: &mut App, size: UVec2) {
         use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
         use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
         use bevy::ui::update::{propagate_ui_target_cameras, update_clipping_system};
@@ -2271,7 +2283,6 @@ mod tests {
                 .after(propagate_ui_target_cameras)
                 .before(ui_layout_system),
         );
-        let size = UVec2::new(1280, 720);
         app.world_mut().spawn((
             Camera2d,
             Camera {
@@ -2435,6 +2446,34 @@ mod tests {
             .spawn((Window::default(), bevy::window::PrimaryWindow));
     }
 
+    /// A primary window `width` by `height`, the size of a
+    /// [`with_ui_layout_at`] target.
+    fn primary_window_at(app: &mut App, width: u32, height: u32) {
+        let window = Window {
+            resolution: bevy::window::WindowResolution::new(width, height),
+            ..default()
+        };
+        app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+    }
+
+    /// Every node displayed and laid out at a size, by entity, and where it
+    /// is: what the pointer could see.
+    fn displayed_nodes(app: &mut App) -> Vec<(Entity, Rect)> {
+        let world = app.world_mut();
+        let all: Vec<Entity> = world
+            .query_filtered::<Entity, With<Node>>()
+            .iter(world)
+            .collect();
+        let mut shown: Vec<(Entity, Rect)> = all
+            .into_iter()
+            .filter(|&entity| displayed(world, entity))
+            .filter_map(|entity| laid_out(world, entity).map(|at| (entity, at)))
+            .filter(|(_, at)| at.width() > 0.0 && at.height() > 0.0)
+            .collect();
+        shown.sort_by_key(|(entity, _)| *entity);
+        shown
+    }
+
     /// The canvas's grid, columns by rows.
     fn grid_size(app: &App) -> (usize, usize) {
         app.world()
@@ -2445,14 +2484,13 @@ mod tests {
     }
 
     #[test]
-    fn the_thumbnail_panel_its_controls_and_the_settings_window_sit_whole_at_the_bottom_right_clear_of_the_bar_and_the_legend()
+    fn the_thumbnail_panel_and_the_settings_window_sit_whole_at_the_bottom_right_clear_of_the_bar_and_the_legend_and_a_hover_over_the_panel_shows_nothing_more()
      {
         use crate::activity_window::{ActivityWindow, ActivityWindowRoot};
         use crate::camera::INSPECTOR_WIDTH;
         use crate::thumbnail_panel::{
-            CONTROLS_GAP, CONTROLS_HEIGHT, CONTROLS_WIDTH, CellSize, ControlsBox, ControlsRoot,
-            LABEL_GAP, LINE_HEIGHT, MIN_HEIGHT, MIN_WIDTH, PADDING, PictureLabel,
-            ThumbnailPanelRoot, ThumbnailPicture,
+            CellSize, LABEL_GAP, LINE_HEIGHT, MIN_HEIGHT, MIN_WIDTH, PADDING, PictureLabel,
+            STACK_GAP, ThumbnailPanelRoot, ThumbnailPicture,
         };
         let mut app = local_legend(ViewMode::Interactive);
         with_ui_layout(&mut app);
@@ -2463,13 +2501,11 @@ mod tests {
         let bar = laid_out(app.world(), bar).expect("the bar is laid out");
         let legend = only::<LegendRoot>(&mut app);
         let legend = shown_whole(&mut app, legend).expect("the legend is there");
-        let (panel, picture, label, window, controls, boxed) = (
+        let (panel, picture, label, window) = (
             only::<ThumbnailPanelRoot>(&mut app),
             only::<ThumbnailPicture>(&mut app),
             only::<PictureLabel>(&mut app),
             only::<ActivityWindowRoot>(&mut app),
-            only::<ControlsRoot>(&mut app),
-            only::<ControlsBox>(&mut app),
         );
         let clear = |what: &str, at: Rect| {
             assert!(
@@ -2485,6 +2521,7 @@ mod tests {
                 "{what} on the target: {at:?}"
             );
         };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
         let panel_at =
             shown_whole(&mut app, panel).unwrap_or_else(|why| panic!("the panel: {why}"));
         let window_at =
@@ -2492,21 +2529,21 @@ mod tests {
         clear("the panel", panel_at);
         clear("the window", window_at);
         assert!(
-            panel_at.intersect(window_at).is_empty() && window_at.max.y <= panel_at.min.y,
-            "the window {window_at:?} above the panel {panel_at:?}"
+            near(window_at.max.y, panel_at.min.y - STACK_GAP),
+            "the window {window_at:?} the gap above the panel {panel_at:?}"
         );
         assert!(
             panel_at.max.x >= 1280.0 - 16.0 && panel_at.max.y >= 720.0 - 16.0,
             "at the bottom-right corner: {panel_at:?}"
         );
 
-        // Nothing hovers: the controls are not displayed and take no room.
         // The panel is the thumbnail and its padding, at least its floors,
         // with the thumbnail centred. With the panes' pictures on, the row
         // is the canvas's picture and its label under it, a gap between,
         // the two centred on each other, and the panel is the row and its
         // padding with the row centred; with them off, the picture alone.
-        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        // The pointer over the panel or its picture shows nothing more and
+        // moves nothing.
         let labelled = |app: &mut App| shown_whole(app, label).ok();
         let fits = |panel: Rect, picture: Rect, label: Option<Rect>| {
             let row = match label {
@@ -2535,14 +2572,13 @@ mod tests {
         };
         let hover = |app: &mut App, over: Interaction| {
             set_interaction(app, panel, over);
+            set_interaction(app, picture, over);
             app.update();
         };
-        let displayed_as = |app: &App| app.world().get::<Node>(controls).map(|node| node.display);
         let (columns, rows) = grid_size(&app);
-        // A thumbnail wider than the box, which is centred on the panel; the
-        // default fit; and a pixel a cell, the panel at its floors, where the
-        // box centred would cross the canvas's right edge.
-        let wide = (CONTROLS_WIDTH as u32).div_ceil(columns as u32);
+        // A thumbnail wider than the old controls' box, the default fit, and
+        // a pixel a cell, the panel at its floors.
+        let wide = (crate::player::PLAYER_WIDTH as u32).div_ceil(columns as u32);
         // As before the row with the panes' pictures off, and with them on
         // and no pane open, the canvas's picture labelled.
         for panes in [false, true] {
@@ -2550,18 +2586,12 @@ mod tests {
                 .resource_mut::<crate::ThumbnailPanel>()
                 .thumbnails_for_panes = panes;
             for (fit, what) in [
-                (CellSize::Fixed(wide), "wider than the box"),
+                (CellSize::Fixed(wide), "wide"),
                 (CellSize::default(), "the default fit"),
                 (CellSize::Fixed(1), "a pixel a cell"),
             ] {
                 app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = fit;
                 hover(&mut app, Interaction::None);
-                assert_eq!(
-                    displayed_as(&app),
-                    Some(Display::None),
-                    "{what}: nothing hovers"
-                );
-                assert!(shown_whole(&mut app, boxed).is_err(), "{what}: no room");
                 let (panel_at, picture_at) = at(&mut app);
                 let label_at = labelled(&mut app);
                 assert_eq!(label_at.is_some(), panes, "{what}: labelled while on");
@@ -2569,65 +2599,22 @@ mod tests {
                     fits(panel_at, picture_at, label_at),
                     "{what}: the panel {panel_at:?} round the thumbnail {picture_at:?} and its label {label_at:?}"
                 );
-                // Over the panel, the controls show above it, their box's bottom
-                // the gap above the panel's top, clear of the thumbnail, and the
-                // panel keeps its size.
+                let away = displayed_nodes(&mut app);
                 hover(&mut app, Interaction::Hovered);
-                let box_at = shown_whole(&mut app, boxed)
-                    .unwrap_or_else(|why| panic!("{what}: the box: {why}"));
+                assert_eq!(
+                    displayed_nodes(&mut app),
+                    away,
+                    "{what}: the pointer over the panel shows nothing and moves nothing"
+                );
                 let window_at = shown_whole(&mut app, window)
                     .unwrap_or_else(|why| panic!("{what}: the window: {why}"));
-                assert_eq!(
-                    at(&mut app),
-                    (panel_at, picture_at),
-                    "{what}: no room taken"
-                );
-                assert!(
-                    near(box_at.width(), CONTROLS_WIDTH) && near(box_at.height(), CONTROLS_HEIGHT),
-                    "{what}: the box {box_at:?} {CONTROLS_WIDTH} by {CONTROLS_HEIGHT}"
-                );
-                assert!(
-                    near(box_at.max.y, panel_at.min.y - CONTROLS_GAP),
-                    "{what}: the box {box_at:?} {CONTROLS_GAP} above the panel {panel_at:?}"
-                );
-                assert!(
-                    box_at.intersect(panel_at).is_empty()
-                        && box_at.intersect(picture_at).is_empty(),
-                    "{what}: the box {box_at:?} clear of the thumbnail {picture_at:?}"
-                );
-                // Centred on the panel to the pixel while that keeps it on the
-                // canvas, the gap inside its right edge otherwise.
-                let centred_right = panel_at.center().x + CONTROLS_WIDTH / 2.0;
-                if centred_right <= 1280.0 - CONTROLS_GAP + 0.5 {
-                    assert!(
-                        (box_at.center().x - panel_at.center().x).abs() <= 0.5,
-                        "{what}: the box {box_at:?} centred on the panel {panel_at:?}"
-                    );
-                } else {
-                    assert!(
-                        near(box_at.max.x, 1280.0 - CONTROLS_GAP),
-                        "{what}: the box {box_at:?} the gap inside the canvas's right edge"
-                    );
-                }
-                clear("the controls", box_at);
                 clear("the window", window_at);
                 assert!(
-                    window_at.max.y <= box_at.min.y,
-                    "{what}: the window {window_at:?} above the controls {box_at:?}"
+                    near(window_at.max.y, panel_at.min.y - STACK_GAP),
+                    "{what}: the window {window_at:?} the gap above the panel {panel_at:?}"
                 );
-                match what {
-                    "wider than the box" => assert!(
-                        panel_at.width() > CONTROLS_WIDTH
-                            && (box_at.center().x - panel_at.center().x).abs() <= 0.5,
-                        "the panel {panel_at:?} wider than the box {box_at:?}, centred"
-                    ),
-                    "a pixel a cell" => assert!(
-                        panel_at.width() < CONTROLS_WIDTH && box_at.min.x < panel_at.min.x,
-                        "the box {box_at:?} overhangs the panel {panel_at:?}"
-                    ),
-                    _ => {}
-                }
             }
+            hover(&mut app, Interaction::None);
             let tiny = at(&mut app);
             let label_height = if panes { LABEL_GAP + LINE_HEIGHT } else { 0.0 };
             assert!(
@@ -2640,8 +2627,7 @@ mod tests {
             );
 
             // A thumbnail past the floors both ways: the panel is the thumbnail
-            // and its padding, and its label while on, no wider, and the
-            // controls stand above it.
+            // and its padding, and its label while on, no wider.
             let cell = (MIN_WIDTH / columns as f32).max(MIN_HEIGHT / rows as f32) as u32 + 1;
             app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::Fixed(cell);
             hover(&mut app, Interaction::None);
@@ -2658,41 +2644,29 @@ mod tests {
                     ),
                 "the panel {panel_at:?} the thumbnail {picture_at:?} and its padding"
             );
-            hover(&mut app, Interaction::Hovered);
-            let box_at =
-                shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("the box: {why}"));
-            assert_eq!(at(&mut app), (panel_at, picture_at), "no room taken");
-            assert!(
-                near(box_at.max.y, picture_at.min.y - PADDING - CONTROLS_GAP),
-                "the box {box_at:?} above the thumbnail {picture_at:?}"
-            );
             app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = CellSize::default();
             app.update();
         }
 
-        // The inspector open, all three move left of it, and stay whole.
+        // The inspector open, both move left of it, and stay whole.
         app.world_mut().resource_mut::<Inspector>().open = true;
         app.update();
-        for (what, entity) in [
-            ("the panel", panel),
-            ("the window", window),
-            ("the controls", boxed),
-        ] {
+        for (what, entity) in [("the panel", panel), ("the window", window)] {
             let at = shown_whole(&mut app, entity).unwrap_or_else(|why| panic!("{what}: {why}"));
             assert!(
                 at.max.x <= 1280.0 - INSPECTOR_WIDTH + 0.5,
                 "{what} left of the inspector: {at:?}"
             );
         }
-        // `M` hides the panel and its controls, and the window stays.
+        // `M` hides the panel, and the window stays, down at the corner.
         app.world_mut().resource_mut::<crate::ThumbnailPanel>().open = false;
         app.update();
         assert!(shown_whole(&mut app, panel).is_err(), "hidden");
+        let window_at = shown_whole(&mut app, window).expect("the window stays");
         assert!(
-            shown_whole(&mut app, boxed).is_err(),
-            "the controls with it"
+            window_at.max.y >= 720.0 - 16.0,
+            "at the corner: {window_at:?}"
         );
-        shown_whole(&mut app, window).expect("the window stays");
     }
 
     /// Writes a wheel message of `lines`, positive up.
@@ -2713,8 +2687,8 @@ mod tests {
      {
         use crate::activity_window::{ActivityWindow, ActivityWindowRoot, SettingRows};
         use crate::thumbnail_panel::{
-            CONTROLS_GAP, CONTROLS_HEIGHT, CellSize, ControlsBox, LABEL_GAP, LINE_HEIGHT, PADDING,
-            ThumbnailPanelRoot, ThumbnailPicture, settings_cap,
+            CellSize, LABEL_GAP, LINE_HEIGHT, PADDING, STACK_GAP, ThumbnailPanelRoot,
+            ThumbnailPicture, settings_cap,
         };
         // A chain of ten ranks, a grid of 1 by 10, which the default fit
         // draws 10 pixels a cell: a thumbnail 100 pixels high.
@@ -2753,19 +2727,18 @@ mod tests {
         app.update();
         let bar = named(&mut app, "petritype control bar");
         let bar = laid_out(app.world(), bar).expect("the bar is laid out");
-        let (panel, picture, window, settings, boxed) = (
+        let (panel, picture, window, settings) = (
             only::<ThumbnailPanelRoot>(&mut app),
             only::<ThumbnailPicture>(&mut app),
             only::<ActivityWindowRoot>(&mut app),
             only::<SettingRows>(&mut app),
-            only::<ControlsBox>(&mut app),
         );
         let near = |a: f32, b: f32| (a - b).abs() < 0.5;
         let picture_at = shown_whole(&mut app, picture).expect("the thumbnail");
         assert!(near(picture_at.height(), 100.0), "100 high: {picture_at:?}");
         let panel_at = shown_whole(&mut app, panel).expect("the panel");
         let cap = settings_cap(720.0, Some(panel_at.height()));
-        assert_eq!(cap, 479.0, "the room over a 100 pixel thumbnail at 720");
+        assert_eq!(cap, 544.0, "the room over a 100 pixel thumbnail at 720");
         assert_eq!(
             app.world().get::<Node>(window).map(|node| node.max_height),
             Some(Val::Px(cap)),
@@ -2778,18 +2751,11 @@ mod tests {
                 && window_at.min.y >= bar.max.y,
             "the window {window_at:?} {cap} high, clear of the bar {bar:?}"
         );
-        // With the controls shown, the window stands whole above them.
-        set_interaction(&mut app, panel, Interaction::Hovered);
-        app.update();
-        let box_at = shown_whole(&mut app, boxed).expect("the controls");
+        // The window stands whole the gap above the panel.
         assert!(
-            near(
-                box_at.min.y,
-                panel_at.min.y - CONTROLS_GAP - CONTROLS_HEIGHT
-            ) && window_at.max.y <= box_at.min.y,
-            "the window {window_at:?} above the controls {box_at:?}"
+            near(window_at.max.y, panel_at.min.y - STACK_GAP),
+            "the window {window_at:?} the gap above the panel {panel_at:?}"
         );
-        set_interaction(&mut app, panel, Interaction::None);
         // Its rows do not fit, so they scroll.
         let computed = app
             .world()
@@ -2844,7 +2810,7 @@ mod tests {
             "the picture, the gap, the label and the padding: {labelled:?}"
         );
         let cap = settings_cap(720.0, Some(labelled.height()));
-        assert_eq!(cap, 466.0);
+        assert_eq!(cap, 531.0);
         assert_eq!(
             app.world().get::<Node>(window).map(|node| node.max_height),
             Some(Val::Px(cap)),
@@ -2925,118 +2891,530 @@ mod tests {
     }
 
     #[test]
-    fn the_controls_show_while_the_pointer_is_over_the_panel_or_them_or_drags_the_slider_and_g_works_regardless()
+    fn the_player_stands_whole_in_the_bottom_left_corner_closed_while_the_history_is_off_and_open_while_it_is_on_with_the_pointer_anywhere()
      {
-        use Interaction::{Hovered, None as Away, Pressed};
+        use crate::player::{
+            BUTTONS, CLOSED_HEIGHT, CLOSED_WIDTH, HistoryTime, HistoryTrack, PLAYER_HEIGHT,
+            PLAYER_WIDTH, PlayerBox,
+        };
+        use crate::thumbnail::History;
+        use crate::thumbnail_panel::{MARGIN, ThumbnailPanelRoot};
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        app.update();
+        app.update();
+        let bar = named(&mut app, "petritype control bar");
+        let bar = laid_out(app.world(), bar).expect("the bar is laid out");
+        let legend = only::<LegendRoot>(&mut app);
+        let legend = shown_whole(&mut app, legend).expect("the legend is there");
+        let (player, track, line, panel) = (
+            only::<PlayerBox>(&mut app),
+            only::<HistoryTrack>(&mut app),
+            only::<HistoryTime>(&mut app),
+            only::<ThumbnailPanelRoot>(&mut app),
+        );
+        let history_button = bar_button(&mut app, ControlButton::History);
+        let cog = bar_button(&mut app, ControlButton::ActivityWindow);
+        let open_only: Vec<Entity> = BUTTONS
+            .iter()
+            .filter(|(button, _)| *button != ControlButton::ActivityWindow)
+            .map(|(button, _)| bar_button(&mut app, *button))
+            .chain([track, line])
+            .collect();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let on = |app: &App| app.world().resource::<History>().is_on();
+        // No pointer over anything: every `Interaction` is `None`, as it
+        // stays through this test.
+        let pointer_away = |app: &mut App| {
+            let mut query = app.world_mut().query::<&Interaction>();
+            assert!(
+                query.iter(app.world()).all(|i| *i == Interaction::None),
+                "the pointer is over nothing"
+            );
+        };
+        let whole = |app: &mut App, entity: Entity, what: &str| {
+            shown_whole(app, entity).unwrap_or_else(|why| panic!("{what}: {why}"))
+        };
+        let in_corner = |at: Rect, width: f32, height: f32| {
+            near(at.min.x, MARGIN)
+                && near(at.max.y, 720.0 - MARGIN)
+                && near(at.width(), width)
+                && near(at.height(), height)
+        };
+        let clear = |what: &str, at: Rect| {
+            assert!(
+                at.intersect(bar).is_empty() && at.intersect(legend).is_empty(),
+                "{what} {at:?} clear of the bar {bar:?} and the legend {legend:?}"
+            );
+        };
+
+        // Off: closed, the History button and the cog, and nothing else.
+        let closed = |app: &mut App| {
+            pointer_away(app);
+            assert!(!on(app));
+            let at = whole(app, player, "the closed player");
+            assert!(
+                in_corner(at, CLOSED_WIDTH, CLOSED_HEIGHT),
+                "closed, {CLOSED_WIDTH} by {CLOSED_HEIGHT} at the corner: {at:?}"
+            );
+            clear("the closed player", at);
+            let history_at = whole(app, history_button, "the History button");
+            let cog_at = whole(app, cog, "the cog");
+            for (what, inside) in [("History", history_at), ("the cog", cog_at)] {
+                assert_eq!(at.intersect(inside), inside, "{what} {inside:?} in {at:?}");
+            }
+            assert!(
+                history_at.max.x < cog_at.min.x,
+                "History {history_at:?} left of the cog {cog_at:?}"
+            );
+            for &part in &open_only {
+                assert!(
+                    shown_whole(app, part).is_err(),
+                    "{:?} only while the history is on",
+                    app.world().get::<Name>(part)
+                );
+            }
+            at
+        };
+        let closed_at = closed(&mut app);
+        let panel_at = whole(&mut app, panel, "the thumbnail panel");
+        assert!(
+            panel_at.intersect(closed_at).is_empty() && panel_at.min.x > 640.0,
+            "the thumbnail {panel_at:?} at the other corner"
+        );
+
+        // On, by `H`: open, the slider, seven buttons and the line, and no
+        // History button; the pointer still away.
+        let open = |app: &mut App| {
+            pointer_away(app);
+            assert!(on(app));
+            let at = whole(app, player, "the open player");
+            assert!(
+                in_corner(at, PLAYER_WIDTH, PLAYER_HEIGHT),
+                "open, {PLAYER_WIDTH} by {PLAYER_HEIGHT} at the corner: {at:?}"
+            );
+            clear("the open player", at);
+            for &part in open_only.iter().chain([&cog]) {
+                let inside = whole(app, part, "a part of the open player");
+                assert_eq!(at.intersect(inside), inside, "{inside:?} in {at:?}");
+            }
+            assert!(
+                shown_whole(app, history_button).is_err(),
+                "History only while the history is off"
+            );
+            at
+        };
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        let open_at = open(&mut app);
+        assert_eq!(
+            whole(&mut app, panel, "the thumbnail panel"),
+            panel_at,
+            "the thumbnail as it was"
+        );
+
+        // The jump to the newest turns it off: closed again, as it was.
+        let newest = bar_button(&mut app, ControlButton::HistoryNewest);
+        set_interaction(&mut app, newest, Interaction::Pressed);
+        app.update();
+        set_interaction(&mut app, newest, Interaction::None);
+        app.update();
+        assert_eq!(
+            closed(&mut app),
+            closed_at,
+            "closed by the jump to the newest"
+        );
+        // And on and off by `H`, nothing left behind either way.
+        for _ in 0..2 {
+            key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+            assert_eq!(open(&mut app), open_at);
+            key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+            assert_eq!(closed(&mut app), closed_at);
+        }
+        // `M` hides the thumbnail panel and leaves the player.
+        key(&mut app, KeyCode::KeyM, Key::Character("m".into()));
+        assert!(shown_whole(&mut app, panel).is_err());
+        assert_eq!(closed(&mut app), closed_at, "the player stays");
+    }
+
+    #[test]
+    fn the_slider_drags_the_history_the_history_button_turns_it_on_at_the_newest_and_g_works_closed_or_open()
+     {
+        use bevy::time::TimeUpdateStrategy;
+        use bevy::ui::RelativeCursorPosition;
 
         use crate::activity_window::ActivityWindow;
+        use crate::player::{HistoryTrack, PlayerBox};
+        use crate::run::Stepper;
         use crate::thumbnail::History;
-        use crate::thumbnail_panel::{
-            ControlsBox, ControlsRoot, HistoryTrack, ThumbnailPanelRoot, ThumbnailPicture,
-        };
         let mut app = local_legend(ViewMode::Interactive);
-        let root = named(&mut app, "petritype thumbnail panel");
-        let picture = named(&mut app, "petritype thumbnail");
-        let controls = named(&mut app, "petritype thumbnail controls");
-        let boxed = named(&mut app, "petritype thumbnail controls box");
-        let track = named(&mut app, "petritype history track");
-        let cog = named(&mut app, "petritype thumbnail settings");
-        assert!(app.world().get::<ThumbnailPanelRoot>(root).is_some());
-        assert!(app.world().get::<ThumbnailPicture>(picture).is_some());
-        assert!(app.world().get::<ControlsRoot>(controls).is_some());
-        assert!(app.world().get::<ControlsBox>(boxed).is_some());
-        assert!(app.world().get::<HistoryTrack>(track).is_some());
-        assert_eq!(
-            app.world().get::<ControlButton>(cog),
-            Some(&ControlButton::ActivityWindow)
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..30 {
+            app.update();
+        }
+        // Time stands still from here, so that the range holds.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.update();
+        let (player, track) = (only::<PlayerBox>(&mut app), only::<HistoryTrack>(&mut app));
+        let history_button = bar_button(&mut app, ControlButton::History);
+        let width = |app: &App| app.world().get::<Node>(player).map(|node| node.width);
+        let history = |app: &App| {
+            let history = app.world().resource::<History>();
+            (history.is_on(), history.position(), history.range())
+        };
+        assert_eq!(width(&app), Some(Val::Px(crate::player::CLOSED_WIDTH)));
+
+        // By time, flipped to while off; the History button, the pointer
+        // on it: on at the newest, open.
+        app.world_mut().resource_mut::<History>().toggle_mode();
+        set_interaction(&mut app, history_button, Interaction::Pressed);
+        app.update();
+        set_interaction(&mut app, history_button, Interaction::None);
+        let (is_on, position, range) = history(&app);
+        let (first, last) = range.expect("bins to show");
+        assert!(
+            is_on && last > first + 1,
+            "on, a few bins: {first} to {last}"
         );
-        // Sets each node's `Interaction` as Bevy UI would for the pointer
-        // where it is, runs a frame, and says how the controls are displayed.
-        let hover = |app: &mut App, over: [Interaction; 6]| {
-            for (entity, interaction) in [root, picture, controls, boxed, track, cog]
-                .into_iter()
-                .zip(over)
-            {
-                set_interaction(app, entity, interaction);
+        assert_eq!(position, Some(last), "at the newest");
+        app.update();
+        assert_eq!(width(&app), Some(Val::Px(crate::player::PLAYER_WIDTH)));
+
+        // A press on the slider at a quarter, then dragged to the left end
+        // and past it, still pressed: the position follows.
+        let drag = |app: &mut App, x: f32| {
+            let mut slider = app
+                .world_mut()
+                .get_mut::<RelativeCursorPosition>(track)
+                .expect("the slider's cursor");
+            // Bevy measures it from the node's centre.
+            slider.normalized = Some(Vec2::new(x - 0.5, 0.0));
+            set_interaction(app, track, Interaction::Pressed);
+            app.update();
+            app.world().resource::<History>().position()
+        };
+        let quarter = first + ((last - first) as f32 * 0.25).round() as u64;
+        assert_eq!(drag(&mut app, 0.25), Some(quarter), "a press sets it");
+        assert_eq!(drag(&mut app, 0.0), Some(first), "a drag moves it");
+        assert_eq!(
+            drag(&mut app, -0.5),
+            Some(first),
+            "past the end: the oldest"
+        );
+        assert_eq!(drag(&mut app, 1.0), Some(last), "and back to the newest");
+        // Released, the pointer moving over it moves nothing.
+        set_interaction(&mut app, track, Interaction::Hovered);
+        app.world_mut()
+            .get_mut::<RelativeCursorPosition>(track)
+            .expect("the slider's cursor")
+            .normalized = Some(Vec2::new(-0.5, 0.0));
+        app.update();
+        assert_eq!(history(&app).1, Some(last));
+        set_interaction(&mut app, track, Interaction::None);
+
+        // `G` opens and closes the settings window with the player open,
+        // and closed.
+        let window_open = |app: &App| app.world().resource::<ActivityWindow>().open;
+        for closed in [false, true] {
+            if closed {
+                key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+                assert!(!history(&app).0);
+            }
+            key(&mut app, KeyCode::KeyG, Key::Character("g".into()));
+            assert!(window_open(&app), "G opens it");
+            key(&mut app, KeyCode::KeyG, Key::Character("g".into()));
+            assert!(!window_open(&app), "and closes it");
+        }
+        // The slider pressed from off, as an app could, still turns the
+        // history on at the newest first.
+        assert_eq!(drag(&mut app, 0.0), Some(first));
+        assert!(history(&app).0, "on");
+        set_interaction(&mut app, track, Interaction::None);
+        // Off, and flipped back to by event, the default: a press on the
+        // slider turns it on by event.
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        app.world_mut().resource_mut::<History>().toggle_mode();
+        drag(&mut app, 1.0);
+        assert!(history(&app).0, "on");
+        assert_eq!(
+            app.world().resource::<History>().mode(),
+            crate::thumbnail::HistoryMode::Events
+        );
+        set_interaction(&mut app, track, Interaction::None);
+    }
+
+    #[test]
+    fn a_press_on_the_player_never_reaches_the_canvas() {
+        use crate::player::PlayerBox;
+        use crate::selection::CanvasClick;
+        use bevy::ecs::message::Messages;
+        use bevy::ui::FocusPolicy;
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        let mut window = Window::default();
+        // Where the closed player is.
+        window.set_cursor_position(Some(Vec2::new(30.0, 700.0)));
+        app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+        app.add_plugins(crate::camera::CameraPlugin);
+        app.update();
+        app.update();
+        let player = only::<PlayerBox>(&mut app);
+        // Every node of it that takes the pointer stops it there, as Bevy
+        // UI's focus does, the box itself among them.
+        let world = app.world_mut();
+        let parts: Vec<Entity> = world
+            .query_filtered::<Entity, With<Interaction>>()
+            .iter(world)
+            .filter(|&entity| {
+                std::iter::successors(Some(entity), |e| {
+                    world.get::<ChildOf>(*e).map(ChildOf::parent)
+                })
+                .any(|e| e == player)
+            })
+            .collect();
+        assert!(parts.contains(&player) && parts.len() >= 9, "{parts:?}");
+        for &part in &parts {
+            assert_eq!(
+                world.get::<FocusPolicy>(part),
+                Some(&FocusPolicy::Block),
+                "{:?}",
+                world.get::<Name>(part)
+            );
+        }
+        let clicks = |app: &mut App, over: Option<Entity>| {
+            if let Some(over) = over {
+                set_interaction(app, over, Interaction::Hovered);
             }
             app.update();
-            app.world().get::<Node>(controls).expect("a node").display
+            let mut cursor = app
+                .world()
+                .resource::<Messages<CanvasClick>>()
+                .get_cursor_current();
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+            if let Some(over) = over {
+                set_interaction(app, over, Interaction::Pressed);
+            }
+            app.update();
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear();
+            mouse.release(MouseButton::Left);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+            if let Some(over) = over {
+                set_interaction(app, over, Interaction::None);
+            }
+            let messages = app.world().resource::<Messages<CanvasClick>>();
+            cursor.read(messages).count()
         };
-        let window_open = |app: &App| app.world().resource::<ActivityWindow>().open;
-
-        assert_eq!(hover(&mut app, [Away; 6]), Display::None, "nothing hovers");
-        assert_eq!(
-            hover(&mut app, [Hovered, Away, Away, Away, Away, Away]),
-            Display::Flex,
-            "over the panel's padding"
-        );
-        assert_eq!(
-            hover(&mut app, [Away, Hovered, Away, Away, Away, Away]),
-            Display::Flex,
-            "over the thumbnail"
-        );
-        assert_eq!(
-            hover(&mut app, [Away, Away, Away, Hovered, Away, Away]),
-            Display::Flex,
-            "over the controls alone"
-        );
-        assert_eq!(
-            hover(&mut app, [Away, Away, Away, Away, Away, Hovered]),
-            Display::Flex,
-            "over a button"
-        );
-        assert_eq!(
-            hover(&mut app, [Away, Away, Hovered, Away, Away, Away]),
-            Display::Flex,
-            "in the gap under the box"
-        );
-        assert_eq!(hover(&mut app, [Away; 6]), Display::None, "away");
-
-        // The slider pressed and dragged with the pointer anywhere keeps
-        // them, and the press turns the history on.
-        assert!(!app.world().resource::<History>().is_on());
-        assert_eq!(
-            hover(&mut app, [Away, Away, Away, Away, Pressed, Away]),
-            Display::Flex,
-            "dragging the slider, the pointer away"
-        );
-        assert!(
-            app.world().resource::<History>().is_on(),
-            "the press turns it on"
-        );
-        assert_eq!(
-            hover(&mut app, [Away, Away, Away, Away, Pressed, Away]),
-            Display::Flex,
-            "and still dragging"
-        );
-        assert_eq!(hover(&mut app, [Away; 6]), Display::None, "released away");
-
-        // The cog opens the window, which stays when the controls go.
-        assert!(!window_open(&app));
-        assert_eq!(
-            hover(&mut app, [Away, Away, Away, Away, Away, Pressed]),
-            Display::Flex,
-            "pressed"
-        );
-        assert!(window_open(&app), "the cog opens the window");
-        assert_eq!(
-            hover(&mut app, [Away; 6]),
-            Display::None,
-            "the pointer gone, the controls go"
-        );
-        assert!(window_open(&app), "and the window stays");
-
-        // `G` with the controls hidden: the window closes and opens again.
-        key(&mut app, KeyCode::KeyG, Key::Character("g".into()));
-        assert!(!window_open(&app), "G closes it");
-        key(&mut app, KeyCode::KeyG, Key::Character("g".into()));
-        assert!(window_open(&app), "and opens it");
-        assert_eq!(
-            app.world().get::<Node>(controls).map(|node| node.display),
-            Some(Display::None),
-            "the controls still hidden"
-        );
+        // Over the canvas, a press and release in place is a click on it;
+        // over the player, as Bevy UI sees the pointer there, none is.
+        assert_eq!(clicks(&mut app, None), 1, "a click on the canvas");
+        assert_eq!(clicks(&mut app, Some(player)), 0, "closed");
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        assert_eq!(clicks(&mut app, Some(player)), 0, "open");
+        assert_eq!(clicks(&mut app, None), 1, "the canvas again");
     }
+
+    #[test]
+    fn the_player_stands_right_of_the_filter_bar_and_of_a_legend_that_reaches_down_to_it_and_is_cut_at_the_canvas_edge()
+     {
+        use crate::player::{CLOSED_HEIGHT, CLOSED_WIDTH, PLAYER_WIDTH, PlayerBox};
+        use crate::thumbnail_panel::MARGIN;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        app.update();
+        let (player, legend) = (only::<PlayerBox>(&mut app), only::<LegendRoot>(&mut app));
+        let frames = |app: &mut App| {
+            // The player reads where the legend was laid out last frame.
+            app.update();
+            app.update();
+        };
+        let at = |app: &mut App| shown_whole(app, player).unwrap_or_else(|why| panic!("{why}"));
+        // The filter bar open: right of it, as the legend is.
+        app.world_mut().resource_mut::<FilterBar>().open = true;
+        frames(&mut app);
+        let beside = at(&mut app);
+        assert!(
+            near(beside.min.x, FILTER_BAR_WIDTH + MARGIN) && near(beside.max.y, 720.0 - MARGIN),
+            "right of the filter bar: {beside:?}"
+        );
+        app.world_mut().resource_mut::<FilterBar>().open = false;
+        frames(&mut app);
+        assert!(near(at(&mut app).min.x, MARGIN));
+
+        // A legend that comes down to the corner, as a net with many
+        // controls in a short window has: the player stands the margin
+        // right of it, whole and clear of it, and back when it shrinks.
+        let tall = |app: &mut App, height: Val| {
+            app.world_mut()
+                .get_mut::<Node>(legend)
+                .expect("the legend")
+                .min_height = height;
+        };
+        tall(&mut app, Val::Px(700.0 - 40.0 - 20.0));
+        frames(&mut app);
+        let legend_at = laid_out(app.world(), legend).expect("the legend is laid out");
+        assert!(
+            legend_at.max.y > 720.0 - MARGIN - CLOSED_HEIGHT - MARGIN,
+            "down to the player: {legend_at:?}"
+        );
+        let shifted = at(&mut app);
+        assert!(
+            near(shifted.min.x, legend_at.max.x + MARGIN)
+                && shifted.intersect(legend_at).is_empty()
+                && near(shifted.width(), CLOSED_WIDTH),
+            "the player {shifted:?} right of the legend {legend_at:?}"
+        );
+        // With the filter bar open too, right of both.
+        app.world_mut().resource_mut::<FilterBar>().open = true;
+        frames(&mut app);
+        let legend_at = laid_out(app.world(), legend).expect("the legend is laid out");
+        let both = at(&mut app);
+        assert!(
+            near(legend_at.min.x, FILTER_BAR_WIDTH)
+                && near(both.min.x, legend_at.max.x + MARGIN)
+                && both.intersect(legend_at).is_empty(),
+            "the player {both:?} right of the legend {legend_at:?}"
+        );
+        app.world_mut().resource_mut::<FilterBar>().open = false;
+        tall(&mut app, Val::Auto);
+        frames(&mut app);
+        assert!(near(at(&mut app).min.x, MARGIN), "back at the corner");
+
+        // An 800 by 600 window with the inspector and the side panel open
+        // at their widths would leave a canvas 80 wide; the side panel is
+        // drawn narrower so that the canvas keeps its least width, 120, too
+        // narrow for the open player all the same: the player is cut at its
+        // right edge, less the margin, and what it holds past there is
+        // clipped away.
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout_at(&mut app, UVec2::new(800, 600));
+        primary_window_at(&mut app, 800, 600);
+        app.world_mut().resource_mut::<Inspector>().open = true;
+        app.world_mut()
+            .resource_mut::<crate::inner_views::SidePanel>()
+            .open = true;
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        frames(&mut app);
+        let canvas_right = crate::LEAST_CANVAS_WIDTH;
+        assert!(800.0 - crate::camera::INSPECTOR_WIDTH - crate::SIDE_PANEL_WIDTH < canvas_right);
+        let player = only::<PlayerBox>(&mut app);
+        let cut = laid_out(app.world(), player).expect("the player is laid out");
+        assert!(
+            near(cut.min.x, MARGIN)
+                && near(cut.max.x, canvas_right - MARGIN)
+                && cut.width() < PLAYER_WIDTH
+                && near(cut.max.y, 600.0 - MARGIN),
+            "cut at the canvas's edge: {cut:?}"
+        );
+        let world = app.world_mut();
+        let inside: Vec<Entity> = world
+            .query_filtered::<Entity, With<Node>>()
+            .iter(world)
+            .filter(|&entity| {
+                std::iter::successors(Some(entity), |e| {
+                    world.get::<ChildOf>(*e).map(ChildOf::parent)
+                })
+                .skip(1)
+                .any(|e| e == player)
+            })
+            .collect();
+        for entity in inside {
+            let Some(at) = laid_out(world, entity) else {
+                continue;
+            };
+            let seen = world
+                .get::<bevy::ui::CalculatedClip>(entity)
+                .map_or(at, |clip| clip.clip.intersect(at));
+            assert!(
+                seen.is_empty() || seen.max.x <= canvas_right - MARGIN + 0.5,
+                "{:?} seen at {seen:?}, past the canvas",
+                world.get::<Name>(entity)
+            );
+        }
+    }
+
+    #[test]
+    fn the_player_takes_the_new_theme_whole_closed_and_open() {
+        use crate::player::PlayerBox;
+        let mut app = local_legend(ViewMode::Interactive);
+        app.add_plugins(crate::theme::ThemePlugin);
+        app.update();
+        let player = only::<PlayerBox>(&mut app);
+        let history_button = bar_button(&mut app, ControlButton::History);
+        let label = app
+            .world()
+            .get::<Children>(history_button)
+            .and_then(|children| children.first().copied())
+            .expect("the History button's word");
+        let look = |app: &mut App| {
+            let world = app.world();
+            (
+                world.get::<BackgroundColor>(player).map(|c| c.0),
+                world.get::<BackgroundColor>(history_button).map(|c| c.0),
+                world.get::<TextColor>(label).map(|c| c.0),
+            )
+        };
+        for theme in [Theme::Light, Theme::Dark, Theme::Light] {
+            *app.world_mut().resource_mut::<Theme>() = theme;
+            app.update();
+            let palette = theme.palette();
+            assert_eq!(
+                look(&mut app),
+                (
+                    Some(palette.bar),
+                    Some(palette.button_idle),
+                    Some(palette.button_text)
+                ),
+                "{theme:?}"
+            );
+        }
+        // Open, the slider's rail and thumb and the line take it too.
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        let parts = |app: &mut App| {
+            let world = app.world_mut();
+            let rail = world
+                .query_filtered::<&BackgroundColor, With<crate::player::HistoryRail>>()
+                .single(world)
+                .map(|c| c.0)
+                .ok();
+            let thumb = world
+                .query_filtered::<&BackgroundColor, With<crate::player::HistoryThumb>>()
+                .single(world)
+                .map(|c| c.0)
+                .ok();
+            let line = world
+                .query_filtered::<&TextColor, With<crate::player::HistoryTime>>()
+                .single(world)
+                .map(|c| c.0)
+                .ok();
+            (rail, thumb, line)
+        };
+        for theme in [Theme::Dark, Theme::Light] {
+            *app.world_mut().resource_mut::<Theme>() = theme;
+            app.update();
+            let palette = theme.palette();
+            assert_eq!(
+                parts(&mut app),
+                (
+                    Some(palette.button_idle),
+                    Some(palette.button_active),
+                    Some(palette.text)
+                ),
+                "open, {theme:?}"
+            );
+            assert_eq!(look(&mut app).0, Some(palette.bar));
+        }
+    }
+
     /// The entity with a component `C`, the only one.
     fn only<C: Component>(app: &mut App) -> Entity {
         app.world_mut()
@@ -3063,9 +3441,7 @@ mod tests {
 
         use crate::run::Stepper;
         use crate::thumbnail::{Activities, History, ThumbnailImage, cell_palette};
-        use crate::thumbnail_panel::{
-            ControlsRoot, MIN_HEIGHT, ThumbnailPanelRoot, ThumbnailPicture,
-        };
+        use crate::thumbnail_panel::{MIN_HEIGHT, ThumbnailPanelRoot, ThumbnailPicture};
         let mut app = local_legend(ViewMode::Interactive);
         app.init_resource::<Assets<Image>>()
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
@@ -3077,18 +3453,23 @@ mod tests {
             app.update();
         }
         assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
-        let (controls, play, root, picture) = (
-            only::<ControlsRoot>(&mut app),
+        let (history_button, play, root, picture) = (
+            bar_button(&mut app, ControlButton::History),
             bar_button(&mut app, ControlButton::Play),
             only::<ThumbnailPanelRoot>(&mut app),
             only::<ThumbnailPicture>(&mut app),
         );
         let floor = |app: &App| app.world().get::<Node>(root).map(|node| node.min_height);
         let outlined = |app: &App| app.world().get::<Outline>(picture).is_some();
-        assert!(!displayed(app.world(), controls) && !displayed(app.world(), play));
+        // The player closed: its History button, and no play.
+        let closed =
+            |app: &App| displayed(app.world(), history_button) && !displayed(app.world(), play);
+        assert!(closed(&app));
         assert!(!outlined(&app), "no outline while live");
         assert_eq!(floor(&app), Some(Val::Px(MIN_HEIGHT)));
 
+        // By time, flipped to while off.
+        key(&mut app, KeyCode::KeyE, Key::Character("e".into()));
         key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         assert!(app.world().resource::<History>().is_on());
         assert!(
@@ -3100,13 +3481,13 @@ mod tests {
             "the picture, not the panel"
         );
         assert!(
-            !displayed(app.world(), controls),
-            "the controls show under the pointer alone"
+            displayed(app.world(), play) && !displayed(app.world(), history_button),
+            "the player open, with the pointer nowhere near it"
         );
         assert_eq!(
             floor(&app),
             Some(Val::Px(MIN_HEIGHT)),
-            "the floor holds: the controls take no room"
+            "the floor holds: the panel as it was"
         );
         let (first, last) = app
             .world()
@@ -3116,7 +3497,7 @@ mod tests {
         assert!(last > first + 3, "a few bins: {first} to {last}");
         assert_eq!(
             app.world().resource::<History>().position(),
-            last,
+            Some(last),
             "at the newest"
         );
 
@@ -3180,9 +3561,9 @@ mod tests {
 
         // `,` steps back a bin, and `.` on again, whatever the recording adds.
         key(&mut app, KeyCode::Comma, Key::Character(",".into()));
-        assert_eq!(app.world().resource::<History>().position(), last - 1);
+        assert_eq!(app.world().resource::<History>().position(), Some(last - 1));
         key(&mut app, KeyCode::Period, Key::Character(".".into()));
-        assert_eq!(app.world().resource::<History>().position(), last);
+        assert_eq!(app.world().resource::<History>().position(), Some(last));
         // The play button plays to the newest and stops there: at four bins
         // a bin, faster than the recording grows.
         app.world_mut()
@@ -3204,16 +3585,16 @@ mod tests {
         assert!(!history.is_playing(), "stopped");
         assert_eq!(
             history.range().map(|(_, last)| last),
-            Some(history.position()),
+            history.position(),
             "at the newest"
         );
         // And holds still there while the recording grows.
-        let stopped = history.position();
+        let stopped = history.position().expect("a position");
         for _ in 0..20 {
             app.update();
         }
         let history = app.world().resource::<History>();
-        assert_eq!(history.position(), stopped);
+        assert_eq!(history.position(), Some(stopped));
         assert!(history.range().is_some_and(|(_, last)| last > stopped));
 
         // `H` again: the outline goes, the floor holds and the live picture
@@ -3221,7 +3602,7 @@ mod tests {
         key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         assert!(!app.world().resource::<History>().is_on());
         assert!(!outlined(&app), "the outline gone");
-        assert!(!displayed(app.world(), controls) && !displayed(app.world(), play));
+        assert!(closed(&app), "the player closed again");
         assert_eq!(floor(&app), Some(Val::Px(MIN_HEIGHT)));
         let live = app
             .world()
@@ -3239,7 +3620,7 @@ mod tests {
         assert!(history.is_on(), "on");
         assert_eq!(
             history.range().map(|(_, last)| last - 1),
-            Some(history.position()),
+            history.position(),
             "a bin back from the newest"
         );
     }
@@ -3257,11 +3638,20 @@ mod tests {
         let e = |app: &mut App| key(app, KeyCode::KeyE, Key::Character("e".into()));
         let h = |app: &mut App| key(app, KeyCode::KeyH, Key::Character("h".into()));
         let mode = |app: &App| app.world().resource::<History>().mode();
-        let position = |app: &App| app.world().resource::<History>().position();
-        // Off, `E` flips the mode alone, and back.
+        let position = |app: &App| {
+            app.world()
+                .resource::<History>()
+                .position()
+                .expect("a position")
+        };
+        // By event at first. Off, `E` flips the mode alone, and back, and
+        // once more to by time for what follows.
+        assert_eq!(mode(&app), HistoryMode::Events);
+        e(&mut app);
+        assert_eq!(mode(&app), HistoryMode::Bins);
+        assert!(!app.world().resource::<History>().is_on());
         e(&mut app);
         assert_eq!(mode(&app), HistoryMode::Events);
-        assert!(!app.world().resource::<History>().is_on());
         e(&mut app);
         assert_eq!(mode(&app), HistoryMode::Bins);
 
@@ -3294,11 +3684,15 @@ mod tests {
         e(&mut app);
         assert_eq!(mode(&app), HistoryMode::Events);
         let entry = position(&app);
-        let logged = app
+        let name = app
             .world()
             .resource::<Activities>()
-            .canvas()
-            .and_then(|shown| shown.log())
+            .canvas_name()
+            .expect("a net on the canvas");
+        let logged = app
+            .world()
+            .resource::<crate::Histories>()
+            .log(name.as_deref())
             .and_then(|log| log.get(entry))
             .cloned()
             .expect("an entry kept");
@@ -3307,7 +3701,7 @@ mod tests {
             app.world()
                 .resource::<History>()
                 .time_text()
-                .starts_with(&format!("event {entry}, ")),
+                .starts_with(&format!("net event {entry}, ")),
             "{}",
             app.world().resource::<History>().time_text()
         );
@@ -3334,10 +3728,7 @@ mod tests {
         h(&mut app);
         let history = app.world().resource::<History>();
         assert_eq!(history.mode(), HistoryMode::Events);
-        assert_eq!(
-            history.range().map(|(_, last)| last),
-            Some(history.position())
-        );
+        assert_eq!(history.range().map(|(_, last)| last), history.position());
     }
 
     #[test]
@@ -3367,8 +3758,8 @@ mod tests {
             }
             assert_eq!(fired(&app), steps);
         }
+        // `H` turns it on by event.
         key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
-        key(&mut app, KeyCode::KeyE, Key::Character("e".into()));
         let (first, last) = {
             let history = app.world().resource::<History>();
             assert_eq!(history.mode(), HistoryMode::Events);
@@ -3421,15 +3812,15 @@ mod tests {
 
         // `,` and `.` step an entry back and on.
         key(&mut app, KeyCode::Comma, Key::Character(",".into()));
-        assert_eq!(app.world().resource::<History>().position(), last - 1);
+        assert_eq!(app.world().resource::<History>().position(), Some(last - 1));
         assert!(
             app.world()
                 .resource::<History>()
                 .time_text()
-                .starts_with(&format!("event {}, ", last - 1))
+                .starts_with(&format!("net event {}, ", last - 1))
         );
         key(&mut app, KeyCode::Period, Key::Character(".".into()));
-        assert_eq!(app.world().resource::<History>().position(), last);
+        assert_eq!(app.world().resource::<History>().position(), Some(last));
 
         // Play from the oldest at a dwell of one frame: an entry a frame,
         // whatever the replay speed, and it stops at the newest.
@@ -3440,7 +3831,7 @@ mod tests {
         }
         app.world_mut().resource_mut::<History>().seek(first);
         app.update();
-        assert_eq!(app.world().resource::<History>().position(), first);
+        assert_eq!(app.world().resource::<History>().position(), Some(first));
         let play = bar_button(&mut app, ControlButton::Play);
         app.world_mut()
             .get_mut::<Interaction>(play)
@@ -3451,42 +3842,43 @@ mod tests {
             .get_mut::<Interaction>(play)
             .expect("an interaction")
             .set_if_neq(Interaction::None);
-        let mut at = app.world().resource::<History>().position();
+        let position = |app: &App| {
+            app.world()
+                .resource::<History>()
+                .position()
+                .expect("a position")
+        };
+        let mut at = position(&app);
         assert!(at <= first + 1, "{at}");
         for _ in 0..20 {
             if !app.world().resource::<History>().is_playing() {
                 break;
             }
             app.update();
-            let now = app.world().resource::<History>().position();
+            let now = position(&app);
             assert_eq!(now, at + 1, "an entry a frame");
             at = now;
         }
         let history = app.world().resource::<History>();
         assert!(!history.is_playing(), "stopped");
-        assert_eq!(history.position(), last, "at the newest");
+        assert_eq!(history.position(), Some(last), "at the newest");
     }
 
     #[test]
-    fn the_controls_rows_are_the_slider_the_seven_buttons_and_the_line_in_their_box_with_the_history_off_or_on()
+    fn the_open_players_rows_are_the_slider_the_seven_buttons_and_the_line_and_the_closed_ones_the_history_button_and_the_cog()
      {
-        use crate::thumbnail::History;
-        use crate::thumbnail_panel::{
-            BUTTON_GAP, BUTTON_HEIGHT, BUTTON_WIDTH, BUTTONS, CONTROLS_ROW_GAP, ControlsBox,
-            HistoryTime, HistoryTrack, LINE_HEIGHT, PADDING, SLIDER_HEIGHT, ThumbnailPanelRoot,
-            ThumbnailPicture,
+        use crate::player::{
+            BUTTON_GAP, BUTTON_HEIGHT, BUTTON_WIDTH, BUTTONS, HISTORY_WIDTH, HistoryTime,
+            HistoryTrack, PlayerBox, ROW_GAP, SLIDER_HEIGHT,
         };
+        use crate::thumbnail::History;
+        use crate::thumbnail_panel::{LINE_HEIGHT, PADDING, ThumbnailPanelRoot};
         let mut app = local_legend(ViewMode::Interactive);
         with_ui_layout(&mut app);
         app.update();
-        let control_bar = named(&mut app, "petritype control bar");
-        let control_bar = laid_out(app.world(), control_bar).expect("the bar is laid out");
-        let legend = only::<LegendRoot>(&mut app);
-        let legend = shown_whole(&mut app, legend).expect("the legend is there");
-        let (panel, picture, boxed, track, line) = (
+        let (panel, player, track, line) = (
             only::<ThumbnailPanelRoot>(&mut app),
-            only::<ThumbnailPicture>(&mut app),
-            only::<ControlsBox>(&mut app),
+            only::<PlayerBox>(&mut app),
             only::<HistoryTrack>(&mut app),
             only::<HistoryTime>(&mut app),
         );
@@ -3494,29 +3886,48 @@ mod tests {
             .iter()
             .map(|(button, _)| bar_button(&mut app, *button))
             .collect();
-        let closed = shown_whole(&mut app, panel).expect("the panel");
+        let history_button = bar_button(&mut app, ControlButton::History);
+        let panel_at = shown_whole(&mut app, panel).expect("the panel");
         let near = |a: f32, b: f32| (a - b).abs() < 0.5;
         let one = |app: &mut App, entity, what: &str| {
             shown_whole(app, entity).unwrap_or_else(|why| panic!("{what}: {why}"))
         };
-        set_interaction(&mut app, panel, Interaction::Hovered);
-        for on in [false, true] {
-            if on {
+        for on in [false, true, false, true] {
+            if app.world().resource::<History>().is_on() != on {
                 app.world_mut().resource_mut::<History>().toggle();
             }
             app.update();
             app.update();
             let state = if on { "on" } else { "off" };
-            let panel_at = one(&mut app, panel, "the panel");
-            let picture_at = one(&mut app, picture, "the thumbnail");
-            let box_at = one(&mut app, boxed, "the controls");
+            let box_at = one(&mut app, player, "the player");
+            assert_eq!(
+                one(&mut app, panel, "the panel"),
+                panel_at,
+                "{state}: the panel as it was"
+            );
+            if !on {
+                // `History` and the cog in a row inside the padding.
+                let history_at = one(&mut app, history_button, "History");
+                let cog_at = one(&mut app, buttons[6], "the cog");
+                assert!(
+                    near(history_at.min.x, box_at.min.x + PADDING)
+                        && near(history_at.min.y, box_at.min.y + PADDING)
+                        && near(history_at.width(), HISTORY_WIDTH)
+                        && near(history_at.height(), BUTTON_HEIGHT),
+                    "History {history_at:?} in {box_at:?}"
+                );
+                assert!(
+                    near(cog_at.min.x, history_at.max.x + BUTTON_GAP)
+                        && near(cog_at.min.y, history_at.min.y)
+                        && near(cog_at.width(), BUTTON_WIDTH)
+                        && near(box_at.max.x, cog_at.max.x + PADDING)
+                        && near(box_at.max.y, cog_at.max.y + PADDING),
+                    "the cog {cog_at:?} after History, in {box_at:?}"
+                );
+                continue;
+            }
             let track_at = one(&mut app, track, "the slider");
             let line_at = one(&mut app, line, "the line");
-            assert_eq!(panel_at, closed, "{state}: the panel as it was");
-            assert!(
-                box_at.intersect(control_bar).is_empty() && box_at.intersect(legend).is_empty(),
-                "{state}: the controls {box_at:?} clear of the bar and the legend"
-            );
             // The slider across the top, the box's width inside the padding.
             assert!(
                 near(track_at.min.y, box_at.min.y + PADDING)
@@ -3531,23 +3942,19 @@ mod tests {
                 let at = one(&mut app, button, "a button");
                 assert!(
                     near(at.min.x, left)
-                        && near(at.min.y, track_at.max.y + CONTROLS_ROW_GAP)
+                        && near(at.min.y, track_at.max.y + ROW_GAP)
                         && near(at.width(), BUTTON_WIDTH)
                         && near(at.height(), BUTTON_HEIGHT),
                     "{state}: {:?} {at:?} at {left}",
                     BUTTONS[k].0
                 );
-                assert!(
-                    at.intersect(picture_at).is_empty(),
-                    "clear of the thumbnail"
-                );
                 left = at.max.x + BUTTON_GAP;
             }
-            let row_bottom = track_at.max.y + CONTROLS_ROW_GAP + BUTTON_HEIGHT;
+            let row_bottom = track_at.max.y + ROW_GAP + BUTTON_HEIGHT;
             // The line under them, as wide as the slider, and the padding
             // under it.
             assert!(
-                near(line_at.min.y, row_bottom + CONTROLS_ROW_GAP)
+                near(line_at.min.y, row_bottom + ROW_GAP)
                     && near(line_at.height(), LINE_HEIGHT)
                     && near(line_at.width(), track_at.width())
                     && near(line_at.min.x, track_at.min.x)
@@ -3560,19 +3967,8 @@ mod tests {
                     at,
                     "{state}: {what} {at:?} in the box {box_at:?}"
                 );
-                assert!(
-                    at.intersect(picture_at).is_empty(),
-                    "clear of the thumbnail"
-                );
             }
         }
-        // Off again, the pointer away: the panel as it was, the controls gone.
-        app.world_mut().resource_mut::<History>().toggle();
-        set_interaction(&mut app, panel, Interaction::None);
-        app.update();
-        app.update();
-        assert!(shown_whole(&mut app, boxed).is_err(), "the controls hidden");
-        assert_eq!(shown_whole(&mut app, panel), Ok(closed), "the panel back");
     }
 
     #[test]
@@ -3580,12 +3976,14 @@ mod tests {
         use bevy::time::TimeUpdateStrategy;
 
         use crate::activity_window::ActivityWindow;
+        use crate::player::HistoryTime;
         use crate::run::Stepper;
         use crate::thumbnail::{History, HistoryMode};
-        use crate::thumbnail_panel::{HistoryTime, ThumbnailPicture};
+        use crate::thumbnail_panel::ThumbnailPicture;
         use ControlButton::{
-            ActivityWindow as Cog, HistoryBack as Back, HistoryForward as Forward,
-            HistoryMode as Mode, HistoryNewest as Newest, HistoryOldest as Oldest, Play,
+            ActivityWindow as Cog, History as HistoryButton, HistoryBack as Back,
+            HistoryForward as Forward, HistoryMode as Mode, HistoryNewest as Newest,
+            HistoryOldest as Oldest, Play,
         };
         let mut app = local_legend(ViewMode::Interactive);
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
@@ -3614,7 +4012,7 @@ mod tests {
                 .expect("one line")
         };
         let outlined = |app: &App| app.world().get::<Outline>(picture).is_some();
-        let history = |app: &App| -> (bool, bool, u64, HistoryMode) {
+        let history = |app: &App| -> (bool, bool, Option<u64>, HistoryMode) {
             let history = app.world().resource::<History>();
             (
                 history.is_on(),
@@ -3638,10 +4036,15 @@ mod tests {
         assert!(!history(&app).0);
         assert_eq!(line(&mut app), "live");
         assert!(!outlined(&app));
+        // By time, flipped to while off, for what follows.
+        app.world_mut().resource_mut::<History>().toggle_mode();
+        assert_eq!(history(&app).3, HistoryMode::Bins);
 
-        // From off, play, the steps and the jump to the oldest turn the
-        // history on at the newest, then act; play at the newest stops there.
-        for button in [Play, Back, Forward, Oldest] {
+        // From off, the History button, play, the steps and the jump to the
+        // oldest turn the history on at the newest, then act; play at the
+        // newest stops there. The closed player shows the History button
+        // alone of these; a press of the others still does what it did.
+        for button in [HistoryButton, Play, Back, Forward, Oldest] {
             off(&mut app);
             press(&mut app, button);
             let (first, last) = range(&app);
@@ -3653,7 +4056,7 @@ mod tests {
             };
             assert_eq!(
                 history(&app),
-                (true, false, wanted, HistoryMode::Bins),
+                (true, false, Some(wanted), HistoryMode::Bins),
                 "{button:?} from off"
             );
             assert!(outlined(&app), "{button:?}: outlined");
@@ -3672,20 +4075,20 @@ mod tests {
         // From on, each moves the position.
         press(&mut app, Play);
         let (first, last) = range(&app);
-        assert_eq!(history(&app), (true, false, last, HistoryMode::Bins));
+        assert_eq!(history(&app), (true, false, Some(last), HistoryMode::Bins));
         press(&mut app, Oldest);
-        assert_eq!(history(&app).2, first, "the oldest kept");
+        assert_eq!(history(&app).2, Some(first), "the oldest kept");
         press(&mut app, Forward);
-        assert_eq!(history(&app).2, first + 1, "one on");
+        assert_eq!(history(&app).2, Some(first + 1), "one on");
         press(&mut app, Back);
-        assert_eq!(history(&app).2, first, "one back");
+        assert_eq!(history(&app).2, Some(first), "one back");
         press(&mut app, Back);
-        assert_eq!(history(&app).2, first, "no further than the oldest");
+        assert_eq!(history(&app).2, Some(first), "no further than the oldest");
         // Play plays from where it stands, still in still time, and pauses.
         press(&mut app, Play);
-        assert_eq!(history(&app), (true, true, first, HistoryMode::Bins));
+        assert_eq!(history(&app), (true, true, Some(first), HistoryMode::Bins));
         press(&mut app, Play);
-        assert_eq!(history(&app), (true, false, first, HistoryMode::Bins));
+        assert_eq!(history(&app), (true, false, Some(first), HistoryMode::Bins));
         press(&mut app, Play);
         assert!(history(&app).1, "playing");
         // The jump to the newest: the history off, playing stopped, the line
@@ -3709,7 +4112,11 @@ mod tests {
             (true, HistoryMode::Events),
             "flipped on"
         );
-        assert!(line(&mut app).starts_with("event "), "{}", line(&mut app));
+        assert!(
+            line(&mut app).starts_with("net event "),
+            "{}",
+            line(&mut app)
+        );
         press(&mut app, Mode);
         assert_eq!(history(&app).3, HistoryMode::Bins);
 
@@ -3723,6 +4130,668 @@ mod tests {
         press(&mut app, Cog);
         assert!(!window_open(&app), "and closes it");
         assert!(!history(&app).0);
+    }
+
+    #[test]
+    fn with_nothing_recorded_the_player_names_no_position_its_moves_do_nothing_and_the_first_entry_puts_it_at_the_newest()
+     {
+        use bevy::time::TimeUpdateStrategy;
+        use bevy::ui::RelativeCursorPosition;
+
+        use crate::controls::DIM;
+        use crate::player::{HistoryThumb, HistoryTime, HistoryTrack};
+        use crate::run::Stepper;
+        use crate::thumbnail::{History, HistoryMode};
+        use ControlButton::{
+            HistoryBack as Back, HistoryForward as Forward, HistoryMode as Mode,
+            HistoryNewest as Newest, HistoryOldest as Oldest, Play,
+        };
+        let mut app = local_legend(ViewMode::Interactive);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        // By event, as it turns on, and no step taken: the log holds no
+        // entry, whatever the frames add to the record.
+        key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
+        app.update();
+        let (track, thumb) = (
+            only::<HistoryTrack>(&mut app),
+            only::<HistoryThumb>(&mut app),
+        );
+        let line = |app: &mut App| {
+            app.world_mut()
+                .query_filtered::<&Text, With<HistoryTime>>()
+                .single(app.world())
+                .map(|text| text.0.clone())
+                .expect("one line")
+        };
+        let state = |app: &App| {
+            let history = app.world().resource::<History>();
+            (
+                history.is_on(),
+                history.is_playing(),
+                history.position(),
+                history.range(),
+            )
+        };
+        let colour = |app: &mut App, button: ControlButton| {
+            let entity = bar_button(app, button);
+            app.world()
+                .get::<BackgroundColor>(entity)
+                .map(|colour| colour.0)
+                .expect("a colour")
+        };
+        let dim = app
+            .world()
+            .resource::<Theme>()
+            .palette()
+            .button_idle
+            .with_alpha(DIM);
+        let press = |app: &mut App, button: ControlButton| {
+            let entity = bar_button(app, button);
+            set_interaction(app, entity, Interaction::Pressed);
+            app.update();
+            set_interaction(app, entity, Interaction::None);
+            app.update();
+        };
+        let nothing = (true, false, None, None);
+        assert_eq!(
+            app.world().resource::<History>().mode(),
+            HistoryMode::Events
+        );
+        assert_eq!(state(&app), nothing);
+        assert_eq!(line(&mut app), "no event recorded yet");
+        assert!(!displayed(app.world(), thumb), "no thumb on the slider");
+        for button in [Oldest, Back, Play, Forward] {
+            assert_eq!(colour(&mut app, button), dim, "{button:?} dim");
+        }
+        for button in [Newest, Mode] {
+            assert_ne!(colour(&mut app, button), dim, "{button:?} lit as ever");
+        }
+
+        // The buttons, the keys and a press along the slider do nothing.
+        for button in [Oldest, Back, Play, Forward] {
+            press(&mut app, button);
+            assert_eq!(state(&app), nothing, "{button:?}");
+        }
+        key(&mut app, KeyCode::Comma, Key::Character(",".into()));
+        key(&mut app, KeyCode::Period, Key::Character(".".into()));
+        assert_eq!(state(&app), nothing, "the keys");
+        for at in [0.0, 0.25, 1.0] {
+            app.world_mut()
+                .get_mut::<RelativeCursorPosition>(track)
+                .expect("the slider's cursor")
+                .normalized = Some(Vec2::new(at - 0.5, 0.0));
+            set_interaction(&mut app, track, Interaction::Pressed);
+            app.update();
+            assert_eq!(state(&app), nothing, "the slider at {at}");
+        }
+        set_interaction(&mut app, track, Interaction::None);
+        for _ in 0..20 {
+            app.update();
+        }
+        assert_eq!(state(&app), nothing, "frames later");
+        assert_eq!(line(&mut app), "no event recorded yet");
+
+        // The first entry: the history at the newest, the thumb on the
+        // slider, the line naming it and the buttons lit.
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..30 {
+            app.update();
+            if state(&app).3.is_some() {
+                break;
+            }
+        }
+        let (on, playing, position, range) = state(&app);
+        let (_, last) = range.expect("an entry kept");
+        assert_eq!((on, playing, position), (true, false, Some(last)));
+        assert!(
+            line(&mut app).starts_with(&format!("net event {last}, ")),
+            "{}",
+            line(&mut app)
+        );
+        app.update();
+        assert!(displayed(app.world(), thumb), "the thumb is back");
+        for button in [Oldest, Back, Play, Forward] {
+            assert_ne!(colour(&mut app, button), dim, "{button:?} lit again");
+        }
+    }
+
+    // ----- the key sheet ---------------------------------------------------
+
+    /// Types `?`, as a window does on a keyboard where `code` gives it.
+    fn question(app: &mut App, code: KeyCode) {
+        key(
+            app,
+            code,
+            Key::Character(crate::key_sheet::SHEET_KEY.into()),
+        );
+    }
+
+    fn sheet_open(app: &App) -> bool {
+        app.world().resource::<crate::KeySheet>().open
+    }
+
+    /// The text of `entity`.
+    fn text(world: &World, entity: Entity) -> String {
+        world.get::<Text>(entity).expect("a text").0.clone()
+    }
+
+    /// The sheet as drawn: each heading's title, and under it each row's
+    /// key and words, in the sheet's order of columns.
+    fn sheet_as_drawn(app: &mut App) -> Vec<(String, Vec<(String, String)>)> {
+        use crate::key_sheet::{SheetLine, SheetSection};
+        let world = app.world_mut();
+        let sections: Vec<Entity> = world
+            .query_filtered::<Entity, With<SheetSection>>()
+            .iter(world)
+            .collect();
+        let mut drawn = Vec::new();
+        for section in sections {
+            let children: Vec<Entity> = world
+                .get::<Children>(section)
+                .expect("a heading and rows")
+                .iter()
+                .collect();
+            let title = text(world, children[0]);
+            let rows = children[1..]
+                .iter()
+                .map(|&line| {
+                    assert!(world.get::<SheetLine>(line).is_some(), "a row");
+                    let cells: Vec<Entity> = world
+                        .get::<Children>(line)
+                        .expect("a key and words")
+                        .iter()
+                        .collect();
+                    (text(world, cells[0]), text(world, cells[1]))
+                })
+                .collect();
+            drawn.push((title, rows));
+        }
+        drawn
+    }
+
+    #[test]
+    fn the_question_mark_stands_whole_at_the_bars_right_end_after_the_status_line_however_crowded_the_bar_is()
+     {
+        use crate::controls::{SheetEnd, StatusText};
+        for (width, height) in [(1280, 720), (800, 600)] {
+            let mut app = local_legend(ViewMode::Interactive);
+            with_ui_layout_at(&mut app, UVec2::new(width, height));
+            primary_window_at(&mut app, width, height);
+            app.update();
+            let width = width as f32;
+            let bar = named(&mut app, "petritype control bar");
+            let button = bar_button(&mut app, ControlButton::KeySheet);
+            let status = only::<StatusText>(&mut app);
+            let end = only::<SheetEnd>(&mut app);
+            let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+            assert_eq!(
+                app.world()
+                    .get::<Children>(bar)
+                    .and_then(|children| children.last().copied()),
+                Some(end),
+                "the bar's last child, drawn over the rest"
+            );
+            let bar_at = laid_out(app.world(), bar).expect("the bar is laid out");
+            let at = shown_whole(&mut app, button).unwrap_or_else(|why| panic!("?: {why}"));
+            assert!(
+                near(at.max.x, width - 10.0) && bar_at.contains(at.min) && bar_at.contains(at.max),
+                "{width}: at the bar's right end, inside its padding: {at:?} in {bar_at:?}"
+            );
+            let status_at = laid_out(app.world(), status).expect("the status line");
+            assert!(
+                at.min.x >= status_at.max.x,
+                "{width}: after the status line {status_at:?}: {at:?}"
+            );
+            // A status line far wider than the bar, as a long breadcrumb and
+            // filter make: it runs under the end and is cut at the bar's
+            // edge; `?` stays where it was, whole.
+            app.world_mut()
+                .get_mut::<Node>(status)
+                .expect("the status line")
+                .min_width = Val::Px(3000.0);
+            app.update();
+            let status_at = laid_out(app.world(), status).expect("the status line");
+            assert!(status_at.max.x > width, "crowded: {status_at:?}");
+            assert_eq!(
+                shown_whole(&mut app, button),
+                Ok(at),
+                "{width}: crowded, `?` where it was"
+            );
+            let end_at = shown_whole(&mut app, end).expect("the end");
+            assert!(
+                near(end_at.max.x, width) && near(end_at.height(), BAR_HEIGHT),
+                "the end covers the bar's right end: {end_at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_question_mark_button_the_key_typed_and_escape_open_and_close_the_sheet_lit_while_open() {
+        for view_mode in [ViewMode::Interactive, ViewMode::ReadOnly] {
+            let mut app = local_legend(view_mode);
+            let palette = app.world().resource::<Theme>().palette();
+            let button = bar_button(&mut app, ControlButton::KeySheet);
+            let colour = |app: &App| app.world().get::<BackgroundColor>(button).map(|c| c.0);
+            let click = |app: &mut App| {
+                set_interaction(app, button, Interaction::Pressed);
+                app.update();
+                set_interaction(app, button, Interaction::None);
+                app.update();
+            };
+            assert!(!sheet_open(&app), "closed at first");
+            assert_eq!(colour(&app), Some(palette.button_idle));
+            click(&mut app);
+            assert!(sheet_open(&app), "{view_mode:?}: the button opens it");
+            assert_eq!(colour(&app), Some(palette.button_active), "lit");
+            click(&mut app);
+            assert!(!sheet_open(&app), "a second press closes it");
+            assert_eq!(colour(&app), Some(palette.button_idle));
+            // `?` as typed, on the US layout's `/` key and on another key
+            // where another layout has it; the `/` key typing `/` is not it.
+            question(&mut app, KeyCode::Slash);
+            assert!(sheet_open(&app), "`?` opens it");
+            question(&mut app, KeyCode::Slash);
+            assert!(!sheet_open(&app), "and closes it");
+            question(&mut app, KeyCode::Quote);
+            assert!(sheet_open(&app), "whatever key gives it");
+            question(&mut app, KeyCode::Quote);
+            key(&mut app, KeyCode::Slash, Key::Character("/".into()));
+            assert!(!sheet_open(&app), "`/` is not `?`");
+            // `Escape` closes it and leaves the selection; again, it clears
+            // the selection, as ever.
+            let place = Selection::Place(LAMP);
+            *app.world_mut().resource_mut::<Selection>() = place.clone();
+            click(&mut app);
+            assert!(sheet_open(&app));
+            key(&mut app, KeyCode::Escape, Key::Escape);
+            assert!(!sheet_open(&app), "Escape closes it");
+            assert_eq!(*app.world().resource::<Selection>(), place, "one at a time");
+            key(&mut app, KeyCode::Escape, Key::Escape);
+            assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+        }
+    }
+
+    #[test]
+    fn no_key_of_the_sheet_acts_while_a_text_box_has_the_keyboard() {
+        use crate::speed::SpeedDraft;
+        let mut app = local_legend(ViewMode::Interactive);
+        // `+ Car`, the fifth row, a text box: its digit starts typing.
+        digit(&mut app, 4);
+        assert_eq!(editing(&app), Some(4));
+        question(&mut app, KeyCode::Slash);
+        assert!(!sheet_open(&app), "`?` typed into the legend's box");
+        assert_eq!(
+            app.world().resource::<LegendDraft>().typed,
+            "?",
+            "the box's"
+        );
+        key(&mut app, KeyCode::Escape, Key::Escape);
+        assert_eq!(editing(&app), None, "Escape ends the typing");
+        question(&mut app, KeyCode::Slash);
+        assert!(sheet_open(&app), "the keys are the bar's again");
+        // The speed control's box: `?` and `Escape` are the box's, and the
+        // sheet stays open.
+        let speed = bar_button(&mut app, ControlButton::Speed);
+        set_interaction(&mut app, speed, Interaction::Pressed);
+        app.update();
+        set_interaction(&mut app, speed, Interaction::None);
+        let millis = bar_button(&mut app, ControlButton::Millis);
+        set_interaction(&mut app, millis, Interaction::Pressed);
+        app.update();
+        set_interaction(&mut app, millis, Interaction::None);
+        assert!(app.world().resource::<SpeedDraft>().editing());
+        question(&mut app, KeyCode::Slash);
+        assert!(
+            sheet_open(&app),
+            "`?` typed into the speed box closes nothing"
+        );
+        key(&mut app, KeyCode::Escape, Key::Escape);
+        assert!(!app.world().resource::<SpeedDraft>().editing());
+        assert!(
+            sheet_open(&app),
+            "the Escape that ends the typing is the box's"
+        );
+        key(&mut app, KeyCode::Escape, Key::Escape);
+        assert!(!sheet_open(&app));
+    }
+
+    #[test]
+    fn the_sheet_names_every_bound_key_with_its_words_and_every_key_it_names_is_bound() {
+        use crate::controls::KEYS;
+        use crate::key_sheet::{POINTER, SheetHeading};
+        let mut app = local_legend(ViewMode::Interactive);
+        let drawn = sheet_as_drawn(&mut app);
+        let titles: Vec<&str> = drawn.iter().map(|(title, _)| title.as_str()).collect();
+        // Every heading, the first column's then the second's.
+        let mut order = SheetHeading::ALL.to_vec();
+        order.sort_by_key(|heading| heading.column());
+        assert_eq!(
+            titles,
+            order
+                .iter()
+                .map(|heading| heading.title())
+                .collect::<Vec<_>>()
+        );
+        let under = |heading: SheetHeading| -> &Vec<(String, String)> {
+            &drawn
+                .iter()
+                .find(|(title, _)| title == heading.title())
+                .expect("the heading is drawn")
+                .1
+        };
+        // Bound, and on the sheet: every key of the bar's table under its
+        // heading with its words, `Escape`, `?` and the digits.
+        for binding in KEYS {
+            assert!(
+                under(binding.heading).contains(&(binding.name.into(), binding.words.into())),
+                "{:?}: `{}` on the sheet",
+                binding.button,
+                binding.name
+            );
+        }
+        for keys in ["Escape", "?", "1 to 9"] {
+            assert!(
+                drawn
+                    .iter()
+                    .any(|(_, rows)| rows.iter().any(|(k, _)| k == keys)),
+                "{keys} on the sheet"
+            );
+        }
+        let pointer: Vec<(String, String)> = POINTER
+            .iter()
+            .map(|row| (row.keys.into(), row.words.into()))
+            .collect();
+        assert_eq!(*under(SheetHeading::Pointer), pointer, "the pointer's rows");
+        // On the sheet, and bound: each key it names is in the table, or is
+        // one the bar's keyboard or the legend reads, and does what the
+        // sheet says.
+        for (title, rows) in &drawn {
+            if title == SheetHeading::Pointer.title() {
+                continue;
+            }
+            for (keys, _) in rows {
+                if KEYS.iter().any(|binding| binding.name == keys) {
+                    continue;
+                }
+                match keys.as_str() {
+                    "Escape" => {
+                        *app.world_mut().resource_mut::<Selection>() = Selection::Place(LAMP);
+                        question(&mut app, KeyCode::Slash);
+                        key(&mut app, KeyCode::Escape, Key::Escape);
+                        assert!(!sheet_open(&app), "Escape closes the sheet");
+                        key(&mut app, KeyCode::Escape, Key::Escape);
+                        assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+                    }
+                    "?" => {
+                        question(&mut app, KeyCode::Slash);
+                        assert!(sheet_open(&app), "? shows the sheet");
+                        question(&mut app, KeyCode::Slash);
+                        assert!(!sheet_open(&app), "and hides it");
+                    }
+                    "1 to 9" => {
+                        // `1` presses `Serve`, which has nothing to serve.
+                        digit(&mut app, 0);
+                        assert_eq!(note(&app).as_deref(), Some("Serve: Serve is not fireable"));
+                        assert_eq!(super::DIGITS.len(), 9);
+                    }
+                    other => panic!("`{other}` is on the sheet and bound nowhere"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sheet_opens_whole_under_the_bar_at_the_right_over_every_panel_two_columns_at_800_by_600_and_scrolls_beside_the_side_panel()
+     {
+        use crate::activity_window::ActivityWindow;
+        use crate::key_sheet::{COLUMN_WIDTH, SheetBody, SheetLine, SheetRoot, SheetSection};
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        for (width, height) in [(1280, 720), (800, 600)] {
+            let mut app = local_legend(ViewMode::Interactive);
+            with_ui_layout_at(&mut app, UVec2::new(width, height));
+            primary_window_at(&mut app, width, height);
+            // Every panel there is open beneath it.
+            app.world_mut().resource_mut::<ActivityWindow>().open = true;
+            app.world_mut().resource_mut::<Inspector>().open = true;
+            app.world_mut().resource_mut::<crate::SpeedPanel>().open = true;
+            app.world_mut()
+                .resource_mut::<crate::thumbnail::History>()
+                .toggle();
+            question(&mut app, KeyCode::Slash);
+            app.update();
+            let (width, height) = (width as f32, height as f32);
+            let sheet = only::<SheetRoot>(&mut app);
+            let at = shown_whole(&mut app, sheet).unwrap_or_else(|why| panic!("{width}: {why}"));
+            assert!(
+                near(at.min.y, BAR_HEIGHT) && near(at.max.x, width) && at.min.x >= 0.0,
+                "{width}: under the bar at the right: {at:?}"
+            );
+            assert!(
+                at.max.y <= height - 8.0 + 0.5,
+                "{width}: on the window: {at:?}"
+            );
+            // Above every other node it meets.
+            let z = global_z(app.world(), sheet);
+            let world = app.world_mut();
+            let all: Vec<Entity> = world
+                .query_filtered::<Entity, With<Node>>()
+                .iter(world)
+                .collect();
+            for other in all {
+                let inside = std::iter::successors(Some(other), |e| {
+                    world.get::<ChildOf>(*e).map(ChildOf::parent)
+                })
+                .any(|e| e == sheet);
+                if !inside
+                    && displayed(world, other)
+                    && laid_out(world, other).is_some_and(|r| !r.intersect(at).is_empty())
+                {
+                    assert!(
+                        global_z(world, other) < z,
+                        "{width}: {:?} under the sheet",
+                        world.get::<Name>(other)
+                    );
+                }
+            }
+            // Two columns side by side, each heading and every line whole.
+            let world = app.world_mut();
+            let sections: Vec<Entity> = world
+                .query_filtered::<Entity, With<SheetSection>>()
+                .iter(world)
+                .collect();
+            let tops: Vec<f32> = sections
+                .iter()
+                .map(|&section| laid_out(world, section).expect("laid out").min.x)
+                .collect();
+            let mut columns = tops.clone();
+            columns.sort_by(f32::total_cmp);
+            columns.dedup_by(|a, b| near(*a, *b));
+            assert_eq!(columns.len(), 2, "{width}: two columns: {tops:?}");
+            assert!(near(
+                columns[1] - columns[0],
+                COLUMN_WIDTH + crate::key_sheet::COLUMN_GAP
+            ));
+            let lines: Vec<Entity> = world
+                .query_filtered::<Entity, With<SheetLine>>()
+                .iter(world)
+                .collect();
+            for &entity in sections.iter().chain(&lines) {
+                let parts: Vec<Entity> = std::iter::once(entity)
+                    .chain(
+                        app.world()
+                            .get::<Children>(entity)
+                            .into_iter()
+                            .flatten()
+                            .copied(),
+                    )
+                    .collect();
+                for part in parts {
+                    let whole = shown_whole(&mut app, part)
+                        .unwrap_or_else(|why| panic!("{width}: a line of the sheet: {why}"));
+                    assert_eq!(at.intersect(whole), whole, "{width}: in the sheet");
+                }
+            }
+            let body = only::<SheetBody>(&mut app);
+            let computed = app
+                .world()
+                .get::<bevy::ui::ComputedNode>(body)
+                .expect("the rows are laid out");
+            assert!(
+                computed.content_size().y <= computed.size().y + 0.5,
+                "{width}: no scroll needed"
+            );
+        }
+
+        // 800 wide with the side panel unfolded: the sheet stands left of
+        // it, its columns one under the other, and the wheel over it
+        // scrolls them.
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout_at(&mut app, UVec2::new(800, 600));
+        primary_window_at(&mut app, 800, 600);
+        app.world_mut()
+            .resource_mut::<crate::inner_views::SidePanel>()
+            .open = true;
+        question(&mut app, KeyCode::Slash);
+        app.update();
+        let sheet = only::<SheetRoot>(&mut app);
+        let at = shown_whole(&mut app, sheet).unwrap_or_else(|why| panic!("{why}"));
+        let left_of = 800.0 - crate::SIDE_PANEL_WIDTH;
+        assert!(
+            near(at.max.x, left_of) && at.min.x >= 0.0,
+            "left of the side panel: {at:?}"
+        );
+        let world = app.world_mut();
+        let sections: Vec<Rect> = world
+            .query_filtered::<Entity, With<SheetSection>>()
+            .iter(world)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|section| laid_out(world, section).expect("laid out"))
+            .collect();
+        assert!(
+            sections
+                .iter()
+                .all(|section| near(section.min.x, sections[0].min.x)),
+            "one column under the other: {sections:?}"
+        );
+        let body = only::<SheetBody>(&mut app);
+        let computed = app
+            .world()
+            .get::<bevy::ui::ComputedNode>(body)
+            .expect("the rows are laid out");
+        assert!(
+            computed.content_size().y > computed.size().y,
+            "more than the room: {} in {}",
+            computed.content_size().y,
+            computed.size().y
+        );
+        let scroll = |app: &App| app.world().get::<ScrollPosition>(body).map(|s| s.y);
+        assert_eq!(scroll(&app), Some(0.0));
+        set_interaction(&mut app, sheet, Interaction::Hovered);
+        wheel(&mut app, -2.0);
+        app.update();
+        assert!(
+            scroll(&app).is_some_and(|y| y > 0.0),
+            "scrolled: {:?}",
+            scroll(&app)
+        );
+        // Away from it, the wheel leaves it.
+        set_interaction(&mut app, sheet, Interaction::None);
+        let down = scroll(&app);
+        wheel(&mut app, 2.0);
+        app.update();
+        assert_eq!(scroll(&app), down);
+    }
+
+    #[test]
+    fn the_sheet_takes_the_theme_and_a_press_on_it_never_reaches_the_canvas() {
+        use crate::key_sheet::{SheetLine, SheetRoot};
+        use crate::selection::CanvasClick;
+        use bevy::ecs::message::Messages;
+        use bevy::ui::FocusPolicy;
+        let mut app = local_legend(ViewMode::Interactive);
+        app.add_plugins(crate::theme::ThemePlugin);
+        question(&mut app, KeyCode::Slash);
+        let sheet = only::<SheetRoot>(&mut app);
+        let button = bar_button(&mut app, ControlButton::KeySheet);
+        let line = app
+            .world_mut()
+            .query_filtered::<Entity, With<SheetLine>>()
+            .iter(app.world())
+            .next()
+            .expect("a row");
+        let cells: Vec<Entity> = app
+            .world()
+            .get::<Children>(line)
+            .expect("a key and words")
+            .iter()
+            .collect();
+        for theme in [Theme::Light, Theme::Dark, Theme::Light] {
+            *app.world_mut().resource_mut::<Theme>() = theme;
+            app.update();
+            let palette = theme.palette();
+            let world = app.world();
+            assert_eq!(
+                (
+                    world.get::<BackgroundColor>(sheet).map(|c| c.0),
+                    world.get::<TextColor>(cells[0]).map(|c| c.0),
+                    world.get::<TextColor>(cells[1]).map(|c| c.0),
+                    world.get::<BackgroundColor>(button).map(|c| c.0),
+                ),
+                (
+                    Some(palette.bar),
+                    Some(palette.text),
+                    Some(palette.label),
+                    Some(palette.button_active)
+                ),
+                "{theme:?}: the sheet in the bar's colours, its button lit"
+            );
+        }
+
+        // It takes the pointer, as Bevy UI's focus stops at it, and a press
+        // on it is no click on the canvas.
+        assert_eq!(
+            app.world().get::<FocusPolicy>(sheet),
+            Some(&FocusPolicy::Block)
+        );
+        with_ui_layout(&mut app);
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(1100.0, 200.0)));
+        app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+        app.add_plugins(crate::camera::CameraPlugin);
+        app.update();
+        let clicks = |app: &mut App, over: bool| {
+            if over {
+                set_interaction(app, sheet, Interaction::Hovered);
+            }
+            app.update();
+            let mut cursor = app
+                .world()
+                .resource::<Messages<CanvasClick>>()
+                .get_cursor_current();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+            if over {
+                set_interaction(app, sheet, Interaction::Pressed);
+            }
+            app.update();
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear();
+            mouse.release(MouseButton::Left);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+            set_interaction(app, sheet, Interaction::None);
+            let messages = app.world().resource::<Messages<CanvasClick>>();
+            cursor.read(messages).count()
+        };
+        assert_eq!(clicks(&mut app, false), 1, "a click on the canvas");
+        assert_eq!(clicks(&mut app, true), 0, "a press on the sheet");
+        assert!(sheet_open(&app), "and it stays open");
     }
 
     // ----- the thumbnail row ------------------------------------------------
@@ -3869,26 +4938,24 @@ mod tests {
     }
 
     #[test]
-    fn the_row_holds_the_canvas_then_each_pane_at_one_cell_size_aligned_at_the_top_and_labelled_and_the_controls_stand_centred_on_it()
+    fn the_row_holds_the_canvas_then_each_pane_at_one_cell_size_aligned_at_the_top_and_labelled_and_a_hover_over_a_pane_shows_only_its_tooltip()
      {
+        use crate::controls::Tooltip;
         use crate::thumbnail_panel::{
-            CONTROLS_GAP, CONTROLS_WIDTH, CellSize, ControlsBox, LABEL_GAP, LINE_HEIGHT,
-            MIN_HEIGHT, MIN_WIDTH, PADDING, THUMBNAIL_GAP, ThumbnailPanelRoot,
+            CellSize, LABEL_GAP, LINE_HEIGHT, MIN_HEIGHT, MIN_WIDTH, PADDING, THUMBNAIL_GAP,
+            ThumbnailPanelRoot,
         };
         let (mut app, _handle) = row_app();
         let near = |a: f32, b: f32| (a - b).abs() < 0.5;
-        let (panel, boxed) = (
-            only::<ThumbnailPanelRoot>(&mut app),
-            only::<ControlsBox>(&mut app),
-        );
+        let panel = only::<ThumbnailPanelRoot>(&mut app);
+        let tooltip = only::<Tooltip>(&mut app);
         let grids = row_grids(&app);
         assert_eq!(grids.len(), 3, "the canvas and two panes");
         // The default fit, where every grid fits the box; and a size that
-        // makes the row wider than the controls' box, every picture wider
-        // than its label.
+        // makes every picture wider than its label.
         for (fit, what) in [
             (CellSize::default(), "the default fit"),
-            (CellSize::Fixed(40), "wider than the box"),
+            (CellSize::Fixed(40), "large"),
         ] {
             app.world_mut().resource_mut::<crate::ThumbnailPanel>().fit = fit;
             app.update();
@@ -3935,7 +5002,7 @@ mod tests {
                     "{what}: the columns {pair:?} a gap apart"
                 );
             }
-            if what == "wider than the box" {
+            if what == "large" {
                 for pair in row.windows(2) {
                     assert!(
                         near(pair[1].2.min.x - pair[0].2.max.x, THUMBNAIL_GAP),
@@ -3957,35 +5024,22 @@ mod tests {
                 ) && (panel_at.center() - whole.center()).abs().max_element() <= 0.5,
                 "{what}: the panel {panel_at:?} the row {whole:?} and its padding"
             );
-            // Over a pane's picture the controls show, centred on the panel
-            // to the pixel while that keeps them on the canvas, the gap inside
-            // its right edge otherwise.
+            // Over a pane's picture, its tooltip and nothing else shows, and
+            // nothing moves.
             let pane = row[1].0;
+            let away = displayed_nodes(&mut app);
             set_interaction(&mut app, pane, Interaction::Hovered);
             app.update();
-            let box_at = shown_whole(&mut app, boxed).unwrap_or_else(|why| panic!("{why}"));
-            assert!(
-                near(box_at.max.y, panel_at.min.y - CONTROLS_GAP),
-                "{what}: the box {box_at:?} the gap above the panel {panel_at:?}"
-            );
-            let centred_right = panel_at.center().x + CONTROLS_WIDTH / 2.0;
-            if centred_right <= 1280.0 - CONTROLS_GAP + 0.5 {
-                assert!(
-                    (box_at.center().x - panel_at.center().x).abs() <= 0.5,
-                    "{what}: the box {box_at:?} centred on the panel {panel_at:?}"
-                );
-            } else {
-                assert!(
-                    near(box_at.max.x, 1280.0 - CONTROLS_GAP),
-                    "{what}: the box {box_at:?} the gap inside the canvas's right edge"
-                );
-            }
-            if what == "wider than the box" {
-                assert!(
-                    panel_at.width() > CONTROLS_WIDTH,
-                    "the panel {panel_at:?} wider than the box"
-                );
-            }
+            let over: Vec<(Entity, Rect)> = displayed_nodes(&mut app)
+                .into_iter()
+                .filter(|(entity, _)| {
+                    !std::iter::successors(Some(*entity), |e| {
+                        app.world().get::<ChildOf>(*e).map(ChildOf::parent)
+                    })
+                    .any(|e| e == tooltip)
+                })
+                .collect();
+            assert_eq!(over, away, "{what}: the tooltip alone comes");
             set_interaction(&mut app, pane, Interaction::None);
             app.update();
         }
@@ -4046,6 +5100,8 @@ mod tests {
         for _ in 0..20 {
             app.update();
         }
+        // By time, flipped to while off.
+        key(&mut app, KeyCode::KeyE, Key::Character("e".into()));
         key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         key(&mut app, KeyCode::Comma, Key::Character(",".into()));
         assert!(app.world().resource::<History>().is_on());
@@ -4144,12 +5200,13 @@ mod tests {
     }
 
     #[test]
-    fn hovering_any_picture_shows_the_controls_and_the_tooltip_names_its_net_and_for_a_pane_which_pane()
+    fn hovering_any_picture_shows_its_tooltip_naming_its_net_and_for_a_pane_which_pane_and_leaves_the_player_as_it_is()
      {
         use crate::controls::{Tooltip, TooltipText};
-        use crate::thumbnail_panel::ControlsRoot;
+        use crate::player::PlayerBox;
         let (mut app, _handle) = row_app();
-        let controls = only::<ControlsRoot>(&mut app);
+        let player = only::<PlayerBox>(&mut app);
+        let player_at = shown_whole(&mut app, player).expect("the player");
         let tip = |app: &mut App| {
             let shown = app
                 .world_mut()
@@ -4173,12 +5230,15 @@ mod tests {
         {
             set_interaction(&mut app, *picture, Interaction::Hovered);
             app.update();
-            assert!(displayed(app.world(), controls), "{of:?}: the controls");
             assert_eq!(tip(&mut app).as_deref(), Some(wanted), "{of:?}");
+            assert_eq!(
+                shown_whole(&mut app, player),
+                Ok(player_at),
+                "{of:?}: the player as it was"
+            );
             set_interaction(&mut app, *picture, Interaction::None);
             app.update();
-            assert!(!displayed(app.world(), controls), "{of:?}: gone with it");
-            assert_eq!(tip(&mut app), None, "{of:?}: and the tooltip");
+            assert_eq!(tip(&mut app), None, "{of:?}: the tooltip gone");
         }
     }
 
@@ -4319,7 +5379,14 @@ mod tests {
                 RenderTarget::Window(WindowRef::Entity(window)),
             ),
             None => {
-                let rect = crate::pane_render::panel_viewport(Vec2::new(1280.0, 720.0), false);
+                let edges = crate::camera::Edges::new(
+                    crate::PanelWidths::default(),
+                    Some(1280.0),
+                    false,
+                    false,
+                    true,
+                );
+                let rect = crate::pane_render::panel_viewport(Vec2::new(1280.0, 720.0), edges);
                 (
                     Camera {
                         viewport: Some(Viewport {
@@ -4605,24 +5672,30 @@ mod tests {
 
     /// The world point the canvas's camera draws at the centre of the
     /// canvas's room: the primary window below the bar, left of the
-    /// inspector and the side panel while they are open and right of the
-    /// filter bar while it is, less the app's margin.
+    /// inspector and the side panel while they are open, at the widths they
+    /// are drawn at, and right of the filter bar while it is, less the
+    /// app's margin.
     fn at_canvas_room_centre(app: &mut App) -> Vec2 {
-        use crate::camera::{FitMargin, canvas_room, screen_to_world};
+        use crate::camera::{Edges, FitMargin, canvas_room, screen_to_world};
         let world = app.world_mut();
         let size = world
             .query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
             .single(world)
             .expect("the primary window")
             .size();
-        let room = canvas_room(
-            size,
-            world.resource::<Inspector>().open,
-            world.resource::<crate::inner_views::SidePanel>().open,
+        let edges = Edges::new(
+            world
+                .get_resource::<crate::PanelWidths>()
+                .copied()
+                .unwrap_or_default(),
+            Some(size.x),
             world
                 .get_resource::<FilterBar>()
                 .is_some_and(|bar| bar.open),
+            world.resource::<Inspector>().open,
+            world.resource::<crate::inner_views::SidePanel>().open,
         );
+        let room = canvas_room(size, edges);
         let room = world
             .get_resource::<FitMargin>()
             .copied()
@@ -4712,5 +5785,700 @@ mod tests {
             (false, true),
             "the canvas stopped framing its net, and the panel frames its own"
         );
+    }
+
+    // ----- the lines beside the side panel and the inspector -------------------
+
+    /// The legend's app with the lines, laid out on a 1280 by 720 target
+    /// with a primary window of that size, and the inspector's and the side
+    /// panel's frames as their plugins spawn them, kept by their own
+    /// systems; the inspector and the side panel open as `inspector` and
+    /// `side` say.
+    fn lines_app(inspector: bool, side: bool) -> App {
+        use crate::camera::InspectorRoot;
+        use crate::pane_render::SidePanelRoot;
+        let mut app = legend_app(
+            |app| {
+                app.insert_resource(NetRes(lamp_net()))
+                    .add_plugins(crate::dividers::DividerPlugin);
+            },
+            ViewMode::Interactive,
+        );
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        let frame = || Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(crate::BAR_HEIGHT),
+            right: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            display: Display::None,
+            ..default()
+        };
+        app.world_mut().spawn((InspectorRoot, frame()));
+        app.world_mut().spawn((SidePanelRoot, frame()));
+        app.add_systems(
+            Update,
+            (
+                crate::inspector::show_panel,
+                crate::pane_render::show_side_panel,
+            ),
+        );
+        app.world_mut().resource_mut::<Inspector>().open = inspector;
+        app.world_mut()
+            .resource_mut::<crate::inner_views::SidePanel>()
+            .open = side;
+        app.update();
+        app.update();
+        app
+    }
+
+    /// The line at `line`'s panel.
+    fn line(app: &mut App, line: crate::dividers::Divider) -> Entity {
+        app.world_mut()
+            .query::<(Entity, &crate::dividers::Divider)>()
+            .iter(app.world())
+            .find(|(_, at)| **at == line)
+            .map(|(entity, _)| entity)
+            .expect("the line")
+    }
+
+    /// The widths the panels are set to.
+    fn widths(app: &App) -> crate::PanelWidths {
+        *app.world().resource::<crate::PanelWidths>()
+    }
+
+    /// Puts the pointer at `at` in the primary window.
+    fn point(app: &mut App, at: Vec2) {
+        let world = app.world_mut();
+        world
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>()
+            .single_mut(world)
+            .expect("the primary window")
+            .set_cursor_position(Some(at));
+    }
+
+    /// Presses the left button at `at`, over `over` as Bevy UI would see it
+    /// there, or over nothing that takes the pointer: a frame hovering, then
+    /// the frame of the press. The button stays down.
+    fn press_at(app: &mut App, at: Vec2, over: Option<Entity>) {
+        point(app, at);
+        if let Some(over) = over {
+            set_interaction(app, over, Interaction::Hovered);
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        if let Some(over) = over {
+            set_interaction(app, over, Interaction::Pressed);
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+    }
+
+    /// Moves the pointer to `at`, for a frame.
+    fn move_to(app: &mut App, at: Vec2) {
+        point(app, at);
+        app.update();
+    }
+
+    /// Lets the left button go, for a frame; after it Bevy UI sees nothing
+    /// pressed.
+    fn release(app: &mut App, over: Option<Entity>) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        if let Some(over) = over {
+            set_interaction(app, over, Interaction::None);
+        }
+    }
+
+    /// A press on `line` at `from`, a drag through the half way to `to`,
+    /// and the release there.
+    fn drag_line(app: &mut App, line: Entity, from: Vec2, to: Vec2) {
+        press_at(app, from, Some(line));
+        move_to(app, from.lerp(to, 0.5));
+        move_to(app, to);
+        release(app, Some(line));
+    }
+
+    /// A press on `line` at `at` and its release in place.
+    fn click_line(app: &mut App, line: Entity, at: Vec2) {
+        press_at(app, at, Some(line));
+        release(app, Some(line));
+    }
+
+    /// Checks, as laid out this frame, that the canvas runs to `canvas` and
+    /// the side panel from there to `between`, the inspector from there to
+    /// the window's right edge, with a line on each edge; and that the
+    /// player and the thumbnail stack stand inside the canvas's right edge.
+    /// With the side panel folded, `canvas` is `between`.
+    fn assert_edges(app: &mut App, canvas: f32, between: f32, what: &str) {
+        use crate::camera::InspectorRoot;
+        use crate::dividers::Divider;
+        use crate::pane_render::SidePanelRoot;
+        use crate::player::PlayerBox;
+        use crate::thumbnail_panel::{MARGIN, ThumbnailPanelRoot};
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let side_open = app.world().resource::<crate::inner_views::SidePanel>().open;
+        let (side_line, inspector_line) =
+            (line(app, Divider::SidePanel), line(app, Divider::Inspector));
+        let (side, inspector, player, stack) = (
+            only::<SidePanelRoot>(app),
+            only::<InspectorRoot>(app),
+            only::<PlayerBox>(app),
+            only::<ThumbnailPanelRoot>(app),
+        );
+        let world = app.world();
+        let at = |entity: Entity| {
+            laid_out(world, entity)
+                .filter(|_| displayed(world, entity))
+                .unwrap_or_else(|| panic!("{what}: {:?} is not shown", world.get::<Name>(entity)))
+        };
+        let inspector_at = at(inspector);
+        assert!(
+            near(inspector_at.min.x, between) && near(inspector_at.max.x, 1280.0),
+            "{what}: the inspector {inspector_at:?} from {between}"
+        );
+        let line_at = at(inspector_line);
+        assert!(
+            near(line_at.center().x, between) && near(line_at.width(), 8.0),
+            "{what}: the inspector's line {line_at:?} on {between}"
+        );
+        if side_open {
+            let side_at = at(side);
+            assert!(
+                near(side_at.min.x, canvas) && near(side_at.max.x, between),
+                "{what}: the side panel {side_at:?} from {canvas} to {between}"
+            );
+            let line_at = at(side_line);
+            assert!(
+                near(line_at.center().x, canvas),
+                "{what}: the side panel's line {line_at:?} on {canvas}"
+            );
+        } else {
+            assert!(near(canvas, between), "{what}: one edge");
+            assert!(
+                !displayed(world, side) && !displayed(world, side_line),
+                "{what}: folded"
+            );
+        }
+        let stack_at = at(stack);
+        assert!(
+            near(stack_at.max.x, canvas - MARGIN),
+            "{what}: the thumbnail stack {stack_at:?} the margin inside {canvas}"
+        );
+        assert_eq!(
+            world.get::<Node>(player).map(|node| node.max_width),
+            Some(Val::Px(canvas - 2.0 * MARGIN)),
+            "{what}: the player as wide as the canvas leaves it at most"
+        );
+        let player_at = at(player);
+        assert!(
+            near(player_at.min.x, MARGIN) && player_at.max.x <= canvas - MARGIN + 0.5,
+            "{what}: the player {player_at:?} inside {canvas}"
+        );
+    }
+
+    #[test]
+    fn a_drag_on_a_line_moves_it_the_views_on_both_sides_following_with_the_player_and_the_thumbnail_stack_and_the_widths_hold_through_a_fold()
+     {
+        use crate::PanelWidths;
+        use crate::dividers::Divider;
+        let mut app = lines_app(true, true);
+        let (side_line, inspector_line) = (
+            line(&mut app, Divider::SidePanel),
+            line(&mut app, Divider::Inspector),
+        );
+        assert_eq!(widths(&app), PanelWidths::default());
+        assert_edges(&mut app, 560.0, 980.0, "at first");
+
+        // The side panel's line from 560 to 460, pressed 2 pixels right of
+        // it: the canvas narrower and the side panel wider in each frame of
+        // the drag, the inspector as it was.
+        press_at(&mut app, Vec2::new(562.0, 300.0), Some(side_line));
+        assert_edges(&mut app, 560.0, 980.0, "pressed");
+        move_to(&mut app, Vec2::new(512.0, 340.0));
+        assert_edges(&mut app, 510.0, 980.0, "half way");
+        move_to(&mut app, Vec2::new(462.0, 380.0));
+        assert_edges(&mut app, 460.0, 980.0, "there");
+        release(&mut app, Some(side_line));
+        assert_edges(&mut app, 460.0, 980.0, "let go");
+        assert_eq!(
+            widths(&app),
+            PanelWidths {
+                side: 520.0,
+                inspector: 300.0
+            }
+        );
+
+        // The inspector's line from 980 to 1030: the inspector narrower and
+        // the side panel wider, its left edge and the canvas where they were.
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(980.0, 300.0),
+            Vec2::new(1030.0, 300.0),
+        );
+        assert_edges(&mut app, 460.0, 1030.0, "the inspector's line");
+        let dragged = PanelWidths {
+            side: 570.0,
+            inspector: 250.0,
+        };
+        assert_eq!(widths(&app), dragged);
+
+        // The side panel folded: the inspector's line between the canvas
+        // and the inspector, dragged there, moves the canvas's edge.
+        app.world_mut()
+            .resource_mut::<crate::inner_views::SidePanel>()
+            .open = false;
+        app.update();
+        assert_edges(&mut app, 1030.0, 1030.0, "folded");
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(1030.0, 300.0),
+            Vec2::new(1000.0, 300.0),
+        );
+        assert_edges(&mut app, 1000.0, 1000.0, "folded, dragged");
+        assert_eq!(widths(&app).side, 570.0, "the folded panel's width holds");
+
+        // Unfolded, and the inspector closed and opened: the widths hold.
+        app.world_mut()
+            .resource_mut::<crate::inner_views::SidePanel>()
+            .open = true;
+        app.world_mut().resource_mut::<Inspector>().open = false;
+        app.update();
+        app.world_mut().resource_mut::<Inspector>().open = true;
+        app.update();
+        assert_edges(&mut app, 1280.0 - 280.0 - 570.0, 1000.0, "unfolded");
+        assert_eq!(
+            widths(&app),
+            PanelWidths {
+                side: 570.0,
+                inspector: 280.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_line_stops_at_the_least_widths_and_a_window_resized_keeps_the_panels_widths_where_it_has_room()
+     {
+        use crate::dividers::Divider;
+        use crate::player::PlayerBox;
+        use crate::thumbnail_panel::{MARGIN, ThumbnailStack};
+        use crate::{
+            LEAST_CANVAS_WIDTH, LEAST_INSPECTOR_WIDTH, LEAST_SIDE_PANEL_WIDTH, PanelWidths,
+        };
+        let mut app = lines_app(true, true);
+        let (side_line, inspector_line) = (
+            line(&mut app, Divider::SidePanel),
+            line(&mut app, Divider::Inspector),
+        );
+        // The side panel's line far left: the canvas keeps its least width,
+        // the closed player whole in it.
+        drag_line(
+            &mut app,
+            side_line,
+            Vec2::new(560.0, 300.0),
+            Vec2::new(5.0, 300.0),
+        );
+        assert_eq!(widths(&app).side, 1280.0 - 300.0 - LEAST_CANVAS_WIDTH);
+        assert_edges(
+            &mut app,
+            LEAST_CANVAS_WIDTH,
+            980.0,
+            "the canvas at its least",
+        );
+        let player = only::<PlayerBox>(&mut app);
+        shown_whole(&mut app, player).unwrap_or_else(|why| panic!("the closed player: {why}"));
+        // Far right: the side panel keeps its own.
+        drag_line(
+            &mut app,
+            side_line,
+            Vec2::new(LEAST_CANVAS_WIDTH, 300.0),
+            Vec2::new(1275.0, 300.0),
+        );
+        assert_eq!(widths(&app).side, LEAST_SIDE_PANEL_WIDTH);
+        assert_edges(&mut app, 780.0, 980.0, "the side panel at its least");
+        // The inspector's line far right, then far left: the inspector keeps
+        // its least, then the side panel its own, its left edge staying.
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(980.0, 300.0),
+            Vec2::new(1279.0, 300.0),
+        );
+        assert_eq!(
+            widths(&app),
+            PanelWidths {
+                side: 500.0 - LEAST_INSPECTOR_WIDTH,
+                inspector: LEAST_INSPECTOR_WIDTH
+            }
+        );
+        assert_edges(&mut app, 780.0, 1060.0, "the inspector at its least");
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(1060.0, 300.0),
+            Vec2::new(0.0, 300.0),
+        );
+        assert_eq!(
+            widths(&app),
+            PanelWidths {
+                side: LEAST_SIDE_PANEL_WIDTH,
+                inspector: 500.0 - LEAST_SIDE_PANEL_WIDTH
+            }
+        );
+        assert_edges(&mut app, 780.0, 980.0, "the side panel at its least again");
+
+        // The window resized: the panels keep their widths while there is
+        // room, the canvas taking the rest, and are drawn narrower, the side
+        // panel first, where there is none; wide again, they are as set.
+        *app.world_mut().resource_mut::<PanelWidths>() = PanelWidths::default();
+        // The side panel's and the inspector's widths as drawn, and how far
+        // the thumbnail stack stands in from the window's right edge, less
+        // its margin: the canvas's right edge.
+        let resize = |app: &mut App, width: f32| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>()
+                .single_mut(world)
+                .expect("the primary window")
+                .resolution
+                .set(width, 720.0);
+            app.update();
+            let side = only::<crate::pane_render::SidePanelRoot>(app);
+            let inspector = only::<crate::camera::InspectorRoot>(app);
+            let stack = only::<ThumbnailStack>(app);
+            let px = |entity: Entity, of: fn(&Node) -> Val| match app
+                .world()
+                .get::<Node>(entity)
+                .map(of)
+            {
+                Some(Val::Px(px)) => px,
+                other => panic!("{other:?}"),
+            };
+            (
+                px(side, |node| node.width),
+                px(inspector, |node| node.width),
+                px(stack, |node| node.right) - MARGIN,
+            )
+        };
+        assert_eq!(
+            resize(&mut app, 1000.0),
+            (420.0, 300.0, 720.0),
+            "room for both"
+        );
+        assert_eq!(
+            resize(&mut app, 800.0),
+            (380.0, 300.0, 680.0),
+            "the side panel narrower"
+        );
+        assert_eq!(
+            resize(&mut app, 600.0),
+            (200.0, 280.0, 480.0),
+            "then the inspector"
+        );
+        assert_eq!(
+            resize(&mut app, 1600.0),
+            (420.0, 300.0, 720.0),
+            "as set again"
+        );
+        assert_eq!(
+            widths(&app),
+            PanelWidths::default(),
+            "the widths set never moved"
+        );
+    }
+
+    #[test]
+    fn a_double_click_on_a_line_puts_it_back_where_it_stands_by_default_and_a_slow_second_click_or_a_drag_does_not()
+     {
+        use crate::PanelWidths;
+        use crate::dividers::Divider;
+        let mut app = lines_app(true, true);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+        let (side_line, inspector_line) = (
+            line(&mut app, Divider::SidePanel),
+            line(&mut app, Divider::Inspector),
+        );
+        drag_line(
+            &mut app,
+            side_line,
+            Vec2::new(560.0, 300.0),
+            Vec2::new(460.0, 300.0),
+        );
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(980.0, 300.0),
+            Vec2::new(1030.0, 300.0),
+        );
+        let dragged = PanelWidths {
+            side: 570.0,
+            inspector: 250.0,
+        };
+        assert_eq!(widths(&app), dragged);
+        let wait = |app: &mut App| {
+            for _ in 0..30 {
+                app.update();
+            }
+        };
+
+        // Two clicks on the inspector's line, the second half a second after
+        // the first: nothing moves.
+        click_line(&mut app, inspector_line, Vec2::new(1030.0, 300.0));
+        wait(&mut app);
+        click_line(&mut app, inspector_line, Vec2::new(1030.0, 300.0));
+        assert_eq!(widths(&app), dragged, "too slow for a double-click");
+        // A drag, then a click straight after: nothing moves but the drag.
+        wait(&mut app);
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(1030.0, 300.0),
+            Vec2::new(1040.0, 300.0),
+        );
+        click_line(&mut app, inspector_line, Vec2::new(1040.0, 300.0));
+        assert_eq!(widths(&app).inspector, 240.0, "a drag is no click");
+        wait(&mut app);
+        drag_line(
+            &mut app,
+            inspector_line,
+            Vec2::new(1040.0, 300.0),
+            Vec2::new(1030.0, 300.0),
+        );
+        assert_eq!(widths(&app), dragged);
+        wait(&mut app);
+
+        // A double-click on it: back at 980, the side panel's left edge
+        // where it was, at 460.
+        click_line(&mut app, inspector_line, Vec2::new(1030.0, 300.0));
+        click_line(&mut app, inspector_line, Vec2::new(1030.0, 300.0));
+        assert_eq!(
+            widths(&app),
+            PanelWidths {
+                side: 520.0,
+                inspector: 300.0
+            }
+        );
+        assert_edges(&mut app, 460.0, 980.0, "the inspector's line put back");
+        // And on the side panel's line: back at 560, its default place.
+        wait(&mut app);
+        click_line(&mut app, side_line, Vec2::new(460.0, 300.0));
+        click_line(&mut app, side_line, Vec2::new(460.0, 300.0));
+        assert_eq!(widths(&app), PanelWidths::default());
+        assert_edges(&mut app, 560.0, 980.0, "both put back");
+    }
+
+    #[test]
+    fn a_press_on_a_line_and_a_drag_from_it_pan_and_select_nothing_and_the_line_is_lit_with_the_resize_pointer_while_it_has_the_pointer()
+     {
+        use crate::dividers::Divider;
+        use crate::selection::CanvasClick;
+        use bevy::ecs::message::Messages;
+        use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
+        let mut app = lines_app(true, false);
+        app.add_plugins(crate::camera::CameraPlugin)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )));
+        app.update();
+        let inspector_line = line(&mut app, Divider::Inspector);
+        *app.world_mut().resource_mut::<Selection>() = Selection::Place(LAMP);
+        let mut clicks = app
+            .world()
+            .resource::<Messages<CanvasClick>>()
+            .get_cursor_current();
+        let mut count = |app: &App| {
+            clicks
+                .read(app.world().resource::<Messages<CanvasClick>>())
+                .count()
+        };
+        let lit = |app: &App| {
+            let world = app.world();
+            let child = world
+                .get::<Children>(inspector_line)
+                .and_then(|children| children.first().copied())
+                .expect("the lit part");
+            world.get::<BackgroundColor>(child).expect("a colour").0
+        };
+        let shape = |app: &mut App| {
+            app.world_mut()
+                .query_filtered::<Option<&CursorIcon>, With<PrimaryWindow>>()
+                .single(app.world())
+                .expect("the primary window")
+                .cloned()
+        };
+        let over_ui = |app: &App| app.world().resource::<UiPointer>().over_ui;
+        let fits = |app: &App| app.world().resource::<ViewCamera>().auto_fit;
+        let active = Theme::default().palette().button_active;
+        assert_eq!(lit(&app), Color::NONE, "unlit at first");
+        // Bevy UI's focus stops the pointer at the line, above the panels,
+        // and lets it through the lit part to the line.
+        {
+            use bevy::ui::FocusPolicy;
+            let below = [
+                only::<crate::camera::InspectorRoot>(&mut app),
+                only::<LegendRoot>(&mut app),
+            ];
+            let world = app.world();
+            let part = world
+                .get::<Children>(inspector_line)
+                .and_then(|children| children.first().copied())
+                .expect("the lit part");
+            assert!(world.get::<Interaction>(inspector_line).is_some());
+            assert_eq!(
+                world.get::<FocusPolicy>(inspector_line),
+                Some(&FocusPolicy::Block)
+            );
+            assert_eq!(world.get::<FocusPolicy>(part), Some(&FocusPolicy::Pass));
+            for panel in below {
+                assert!(global_z(world, inspector_line) > global_z(world, panel));
+            }
+        }
+
+        // A click on the line: lit, the pointer's shape for a column, and
+        // nothing for the canvas.
+        press_at(&mut app, Vec2::new(981.0, 300.0), Some(inspector_line));
+        assert_eq!(lit(&app), active);
+        assert_eq!(
+            shape(&mut app),
+            Some(CursorIcon::from(SystemCursorIcon::ColResize))
+        );
+        assert!(over_ui(&app));
+        release(&mut app, Some(inspector_line));
+        assert_eq!(count(&app), 0, "the click went to the line");
+        assert_eq!(*app.world().resource::<Selection>(), Selection::Place(LAMP));
+
+        // A drag from it across the canvas, past the time for a
+        // double-click. Once the pointer is off the line Bevy UI may say it
+        // is over nothing: the held line keeps it all the same, lit, with
+        // its shape, and the canvas leaves it alone.
+        for _ in 0..30 {
+            app.update();
+        }
+        press_at(&mut app, Vec2::new(981.0, 300.0), Some(inspector_line));
+        move_to(&mut app, Vec2::new(900.0, 310.0));
+        set_interaction(&mut app, inspector_line, Interaction::None);
+        move_to(&mut app, Vec2::new(700.0, 320.0));
+        assert!(over_ui(&app), "the line has the pointer");
+        assert_eq!(lit(&app), active);
+        assert_eq!(
+            shape(&mut app),
+            Some(CursorIcon::from(SystemCursorIcon::ColResize))
+        );
+        move_to(&mut app, Vec2::new(601.0, 330.0));
+        release(&mut app, None);
+        assert_eq!(
+            widths(&app).inspector,
+            680.0,
+            "the line went with the pointer"
+        );
+        assert_eq!(count(&app), 0, "no click on the canvas");
+        assert!(fits(&app), "no pan: the camera still frames the net");
+        assert_eq!(*app.world().resource::<Selection>(), Selection::Place(LAMP));
+        // The pointer away: unlit, its shape the default again.
+        app.update();
+        assert!(!over_ui(&app));
+        assert_eq!(lit(&app), Color::NONE);
+        assert_eq!(shape(&mut app), Some(CursorIcon::default()));
+
+        // On the canvas, as ever: a click clears the selection, and a drag
+        // pans.
+        press_at(&mut app, Vec2::new(300.0, 400.0), None);
+        release(&mut app, None);
+        assert_eq!(count(&app), 1, "a click on the canvas");
+        press_at(&mut app, Vec2::new(300.0, 400.0), None);
+        move_to(&mut app, Vec2::new(350.0, 420.0));
+        release(&mut app, None);
+        assert!(!fits(&app), "a pan");
+    }
+
+    #[test]
+    fn a_press_on_the_side_panels_line_over_its_drawing_neither_pans_nor_clicks_in_the_pane_where_a_drag_still_pans()
+     {
+        use crate::dividers::Divider;
+        use crate::inner_views::PaneClick;
+        use crate::pane_render::{PaneView, aim_pointer, click_side_panel, pan_zoom_panes};
+        use bevy::ecs::message::Messages;
+        use bevy::input::gestures::PinchGesture;
+        let (mut app, handle) = pane_app();
+        let (_, _, camera) = open_panel(&mut app, &handle, crate::remote::testing::cabin(2));
+        app.add_plugins(crate::dividers::DividerPlugin)
+            .add_message::<PinchGesture>()
+            .init_resource::<crate::camera::PaneAim>()
+            .add_systems(
+                Update,
+                (
+                    (aim_pointer, click_side_panel).chain(),
+                    pan_zoom_panes.after(aim_pointer),
+                ),
+            );
+        app.world_mut()
+            .run_system_once(crate::dividers::spawn_dividers)
+            .expect("the lines spawn");
+        app.update();
+        let side_line = line(&mut app, Divider::SidePanel);
+        let mut clicks = app
+            .world()
+            .resource::<Messages<PaneClick>>()
+            .get_cursor_current();
+        let mut count = |app: &App| {
+            clicks
+                .read(app.world().resource::<Messages<PaneClick>>())
+                .count()
+        };
+        let fits = |app: &App| {
+            app.world()
+                .get::<PaneView>(camera)
+                .expect("the panel's view")
+                .0
+                .auto_fit
+        };
+        let standing = |app: &App| {
+            app.world()
+                .get::<Transform>(camera)
+                .expect("the camera")
+                .translation
+        };
+        let before = standing(&app);
+        assert!(fits(&app));
+
+        // The line at the panel's left edge, 860, takes the pointer 4 pixels
+        // either side of it, into the panel's drawing, which starts at 862
+        // inside its border: a press at 863 and a drag into the drawing move
+        // the line, and leave the pane alone.
+        drag_line(
+            &mut app,
+            side_line,
+            Vec2::new(863.0, 400.0),
+            Vec2::new(1000.0, 400.0),
+        );
+        assert_eq!(widths(&app).side, 283.0, "the line went with the pointer");
+        assert!(fits(&app), "no pan");
+        assert_eq!(standing(&app), before);
+        click_line(&mut app, side_line, Vec2::new(1000.0, 400.0));
+        assert_eq!(count(&app), 0, "no click in the pane");
+        assert!(fits(&app));
+
+        // In the drawing, as ever: a click is the pane's, and a drag pans it.
+        app.update();
+        press_at(&mut app, Vec2::new(1100.0, 400.0), None);
+        release(&mut app, None);
+        assert_eq!(count(&app), 1, "a click in the pane");
+        press_at(&mut app, Vec2::new(1100.0, 400.0), None);
+        move_to(&mut app, Vec2::new(1150.0, 420.0));
+        release(&mut app, None);
+        assert!(!fits(&app), "a pan");
     }
 }

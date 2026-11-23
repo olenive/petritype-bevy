@@ -158,15 +158,22 @@ impl Palette {
         group_title: Color::srgba_u8(99, 179, 237, 200),
     };
 
-    /// The disc of the badge on a token that holds nets: the place
-    /// outline's colour, opaque, which stands off both the token and the
-    /// place's fill in either theme.
+    /// The ring round a token that holds nets: the badge's colour, the
+    /// place outline's, opaque, which stands off the place's fill as the
+    /// place's own outline does and off the token in either theme.
+    pub fn nets_ring(&self) -> Color {
+        self.badge()
+    }
+
+    /// The disc of the badge on a token that holds nets, shown while it is
+    /// hovered or selected: the place outline's colour, opaque, which
+    /// stands off both the token and the place's fill in either theme.
     pub fn badge(&self) -> Color {
         self.place_outline.with_alpha(1.0)
     }
 
-    /// The count on that badge, and the ring around it: the page's colour,
-    /// which contrasts with the disc in either theme.
+    /// The count on that badge, and the outline around it: the page's
+    /// colour, which contrasts with the disc in either theme.
     pub fn badge_text(&self) -> Color {
         self.page.with_alpha(1.0)
     }

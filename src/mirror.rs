@@ -281,6 +281,7 @@ impl Plugin for MirrorPlugin {
                         (
                             inner_views::select_in_panes,
                             inner_views::follow_selection,
+                            inner_views::drill_panel,
                             inner_views::open_inner_windows,
                             inner_views::close_inner_windows,
                             pane::refresh_pane_labels,
@@ -1295,7 +1296,7 @@ fn mirror_events(
         return;
     }
     // A remote token whose inner net moved, or whose nets a read brought:
-    // its badge is read again.
+    // its count is read again.
     for token in touched {
         if let Some(&entity) = index.tokens.get(&token) {
             commands.entity(entity).insert(StaleLabel);
@@ -1405,7 +1406,7 @@ impl Apply<'_, '_, '_> {
             NetEvent::Added { place, token } => self.arrive(*place, *token, None),
             NetEvent::Removed { place, token } => self.vanish(*place, *token),
             // Something happened inside a token's net (a net in process
-            // says so as it happens): its badge is read again. A port's
+            // says so as it happens): its count is read again. A port's
             // token has no disc out here, and its id is its subnet's.
             NetEvent::Mutated { place, token } | NetEvent::Nested { place, token, .. } => {
                 if !self.index.windows.contains(place)

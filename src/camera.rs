@@ -5,7 +5,8 @@
 //! drawing in the free part of the window (below the control bar, left of
 //! the inspector and the side panel and right of the filter bar while they
 //! are open) and reframes whenever the layout, the window size, the
-//! inspector, the side panel, the filter bar or the [`FitMargin`] changes.
+//! inspector, the side panel, their widths ([`PanelWidths`]), the filter
+//! bar or the [`FitMargin`] changes.
 //! The first pan or zoom turns it off; `F`, the Fit button and Reset turn
 //! it back on.
 //!
@@ -21,6 +22,7 @@
 //! resources; under `DefaultPlugins` all of those are there, and a test can
 //! provide them by hand.
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
@@ -29,13 +31,13 @@ use petritype_layout::{Direction, Layout};
 
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
 use crate::convert::ToBevy;
+use crate::dividers::{DividerDrag, PanelWidths};
 use crate::filter::FilterBar;
 use crate::filter_bar::FILTER_BAR_WIDTH;
 use crate::inner_nets::InnerNets;
 use crate::inner_views::SidePanel;
 use crate::legend::LegendDraft;
 use crate::mirror::{LayoutRes, MirrorSystems};
-use crate::pane_render::SIDE_PANEL_WIDTH;
 use crate::remote::InnerViewId;
 use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
@@ -43,7 +45,8 @@ use crate::selection::{CanvasClick, Inspector};
 use crate::speed::SpeedDraft;
 use crate::view::ViewFilter;
 
-/// The width of the inspector panel, in logical pixels.
+/// The inspector panel's width by default, in logical pixels: the line at
+/// its left edge drags it wider or narrower ([`PanelWidths`]).
 pub const INSPECTOR_WIDTH: f32 = 300.0;
 /// Room left of a top-down drawing for the place names.
 const LABEL_ROOM: f32 = 140.0;
@@ -196,11 +199,12 @@ pub(crate) fn pan(camera: Vec2, scale: f32, delta: Vec2) -> Vec2 {
 }
 
 /// Where the pointer is, as far as the canvas is concerned: over a piece of
-/// UI (the control bar, a button, the inspector), which takes the wheel and
-/// the clicks for itself, or over the drawing.
+/// UI (the control bar, a button, the inspector, a line beside a panel),
+/// which takes the wheel and the clicks for itself, or over the drawing.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UiPointer {
-    /// Over any UI node that has an `Interaction`.
+    /// Over any UI node that has an `Interaction`, or holding a line
+    /// beside a panel wherever it has gone since the press.
     pub over_ui: bool,
     /// Over the inspector panel in particular, whose content the wheel
     /// scrolls.
@@ -358,34 +362,38 @@ impl FitMargin {
 /// The part of a window of size `window` the drawing may use while the
 /// filter bar and the side panel are closed, in logical pixels with the
 /// origin top left: below the control bar, and left of the inspector when
-/// it is open. An app's own [`FitMargin`] comes off this.
+/// it is open, at its default width, [`INSPECTOR_WIDTH`], or narrower
+/// where the window leaves the canvas less than
+/// [`LEAST_CANVAS_WIDTH`](crate::LEAST_CANVAS_WIDTH) beside it. An app's
+/// own [`FitMargin`] comes off this.
 pub fn fit_room(window: Vec2, inspector_open: bool) -> Rect {
-    canvas_room(window, inspector_open, false, false)
+    canvas_room(
+        window,
+        Edges::new(
+            PanelWidths::default(),
+            Some(window.x),
+            false,
+            inspector_open,
+            false,
+        ),
+    )
 }
 
 /// The canvas's part of a window of size `window`, in logical pixels with
-/// the origin top left: below the control bar, right of the filter bar
-/// while it is open, and left of the inspector and the side panel while
-/// they are open. Its edges are [`canvas_left_inset`] and
-/// [`canvas_right_inset`] in from the window's, and it keeps at least a
-/// pixel each way. An app's own [`FitMargin`] comes off this.
-pub(crate) fn canvas_room(
-    window: Vec2,
-    inspector_open: bool,
-    side_open: bool,
-    filter_bar_open: bool,
-) -> Rect {
-    let left = canvas_left_inset(filter_bar_open);
-    let right = window.x - canvas_right_inset(inspector_open, side_open);
+/// the origin top left: below the control bar, and between the edges
+/// `edges` puts it at, right of the filter bar while it is open and left of
+/// the inspector and the side panel while they are open. It keeps at least
+/// a pixel each way. An app's own [`FitMargin`] comes off this.
+pub(crate) fn canvas_room(window: Vec2, edges: Edges) -> Rect {
+    let left = edges.left;
+    let right = window.x - edges.right();
     let min = Vec2::new(left, BAR_HEIGHT);
     let max = Vec2::new(right.max(left + 1.0), window.y.max(BAR_HEIGHT + 1.0));
     Rect::from_corners(min, max)
 }
 
 /// How far the canvas's left edge stands in from the window's, in logical
-/// pixels: the filter bar's width while it is open. With
-/// [`canvas_right_inset`], the one place the panels' widths become the
-/// canvas's insets.
+/// pixels: the filter bar's width while it is open.
 pub(crate) fn canvas_left_inset(filter_bar_open: bool) -> f32 {
     if filter_bar_open {
         FILTER_BAR_WIDTH
@@ -394,14 +402,96 @@ pub(crate) fn canvas_left_inset(filter_bar_open: bool) -> f32 {
     }
 }
 
-/// How far the canvas's right edge stands in from the window's, in logical
-/// pixels: the inspector's width while it is open, and the side panel's,
-/// left of it, while that is unfolded. With [`canvas_left_inset`], the one
-/// place the panels' widths become the canvas's insets.
-pub(crate) fn canvas_right_inset(inspector_open: bool, side_open: bool) -> f32 {
-    let inspector = if inspector_open { INSPECTOR_WIDTH } else { 0.0 };
-    let side = if side_open { SIDE_PANEL_WIDTH } else { 0.0 };
-    inspector + side
+/// Where the canvas's edges stand in the main window, and how wide the
+/// panels beside it are drawn, in logical pixels: the one place the
+/// panels' widths become the canvas's insets. Everything placed from the
+/// canvas's edges reads them from here, through [`CanvasEdges`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Edges {
+    /// How far the canvas's left edge stands in from the window's
+    /// ([`canvas_left_inset`]).
+    pub(crate) left: f32,
+    /// The side panel's width as drawn while it is unfolded, and as it
+    /// would be drawn while it is folded.
+    pub(crate) side: f32,
+    /// Whether the side panel is unfolded.
+    pub(crate) side_open: bool,
+    /// The inspector's width as drawn while it is open, and as it would be
+    /// drawn while it is closed.
+    pub(crate) inspector: f32,
+    /// Whether the inspector is open.
+    pub(crate) inspector_open: bool,
+}
+
+impl Edges {
+    /// The edges in a window `window` wide, `None` without one, for the
+    /// panels set to `widths` ([`PanelWidths::fitted`]), with the filter
+    /// bar, the inspector and the side panel open or not. Without a window
+    /// the panels are drawn at the widths they are set to.
+    pub(crate) fn new(
+        widths: PanelWidths,
+        window: Option<f32>,
+        filter_bar_open: bool,
+        inspector_open: bool,
+        side_open: bool,
+    ) -> Self {
+        let left = canvas_left_inset(filter_bar_open);
+        let room = window.map_or(f32::INFINITY, |width| width - left);
+        let fitted = widths.fitted(room, inspector_open, side_open);
+        Self {
+            left,
+            side: fitted.side,
+            side_open,
+            inspector: fitted.inspector,
+            inspector_open,
+        }
+    }
+
+    /// How far the canvas's right edge stands in from the window's: the
+    /// inspector's width while it is open, and the side panel's, left of
+    /// it, while that is unfolded.
+    pub(crate) fn right(self) -> f32 {
+        self.side_right() + if self.side_open { self.side } else { 0.0 }
+    }
+
+    /// How far the side panel's right edge stands in from the window's:
+    /// the inspector's width while it is open, and none while it is closed.
+    /// It is the canvas's right edge while the panel is folded.
+    pub(crate) fn side_right(self) -> f32 {
+        if self.inspector_open {
+            self.inspector
+        } else {
+            0.0
+        }
+    }
+}
+
+/// What [`Edges`] are made from: the primary window's width, the
+/// [`PanelWidths`], and whether the filter bar, the inspector and the side
+/// panel are open, each counting as absent, or closed, where the app has
+/// none.
+#[derive(SystemParam)]
+pub(crate) struct CanvasEdges<'w, 's> {
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    widths: Option<Res<'w, PanelWidths>>,
+    filter_bar: Option<Res<'w, FilterBar>>,
+    inspector: Option<Res<'w, Inspector>>,
+    side: Option<Res<'w, SidePanel>>,
+}
+
+impl CanvasEdges<'_, '_> {
+    /// The edges as things stand this frame.
+    pub(crate) fn get(&self) -> Edges {
+        Edges::new(
+            self.widths.as_deref().copied().unwrap_or_default(),
+            self.windows.single().ok().map(Window::width),
+            self.filter_bar.as_deref().is_some_and(|bar| bar.open),
+            self.inspector
+                .as_deref()
+                .is_some_and(|inspector| inspector.open),
+            self.side.as_deref().is_some_and(|side| side.open),
+        )
+    }
 }
 
 /// The camera position and scale that show `bounds` (world coordinates)
@@ -430,12 +520,18 @@ pub(crate) fn centre_in_room(target: Vec2, room: Rect, size: Vec2, scale: f32) -
 }
 
 /// Keeps [`UiPointer`] up to date from the UI's `Interaction`s: anything
-/// hovered or pressed means the pointer belongs to the UI.
+/// hovered or pressed means the pointer belongs to the UI, and so does a
+/// line beside a panel held since a press on it, wherever the pointer has
+/// gone.
 pub(crate) fn track_ui_pointer(
     nodes: Query<(&Interaction, Has<InspectorRoot>)>,
+    lines: Option<Res<DividerDrag>>,
     mut pointer: ResMut<UiPointer>,
 ) {
-    let mut now = UiPointer::default();
+    let mut now = UiPointer {
+        over_ui: lines.is_some_and(|lines| lines.takes_pointer()),
+        over_panel: false,
+    };
     for (interaction, panel) in &nodes {
         if *interaction != Interaction::None {
             now.over_ui = true;
@@ -673,18 +769,15 @@ fn refit_on_address(
 }
 
 /// Frames the layout in the free part of the window whenever the layout,
-/// the window size, the inspector, the filter bar, the side panel or the
-/// [`FitMargin`] changes, or a fit was asked for — but only moves the
-/// camera while [`ViewCamera::auto_fit`] is on. The fitting scale is kept
-/// up to date either way, because the zoom limits hang off it. The open
-/// filter bar comes off the left of the room, as the app's own left margin
-/// does, and the unfolded side panel off the right.
-#[allow(clippy::too_many_arguments)]
+/// the window size, the inspector, the filter bar, the side panel, the
+/// panels' widths or the [`FitMargin`] changes, or a fit was asked for,
+/// and moves the camera only while [`ViewCamera::auto_fit`] is on. The
+/// fitting scale is kept up to date either way, because the zoom limits
+/// hang off it. The open filter bar comes off the left of the room, as the
+/// app's own left margin does, and the unfolded side panel off the right.
 fn fit_camera(
     layout: Res<LayoutRes>,
-    inspector: Res<Inspector>,
-    bar: Option<Res<FilterBar>>,
-    panel: Option<Res<SidePanel>>,
+    edges: CanvasEdges,
     margin: Res<FitMargin>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut view: ResMut<ViewCamera>,
@@ -698,12 +791,7 @@ fn fit_camera(
         return;
     };
     let size = Vec2::new(window.width(), window.height());
-    let room = canvas_room(
-        size,
-        inspector.open,
-        panel.is_some_and(|panel| panel.open),
-        bar.is_some_and(|bar| bar.open),
-    );
+    let room = canvas_room(size, edges.get());
     let key = (bounds, size, room, *margin);
     if *framed == Some(key) && !view.refit {
         return;

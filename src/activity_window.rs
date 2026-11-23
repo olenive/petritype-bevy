@@ -3,9 +3,9 @@
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added with the control
 //! bar by [`RenderPlugin`](crate::RenderPlugin). It sits at the canvas's
-//! bottom-right corner, above the thumbnail panel and its controls, hidden
-//! at first; `G` and the cog in the thumbnail's controls show and hide it
-//! ([`ActivityWindow::open`]).
+//! bottom-right corner, above the thumbnail panel, hidden at first; `G` and
+//! the cog in the history player, at the bottom-left corner, show and hide
+//! it ([`ActivityWindow::open`]).
 //!
 //! One row per field. A number is a slider, the speed control's track and
 //! thumb with the value beside it: linear for a jump, a fraction or a gain,
@@ -24,13 +24,17 @@
 //! to 5 s, how long the history shows each entry of the log; *Drawing
 //! follows history*, lit while the canvas's drawing follows the history as
 //! the thumbnail does; *Replay moves tokens*, lit while a step by event
-//! moves the tokens of the entry stepped over; and *Save record*, which
-//! saves the canvas's record and its log ([`SaveRecord`]) and shows where
-//! the record went, or why it did not, beside the button for a few
-//! seconds. The record's directory is set by the app.
+//! moves the tokens of the entry stepped over; the *history budget*, 10 MB
+//! to 2 000 MB, the memory every net's history takes between them, and the
+//! *label cap*, 20 to 1 000 characters of each token's label a history
+//! keeps; and *Save record*, which saves the canvas's record and its log
+//! ([`SaveRecord`]) and shows where the record went, or why it did not,
+//! beside the button for a few seconds. Under it a line says what the
+//! histories hold, `histories: 1.2 MB of 100 MB, 7 nets`. The record's
+//! directory is set by the app.
 //!
-//! The window's height is capped to the room above the thumbnail's
-//! controls, which the thumbnail panel sets from the primary window's
+//! The window's height is capped to the room between the bar and the
+//! thumbnail panel, which the panel sets from the primary window's
 //! height. Under the title, the rows are in a node of their own that scrolls
 //! when they do not fit, under the mouse wheel while the pointer is over
 //! the window, as the inspector scrolls.
@@ -47,6 +51,7 @@ use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use petritype_activity::{ActivitySettings, Clock, CountCurve, GlowMode, HueMode};
 
+use crate::histories::Histories;
 use crate::inspector::scroll_with_wheel;
 use crate::theme::{Paint, Palette, Theme};
 use crate::thumbnail::{Activities, LastSave, RecordSettings, SaveRecord};
@@ -69,7 +74,7 @@ const FONT_SIZE: f32 = 12.0;
 const SAVE_NOTE: Duration = Duration::from_secs(4);
 
 /// Whether the activity settings window is shown. Hidden at first; `G` and
-/// the cog in the thumbnail's controls show and hide it.
+/// the cog in the history player show and hide it.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ActivityWindow {
     /// Whether the window is shown.
@@ -321,7 +326,7 @@ const PANEL_AFTER: RowKey = RowKey::Activity(1);
 
 /// Every row of the record, under the activity's: a control per field of
 /// [`RecordSettings`] but the directory, which the app sets.
-const RECORD_ROWS: [Row<RecordSettings>; 8] = [
+const RECORD_ROWS: [Row<RecordSettings>; 10] = [
     Row::Flip(Flip {
         off: "Record",
         on: "Record",
@@ -375,7 +380,34 @@ const RECORD_ROWS: [Row<RecordSettings>; 8] = [
         get: |s| s.motion,
         flip: |s| s.motion = !s.motion,
     }),
+    ratio(
+        "history budget",
+        (10.0, 2000.0),
+        "MB",
+        |s| s.budget as f32 / 1_000_000.0,
+        |s, v| s.budget = (v * 1_000_000.0).round() as usize,
+    ),
+    ratio(
+        "label cap",
+        (20.0, 1000.0),
+        "chars",
+        |s| s.label_cap as f32,
+        |s, v| s.label_cap = v.round() as usize,
+    ),
 ];
+
+/// What the histories hold, under their budget: `histories: 1.2 MB of 100
+/// MB, 7 nets`, in megabytes to a tenth.
+pub(crate) fn histories_use(histories: &Histories, record: &RecordSettings) -> String {
+    let megabytes = |bytes: usize| bytes as f64 / 1_000_000.0;
+    let nets = histories.len();
+    format!(
+        "histories: {:.1} MB of {:.0} MB, {nets} {}",
+        megabytes(histories.bytes()),
+        megabytes(record.budget),
+        if nets == 1 { "net" } else { "nets" }
+    )
+}
 
 /// The record row the note follows: the events kept.
 const CLEARS_AFTER: RowKey = RowKey::Record(3);
@@ -541,6 +573,11 @@ struct SaveButton;
 #[derive(Component, Debug)]
 struct SaveNote;
 
+/// The line saying what the histories hold under their budget
+/// ([`histories_use`]).
+#[derive(Component, Debug)]
+struct HistoriesUse;
+
 /// The window's resource and systems: the controls set the settings before
 /// the activity ticks, and the window shows them once everything else has
 /// moved.
@@ -554,7 +591,8 @@ pub(crate) fn build(app: &mut App) {
             Update,
             (
                 (drag_sliders, press_flips, press_save).before(crate::thumbnail::ThumbnailSystems),
-                (show_window, show_settings, show_save).after(crate::thumbnail::ThumbnailSystems),
+                (show_window, show_settings, show_save, show_use)
+                    .after(crate::thumbnail::ThumbnailSystems),
                 scroll_window,
             ),
         );
@@ -689,6 +727,24 @@ fn spawn_rows(window: &mut ChildSpawnerCommands, palette: &Palette, shown: Shown
             });
             line.spawn((SaveNote, text(String::new())));
         });
+    window.spawn((HistoriesUse, text(String::new())));
+}
+
+/// Keeps the line of what the histories hold under their budget.
+fn show_use(
+    histories: Option<Res<Histories>>,
+    record: Option<Res<RecordSettings>>,
+    mut lines: Query<&mut Text, With<HistoriesUse>>,
+) {
+    let (Some(histories), Some(record)) = (histories, record) else {
+        return;
+    };
+    let wanted = histories_use(&histories, &record);
+    for mut text in &mut lines {
+        if text.0 != wanted {
+            text.0.clone_from(&wanted);
+        }
+    }
 }
 
 /// Spawns the row `key` stands for, showing `shown`: a slider's name,

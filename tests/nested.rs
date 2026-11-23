@@ -1,4 +1,5 @@
-//! Tokens that hold nets, headless: the badge, descending into an inner
+//! Tokens that hold nets, headless: the count of the tokens inside them,
+//! which a drawn badge shows on demand, descending into an inner
 //! net and back up, and the inner views beside the canvas, the side panel,
 //! the windows' registry, the peek and the outer firings seen from inside
 //! (DESIGN §3.5).
@@ -9,7 +10,7 @@
 //! in `Depot` holding a cabin. One drives the Rust runner's own state
 //! machine in process over `transit`, the core's example included by path,
 //! as the runner's example binary includes it. Some use a net in process
-//! with nested places: its badges, and its own inner views (the panel, a
+//! with nested places: its counts, and its own inner views (the panel, a
 //! window, a descent two levels down, the net moving inside under Repeat
 //! Step). The last play a cabin with a rack holding luggage, two levels
 //! down, and a bus holding a cabin and a hold. After every update the token
@@ -180,7 +181,10 @@ fn inner_nets(app: &mut App, place: PlaceId, token: TokenId) -> Option<Vec<Inner
         .expect("the reader runs")
 }
 
-fn badge(app: &mut App, token: TokenId) -> Option<usize> {
+/// The count `token`'s entity carries, of the tokens its nets hold: what
+/// its badge shows while it is hovered or selected. `None` for a token that
+/// holds no nets, which has no ring.
+fn count_inside(app: &mut App, token: TokenId) -> Option<usize> {
     token_view(app, token)
         .expect("the token has an entity")
         .inner_count
@@ -208,13 +212,13 @@ fn descend(app: &mut App, handle: &ScriptedHandle, door: u64) {
     assert_eq!(remote(app).net_name(), Some("cabin"));
 }
 
-// ----- the badge -----------------------------------------------------------------
+// ----- the count inside ----------------------------------------------------------
 
 #[test]
-fn a_token_that_holds_nets_is_badged_with_their_count() {
+fn a_token_that_holds_nets_carries_the_count_of_the_tokens_inside() {
     let (mut app, _handle) = live_city(3, 0);
     assert_eq!(inner_count(&mut app, DEPOT, token(BUS)), Some(3));
-    assert_eq!(badge(&mut app, token(BUS)), Some(3));
+    assert_eq!(count_inside(&mut app, token(BUS)), Some(3));
     let nets = inner_nets(&mut app, DEPOT, token(BUS)).expect("the bus holds a net");
     assert_eq!(nets.len(), 1);
     assert_eq!(
@@ -278,7 +282,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
                "marking_version": OUTER + 3, "running": false}),
     );
     update(&mut app);
-    assert_eq!(badge(&mut app, token(BUS)), Some(3));
+    assert_eq!(count_inside(&mut app, token(BUS)), Some(3));
     assert_eq!(read(&mut app, |view| view.version()), OUTER + 3);
 
     // Inside alone: the outer version stays, and nothing is a gap.
@@ -292,7 +296,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
     taken["consumed"] = json!([["Door", "3"], ["Door", "4"]]);
     nested(&handle, CABIN, &p, "launched", taken);
     update(&mut app);
-    assert_eq!(badge(&mut app, token(BUS)), Some(1), "two taken out");
+    assert_eq!(count_inside(&mut app, token(BUS)), Some(1), "two taken out");
     let mut landed = inner(4);
     landed["transition"] = json!("Stand");
     landed["produced"] = json!([["Standing", "5", "\"P1\""], ["Standing", "6", "\"P2\""]]);
@@ -319,7 +323,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
     elsewhere["id"] = json!("1");
     nested(&handle, "c-99", &path("Depot", 5), "added", elsewhere);
     update(&mut app);
-    assert_eq!(badge(&mut app, token(BUS)), Some(2));
+    assert_eq!(count_inside(&mut app, token(BUS)), Some(2));
     assert_eq!(inner_count(&mut app, DEPOT, token(BUS)), Some(2));
     assert_eq!(read(&mut app, |view| view.version()), OUTER + 3);
     assert_eq!(epoch(&app), epoch_before, "no resync");
@@ -353,7 +357,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
     );
     update(&mut app);
     assert_eq!(
-        badge(&mut app, token(9)),
+        count_inside(&mut app, token(9)),
         None,
         "no nets until they are read"
     );
@@ -377,7 +381,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
                "value": {"name": "Bus 1"}, "nets": bus_nets("In Transit", 9, 4)}),
     );
     update(&mut app);
-    assert_eq!(badge(&mut app, token(9)), Some(4));
+    assert_eq!(count_inside(&mut app, token(9)), Some(4));
     // From here its events count, under the bus's new id.
     nested(
         &handle,
@@ -388,7 +392,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
                "running": false}),
     );
     update(&mut app);
-    assert_eq!(badge(&mut app, token(9)), Some(3));
+    assert_eq!(count_inside(&mut app, token(9)), Some(3));
     assert_eq!(
         remote(&app).token_value(token(9)),
         None,
@@ -611,7 +615,7 @@ fn ascend_rebuilds_the_outer_view_from_the_mirror_kept_live() {
         ["Depot", "Platform@Depot", "In Transit"]
     );
     assert_ne!(epoch(&app), inner_epoch);
-    assert_eq!(badge(&mut app, token(BUS)), Some(3));
+    assert_eq!(count_inside(&mut app, token(BUS)), Some(3));
     assert_eq!(remote(&app).breadcrumb(), None);
     assert_eq!(remote(&app).notice(), None);
     assert!(!remote_mut(&mut app).ascend(), "already up");
@@ -840,7 +844,11 @@ fn descend_over_a_transport_that_cannot_name_an_inner_net_is_refused() {
         python_load(1),
         city(3, 0),
     );
-    assert_eq!(badge(&mut app, token(BUS)), Some(3), "the badge is shown");
+    assert_eq!(
+        count_inside(&mut app, token(BUS)),
+        Some(3),
+        "the count is known"
+    );
     take_requests(&handle);
     assert!(!remote_mut(&mut app).descend(DEPOT, token(BUS)));
     assert_eq!(
@@ -1109,7 +1117,11 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
     assert!(view_tokens(&app, cabin_view).contains(&token(50)));
     assert!(view_tokens(&app, deck_view).contains(&token(4)));
     assert!(!view_tokens(&app, deck_view).contains(&token(1)));
-    assert_eq!(badge(&mut app, token(BUS)), Some(3), "the badge moves too");
+    assert_eq!(
+        count_inside(&mut app, token(BUS)),
+        Some(3),
+        "the count moves too"
+    );
     assert_eq!(remote(&app).inner_fired(deck_view), Some((3, 0)));
     assert!(take_requests(&handle).is_empty(), "no gap anywhere");
 
@@ -1773,7 +1785,11 @@ fn over_a_transport_that_cannot_name_an_inner_net_every_inner_view_is_refused() 
         city(3, 1),
     );
     take_requests(&handle);
-    assert_eq!(badge(&mut app, token(BUS)), Some(3), "the badge is shown");
+    assert_eq!(
+        count_inside(&mut app, token(BUS)),
+        Some(3),
+        "the count is known"
+    );
     // Opened by hand.
     assert_eq!(
         remote_mut(&mut app).open_inner(DEPOT, token(BUS)),
@@ -1884,10 +1900,10 @@ fn step(app: &mut App) {
 /// The Rust runner's own lines for transcript 05's opening, read by the
 /// viewer: the holds disabled (and the ferry's boarding, so that the city
 /// has nothing left to fire after the bus's), three boardings counted on
-/// the bus's badge over its one open door, a descent into its cabin, `Sit`
+/// the bus's count over its one open door, a descent into its cabin, `Sit`
 /// fired inside, and back up.
 #[test]
-fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
+fn the_rust_runners_lines_count_and_descend_into_the_bus() {
     let mut app = headless(RemoteNet::connect(
         OwnerTransport::carrying(vec![NetEntry::new("transit", transit)]),
         Some("transit"),
@@ -1916,15 +1932,23 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
     update(&mut app);
     let depot = place_named(&mut app, "Depot");
     let bus = listed(&mut app, depot)[0];
-    assert_eq!(badge(&mut app, bus), Some(1), "its door, `Front`, open");
+    assert_eq!(
+        count_inside(&mut app, bus),
+        Some(1),
+        "its door, `Front`, open"
+    );
     for aboard in 1..=3 {
         step(&mut app);
-        assert_eq!(badge(&mut app, bus), Some(aboard + 1), "boarding {aboard}");
+        assert_eq!(
+            count_inside(&mut app, bus),
+            Some(aboard + 1),
+            "boarding {aboard}"
+        );
     }
     let harbour = place_named(&mut app, "Harbour");
     let ferry = listed(&mut app, harbour)[0];
     assert_eq!(
-        badge(&mut app, ferry),
+        count_inside(&mut app, ferry),
         Some(2),
         "nobody aboard the ferry, its two doors open"
     );
@@ -1966,7 +1990,7 @@ fn the_rust_runners_lines_badge_and_descend_into_the_bus() {
     assert_eq!(remote(&app).net_name(), Some("transit"));
     step(&mut app);
     assert_eq!(
-        badge(&mut app, bus),
+        count_inside(&mut app, bus),
         Some(4),
         "a sit moves nobody out of the cabin"
     );
@@ -1999,7 +2023,7 @@ fn yard() -> (Net, petritype::PlaceRef<Net>, petritype::PlaceRef<u32>) {
 }
 
 #[test]
-fn a_net_in_process_badges_its_nested_tokens_and_follows_them() {
+fn a_net_in_process_counts_inside_its_nested_tokens_and_follows_them() {
     let (net, yard, cargo) = yard();
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -2016,8 +2040,8 @@ fn a_net_in_process_badges_its_nested_tokens_and_follows_them() {
         let net = &app.world().resource::<NetRes>().0;
         net.tokens(gate).next().expect("a token").0
     };
-    assert_eq!(badge(&mut app, ship), Some(3));
-    assert_eq!(badge(&mut app, parked), None);
+    assert_eq!(count_inside(&mut app, ship), Some(3));
+    assert_eq!(count_inside(&mut app, parked), None);
     let nets = inner_nets(&mut app, yard.id(), ship).expect("the token is a net");
     assert_eq!((nets[0].name.as_str(), nets[0].count), ("", 3));
     assert_eq!(nets[0].path, None, "a net in process has no paths");
@@ -2025,14 +2049,14 @@ fn a_net_in_process_badges_its_nested_tokens_and_follows_them() {
     assert!(places[0].nested && !places[1].nested);
 
     // A change inside is lifted into the outer log as `Event::Nested`, and
-    // the badge follows it.
+    // the count follows it.
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
         .nested_scope(yard.id(), ship, |nets| nets[0].1.put(cargo, 4))
         .expect("a nested place");
     app.update();
-    assert_eq!(badge(&mut app, ship), Some(4));
+    assert_eq!(count_inside(&mut app, ship), Some(4));
     assert_eq!(inner_count(&mut app, yard.id(), ship), Some(4));
 }
 
@@ -2105,7 +2129,7 @@ fn canvas_places(app: &mut App) -> Vec<PlaceId> {
 fn a_net_in_process_shows_its_inner_nets_and_steps_them_when_it_has_nothing_to_fire() {
     let (mut app, desk, token) = local_desks();
     let (todo, done) = (PlaceId::new(0), PlaceId::new(1));
-    assert_eq!(badge(&mut app, token), Some(2));
+    assert_eq!(count_inside(&mut app, token), Some(2));
 
     // The side panel shows the desk's net, read straight off it.
     app.world_mut().resource_mut::<SidePanel>().open = true;
@@ -2144,7 +2168,11 @@ fn a_net_in_process_shows_its_inner_nets_and_steps_them_when_it_has_nothing_to_f
     );
     assert_eq!(pane_places(&mut app, pane), [done, done]);
     assert_eq!(pane_places(&mut app, window.pane), [done, done]);
-    assert_eq!(badge(&mut app, token), Some(2), "the desk still holds two");
+    assert_eq!(
+        count_inside(&mut app, token),
+        Some(2),
+        "the desk still holds two"
+    );
     {
         let net = &app.world().resource::<NetRes>().0;
         let inner = net.nested(desk, token).expect("nested")[0].1;
@@ -2319,7 +2347,11 @@ fn a_net_in_process_is_descended_two_levels_and_its_panel_follows_a_level_down()
     double_click(&mut app, desk, token);
     assert_eq!(place_names(&mut app), ["Todo", "Drawers"]);
     let drawer = read(&mut app, |view| view.tokens(PlaceId::new(1)))[0];
-    assert_eq!(badge(&mut app, drawer), Some(3), "a badge one level down");
+    assert_eq!(
+        count_inside(&mut app, drawer),
+        Some(3),
+        "a count one level down"
+    );
 
     // The panel follows a token of the net the canvas shows: a level down.
     app.world_mut().resource_mut::<SidePanel>().open = true;
@@ -2406,9 +2438,9 @@ fn the_canvas_descends_two_levels_and_follows_the_deeper_net_by_its_nested_id() 
     descend_into_racked_cabin(&mut app, &handle);
     let cabin_view = remote(&app).shown_inner().expect("the cabin's view");
     assert_eq!(
-        badge(&mut app, token(RACK)),
+        count_inside(&mut app, token(RACK)),
         Some(2),
-        "a badge one level down"
+        "a count one level down"
     );
 
     // One level further: the luggage, read by its nested id.
@@ -2444,7 +2476,7 @@ fn the_canvas_descends_two_levels_and_follows_the_deeper_net_by_its_nested_id() 
     let rack_count = remote(&app)
         .inner_net_view(cabin_view)
         .and_then(|net| net.inner_count(RACKS, token(RACK)));
-    assert_eq!(rack_count, Some(3), "the rack's badge, a level up, moved");
+    assert_eq!(rack_count, Some(3), "the rack's count, a level up, moved");
     assert_eq!(
         remote(&app)
             .inner_net_view(cabin_view)
@@ -2589,7 +2621,11 @@ fn a_tokens_other_nets_are_chosen_for_the_panel_and_descended_into() {
         nets.iter().map(|net| net.name.as_str()).collect::<Vec<_>>(),
         ["cabin", "hold"]
     );
-    assert_eq!(badge(&mut app, token(BUS)), Some(6), "both nets' tokens");
+    assert_eq!(
+        count_inside(&mut app, token(BUS)),
+        Some(6),
+        "both nets' tokens"
+    );
 
     // The panel shows the first by default.
     app.world_mut().resource_mut::<SidePanel>().open = true;

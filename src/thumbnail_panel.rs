@@ -1,6 +1,7 @@
 //! The thumbnail panel: a row of activity thumbnails at the canvas's
 //! bottom-right corner, the canvas's first and one for each pane beside it,
-//! its controls above it, and the activity settings window above those.
+//! and the activity settings window above it. What moves the history is in
+//! the history player at the bottom-left corner (`player.rs`).
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added with the control
 //! bar by [`RenderPlugin`](crate::RenderPlugin), and draws what
@@ -24,54 +25,28 @@
 //! widens its column, the picture centred over it. Hovering a picture
 //! shows its net's name in the tooltip, and for a pane's picture `pane 1`,
 //! `pane 2` by its place in the row, or `pane 1, side panel and window`
-//! for the picture the side panel and an inner window share. The panel is
-//! at least [`MIN_WIDTH`] by [`MIN_HEIGHT`], a floor to point at, the row
-//! centred in it when that is more. With
+//! for the picture the side panel and an inner window share; nothing else
+//! comes with the pointer over the panel. The panel is at least
+//! [`MIN_WIDTH`] by [`MIN_HEIGHT`], a floor to point at, the row centred in
+//! it when that is more. With
 //! [`ThumbnailPanel::thumbnails_for_panes`] off the panel shows the
 //! canvas's picture alone, with no label and no tooltip. `M` hides and
 //! shows the panel; it is shown at first. While the [`History`] is on, the
 //! canvas's picture carries a 1 pixel outline in the theme's active colour,
-//! drawn outside it, which moves nothing: the history is the canvas's, and
-//! the panes' pictures stay live.
+//! drawn outside it, which moves nothing; each pane's picture shows its
+//! net at the same moment while the drawing follows the history, from that
+//! net's fold (DESIGN §3.14).
 //!
 //! The row is kept equal to [`Activities`] every frame: a picture spawned
 //! for a pane's view newly there, despawned for one gone, and every picture
 //! sized and painted again, a pane's from its live model and grid by the
 //! painter that paints the canvas's texture.
 //!
-//! Everything that acts on the thumbnail is in one control panel, which
-//! appears above the panel while the pointer is over the panel, any of its
-//! pictures or the controls, as Bevy UI's `Interaction` on each says, and
-//! while the slider is dragged with the pointer anywhere. Positioned on its
-//! own, out of the layout, it takes no room, shown or hidden, and covers no
-//! cell. Its root spans the panel's width with its bottom on the panel's top
-//! edge and a gap of [`CONTROLS_GAP`] under the box, so that the pointer
-//! crossing the gap stays over it; the box, [`CONTROLS_WIDTH`] by
-//! [`CONTROLS_HEIGHT`], is centred on the panel and overhangs both sides
-//! equally when it is wider, unless that would take it past the canvas's
-//! right edge, where it moves left until it stands [`CONTROLS_GAP`] inside
-//! it. Three rows: the history's slider, which a press or a drag moves
-//! along, as the settings window's sliders; seven buttons, jump to the
-//! oldest kept, a step back, play or pause, a step forward, jump to the
-//! newest, the mode, by time or by event, and the cog, which shows and hides
-//! the settings window; and a line saying what is shown: `bin 1234, 0:12.3`,
-//! the bin and the moment it ends from the start of the recording, or
-//! `event 5678, 0:12.3`, the entry and when it came from the start of the
-//! log, and `live` while the history is off.
-//!
-//! A press on the slider, play, a step or the jump to the oldest turns the
-//! history on at the newest first if it is off, and the jump to the newest
-//! turns it off, back to the live thumbnail, so `H` is a shortcut and the
-//! way out is on screen. `,` and `.` are the steps' keys, `E` the mode's and
-//! `G` the cog's, which works whether the controls show or not. Each glyph
-//! is a small texture drawn at startup, since the bundled font covers
-//! printable ASCII alone, in the theme's button text colour, and painted
-//! again when the theme changes.
-//!
-//! The window stands off the panel by [`STACK_GAP`], clear of the controls.
-//! Its height is capped to the room between the control bar and the
-//! controls, less a margin each side, and its rows scroll under the wheel
-//! when they do not fit.
+//! The settings window, which the cog in the history player and `G` show
+//! and hide, stands [`STACK_GAP`] above the panel, or at the corner while
+//! the panel is hidden. Its height is capped to the room between the
+//! control bar and the panel, less a margin each side, and its rows scroll
+//! under the wheel when they do not fit.
 //!
 //! Every picture is a map of its net, and a click on a cell of it pans the
 //! view the picture stands for to the cell's node and stops that view
@@ -88,18 +63,15 @@
 //! function, `centre_in_room`, puts the node at the centre of the room for
 //! the canvas and the panes alike.
 
-use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
 
 use crate::activity_window::{self, ActivityWindowRoot};
-use crate::camera::{FitMargin, ViewCamera, canvas_right_inset, canvas_room, centre_in_room};
-use crate::controls::{BAR_HEIGHT, ControlButton, TOOLTIP_CHARS, truncate};
+use crate::camera::{CanvasEdges, FitMargin, ViewCamera, canvas_room, centre_in_room};
+use crate::controls::{BAR_HEIGHT, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
-use crate::filter::FilterBar;
 use crate::groups::drawn_at;
 use crate::inner_nets::{InnerNets, Inners};
 use crate::inner_views::{InnerWindows, SidePanel};
@@ -108,47 +80,34 @@ use crate::pane::Pane;
 use crate::pane_render::{PaneCamera, PaneView, pane_room, pane_window};
 use crate::remote::{InnerViewId, RemoteNet};
 use crate::render::ViewCameraFilter;
-use crate::selection::Inspector;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{
-    Activities, History, HistoryMode, NetActivity, RecordSettings, ThumbnailImage,
-    ThumbnailSystems, blank_picture, paint_picture,
+    Activities, History, NetActivity, RecordSettings, ThumbnailImage, ThumbnailSystems,
+    blank_picture, paint_picture,
 };
 
-/// How far the panel stands off the canvas's edges, in logical pixels, and
-/// the settings window off the bar and the controls.
-const MARGIN: f32 = 8.0;
-/// How far the panel's edges stand off the row of pictures, and the
-/// controls' box's edges off its rows.
+/// How far the panel stands off the canvas's edges, in logical pixels, the
+/// settings window off the bar and the panel, and the history player off
+/// the canvas's other bottom corner.
+pub(crate) const MARGIN: f32 = 8.0;
+/// How far the panel's edges stand off the row of pictures, and the history
+/// player's box's edges off its rows.
 pub(crate) const PADDING: f32 = 6.0;
 /// The gap between two pictures of the row, or between their columns when
 /// a label is wider than its picture.
 pub(crate) const THUMBNAIL_GAP: f32 = 6.0;
 /// The gap between a picture and its label.
 pub(crate) const LABEL_GAP: f32 = 2.0;
-/// The panel's least width, padding included: room to point at, so that
-/// the controls appear. A row narrower than the room left is centred.
+/// The panel's least width, padding included: room to point at and click,
+/// however small the net. A row narrower than the room left is centred.
 pub(crate) const MIN_WIDTH: f32 = 40.0;
 /// The panel's least height, padding included, as [`MIN_WIDTH`].
 pub(crate) const MIN_HEIGHT: f32 = 40.0;
-/// The gap between the panel's top edge and the controls' box, which the
-/// controls' root covers, so that the pointer crossing it stays over them.
-pub(crate) const CONTROLS_GAP: f32 = 2.0;
-/// The gap between the controls' rows.
-pub(crate) const CONTROLS_ROW_GAP: f32 = 4.0;
-/// How high the history's slider is, its track and its thumb.
-pub(crate) const SLIDER_HEIGHT: f32 = 14.0;
-/// How wide a button of the controls is.
-pub(crate) const BUTTON_WIDTH: f32 = 20.0;
-/// How high a button of the controls is.
-pub(crate) const BUTTON_HEIGHT: f32 = 18.0;
-/// The gap between the controls' buttons.
-pub(crate) const BUTTON_GAP: f32 = 4.0;
-/// How high the line under the buttons is, and a picture's label: their
-/// text at [`LINE_FONT_SIZE`] is a line of 10.8.
+/// How high a picture's label is, and the line under the history player's
+/// buttons: their text at [`LINE_FONT_SIZE`] is a line of 10.8.
 pub(crate) const LINE_HEIGHT: f32 = 11.0;
-/// The size of the line's text and of the labels'.
-const LINE_FONT_SIZE: f32 = 9.0;
+/// The size of the labels' text and of the player's line.
+pub(crate) const LINE_FONT_SIZE: f32 = 9.0;
 /// How wide a character of a label is: the bundled font is monospace, each
 /// character three fifths of the font's size across. A label is as wide as
 /// its characters at this width, rounded up to a whole pixel, so that the
@@ -157,30 +116,8 @@ const LABEL_CHAR_WIDTH: f32 = 0.6 * LINE_FONT_SIZE;
 /// The name a picture's label gives a net that has none of its own: a net
 /// in process, or a token that is itself a net, as a saved record names it.
 const UNNAMED: &str = "net";
-/// How many pixels each glyph is each way, in its texture and on screen.
-const GLYPH_PX: u32 = 14;
-/// The controls' buttons, left to right, and the name of each.
-pub(crate) const BUTTONS: [(ControlButton, &str); 7] = [
-    (ControlButton::HistoryOldest, "oldest"),
-    (ControlButton::HistoryBack, "back"),
-    (ControlButton::Play, "play"),
-    (ControlButton::HistoryForward, "forward"),
-    (ControlButton::HistoryNewest, "newest"),
-    (ControlButton::HistoryMode, "mode"),
-    (ControlButton::ActivityWindow, "settings"),
-];
-/// How wide the controls' box is: the buttons in a row and the padding
-/// round them, 176 pixels.
-pub(crate) const CONTROLS_WIDTH: f32 =
-    BUTTONS.len() as f32 * BUTTON_WIDTH + (BUTTONS.len() - 1) as f32 * BUTTON_GAP + 2.0 * PADDING;
-/// How high the controls' box is: the slider, the buttons and the line, the
-/// gaps between them and the padding round them, 63 pixels.
-pub(crate) const CONTROLS_HEIGHT: f32 =
-    SLIDER_HEIGHT + BUTTON_HEIGHT + LINE_HEIGHT + 2.0 * CONTROLS_ROW_GAP + 2.0 * PADDING;
-/// How far the settings window stands off the panel: the controls' height,
-/// the gap under them and a little air, so that the window stands above
-/// the controls.
-pub(crate) const STACK_GAP: f32 = CONTROLS_HEIGHT + CONTROLS_GAP + 5.0;
+/// How far the settings window stands off the panel: the margin.
+pub(crate) const STACK_GAP: f32 = MARGIN;
 
 /// Whether the thumbnail panel is shown, how big a cell is drawn, and
 /// whether the panes have pictures beside the canvas's. Shown at first;
@@ -308,120 +245,6 @@ pub(crate) struct ThumbnailPicture {
 #[derive(Component, Debug)]
 pub(crate) struct PictureLabel;
 
-/// The controls' root, out of the layout: as wide as the panel, its bottom
-/// on the panel's top edge, transparent, with the box centred in it.
-/// Displayed while the pointer is over the panel or the controls.
-#[derive(Component, Debug)]
-pub(crate) struct ControlsRoot;
-
-/// The controls' box, in the bar's colour: the slider, the buttons and the
-/// line.
-#[derive(Component, Debug)]
-pub(crate) struct ControlsBox;
-
-/// A node of the controls that the pointer over keeps them shown: the root,
-/// the box, the slider and each button.
-#[derive(Component, Debug)]
-pub(crate) struct InControls;
-
-/// The history's slider, which a press or a drag moves the position along.
-#[derive(Component, Debug)]
-pub(crate) struct HistoryTrack;
-
-/// The thumb on the history's slider, at the position shown.
-#[derive(Component, Debug)]
-pub(crate) struct HistoryThumb;
-
-/// The line along the history's slider.
-#[derive(Component, Debug)]
-pub(crate) struct HistoryRail;
-
-/// The glyph on a button of the controls, by its button: a texture of
-/// [`Glyphs`].
-#[derive(Component, Debug, Clone, Copy)]
-pub(crate) struct ControlGlyph(pub(crate) ControlButton);
-
-/// The line under the controls' buttons: the mode, the bin or entry and
-/// the moment shown, or `live`.
-#[derive(Component, Debug)]
-pub(crate) struct HistoryTime;
-
-/// Whether a point, from the glyph's centre, is inside a shape, given half
-/// the glyph's size.
-type Shape = fn(Vec2, f32) -> bool;
-
-/// Every glyph's texture, when the app has an `Assets<Image>`: one handle
-/// per shape, each [`GLYPH_PX`] square.
-#[derive(Resource, Debug, Clone)]
-pub(crate) struct Glyphs {
-    cog: Handle<Image>,
-    play: Handle<Image>,
-    pause: Handle<Image>,
-    oldest: Handle<Image>,
-    back: Handle<Image>,
-    forward: Handle<Image>,
-    newest: Handle<Image>,
-    by_time: Handle<Image>,
-    by_event: Handle<Image>,
-}
-
-impl Glyphs {
-    /// Draws every glyph under `theme` into `images`.
-    fn new(images: &mut Assets<Image>, theme: Theme) -> Self {
-        let mut add = |inside: Shape| images.add(glyph_image(GLYPH_PX, theme, inside));
-        Self {
-            cog: add(cog_inside),
-            play: add(play_inside),
-            pause: add(pause_inside),
-            oldest: add(oldest_inside),
-            back: add(back_inside),
-            forward: add(forward_inside),
-            newest: add(newest_inside),
-            by_time: add(hourglass_inside),
-            by_event: add(ladder_inside),
-        }
-    }
-
-    /// Every handle with the shape drawn into it.
-    fn shapes(&self) -> [(&Handle<Image>, Shape); 9] {
-        [
-            (&self.cog, cog_inside),
-            (&self.play, play_inside),
-            (&self.pause, pause_inside),
-            (&self.oldest, oldest_inside),
-            (&self.back, back_inside),
-            (&self.forward, forward_inside),
-            (&self.newest, newest_inside),
-            (&self.by_time, hourglass_inside),
-            (&self.by_event, ladder_inside),
-        ]
-    }
-
-    /// The glyph `button` shows: play's two bars while playing, the mode's
-    /// hourglass by time and ladder by event.
-    fn of(
-        &self,
-        button: ControlButton,
-        playing: bool,
-        mode: HistoryMode,
-    ) -> Option<&Handle<Image>> {
-        Some(match button {
-            ControlButton::HistoryOldest => &self.oldest,
-            ControlButton::HistoryBack => &self.back,
-            ControlButton::Play if playing => &self.pause,
-            ControlButton::Play => &self.play,
-            ControlButton::HistoryForward => &self.forward,
-            ControlButton::HistoryNewest => &self.newest,
-            ControlButton::HistoryMode => match mode {
-                HistoryMode::Bins => &self.by_time,
-                HistoryMode::Events => &self.by_event,
-            },
-            ControlButton::ActivityWindow => &self.cog,
-            _ => return None,
-        })
-    }
-}
-
 /// The panel's resource and systems, and the settings window's.
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<ThumbnailPanel>()
@@ -429,38 +252,26 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(Startup, spawn_stack)
         .add_systems(
             Update,
-            (
-                (place_stack, show_row, click_thumbnail, show_controls).after(ThumbnailSystems),
-                drag_history.before(ThumbnailSystems),
-                show_controls_root,
-                paint_glyphs.run_if(resource_changed::<Theme>),
-            ),
+            (place_stack, show_row, click_thumbnail, outline_history).after(ThumbnailSystems),
         );
     activity_window::build(app);
 }
 
 /// Spawns the stack at the canvas's bottom-right corner: the settings
 /// window, hidden, then the panel, with its row holding the canvas's
-/// picture and its controls hidden. The glyphs' textures are made here
-/// when the app has an `Assets<Image>`; without one the glyphs' nodes stay
-/// empty.
+/// picture.
 fn spawn_stack(
     mut commands: Commands,
     theme: Res<Theme>,
     panel: Res<ThumbnailPanel>,
     activities: Option<Res<Activities>>,
     record: Option<Res<RecordSettings>>,
-    images: Option<ResMut<Assets<Image>>>,
 ) {
     let palette = theme.palette();
     let settings = activities
         .map(|activities| activities.settings().clone())
         .unwrap_or_default();
     let record = record.map(|record| record.clone()).unwrap_or_default();
-    let glyphs = images.map(|mut images| Glyphs::new(&mut images, *theme));
-    if let Some(glyphs) = &glyphs {
-        commands.insert_resource(glyphs.clone());
-    }
     commands
         .spawn((
             ThumbnailStack,
@@ -515,7 +326,6 @@ fn spawn_stack(
                                 slot.spawn(label_bundle(&palette, None));
                             });
                     });
-                    spawn_controls(panel, &palette, glyphs.as_ref());
                 });
         });
 }
@@ -602,239 +412,15 @@ fn label_bundle(palette: &crate::theme::Palette, label: Option<&str>) -> impl Bu
     )
 }
 
-/// Spawns the controls, not displayed, above the panel being built: the
-/// root out of the layout, and in it the box with the slider, the buttons
-/// and the line.
-fn spawn_controls(
-    panel: &mut ChildSpawnerCommands,
-    palette: &crate::theme::Palette,
-    glyphs: Option<&Glyphs>,
-) {
-    panel
-        .spawn((
-            ControlsRoot,
-            InControls,
-            Node {
-                display: Display::None,
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                right: Val::Px(0.0),
-                bottom: Val::Percent(100.0),
-                padding: UiRect::bottom(Val::Px(CONTROLS_GAP)),
-                justify_content: JustifyContent::Center,
-                ..default()
-            },
-            // So that the pointer in the gap is over the controls, and no
-            // click falls through it to the canvas.
-            Interaction::None,
-            FocusPolicy::Block,
-            Name::new("petritype thumbnail controls"),
-        ))
-        .with_children(|root| {
-            root.spawn((
-                ControlsBox,
-                InControls,
-                Node {
-                    width: Val::Px(CONTROLS_WIDTH),
-                    flex_shrink: 0.0,
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(CONTROLS_ROW_GAP),
-                    padding: UiRect::all(Val::Px(PADDING)),
-                    ..default()
-                },
-                BackgroundColor(palette.bar),
-                Paint::Bar,
-                Interaction::None,
-                FocusPolicy::Block,
-                Name::new("petritype thumbnail controls box"),
-            ))
-            .with_children(|controls| {
-                spawn_slider(controls, palette);
-                controls
-                    .spawn((
-                        Node {
-                            flex_direction: FlexDirection::Row,
-                            column_gap: Val::Px(BUTTON_GAP),
-                            height: Val::Px(BUTTON_HEIGHT),
-                            ..default()
-                        },
-                        Name::new("petritype thumbnail controls buttons"),
-                    ))
-                    .with_children(|row| {
-                        for (button, name) in BUTTONS {
-                            let glyph = glyphs
-                                .and_then(|glyphs| glyphs.of(button, false, HistoryMode::Bins))
-                                .map_or_else(ImageNode::default, |handle| {
-                                    ImageNode::new(handle.clone())
-                                });
-                            row.spawn((
-                                Button,
-                                button,
-                                InControls,
-                                Node {
-                                    width: Val::Px(BUTTON_WIDTH),
-                                    height: Val::Px(BUTTON_HEIGHT),
-                                    flex_shrink: 0.0,
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    ..default()
-                                },
-                                BackgroundColor(palette.button_idle),
-                                Name::new(format!("petritype thumbnail {name}")),
-                            ))
-                            .with_children(|b| {
-                                b.spawn((
-                                    ControlGlyph(button),
-                                    glyph,
-                                    Node {
-                                        width: Val::Px(GLYPH_PX as f32),
-                                        height: Val::Px(GLYPH_PX as f32),
-                                        ..default()
-                                    },
-                                ));
-                            });
-                        }
-                    });
-                controls.spawn((
-                    HistoryTime,
-                    Text::new("live"),
-                    TextFont::from_font_size(LINE_FONT_SIZE),
-                    TextLayout {
-                        linebreak: LineBreak::NoWrap,
-                        ..default()
-                    },
-                    TextColor(palette.text),
-                    Paint::Text,
-                    Node {
-                        height: Val::Px(LINE_HEIGHT),
-                        overflow: Overflow::clip(),
-                        ..default()
-                    },
-                    Name::new("petritype history time"),
-                ));
-            });
-        });
-}
-
-/// Spawns the history's slider, the box's width: the track, with its rail
-/// and thumb.
-fn spawn_slider(controls: &mut ChildSpawnerCommands, palette: &crate::theme::Palette) {
-    controls
-        .spawn((
-            HistoryTrack,
-            InControls,
-            Node {
-                height: Val::Px(SLIDER_HEIGHT),
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            Interaction::None,
-            RelativeCursorPosition::default(),
-            FocusPolicy::Block,
-            Name::new("petritype history track"),
-        ))
-        .with_children(|track| {
-            track.spawn((
-                HistoryRail,
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Px(4.0),
-                    ..default()
-                },
-                BackgroundColor(palette.button_idle),
-            ));
-            track.spawn((
-                HistoryThumb,
-                Node {
-                    position_type: PositionType::Absolute,
-                    top: Val::Px(1.0),
-                    left: Val::Percent(100.0),
-                    margin: UiRect::left(Val::Px(-5.0)),
-                    width: Val::Px(10.0),
-                    height: Val::Px(SLIDER_HEIGHT - 2.0),
-                    border_radius: BorderRadius::MAX,
-                    ..default()
-                },
-                BackgroundColor(palette.button_active),
-            ));
-        });
-}
-
-/// Where along the history's track, 0 to 1, the bin at `position` sits in
-/// the range `first` to `last`.
-pub(crate) fn history_share(position: u64, (first, last): (u64, u64)) -> f32 {
-    if last <= first {
-        return 1.0;
-    }
-    (position.clamp(first, last) - first) as f32 / (last - first) as f32
-}
-
-/// The bin a point `share` of the way along the history's track stands
-/// for, in the range `first` to `last`: the nearest.
-pub(crate) fn history_at(share: f32, (first, last): (u64, u64)) -> u64 {
-    let share = if share.is_finite() {
-        share.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    first + ((last - first) as f32 * share).round() as u64
-}
-
-/// While the history's slider is pressed, its position follows the pointer
-/// along it: a click sets it, and a drag moves it. A press with the history
-/// off turns it on at the newest first.
-fn drag_history(
-    tracks: Query<(&Interaction, &RelativeCursorPosition), With<HistoryTrack>>,
-    activities: Option<Res<Activities>>,
-    record: Option<Res<RecordSettings>>,
-    history: Option<ResMut<History>>,
-) {
-    let Some(mut history) = history else {
-        return;
-    };
-    for (interaction, cursor) in &tracks {
-        if *interaction != Interaction::Pressed {
-            continue;
-        }
-        if !history.is_on()
-            && let (Some(activities), Some(record)) = (activities.as_deref(), record.as_deref())
-        {
-            history.turn_on_at_newest(activities, record);
-        }
-        if !history.is_on() {
-            continue;
-        }
-        let (Some(at), Some(range)) = (cursor.normalized, history.range()) else {
-            continue;
-        };
-        // From the left end, 0, to the right, 1: Bevy measures it from the
-        // node's centre.
-        let wanted = history_at(at.x + 0.5, range);
-        if history.position() != wanted {
-            history.seek(wanted);
-        }
-    }
-}
-
-/// Shows what the history is at on the panel and in its controls: the
-/// canvas's picture outlined while it is on, and no other, the slider's
-/// thumb at the position (at the newest while it is off), the line's text,
-/// play's glyph and the mode's, and the rail and the thumb in the theme's
-/// colours.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn show_controls(
+/// Outlines the canvas's picture while the history is on, and no other, in
+/// the theme's active colour: the history is the canvas's.
+fn outline_history(
     mut commands: Commands,
     history: Option<Res<History>>,
     theme: Res<Theme>,
     mut pictures: Query<(Entity, &ThumbnailPicture, Option<&mut Outline>)>,
-    mut thumbs: Query<(&mut Node, &mut BackgroundColor), With<HistoryThumb>>,
-    mut rails: Query<&mut BackgroundColor, (With<HistoryRail>, Without<HistoryThumb>)>,
-    mut lines: Query<&mut Text, With<HistoryTime>>,
-    glyphs: Option<Res<Glyphs>>,
-    mut images: Query<(&ControlGlyph, &mut ImageNode)>,
 ) {
-    let history = history.as_deref();
-    let on = history.is_some_and(History::is_on);
+    let on = history.as_deref().is_some_and(History::is_on);
     let palette = theme.palette();
     for (picture, shown, outline) in &mut pictures {
         let outlined = on && shown.of == PictureOf::Canvas;
@@ -855,46 +441,6 @@ fn show_controls(
                 commands.entity(picture).remove::<Outline>();
             }
             (false, None) => {}
-        }
-    }
-    let share = history.filter(|_| on).map_or(1.0, |history| {
-        history
-            .range()
-            .map_or(1.0, |range| history_share(history.position(), range))
-    });
-    let left = Val::Percent(100.0 * share);
-    for (mut node, mut colour) in &mut thumbs {
-        if node.left != left {
-            node.left = left;
-        }
-        if colour.0 != palette.button_active {
-            colour.0 = palette.button_active;
-        }
-    }
-    for mut colour in &mut rails {
-        if colour.0 != palette.button_idle {
-            colour.0 = palette.button_idle;
-        }
-    }
-    let line = match history.filter(|_| on) {
-        Some(history) => history.time_text(),
-        None => "live".to_string(),
-    };
-    for mut text in &mut lines {
-        if text.0 != line {
-            text.0.clone_from(&line);
-        }
-    }
-    let Some(glyphs) = glyphs else {
-        return;
-    };
-    let playing = history.is_some_and(History::is_playing);
-    let mode = history.map_or(HistoryMode::default(), History::mode);
-    for (&ControlGlyph(button), mut node) in &mut images {
-        if let Some(glyph) = glyphs.of(button, playing, mode)
-            && node.image != *glyph
-        {
-            node.image = glyph.clone();
         }
     }
 }
@@ -931,6 +477,7 @@ fn plan_row<'a>(
     activities: Option<&'a Activities>,
     name: impl Fn(PictureOf) -> String,
     shared: impl Fn(InnerViewId) -> bool,
+    hidden: impl Fn(InnerViewId) -> bool,
 ) -> Vec<Planned<'a>> {
     let Some(activities) = activities else {
         return Vec::new();
@@ -938,9 +485,12 @@ fn plan_row<'a>(
     let Some(canvas) = activities.canvas() else {
         return Vec::new();
     };
+    // A level the side panel went down from has no picture of its own: the
+    // panel's is the net it shows (DESIGN §3.5).
     let panes = activities
         .views()
         .filter(|_| panel.thumbnails_for_panes)
+        .filter(|(id, _)| !hidden(*id))
         .map(|(id, shown)| (PictureOf::Pane(id), shown));
     let nets: Vec<(PictureOf, &NetActivity)> = std::iter::once((PictureOf::Canvas, canvas))
         .chain(panes)
@@ -1044,38 +594,29 @@ fn panel_size(row: Vec2) -> Vec2 {
     )
 }
 
-/// How far left of centred the controls' box stands over a panel
-/// `panel_width` wide: none while it overhangs the panel's right edge by no
-/// more than the margin less [`CONTROLS_GAP`], and the rest otherwise, so
-/// that it stays [`CONTROLS_GAP`] inside the canvas's right edge.
-fn controls_shift(panel_width: f32) -> f32 {
-    let overhang = ((CONTROLS_WIDTH - panel_width) / 2.0).max(0.0);
-    (overhang - (MARGIN - CONTROLS_GAP)).max(0.0)
-}
-
 /// The settings window's greatest height in a window `window_height`
-/// high: the room between the control bar's bottom and the controls' top
-/// over a panel `panel_height` high, less [`MARGIN`] each side, or with the
-/// panel hidden, `None`, the room down to the stack's bottom less the
-/// margin under the bar.
+/// high: the room between the control bar's bottom and the top of a panel
+/// `panel_height` high, less [`MARGIN`] under the bar and [`STACK_GAP`]
+/// over the panel, or with the panel hidden, `None`, the room down to the
+/// stack's bottom less the margin under the bar.
 pub(crate) fn settings_cap(window_height: f32, panel_height: Option<f32>) -> f32 {
     let bottom = window_height - MARGIN;
     let room = match panel_height {
-        Some(panel) => bottom - panel - CONTROLS_GAP - CONTROLS_HEIGHT - BAR_HEIGHT - 2.0 * MARGIN,
+        Some(panel) => bottom - panel - STACK_GAP - BAR_HEIGHT - MARGIN,
         None => bottom - BAR_HEIGHT - MARGIN,
     };
     room.max(0.0)
 }
 
 /// Keeps the stack at the canvas's bottom-right corner, left of the
-/// inspector and the side panel while they are open; the panel shown while
-/// it is open and there is a net to show; the controls' box on the canvas,
-/// over the panel round the row [`plan_row`] gives; and the settings
-/// window's height capped to the room the primary window leaves it.
+/// inspector and the side panel while they are open, at the widths they
+/// are drawn at; the panel shown while it is open and there is a net to
+/// show; and the settings window's height capped to the room the primary
+/// window leaves it over the panel round the row [`plan_row`] gives.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn place_stack(
     panel: Res<ThumbnailPanel>,
-    inspector: Res<Inspector>,
+    edges: CanvasEdges,
     side: Res<SidePanel>,
     inner_windows: Res<InnerWindows>,
     activities: Option<Res<Activities>>,
@@ -1083,25 +624,16 @@ fn place_stack(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut stacks: Query<&mut Node, With<ThumbnailStack>>,
     mut roots: Query<&mut Node, (With<ThumbnailPanelRoot>, Without<ThumbnailStack>)>,
-    mut boxes: Query<
-        &mut Node,
-        (
-            With<ControlsBox>,
-            Without<ThumbnailStack>,
-            Without<ThumbnailPanelRoot>,
-        ),
-    >,
     mut settings: Query<
         &mut Node,
         (
             With<ActivityWindowRoot>,
             Without<ThumbnailStack>,
             Without<ThumbnailPanelRoot>,
-            Without<ControlsBox>,
         ),
     >,
 ) {
-    let right = Val::Px(MARGIN + canvas_right_inset(inspector.open, side.open));
+    let right = Val::Px(MARGIN + edges.get().right());
     for mut node in &mut stacks {
         if node.right != right {
             node.right = right;
@@ -1120,214 +652,15 @@ fn place_stack(
         activities,
         |of| name_of(inner.get(), of),
         |view| in_panel_and_window(&side, &inner_windows, view),
+        |view| side.hides(view),
     );
     let size = panel_size(row_size(&row));
-    let left = Val::Px(-controls_shift(size.x));
-    for mut node in &mut boxes {
-        if node.left != left {
-            node.left = left;
-        }
-    }
     let cap = windows.single().map_or(Val::Auto, |window| {
         Val::Px(settings_cap(window.height(), shown.then_some(size.y)))
     });
     for mut node in &mut settings {
         if node.max_height != cap {
             node.max_height = cap;
-        }
-    }
-}
-
-/// Shows the controls while the pointer is over the panel: its padding, the
-/// thumbnail, or the controls' root (the gap under the box included), the
-/// box, the slider or a button; and while the slider is pressed, wherever
-/// the pointer has gone since. Bevy UI hovers the topmost of these alone,
-/// and a node not displayed is under no pointer, so the pointer on the
-/// hidden controls' spot hovers nothing of these, and the pointer coming
-/// up from the panel finds them shown.
-#[allow(clippy::type_complexity)]
-fn show_controls_root(
-    over: Query<
-        &Interaction,
-        Or<(
-            With<ThumbnailPanelRoot>,
-            With<ThumbnailPicture>,
-            With<InControls>,
-        )>,
-    >,
-    mut roots: Query<&mut Node, With<ControlsRoot>>,
-) {
-    let wanted = if over.iter().any(|i| *i != Interaction::None) {
-        Display::Flex
-    } else {
-        Display::None
-    };
-    for mut node in &mut roots {
-        if node.display != wanted {
-            node.display = wanted;
-        }
-    }
-}
-
-/// The colour the glyphs are drawn in under `theme`: its button text
-/// colour, as sRGB bytes.
-fn glyph_colour(theme: Theme) -> [u8; 3] {
-    let [red, green, blue, _] = theme.palette().button_text.to_srgba().to_u8_array();
-    [red, green, blue]
-}
-
-/// A glyph's texture under `theme`, `size` pixels square, of the shape
-/// `inside` describes.
-fn glyph_image(size: u32, theme: Theme, inside: impl Fn(Vec2, f32) -> bool) -> Image {
-    Image::new(
-        Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        glyph_pixels(size, glyph_colour(theme), inside),
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    )
-}
-
-/// A glyph `size` pixels square in `colour`, as RGBA bytes row by row.
-/// `inside` says whether a point is in the shape, given the point from the
-/// centre, `y` down, and half the size. Each pixel's alpha is the share of
-/// it the shape covers, from four samples each way, so that the edges are
-/// smooth; its colour is `colour` throughout.
-fn glyph_pixels(
-    size: u32,
-    [red, green, blue]: [u8; 3],
-    inside: impl Fn(Vec2, f32) -> bool,
-) -> Vec<u8> {
-    const SAMPLES: u32 = 4;
-    let half = size as f32 / 2.0;
-    let mut bytes = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let mut covered = 0;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let at = Vec2::new(
-                        x as f32 + (sx as f32 + 0.5) / SAMPLES as f32 - half,
-                        y as f32 + (sy as f32 + 0.5) / SAMPLES as f32 - half,
-                    );
-                    covered += u32::from(inside(at, half));
-                }
-            }
-            let alpha = (covered * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES);
-            bytes.extend_from_slice(&[red, green, blue, alpha as u8]);
-        }
-    }
-    bytes
-}
-
-/// How thick the strokes of the chevrons, the hourglass's bars and the
-/// ladder are, in pixels.
-const STROKE: f32 = 2.0;
-
-/// How far `at` is from the segment `a` to `b`.
-fn segment_distance(at: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let along = b - a;
-    let t = (at - a).dot(along) / along.length_squared().max(f32::EPSILON);
-    at.distance(a + along * t.clamp(0.0, 1.0))
-}
-
-/// The cog: a ring round a hole, with eight teeth out to the edge along the
-/// axes and the diagonals.
-fn cog_inside(at: Vec2, half: f32) -> bool {
-    // As shares of half the size: the hole's radius, the ring's, how far
-    // the teeth reach, and half a tooth's width.
-    let (hole, ring, reach, tooth) = (0.34 * half, 0.66 * half, half, 0.2 * half);
-    let r = at.length();
-    if r < hole || r > reach {
-        return false;
-    }
-    r <= ring
-        || (0..8).any(|k| {
-            let axis = Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4);
-            at.dot(axis) > 0.0 && at.perp_dot(axis).abs() <= tooth
-        })
-}
-
-/// The play glyph: a solid triangle pointing right, its base at the left.
-fn play_inside(at: Vec2, half: f32) -> bool {
-    let (base, tip, height) = (-0.7 * half, 0.8 * half, 0.8 * half);
-    at.x >= base && at.y.abs() <= height * (tip - at.x) / (tip - base)
-}
-
-/// The pause glyph: two upright bars, a gap between them a fifth of the
-/// width.
-fn pause_inside(at: Vec2, half: f32) -> bool {
-    (0.2 * half..=0.8 * half).contains(&at.x.abs()) && at.y.abs() <= 0.8 * half
-}
-
-/// A step forward, `›`: two strokes from the top left to the middle right
-/// and on to the bottom left.
-fn forward_inside(at: Vec2, half: f32) -> bool {
-    let (top, tip, bottom) = (
-        Vec2::new(-0.3 * half, -0.7 * half),
-        Vec2::new(0.3 * half, 0.0),
-        Vec2::new(-0.3 * half, 0.7 * half),
-    );
-    segment_distance(at, top, tip).min(segment_distance(at, tip, bottom)) <= STROKE / 2.0
-}
-
-/// A step back, `‹`: the step forward mirrored.
-fn back_inside(at: Vec2, half: f32) -> bool {
-    forward_inside(Vec2::new(-at.x, at.y), half)
-}
-
-/// The jump to the newest, `»`: two steps forward side by side.
-fn newest_inside(at: Vec2, half: f32) -> bool {
-    [-0.4, 0.4]
-        .iter()
-        .any(|&dx| forward_inside(at - Vec2::new(dx * half, 0.0), half))
-}
-
-/// The jump to the oldest, `«`: the jump to the newest mirrored.
-fn oldest_inside(at: Vec2, half: f32) -> bool {
-    newest_inside(Vec2::new(-at.x, at.y), half)
-}
-
-/// By time: an hourglass, two solid triangles tip to tip at the centre,
-/// with a bar along each base.
-fn hourglass_inside(at: Vec2, half: f32) -> bool {
-    let (base, span) = (0.8 * half, 0.6 * half);
-    let (x, y) = (at.x.abs(), at.y.abs());
-    let glass = y <= base && x <= span * y / base;
-    let bar = (y - base).abs() <= STROKE / 2.0 && x <= span;
-    glass || bar
-}
-
-/// By event: a ladder, two uprights and three rungs between them.
-fn ladder_inside(at: Vec2, half: f32) -> bool {
-    let (rail, reach) = (0.45 * half, 0.85 * half);
-    let upright = (at.x.abs() - rail).abs() <= STROKE / 2.0 && at.y.abs() <= reach;
-    let rung = at.x.abs() <= rail
-        && [-0.5, 0.0, 0.5]
-            .iter()
-            .any(|&y| (at.y - y * half).abs() <= STROKE / 2.0);
-    upright || rung
-}
-
-/// Paints every glyph again in the theme's button text colour, when the
-/// theme changes. Each texture keeps its handle; without an
-/// `Assets<Image>` there is no texture to paint.
-fn paint_glyphs(
-    theme: Res<Theme>,
-    glyphs: Option<Res<Glyphs>>,
-    images: Option<ResMut<Assets<Image>>>,
-) {
-    let (Some(glyphs), Some(mut images)) = (glyphs, images) else {
-        return;
-    };
-    let colour = glyph_colour(*theme);
-    for (handle, inside) in glyphs.shapes() {
-        if let Some(mut image) = images.get_mut(handle) {
-            image.data = Some(glyph_pixels(GLYPH_PX, colour, inside));
         }
     }
 }
@@ -1349,7 +682,7 @@ fn show_row(
     canvas_image: Option<Res<ThumbnailImage>>,
     inner: InnerNets,
     (side, inner_windows): (Res<SidePanel>, Res<InnerWindows>),
-    theme: Res<Theme>,
+    (theme, folds): (Res<Theme>, Option<Res<crate::pane_history::PaneFolds>>),
     mut images: Option<ResMut<Assets<Image>>>,
     rows: Query<(Entity, Option<&Children>), With<ThumbnailRow>>,
     slots: Query<(&PictureSlot, &Children)>,
@@ -1364,9 +697,11 @@ fn show_row(
         activities.as_deref(),
         |of| name_of(inner.get(), of),
         |view| in_panel_and_window(&side, &inner_windows, view),
+        |view| side.hides(view),
     );
     let theme = *theme;
     let palette = theme.palette();
+    let folds = folds.as_deref();
     // The columns there are, in the row's order.
     let there: Vec<(Entity, PictureOf)> = children
         .into_iter()
@@ -1401,7 +736,7 @@ fn show_row(
             .map_or_else(ImageNode::default, |images| {
                 let mut fresh = blank_picture(theme);
                 paint_picture(
-                    planned.net.activity(),
+                    painted(folds, planned.of, planned.net),
                     planned.net.grid(),
                     theme,
                     &mut fresh,
@@ -1451,7 +786,8 @@ fn show_row(
                     }
                     PictureOf::Pane(_) => {
                         if let Some(images) = images.as_deref_mut() {
-                            paint_pane(planned.net, theme, &mut image, images);
+                            let activity = painted(folds, planned.of, planned.net);
+                            paint_pane(activity, planned.net, theme, &mut image, images);
                         }
                     }
                 }
@@ -1473,15 +809,38 @@ fn size_node(node: &mut Node, size: Vec2) {
     }
 }
 
-/// Paints a pane's picture again from `net`'s live model and grid, giving
-/// it a texture first if it has none of its own: a picture spawned before
-/// the app had images has the default handle.
-fn paint_pane(net: &NetActivity, theme: Theme, image: &mut ImageNode, images: &mut Assets<Image>) {
+/// What a picture of `net` paints: for a pane, its net's fold at the
+/// history's moment while it has one (DESIGN §3.14), and otherwise its
+/// live model.
+fn painted<'a>(
+    folds: Option<&'a crate::pane_history::PaneFolds>,
+    of: PictureOf,
+    net: &'a NetActivity,
+) -> &'a petritype_activity::Activity {
+    match of {
+        PictureOf::Pane(id) => folds
+            .and_then(|folds| folds.of_view(id))
+            .map_or_else(|| net.activity(), |fold| &fold.activity),
+        PictureOf::Canvas => net.activity(),
+    }
+}
+
+/// Paints a pane's picture again from `activity`, its live model or its
+/// fold at the history's moment, on `net`'s grid, giving it a texture first
+/// if it has none of its own: a picture spawned before the app had images
+/// has the default handle.
+fn paint_pane(
+    activity: &petritype_activity::Activity,
+    net: &NetActivity,
+    theme: Theme,
+    image: &mut ImageNode,
+    images: &mut Assets<Image>,
+) {
     if image.image == Handle::default() || !images.contains(&image.image) {
         image.image = images.add(blank_picture(theme));
     }
     if let Some(mut texture) = images.get_mut(&image.image) {
-        paint_picture(net.activity(), net.grid(), theme, &mut texture);
+        paint_picture(activity, net.grid(), theme, &mut texture);
     }
 }
 
@@ -1536,12 +895,7 @@ fn click_thumbnail(
     >,
     activities: Option<Res<Activities>>,
     layout: Res<LayoutRes>,
-    (inspector, side, filter_bar, margin): (
-        Res<Inspector>,
-        Res<SidePanel>,
-        Option<Res<FilterBar>>,
-        Option<Res<FitMargin>>,
-    ),
+    (edges, margin): (CanvasEdges, Option<Res<FitMargin>>),
     primary: Query<(Entity, &Window), With<PrimaryWindow>>,
     windows: Query<&Window>,
     mut view: ResMut<ViewCamera>,
@@ -1591,12 +945,7 @@ fn click_thumbnail(
                     let at = primary.single().map_or(target, |(_, window)| {
                         let size = window.size();
                         let margin = margin.as_deref().copied().unwrap_or_default();
-                        let room = margin.shrink(canvas_room(
-                            size,
-                            inspector.open,
-                            side.open,
-                            filter_bar.as_deref().is_some_and(|bar| bar.open),
-                        ));
+                        let room = margin.shrink(canvas_room(size, edges.get()));
                         centre_in_room(target, room, size, ortho.scale)
                     });
                     transform.translation.x = at.x;
@@ -1676,37 +1025,6 @@ mod tests {
     }
 
     #[test]
-    fn the_history_track_maps_its_ends_to_the_oldest_and_newest_bins() {
-        assert_eq!(history_share(10, (10, 20)), 0.0);
-        assert_eq!(history_share(20, (10, 20)), 1.0);
-        assert_eq!(history_share(15, (10, 20)), 0.5);
-        assert_eq!(history_share(3, (10, 20)), 0.0, "clamped to the oldest");
-        assert_eq!(history_share(7, (7, 7)), 1.0, "one bin: at the end");
-        assert_eq!(history_at(0.0, (10, 20)), 10);
-        assert_eq!(history_at(1.0, (10, 20)), 20);
-        assert_eq!(history_at(0.46, (10, 20)), 15, "the nearest");
-        assert_eq!(history_at(-1.0, (10, 20)), 10);
-        assert_eq!(history_at(f32::NAN, (10, 20)), 20);
-        for position in 10..=20 {
-            assert_eq!(
-                history_at(history_share(position, (10, 20)), (10, 20)),
-                position
-            );
-        }
-    }
-
-    #[test]
-    fn the_history_time_is_minutes_seconds_and_tenths() {
-        use std::time::Duration;
-
-        use crate::thumbnail::clock_text;
-        assert_eq!(clock_text(Duration::ZERO), "0:00.0");
-        assert_eq!(clock_text(Duration::from_millis(5_370)), "0:05.3");
-        assert_eq!(clock_text(Duration::from_secs(600)), "10:00.0");
-        assert_eq!(clock_text(Duration::from_millis(3_661_900)), "61:01.9");
-    }
-
-    #[test]
     fn a_press_lands_on_the_cell_under_it() {
         // A grid of 3 by 2, measured from the centre.
         assert_eq!(cell_at(Vec2::new(-0.5, -0.5), 3, 2), Some((0, 0)));
@@ -1718,273 +1036,12 @@ mod tests {
         assert_eq!(cell_at(Vec2::ZERO, 0, 0), None, "an empty grid");
     }
 
-    /// The alpha of the pixel under `at`, measured from the glyph's centre.
-    fn alpha(pixels: &[u8], size: u32, at: Vec2) -> u8 {
-        let half = size as f32 / 2.0;
-        let (x, y) = ((at.x + half).floor() as u32, (at.y + half).floor() as u32);
-        pixels[((y * size + x) * 4 + 3) as usize]
-    }
-
     #[test]
-    fn the_cog_is_a_ring_with_eight_teeth_round_a_hole() {
-        const COG_PX: u32 = GLYPH_PX;
-        let pixels = glyph_pixels(COG_PX, [10, 20, 30], cog_inside);
-        assert_eq!(pixels.len(), (COG_PX * COG_PX * 4) as usize);
-        for pixel in pixels.chunks(4) {
-            assert_eq!(&pixel[..3], &[10, 20, 30], "one colour throughout");
-        }
-        let half = COG_PX as f32 / 2.0;
-        assert_eq!(alpha(&pixels, COG_PX, Vec2::ZERO), 0, "the hole");
-        assert_eq!(
-            alpha(&pixels, COG_PX, Vec2::new(-half, -half)),
-            0,
-            "a corner"
-        );
-        // The ring, between two teeth.
-        let between = Vec2::from_angle(std::f32::consts::PI / 8.0);
-        assert_eq!(alpha(&pixels, COG_PX, between * 0.5 * half), 255);
-        // Round a circle through the teeth, outside the ring: eight runs lit.
-        let mut runs = 0;
-        let mut was = false;
-        for step in 0..360 {
-            let angle = (step as f32).to_radians();
-            let lit = alpha(&pixels, COG_PX, Vec2::from_angle(angle) * 0.85 * half) > 127;
-            if lit && !was {
-                runs += 1;
-            }
-            was = lit;
-        }
-        // A tooth at the start of the circle is counted where it ends.
-        let first = alpha(&pixels, COG_PX, Vec2::new(0.85 * half, 0.0)) > 127;
-        if first && was {
-            runs -= 1;
-        }
-        assert_eq!(runs, 8, "eight teeth");
-    }
-
-    #[test]
-    fn the_play_glyph_is_a_solid_triangle_and_the_pause_glyph_two_bars() {
-        let size = GLYPH_PX;
-        let half = size as f32 / 2.0;
-        let play = glyph_pixels(size, [1, 2, 3], play_inside);
-        assert_eq!(play.len(), (size * size * 4) as usize);
-        assert_eq!(alpha(&play, size, Vec2::ZERO), 255, "the middle is solid");
-        assert_eq!(
-            alpha(&play, size, Vec2::new(-0.5 * half, -0.55 * half)),
-            255,
-            "the base is tall"
-        );
-        assert_eq!(
-            alpha(&play, size, Vec2::new(0.9 * half, -0.9 * half)),
-            0,
-            "the top-right corner is outside the triangle"
-        );
-        assert_eq!(
-            alpha(&play, size, Vec2::new(0.9 * half, 0.9 * half)),
-            0,
-            "the bottom-right corner is outside the triangle"
-        );
-        assert_eq!(
-            alpha(&play, size, Vec2::new(-0.9 * half, 0.0)),
-            0,
-            "left of the base"
-        );
-        let pause = glyph_pixels(size, [1, 2, 3], pause_inside);
-        assert_eq!(
-            alpha(&pause, size, Vec2::ZERO),
-            0,
-            "the gap between the bars"
-        );
-        for x in [-0.4 * half, 0.4 * half] {
-            assert_eq!(alpha(&pause, size, Vec2::new(x, 0.0)), 255, "a bar");
-            assert_eq!(
-                alpha(&pause, size, Vec2::new(x, -0.95 * half)),
-                0,
-                "above a bar"
-            );
-        }
-        assert_eq!(
-            alpha(&pause, size, Vec2::new(-0.9 * half, 0.0)),
-            0,
-            "left of the bars"
-        );
-    }
-
-    /// Whether the pixel under each point is lit (`true`, at least three
-    /// quarters covered) or dark (`false`, at most a quarter), in a glyph of
-    /// `inside` at [`GLYPH_PX`], the points as shares of half the size.
-    fn assert_shape(what: &str, inside: Shape, points: &[((f32, f32), bool)]) {
-        let pixels = glyph_pixels(GLYPH_PX, [1, 2, 3], inside);
-        assert_eq!(pixels.len(), (GLYPH_PX * GLYPH_PX * 4) as usize);
-        let half = GLYPH_PX as f32 / 2.0;
-        for &((x, y), lit) in points {
-            let a = alpha(&pixels, GLYPH_PX, Vec2::new(x * half, y * half));
-            if lit {
-                assert!(a >= 191, "{what}: ({x}, {y}) lit, alpha {a}");
-            } else {
-                assert!(a <= 64, "{what}: ({x}, {y}) dark, alpha {a}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_chevrons_point_the_way_they_step_and_the_jumps_are_two_of_them() {
-        // `›`: the ends at the left, the tip at the right, open between.
-        let forward = [
-            ((-0.3, -0.7), true),
-            ((0.0, -0.35), true),
-            ((0.3, 0.0), true),
-            ((0.0, 0.35), true),
-            ((-0.3, 0.7), true),
-            ((-0.3, 0.0), false),
-            ((0.7, 0.0), false),
-            ((0.3, -0.7), false),
-            ((-0.9, -0.9), false),
-        ];
-        assert_shape("forward", forward_inside, &forward);
-        let mirrored: Vec<_> = forward
-            .iter()
-            .map(|&((x, y), lit)| ((-x, y), lit))
-            .collect();
-        assert_shape("back", back_inside, &mirrored);
-        // `»`: a chevron's tip at each offset, and the gap between their
-        // ends and the left one's tip.
-        let newest = [
-            ((-0.1, 0.0), true),
-            ((0.7, 0.0), true),
-            ((-0.7, -0.7), true),
-            ((0.1, 0.7), true),
-            ((-0.7, 0.0), false),
-            ((0.3, 0.0), false),
-            ((0.9, -0.7), false),
-        ];
-        assert_shape("newest", newest_inside, &newest);
-        let mirrored: Vec<_> = newest.iter().map(|&((x, y), lit)| ((-x, y), lit)).collect();
-        assert_shape("oldest", oldest_inside, &mirrored);
-    }
-
-    #[test]
-    fn the_hourglass_is_two_triangles_tip_to_tip_between_two_bars_and_the_ladder_two_uprights_and_three_rungs()
-     {
-        let hourglass = [
-            ((0.3, 0.0), false),
-            ((0.0, -0.5), true),
-            ((0.0, 0.5), true),
-            ((0.5, -0.8), true),
-            ((-0.5, 0.8), true),
-            ((0.5, 0.0), false),
-            ((-0.5, 0.0), false),
-            ((0.9, -0.8), false),
-            ((0.8, 0.5), false),
-        ];
-        assert_shape("hourglass", hourglass_inside, &hourglass);
-        let ladder = [
-            ((-0.45, 0.25), true),
-            ((0.45, -0.75), true),
-            ((0.0, -0.5), true),
-            ((0.0, 0.0), true),
-            ((0.0, 0.5), true),
-            ((0.0, 0.25), false),
-            ((0.0, -0.25), false),
-            ((0.8, 0.0), false),
-            ((0.0, 0.85), false),
-            ((-0.45, -0.98), false),
-        ];
-        assert_shape("ladder", ladder_inside, &ladder);
-    }
-
-    #[test]
-    fn every_glyph_takes_the_themes_button_text_colour_and_again_when_the_theme_toggles() {
-        let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
-            .insert_resource(Theme::Dark)
-            .add_systems(Update, paint_glyphs.run_if(resource_changed::<Theme>));
-        let glyphs = Glyphs::new(
-            &mut app.world_mut().resource_mut::<Assets<Image>>(),
-            Theme::Dark,
-        );
-        app.insert_resource(glyphs.clone());
-        app.update();
-        let colour = |app: &App, handle: &Handle<Image>| {
-            let image = app
-                .world()
-                .resource::<Assets<Image>>()
-                .get(handle)
-                .expect("the glyph's texture");
-            assert_eq!(
-                image.texture_descriptor.size.width, GLYPH_PX,
-                "every glyph {GLYPH_PX} square"
-            );
-            let data = image.data.as_ref().expect("pixels");
-            [data[0], data[1], data[2]]
-        };
-        let handles: Vec<Handle<Image>> = glyphs
-            .shapes()
-            .iter()
-            .map(|(handle, _)| (*handle).clone())
-            .collect();
-        let distinct: std::collections::HashSet<_> = handles.iter().map(Handle::id).collect();
-        assert_eq!(distinct.len(), 9, "a texture per shape");
-        for handle in &handles {
-            assert_eq!(colour(&app, handle), glyph_colour(Theme::Dark));
-        }
-        *app.world_mut().resource_mut::<Theme>() = Theme::Light;
-        app.update();
-        for handle in &handles {
-            assert_eq!(colour(&app, handle), glyph_colour(Theme::Light));
-        }
-        assert_ne!(glyph_colour(Theme::Light), glyph_colour(Theme::Dark));
-        // Each button shows its glyph, play and the mode by the history.
-        for (button, _) in BUTTONS {
-            assert!(
-                glyphs.of(button, false, HistoryMode::Bins).is_some(),
-                "{button:?}"
-            );
-        }
-        assert_eq!(
-            glyphs.of(ControlButton::Play, false, HistoryMode::Bins),
-            Some(&glyphs.play)
-        );
-        assert_eq!(
-            glyphs.of(ControlButton::Play, true, HistoryMode::Bins),
-            Some(&glyphs.pause)
-        );
-        assert_eq!(
-            glyphs.of(ControlButton::HistoryMode, false, HistoryMode::Bins),
-            Some(&glyphs.by_time)
-        );
-        assert_eq!(
-            glyphs.of(ControlButton::HistoryMode, false, HistoryMode::Events),
-            Some(&glyphs.by_event)
-        );
-    }
-
-    #[test]
-    fn the_controls_box_is_the_buttons_and_the_rows_and_stays_on_the_canvas() {
-        assert_eq!(
-            CONTROLS_WIDTH, 176.0,
-            "seven buttons, six gaps, the padding"
-        );
-        assert_eq!(CONTROLS_HEIGHT, 63.0, "three rows, two gaps, the padding");
-        assert_eq!(STACK_GAP, 70.0);
-        // Centred while it overhangs the panel by no more than the margin
-        // less the gap, then shifted left by the rest.
-        assert_eq!(controls_shift(400.0), 0.0, "narrower than the panel");
-        assert_eq!(controls_shift(CONTROLS_WIDTH), 0.0);
-        assert_eq!(
-            controls_shift(CONTROLS_WIDTH - 12.0),
-            0.0,
-            "6 over each side"
-        );
-        assert_eq!(controls_shift(CONTROLS_WIDTH - 20.0), 4.0);
-        assert_eq!(
-            controls_shift(MIN_WIDTH),
-            62.0,
-            "68 over each side, 62 back"
-        );
-        // The window's cap: the room between the bar and the controls, less
-        // a margin each side.
-        assert_eq!(settings_cap(720.0, Some(112.0)), 479.0);
+    fn the_settings_window_stands_a_margin_over_the_panel_capped_clear_of_the_bar() {
+        assert_eq!(STACK_GAP, 8.0, "the margin");
+        // The window's cap: the room between the bar and the panel, less
+        // the margin under the bar and the gap over the panel.
+        assert_eq!(settings_cap(720.0, Some(112.0)), 544.0);
         assert_eq!(settings_cap(720.0, None), 664.0);
         assert_eq!(settings_cap(100.0, Some(112.0)), 0.0);
     }

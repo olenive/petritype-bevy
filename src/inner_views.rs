@@ -18,12 +18,15 @@ use bevy::window::Window;
 use petritype::{PlaceId, TokenId};
 use petritype_layout::PlaceKind;
 
-use crate::inner_nets::{Holder, InnerNetsMut, Inners};
+use crate::histories::{Histories, open_from_history};
+use crate::history_view::{HiddenForHistory, HistoryDisc, HistoryToken};
+use crate::inner_nets::{Holder, InnerNetsMut, Inners, InnersMut};
 use crate::pane::{OuterNotes, Pane, PaneSlots, inner_status_line, spawn_pane};
 use crate::reader::NetView;
 use crate::remote::{GONE, InnerStatus, InnerViewId, RemoteNet};
 use crate::selection::{CanvasClick, Inspector, Selection, pick};
-use crate::view::{InPane, PlaceView, TokenOverflow, TokenView, TransitionView};
+use crate::thumbnail::{Activities, DrawingSource};
+use crate::view::{CountShown, InPane, PlaceView, TokenOverflow, TokenView, TransitionView};
 
 /// What the side panel says while no token that holds nets is selected.
 pub(crate) const NOTHING_TO_SHOW: &str = "Select a token that holds nets to see inside it.";
@@ -70,17 +73,134 @@ pub struct SidePanel {
     following: Option<(PlaceId, Holder)>,
     /// The net the inspector last chose for a token.
     chosen: Option<((PlaceId, TokenId), usize)>,
-    /// The inner view it holds.
-    view: Option<InnerViewId>,
+    /// The views it holds: the one opened on what it follows, its root, and
+    /// the ones it went down to from there.
+    drill: Option<Drill>,
     /// Why it shows nothing, when there is more to say than that nothing
     /// is selected.
     reason: Option<String>,
+    /// What its status line says of the last move down or up that did
+    /// nothing, until the next move: why not.
+    notice: Option<String>,
+    /// A move down asked for, to the net a token holds or a subnet place's
+    /// subnet in the net it shows, made in the next frame.
+    down: Option<(PlaceId, Option<TokenId>)>,
+    /// A move up asked for, made in the next frame.
+    up: bool,
+}
+
+/// What the side panel's Up says, dim, at its root, and its status line
+/// when asked to go up from there: it never goes above the net it was
+/// opened on.
+pub(crate) const AT_ROOT: &str = "the side panel is at the net it was opened on";
+
+/// A view of nets that goes down from a root and back up to it, never
+/// above: the view opened on what a presentation follows, its **root**, and
+/// the views opened below it, one level at a time, each in the net of the
+/// one above (DESIGN §3.5). Each is held once. What the side panel shows;
+/// an inner window could hold one too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Drill {
+    root: InnerViewId,
+    below: Vec<InnerViewId>,
+}
+
+impl Drill {
+    /// At `root`, with nothing below it.
+    pub(crate) fn new(root: InnerViewId) -> Self {
+        Self {
+            root,
+            below: Vec::new(),
+        }
+    }
+
+    /// The view shown: the deepest it went down to, or its root.
+    pub(crate) fn shown(&self) -> InnerViewId {
+        self.below.last().copied().unwrap_or(self.root)
+    }
+
+    /// The view it was opened on.
+    pub(crate) fn root(&self) -> InnerViewId {
+        self.root
+    }
+
+    /// Whether it shows its root.
+    pub(crate) fn at_root(&self) -> bool {
+        self.below.is_empty()
+    }
+
+    /// Goes down to `view`, opened in the net of the one shown.
+    pub(crate) fn down(&mut self, view: InnerViewId) {
+        self.below.push(view);
+    }
+
+    /// Goes one level back up, handing back the view left, for its holder
+    /// to let go; `None` at the root, which it never leaves.
+    pub(crate) fn up(&mut self) -> Option<InnerViewId> {
+        self.below.pop()
+    }
+
+    /// Every view it holds, the deepest first: the order to let them go.
+    pub(crate) fn deepest_first(&self) -> impl Iterator<Item = InnerViewId> + '_ {
+        self.below
+            .iter()
+            .rev()
+            .copied()
+            .chain(std::iter::once(self.root))
+    }
+
+    /// Whether it holds `view` without showing it: its root or a level
+    /// above the one shown.
+    pub(crate) fn hides(&self, view: InnerViewId) -> bool {
+        view != self.shown() && (view == self.root || self.below.contains(&view))
+    }
 }
 
 impl SidePanel {
-    /// The inner view it shows, if any.
+    /// The inner view it shows, if any: the net it was opened on, or the
+    /// one it went down to from there.
     pub fn view(&self) -> Option<InnerViewId> {
-        self.view
+        self.drill.as_ref().map(Drill::shown)
+    }
+
+    /// The inner view it was opened on, for what it follows on the canvas:
+    /// its root, above which it never goes.
+    pub fn root(&self) -> Option<InnerViewId> {
+        self.drill.as_ref().map(Drill::root)
+    }
+
+    /// Whether it shows the net it was opened on, or nothing: Up then does
+    /// nothing.
+    pub fn at_root(&self) -> bool {
+        self.drill.as_ref().is_none_or(Drill::at_root)
+    }
+
+    /// Asks it to go down, in the next frame, to the net `token` holds in
+    /// `place` of the net it shows, or for `None` to the subnet of `place`:
+    /// what a double-click in it and `Enter` over it ask.
+    pub fn request_down(&mut self, place: PlaceId, token: Option<TokenId>) {
+        self.down = Some((place, token));
+    }
+
+    /// Asks it to go one level back up, in the next frame: what its Up and
+    /// `Backspace` over it ask. At its root it stays, and says why.
+    pub fn request_up(&mut self) {
+        self.up = true;
+    }
+
+    /// Whether it holds `view` without showing it: a level it went down
+    /// from.
+    pub(crate) fn hides(&self, view: InnerViewId) -> bool {
+        self.drill.as_ref().is_some_and(|drill| drill.hides(view))
+    }
+
+    /// Lets go of every view it holds, the deepest first.
+    fn let_go(&mut self, inner: &mut InnersMut) {
+        if let Some(drill) = self.drill.take() {
+            for view in drill.deepest_first() {
+                inner.close(view);
+            }
+        }
     }
 
     /// Its pane, once it has unfolded.
@@ -126,13 +246,118 @@ impl SidePanel {
     /// (where it is, the outer firing that touched it, its firings, its
     /// version), or why it shows nothing, in one line.
     pub fn status_line(&self, remote: Option<&RemoteNet>, notes: &OuterNotes) -> String {
-        self.line(remote.map(Inners::Remote), notes)
+        self.line(remote.map(Inners::Remote), notes, None)
     }
 
-    /// Its status line, from either source's views.
-    pub(crate) fn line(&self, inner: Option<Inners>, notes: &OuterNotes) -> String {
-        match (self.view, &self.reason, inner) {
-            (Some(view), _, Some(inner)) => inner_status_line(inner, view, notes),
+    /// Whether a view it holds shows its net from the history.
+    pub(crate) fn holds_kept(&self, inner: Inners) -> bool {
+        self.drill
+            .as_ref()
+            .is_some_and(|drill| drill.deepest_first().any(|view| inner.is_kept(view)))
+    }
+
+    /// Once the history is off (DESIGN §3.14): the net it shows, if it shows
+    /// it from the history, is let go for a live view of that net where it
+    /// lives now ([`InnersMut::relive`]), which becomes its root, every
+    /// level above let go; when it lives no more the panel says so, as it
+    /// does of any net gone.
+    pub(crate) fn relive(&mut self, inner: &mut InnersMut) {
+        let Some(drill) = self.drill.as_mut() else {
+            return;
+        };
+        let shown = drill.shown();
+        if !drill
+            .deepest_first()
+            .any(|view| inner.as_ref().is_kept(view))
+        {
+            return;
+        }
+        // The levels above the one shown go first.
+        let above: Vec<InnerViewId> = drill.deepest_first().skip(1).collect();
+        self.drill = None;
+        let relived = inner.relive(shown);
+        for view in above {
+            inner.close(view);
+        }
+        match relived {
+            Ok(live) => self.drill = Some(Drill::new(live)),
+            Err(reason) => {
+                self.following = None;
+                self.reason = Some(reason);
+                self.selection = Selection::None;
+                self.inspecting = false;
+            }
+        }
+    }
+
+    /// Goes down to the net `token` holds in `place` of the net it shows,
+    /// or for `None` to the subnet of `place`: from the history while a
+    /// descent opens nets from it, or the net shown is one shown from it
+    /// (`from_history`, DESIGN §3.14), otherwise live; or says why not.
+    fn go_down(
+        &mut self,
+        inner: &mut InnersMut,
+        (histories, follows): (Option<&Histories>, bool),
+        place: PlaceId,
+        token: Option<TokenId>,
+    ) {
+        let Some(within) = self.view() else {
+            return;
+        };
+        let opened = match histories {
+            Some(histories) if follows || inner.as_ref().is_kept(within) => {
+                let held_by = inner
+                    .as_ref()
+                    .nested_id(within)
+                    .and_then(|net| histories.get(Some(&net)));
+                open_from_history(inner, Some(within), histories, held_by, place, token)
+            }
+            _ => {
+                let holder = match token {
+                    Some(token) => Holder::Token { token, net: 0 },
+                    None => Holder::Subnet,
+                };
+                inner.open_within(Some(within), place, holder)
+            }
+        };
+        match opened {
+            Ok(view) => {
+                if let Some(drill) = self.drill.as_mut() {
+                    drill.down(view);
+                }
+                self.notice = None;
+                self.selection = Selection::None;
+                self.inspecting = false;
+            }
+            Err(why) => self.notice = Some(why),
+        }
+    }
+
+    /// Goes one level back up, letting go of the view it leaves; at its
+    /// root it stays, and says why.
+    fn go_up(&mut self, inner: &mut InnersMut) {
+        match self.drill.as_mut().and_then(Drill::up) {
+            Some(left) => {
+                inner.close(left);
+                self.notice = None;
+                self.selection = Selection::None;
+                self.inspecting = false;
+            }
+            None => self.notice = Some(AT_ROOT.to_string()),
+        }
+    }
+
+    /// Its status line, from either source's views, at the history's moment
+    /// while the panes follow it (`folds`), and why its last move down or up
+    /// did nothing.
+    pub(crate) fn line(
+        &self,
+        inner: Option<Inners>,
+        notes: &OuterNotes,
+        folds: Option<&crate::pane_history::PaneFolds>,
+    ) -> String {
+        let mut line = match (self.view(), &self.reason, inner) {
+            (Some(view), _, Some(inner)) => inner_status_line(inner, view, notes, folds),
             (_, Some(reason), _) => reason.clone(),
             (_, _, Some(inner))
                 if inner
@@ -144,7 +369,12 @@ impl SidePanel {
                 NOTHING_TO_SHOW_SUBNETS.to_string()
             }
             _ => NOTHING_TO_SHOW.to_string(),
+        };
+        if let Some(notice) = &self.notice {
+            line.push_str("   ");
+            line.push_str(notice);
         }
+        line
     }
 }
 
@@ -162,7 +392,8 @@ pub struct PaneClick {
 
 /// What the pointer is over on the canvas, as the hover tooltip picks it:
 /// the Descend and Window buttons light up over a token they would act on,
-/// so that a user learns the net allows it. Kept by the tooltip under
+/// so that a user learns the net allows it, and a token that holds nets
+/// shows its badge. Kept by the tooltip under
 /// [`RenderPlugin`](crate::RenderPlugin); `Selection::None` otherwise.
 #[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hovered(pub Selection);
@@ -247,6 +478,37 @@ impl InnerWindows {
         self.windows.iter_mut()
     }
 
+    /// Whether a window holds a view of a net shown from the history.
+    pub(crate) fn hold_kept(&self, inner: Inners) -> bool {
+        self.windows.iter().any(|window| inner.is_kept(window.view))
+    }
+
+    /// Once the history is off (DESIGN §3.14): each window on a net shown
+    /// from the history shows that net live where it lives now
+    /// ([`InnersMut::relive`]); one whose net lives no more closes, as a
+    /// window whose net is gone does, and the canvas's status line says so
+    /// unless it says something already.
+    pub(crate) fn relive(&mut self, inner: &mut InnersMut, panes: &mut Query<&mut Pane>) {
+        for window in &mut self.windows {
+            if !inner.as_ref().is_kept(window.view) {
+                continue;
+            }
+            match inner.relive(window.view) {
+                Ok(live) => {
+                    window.view = live;
+                    if let Ok(mut pane) = panes.get_mut(window.pane) {
+                        pane.show(Some(live));
+                    }
+                }
+                Err(reason) => {
+                    if inner.as_ref().notice().is_none() {
+                        inner.set_notice(reason);
+                    }
+                }
+            }
+        }
+    }
+
     /// Asks for a window on the net numbered `net` of `token`, in `place`
     /// of the net the canvas shows, as an [`OpenInnerWindow`] does for the
     /// first.
@@ -281,6 +543,7 @@ pub(crate) fn build(app: &mut App) {
 /// the panel folds, and says why when the view cannot be opened or its net
 /// is gone. Spawns the panel's pane the first time it unfolds, and points
 /// it at the view.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn follow_selection(
     mut commands: Commands,
     mut panel: ResMut<SidePanel>,
@@ -288,22 +551,45 @@ pub(crate) fn follow_selection(
     mut inner: InnerNetsMut,
     mut slots: ResMut<PaneSlots>,
     mut panes: Query<&mut Pane>,
+    (source, histories, activities): (
+        DrawingSource,
+        Option<Res<Histories>>,
+        Option<Res<Activities>>,
+    ),
 ) {
     let Some(mut inner) = inner.get() else {
         return;
     };
     let panel = &mut *panel;
-    // Its net went: say why, until the selection moves on.
-    if let Some(view) = panel.view {
+    // While a descent opens a net as it stood at the moment shown, so does
+    // the panel (DESIGN §3.14).
+    let from_history = histories
+        .as_deref()
+        .filter(|_| source.descends_from_history());
+    let held_by = activities
+        .as_deref()
+        .and_then(Activities::canvas_name)
+        .and_then(|name| histories.as_deref()?.get(name.as_deref()));
+    // The net it shows went: a level it went down to goes back up to the
+    // one above, saying why; its root lets go of everything, and says why
+    // until the selection moves on.
+    if let Some(view) = panel.view() {
         let gone = match inner.as_ref().status(view) {
             Some(InnerStatus::Gone(reason)) => Some(reason),
             None => Some(GONE.to_string()),
             Some(_) => None,
         };
         if let Some(reason) = gone {
-            inner.close(view);
-            panel.view = None;
-            panel.reason = Some(reason);
+            match panel.drill.as_mut().and_then(Drill::up) {
+                Some(left) => {
+                    inner.close(left);
+                    panel.notice = Some(reason);
+                }
+                None => {
+                    panel.let_go(&mut inner);
+                    panel.reason = Some(reason);
+                }
+            }
             panel.selection = Selection::None;
             panel.inspecting = false;
         }
@@ -311,11 +597,15 @@ pub(crate) fn follow_selection(
     let wanted = match *selection {
         _ if !panel.open => None,
         Selection::Token { place, token } => {
-            let badged = inner.as_ref().canvas().inner_count(place, token).is_some();
+            let holds_nets = match from_history {
+                Some(_) => crate::histories::held_net(inner.as_ref(), held_by, place, Some(token))
+                    .is_some(),
+                None => inner.as_ref().canvas().inner_count(place, token).is_some(),
+            };
             // The token it follows may have moved on, its net with it.
             let held = panel.following() == Some((place, token));
             let net = panel.chosen(place, token);
-            (badged || held).then_some((place, Holder::Token { token, net }))
+            (holds_nets || held).then_some((place, Holder::Token { token, net }))
         }
         // A subnet place holds its subnet for as long as it lives.
         Selection::Place(place)
@@ -329,17 +619,30 @@ pub(crate) fn follow_selection(
         }
         _ => None,
     };
+    // A new selection takes it to that net, its new root, whatever it went
+    // down to from the last.
     if wanted != panel.following {
-        if let Some(view) = panel.view.take() {
-            inner.close(view);
-        }
+        panel.let_go(&mut inner);
         panel.following = wanted;
         panel.selection = Selection::None;
         panel.inspecting = false;
         panel.reason = None;
+        panel.notice = None;
+        panel.down = None;
+        panel.up = false;
         if let Some((place, holder)) = wanted {
-            match inner.open_at(place, holder) {
-                Ok(view) => panel.view = Some(view),
+            let within = inner.as_ref().canvas_view();
+            let opened = match (from_history, holder) {
+                (Some(histories), Holder::Token { token, .. }) => {
+                    open_from_history(&mut inner, within, histories, held_by, place, Some(token))
+                }
+                (Some(histories), Holder::Subnet) => {
+                    open_from_history(&mut inner, within, histories, held_by, place, None)
+                }
+                (None, holder) => inner.open_at(place, holder),
+            };
+            match opened {
+                Ok(view) => panel.drill = Some(Drill::new(view)),
                 Err(reason) => panel.reason = Some(reason),
             }
         }
@@ -348,15 +651,42 @@ pub(crate) fn follow_selection(
         panel.pane = Some(spawn_pane(
             &mut commands,
             &mut slots,
-            panel.view,
+            panel.view(),
             "petritype side panel",
         ));
     }
     if let Some(pane) = panel.pane
         && let Ok(mut pane) = panes.get_mut(pane)
-        && pane.view() != panel.view
+        && pane.view() != panel.view()
     {
-        pane.show(panel.view);
+        pane.show(panel.view());
+    }
+}
+
+/// Makes the moves the side panel was asked for (DESIGN §3.5): down, to the
+/// net a token holds or a subnet place's subnet in the net it shows, from
+/// the history while a descent opens nets from it (DESIGN §3.14); and up,
+/// one level, never above the net it was opened on. Its pane shows the net
+/// it then shows, and its status line names the path. The canvas does not
+/// move. A frame with nothing asked marks nothing changed.
+pub(crate) fn drill_panel(
+    mut panel: ResMut<SidePanel>,
+    mut inner: InnerNetsMut,
+    (source, histories): (DrawingSource, Option<Res<Histories>>),
+) {
+    if panel.down.is_none() && !panel.up {
+        return;
+    }
+    let Some(mut inner) = inner.get() else {
+        return;
+    };
+    let panel = &mut *panel;
+    if std::mem::take(&mut panel.up) {
+        panel.go_up(&mut inner);
+    }
+    if let Some((place, token)) = panel.down.take() {
+        let follows = source.descends_from_history();
+        panel.go_down(&mut inner, (histories.as_deref(), follows), place, token);
     }
 }
 
@@ -376,10 +706,15 @@ pub(crate) fn select_in_panes(
     mut panel: ResMut<SidePanel>,
     mut inspector: ResMut<Inspector>,
     mut panes: Query<&mut Pane>,
-    tokens: Query<(&TokenView, &Transform, &InPane), Without<TokenOverflow>>,
+    tokens: Query<
+        (&TokenView, &Transform, &InPane, Has<CountShown>),
+        (Without<TokenOverflow>, Without<HiddenForHistory>),
+    >,
+    discs: Query<(&HistoryDisc, &HistoryToken, &Transform, &InPane)>,
     transitions: Query<(&TransitionView, &Transform, &InPane)>,
     places: Query<(&PlaceView, &Transform, &InPane)>,
     mut last: Local<Option<(std::time::Duration, Selection)>>,
+    inner: crate::inner_nets::InnerNets,
 ) {
     if canvas_clicks.read().count() > 0 && panel.inspecting {
         panel.inspecting = false;
@@ -392,23 +727,33 @@ pub(crate) fn select_in_panes(
             continue;
         };
         let here = |in_pane: &InPane| in_pane.0 == click.pane;
-        let picked = pick(
-            pane.layout(),
-            click.at,
-            tokens
-                .iter()
-                .filter(|(_, _, p)| here(p))
-                .map(|(view, at, _)| (view.place, view.id, at.translation.truncate())),
-            transitions
-                .iter()
-                .filter(|(_, _, p)| here(p))
-                .map(|(view, at, _)| (view.id, at.translation.truncate())),
-            places
-                .iter()
-                .filter(|(_, _, p)| here(p))
-                .map(|(view, at, _)| (view.id, at.translation.truncate())),
-            std::iter::empty(),
-        );
+        let picked =
+            pick(
+                pane.layout(),
+                click.at,
+                tokens
+                    .iter()
+                    .filter(|(_, _, p, _)| here(p))
+                    .map(|(view, at, _, counted)| {
+                        (view.place, view.id, at.translation.truncate(), counted)
+                    })
+                    // While the pane follows the history, the discs that stand
+                    // for its tokens at the moment (DESIGN §3.14).
+                    .chain(discs.iter().filter(|(_, _, _, p)| here(p)).map(
+                        |(disc, named, at, _)| {
+                            (disc.place, named.token, at.translation.truncate(), false)
+                        },
+                    )),
+                transitions
+                    .iter()
+                    .filter(|(_, _, p)| here(p))
+                    .map(|(view, at, _)| (view.id, at.translation.truncate())),
+                places
+                    .iter()
+                    .filter(|(_, _, p)| here(p))
+                    .map(|(view, at, _)| (view.id, at.translation.truncate())),
+                std::iter::empty(),
+            );
         if picked != Selection::None && !inspector.open {
             inspector.open = true;
         }
@@ -421,6 +766,35 @@ pub(crate) fn select_in_panes(
             pane.closed_groups_mut().toggle(group);
             *last = None;
         }
+        // A double-click on a token that holds nets, a disc that stands for
+        // one while the history is on, or a subnet place's box: down to
+        // that net in the panel (DESIGN §3.5).
+        if double {
+            match picked {
+                Selection::Token { place, token } => {
+                    let holds = tokens.iter().any(|(view, _, p, _)| {
+                        here(p) && view.id == token && view.inner_count.is_some()
+                    }) || discs.iter().any(|(_, named, _, p)| {
+                        here(p) && named.token == token && !named.nets.is_empty()
+                    });
+                    if holds {
+                        panel.request_down(place, Some(token));
+                        *last = None;
+                    }
+                }
+                Selection::Place(place)
+                    if inner
+                        .get()
+                        .and_then(|inner| inner.net_view(pane.view()?))
+                        .and_then(|net| net.place(place))
+                        .is_some_and(|info| info.kind == PlaceKind::Subnet) =>
+                {
+                    panel.request_down(place, None);
+                    *last = None;
+                }
+                _ => {}
+            }
+        }
         panel.selection = picked;
         panel.inspecting = true;
     }
@@ -430,7 +804,7 @@ pub(crate) fn select_in_panes(
 /// `get_token {nested_id}`, once per token.
 pub(crate) fn fetch_panel_token(panel: Res<SidePanel>, mut remote: ResMut<RemoteNet>) {
     if let (true, Some(view), Selection::Token { token, .. }) =
-        (panel.inspecting, panel.view, &panel.selection)
+        (panel.inspecting, panel.view(), &panel.selection)
     {
         remote.fetch_inner_token(view, *token);
     }
@@ -461,6 +835,7 @@ pub(crate) fn peek_selected(
 /// [`OpenSubnetWindow`]: an inner view and a pane of its own, or, for a net
 /// a window already shows, that window focused. A refusal is the canvas's
 /// notice, on its status line.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_inner_windows(
     mut commands: Commands,
     mut requests: MessageReader<OpenInnerWindow>,
@@ -468,6 +843,11 @@ pub(crate) fn open_inner_windows(
     mut inner: InnerNetsMut,
     mut windows: ResMut<InnerWindows>,
     mut slots: ResMut<PaneSlots>,
+    (source, histories, activities): (
+        DrawingSource,
+        Option<Res<Histories>>,
+        Option<Res<Activities>>,
+    ),
 ) {
     let Some(mut inner) = inner.get() else {
         requests.clear();
@@ -498,11 +878,28 @@ pub(crate) fn open_inner_windows(
                 .map(|(place, holder)| (false, place, holder)),
         )
         .collect();
+    // While a descent opens a net as it stood at the moment shown, so does a
+    // window on a net of the canvas's net (DESIGN §3.14).
+    let from_history = histories
+        .as_deref()
+        .filter(|_| source.descends_from_history());
+    let held_by = activities
+        .as_deref()
+        .and_then(Activities::canvas_name)
+        .and_then(|name| histories.as_deref()?.get(name.as_deref()));
     for (outer, place, holder) in asked {
-        let opened = match (outer, holder) {
-            (true, Holder::Token { token, net }) => inner.open_outer(place, token, net),
-            (true, Holder::Subnet) => inner.open_outer_subnet(place),
-            (false, holder) => inner.open_at(place, holder),
+        let opened = match (outer, holder, from_history) {
+            (true, Holder::Token { token, net }, _) => inner.open_outer(place, token, net),
+            (true, Holder::Subnet, _) => inner.open_outer_subnet(place),
+            (false, Holder::Token { token, .. }, Some(histories)) => {
+                let within = inner.as_ref().canvas_view();
+                open_from_history(&mut inner, within, histories, held_by, place, Some(token))
+            }
+            (false, Holder::Subnet, Some(histories)) => {
+                let within = inner.as_ref().canvas_view();
+                open_from_history(&mut inner, within, histories, held_by, place, None)
+            }
+            (false, holder, None) => inner.open_at(place, holder),
         };
         match opened {
             Err(reason) => inner.set_notice(reason),

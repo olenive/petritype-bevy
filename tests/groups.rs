@@ -29,9 +29,9 @@ use petritype_activity::Entry;
 use petritype_bevy::{
     CanvasClick, ClosedGroups, DOUBLE_CLICK, EdgeView, EdgeViewKind, Entering, Executor,
     FLASH_DURATION, GhostBeside, GhostSide, GhostView, Ghosting, GroupFlash, GroupView,
-    GroupsAtStart, History, HistoryDisc, InFlightDisc, InnerWindows, Inspector, Layout, LayoutNode,
-    LayoutRes, Motion, NetRes, OpenSubnetWindow, Pane, RunMode, SidePanel, Stepper, SubnetFlash,
-    ThumbnailPlugin, ToBevy, Tween, ViewFilter,
+    GroupsAtStart, History, HistoryDisc, HistoryMode, InFlightDisc, InnerWindows, Inspector,
+    Layout, LayoutNode, LayoutRes, Motion, NetRes, OpenSubnetWindow, Pane, RunMode, SidePanel,
+    Stepper, SubnetFlash, ThumbnailPlugin, ToBevy, Tween, ViewFilter,
 };
 
 /// The Rust runner's example nets, the conformance net `groups` among them
@@ -1450,7 +1450,7 @@ fn the_history_moves_its_discs_through_a_closed_box_and_leaves_none_behind_when_
     {
         let mut history = app.world_mut().resource_mut::<History>();
         history.toggle();
-        history.toggle_mode();
+        assert_eq!(history.mode(), HistoryMode::Events, "on by event");
     }
     update(&mut app);
     let (first, last) = app.world().resource::<History>().range().expect("a range");

@@ -724,8 +724,9 @@ impl<'a> NetView<'a> {
     }
 
     /// How many tokens the nets a token holds hold between them: what its
-    /// badge shows. `None` for a token that holds no nets, or is not in
-    /// `place`.
+    /// badge shows while it is hovered or selected, and its tooltip and
+    /// the inspector say. `None` for a token that holds no nets, or is not
+    /// in `place`.
     pub fn inner_count(&self, place: PlaceId, token: TokenId) -> Option<usize> {
         match self.source {
             Source::Local(net) => {
@@ -1220,7 +1221,7 @@ impl NetEvents<'_> {
             .collect()
     }
 
-    /// The tokens whose badges changed with no event of their own since the
+    /// The tokens whose counts changed with no event of their own since the
     /// last call: a remote token whose inner net moved, or whose nets a read
     /// brought. A net in process says so with `Event::Nested`, so none.
     pub(crate) fn drain_touched(&mut self) -> Vec<TokenId> {

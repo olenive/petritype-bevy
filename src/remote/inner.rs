@@ -188,6 +188,9 @@ pub(crate) struct Inner {
     /// landing, with its serial: what a change inside a child view's net in
     /// between is put down to.
     firing: Option<(String, u64)>,
+    /// Shown from the history rather than live (DESIGN §3.14): its mirror is
+    /// the kept shape, nothing is asked of it, and no line reaches it.
+    pub(crate) kept: bool,
 }
 
 impl RemoteNet {
@@ -215,6 +218,9 @@ impl RemoteNet {
         let scope = within.map_or(Scope::Outer, Scope::Inner);
         if self.phase != Phase::Live {
             return Some("descend waits for the connection to be live".to_string());
+        }
+        if within.is_some_and(|id| self.is_kept(id)) {
+            return Some(crate::local_views::FROM_HISTORY.to_string());
         }
         if !self.holds_state(scope) {
             return Some(match within.and_then(|id| self.inner_status(id)) {
@@ -314,6 +320,9 @@ impl RemoteNet {
         if self.phase != Phase::Live {
             return Some("descend waits for the connection to be live".to_string());
         }
+        if within.is_some_and(|id| self.is_kept(id)) {
+            return Some(crate::local_views::FROM_HISTORY.to_string());
+        }
         if !self.holds_state(scope) {
             return Some(match within.and_then(|id| self.inner_status(id)) {
                 Some(InnerStatus::Gone(reason)) => reason,
@@ -401,11 +410,133 @@ impl RemoteNet {
                 touch: None,
                 pending: false,
                 firing: None,
+                kept: false,
             },
         );
         self.revision += 1;
         self.fetch_state(Scope::Inner(id));
         id
+    }
+
+    /// Shows a view this connection opened on the canvas, one level down,
+    /// once its state is in: a view of a net as the history kept it
+    /// ([`open_kept`](RemoteNet::open_kept)), whose state is in at once.
+    pub(crate) fn show_opened(&mut self, id: InnerViewId) {
+        self.descend_to(Ok(id));
+    }
+
+    /// Opens and holds a view of the inner net `address` names as the
+    /// history kept it, `mirror` its kept shape (DESIGN §3.14): a view below
+    /// `within` (the loaded net for `None`), which it holds, its state in at
+    /// once, that asks nothing of the net process and takes no line. Whether
+    /// the net lives or not makes no difference to it. What the canvas and a
+    /// pane opened from the history hold.
+    pub(crate) fn open_kept(
+        &mut self,
+        within: Option<InnerViewId>,
+        address: Address,
+        mirror: Mirror,
+    ) -> InnerViewId {
+        let id = InnerViewId(self.next_view);
+        self.next_view += 1;
+        if let Some(parent) = within.and_then(|parent| self.inner.get_mut(&parent)) {
+            parent.holds += 1;
+        }
+        let net = Followed {
+            mirror,
+            ..Followed::default()
+        };
+        self.inner.insert(
+            id,
+            Inner {
+                address,
+                net,
+                live: true,
+                holds: 1,
+                sync: 1,
+                parent: within,
+                orphaned: false,
+                outer_fired: 0,
+                touched_by: 0,
+                touch: None,
+                pending: false,
+                firing: None,
+                kept: true,
+            },
+        );
+        self.revision += 1;
+        id
+    }
+
+    /// Shows on the canvas a live view of the inner net `nested_id`, called
+    /// `name`, wherever it is, read with `get_state {nested_id}` and held by
+    /// no view above it: where a net the canvas showed from the history is
+    /// shown live when the history goes off, from the loaded net (DESIGN
+    /// §3.14). Its path is the one its state gives. One gone meanwhile is
+    /// answered `unknown_net`, which takes the canvas back up and says so.
+    pub(crate) fn descend_by_id(&mut self, nested_id: &str, name: &str) -> bool {
+        let id = self.open_by_id(nested_id, name);
+        self.descend_to(Ok(id))
+    }
+
+    /// Opens and holds a live view of the inner net `nested_id`, called
+    /// `name`, wherever it is, read with `get_state {nested_id}` and held by
+    /// no view above it, or holds the one open: what a pane that showed the
+    /// net from the history comes to when the history goes off (DESIGN
+    /// §3.14). One gone meanwhile is answered `unknown_net`, and the view
+    /// says so.
+    pub(crate) fn open_by_id(&mut self, nested_id: &str, name: &str) -> InnerViewId {
+        let found = wire::NetRef {
+            name: name.to_string(),
+            nested_id: nested_id.to_string(),
+            path: Vec::new(),
+            template: None,
+            count: 0,
+        };
+        self.open_found(None, found)
+    }
+
+    /// Whether an inner view shows its net from the history rather than
+    /// live.
+    pub(crate) fn is_kept(&self, id: InnerViewId) -> bool {
+        self.inner.get(&id).is_some_and(|view| view.kept)
+    }
+
+    /// Whether some mirror the connection follows live knows a token that
+    /// holds the inner net `nested_id`: the loaded net's or a live view's.
+    pub(crate) fn knows_holder(&self, nested_id: &str) -> bool {
+        self.outer.mirror.holder(nested_id).is_some()
+            || self
+                .inner
+                .values()
+                .filter(|view| view.live && !view.kept)
+                .any(|view| view.net.mirror.holder(nested_id).is_some())
+    }
+
+    /// Whether an inner view's net lives now, as far as the connection can
+    /// tell: a live view's does; one shown from the history does while a
+    /// mirror the connection follows live knows a token that holds it
+    /// ([`knows_holder`](RemoteNet::knows_holder)), and a subnet's while
+    /// the net around it does.
+    pub(crate) fn kept_lives(&self, id: InnerViewId) -> bool {
+        let Some(view) = self.inner.get(&id) else {
+            return false;
+        };
+        if !view.kept {
+            return true;
+        }
+        match view.address.path.last() {
+            Some(PathStep::Subnet { .. }) => {
+                view.parent.is_none_or(|parent| self.kept_lives(parent))
+            }
+            _ => self.knows_holder(&view.address.nested_id),
+        }
+    }
+
+    /// The inner views the canvas descended through, outermost first, the
+    /// one it shows or waits for last.
+    pub(crate) fn shown_levels(&self) -> &[InnerViewId] {
+        &self.shown
     }
 
     /// Releases one hold of an inner view. The view closes with the last,
@@ -523,7 +654,7 @@ impl RemoteNet {
     pub(crate) fn view_of(&self, nested_id: &str) -> Option<InnerViewId> {
         self.inner
             .iter()
-            .find(|(_, view)| view.address.nested_id == nested_id)
+            .find(|(_, view)| view.address.nested_id == nested_id && !view.kept)
             .map(|(&id, _)| id)
     }
 
@@ -537,7 +668,7 @@ impl RemoteNet {
             .map_or(&[][..], |view| &view.net.mirror.events)
     }
 
-    /// The tokens of an inner view's net whose badges changed in this frame
+    /// The tokens of an inner view's net whose counts changed in this frame
     /// with no event of their own.
     pub(crate) fn inner_touched(&self, id: InnerViewId) -> &[TokenId] {
         self.inner
@@ -666,7 +797,7 @@ impl RemoteNet {
     }
 
     /// A `nested` notification (protocol §12.4), one wrapper whatever the
-    /// depth, naming the innermost net by its nested id. It moves the badge
+    /// depth, naming the innermost net by its nested id. It moves the count
     /// of the token holding that net, in the loaded net or in an inner
     /// view's (a level further down); it says a peek of that net is out of
     /// date; and if a view of that net is open, at any depth, it is
@@ -681,8 +812,14 @@ impl RemoteNet {
     /// event gives for it, and the box flashes, there and in every net
     /// further up the path.
     pub(crate) fn on_nested(&mut self, path: Vec<PathStep>, nested_id: &str, event: Notification) {
+        self.record_nested(&path, nested_id, &event);
         self.touch_holder(Scope::Outer, nested_id, &event);
-        let views: Vec<InnerViewId> = self.inner.keys().copied().collect();
+        let views: Vec<InnerViewId> = self
+            .inner
+            .iter()
+            .filter(|(_, view)| !view.kept)
+            .map(|(&id, _)| id)
+            .collect();
         for id in views {
             self.touch_holder(Scope::Inner(id), nested_id, &event);
         }
@@ -717,12 +854,15 @@ impl RemoteNet {
         if let Some(place) = self.outer.mirror.subnet_place_of(nested_id) {
             return Some((Scope::Outer, place));
         }
-        self.inner.iter().find_map(|(&id, view)| {
-            view.net
-                .mirror
-                .subnet_place_of(nested_id)
-                .map(|place| (Scope::Inner(id), place))
-        })
+        self.inner
+            .iter()
+            .filter(|(_, view)| !view.kept)
+            .find_map(|(&id, view)| {
+                view.net
+                    .mirror
+                    .subnet_place_of(nested_id)
+                    .map(|place| (Scope::Inner(id), place))
+            })
     }
 
     /// An event of the subnet `nested_id`, told by the subnet, reaching the
@@ -812,7 +952,7 @@ impl RemoteNet {
         nets.extend(
             self.inner
                 .iter()
-                .filter(|(_, view)| view.live)
+                .filter(|(_, view)| view.live && !view.kept)
                 .map(|(&id, view)| (Scope::Inner(id), view.address.path.clone())),
         );
         for (scope, at) in nets {
@@ -1467,5 +1607,68 @@ mod tests {
             remote.inner_breadcrumb(id).as_deref(),
             Some("transit > Platform@Depot")
         );
+    }
+
+    /// A net shown from the history (DESIGN §3.14): a view built from the
+    /// shape the history kept is on the canvas at once, named by the path
+    /// it had then; nothing is asked of the net process about it however it
+    /// is read; what needs the live net says why not; and its net lives
+    /// while the loaded net's mirror holds it, so that the history going
+    /// off shows it live.
+    #[test]
+    fn a_net_shown_from_the_history_asks_nothing_of_the_net_process() {
+        let (mut remote, handle) = live_on(city(2));
+        let state = wire::decode::<wire::State>("get_state", cabin(2)).expect("a state");
+        let shape = Mirror::from_state(state).expect("a mirror").kept_shape();
+        let address = Address {
+            nested_id: CABIN.into(),
+            path: vec![PathStep::token("Depot", "1", "cabin")],
+            name: "cabin".into(),
+        };
+        handle.take_sent();
+        let opened = remote.open_kept(None, address, shape);
+        remote.show_opened(opened);
+        let id = remote.canvas_net().expect("shown at once");
+        assert_eq!(id, opened);
+        assert!(remote.is_kept(id));
+        assert_eq!(remote.net_name(), Some("cabin"));
+        assert_eq!(
+            remote.breadcrumb().as_deref(),
+            Some("transit > Depot/#1/cabin")
+        );
+        // Every way the viewer reads the net shown: nothing is sent.
+        remote.fetch_token(TokenId::new(1));
+        remote.fetch_inner_token(id, TokenId::new(1));
+        remote.fetch_distinct("class");
+        let filter = petritype::Filter {
+            places: Some(vec![PlaceId::new(0)]),
+            ..petritype::Filter::default()
+        };
+        remote.query(&filter, 10);
+        remote.project(Some(&filter));
+        assert!(remote.request("get_state", json!({})).is_err());
+        remote.pump();
+        assert!(handle.sent().is_empty(), "{:?}", handle.sent());
+        assert!(!remote.is_projected());
+        // A token's net or the subnet of a place within it: why not.
+        assert_eq!(
+            remote
+                .descend_net_blocker(PlaceId::new(0), TokenId::new(1), 0)
+                .as_deref(),
+            Some(crate::local_views::FROM_HISTORY)
+        );
+        assert_eq!(
+            remote.subnet_blocker(Some(id), PlaceId::new(0)).as_deref(),
+            Some(crate::local_views::FROM_HISTORY)
+        );
+        // No view of the cabin follows it live, and its net lives: the
+        // bus holds it.
+        assert_eq!(remote.view_of(CABIN), None);
+        assert!(remote.kept_lives(id));
+        // Up: the city again, and the kept view gone with it.
+        assert!(remote.ascend());
+        assert_eq!(remote.canvas_net(), None);
+        assert!(!remote.is_kept(id));
+        assert!(handle.sent().is_empty(), "{:?}", handle.sent());
     }
 }

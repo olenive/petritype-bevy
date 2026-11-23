@@ -71,6 +71,41 @@ title, or press `]` to open both ([below](#groups)).
 
 ## Controls
 
+Where things are on the screen:
+
+- **Along the top**, the control bar: its buttons from the left, then the
+  status line, and the **?** button at the right end, which a crowded bar
+  never pushes off.
+- **Under the bar at the right**, the key sheet, while it is open: above
+  every other panel, over the inspector, and left of the side panel while
+  that is unfolded.
+- **Under the bar at the left**, the legend, while the net declares a
+  control ([below](#a-nets-own-controls)), right of the filter bar while
+  that is open; under the Speed button, the speed control while it is
+  open.
+- **Down the left edge**, the filter bar, while it is open.
+- **Down the right edge**, the inspector, while it is open, 300 pixels
+  wide at first, and the side panel left of it, while it is unfolded, 420
+  wide at first. The line at the left edge of each is lit in the theme's
+  active colour while the pointer is over it, and a drag on it sets the
+  panel's width ([below](#camera-and-inspector)). The side panel's status
+  line, at its top, starts with its **Up**, dim at the net the panel was
+  opened on, and names the path the panel went down.
+- **At the canvas's bottom-left corner**, the history player
+  ([below](#the-activity-thumbnail)): closed to a **History** button and
+  the cog while the history is off, open while it is on.
+- **At the canvas's bottom-right corner**, the thumbnail panel, with the
+  activity settings window above it while that is shown.
+- **Round the canvas**, while the history is on, a frame in the theme's
+  active colour, with the history's caption centred under the bar.
+- **By the pointer**, the tooltip.
+
+The canvas is the part of the window between these: under the bar, right
+of the filter bar and left of the inspector and the side panel. Whatever
+stands at its edges, the player, the thumbnail panel, the settings window,
+the key sheet and the history's frame, moves with them when a line beside
+a panel is dragged.
+
 | Control | What it does |
 |---|---|
 | **Step** button, or `Right` | One animated step, while idle. Ignored while a step is under way. |
@@ -86,29 +121,32 @@ title, or press `]` to open both ([below](#groups)).
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
 | **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides (`, projected` while the net is projected through it). One click clears it. |
 | **Project** button, in the filter bar | Remote nets only, on a pipe or on petritype-server: project the net shown through the token filter on the connection, so that the far end stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over a connection that takes no `set_filter`, or while no filter is set ([below](#keys-and-the-token-filter)). |
-| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a subnet place's box, select the subnet place; on a port's circle in the box, the port. On a closed group's box, or on an open group's title, select the group. In the side panel, select within the inner net it shows. |
-| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. On a subnet place's box: descend into its subnet. On a group's box or title: open or close it, as `O` does, on the canvas or in the side panel. |
+| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a token's badge, select that token; where two tokens' drawings meet, the one whose centre is nearer. On a subnet place's box, select the subnet place; on a port's circle in the box, the port. On a closed group's box, or on an open group's title, select the group. In the side panel, select within the inner net it shows. While the drawing follows the history, a disc that stands for a token is selected as that token, as it was then. |
+| Double-click | On a token that holds nets: descend into its first net, as `Enter` does. On a subnet place's box: descend into its subnet. On a group's box or title: open or close it, as `O` does, on the canvas or in the side panel. While the history is on, on a disc whose token held nets: open the net it held as it stood at the moment the history shows, drawn from what the history kept of it, whether it lives where it was, lives elsewhere or is gone; on a subnet place's box, its subnet at that moment. A net the history kept nothing of opens live where the net shown holds it, and otherwise the status line says why not. |
+| Double-click in the side panel | On a token that holds nets (a disc that stands for one, while the history is on) or a subnet place's box: show that net in the panel, one level down from the net it shows, the canvas where it was; on a group's box or title, open or close it. Its status line names the path as it goes down. |
 | `O` | Open the selected group if it is closed, and close it if it is open ([below](#groups)): on the canvas, or with the pointer over the side panel the group selected there. An inner window takes no clicks, so it has no selected group. Works in a read-only view. |
 | `[` and `]` | Close every group, and open every group, of the view the keys are for: the canvas, the side panel with the pointer over it, or the inner window that has the focus. Each view keeps its own. Works in a read-only view. |
-| `Escape` | Clear the selection. |
-| **Descend** button, or `Enter` | With a token that holds nets selected, show the first of its nets on the canvas in place of the net shown: one level further down, at whatever level the canvas is. With a subnet place selected, show its subnet the same way. There for a remote net, and for a net in process with a nested place or a subnet place: dim, and lit in the theme's active colour while such a token, or a subnet place, is hovered or selected. Works in a read-only view. |
+| `Escape` | Close the key sheet while it is open; otherwise clear the selection. |
+| **?** button, at the bar's right end, or `?` | Show or hide the key sheet, under the bar at the right, above every other panel: every key, each with a few words on what it does, under headings (running the net, the view, inner nets, history, groups, a net's own controls), `Escape`, the digits of the legend's rows, and what the pointer does. The button is lit while it is open. `?` is read as the character typed, so it works on any keyboard layout. Two columns side by side where the window has room, one under the other where it has not, the wheel scrolling them. Not while a box is typed in. Works in a read-only view. |
+| **Descend** button, or `Enter` | With a token that holds nets selected, show the first of its nets on the canvas in place of the net shown: one level further down, at whatever level the canvas is. With a subnet place selected, show its subnet the same way. While the history is on, a disc's token opens the net it held as it stood at the moment the history shows, whatever has become of it since. There for a remote net, and for a net in process with a nested place or a subnet place: dim, and lit in the theme's active colour while such a token, or a subnet place, is hovered or selected. Works in a read-only view. |
 | **Window** button | Open the selected token's first inner net, or the selected subnet place's subnet, in a window of its own, titled with where it is and showing it read-only; a second press for the same net brings its window forward. Lit by the same rule as Descend. |
-| **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default), or the subnet of the selected subnet place, and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. |
-| **Up** button, or `Backspace` | One level back up after a descend. The button is there only while descended. Works in a read-only view. |
+| **Panel** button, or `P` | Unfold or fold the side panel, which shows an inner net of the selected token beside the canvas (the one the inspector chose, the first by default), or the subnet of the selected subnet place, and follows the selection. Folded at first. Its drawing sits on a backdrop a shade darker than the canvas, under its status line. The net it is opened on is its root: from there it goes down by a double-click, or `Enter` with the pointer over it for its selection, and back up by the **Up** in its status line, or `Backspace` with the pointer over it, never above its root (Up is dim there, and says so). A new selection on the canvas takes it to that net, at its new root. With nothing to open there (a token with no nets), its status line says so. Live and with the history on, in process and for a net in another process. |
+| **Up** button, or `Backspace` | One level back up after a descend; while the history is on, the net above at the moment the history shows. The button is there only while descended. Works in a read-only view. |
 | Legend header, **`v Controls (2)`**, or `L` | Fold or unfold the legend: the controls the net declares, in a panel under the bar at the left (right of the filter bar while that is open). There only while the net declares a control; open at first. Works in a read-only view. |
-| `M` | Hide or show the thumbnail panel at the canvas's bottom-right corner ([below](#the-activity-thumbnail)). Shown at first. Works in a read-only view. |
-| The cog in the thumbnail's controls, or `G` | Show or hide the activity settings window, above the thumbnail panel and its controls. Hidden at first. Lit while shown. The controls show only while the pointer is over the panel or them; `G` works whether they show or not. Works in a read-only view. |
+| `M` | Hide or show the thumbnail panel at the canvas's bottom-right corner ([below](#the-activity-thumbnail)). Shown at first. The history player at the bottom-left corner stays. Works in a read-only view. |
+| The cog in the history player, or `G` | Show or hide the activity settings window, above the thumbnail panel at the bottom right. Hidden at first. Lit while shown. The cog is in the player open or closed. Works in a read-only view. |
 | Click on the thumbnail | Each picture is a map of its net. A click on a cell pans the view the picture stands for to that cell's node, at the centre of the view, and stops that view framing its net by itself until its next Fit, as a drag does. On the canvas's picture the view is the canvas; a node the view filter leaves out is not panned to. On a pane's picture it is that pane's own camera, the side panel's or the inner window's, which `F` over the side panel, or in the focused window, frames again. A click on an empty cell does nothing. |
-| `H` | Turn the thumbnail's history on or off ([below](#the-activity-thumbnail)): the canvas's thumbnail shows the net's record at a moment, or its event log at an entry, outlined in the theme's active colour, and the drawing follows it, framed in the same colour, while the recording and the net go on underneath. Off at first. Works in a read-only view. |
-| `E`, or the mode button in the thumbnail's controls | Flip the history between the record's bins and the event log's entries, one at a time in the order they happened ([below](#the-activity-thumbnail)), with the history on or off; while on, the position goes from a bin to its first entry, and from an entry to its bin. Bins at first. Works in a read-only view. |
-| `,` and `.`, or the steps in the thumbnail's controls | One bin, or one entry, back and on, turning the history on at the newest first if it is off. |
-| The thumbnail's controls, above the panel while the pointer is over it or them | A slider across the top, which a click or a drag moves the history along; then seven buttons: **«** to the oldest kept, **‹** a step back, **play** (a triangle, two bars while playing, lit then) from where it stands, a bin by the replay speed or an entry a step, stopping at the newest, **›** a step forward, **»** to the newest, which is the live thumbnail, the history off, then the mode (an hourglass by time, a ladder by event) and the cog; and a line saying what is shown, or `live`. The slider, play, the steps and the jump to the oldest turn the history on at the newest first. Each symbol is drawn, the bundled font being plain ASCII. Works in a read-only view. |
+| `H`, or the **History** button of the closed history player | Turn the thumbnail's history on, at the newest, or off ([below](#the-activity-thumbnail)), opening and closing the player: the canvas's thumbnail shows the net's record at a moment, or its event log at an entry, outlined in the theme's active colour, and the drawing follows it, framed in the same colour, while the recording and the net go on underneath. Off at first. Works in a read-only view. |
+| `E`, or the mode button in the open history player | Flip the history between the record's bins and the event log's entries, one at a time in the order they happened ([below](#the-activity-thumbnail)), with the history on or off; while on, the position goes from a bin to its first entry, and from an entry to its bin. By event at first, however the history is turned on. Works in a read-only view. |
+| `,` and `.`, or the steps in the open history player | One net event back and on: an event of the net on the canvas, an entry of its log, what its inner nets do falling between them; by time, one bin. Turns the history on at the newest first if it is off. |
+| The history player, at the canvas's bottom-left corner | Shown whatever the pointer does ([below](#the-activity-thumbnail)). While the history is off it is closed: a **History** button, which turns the history on at the newest as `H` does, and the cog. While the history is on it is open: a slider across the top, which a click or a drag moves the history along; then seven buttons: **«** to the oldest kept, **‹** a step back, **play** (a triangle, two bars while playing, lit then) from where it stands, a bin by the replay speed or an entry a step, stopping at the newest, **›** a step forward, **»** to the newest, which is the live thumbnail, the history off and the player closed again, then the mode (an hourglass by time, a ladder by event) and the cog; and a line saying what is shown. Each symbol is drawn, the bundled font being plain ASCII. A click on the player never reaches the canvas. Works in a read-only view. |
 | `1` to `9` | Press the legend's rows, in order: a button is pressed, a toggle flipped, a select moved on to its next option, and a slider's or a text control's box typed in ([below](#a-nets-own-controls)). Off while a box is typed in, and in a read-only view. |
 | Inspector's **Descend**, **Window**, **Panel** | Under each net a selected token holds: show that net on the canvas, in a window, or in the side panel. Each chooses it for the panel. Under a selected subnet place, the same for its subnet. |
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, or the activity settings window, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
-| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The thumbnail's controls say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. |
-| Hover | A token's full label (and, for one that holds nets, `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`; over a closed group's box or an open group's title, the group's name, the count of the tokens in its places and how to open or close it, `Walk`, `3 tokens inside` and `group: O or a double-click opens or closes it`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
+| Drag the line at a panel's edge; double-click it | The line at the left edge of the side panel, while it is unfolded, and of the inspector, while it is open, is lit in the theme's active colour while the pointer is over it, and the pointer takes the shape for resizing a column. A left press on it and a drag moves it, the views on both sides following as it goes: the line at the side panel sets the side panel's width, the canvas taking up the difference; the line at the inspector sets the inspector's, the side panel left of it taking up the difference while it is unfolded, so that its other edge stays, and the canvas while the panel is folded. A line stops where the canvas would be narrower than 120 pixels, room for the closed history player, the side panel narrower than 200 or the inspector narrower than 220. A double-click on a line puts it back where it stands by default. The widths hold for the session, through a fold and an unfold; a window made narrower or wider keeps them where it has room and gives the canvas the rest, drawing the side panel narrower first, then the inspector, where it has not. A press on a line never pans, selects, or reaches the canvas or a pane. Inner windows are windows of their own, with no such lines. Works in a read-only view. |
+| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The history player's symbols say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`; its **History** button names `H`. By event, the steps add three lines on what a step moves through, and so does the player's line: `a step moves one net event: an event of transit, the net on the canvas`, `what happens inside its inner nets falls between its events`, `to step through those, go inside one, or watch the side panel's own line`; by time the line says a step moves one bin of the net's record. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. Over **?**: `keys and the pointer (?)`. |
+| Hover | A token's full label (and, for one that holds nets, its badge on the canvas or in a pane, the count of the tokens inside, `3 tokens inside`, then `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`; over a closed group's box or an open group's title, the group's name, the count of the tokens in its places and how to open or close it, `Walk`, `3 tokens inside` and `group: O or a double-click opens or closes it`. While the drawing follows the history, over a disc that stands for a token, the label that token had at the moment shown (`token #17` when the history kept none), and for one that held nets how many tokens they held then, where the histories tell it, and, when its net is no longer held in the net shown, where it is: `its net is gone: it opens as it stood then`, `its net lives elsewhere now: it opens as it stood then`, remotely `its net is not in this net now: it opens as it stood then`, or `nothing of its net was kept, and it is not here to open`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
 
 The status line shows `fired`, the net's `state` counter, the mode, how
 many transitions are `in flight`, the token filter if one is active
@@ -124,8 +162,18 @@ firings, and the outer ones that touched it since it was opened.
 Until you pan or zoom, the camera frames the whole net below the control bar
 (right of the filter bar while it is open, and left of the inspector and the
 side panel when they are open) and reframes when the window is resized or
-any of them opens or closes. The first pan or zoom hands the camera to you;
-`F`, the Fit button or Reset hands it back. `ViewCamera` holds that switch.
+any of them opens, closes or is dragged wider or narrower. The first pan or
+zoom hands the camera to you; `F`, the Fit button or Reset hands it back.
+`ViewCamera` holds that switch.
+
+The inspector is 300 pixels wide at first and the side panel 420
+(`INSPECTOR_WIDTH`, `SIDE_PANEL_WIDTH`). A drag on the line at the left edge
+of either sets its width, and a double-click on the line puts it back
+([above](#controls)). `PanelWidths` holds the widths for the session; an app
+inserts its own to start the panels at other widths. A line stops at the
+least widths: `LEAST_CANVAS_WIDTH`, 120 pixels, room for the closed history
+player and its margins; `LEAST_SIDE_PANEL_WIDTH`, 200; and
+`LEAST_INSPECTOR_WIDTH`, 220, room for a net's three buttons side by side.
 
 The inspector is read-only. With nothing selected it shows the net: counts
 of places, transitions and edges, the fired count, the tie-break, whether the
@@ -189,8 +237,8 @@ loaded net's name for the canvas (`transit`), or an inner net's name within
 its token (`cabin`), and `net` for a net in process or a token that is
 itself a net. A label wider than its picture widens its column. Hovering a
 picture shows its net's name in the tooltip, and for a pane's picture which
-pane, `cabin` over `pane 1`, and shows the thumbnail's controls as hovering
-the panel does. The panel is the row and its padding, at least 40 by 40
+pane, `cabin` over `pane 1`; the pointer over the panel brings nothing
+else. The panel is the row and its padding, at least 40 by 40
 pixels, the row centred when it is smaller. A click on a cell of a pane's
 picture pans that pane to the cell's node, as a click on the canvas's
 picture pans the canvas: the side panel's or the inner window's own camera
@@ -201,43 +249,81 @@ the same inner net share one picture, whose tooltip says
 *Thumbnails for panes* in the settings window (on by default) turns the
 panes' pictures off, and with them the labels and the tooltips: the panel
 then shows the canvas's picture alone, as it did before the row. The
-history below is the canvas's: while it is on, the outline goes round the
-canvas's picture only, and the panes' pictures stay live, as the panes do.
+history below moves them all: while it is on, the outline goes round the
+canvas's picture only, and each pane's picture shows its net at the same
+moment, as the panes do, while the drawing follows the history.
 
-Everything that acts on the thumbnail is in one control panel, 176 by 63
-pixels, which appears above the thumbnail panel while the pointer is over
-the panel or the controls, covering no cell and taking no room: centred on
-the panel, overhanging it both ways when it is wider, and kept 2 pixels
-inside the canvas's right edge where that would cross it. A slider across
-its top moves the history; under it the buttons **«** (the oldest kept),
-**‹** (a step back), **play**, **›** (a step forward), **»** (the newest:
-the live thumbnail), the mode (an hourglass by time, a ladder by event) and
-the cog; and under them a line saying what is shown, `live` while the
-history is off. The slider, play, the steps and the jump to the oldest
-turn the history on at the newest first, and the jump to the newest turns
-it off, so `H` is a shortcut, and the way out is on screen.
+Everything that moves the history is in the history player at the
+canvas's bottom-left corner, 8 pixels in from the canvas's left and bottom
+edges as the thumbnail panel is from the right and bottom ones, and shown
+whatever the pointer does. While the history is off the player is closed,
+104 by 30 pixels: a **History** button, which turns the history on at the
+newest as `H` does, and the cog. While the history is on it is open, 176
+by 63 pixels: a slider across its top moves the history; under it the
+buttons **«** (the oldest kept), **‹** (a step back), **play**, **›** (a
+step forward), **»** (the newest: the live thumbnail), the mode (an
+hourglass by time, a ladder by event) and the cog; and under them a line
+saying what is shown. The slider, play, the steps and the jump to the
+oldest turn the history on at the newest first, and the jump to the newest
+turns it off and closes the player, so the way out is on screen. While
+nothing is recorded yet in the mode shown, no bin closed or no entry
+logged, the line and the canvas's caption say so, `no bin recorded yet` or
+`no event recorded yet`, and name no position; the slider has no thumb,
+and the jump to the oldest, the steps and play are dim and do nothing,
+their tooltips saying why on a second line, until the first bin or entry
+puts the history at the newest, as turning it on does. The
+player stands right of the filter bar while that is open, and 8 pixels
+right of the legend when the legend reaches down to it; on a canvas too
+narrow for it, between the filter bar and the inspector and side panel, it
+is cut at the canvas's right edge, less the margin. A click on it never
+reaches the canvas.
 
 Every net shown is recorded as it runs, by default: what its model did, in
 bins of 100 ms, in a ring of the last ten minutes, with the range of events
-behind each bin (a running count of the events the model took; over the
-wire too, for now). Beside the record an event log keeps the events
-themselves, in order, the last 100 000 of them, each at the position its
-bin names, with the counts a resync corrected. `H` turns the history on:
-the canvas's thumbnail shows the record at the newest bin, outlined in the
-theme's active colour while it does, and the controls' slider scrubs it
-(click or drag along it), the line saying what is shown, `bin 1234, 0:12.3`: the bin
-and the moment it ends, as `m:ss.t` from the start of the recording. `,`
-and `.` step a bin back and on; play moves on by the replay speed, bins per
-bin width, and stops at the newest. `E` or the mode button flips the
-history to the event log, to read the order in
-which things happened rather than how long they took: the track spans the
-entries kept, the thumbnail shows the log folded to an entry, each entry
-shown for the event step (300 ms) whatever the real gaps between them, so
-the entry shown is at full brightness and those before it have faded by
-whole steps, and the line reads `event 5678, 0:12.3`, the entry and when
-it came from the start of the log. `,` and `.` then step an entry, and play
-moves on an entry a step; the replay speed does not apply. `E` again goes
-back to the bins. The position goes from a bin to the first entry of its
+behind each bin. Beside the records, every net of the session has an event
+log of its own, shown or not: the loaded net or the net in process, and
+every inner net, a net a token carries or a subnet, at any depth, from that
+net's first event, whether a view shows it or not. A net that never does
+anything has none and costs nothing. Each log keeps its net's events in
+order, the last 100 000 of them, with the counts a view's state corrected,
+and every entry of every log takes a position on one sequence, so that a
+position in one net's history names the same moment in every other's. An
+inner net's log begins on its state before its first event: read off the
+net in process, or remotely with one `get_state` of it, worked back through
+what came before the read. Each entry keeps the label and the colour of
+each token it put down or changed, the label cut to 200 characters
+(*label cap*), never a token's full value. All the logs share one budget,
+100 MB by default (*history budget*): past it the net whose last event is
+oldest loses its history first, never the net the canvas shows, and
+begins a fresh one at its next event. A net keeps its record while the
+canvas shows another: go inside a vehicle and back up, by any way there
+is, and the net you come back to holds what it held, with the times it
+had, and goes on from there. While the canvas is inside, the net above it
+keeps taking its own events, and so does an inner net a pane still shows;
+an inner net that nothing follows any more takes up its record again when
+the canvas shows it once more, the time away as empty bins. The last eight
+nets left keep their records (`RecordSettings::kept_nets`), the one left
+longest ago dropped first. A reset, a reload or a new connection starts
+every recording afresh, as turning the recording off does. `H` turns the
+history on by event, as every other way of turning it on does, to read the
+order in which things happened rather than how long they took: the
+canvas's thumbnail shows the event log folded to its newest entry,
+outlined in the theme's active colour while it does, and the player's
+slider scrubs the entries kept (click or drag along it), each entry shown
+for the event step (300 ms) whatever the real gaps between them, so the
+entry shown is at full brightness and those before it have faded by whole
+steps, and the line reads `net event 5678, 0:12.3`, the entry and when it came
+from the start of the log: a net event, an event of the net on the canvas,
+whose inner nets' events fall between its own, so that one step of a city
+may move a cabin in the side panel by several of its own (the panel's line
+says where the cabin's log stands; going inside the cabin steps through
+those). `,` and `.` step an entry back and on, and play
+moves on an entry a step and stops at the newest. `E` or the mode button
+flips the history to the record by time: the thumbnail shows the record at
+a bin, the line saying `bin 1234, 0:12.3`, the bin and the moment it ends,
+as `m:ss.t` from the start of the recording; `,` and `.` then step a bin,
+and play moves on by the replay speed, bins per bin width. `E` again goes
+back to the entries. The position goes from a bin to the first entry of its
 range and from an entry to the bin that holds it, or to the newest when
 there is none; flipped with the history off, the mode holds until it is on,
 at the newest. The recording goes on underneath, so the range grows and
@@ -254,8 +340,24 @@ colours from the history's levels: a transition that fired flashes and
 fades, one in flight takes the running colour and one whose failure is
 fresh the failed colour, and none draws as fireable, which the history does
 not know; the live highlights, the step's chosen transition and the failure
-flashes do not draw. The log keeps ids and counts, never values, so a disc
-has no label, no badge and no tooltip. By event, each step moves the discs
+flashes do not draw. By event, the places the entry shown took tokens from
+are filled in the input colour and those it put tokens into in the output
+colour, as a live firing fills them, for as long as that entry is shown,
+and play moves the colours on with each entry: a launch lights the places
+it took from, a distribution those it put into, a firing in one piece
+both, a place both taken from and put into is in the output colour, a
+place filled by its token's colour takes the entry's colour too, and a
+failure, a token added or removed from outside and a corrected count light
+nothing, as live. A place hidden in a closed group's box lights nothing,
+as live, and the box keeps the colour the history gives it; a port's
+circle lights as a place does. By time the places keep the history's
+levels, a bin holding many firings. A disc stands for the token the
+history names in its slot at that moment, drawn in the colour it had and
+ringed if it held nets then; hovering it gives the label it had and, for
+one that held nets, how many tokens they held then where the histories
+tell it; a click selects it as that token. A token the history cannot name,
+past the first page of a place a remote net lists by pages, or after a
+correction of the place's count, is a plain disc that nothing picks. By event, each step moves the discs
 of the entry stepped over along the arrows, as live tokens travel: a
 firing's leave their places, pause on the transition and go on to the
 places it put to, a launch's gather on the transition while it is in
@@ -276,24 +378,101 @@ window, off, changes the counts at once instead. A frame in the theme's
 active colour runs along the canvas's edge meanwhile, under the bar, right
 of the filter bar while it is open and left of the inspector and the side
 panel while they are open, and a caption centred under the bar says where
-the history is, `bin 1234, 0:12.3` or `event 5678, 0:12.3`, and by event
+the history is, `bin 1234, 0:12.3` or `net event 5678, 0:12.3`, and by event
 what that entry did: `fired dispatch: inbox -2, queue +1`, `launched
 dispatch: inbox -1`, `count inbox = 3` and the like.
 The live tokens are hidden with the net running on underneath: the run
-controls, the speed, the filter and the record work on it, and the
-inspector shows it, its first row reading `live` in the frame's colour, as
-the one place on screen with token values. A place's tooltip gives the
-history's count and a transition's its name alone, and a click selects and
-fires nothing, as ever. The inner views in panes stay live, drawn at half
-opacity while the canvas shows the history so that the two times on screen
-are told apart. Turning the history off shows the live tokens where they
-are and gives the live colours back; *Drawing follows history* in the
-settings window, off, keeps the drawing live while the thumbnail shows the
-history.
+controls, the speed, the filter and the record work on it. The inspector
+shows a selected place or token of the canvas as the history has it, under
+a first row reading `history` in the frame's colour: a place's count and
+the tokens it held with the labels they had, a token's label and colour
+then and the nets it held, and a last line saying that a token's full value
+is shown only for the live net. A token selected that its place did not hold
+at the moment says where it was: `In flight at this moment, with Sit: taken
+from Door and not yet put down.`, that a firing took it or it was removed
+before then, or that it is put there later; only one the history cannot
+name (past the first page of a place read by pages, or after a correction
+of counts) says `The history does not name this token at this moment.` The net as a whole, a transition and the
+side panel's net it shows live, its first row reading `live`, except in a
+net opened from the history, as the next paragraphs tell, where they read
+`history` too. A place's
+tooltip gives the history's count and a transition's its name alone, and a
+click selects and fires nothing, as ever.
 
-The cog in the controls (or `G`, at any time) opens the activity settings
-window above them. Its height is capped to the room between the bar and
-the controls, less a margin each side, so that it covers neither, and its
+While the history is on, go inside: a double-click on a disc whose token
+held nets, or Descend and `Enter` with it selected, opens the net it held
+as it stood at the moment shown, and a double-click on a subnet place's box
+opens its subnet at that moment, at any depth. The net is drawn from what
+the history kept of it, its shape from its first event and its log, so it
+opens whatever has become of it since: living where it was, living in
+another net (a vehicle drained into a new token, or parked inside another
+net's place), or gone, its token consumed. The status line's path is the
+one it had then. Up and `Backspace` come back to the net above at the
+moment then shown, whether that net is live or itself shown from the
+history. A step inside moves the moment, so going in, stepping and coming
+out never jumps in time: by event, a step back past an inner net's first
+entry shows it as it stood when first seen, `before net event 0`, the caption
+adding `before its first event the net is shown as it began`, and a step on
+at its last entry holds, the caption adding `its last event: the net ended
+after it` for a net that is gone (remotely, for one the connection follows
+nothing holding, `its last event: nothing after it was heard`). By time, a
+net with no bins of that moment, an inner net shown for the first time and
+every net opened from the history among them, is shown by its log, `by its
+log, net event 12`: its counts then, and its glow worked out from its entries;
+a net opened from the history has no bins at all, so a step moves it an
+entry along its log, and play waits for by event.
+
+A net opened from the history has no live net behind it. Its tokens' full
+values, a window or the side panel on a token or a subnet place in it, and
+the filter's projection are not there, and the inspector and the status
+line say `this net is shown from the history: nothing in it is live`; the
+inspector shows the net as a whole, a transition and a group under
+`history` by name alone. Nothing is asked of the net or the net process
+about it. The run controls, the speed and the record go on working on the
+net in process or the loaded net, as ever while the history is on. A net
+the history kept nothing of, one that never did anything, opens live where
+the net shown holds it, and otherwise the status line says `nothing of its
+net was kept, and it is not here to open`. Turning the history off while
+the canvas shows a net from the history shows that net live, where it is
+now: down its whole path from the net in process, or remotely read again
+by its nested id from the loaded net, so that Up goes back to the loaded
+net. When it no longer lives, the canvas goes up to the nearest net above
+it that does, and the status line says `inner net gone: up to the nearest
+net that lives`.
+
+The side panel and every inner window follow the same moment, each drawn
+from its own net's history as the canvas is: discs standing for the
+tokens as they were, with their labels (in the inspector, for a token
+picked in the side panel) and colours and rings, the counts, and the places'
+and transitions' colours, by event lit for that net's entry at the moment.
+A step, a jump, play and the slider move every view together, and nothing
+is veiled, nothing on screen being at another time. A pane's status line
+says where its net stands in its own log, `history: net event 3`, and, as the
+caption does, when the net had not begun then (`before its first event the
+net is shown as it began`) or ended at its last event (`its last event: the
+net ended after it`); a net the history kept nothing of, one that never did
+anything, is shown live, being as it was, and its line says `the history
+kept nothing of this net: shown as it stands`. Its picture in the
+thumbnail row shows the same moment. While the history is on, the side
+panel and a window open as a descent does, on the net a token or a subnet
+place held at the moment, from what the history kept of it, whether it
+lives where it was, lives elsewhere or is gone, and from a net the canvas
+shows from the history too. Turning the history off shows each such pane's
+net live where it lives now; the side panel says `inner net gone` of one
+that lives no more, and a window on one closes, as a window whose net is
+gone does. A pane open on a live net is live again. A closed group's box in
+a pane keeps its live colour.
+
+Turning the history off shows the live tokens where they are and gives
+the live colours back; *Drawing follows history* in the settings window,
+off, keeps the drawing and every pane live while the thumbnail shows the
+history, though a net opened from the history is drawn from it whatever
+the setting says.
+
+The cog in the history player (or `G`) opens the activity settings window
+above the thumbnail panel, at the bottom right. Its height is capped to the
+room between the bar and the panel, less a margin each side, so that it
+covers neither, and its
 rows scroll under the wheel when they do not fit, as the inspector's do. A
 row per setting: sliders for
 each layer's jump and half-life, on the wall clock in seconds or on the
@@ -308,22 +487,26 @@ each layer's clock, the count curve (halving, or log to a cap) and the
 staleness dim, which fades a net stalled under the firings clock toward a
 floor. Under them, the record's rows: **Record**, lit while recording and
 logging; the record's bin (10 ms to 10 s) and length (10 s to an hour),
-either of which starts the record anew when changed, and the events the
+either of which starts the record anew when changed, and the events each
 log keeps (1 000 to 1 000 000; an entry takes some 150 bytes, so the
 default 100 000 take some 15 MB a net and a million some 150 MB), which
-starts the log anew, as a note under them says; the replay speed (0.1 to
+starts the logs anew, as a note under them says; the replay speed (0.1 to
 100); the event step (50 ms to 5 s), how long the history shows each entry
 of the log; **Drawing follows history**, lit while the drawing follows the
 history as the thumbnail does (on by default); **Replay moves tokens**, lit
 while a step by event moves the discs of the entry stepped over (on by
-default); and **Save record**, which
+default); the **history budget** (10 MB to 2 000 MB, 100 MB by default),
+the memory every net's history takes between them; the **label cap** (20
+to 1 000 characters, 200 by default), how much of each token's label a
+history keeps; and **Save record**, which
 writes the canvas's record as JSON
 under `records/` (made if need be), named `<net>-<YYYYMMDD-HHMMSS>.record.json`
 by the start in UTC, and its event log beside it under the same stem,
 `.events.json`, and shows the record's path beside it for a few seconds. A
 net
 in another process is named as it was loaded, one in process `net`. Saving
-needs the `serde` feature; without it the note says so. They hold for the
+needs the `serde` feature; without it the note says so. Under it a line
+says what the histories hold, `histories: 1.2 MB of 100 MB, 7 nets`. They hold for the
 session; `Activities`, `RecordSettings` and `ThumbnailPanel` hold them for
 an app that sets its own, the directory included.
 
@@ -530,12 +713,18 @@ own rendering of it.
 ### Tokens that hold nets
 
 A token may hold Petri nets of its own (protocol §12): a bus carrying a
-cabin with its passengers. Such a token is drawn with a badge at its corner
-counting the tokens inside, kept up to date as the inner nets fire, and the
-inspector lists its nets with their templates. There are four ways to look
-inside, for a remote net all over the one connection, which follows the
-whole net throughout, and for a net in process straight off the nets its
-tokens hold:
+cabin with its passengers. Such a token is drawn with a thin ring round it,
+in the colour of the places' outlines, on the canvas, in the side panel and
+in an inner window, so that it reads as one that opens, and the ring stays
+within the room the layout gives the token, so that a place full of them
+shows every one. Hover over it or select it, and a badge at its corner
+counts the tokens inside, kept up to date as the inner nets fire; a click
+or a double-click on the badge does what one on its token does. The
+tooltip says the same count, `3 tokens inside`, and the inspector
+`inside: 3 tokens`, then lists its nets with their templates. There are
+four ways to look inside, for a remote net all over the one connection,
+which follows the whole net throughout, and for a net in process straight
+off the nets its tokens hold:
 
 - **In place.** Select the token and press `Enter` (or **Descend**), or
   double-click it, to show its inner net on the canvas in place of the
@@ -638,7 +827,7 @@ does not care which. The last is the nets-as-tokens conformance net, a city
 whose vehicles carry cabins. Every cabin has `Doors Open` and `Doors
 Closed` places holding one token per door (`Front` on the bus, `Bow` and
 `Stern` on the ferry), so a vehicle's state is where its doors are, and the
-bus's badge reads 1 before anyone boards. Select the bus and press `P`:
+bus's badge, hovered or selected, reads 1 before anyone boards. Select the bus and press `P`:
 the side panel shows its cabin, and each Step that boards a passenger is
 named there (`outer: Board Depot`) as the passenger appears at the `Door`.
 Repeat Step runs the whole journey on its own: the city fires what it can,
@@ -995,7 +1184,11 @@ the projection hides, the viewer reads the counts again (`get_state
 and its tooltip says why, for a net in process, over a connection that
 takes no `set_filter`, or while no filter is set. A filter refused by the
 far end (over HTTP, one with a `{key, param}` clause) is said on the status
-line, and the filter stays the view's own.
+line, and the filter stays the view's own. A projection hides tokens of the
+net it is set on and nothing of the nets inside them: both runners go on
+telling every event of a hidden token's inner net, whole, through that
+inner net's own projection if one was set on it, and the history records
+it as any other (DESIGN §3.14).
 
 ```
 cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
@@ -1043,9 +1236,10 @@ firings, and the zebra never leaves the grass.
   `ThumbnailSystems` set, after the mirror's.
 - **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
   (as gizmos), the control bar, the legend, the thumbnail panel and the
-  activity settings window, the history's frame, the tooltip and the
-  inspector panel, and
-  reads the mouse and the keyboard. The edges are drawn under the nodes, by
+  activity settings window, the history player, the key sheet, the
+  history's frame, the tooltip and the inspector panel, the lines at the
+  inspector's and the side panel's left edges with the widths they set
+  (`PanelWidths`), and reads the mouse and the keyboard. The edges are drawn under the nodes, by
   an `EdgeCamera` it adds as a child of each `Camera2d` (filter it out of
   your own camera queries with `Without<EdgeCamera>`); node fills and labels
   are slightly see-through (`NODE_ALPHA`) so an edge under a node still shows. It includes **`ThemePlugin`**
@@ -1070,7 +1264,7 @@ following the history (the discs, the live tokens hidden and shown again,
 a live step underneath, a click, the setting off, and the discs moving
 over a step by event, back, under play, through a launch and its
 distribution, a jump and the motion off; the colours, the counts, the
-frame, the panes' veils, each kind of entry's journey and the fades, and
+frame, each kind of entry's journey and the fades, and
 the discs crossing a closed box along the live tokens' paths, are tested
 in the crate, beside the systems that draw them),
 `tests/empty_places.rs` for the drain and survey edges, `tests/groups.rs`
@@ -1084,11 +1278,22 @@ runner's state machine and the examples),
 through the shop's script (the survey) and the traffic light's (the
 drain), and on a light with `Go` guarded on green alone, whose drain fires
 on an empty `Waiting`. The legend's tests are in the crate (`src/legend.rs`),
-on a scripted remote net and on a net in process, with the test that lays
-out the bar, the legend, the thumbnail panel, its controls and the settings
-window with Bevy UI's own layout and checks that none covers another, the
-settings window capped and scrolled on a 720 pixel window, the controls'
-rows, when they show, what each button does, and the history's keys. A pane's entities (the
+on a scripted remote net and on a net in process, with the tests that lay
+out the bar, the legend, the thumbnail panel, the history player and the
+settings window with Bevy UI's own layout and check that none covers
+another, the settings window capped and scrolled on a 720 pixel window, the
+player open and closed in its corner with the pointer away, its rows, where
+it stands beside the filter bar and a legend that reaches down to it, and
+where a narrow canvas cuts it, a click on it never reaching the canvas,
+what each button does, and the history's keys; and the `?` at the bar's
+right end however crowded the bar, the key sheet opened and closed by it,
+by `?` and by `Escape` and left alone while a box is typed in, every bound
+key on it and every key it names bound, and its layout at 1280 by 720 and
+800 by 600 and beside the side panel; and the lines beside the panels
+dragged, the views on both sides, the player and the thumbnail stack
+following in each frame of the drag, the least widths, a window resized,
+the double-click, and a press on a line reaching neither the canvas nor
+the side panel's drawing. A pane's entities (the
 side panel's and the windows' drawings) are marked `InPane`; the canvas's
 are the ones without it.
 `tests/remote_process.rs` spawns the real runners and drives them in real

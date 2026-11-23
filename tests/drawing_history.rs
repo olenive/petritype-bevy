@@ -16,8 +16,8 @@ use common::*;
 use petritype::style::Rgb;
 use petritype_activity::{Activity, Entry, Thumbnail};
 use petritype_bevy::{
-    Activities, CanvasClick, Executor, History, HistoryDisc, InFlightDisc, LayoutRes, Motion,
-    NetRes, RecordSettings, RunMode, STEP_MOTION, StepPhase, Stepper, ThumbnailImage,
+    Activities, CanvasClick, Executor, History, HistoryDisc, HistoryMode, InFlightDisc, LayoutRes,
+    Motion, NetRes, RecordSettings, RunMode, STEP_MOTION, StepPhase, Stepper, ThumbnailImage,
     ThumbnailPlugin, ToBevy,
 };
 
@@ -80,11 +80,15 @@ fn repeat_steps(app: &mut App, firings: u64) {
     panic!("the steps did not finish: {} of {target}", fired(app));
 }
 
-/// The history on, by event, at the newest entry.
+/// The history on, by event, at the newest entry: by event is where it
+/// turns on.
 fn by_event(app: &mut App) {
     history(app).toggle();
     update(app);
-    history(app).toggle_mode();
+    assert_eq!(
+        app.world().resource::<History>().mode(),
+        HistoryMode::Events
+    );
     update(app);
     assert!(app.world().resource::<History>().range().is_some());
 }
@@ -262,7 +266,7 @@ fn a_live_step_under_repeat_step_finishes_while_the_drawing_follows_and_the_disc
         hidden.iter().all(|v| *v == Some(Visibility::Hidden)),
         "the tokens the steps made are hidden too: {hidden:?}"
     );
-    assert_eq!(app.world().resource::<History>().position(), first);
+    assert_eq!(app.world().resource::<History>().position(), Some(first));
 
     // The history moves, and the drawing with it.
     let (_, last) = app.world().resource::<History>().range().expect("a range");
@@ -295,8 +299,12 @@ fn a_click_on_a_transition_selects_it_and_fires_nothing_with_the_drawing_followi
     assert_eq!(click(&mut app, on_move), Selection::Transition(MOVE));
     assert_eq!(fired(&app), before, "the click fires nothing");
     assert!(app.world().resource::<NetRes>().0.in_flight().is_empty());
-    // The hidden tokens are not there to pick: the place is.
-    assert_eq!(click(&mut app, on_a), Selection::Place(A));
+    // The live tokens are hidden, and the disc there stands for the token
+    // the history names at the moment shown: it is picked as that token.
+    assert!(
+        matches!(click(&mut app, on_a), Selection::Token { place: A, .. }),
+        "the history's token is picked"
+    );
 
     history(&mut app).toggle();
     update(&mut app);
@@ -733,7 +741,12 @@ fn a_launch_leaves_its_discs_on_the_transition_and_its_distribution_takes_them_o
     assert_eq!(disc_counts(&mut app)[&taken], before[&taken] - 1);
 
     // It stays while the transition is in flight.
-    while app.world().resource::<History>().position() + 1 < distributed {
+    while app
+        .world()
+        .resource::<History>()
+        .position()
+        .is_some_and(|at| at + 1 < distributed)
+    {
         history(&mut app).step_forward();
         update(&mut app);
         settle(&mut app);

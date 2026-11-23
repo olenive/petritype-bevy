@@ -6,7 +6,12 @@
 //! one for each inner view open beside it, in the side panel or a window.
 //! Each is built from the net's places and transitions when its view is
 //! built, and again whenever the net's [`Epoch`] moves, so a rebuild of the
-//! view, a reload, a resync and a reset each start a fresh one. Each holds a
+//! view, a reload, a resync and a reset each start a fresh one. The canvas
+//! showing another net is none of those: the activity of the net it leaves
+//! is kept, its record and its clocks with it, and taken up again
+//! when the canvas shows that net once more, as long as the source shows
+//! the same loaded net at the same generation, or the same net in process
+//! ([`Activities::kept`], [`RecordSettings::kept_nets`]). Each holds a
 //! whole-net [`Layout`] of its own, computed with the configuration of the
 //! viewer's [`LayoutRes`] but never read from it, since that may hold the
 //! layout of a filtered part, and the [`Grid`] built from it: the thumbnail
@@ -20,24 +25,37 @@
 //! count and each transition's in-flight state from the state the mirror
 //! holds, whenever its version moves, which covers the counts the wire
 //! gives with no event. Every model ticks once a frame by the frame's time.
+//! A kept model whose net the source still follows, the loaded net or the
+//! net in process while the canvas is inside it, or an inner net a pane
+//! still shows, takes that net's events of the frame and ticks and records
+//! as the canvas's does; one whose net nobody follows any more waits, and
+//! when the canvas shows its net again it decays over the time away, its
+//! recorder takes that time as empty bins, and its counts and in-flight
+//! state are set from the view.
 //!
 //! Each model is recorded while [`RecordSettings::on`], as it is by
 //! default: a [`Recorder`] beside it bins what the model applied each
 //! frame, a ring of the last ten minutes at a bin every 100 ms, marking each
-//! bin with the running count of events the model took. Beside it an
-//! [`EventLog`] keeps what the model took entry by entry, in order, a ring of
-//! the last [`RecordSettings::events`], each entry at the position its bin
-//! marks. [`SaveRecord`] writes the canvas's record as JSON under
-//! [`RecordSettings::directory`], and its log beside it. [`History`] replays
-//! the canvas's run: while it is on, the thumbnail shows the record folded
-//! to a bin, or in [`HistoryMode::Events`] the log folded to an entry, each
-//! entry shown for [`RecordSettings::dwell`], which the thumbnail's controls
-//! move, while the recording goes on underneath. While
+//! bin with the first and last positions on the session's sequence its net
+//! took in the frame. The event logs are the [`Histories`]': every net of
+//! the session, the loaded net or the net in process and every inner net
+//! at any depth, shown or not, has one from its first event, each entry at
+//! a position on that one sequence (DESIGN §3.14). [`SaveRecord`] writes
+//! the canvas's record as JSON under [`RecordSettings::directory`], and its
+//! net's log beside it. [`History`] replays the canvas's run: while it is
+//! on, the thumbnail shows the canvas's net's log folded to an entry, as it
+//! does when turned on, each entry shown for [`RecordSettings::dwell`], or
+//! in [`HistoryMode::Bins`] the record folded to a bin, which the history
+//! player at the canvas's bottom-left corner moves, while the recording goes on
+//! underneath; going into an inner net and back out, it shows each net at
+//! the same moment. While
 //! [`RecordSettings::drawing`] is on, as it is by default, the canvas's
 //! drawing follows the history too: its colours, its tokens and its counts
-//! are the fold's, the history's position on the drawing itself, and while
-//! [`RecordSettings::motion`] is on a step by event moves the tokens of the
-//! entry stepped over.
+//! are the fold's, the history's position on the drawing itself, by event
+//! with the places the entry shown took from and put into in the input and
+//! the output colour, as a live firing lights them ([`entry_highlights`]),
+//! and while [`RecordSettings::motion`] is on a step by event moves the
+//! tokens of the entry stepped over.
 //!
 //! All of that runs under `MinimalPlugins`. With an `Assets<Image>` in the
 //! app, the plugin also keeps one texture ([`ThumbnailImage`]) of the
@@ -58,18 +76,20 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use petritype::style::Rgb;
 use petritype::{PlaceId, TransitionId};
 use petritype_activity::{
-    Activity, ActivitySettings, Entry, EventLog, EventPlayer, Grid, Player, Record, Recorder,
+    Activity, ActivitySettings, Entry, EventPlayer, Grid, Player, Record, Recorder, Roster,
     Thumbnail,
 };
 use petritype_layout::{Direction, Ghosting, Layout, LayoutNode, LayoutTransition, PlaceKind};
 
+use crate::histories::{Histories, NetName};
 use crate::history_view;
-use crate::inner_nets::InnerNets;
+use crate::inner_nets::{InnerNets, Inners};
 use crate::mirror::{LayoutRes, MirrorSystems, PetritypeEvent};
 use crate::reader::{Epoch, NetReader, NetView, PlaceSummary, TransitionSummary};
 use crate::remote::InnerViewId;
 use crate::run::RunMode;
 use crate::theme::{NODE_ALPHA, Theme};
+use crate::view::PlaceState;
 
 /// The activity model for every net shown, and the canvas's thumbnail as a
 /// texture. Add it after [`MirrorPlugin`](crate::MirrorPlugin), whose
@@ -84,30 +104,44 @@ pub struct ThumbnailPlugin;
 impl Plugin for ThumbnailPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Activities>()
+            .init_resource::<Histories>()
             .init_resource::<ThumbnailImage>()
             .init_resource::<RecordSettings>()
             .init_resource::<History>()
             .init_resource::<HistoryFold>()
+            .init_resource::<crate::pane_history::PaneFolds>()
             .init_resource::<history_view::Replay>()
             .init_resource::<LastSave>()
             .add_message::<SaveRecord>()
             .add_systems(
                 Update,
                 (
+                    crate::histories::leave_kept_views,
+                    crate::histories::steer_recording,
+                    crate::histories::record,
                     tick,
                     feed_canvas,
                     feed_views,
+                    feed_kept,
                     observe,
                     save_record,
                     play_history,
                     fold_history,
+                    crate::pane_history::fold_panes,
                     paint.run_if(resource_exists::<Assets<Image>>),
                 )
                     .chain()
                     .in_set(ThumbnailSystems)
                     .after(MirrorSystems::Refresh),
             )
-            .add_systems(Update, history_view::follow_tokens.after(ThumbnailSystems));
+            .add_systems(
+                Update,
+                (
+                    history_view::follow_tokens,
+                    crate::pane_history::follow_pane_tokens,
+                )
+                    .after(ThumbnailSystems),
+            );
     }
 }
 
@@ -121,19 +155,32 @@ impl Plugin for ThumbnailPlugin {
 pub struct ThumbnailSystems;
 
 /// The activity of every net shown: the one the canvas shows and each inner
-/// view open beside it, all run by one [`ActivitySettings`].
+/// view open beside it, all run by one [`ActivitySettings`]; and that of
+/// each net the canvas showed and left, kept for when it shows it again.
 ///
 /// The settings are the one thing to change here: every model takes them
 /// at its next tick, keeping its levels. The settings window edits them.
+///
+/// A net the canvas leaves, by a descend, an ascend or a view of it gone,
+/// keeps its model, its record, its log and its clocks, by the net it is
+/// (the loaded net or the net in process, or an inner net by the id that
+/// stays with it while its token moves), for as long as the source shows
+/// the same loaded net at the same generation, or the same net in process:
+/// a reset, a reload or a new connection drops them, as it starts the
+/// canvas's afresh. Turning the recording off drops them too. At most
+/// [`RecordSettings::kept_nets`] are kept, the one left longest ago dropped
+/// first.
 #[derive(Resource, Debug, Default)]
 pub struct Activities {
     settings: ActivitySettings,
     canvas: Option<NetActivity>,
+    /// Which net the canvas's activity is of.
+    canvas_key: Option<NetKey>,
     views: BTreeMap<InnerViewId, NetActivity>,
+    /// The nets the canvas left, the one left longest ago first.
+    kept: Vec<(NetKey, NetActivity)>,
     /// How many recorders have been started, the last one's number.
     recordings: u64,
-    /// How many event logs have been started, the last one's number.
-    logs: u64,
 }
 
 impl Activities {
@@ -161,6 +208,14 @@ impl Activities {
         self.canvas.as_ref()
     }
 
+    /// The key of the net the canvas shows in the [`Histories`], once there
+    /// is one: `Some(None)` for the loaded net or the net in process, and
+    /// `Some(Some(id))` for an inner net, by its nested id or its own net
+    /// id.
+    pub fn canvas_name(&self) -> Option<NetName> {
+        self.canvas_key.as_ref().map(|key| key.inner.clone())
+    }
+
     /// The activity of an inner view open beside the canvas, in the side
     /// panel or a window. The view the canvas shows has none here: its
     /// activity is the [`canvas`](Activities::canvas)'s.
@@ -174,20 +229,149 @@ impl Activities {
     pub fn views(&self) -> impl Iterator<Item = (InnerViewId, &NetActivity)> {
         self.views.iter().map(|(&id, shown)| (id, shown))
     }
+
+    /// The activity of each net the canvas showed and left, kept for when
+    /// it shows that net again, the one left longest ago first.
+    pub fn kept(&self) -> impl Iterator<Item = &NetActivity> {
+        self.kept.iter().map(|(_, shown)| shown)
+    }
+
+    /// Keeps `left`, the activity of the net `key` the canvas has just
+    /// left, recorded up to `now`, behind the others, and drops the ones
+    /// left longest ago past `record`'s bound. While recording is off
+    /// nothing is kept.
+    fn keep(
+        &mut self,
+        key: NetKey,
+        mut left: NetActivity,
+        record: &RecordSettings,
+        (now, frame): (Duration, Duration),
+        marks: Option<(u64, u64)>,
+    ) {
+        if !record.on || record.kept_nets == 0 || key.from_history {
+            return;
+        }
+        // Ticked for the frame already, as the canvas's; recorded for it
+        // here, so that it stands at `now`.
+        left.observe(record, frame, &mut self.recordings, marks);
+        left.at = now;
+        self.kept.retain(|(kept, _)| *kept != key);
+        self.kept.push((key, left));
+        let over = self.kept.len().saturating_sub(record.kept_nets);
+        self.kept.drain(..over);
+    }
+
+    /// The kept activity of the net `key`, taken out, when it still fits
+    /// the net `epoch` names with the layout configuration `config` has;
+    /// one that does not is dropped.
+    fn take_kept(&mut self, key: &NetKey, epoch: Epoch, config: &Layout) -> Option<NetActivity> {
+        let at = self.kept.iter().position(|(kept, _)| kept == key)?;
+        let (_, shown) = self.kept.remove(at);
+        shown.fits_again(epoch, config).then_some(shown)
+    }
 }
 
-/// How the viewer records the activity of each net shown: a viewer
-/// resource of its own, beside the model's [`ActivitySettings`].
+/// Which net the canvas shows, as [`Activities`] keeps the activity of a
+/// net it left by: the run the net belongs to and the net within it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NetKey {
+    run: Run,
+    /// `None` for the loaded net or the net in process; for an inner net
+    /// the id that stays with it while its token moves: its nested id, or
+    /// for a net in process its own net id.
+    inner: Option<String>,
+    /// Whether the canvas shows the net from the history rather than live
+    /// (DESIGN §3.14): its model is then the canvas's alone, never recorded
+    /// and never kept, and the live net's kept model is not taken up for it.
+    from_history: bool,
+}
+
+/// What a reset, a reload or a new connection moves on: the net in process
+/// by its id, or the loaded net by its generation, which is 0 before a
+/// connection's first state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Run {
+    Local(petritype::NetId),
+    Remote(u64),
+}
+
+impl Run {
+    /// The run the source `inner` gives is at.
+    pub(crate) fn of(inner: Inners) -> Self {
+        match inner {
+            Inners::Remote(remote) => Run::Remote(remote.outer().mirror.generation),
+            Inners::Local { net, .. } => Run::Local(net.id()),
+        }
+    }
+}
+
+impl NetKey {
+    /// The net the canvas shows, as `view` reads it, of the source `inner`
+    /// gives.
+    fn of(inner: Inners, view: &NetView) -> Self {
+        let net = match inner {
+            Inners::Remote(remote) => remote
+                .canvas_net()
+                .and_then(|id| remote.inner_address(id))
+                .map(|address| address.nested_id.clone()),
+            Inners::Local { net, .. } => match view.epoch() {
+                Epoch::Local { net: shown, .. } if shown != net.id() => {
+                    Some(shown.get().to_string())
+                }
+                _ => None,
+            },
+        };
+        NetKey {
+            run: Run::of(inner),
+            inner: net,
+            from_history: inner.canvas_is_kept(),
+        }
+    }
+
+    /// A view of the net this names and the events it applied in this
+    /// frame, while the source follows it beside the canvas: the loaded net
+    /// while the connection is live, the net in process, or an inner net
+    /// while a view of it is open, a pane's. `None` for a net nothing
+    /// follows any more, and for another run's.
+    fn followed<'a>(&self, inner: Inners<'a>) -> Option<(NetView<'a>, &'a [petritype::Event])> {
+        if self.run != Run::of(inner) || self.from_history {
+            return None;
+        }
+        match (inner, &self.inner) {
+            (Inners::Remote(remote), None) => remote
+                .is_live()
+                .then(|| (NetView::of_outer(remote), &remote.outer().mirror.events[..])),
+            (Inners::Remote(remote), Some(nested)) => {
+                let id = remote.view_of(nested)?;
+                Some((remote.inner_net_view(id)?, remote.inner_events(id)))
+            }
+            (Inners::Local { views, net }, None) => {
+                Some((NetView::of_local(net), views.outer_events()))
+            }
+            (Inners::Local { views, net }, Some(id)) => {
+                let id = views.view_of(id.parse().ok()?)?;
+                Some((views.net_view(net, id)?, views.events(id)))
+            }
+        }
+    }
+}
+
+/// How the viewer records the activity of each net shown and the history of
+/// every net: a viewer resource of its own, beside the model's
+/// [`ActivitySettings`].
 ///
-/// Each [`NetActivity`] has a [`Recorder`] and an [`EventLog`] while
-/// [`on`](RecordSettings::on): the recorder with bins
-/// [`bin`](RecordSettings::bin) wide in a ring of
+/// Each [`NetActivity`] has a [`Recorder`] while [`on`](RecordSettings::on),
+/// with bins [`bin`](RecordSettings::bin) wide in a ring of
 /// [`capacity`](RecordSettings::capacity) bins, the last
-/// [`length`](RecordSettings::length) of time, and the log a ring of the
-/// last [`events`](RecordSettings::events) entries. Turning it off drops
-/// every recorder and log; a new bin or length starts every recorder
-/// afresh, so that a record is always uniform, and a new count of events
-/// every log. The settings window edits it.
+/// [`length`](RecordSettings::length) of time; and every net of the session,
+/// shown or not, has an [`EventLog`](petritype_activity::EventLog) in the [`Histories`] from its first
+/// event, a ring of the last [`events`](RecordSettings::events) entries,
+/// each token's label kept to [`label_cap`](RecordSettings::label_cap)
+/// characters, all of them within one [`budget`](RecordSettings::budget)
+/// of memory. Turning it off drops every recorder and log, and the
+/// activity kept of every net the canvas left; a new bin or length starts
+/// every recorder afresh, so that a record is always uniform. The settings
+/// window edits it.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct RecordSettings {
     /// Whether the nets shown are recorded: on by default.
@@ -205,10 +389,22 @@ pub struct RecordSettings {
     /// instead.
     pub replay_speed: f32,
     /// How many entries each event log keeps, the last so many: 100 000 by
-    /// default, at least one. An entry with two short token lists takes on
-    /// the order of 150 bytes, so the default takes some 15 MB a net shown,
-    /// and the window's most, a million, some 150 MB.
+    /// default, at least one. It bounds one net's log, the canvas's
+    /// among them, which the [`budget`](RecordSettings::budget) never takes:
+    /// an entry with two short token lists takes on the order of 150 bytes,
+    /// so the default takes some 15 MB a net, and the window's most, a
+    /// million, some 150 MB. A new count starts every log afresh.
     pub events: usize,
+    /// How much memory the histories of every net of the session take
+    /// between them, counted in bytes, labels included: 100 MB by default.
+    /// Past it, the net whose last event is oldest loses its history first,
+    /// whole, and begins a fresh one at its next event; the net the canvas
+    /// shows never does.
+    pub budget: usize,
+    /// How many characters of a token's label each history keeps, cut with
+    /// `...` as the wire cuts one: 200 by default. A token's full value is
+    /// never kept: it is shown only for a token that is alive now.
+    pub label_cap: usize,
     /// How long the [`History`] shows each entry in
     /// [`HistoryMode::Events`], whatever the real gaps between them: 300 ms
     /// by default. It is the pace that mode plays at.
@@ -222,6 +418,14 @@ pub struct RecordSettings {
     /// moves them over [`STEP_MOTION`](crate::STEP_MOTION), play over the
     /// [`dwell`](RecordSettings::dwell). Off, the discs change count at once.
     pub motion: bool,
+    /// How many nets the canvas has left keep their activity model and
+    /// record for when it shows them again ([`Activities::kept`]): 8 by
+    /// default, the one left longest ago dropped first; 0 keeps none. Each
+    /// record is bounded as a net shown is, by its
+    /// [`length`](RecordSettings::length). Their logs are the
+    /// [`Histories`]', kept whatever this says and bounded by the
+    /// [`budget`](RecordSettings::budget).
+    pub kept_nets: usize,
 }
 
 impl Default for RecordSettings {
@@ -236,6 +440,9 @@ impl Default for RecordSettings {
             dwell: Duration::from_millis(300),
             drawing: true,
             motion: true,
+            kept_nets: 8,
+            label_cap: 200,
+            budget: 100_000_000,
         }
     }
 }
@@ -261,21 +468,6 @@ impl RecordSettings {
         let mut recorder = Recorder::new(self.bin, Some(self.capacity()), Some(SystemTime::now()));
         recorder.observe(activity.standing(), Duration::ZERO);
         recorder
-    }
-
-    /// Whether `log` was started with these settings' count of events.
-    fn log_fits(&self, log: &EventLog) -> bool {
-        log.capacity() == Some(self.events.max(1))
-    }
-
-    /// An event log by these settings, started now on `activity` as it
-    /// stands.
-    fn start_log(&self, activity: &Activity) -> EventLog {
-        EventLog::new(
-            Some(self.events),
-            Some(SystemTime::now()),
-            activity.standing_state(),
-        )
     }
 }
 
@@ -318,58 +510,102 @@ impl LastSave {
 }
 
 /// What the [`History`] replays: the record's bins by time, or the event
-/// log's entries one at a time. `E` and the thumbnail controls' mode button
+/// log's entries one at a time. `E` and the history player's mode button
 /// flip it, with the history on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HistoryMode {
     /// The record's bins, each a bin's width of time, at
-    /// [`RecordSettings::replay_speed`]: how long things took. The default.
-    #[default]
+    /// [`RecordSettings::replay_speed`]: how long things took.
     Bins,
     /// The event log's entries, each shown for [`RecordSettings::dwell`]
     /// whatever the real gaps between them: the order things happened in.
+    /// The default: the history turns on by event, however it is turned on,
+    /// until `E` or the mode button flips it to by time.
+    #[default]
     Events,
 }
 
-/// The replay of the canvas's run, toggled with `H` and moved by the
-/// thumbnail's controls: while it is on, the thumbnail shows the record
-/// folded to a bin, or in [`HistoryMode::Events`] the event log folded to an
-/// entry, rather than the live model, and the recording goes on underneath,
+/// The replay of the canvas's run, toggled with `H` or the history
+/// player's `History` button and moved by the player: while it is on, the
+/// thumbnail shows the event log of the canvas's net folded to an entry, as
+/// it does when turned on, or in [`HistoryMode::Bins`] the record folded to
+/// a bin, rather than the live model, and the recording goes on underneath,
 /// so the range grows and the ring drops behind it.
 ///
-/// The position is a bin's absolute index, as the canvas's [`Recorder`]
-/// counts them, or in [`HistoryMode::Events`] an entry's absolute index, as
-/// its [`EventLog`] counts them, so it holds still while bins or entries drop
-/// behind it and moves to the oldest kept when it falls off. Turning it on
-/// puts it at the newest. Playing moves it on
-/// [`RecordSettings::replay_speed`] bins per bin width of wall time, or one
-/// entry per [`RecordSettings::dwell`], and stops at the newest. A recorder
-/// or log started afresh, for a new net or new settings, puts it at the
-/// newest again. `E` flips the mode, the position going from a bin to the
-/// first entry of its log range (for a bin with no event, of the next bin's
-/// that has one), or from an entry to the bin whose range holds it, and to
-/// the newest when there is none; flipped while the history is off, the mode
-/// holds until it is turned on, at the newest. While
-/// [`RecordSettings::drawing`] is on, the canvas's drawing follows it as the
-/// thumbnail does, the net as it stood at the position: each place's count
-/// in discs and in its count text, and the places' and transitions' colours
-/// from the fold; the inner views in panes stay live.
+/// The position is an entry's absolute index, as the canvas's net's
+/// [`EventLog`](petritype_activity::EventLog) in the [`Histories`] counts
+/// them, or in [`HistoryMode::Bins`] a bin's absolute index, as the
+/// canvas's [`Recorder`] counts them, so it
+/// holds still while bins or entries drop behind it and moves to the oldest
+/// kept when it falls off. Turning it on puts it at the newest. While it is
+/// on with nothing kept in the mode shown, no bin closed yet or no entry
+/// logged yet, it has no position: it says so
+/// ([`time_text`](History::time_text)), the steps, the jumps to the oldest,
+/// play and a seek do nothing, and the first bin or entry kept puts it at
+/// the newest. Playing moves it on [`RecordSettings::replay_speed`] bins per
+/// bin width of wall time, or one entry per [`RecordSettings::dwell`], and
+/// stops at the newest. A recorder or log started afresh, for new settings
+/// or a reset, puts it at the newest again.
+///
+/// The position is a **moment** on the session's one sequence
+/// ([`moment`](History::moment)): the entry's position, or the last a bin
+/// marks. When the canvas goes into an inner net or back out while the
+/// history is on, the history shows the net it then shows at the same
+/// moment: by event the last entry at or before it, or the log's base when
+/// every entry is after it, where it stands before its first entry
+/// ([`at_base`](History::at_base)); by time the last bin whose events start
+/// at or before it. A step inside moves the moment, and going in and coming
+/// out never moves it. A step back from the oldest entry by event goes to
+/// the base, the moment just before that entry, and one forward from the
+/// base to the oldest entry; one forward from the newest holds, and so does
+/// the moment, which may stand past it when the canvas came from a later
+/// one. By time, a net whose bins do not reach back to the moment, an inner
+/// net never shown before among them, which has none from before it was
+/// shown, is shown by its log at the moment instead
+/// ([`by_log`](History::by_log)): its counts then, and its glow folded from
+/// its entries, until the history is moved. A net the canvas shows from the
+/// history (DESIGN §3.14) has no bins at all: by time it stays shown by its
+/// log, a step moving it an entry along the log, and `E` keeps its moment.
+///
+/// `E` flips the mode, the position going from a bin to the first entry of
+/// its log range (for a bin with no event, of the next bin's that has one),
+/// or from an entry to the bin whose range holds it, and to the newest when
+/// there is none; flipped while the history is off, the mode holds until it
+/// is turned on, at the newest. While [`RecordSettings::drawing`] is on, the
+/// canvas's drawing follows it as the thumbnail does, the net as it stood
+/// at the position: each place's count in discs and in its count text, and
+/// the places' and transitions' colours from the fold; the inner views in
+/// panes follow the same moment, each from its own net's history (DESIGN
+/// §3.14).
 #[derive(Resource, Debug, Default)]
 pub struct History {
     on: bool,
     playing: bool,
     mode: HistoryMode,
     position: u64,
+    /// By event: the net stands at its log's base, before the entry at the
+    /// position, the oldest kept.
+    base: bool,
+    /// By time: landed at a moment the recorder's bins do not reach back
+    /// to, the net shown by its log at the moment.
+    by_log: bool,
     /// Whether the position goes to the newest as soon as there is one: for
     /// a player just made, or a flip of the mode that found no match.
     to_newest: bool,
     /// The bins or entries played toward the next, while playing.
     progress: f32,
+    /// The net the players follow, by its key in the [`Histories`]:
+    /// another is the canvas gone into or out of a net.
+    net: Option<NetName>,
+    /// The moment shown, on the session's sequence, once there is one.
+    moment: Option<u64>,
+    /// The moment to stand at once the players follow the canvas's new net.
+    landing: Option<u64>,
     /// The player of the canvas's record, and the number of the recording
     /// it follows.
     player: Option<(u64, Player)>,
-    /// The player of the canvas's event log, and the number of the log it
-    /// follows.
+    /// The player of the canvas's net's event log, and the number of the
+    /// log it follows.
     events: Option<(u64, EventPlayer)>,
 }
 
@@ -377,6 +613,22 @@ impl History {
     /// Whether the replay is on.
     pub fn is_on(&self) -> bool {
         self.on
+    }
+
+    /// Whether the replay is on with nothing to show yet: no bin kept in
+    /// [`HistoryMode::Bins`], no entry in [`HistoryMode::Events`]. It then
+    /// names no position, and what would move it does nothing.
+    pub fn has_nothing_to_show(&self) -> bool {
+        self.on && self.range().is_none() && !(self.by_log && self.events.is_some())
+    }
+
+    /// Whether, by time, the net is shown by its log at the moment, its
+    /// bins not reaching back to it: an inner net never shown before has
+    /// none from then. Its counts are the log's at the moment, and its glow
+    /// is folded from the log's entries. Moving the history goes back to
+    /// the bins.
+    pub fn by_log(&self) -> bool {
+        self.on && self.by_log && self.mode == HistoryMode::Bins && self.events.is_some()
     }
 
     /// Turns the replay on, at the newest, or off, back to the live
@@ -387,24 +639,40 @@ impl History {
         self.progress = 0.0;
         self.player = None;
         self.events = None;
+        self.net = None;
+        self.base = false;
+        self.by_log = false;
+        self.landing = None;
+        if !self.on {
+            self.moment = None;
+        }
     }
 
     /// Turns the replay on at the newest, if it is off, with its players
-    /// made at once on the canvas's recorder and event log in `activities`,
-    /// so that a step, a jump or a seek right after it has the range kept to
-    /// act on. On already, it does nothing.
-    pub fn turn_on_at_newest(&mut self, activities: &Activities, settings: &RecordSettings) {
+    /// made at once on the canvas's recorder and event log, so that a step,
+    /// a jump or a seek right after it has the range kept to act on. On
+    /// already, it does nothing.
+    pub fn turn_on_at_newest(
+        &mut self,
+        activities: &Activities,
+        histories: &Histories,
+        settings: &RecordSettings,
+    ) {
         if self.on {
             return;
         }
         self.toggle();
-        self.follow(activities, settings);
+        self.follow(activities, histories, settings);
     }
 
-    /// To the oldest bin or entry kept, while on.
+    /// To the oldest bin or entry kept, while on and with one kept.
     pub fn jump_oldest(&mut self) {
         if let Some((first, _)) = self.range().filter(|_| self.on) {
             self.position = first;
+            self.base = false;
+            self.by_log = false;
+            self.to_newest = false;
+            self.note_moment();
         }
     }
 
@@ -435,17 +703,36 @@ impl History {
             };
             return;
         }
+        if self.player.is_none() && self.events.is_some() {
+            // A net with a log and no bins, one the canvas shows from the
+            // history: by time it is shown by its log at the moment, and
+            // back by event at the entry then.
+            self.mode = match self.mode {
+                HistoryMode::Bins => HistoryMode::Events,
+                HistoryMode::Events => HistoryMode::Bins,
+            };
+            self.playing = false;
+            self.progress = 0.0;
+            if let Some(moment) = self.moment {
+                self.land(moment);
+            }
+            return;
+        }
+        let at = self.position();
         let (mode, mapped) = match self.mode {
-            HistoryMode::Bins => (HistoryMode::Events, self.entry_of_bin(self.position)),
-            HistoryMode::Events => (HistoryMode::Bins, self.bin_of_entry(self.position)),
+            HistoryMode::Bins => (HistoryMode::Events, at.and_then(|at| self.entry_of_bin(at))),
+            HistoryMode::Events => (HistoryMode::Bins, at.and_then(|at| self.bin_of_entry(at))),
         };
         self.mode = mode;
         self.playing = false;
         self.progress = 0.0;
+        self.base = false;
+        self.by_log = false;
         match mapped {
             Some(position) => {
                 self.position = position;
                 self.to_newest = false;
+                self.note_moment();
             }
             None => self.to_newest = true,
         }
@@ -456,15 +743,48 @@ impl History {
         self.playing
     }
 
-    /// Plays from where it stands, or pauses.
+    /// Plays from where it stands, or pauses. With nothing to show it does
+    /// nothing.
     pub fn toggle_play(&mut self) {
-        self.playing = self.on && !self.playing;
+        self.playing = self.on && self.range().is_some() && !self.playing;
         self.progress = 0.0;
     }
 
-    /// The bin or entry shown, by its absolute index.
-    pub fn position(&self) -> u64 {
-        self.position
+    /// The bin or entry shown, by its absolute index: `None` while the
+    /// replay is off, and while it has nothing to show
+    /// ([`has_nothing_to_show`](History::has_nothing_to_show)). At the
+    /// log's base ([`at_base`](History::at_base)) it is the oldest entry
+    /// kept, which the net then stands before.
+    pub fn position(&self) -> Option<u64> {
+        if self.by_log() {
+            return Some(self.position);
+        }
+        let (first, last) = self.range().filter(|_| self.on)?;
+        Some(if self.to_newest {
+            last
+        } else {
+            self.position.clamp(first, last)
+        })
+    }
+
+    /// Whether, by event, the net stands at its log's base, before its
+    /// oldest entry kept: where a moment before every entry shows it.
+    pub fn at_base(&self) -> bool {
+        self.base
+            && self.mode == HistoryMode::Events
+            && !self.to_newest
+            && self
+                .range()
+                .is_some_and(|(first, _)| self.position <= first)
+    }
+
+    /// The moment shown on the session's one sequence ([`Histories`]):
+    /// the position of the entry shown, the last position the bin shown
+    /// marks, or the moment the history stood at when it went to a log's
+    /// base or to a bin with no event. `None` while the replay is off and
+    /// before it shows anything.
+    pub fn moment(&self) -> Option<u64> {
+        self.moment.filter(|_| self.on)
     }
 
     /// The absolute indices of the oldest and the newest bin kept, or entry
@@ -485,25 +805,99 @@ impl History {
     }
 
     /// Shows the bin or entry at absolute index `position`, clamped to the
-    /// range kept.
+    /// range kept. With nothing kept it does nothing.
     pub fn seek(&mut self, position: u64) {
-        self.position = match self.range() {
-            Some((first, last)) => position.clamp(first, last),
-            None => position,
-        };
-    }
-
-    /// One bin or entry back, while on.
-    pub fn step_back(&mut self) {
-        if self.on {
-            self.seek(self.position.saturating_sub(1));
+        self.by_log = false;
+        if let Some((first, last)) = self.range() {
+            self.position = position.clamp(first, last);
+            self.base = false;
+            self.to_newest = false;
+            self.note_moment();
         }
     }
 
-    /// One bin or entry on, while on.
+    /// One bin or entry back, while on and with one to show; by event, from
+    /// the oldest entry kept to the log's base.
+    pub fn step_back(&mut self) {
+        if self.by_log() {
+            if self.player.is_none() {
+                self.step_log(false);
+                return;
+            }
+            self.by_log = false;
+            self.note_moment();
+            return;
+        }
+        let Some(at) = self.position() else {
+            return;
+        };
+        if self.at_base() {
+            return;
+        }
+        match self.range() {
+            Some((first, _)) if self.mode == HistoryMode::Events && at <= first => {
+                self.position = first;
+                self.to_newest = false;
+                self.base = true;
+                self.note_moment();
+            }
+            _ => self.seek(at.saturating_sub(1)),
+        }
+    }
+
+    /// One bin or entry on, while on and with one to show; by event, from
+    /// the log's base to the oldest entry kept.
     pub fn step_forward(&mut self) {
-        if self.on {
-            self.seek(self.position + 1);
+        if self.by_log() {
+            if self.player.is_none() {
+                self.step_log(true);
+                return;
+            }
+            self.by_log = false;
+            self.note_moment();
+            return;
+        }
+        let Some(at) = self.position() else {
+            return;
+        };
+        if self.at_base() {
+            self.base = false;
+            self.note_moment();
+            return;
+        }
+        // At the newest kept, a step on holds, and so does the moment,
+        // which may stand past it when the canvas came here from a later
+        // one: a net that did nothing more since, or one that is gone.
+        if self.range().is_some_and(|(_, last)| at >= last) {
+            return;
+        }
+        self.seek(at.saturating_add(1));
+    }
+
+    /// By time, shown by its log with no bins to go to, as a net the canvas
+    /// shows from the history is (DESIGN §3.14): the moment moves to the
+    /// entry of its log after or before the one it shows, and from its
+    /// oldest back to its base, the moment just before it; at either end it
+    /// holds.
+    fn step_log(&mut self, forward: bool) {
+        let (Some(moment), Some((_, player))) = (self.moment, self.events.as_ref()) else {
+            return;
+        };
+        if player.is_empty() {
+            return;
+        }
+        let first = player.first();
+        let last = first + player.len() as u64 - 1;
+        let seq = |index: u64| player.get(index).map(|logged| logged.seq);
+        let moved = match (player.index_at(moment), forward) {
+            (Some(index), true) if index < last => seq(index + 1),
+            (Some(index), false) if index > first => seq(index - 1),
+            (Some(_), false) => seq(first).map(|at| at.saturating_sub(1)),
+            (None, true) => seq(first),
+            _ => None,
+        };
+        if moved.is_some() {
+            self.moment = moved;
         }
     }
 
@@ -518,58 +912,196 @@ impl History {
         self.events.as_ref().map(|(_, player)| player)
     }
 
+    /// The tokens the canvas's net's history names in each place at the
+    /// moment shown, with how each looked then: by event after the entry
+    /// shown, or at the log's base; by time at the bin's moment. `None`
+    /// while off, with nothing to show, or with no log of the net.
+    pub fn tokens(&mut self) -> Option<&Roster> {
+        let position = self.position()?;
+        let base = self.at_base();
+        let moment = self.moment;
+        let mode = self.mode;
+        let (_, player) = self.events.as_mut()?;
+        Some(match mode {
+            HistoryMode::Events if base => player.tokens_before_first(),
+            HistoryMode::Events => player.tokens_at(position),
+            HistoryMode::Bins => match moment.and_then(|moment| player.index_at(moment)) {
+                Some(index) => player.tokens_at(index),
+                None => player.tokens_before_first(),
+            },
+        })
+    }
+
     /// The model after the bin or entry shown, while on and with one to
-    /// show.
+    /// show: by event at the log's base, the model on the base.
     pub fn fold(&mut self) -> Option<&Activity> {
+        if self.by_log() {
+            let moment = self.moment?;
+            let (_, player) = self.events.as_mut()?;
+            return Some(match player.index_at(moment) {
+                Some(index) => player.at(index),
+                None => player.before_first(),
+            });
+        }
         let (first, _) = self.range()?;
+        let position = self.position()?;
+        let base = self.at_base();
         match self.mode {
             HistoryMode::Bins => {
-                let index = usize::try_from(self.position - first).ok()?;
+                let index = usize::try_from(position - first).ok()?;
                 let (_, player) = self.player.as_mut()?;
                 Some(player.at(index))
             }
             HistoryMode::Events => {
                 let (_, player) = self.events.as_mut()?;
-                Some(player.at(self.position))
+                Some(if base {
+                    player.before_first()
+                } else {
+                    player.at(position)
+                })
             }
         }
     }
 
-    /// The mode, the position and the moment shown: `bin 1234, 0:12.3`, the
-    /// moment the bin ends from the start of the recording, or `event 5678,
-    /// 0:12.3`, when the entry came from the start of the log, as `m:ss.t`.
+    /// The mode, the position and the moment shown, while on: `bin 1234,
+    /// 0:12.3`, the moment the bin ends from the start of the recording, or
+    /// `net event 5678, 0:12.3`, when the entry came from the start of the log,
+    /// as `m:ss.t`; at a log's base `before net event 5678`. With nothing to
+    /// show it says so in the mode shown, `no bin recorded yet` or `no event
+    /// recorded yet`, and names no position.
     pub fn time_text(&self) -> String {
+        let Some(position) = self.position() else {
+            return match self.mode {
+                HistoryMode::Bins => NO_BIN_YET,
+                HistoryMode::Events => NO_EVENT_YET,
+            }
+            .to_string();
+        };
+        if self.by_log() {
+            let index = self
+                .moment
+                .and_then(|moment| self.events().and_then(|player| player.index_at(moment)));
+            return match index {
+                Some(index) => format!("by its log, net event {index}"),
+                None => "by its log, before its first event".to_string(),
+            };
+        }
         match self.mode {
             HistoryMode::Bins => {
                 let width = self.record().map_or(0, |record| record.bin_width_ms);
-                let end = self.position.saturating_add(1).saturating_mul(width);
-                format!(
-                    "bin {}, {}",
-                    self.position,
-                    clock_text(Duration::from_millis(end))
-                )
+                let end = position.saturating_add(1).saturating_mul(width);
+                format!("bin {position}, {}", clock_text(Duration::from_millis(end)))
             }
+            HistoryMode::Events if self.at_base() => format!("before net event {position}"),
             HistoryMode::Events => {
                 let at = self
                     .events()
-                    .and_then(|player| player.get(self.position))
+                    .and_then(|player| player.get(position))
                     .map_or(0, |logged| logged.at_ms);
                 format!(
-                    "event {}, {}",
-                    self.position,
+                    "net event {position}, {}",
                     clock_text(Duration::from_millis(at))
                 )
             }
         }
     }
 
-    /// Keeps the players on the canvas's recorder and event log in
-    /// `activities`: each made when there is none or its recorder or log was
-    /// started afresh, the one of the mode shown then at the newest, brought
-    /// up to what they keep and run by the settings; then the position kept
-    /// in the range. With nothing to show, playing stops.
-    fn follow(&mut self, activities: &Activities, settings: &RecordSettings) {
+    /// The moment the position shows, kept as the history's: the entry's
+    /// position, or the last position the bin marks; at a log's base the
+    /// position just before its oldest entry; a bin with no event keeps the
+    /// moment there was.
+    fn note_moment(&mut self) {
+        let Some(position) = self.position() else {
+            return;
+        };
+        let moment = match self.mode {
+            HistoryMode::Events if self.at_base() => self
+                .events()
+                .and_then(|player| player.get(position))
+                .map(|logged| logged.seq.saturating_sub(1)),
+            HistoryMode::Events => self
+                .events()
+                .and_then(|player| player.get(position))
+                .map(|logged| logged.seq),
+            HistoryMode::Bins => self.player.as_ref().and_then(|(_, player)| {
+                let index = usize::try_from(position.checked_sub(player.first())?).ok()?;
+                player.record().bins.get(index)?.log.map(|(_, last)| last)
+            }),
+        };
+        if moment.is_some() {
+            self.moment = moment;
+        }
+    }
+
+    /// Stands at `moment` in the players as they follow now: by event the
+    /// last entry at or before it, or the base before every entry; by time
+    /// the last bin whose events start at or before it. With nothing kept
+    /// it stands nowhere until there is.
+    fn land(&mut self, moment: u64) {
+        self.moment = Some(moment);
+        self.to_newest = false;
+        self.base = false;
+        self.by_log = false;
+        match self.mode {
+            HistoryMode::Events => {
+                let Some((_, player)) = self.events.as_ref() else {
+                    return;
+                };
+                match player.index_at(moment) {
+                    Some(index) => self.position = index,
+                    None => {
+                        self.position = player.first();
+                        self.base = true;
+                    }
+                }
+            }
+            HistoryMode::Bins => {
+                let bins = self.player.as_ref().map(|(_, player)| {
+                    let found = player
+                        .record()
+                        .bins
+                        .iter()
+                        .rposition(|bin| bin.log.is_some_and(|(first, _)| first <= moment));
+                    (player.first(), found)
+                });
+                match bins {
+                    Some((first, Some(at))) => self.position = first + at as u64,
+                    // Its bins do not reach back to the moment: by its log.
+                    Some((first, None)) => {
+                        self.position = first;
+                        self.by_log = true;
+                    }
+                    None => self.by_log = true,
+                }
+            }
+        }
+    }
+
+    /// Keeps the players on the canvas's recorder and its net's event log:
+    /// each made when there is none or its recorder or log was started
+    /// afresh, the one of the mode shown then at the newest, brought up to
+    /// what they keep and run by the settings; then the position kept in
+    /// the range. When the canvas shows another net than the players
+    /// followed, the history stands at the moment it showed. With nothing to
+    /// show, playing stops, and the first bin or entry kept puts the
+    /// position at the newest.
+    fn follow(
+        &mut self,
+        activities: &Activities,
+        histories: &Histories,
+        settings: &RecordSettings,
+    ) {
         let shown = activities.canvas();
+        let name = activities.canvas_name();
+        if name != self.net {
+            if self.net.is_some() && self.moment.is_some() {
+                self.landing = self.moment;
+            }
+            self.net = name.clone();
+            self.player = None;
+            self.events = None;
+            self.playing = false;
+        }
         match shown.and_then(|shown| shown.recorder.as_ref().map(|(n, r)| (*n, r, shown))) {
             None => self.player = None,
             Some((number, recorder, shown)) => match self.player.as_mut() {
@@ -585,47 +1117,75 @@ impl History {
                         Player::CHECKPOINT_EVERY,
                     );
                     self.player = Some((number, player));
-                    if self.mode == HistoryMode::Bins {
+                    if self.mode == HistoryMode::Bins && self.landing.is_none() {
                         self.to_newest = true;
                         self.playing = false;
                     }
                 }
             },
         }
-        match shown.and_then(|shown| shown.log.as_ref().map(|(n, log)| (*n, log, shown))) {
+        let history = name
+            .as_ref()
+            .and_then(|name| histories.get(name.as_deref()));
+        match shown.zip(history) {
             None => self.events = None,
-            Some((number, log, shown)) => match self.events.as_mut() {
-                Some((following, player)) if *following == number => {
-                    player.follow(log);
+            Some((shown, history)) => match self.events.as_mut() {
+                Some((following, player)) if *following == history.number() => {
+                    player.follow(history.log());
                     player.set_settings(activities.settings().clone());
                     player.set_dwell(settings.dwell);
                 }
                 _ => {
                     let player = EventPlayer::new(
-                        log,
+                        history.log(),
                         shown.grid(),
                         activities.settings().clone(),
                         settings.dwell,
                         EventPlayer::CHECKPOINT_EVERY,
                     );
-                    self.events = Some((number, player));
-                    if self.mode == HistoryMode::Events {
+                    self.events = Some((history.number(), player));
+                    if self.mode == HistoryMode::Events && self.landing.is_none() {
                         self.to_newest = true;
                         self.playing = false;
+                        self.base = false;
                     }
                 }
             },
         }
+        // Gone into a net or come out of one: the history stands at the
+        // moment it showed, which holds; nothing kept yet in the mode shown
+        // holds it too.
+        let landed = match self.landing.take() {
+            Some(moment) => {
+                self.land(moment);
+                true
+            }
+            None => false,
+        };
+        if self.by_log() {
+            // Shown by its log at the moment until the history is moved.
+            return;
+        }
         let Some((first, last)) = self.range() else {
             self.playing = false;
+            self.to_newest = !landed;
             return;
         };
+        let was = (self.position, self.to_newest);
+        if self.to_newest {
+            self.base = false;
+        }
         self.position = if self.to_newest {
             last
         } else {
             self.position.clamp(first, last)
         };
         self.to_newest = false;
+        // The moment follows the position where this moved it: to the
+        // newest, or onto the oldest kept as the ring dropped behind it.
+        if !landed && (was.1 || was.0 != self.position || self.moment.is_none()) {
+            self.note_moment();
+        }
     }
 
     /// The first entry at or after the log range of the bin at `bin`, or of
@@ -655,6 +1215,11 @@ impl History {
         Some(player.first() + at as u64)
     }
 }
+
+/// What the history says by time while no bin is kept yet.
+pub(crate) const NO_BIN_YET: &str = "no bin recorded yet";
+/// What the history says by event while no entry is logged yet.
+pub(crate) const NO_EVENT_YET: &str = "no event recorded yet";
 
 /// A time as `m:ss.t`: minutes, seconds and tenths.
 pub(crate) fn clock_text(time: Duration) -> String {
@@ -698,16 +1263,13 @@ pub struct NetActivity {
     version: u64,
     /// The recorder, while recording is on, and its number.
     recorder: Option<(u64, Recorder)>,
-    /// The event log, while recording is on, and its number.
-    log: Option<(u64, EventLog)>,
-    /// When the log began, by the app's clock: an entry's time is from here.
-    log_began: Duration,
-    /// How many positions the model has taken: one per event, and one per
-    /// correction from the view's state while the log is on. The position
-    /// the recorder marks and the log's entries carry.
-    applied: u64,
-    /// How many of them have been marked.
-    marked: u64,
+    /// When the recorder last took a frame, by the app's clock, and for a
+    /// model the canvas left the time its levels stand at too.
+    at: Duration,
+    /// Built for a net the canvas shows from the history (DESIGN §3.14):
+    /// nothing live feeds it, so it has no recorder, and by time the net is
+    /// shown by its log ([`History::by_log`]).
+    from_history: bool,
 }
 
 impl NetActivity {
@@ -761,12 +1323,10 @@ impl NetActivity {
             shape: Shape::of(config),
             version: view.version(),
             recorder: None,
-            log: None,
-            log_began: Duration::ZERO,
-            applied: 0,
-            marked: 0,
+            at: Duration::ZERO,
+            from_history: false,
         };
-        shown.read_state(view, Duration::ZERO);
+        shown.read_state(view);
         shown
     }
 
@@ -776,11 +1336,90 @@ impl NetActivity {
         self.epoch == epoch && self.shape == Shape::of(config)
     }
 
+    /// Whether this, kept while the canvas showed another net, still fits
+    /// the net `epoch` names with `config`'s layout configuration: the same
+    /// net in process at the same topology, or the same remote net at the
+    /// same generation, whatever whole states the canvas read meanwhile,
+    /// since leaving a net and coming back moves the canvas's count of them
+    /// with nothing read again.
+    fn fits_again(&self, epoch: Epoch, config: &Layout) -> bool {
+        let same = match (self.epoch, epoch) {
+            (
+                Epoch::Remote {
+                    generation: was, ..
+                },
+                Epoch::Remote { generation, .. },
+            ) => was == generation,
+            (was, now) => was == now,
+        };
+        same && self.shape == Shape::of(config)
+    }
+
+    /// Brings a model the canvas left up to `now`, a frame `frame` long:
+    /// its levels decay over the time since it was last recorded, and the
+    /// part of that time before this frame goes to its recorder at once,
+    /// as empty bins, so that a time it was not followed shows as a gap and
+    /// what it takes next lands at `now`. It then stands one frame short
+    /// of `now`, which its frame's recording makes up.
+    fn catch_up(&mut self, now: Duration, frame: Duration) {
+        let away = now.saturating_sub(self.at);
+        self.activity.tick(away);
+        let gap = away.saturating_sub(frame);
+        if gap.is_zero() {
+            return;
+        }
+        if let Some((_, recorder)) = self.recorder.as_mut() {
+            recorder.observe(self.activity.take_delta(), gap);
+        }
+        self.at += gap;
+    }
+
+    /// Takes a model the canvas left up again as the canvas's, at `now`,
+    /// for the net `view` shows: caught up over the time away, under
+    /// `settings`, and its counts and in-flight state set from the view.
+    fn resume(
+        &mut self,
+        view: &NetView,
+        settings: &ActivitySettings,
+        (now, frame): (Duration, Duration),
+    ) {
+        if self.activity.settings() != settings {
+            self.activity.set_settings(settings.clone());
+        }
+        self.catch_up(now, frame);
+        self.epoch = view.epoch();
+        self.read_state(view);
+    }
+
+    /// A frame of a model the canvas left whose net is still followed,
+    /// `view` showing it: caught up to `now`, under `settings`, it takes
+    /// the frame's `events` and the view's state, as the canvas's does,
+    /// and records the frame, its bin marked with `marks`, the positions
+    /// its net's history took.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_up<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = &'a petritype::Event>,
+        view: &NetView,
+        settings: &ActivitySettings,
+        record: &RecordSettings,
+        (now, frame): (Duration, Duration),
+        recordings: &mut u64,
+        marks: Option<(u64, u64)>,
+    ) {
+        if self.activity.settings() != settings {
+            self.activity.set_settings(settings.clone());
+        }
+        self.catch_up(now, frame);
+        self.feed(events, view);
+        self.observe(record, now.saturating_sub(self.at), recordings, marks);
+        self.at = now;
+    }
+
     /// Every place's count and every transition's in-flight state, as the
-    /// view holds them: no hit. Each that changes the model is logged as a
-    /// correction, `at` after the log began, while the log is on; one that
-    /// changes nothing logs nothing.
-    fn read_state(&mut self, view: &NetView, at: Duration) {
+    /// view holds them: no hit. The net's history corrects itself to the
+    /// same view ([`Histories`]).
+    fn read_state(&mut self, view: &NetView) {
         for place in view.places() {
             if self
                 .activity
@@ -788,8 +1427,6 @@ impl NetActivity {
                 .is_some_and(|p| p.count != place.count)
             {
                 self.activity.set_count(place.id, place.count);
-                let (place, count) = (place.id, place.count);
-                self.correct(Entry::Count { place, count }, at);
             }
         }
         for transition in view.transitions() {
@@ -800,45 +1437,16 @@ impl NetActivity {
             {
                 self.activity
                     .set_in_flight(transition.id, transition.in_flight);
-                let (transition, on) = (transition.id, transition.in_flight);
-                self.correct(Entry::InFlight { transition, on }, at);
             }
         }
         self.version = view.version();
     }
 
-    /// A correction the model took from the view's state, logged at the
-    /// next position while the log is on.
-    fn correct(&mut self, entry: Entry, at: Duration) {
-        if let Some((_, log)) = self.log.as_mut() {
-            log.push(entry, self.applied, at);
-            self.applied += 1;
-        }
-    }
-
     /// Takes a frame's events, then the counts and in-flight state from the
-    /// view if its version moved since they were last read. The log, kept
-    /// or started afresh to fit `settings` first, takes an entry for each
-    /// event the model acts on, at the position the recorder marks for it,
-    /// with the time `now` on the app's clock from the log's start.
-    fn feed<'a>(
-        &mut self,
-        events: impl IntoIterator<Item = &'a petritype::Event>,
-        view: &NetView,
-        settings: &RecordSettings,
-        now: Duration,
-        logs: &mut u64,
-    ) {
-        self.keep_log(settings, now, logs);
-        let at = now.saturating_sub(self.log_began);
+    /// view if its version moved since they were last read.
+    fn feed<'a>(&mut self, events: impl IntoIterator<Item = &'a petritype::Event>, view: &NetView) {
         for event in events {
             self.activity.apply(event);
-            if let Some((_, log)) = self.log.as_mut()
-                && let Some(entry) = Entry::from_event(event)
-            {
-                log.push(entry, self.applied, at);
-            }
-            self.applied += 1;
             // A closed subnet place's one cell is lit by what happens at its
             // ports and inside it, in the live model.
             for subnet in self.subnets_touched(event) {
@@ -852,7 +1460,7 @@ impl NetActivity {
             self.activity.mutated(inside.place, 1);
         }
         if view.version() != self.version {
-            self.read_state(view, at);
+            self.read_state(view);
         }
     }
 
@@ -892,34 +1500,21 @@ impl NetActivity {
         touched
     }
 
-    /// The log while recording is on, started on the model as it stands,
-    /// at `now`, when there is none or it keeps another count of events
-    /// than `settings` asks for. Off, it is dropped.
-    fn keep_log(&mut self, settings: &RecordSettings, now: Duration, logs: &mut u64) {
-        if !settings.on {
-            self.log = None;
-            return;
-        }
-        if !self
-            .log
-            .as_ref()
-            .is_some_and(|(_, log)| settings.log_fits(log))
-        {
-            *logs += 1;
-            self.log = Some((*logs, settings.start_log(&self.activity)));
-            self.log_began = now;
-        }
-    }
-
     /// The frame's record: what the model applied goes to the recorder,
-    /// started or started afresh to fit `settings`, the events it took
-    /// marked as the positions of the frame. Off, the recorder is dropped
-    /// and what the model applied with it.
-    fn observe(&mut self, settings: &RecordSettings, elapsed: Duration, recordings: &mut u64) {
-        if !settings.on {
+    /// started or started afresh to fit `settings`, its bin marked with
+    /// `marks`, the first and last positions on the session's sequence the
+    /// net's history took in the frame. Off, the recorder is dropped and
+    /// what the model applied with it.
+    fn observe(
+        &mut self,
+        settings: &RecordSettings,
+        elapsed: Duration,
+        recordings: &mut u64,
+        marks: Option<(u64, u64)>,
+    ) {
+        if !settings.on || self.from_history {
             self.recorder = None;
             self.activity.take_delta();
-            self.marked = self.applied;
             return;
         }
         if !self
@@ -933,10 +1528,9 @@ impl NetActivity {
         let Some((_, recorder)) = self.recorder.as_mut() else {
             return;
         };
-        if self.applied > self.marked {
-            recorder.mark(self.marked);
-            recorder.mark(self.applied - 1);
-            self.marked = self.applied;
+        if let Some((first, last)) = marks {
+            recorder.mark(first);
+            recorder.mark(last);
         }
         recorder.observe(self.activity.take_delta(), elapsed);
     }
@@ -951,19 +1545,6 @@ impl NetActivity {
     pub fn record(&self) -> Option<Record> {
         self.recorder()
             .map(|recorder| recorder.record(&self.grid, Some(self.activity.settings())))
-    }
-
-    /// How many positions the model has taken, the numbers the record's
-    /// bins mark and the log's entries carry, from 0: one per event, and one
-    /// per correction from the view's state while the log is on.
-    pub fn events_applied(&self) -> u64 {
-        self.applied
-    }
-
-    /// The event log, while recording is on: the entries the model took, in
-    /// order, each at the position the record's bins mark.
-    pub fn log(&self) -> Option<&EventLog> {
-        self.log.as_ref().map(|(_, log)| log)
     }
 
     /// The model: levels, flow and counts by node.
@@ -1030,9 +1611,50 @@ fn fill(Rgb(red, green, blue): Rgb) -> Color {
 /// shown, copied once a frame, after the history moves, by the one call of
 /// [`History::fold`] in it. The thumbnail paints it, and the canvas's
 /// drawing follows it while [`RecordSettings::drawing`] is on. `None` while
-/// the history is off or has nothing to show.
+/// the history is off or has nothing to show. Beside it, by event, the
+/// highlight the entry shown gives each place it touched, as a live firing
+/// lights them ([`entry_highlights`]); none by time.
 #[derive(Resource, Debug, Default)]
-pub(crate) struct HistoryFold(Option<Activity>);
+pub(crate) struct HistoryFold(
+    Option<Activity>,
+    HashMap<PlaceId, PlaceState>,
+    /// The tokens the history names at the moment shown, with their looks.
+    Option<Roster>,
+    /// Whether the canvas shows a net from the history (DESIGN §3.14),
+    /// whose drawing follows the history whatever
+    /// [`RecordSettings::drawing`] says, there being no live net to draw.
+    bool,
+    /// Whether the history is on and the canvas follows it: a descent then
+    /// opens the net as it stood at the moment shown.
+    bool,
+);
+
+/// The highlight an entry of the log gives the places it touched, as the
+/// live drawing lights them for the same event (`Apply::event`): a `Fired`
+/// entry its places taken from in the input colour and then its places put
+/// into in the output colour, so that a place both taken from and put into
+/// is in the output colour; a `Launched` entry its places taken from, a
+/// `Distributed` entry its places put into; and a failure, an `Added`, a
+/// `Removed`, a `Mutated` and a correction none, as live.
+pub(crate) fn entry_highlights(entry: &Entry) -> HashMap<PlaceId, PlaceState> {
+    let none: &[(PlaceId, petritype::TokenId)] = &[];
+    let (taken, put) = match entry {
+        Entry::Fired {
+            consumed, produced, ..
+        } => (&consumed[..], &produced[..]),
+        Entry::Launched { consumed, .. } => (&consumed[..], none),
+        Entry::Distributed { produced, .. } => (none, &produced[..]),
+        _ => (none, none),
+    };
+    let mut lit = HashMap::new();
+    for &(place, _) in taken {
+        lit.insert(place, PlaceState::InputSelected);
+    }
+    for &(place, _) in put {
+        lit.insert(place, PlaceState::OutputSelected);
+    }
+    lit
+}
 
 /// What the canvas's drawing takes its levels from this frame, and the one
 /// place that decides it: the [`History`]'s fold while the history shows
@@ -1054,7 +1676,8 @@ pub(crate) struct DrawingSource<'w> {
 impl DrawingSource<'_> {
     /// The levels the drawing takes this frame, and where from.
     pub(crate) fn get(&self) -> Option<Drawing<'_>> {
-        let follows = self.record.as_deref().is_none_or(|record| record.drawing);
+        let follows = self.record.as_deref().is_none_or(|record| record.drawing)
+            || self.fold.as_deref().is_some_and(|fold| fold.3);
         if let Some(fold) = self.fold.as_deref().and_then(|fold| fold.0.as_ref())
             && follows
         {
@@ -1080,6 +1703,36 @@ impl DrawingSource<'_> {
     /// Whether the drawing follows the history this frame.
     pub(crate) fn follows_history(&self) -> bool {
         self.history().is_some()
+    }
+
+    /// Whether the history is on and the canvas follows it, its drawing or
+    /// the net it shows being the history's: a descent then opens a net as
+    /// it stood at the moment shown (DESIGN §3.14). True before the first
+    /// fold too.
+    pub(crate) fn descends_from_history(&self) -> bool {
+        self.fold.as_deref().is_some_and(|fold| fold.4)
+    }
+
+    /// Whether the canvas shows a net from the history rather than live.
+    pub(crate) fn canvas_is_kept(&self) -> bool {
+        self.fold.as_deref().is_some_and(|fold| fold.3)
+    }
+
+    /// The tokens the history names in each place at the moment shown,
+    /// with their looks, while the drawing follows it.
+    pub(crate) fn tokens(&self) -> Option<&Roster> {
+        self.history()?;
+        self.fold.as_deref()?.2.as_ref()
+    }
+
+    /// The highlight the history gives `place` this frame while the drawing
+    /// follows it by event: the input or the output colour for a place the
+    /// entry shown took from or put into, as a live firing lights it;
+    /// `None` for every other place, by time, and while the drawing does
+    /// not follow the history.
+    pub(crate) fn highlight(&self, place: PlaceId) -> Option<PlaceState> {
+        self.history()?;
+        self.fold.as_deref()?.1.get(&place).copied()
     }
 }
 
@@ -1203,37 +1856,71 @@ fn tick(time: Res<Time>, mut activities: ResMut<Activities>) {
     }
 }
 
-/// Feeds the canvas's model the frame's events, or builds a fresh one when
-/// the canvas shows another net, or another state of it, than the model
-/// was built for. A fresh model is read from the state as it stands, so the
-/// frame's events, which may be the old net's, are dropped.
+/// Feeds the canvas's model the frame's events; or, when the canvas shows
+/// another net than the model is of, keeps the model of the net it left
+/// ([`Activities::keep`]) and takes up the one kept of the net it shows, if
+/// there is one that still fits, or builds a fresh one; or, for another
+/// state of the same net (a resync, a reload, a reset, a new topology or
+/// layout), builds a fresh one. A model taken up or built is read from the
+/// state as it stands, so the frame's events, which may be the old net's,
+/// are dropped. The models kept for another run of the source, a reset, a
+/// reload or a new connection, are dropped, and every one kept while
+/// recording is off.
+#[allow(clippy::too_many_arguments)]
 fn feed_canvas(
     net: NetReader,
+    inner: InnerNets,
     layout: Res<LayoutRes>,
     time: Res<Time>,
     record: Res<RecordSettings>,
+    histories: Res<Histories>,
     mut events: MessageReader<PetritypeEvent>,
     mut activities: ResMut<Activities>,
 ) {
     let view = net.view();
+    let key = inner.get().map(|inner| NetKey::of(inner, &view));
     let activities = &mut *activities;
+    activities
+        .kept
+        .retain(|(kept, _)| record.on && key.as_ref().is_some_and(|key| key.run == kept.run));
+    let over = activities.kept.len().saturating_sub(record.kept_nets);
+    activities.kept.drain(..over);
+    let same_net = activities.canvas_key == key;
     match activities.canvas.as_mut() {
-        Some(shown) if shown.fits(view.epoch(), &layout) => {
-            shown.feed(
-                events.read().map(|PetritypeEvent(event)| event),
-                &view,
-                &record,
-                time.elapsed(),
-                &mut activities.logs,
-            );
+        Some(shown) if same_net && shown.fits(view.epoch(), &layout) => {
+            shown.feed(events.read().map(|PetritypeEvent(event)| event), &view);
         }
         _ => {
             events.clear();
-            activities.canvas = Some(NetActivity::build(
-                &view,
-                &layout,
-                activities.settings.clone(),
-            ));
+            let clock = (time.elapsed(), time.delta());
+            // The net shown taken back first, so that keeping the one left
+            // never drops it for the bound.
+            let back = key
+                .as_ref()
+                .filter(|key| !key.from_history)
+                .and_then(|key| activities.take_kept(key, view.epoch(), &layout));
+            let left = activities.canvas.take().zip(activities.canvas_key.take());
+            if let (Some((left, left_key)), Some(key)) = (left, key.as_ref())
+                && left_key != *key
+                && left_key.run == key.run
+            {
+                let marks = histories
+                    .get(left_key.inner.as_deref())
+                    .and_then(|history| history.frame());
+                activities.keep(left_key, left, &record, clock, marks);
+            }
+            activities.canvas = Some(match back {
+                Some(mut back) => {
+                    back.resume(&view, &activities.settings, clock);
+                    back
+                }
+                None => {
+                    let mut built = NetActivity::build(&view, &layout, activities.settings.clone());
+                    built.from_history = key.as_ref().is_some_and(|key| key.from_history);
+                    built
+                }
+            });
+            activities.canvas_key = key;
         }
     }
 }
@@ -1241,13 +1928,7 @@ fn feed_canvas(
 /// Feeds each inner view's model the events its view applied in the
 /// frame, builds one for a view newly open or rebuilt, and forgets the
 /// views closed. The view the canvas shows is the canvas's.
-fn feed_views(
-    inner: InnerNets,
-    layout: Res<LayoutRes>,
-    time: Res<Time>,
-    record: Res<RecordSettings>,
-    mut activities: ResMut<Activities>,
-) {
+fn feed_views(inner: InnerNets, layout: Res<LayoutRes>, mut activities: ResMut<Activities>) {
     let activities = &mut *activities;
     let Some(inner) = inner.get() else {
         activities.views.clear();
@@ -1265,44 +1946,101 @@ fn feed_views(
         open.push(id);
         match activities.views.get_mut(&id) {
             Some(shown) if shown.fits(view.epoch(), &layout) => {
-                shown.feed(
-                    inner.events(id),
-                    &view,
-                    &record,
-                    time.elapsed(),
-                    &mut activities.logs,
-                );
+                shown.feed(inner.events(id), &view);
             }
             _ => {
-                activities.views.insert(
-                    id,
-                    NetActivity::build(&view, &layout, activities.settings.clone()),
-                );
+                // A view shown from the history (DESIGN §3.14): nothing live
+                // feeds it, so its model is never recorded, and its picture
+                // is its fold at the moment (`PaneFolds`).
+                let mut built = NetActivity::build(&view, &layout, activities.settings.clone());
+                built.from_history = inner.is_kept(id);
+                activities.views.insert(id, built);
             }
         }
     }
     activities.views.retain(|id, _| open.contains(id));
 }
 
+/// Keeps up each model kept of a net the canvas left whose net the source
+/// still follows ([`NetKey::followed`]): the loaded net or the net in
+/// process while the canvas shows an inner net, or an inner net a pane
+/// still shows. Each takes the frame's events of its net, ticks and
+/// records as the canvas's does ([`NetActivity::keep_up`]); a model whose
+/// net nothing follows waits until the canvas shows its net again.
+fn feed_kept(
+    inner: InnerNets,
+    time: Res<Time>,
+    record: Res<RecordSettings>,
+    histories: Res<Histories>,
+    mut activities: ResMut<Activities>,
+) {
+    let Some(inner) = inner.get() else {
+        return;
+    };
+    let Activities {
+        settings,
+        kept,
+        recordings,
+        ..
+    } = &mut *activities;
+    let clock = (time.elapsed(), time.delta());
+    for (key, shown) in kept.iter_mut() {
+        if let Some((view, events)) = key.followed(inner) {
+            let marks = histories
+                .get(key.inner.as_deref())
+                .and_then(|history| history.frame());
+            shown.keep_up(events, &view, settings, &record, clock, recordings, marks);
+        }
+    }
+}
+
 /// Gives every recorder what its model applied in the frame, with the
-/// frame's time: [`NetActivity::observe`].
-fn observe(time: Res<Time>, settings: Res<RecordSettings>, mut activities: ResMut<Activities>) {
+/// frame's time, its bin marked with the positions its net's history took
+/// in the frame: [`NetActivity::observe`].
+fn observe(
+    time: Res<Time>,
+    settings: Res<RecordSettings>,
+    inner: InnerNets,
+    histories: Res<Histories>,
+    mut activities: ResMut<Activities>,
+) {
+    let canvas_name = activities.canvas_name();
     let Activities {
         canvas,
         views,
         recordings,
         ..
     } = &mut *activities;
-    for shown in canvas.iter_mut().chain(views.values_mut()) {
-        shown.observe(&settings, time.delta(), recordings);
+    let marks = |name: Option<&NetName>| {
+        name.and_then(|name| histories.get(name.as_deref()))
+            .and_then(|history| history.frame())
+    };
+    if let Some(shown) = canvas.as_mut() {
+        shown.observe(
+            &settings,
+            time.delta(),
+            recordings,
+            marks(canvas_name.as_ref()),
+        );
+        shown.at = time.elapsed();
+    }
+    for (&id, shown) in views.iter_mut() {
+        let name = inner.get().and_then(|inner| {
+            let view = inner.net_view(id)?;
+            Some(crate::histories::view_name(inner, &view, id))
+        });
+        shown.observe(&settings, time.delta(), recordings, marks(name.as_ref()));
+        shown.at = time.elapsed();
     }
 }
 
 /// Saves the canvas's record when asked, and keeps what came of it in
 /// [`LastSave`], with a line in the log.
+#[allow(clippy::too_many_arguments)]
 fn save_record(
     mut asked: MessageReader<SaveRecord>,
     activities: Res<Activities>,
+    histories: Res<Histories>,
     settings: Res<RecordSettings>,
     net: NetReader,
     time: Res<Time>,
@@ -1316,7 +2054,7 @@ fn save_record(
         .remote()
         .and_then(|remote| remote.net_name())
         .unwrap_or("net");
-    let (outcome, events) = match save(&activities, &settings, name) {
+    let (outcome, events) = match save(&activities, &histories, &settings, name) {
         Ok((path, events)) => (Ok(path), events),
         Err(why) => (Err(why), None),
     };
@@ -1350,6 +2088,7 @@ fn events_name(record: &str) -> String {
 #[cfg(feature = "serde")]
 fn save(
     activities: &Activities,
+    histories: &Histories,
     settings: &RecordSettings,
     net: &str,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
@@ -1363,7 +2102,10 @@ fn save(
     record
         .write_json(file)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let Some(log) = shown.log() else {
+    let Some(log) = activities
+        .canvas_name()
+        .and_then(|name| histories.log(name.as_deref()))
+    else {
         return Ok((path, None));
     };
     let events = settings.directory.join(events_name(&name));
@@ -1375,7 +2117,12 @@ fn save(
 
 /// Without the `serde` feature there is no JSON to write.
 #[cfg(not(feature = "serde"))]
-fn save(_: &Activities, _: &RecordSettings, _: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn save(
+    _: &Activities,
+    _: &Histories,
+    _: &RecordSettings,
+    _: &str,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     Err("saving a record needs the serde feature".to_owned())
 }
 
@@ -1385,6 +2132,7 @@ fn save(_: &Activities, _: &RecordSettings, _: &str) -> Result<(PathBuf, Option<
 fn play_history(
     time: Res<Time>,
     activities: Res<Activities>,
+    histories: Res<Histories>,
     settings: Res<RecordSettings>,
     mut history: ResMut<History>,
 ) {
@@ -1398,11 +2146,12 @@ fn play_history(
         return;
     }
     let history = &mut *history;
-    history.follow(&activities, &settings);
+    history.follow(&activities, &histories, &settings);
     let Some((_, last)) = history.range() else {
         return;
     };
     if history.playing {
+        // Followed, so the position stands in the range.
         // A bin per bin width over the replay speed, or an entry per dwell.
         let (speed, pace) = match history.mode {
             HistoryMode::Bins => (
@@ -1418,8 +2167,16 @@ fn play_history(
         }
         let whole = history.progress.floor();
         history.progress -= whole;
-        history.position = history.position.saturating_add(whole as u64).min(last);
-        if history.position == last {
+        let mut steps = whole as u64;
+        if steps > 0 && history.at_base() {
+            history.base = false;
+            steps -= 1;
+        }
+        history.position = history.position.saturating_add(steps).min(last);
+        if whole >= 1.0 {
+            history.note_moment();
+        }
+        if history.position == last && !history.at_base() {
             history.playing = false;
             history.progress = 0.0;
         }
@@ -1429,13 +2186,32 @@ fn play_history(
 /// Copies the history's fold for the frame into [`HistoryFold`], or clears
 /// it while the history is off or has nothing to show: the one call of
 /// [`History::fold`] in a frame, which everything that draws the fold
-/// reads.
-fn fold_history(mut history: ResMut<History>, mut kept: ResMut<HistoryFold>) {
+/// reads. By event, the highlights of the entry shown go beside it.
+fn fold_history(
+    mut history: ResMut<History>,
+    mut kept: ResMut<HistoryFold>,
+    inner: InnerNets,
+    record: Res<RecordSettings>,
+) {
+    let kept_canvas = inner.get().is_some_and(Inners::canvas_is_kept);
+    kept.3 = kept_canvas;
+    kept.4 = history.on && (record.drawing || kept_canvas);
     let fold = if history.on { history.fold() } else { None };
+    let folded = fold.is_some();
     match (fold, &mut kept.0) {
         (Some(fold), Some(kept)) => kept.clone_from(fold),
         (fold, kept) => *kept = fold.cloned(),
     }
+    let tokens = if folded { history.tokens() } else { None };
+    match (tokens, &mut kept.2) {
+        (Some(tokens), Some(kept)) => kept.clone_from(tokens),
+        (tokens, kept) => *kept = tokens.cloned(),
+    }
+    let entry = history
+        .position()
+        .filter(|_| folded && history.mode == HistoryMode::Events && !history.at_base())
+        .and_then(|at| history.events().and_then(|events| events.get(at)));
+    kept.1 = entry.map_or_else(HashMap::new, |logged| entry_highlights(&logged.entry));
 }
 
 /// Paints the canvas's thumbnail into the texture, a pixel per cell,
@@ -1513,4 +2289,607 @@ pub(crate) fn paint_picture(activity: &Activity, grid: &Grid, theme: Theme, imag
         image.resize(size);
     }
     image.data = Some(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::time::TimeUpdateStrategy;
+    use petritype::{BuildError, Net, NetBuilder, NetId, Stepping, TakeEdge, TokenId};
+    use petritype_activity::{Logged, Standing};
+
+    use super::*;
+    use crate::history_view::HistoryDisc;
+    use crate::inner_nets::InnerNetsMut;
+    use crate::mirror::{MirrorPlugin, NetRes};
+    use crate::reset::{NetFactory, ResetNet};
+    use crate::run::{Executor, Pace, StepPhase, Stepper};
+
+    /// How much time one update takes, as far as the app is concerned.
+    const FRAME: Duration = Duration::from_millis(16);
+
+    const QUEUE: PlaceId = PlaceId::new(0);
+    const GONE: PlaceId = PlaceId::new(1);
+    const LOT: PlaceId = PlaceId::new(2);
+
+    /// A cabin: `aboard` passengers at its `Door`, which `Sit` seats.
+    fn cabin(aboard: u32) -> Net {
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let seats = b.place::<u32>("Seats");
+        b.seed(door, 1..=aboard);
+        b.transition("Sit", (TakeEdge(door),), (seats,), |n: u32| (n,));
+        b.build().expect("the cabin builds")
+    }
+
+    /// A yard, resettable: eight riders in `Queue`, whom `Board` takes to
+    /// `Gone` one a step, and four cabins parked in `Lot`, which no step
+    /// fires inside (it is passive).
+    fn yard() -> Result<Net, BuildError> {
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let queue = b.place::<u32>("Queue");
+        let gone = b.place::<u32>("Gone");
+        let lot = b.place_nested::<Net>("Lot");
+        b.stepping(lot, Stepping::Passive);
+        b.seed(queue, 1..=8);
+        b.seed(lot, (1..=4).map(cabin));
+        b.transition("Board", (TakeEdge(queue),), (gone,), |n: u32| (n,));
+        b.build()
+    }
+
+    /// A level of a world: heroes come in by its `Lobby` port, `Fight`
+    /// takes them to its `Arena` and `Win` to its `Exit Hall` port.
+    fn level() -> Net {
+        let mut b = NetBuilder::new();
+        let lobby = b.place::<u32>("Lobby");
+        let arena = b.place::<u32>("Arena");
+        let exit = b.place::<u32>("Exit Hall");
+        b.port(lobby);
+        b.port(exit);
+        b.transition("Fight", (TakeEdge(lobby),), (arena,), |n: u32| (n,));
+        b.transition("Win", (TakeEdge(arena),), (exit,), |n: u32| (n,));
+        b.build().expect("the level builds")
+    }
+
+    /// A world of one level, three heroes at its `Door` (place 0), whom
+    /// `Enter` takes into the level (place 2) and `Leave` from its exit
+    /// hall to `Outside` (place 1).
+    fn world() -> Net {
+        let mut b = NetBuilder::new();
+        let door = b.place::<u32>("Door");
+        let outside = b.place::<u32>("Outside");
+        let level = b.subnet_place("Level", level());
+        let lobby = b.port_of::<u32>(level, "Lobby");
+        let exit = b.port_of::<u32>(level, "Exit Hall");
+        b.seed(door, 1..=3);
+        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
+        b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
+        b.build().expect("the world builds")
+    }
+    const LEVEL: PlaceId = PlaceId::new(2);
+
+    /// The mirror and the thumbnail's model on `net` in process, bodies
+    /// inline, moves instant, and a step of the history changing the discs
+    /// at once.
+    fn app_on(net: Net) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(net))
+            .insert_resource(NetFactory::new(yard))
+            .insert_resource(Executor::Inline)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            });
+        app.world_mut().resource_mut::<RecordSettings>().motion = false;
+        app.update();
+        app
+    }
+
+    /// One step, played out: a firing of the net or of a net inside it.
+    fn step(app: &mut App) {
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..8 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<Stepper>().phase(),
+            StepPhase::Ready,
+            "the step is over"
+        );
+    }
+
+    fn frames(app: &mut App, n: usize) {
+        for _ in 0..n {
+            app.update();
+        }
+    }
+
+    /// The canvas one level down: into the first net of `token` in
+    /// `place`, or into the subnet of `place`.
+    fn descend(app: &mut App, place: PlaceId, token: Option<TokenId>) {
+        let went = app
+            .world_mut()
+            .run_system_once(move |mut inner: InnerNetsMut| {
+                let mut inner = inner.get().expect("a source");
+                match token {
+                    Some(token) => inner.descend(place, token, 0),
+                    None => inner.descend_subnet(place),
+                }
+            })
+            .expect("the system runs");
+        assert!(went, "descended");
+        app.update();
+    }
+
+    /// The canvas one level back up.
+    fn ascend(app: &mut App) {
+        let went = app
+            .world_mut()
+            .run_system_once(|mut inner: InnerNetsMut| inner.get().expect("a source").ascend())
+            .expect("the system runs");
+        assert!(went, "ascended");
+        app.update();
+    }
+
+    /// The cabins in the yard's lot, and each one's own net id.
+    fn cabins(app: &App) -> Vec<(TokenId, NetId)> {
+        let net = &app.world().resource::<NetRes>().0;
+        net.tokens(LOT)
+            .map(|(token, _)| {
+                let nets = net.nested(LOT, token).expect("a cabin");
+                (token, nets[0].1.id())
+            })
+            .collect()
+    }
+
+    fn shown(app: &App) -> &NetActivity {
+        app.world()
+            .resource::<Activities>()
+            .canvas()
+            .expect("the canvas's activity")
+    }
+
+    /// The log of the net the canvas shows.
+    fn canvas_log(app: &App) -> &petritype_activity::EventLog {
+        let name = app
+            .world()
+            .resource::<Activities>()
+            .canvas_name()
+            .expect("a net on the canvas");
+        app.world()
+            .resource::<Histories>()
+            .log(name.as_deref())
+            .expect("logging")
+    }
+
+    /// The canvas's log, entry by entry with its absolute index.
+    fn entries(app: &App) -> Vec<(u64, Logged)> {
+        let log = canvas_log(app);
+        (log.first()..).zip(log.iter().cloned()).collect()
+    }
+
+    fn history(app: &mut App) -> Mut<'_, History> {
+        app.world_mut().resource_mut::<History>()
+    }
+
+    /// The history on by event, as it stands.
+    fn by_event(app: &mut App) {
+        if app.world().resource::<History>().mode() != HistoryMode::Events {
+            history(app).toggle_mode();
+        }
+        if !app.world().resource::<History>().is_on() {
+            history(app).toggle();
+        }
+        app.update();
+    }
+
+    /// The counts the canvas's log leads to from its base through the entry
+    /// at `at`, of each of `places`.
+    fn standing_at(app: &App, at: u64, places: &[PlaceId]) -> Vec<usize> {
+        let log = canvas_log(app);
+        let mut standing: Standing = log.base().clone();
+        for (index, logged) in (log.first()..).zip(log.iter()) {
+            if index > at {
+                break;
+            }
+            standing.advance(&logged.entry);
+        }
+        places.iter().map(|&place| standing.count(place)).collect()
+    }
+
+    /// The history's fold's count of each of `places`.
+    fn fold_counts(app: &mut App, places: &[PlaceId]) -> Vec<usize> {
+        let mut history = history(app);
+        let fold = history.fold().expect("a fold");
+        places
+            .iter()
+            .map(|&place| fold.place(place).map_or(0, |p| p.count))
+            .collect()
+    }
+
+    /// How many history discs each of `places` holds on the canvas.
+    fn disc_counts(app: &mut App, places: &[PlaceId]) -> Vec<usize> {
+        let mut query = app.world_mut().query::<&HistoryDisc>();
+        let discs: Vec<PlaceId> = query.iter(app.world()).map(|disc| disc.place).collect();
+        places
+            .iter()
+            .map(|place| discs.iter().filter(|disc| *disc == place).count())
+            .collect()
+    }
+
+    /// Steps the history back by event from `from` to `to`, an entry at a
+    /// time: at each, the position is the entry's and the fold's counts and
+    /// the drawing's discs of `places` are those the log leads to there; and
+    /// the counts change on the way.
+    #[track_caller]
+    fn step_back_through(app: &mut App, from: u64, to: u64, places: &[PlaceId]) {
+        history(app).seek(from);
+        app.update();
+        let mut seen: Vec<Vec<usize>> = Vec::new();
+        for at in (to..=from).rev() {
+            if at != from {
+                history(app).step_back();
+                app.update();
+            }
+            assert_eq!(app.world().resource::<History>().position(), Some(at));
+            let wanted = standing_at(app, at, places);
+            assert_eq!(fold_counts(app, places), wanted, "the fold at {at}");
+            assert_eq!(disc_counts(app, places), wanted, "the drawing at {at}");
+            seen.push(wanted);
+        }
+        seen.dedup();
+        assert!(seen.len() >= 2, "the counts change on the way: {seen:?}");
+    }
+
+    #[test]
+    fn an_entry_lights_its_places_as_the_live_drawing_lights_them_for_its_event() {
+        use PlaceState::{InputSelected as In, OutputSelected as Out};
+        let (a, b, c) = (PlaceId::new(0), PlaceId::new(1), PlaceId::new(2));
+        let t = TokenId::new;
+        let transition = petritype::TransitionId::new(0);
+        let lit = |entry: Entry| {
+            let mut lit: Vec<(PlaceId, PlaceState)> =
+                entry_highlights(&entry).into_iter().collect();
+            lit.sort_by_key(|(place, _)| *place);
+            lit
+        };
+        // A firing: taken from in the input colour, put into in the output
+        // colour, and a place both in the output colour, as live.
+        assert_eq!(
+            lit(Entry::Fired {
+                transition,
+                consumed: vec![(a, t(1)), (b, t(2))],
+                produced: vec![(b, t(3)), (c, t(4))],
+            }),
+            [(a, In), (b, Out), (c, Out)]
+        );
+        assert_eq!(
+            lit(Entry::Launched {
+                transition,
+                consumed: vec![(a, t(1))],
+            }),
+            [(a, In)]
+        );
+        assert_eq!(
+            lit(Entry::Distributed {
+                transition,
+                produced: vec![(c, t(1))],
+            }),
+            [(c, Out)]
+        );
+        // A failure, a token added, removed or changed from outside, and a
+        // correction light nothing, as live.
+        for entry in [
+            Entry::Failed {
+                transition,
+                consumed: vec![(a, t(1))],
+                restored: true,
+                error: String::new(),
+            },
+            Entry::Failed {
+                transition,
+                consumed: vec![(a, t(1))],
+                restored: false,
+                error: String::new(),
+            },
+            Entry::Added {
+                place: a,
+                token: t(1),
+            },
+            Entry::Removed {
+                place: a,
+                token: t(1),
+            },
+            Entry::Mutated {
+                place: a,
+                token: t(1),
+            },
+            Entry::Count { place: a, count: 2 },
+            Entry::InFlight {
+                transition,
+                on: true,
+            },
+        ] {
+            assert_eq!(lit(entry.clone()), [], "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn a_trip_inside_a_cabin_and_back_keeps_the_yards_history_with_its_times_and_it_goes_on_from_there()
+     {
+        let mut app = app_on(yard().expect("the yard builds"));
+        step(&mut app);
+        step(&mut app);
+        frames(&mut app, 10);
+        let yard_epoch = shown(&app).epoch();
+        let before = entries(&app);
+        assert!(before.len() >= 2, "a step's entries: {before:?}");
+        by_event(&mut app);
+        let (first, last) = app.world().resource::<History>().range().expect("a range");
+        let at_last = app
+            .world()
+            .resource::<History>()
+            .events()
+            .and_then(|events| events.get(last))
+            .map(|logged| logged.at_ms)
+            .expect("the newest entry");
+        history(&mut app).toggle();
+        app.update();
+
+        // Inside the first cabin, the yard steps on: its events still come,
+        // and its kept activity takes them.
+        let (cabin, cabin_net) = cabins(&app)[0];
+        descend(&mut app, LOT, Some(cabin));
+        assert!(
+            matches!(shown(&app).epoch(), Epoch::Local { net, .. } if net == cabin_net),
+            "the canvas shows the cabin"
+        );
+        let kept: Vec<Epoch> = app
+            .world()
+            .resource::<Activities>()
+            .kept()
+            .map(NetActivity::epoch)
+            .collect();
+        assert_eq!(kept, [yard_epoch], "the yard's kept");
+        step(&mut app);
+        frames(&mut app, 30);
+        ascend(&mut app);
+        assert_eq!(shown(&app).epoch(), yard_epoch, "the yard again");
+
+        // The same entries at the same positions with the same times, the
+        // step made inside after them, and nothing corrected.
+        let after = entries(&app);
+        assert_eq!(&after[..before.len()], &before[..]);
+        assert!(after.len() > before.len(), "the step made inside is kept");
+        assert!(
+            after[before.len()..]
+                .iter()
+                .all(|(_, logged)| logged.at_ms >= at_last
+                    && !matches!(logged.entry, Entry::Count { .. } | Entry::InFlight { .. })),
+            "{after:?}"
+        );
+        // The history on by event: the range from the same oldest, at the
+        // newest, the old entries with their times.
+        by_event(&mut app);
+        let (again, newest) = app.world().resource::<History>().range().expect("a range");
+        assert_eq!(again, first);
+        assert!(newest > last);
+        assert_eq!(
+            app.world().resource::<History>().position(),
+            Some(newest),
+            "on at the newest"
+        );
+        for (at, logged) in &before {
+            assert_eq!(
+                app.world()
+                    .resource::<History>()
+                    .events()
+                    .and_then(|events| events.get(*at)),
+                Some(logged)
+            );
+        }
+
+        // A step after the trip adds entries after them, the history
+        // holding still.
+        step(&mut app);
+        let (_, later) = app.world().resource::<History>().range().expect("a range");
+        assert!(later > newest);
+        assert_eq!(app.world().resource::<History>().position(), Some(newest));
+        // And back from the newest across the trip, entry by entry.
+        step_back_through(&mut app, later, first, &[QUEUE, GONE]);
+    }
+
+    #[test]
+    fn the_history_on_as_the_canvas_goes_into_a_net_and_back_stands_at_the_same_moment() {
+        let mut app = app_on(yard().expect("the yard builds"));
+        step(&mut app);
+        step(&mut app);
+        by_event(&mut app);
+        let (first, last) = app.world().resource::<History>().range().expect("a range");
+        history(&mut app).seek(first);
+        app.update();
+        assert_eq!(app.world().resource::<History>().position(), Some(first));
+        let moment = app.world().resource::<History>().moment();
+        assert_eq!(
+            moment,
+            canvas_log(&app).get(first).map(|logged| logged.seq),
+            "the moment is the entry's position"
+        );
+        // The cabin has fired nothing: by event, nothing to show, and the
+        // moment holds.
+        let (cabin, _) = cabins(&app)[1];
+        descend(&mut app, LOT, Some(cabin));
+        app.update();
+        let history_now = app.world().resource::<History>();
+        assert!(history_now.is_on() && history_now.has_nothing_to_show());
+        assert_eq!(history_now.time_text(), "no event recorded yet");
+        assert_eq!(history_now.moment(), moment);
+        // Up comes back to the yard at the same moment, not the newest.
+        ascend(&mut app);
+        app.update();
+        let history_now = app.world().resource::<History>();
+        assert_eq!(history_now.range(), Some((first, last)));
+        assert_eq!(history_now.position(), Some(first), "at the moment");
+        assert_eq!(history_now.moment(), moment);
+    }
+
+    #[test]
+    fn a_trip_inside_a_subnet_place_keeps_the_worlds_history_and_the_levels_which_goes_on_unseen() {
+        let mut app = app_on(world());
+        step(&mut app);
+        frames(&mut app, 10);
+        let before = entries(&app);
+        assert!(!before.is_empty());
+        descend(&mut app, LEVEL, None);
+        let level_epoch = shown(&app).epoch();
+        // Inside the level, the world steps on: the hero fights and wins in
+        // there, inner first, and then the world fires a transition of its
+        // own.
+        for _ in 0..3 {
+            step(&mut app);
+        }
+        frames(&mut app, 10);
+        let level_before = entries(&app);
+        assert!(!level_before.is_empty(), "the level logged its own firings");
+        ascend(&mut app);
+        let after = entries(&app);
+        assert_eq!(&after[..before.len()], &before[..]);
+        assert!(
+            after[before.len()..].iter().any(|(_, logged)| matches!(
+                logged.entry,
+                Entry::Launched { .. } | Entry::Distributed { .. } | Entry::Fired { .. }
+            )),
+            "the world's own firing meanwhile, taken as it came: {after:?}"
+        );
+        by_event(&mut app);
+        let (first, newest) = app.world().resource::<History>().range().expect("a range");
+        step_back_through(&mut app, newest, first, &[PlaceId::new(0), PlaceId::new(1)]);
+        history(&mut app).toggle();
+        app.update();
+
+        // The level, unseen, fires on, and is recorded as it does: back
+        // inside, its log is the one it had and what it did meanwhile, each
+        // as it came, and no correction.
+        step(&mut app);
+        step(&mut app);
+        frames(&mut app, 20);
+        descend(&mut app, LEVEL, None);
+        assert_eq!(shown(&app).epoch(), level_epoch, "the level again");
+        let level_after = entries(&app);
+        assert_eq!(&level_after[..level_before.len()], &level_before[..]);
+        let meanwhile: Vec<&Entry> = level_after[level_before.len()..]
+            .iter()
+            .map(|(_, logged)| &logged.entry)
+            .collect();
+        assert!(
+            meanwhile.iter().any(|entry| matches!(
+                entry,
+                Entry::Launched { .. } | Entry::Distributed { .. } | Entry::Fired { .. }
+            )) && !meanwhile
+                .iter()
+                .any(|entry| matches!(entry, Entry::Count { .. } | Entry::InFlight { .. })),
+            "the level's own firings, as they came: {meanwhile:?}"
+        );
+        // The counts are the level's own.
+        let places: Vec<PlaceId> = (0..3).map(PlaceId::new).collect();
+        let counts: Vec<usize> = places
+            .iter()
+            .map(|&place| shown(&app).activity().place(place).map_or(0, |p| p.count))
+            .collect();
+        let live: Vec<usize> = app
+            .world_mut()
+            .run_system_once(move |net: NetReader| {
+                let view = net.view();
+                (0..3)
+                    .map(|n| view.count(PlaceId::new(n)))
+                    .collect::<Vec<_>>()
+            })
+            .expect("the reader runs");
+        assert_eq!(counts, live);
+        assert_eq!(
+            standing_at(&app, u64::MAX, &places),
+            live,
+            "the log leads to them"
+        );
+    }
+
+    #[test]
+    fn a_reset_starts_the_recording_afresh_and_drops_every_net_kept() {
+        let mut app = app_on(yard().expect("the yard builds"));
+        step(&mut app);
+        let (cabin, _) = cabins(&app)[0];
+        descend(&mut app, LOT, Some(cabin));
+        frames(&mut app, 5);
+        ascend(&mut app);
+        descend(&mut app, LOT, Some(cabin));
+        assert_eq!(app.world().resource::<Activities>().kept().count(), 1);
+        let old = shown(&app).epoch();
+        app.world_mut().write_message(ResetNet);
+        frames(&mut app, 3);
+        let activities = app.world().resource::<Activities>();
+        assert_eq!(activities.kept().count(), 0, "every net kept dropped");
+        let fresh = activities.canvas().expect("the canvas's activity");
+        assert_ne!(fresh.epoch(), old);
+        assert!(
+            matches!(fresh.epoch(), Epoch::Local { net, .. } if net == app.world().resource::<NetRes>().0.id()),
+            "the canvas back on the new yard"
+        );
+        let histories = app.world().resource::<Histories>();
+        assert_eq!(histories.len(), 1, "the new yard's alone");
+        assert!(histories.log(None).is_some_and(|log| log.is_empty()));
+    }
+
+    #[test]
+    fn at_most_the_bound_of_nets_are_kept_the_one_left_longest_ago_dropped_first() {
+        let mut app = app_on(yard().expect("the yard builds"));
+        app.world_mut().resource_mut::<RecordSettings>().kept_nets = 2;
+        let yard_net = app.world().resource::<NetRes>().0.id();
+        let all = cabins(&app);
+        let kept = |app: &App| -> Vec<NetId> {
+            app.world()
+                .resource::<Activities>()
+                .kept()
+                .filter_map(|shown| match shown.epoch() {
+                    Epoch::Local { net, .. } => Some(net),
+                    Epoch::Remote { .. } => None,
+                })
+                .collect()
+        };
+        let mut bins = Vec::new();
+        for &(cabin, _) in &all[..3] {
+            descend(&mut app, LOT, Some(cabin));
+            frames(&mut app, 30);
+            bins.push(shown(&app).recorder().map_or(0, Recorder::len));
+            ascend(&mut app);
+            assert!(kept(&app).len() <= 2, "{:?}", kept(&app));
+        }
+        // Inside the third, the first was dropped for the yard; back up,
+        // the second and the third are kept.
+        assert_eq!(kept(&app), [all[1].1, all[2].1]);
+        descend(&mut app, LOT, Some(all[3].0));
+        assert_eq!(kept(&app), [all[2].1, yard_net], "the second dropped");
+        ascend(&mut app);
+        assert_eq!(kept(&app), [all[2].1, all[3].1]);
+
+        // The third comes back with its record and the time away as empty
+        // bins; the first, dropped, starts afresh.
+        descend(&mut app, LOT, Some(all[2].0));
+        let resumed = shown(&app).recorder().map_or(0, Recorder::len);
+        assert!(resumed > bins[2], "{resumed} bins, {} before", bins[2]);
+        ascend(&mut app);
+        descend(&mut app, LOT, Some(all[0].0));
+        assert!(
+            shown(&app).recorder().map_or(0, Recorder::len) < bins[0],
+            "afresh"
+        );
+        // None kept: nothing is kept.
+        ascend(&mut app);
+        app.world_mut().resource_mut::<RecordSettings>().kept_nets = 0;
+        descend(&mut app, LOT, Some(all[1].0));
+        assert!(kept(&app).is_empty());
+    }
 }

@@ -14,8 +14,8 @@
 //! Step send `step`, Activate sends `start` and `stop`, Reset sends `reset`,
 //! and a selected token is fetched with `get_token` (DESIGN §5, §6).
 //!
-//! A token that holds nets is badged with how many tokens they hold, kept
-//! from the `nested` notifications. Beside the outer mirror the connection
+//! A token that holds nets knows how many tokens they hold, kept from the
+//! `nested` notifications. Beside the outer mirror the connection
 //! keeps any number of *inner views*, each the mirror of one inner net a
 //! token holds, opened with [`RemoteNet::open_inner`], read once with
 //! `get_state {nested_id}` and kept from the `nested` notifications of that
@@ -38,6 +38,7 @@ pub(crate) mod drive;
 mod http;
 mod inner;
 mod mirror;
+mod record;
 mod transport;
 mod wire;
 
@@ -59,6 +60,8 @@ pub(crate) use inner::{GONE, GONE_BECAUSE, Inner, holds_not};
 pub use inner::{InnerStatus, InnerViewId, OuterTouch, Peek};
 pub(crate) use mirror::Mirror;
 use mirror::Touch;
+use record::Recorded;
+pub(crate) use record::{NetChange, Taped, WireLook};
 pub use transport::{
     ChildTransport, ScriptedHandle, ScriptedTransport, TcpTransport, Transport, TransportError,
 };
@@ -356,6 +359,9 @@ pub(crate) enum Pending {
     /// `get_state {nested_id, token_limit: 0}` asked after the token
     /// holding an inner view's net was taken: does the net live on?
     Probe(InnerViewId),
+    /// `get_state {nested_id}` of an inner net the connection records for
+    /// its history (`record`).
+    Record(String),
     /// `get_state {token_limit: 0}` of one net under a projection, after a
     /// notification left its counts in doubt (DESIGN §3.6).
     Recount(Scope),
@@ -373,6 +379,22 @@ pub(crate) enum Pending {
     Press(String),
     /// Anything else, by method.
     Other(String),
+}
+
+impl Pending {
+    /// The net a request is about, when it names one.
+    fn scope(&self) -> Option<Scope> {
+        match self {
+            Pending::GetState(scope)
+            | Pending::GetPlaceTokens(scope, _)
+            | Pending::GetToken(scope, ..)
+            | Pending::Distinct(scope, ..)
+            | Pending::Query(scope, _)
+            | Pending::Recount(scope)
+            | Pending::SetFilter(scope, _) => Some(*scope),
+            _ => None,
+        }
+    }
 }
 
 /// One net the connection follows, and what has been asked of it: the
@@ -566,6 +588,17 @@ pub struct RemoteNet {
     /// The connection's projection: which net, through which filter, as
     /// last sent with `set_filter` (DESIGN §3.6).
     projection: Option<ConnectionFilter>,
+    /// Whether the inner nets heard of are recorded for the history
+    /// (`record`): off until the thumbnail's histories ask for it, while
+    /// the viewer's recording is on.
+    recording: bool,
+    /// The inner nets recorded, by nested id.
+    recorded: HashMap<String, Recorded>,
+    /// What the frame's lines meant for the history of each net.
+    tape: Vec<Taped>,
+    /// The tape's entry for the notification being handled, once it moved
+    /// a net.
+    arriving: Option<usize>,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -629,6 +662,10 @@ impl RemoteNet {
             touch_stamp: 0,
             peeks: HashMap::new(),
             projection: None,
+            recording: false,
+            recorded: HashMap::new(),
+            tape: Vec::new(),
+            arriving: None,
         }
     }
 
@@ -1103,7 +1140,8 @@ impl RemoteNet {
     /// back. When the canvas changes net, the old net's projection ends and
     /// the new one's begins. The same filter again sends nothing. Nothing
     /// is projected over a transport that cannot
-    /// ([`Transport::sets_filters`]) or before the net's first state.
+    /// ([`Transport::sets_filters`]), before the net's first state, or
+    /// while the canvas shows a net from the history (DESIGN §3.14).
     ///
     /// While a net is projected the mirror keeps its counts true: a
     /// `hidden` moves its place's count and the version, and an `added` or
@@ -1121,10 +1159,14 @@ impl RemoteNet {
     /// `projection`, DESIGN §3.6) sets it again, and a filter it still
     /// holds at an address not projected is cleared.
     pub fn project(&mut self, filter: Option<&Filter>) {
+        let scope = self.canvas_scope();
+        // A net shown from the history is drawn from what the history kept,
+        // and nothing is asked of it (DESIGN §3.14).
+        let kept = matches!(scope, Scope::Inner(id) if self.is_kept(id));
         let usable = self.transport.sets_filters()
             && matches!(self.phase, Phase::Live | Phase::Syncing)
-            && self.outer.mirror.generation > 0;
-        let scope = self.canvas_scope();
+            && self.outer.mirror.generation > 0
+            && !kept;
         let wanted = filter.filter(|_| usable).map(|filter| ConnectionFilter {
             scope,
             nested_id: self.nested_id_of(scope),
@@ -1574,8 +1616,8 @@ impl RemoteNet {
             .unwrap_or_default()
     }
 
-    /// The tokens of the net shown whose badges changed with no event of
-    /// their own, for the view to redraw.
+    /// The tokens of the net shown whose counts changed with no event of
+    /// their own, for the view to read again.
     pub(crate) fn drain_touched(&mut self) -> Vec<TokenId> {
         let scope = self.canvas_scope();
         self.followed_mut(scope)
@@ -1583,7 +1625,7 @@ impl RemoteNet {
             .unwrap_or_default()
     }
 
-    /// Forgets the events and badge changes of every net the canvas does
+    /// Forgets the events and count changes of every net the canvas does
     /// not read, at the start of a frame: the presentations that draw an
     /// inner view read its events in the frame they were applied, without
     /// draining them (`inner_events`), and nothing reads the outer net's
@@ -1615,6 +1657,15 @@ impl RemoteNet {
         params: Value,
         pending: Pending,
     ) -> Result<String, TransportError> {
+        // Nothing is asked of a net shown from the history: it may be gone,
+        // and what is drawn of it is what the history kept (DESIGN §3.14).
+        if let Some(Scope::Inner(view)) = pending.scope()
+            && self.is_kept(view)
+        {
+            return Err(TransportError(format!(
+                "not sent: `{method}` of a net shown from the history"
+            )));
+        }
         let id = self.next_id.to_string();
         self.next_id += 1;
         let line = json!({ "id": id, "method": method, "params": params }).to_string();
@@ -1748,6 +1799,8 @@ impl RemoteNet {
     /// arrived, and keep the stderr.
     pub(crate) fn pump(&mut self) {
         self.forget_unread_events();
+        self.tape.clear();
+        self.arriving = None;
         if !self.started && !self.is_closed() {
             self.started = true;
             if self.transport.skips_handshake() {
@@ -1821,6 +1874,9 @@ impl RemoteNet {
             }
             (Pending::SetFilter(_, false), Err(error)) => warn!("`set_filter` failed: {error}"),
             (Pending::Probe(view), outcome) => self.on_probe(view, outcome),
+            (Pending::Record(nested_id), outcome) => {
+                self.on_recorded_state(&nested_id, &id, outcome);
+            }
             (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
                 Ok(step) => {
                     self.note_running(step.running);
@@ -2024,6 +2080,10 @@ impl RemoteNet {
             // `nested` read before it.
             net.mirror.set_nets(place, token, decoded.nets);
         }
+        self.record_carried(scope, token);
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
         let value = match (decoded.kind.as_str(), decoded.value, decoded.text) {
             ("json", Some(value), _) => TokenValue::Json(value),
             ("text", _, Some(text)) => TokenValue::Text(text),
@@ -2170,12 +2230,23 @@ impl RemoteNet {
     fn on_notification(&mut self, notification: Notification) {
         let running = notification.running();
         let was_running = self.outer.mirror.running;
+        // One notification, one arrival on the history's sequence, once it
+        // moves a net; what it does to the loaded net is what the outer
+        // mirror queues for it.
+        self.arriving = None;
+        let queued = self.outer.mirror.events.len();
+        let looks = if notification.state_version().is_some() && self.phase == Phase::Live {
+            record::looks_of(&self.outer.mirror, &notification)
+        } else {
+            Vec::new()
+        };
         match notification {
             Notification::Reloaded {
                 generation, reason, ..
             } => {
                 debug!("the net process reloaded (generation {generation}, {reason})");
                 self.inner_nets_gone(format!("{} {reason}", inner::GONE_BECAUSE));
+                self.forget_recorded();
                 // A load or a reset ends the projection (protocol §13.4):
                 // the next frame sets it again on the new net.
                 if self.projection.take().is_some() {
@@ -2235,12 +2306,13 @@ impl RemoteNet {
                 let live: Vec<InnerViewId> = self
                     .inner
                     .iter()
-                    .filter(|(_, view)| view.live)
+                    .filter(|(_, view)| view.live && !view.kept)
                     .map(|(&id, _)| id)
                     .collect();
                 for id in live {
                     self.fetch_state(Scope::Inner(id));
                 }
+                self.reread_every_recorded();
             }
             Notification::Nested {
                 path,
@@ -2251,6 +2323,21 @@ impl RemoteNet {
             Notification::Projection { filters } => self.on_projection(&filters),
             state => self.on_outer_state_notification(state),
         }
+        if self.recording {
+            let events = self
+                .outer
+                .mirror
+                .events
+                .get(queued..)
+                .map(<[_]>::to_vec)
+                .unwrap_or_default();
+            self.note_change(NetChange {
+                net: None,
+                events,
+                looks,
+            });
+        }
+        self.arriving = None;
         if let Some(running) = running {
             self.outer.mirror.set_running(running);
         }
@@ -2287,6 +2374,15 @@ impl RemoteNet {
             .subnet_versions()
             .is_some()
             .then(|| notification.clone());
+        if let Some(told) = &ports
+            && self.phase == Phase::Live
+            && !self.outer.is_syncing()
+            && told
+                .state_version()
+                .is_some_and(|version| version > self.outer.mirror.marking_version)
+        {
+            self.record_outer_told(told);
+        }
         self.apply_state(Scope::Outer, notification);
         self.follow_released_holders(Scope::Outer);
         if let Some(told) = ports {

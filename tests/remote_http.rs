@@ -1184,7 +1184,9 @@ impl Rig {
     }
 }
 
-fn badge(app: &mut App) -> Option<usize> {
+/// The count of the tokens inside the bus's nets, which its badge shows
+/// while it is hovered or selected.
+fn count_inside(app: &mut App) -> Option<usize> {
     app.world_mut()
         .run_system_once(|net: NetReader| net.view().inner_count(DEPOT, token(1)))
         .expect("the reader runs")
@@ -1195,7 +1197,7 @@ fn a_descent_reads_the_inner_net_by_its_nested_id_and_its_events_reach_the_view(
     // The transport says it can name an inner net without being started.
     assert!(HttpTransport::connect("http://127.0.0.1:9", NET, TOKEN).addresses_inner_nets());
     let mut rig = Rig::city();
-    assert_eq!(badge(&mut rig.app), Some(2));
+    assert_eq!(count_inside(&mut rig.app), Some(2));
 
     assert!(remote_mut(&mut rig.app).descend(DEPOT, token(1)));
     rig.wait("the cabin on the canvas", |app| {
@@ -1252,7 +1254,7 @@ fn a_descent_reads_the_inner_net_by_its_nested_id_and_its_events_reach_the_view(
     });
     assert_eq!(version(&mut rig.app), CITY + 1);
     assert_eq!(tokens_of(&mut rig.app, PLATFORM), [token(2), token(4)]);
-    assert_eq!(badge(&mut rig.app), Some(2), "one off, one on");
+    assert_eq!(count_inside(&mut rig.app), Some(2), "one off, one on");
     assert_eq!(rig.cp.requests().len(), reads);
     rig.serve_cabin(cabin(INNER + 2, &[2], &[3]));
 

@@ -28,11 +28,12 @@
 //! ```
 //!
 //! The last is a city whose vehicles carry cabins, nets of their own: a
-//! token that holds nets is badged with the number of tokens inside, and
-//! with one selected, `Enter`, a double-click or the Descend button shows
-//! its cabin in place of the city and `Backspace` (or Up) goes back; `P` (or
-//! the Panel button) shows it in a side panel beside the city instead, the
-//! Window button in a window of its own, and the inspector peeks inside.
+//! token that holds nets has a ring round it and, hovered or selected,
+//! shows the number of tokens inside; with one selected, `Enter`, a
+//! double-click or the Descend button shows its cabin in place of the city
+//! and `Backspace` (or Up) goes back; `P` (or the Panel button) shows it in
+//! a side panel beside the city instead, the Window button in a window of
+//! its own, and the inspector peeks inside.
 //!
 //! A world whose two levels are subnet places, each a net of its own that
 //! the world reaches through its ports, is the conformance net `levels`,
@@ -156,12 +157,13 @@ then:
 
 Keys: Right steps, Space toggles Repeat Step, R resets, T switches the theme,
 F frames the net, I shows the inspector, Escape clears the selection. A token
-that holds nets (transit's vehicles) is badged with the tokens inside: select
-it and press Enter to show its inner net, Backspace to go back up, over a
-pipe or --server alike. A subnet place (levels' levels) is a box: select it
-and press Enter to show its subnet. A net's groups start closed, each a
-dashed box: click one, or a frame's title, and press O (or double-click it)
-to open or close it; [ closes every group, ] opens every one.
+that holds nets (transit's vehicles) has a ring round it, and hovered or
+selected shows the tokens inside: select it and press Enter to show its
+inner net, Backspace to go back up, over a pipe or --server alike. A subnet
+place (levels' levels) is a box: select it and press Enter to show its
+subnet. A net's groups start closed, each a dashed box: click one, or a
+frame's title, and press O (or double-click it) to open or close it;
+[ closes every group, ] opens every one.
 
 A net on a server:
   PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID";

@@ -240,12 +240,43 @@ impl OuterNotes {
 /// Depot   fired: 3 inner | 5 outer   state: 9`); `syncing` before its
 /// state is in, and why it went once it is gone. ASCII: `|` stands for the
 /// `·` the bundled font does not have.
-pub(crate) fn inner_status_line(inner: Inners, view: InnerViewId, notes: &OuterNotes) -> String {
+///
+/// While the panes follow the history (`folds`, DESIGN §3.14), where the
+/// view's net stands in its own log at the moment, `transit >
+/// Depot/#1/cabin   history: net event 3`, with the caption's words when it had
+/// not begun or has ended there; or, for a net the history kept nothing of,
+/// that it is shown as it stands.
+pub(crate) fn inner_status_line(
+    inner: Inners,
+    view: InnerViewId,
+    notes: &OuterNotes,
+    folds: Option<&crate::pane_history::PaneFolds>,
+) -> String {
+    let fold = folds.and_then(|folds| folds.of_view(view));
+    let following = folds.is_some_and(crate::pane_history::PaneFolds::following);
     match inner.status(view) {
         None => String::new(),
         Some(InnerStatus::Gone(reason)) => reason,
         Some(InnerStatus::Opening) => {
             format!("{}   syncing", inner.breadcrumb(view).unwrap_or_default())
+        }
+        Some(InnerStatus::Live) if fold.is_some() || following => {
+            let mut line = inner.breadcrumb(view).unwrap_or_default();
+            match fold {
+                Some(fold) => {
+                    line.push_str("   history: ");
+                    line.push_str(&fold.text);
+                    if let Some(edge) = fold.edge {
+                        line.push_str("   ");
+                        line.push_str(edge);
+                    }
+                }
+                None => {
+                    line.push_str("   ");
+                    line.push_str(crate::pane_history::NOTHING_KEPT_LIVE);
+                }
+            }
+            line
         }
         Some(InnerStatus::Live) => {
             let mut line = inner.breadcrumb(view).unwrap_or_default();

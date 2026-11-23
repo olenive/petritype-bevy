@@ -15,7 +15,7 @@ use petritype::{Event, Net, PlaceId, TokenId};
 use crate::local_views::LocalViews;
 use crate::mirror::NetRes;
 use crate::reader::NetView;
-use crate::remote::{InnerStatus, InnerViewId, OuterTouch, Peek, RemoteNet};
+use crate::remote::{InnerStatus, InnerViewId, OuterTouch, PathStep, Peek, RemoteNet};
 
 /// The inner views of whichever source is present, read-only.
 #[derive(SystemParam, Debug)]
@@ -54,6 +54,20 @@ impl InnerNetsMut<'_> {
         match (&mut self.remote, &self.local, &mut self.views) {
             (Some(remote), _, _) => Some(InnersMut::Remote(remote)),
             (None, Some(local), Some(views)) => Some(InnersMut::Local {
+                views,
+                net: &local.0,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The source's inner views, read-only: what a system that changes
+    /// them only now and then asks first, so that a frame it changes
+    /// nothing in marks nothing changed.
+    pub(crate) fn get_ref(&self) -> Option<Inners<'_>> {
+        match (&self.remote, &self.local, &self.views) {
+            (Some(remote), _, _) => Some(Inners::Remote(remote)),
+            (None, Some(local), Some(views)) => Some(Inners::Local {
                 views,
                 net: &local.0,
             }),
@@ -162,7 +176,7 @@ impl<'a> Inners<'a> {
         }
     }
 
-    /// The tokens of a view's net whose badges changed in this frame with
+    /// The tokens of a view's net whose counts changed in this frame with
     /// no event of their own; a net in process says so with an event.
     pub(crate) fn touched(self, id: InnerViewId) -> &'a [TokenId] {
         match self {
@@ -212,6 +226,67 @@ impl<'a> Inners<'a> {
         match self {
             Inners::Remote(remote) => remote.inner_views(),
             Inners::Local { views, .. } => views.views(),
+        }
+    }
+
+    /// Whether a view shows its net from the history rather than live
+    /// (DESIGN §3.14).
+    pub(crate) fn is_kept(self, id: InnerViewId) -> bool {
+        match self {
+            Inners::Remote(remote) => remote.is_kept(id),
+            Inners::Local { views, .. } => views.is_kept(id),
+        }
+    }
+
+    /// Whether the canvas shows a net from the history rather than live.
+    pub(crate) fn canvas_is_kept(self) -> bool {
+        self.canvas_view().is_some_and(|id| self.is_kept(id))
+    }
+
+    /// The net of `within`, as a view reads it: an inner view's, or for
+    /// `None` the loaded net's or the net in process's, whatever the canvas
+    /// shows.
+    pub(crate) fn view_net(self, within: Option<InnerViewId>) -> Option<NetView<'a>> {
+        match (within, self) {
+            (Some(id), _) => self.net_view(id),
+            (None, Inners::Remote(remote)) => Some(NetView::of_outer(remote)),
+            (None, Inners::Local { net, .. }) => Some(NetView::of_local(net)),
+        }
+    }
+
+    /// The levels the canvas descended through, outermost first, the one
+    /// it shows or is about to last.
+    pub(crate) fn shown_levels(self) -> Vec<InnerViewId> {
+        match self {
+            Inners::Remote(remote) => remote.shown_levels().to_vec(),
+            Inners::Local { views, .. } => views.shown_levels().to_vec(),
+        }
+    }
+
+    /// The key a view's net has in the [`Histories`](crate::Histories):
+    /// its nested id, or for a net in process its own net id.
+    pub(crate) fn nested_id(self, id: InnerViewId) -> Option<String> {
+        match self {
+            Inners::Remote(remote) => remote
+                .inner_address(id)
+                .map(|address| address.nested_id.clone()),
+            Inners::Local { views, .. } => views.net_id(id).map(|net| net.to_string()),
+        }
+    }
+
+    /// Whether a view's net lives now: a live view's does, and one shown
+    /// from the history (DESIGN §3.14) does when it can be found now,
+    /// anywhere in the net in process, or held by a token a mirror the
+    /// connection follows knows (a subnet while the net around it lives).
+    pub(crate) fn lives(self, id: InnerViewId) -> bool {
+        match self {
+            Inners::Remote(remote) => remote.kept_lives(id),
+            Inners::Local { views, net } => {
+                !views.is_kept(id)
+                    || views
+                        .net_id(id)
+                        .is_some_and(|inner| crate::local_views::path_to(net, inner).is_some())
+            }
         }
     }
 
@@ -358,6 +433,206 @@ impl InnersMut<'_> {
         match holder {
             Holder::Token { token, net } => self.descend(place, token, net),
             Holder::Subnet => self.descend_subnet(place),
+        }
+    }
+
+    /// Shows on the canvas, one level down, the inner net `nested_id` as the
+    /// history kept it, `shape` ([`open_kept`](InnersMut::open_kept));
+    /// whether it will.
+    pub(crate) fn descend_kept(
+        &mut self,
+        place: PlaceId,
+        token: Option<TokenId>,
+        nested_id: &str,
+        shape: &crate::histories::Shape,
+    ) -> bool {
+        let within = self.as_ref().canvas_view();
+        let Some(id) = self.open_kept(within, place, token, nested_id, shape) else {
+            return false;
+        };
+        match self {
+            InnersMut::Remote(remote) => remote.show_opened(id),
+            InnersMut::Local { views, .. } => views.show_opened(id),
+        }
+        true
+    }
+
+    /// Opens and holds a view of the inner net `nested_id` as the history
+    /// kept it, `shape` (DESIGN §3.14): held in `place` of the net of
+    /// `within` (the loaded net or the net in process for `None`) by `token`
+    /// at the moment shown, or as the subnet of `place` for `None`, one
+    /// level below `within`, which it holds. Its path is the one it had
+    /// then: `within`'s, and that place and token. `None` for a shape that
+    /// cannot stand for a net of this source.
+    pub(crate) fn open_kept(
+        &mut self,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+        token: Option<TokenId>,
+        nested_id: &str,
+        shape: &crate::histories::Shape,
+    ) -> Option<InnerViewId> {
+        let place_name = self
+            .as_ref()
+            .view_net(within)
+            .and_then(|net| net.place(place))
+            .map(|info| info.name)
+            .unwrap_or_default();
+        match self {
+            InnersMut::Remote(remote) => {
+                let above: Vec<PathStep> = within
+                    .and_then(|id| remote.inner_address(id))
+                    .map(|address| address.path.clone())
+                    .unwrap_or_default();
+                let step = match token {
+                    Some(token) => {
+                        PathStep::token(place_name, token.get().to_string(), &shape.name)
+                    }
+                    None => PathStep::subnet(place_name),
+                };
+                let mut path = above;
+                path.push(step);
+                let address = crate::remote::Address {
+                    nested_id: nested_id.to_string(),
+                    path,
+                    name: shape.name.clone(),
+                };
+                Some(remote.open_kept(within, address, shape.mirror.clone()))
+            }
+            InnersMut::Local { views, .. } => {
+                let (Ok(id), Some(epoch)) = (nested_id.parse::<u32>(), shape.epoch) else {
+                    return None;
+                };
+                Some(views.open_kept(
+                    within,
+                    (place, token),
+                    &shape.name,
+                    id,
+                    shape.mirror.clone(),
+                    epoch,
+                ))
+            }
+        }
+    }
+
+    /// Opens, or holds, a live view of the net `holder` names in `place` of
+    /// the net of `within` (the loaded net or the net in process for
+    /// `None`), whatever the canvas shows: what a pane drilling down from
+    /// its own net opens (DESIGN §3.5).
+    pub(crate) fn open_within(
+        &mut self,
+        within: Option<InnerViewId>,
+        place: PlaceId,
+        holder: Holder,
+    ) -> Result<InnerViewId, String> {
+        match (self, holder) {
+            (InnersMut::Remote(remote), Holder::Token { token, net }) => {
+                remote.open_inner_net(within, place, token, net)
+            }
+            (InnersMut::Remote(remote), Holder::Subnet) => remote.open_subnet(within, place),
+            (InnersMut::Local { views, net: outer }, Holder::Token { token, net }) => {
+                views.open(outer, within, place, token, net)
+            }
+            (InnersMut::Local { views, net: outer }, Holder::Subnet) => {
+                views.open_subnet(outer, within, place)
+            }
+        }
+    }
+
+    /// The view a pane holds, as it is to be once the history goes off
+    /// (DESIGN §3.14): a live view as it is; one shown from the history,
+    /// released for a live view of its net where it lives now, or released
+    /// with why not when it lives no more ([`GONE`](crate::remote::GONE)).
+    pub(crate) fn relive(&mut self, view: InnerViewId) -> Result<InnerViewId, String> {
+        let inner = self.as_ref();
+        if !inner.is_kept(view) {
+            return Ok(view);
+        }
+        let living = inner.lives(view);
+        let nested_id = inner.nested_id(view);
+        let name = inner.name(view).unwrap_or_default().to_string();
+        let opened = match (living, nested_id, &mut *self) {
+            (true, Some(nested_id), InnersMut::Local { views, net }) => nested_id
+                .parse::<u32>()
+                .ok()
+                .and_then(|id| views.open_live(net, id)),
+            (true, Some(nested_id), InnersMut::Remote(remote)) => {
+                Some(remote.open_by_id(&nested_id, &name))
+            }
+            _ => None,
+        };
+        self.close(view);
+        opened.ok_or_else(|| crate::remote::GONE.to_string())
+    }
+
+    /// Takes the canvas off the levels it shows from the history (DESIGN
+    /// §3.14), as the history going off does: back up to the level below
+    /// the outermost of them, which lives; then the deepest of them whose
+    /// net lives is shown live, where it is now ([`show_live`]), and when
+    /// none does the status line says the canvas went up to the nearest net
+    /// that lives ([`UP_TO_LIVE`]). Whether the canvas showed one.
+    ///
+    /// [`show_live`]: InnersMut::show_live
+    /// [`UP_TO_LIVE`]: crate::histories::UP_TO_LIVE
+    pub(crate) fn leave_kept(&mut self) -> bool {
+        let inner = self.as_ref();
+        let shown = inner.shown_levels();
+        let Some(first) = shown.iter().position(|&id| inner.is_kept(id)) else {
+            return false;
+        };
+        let living = shown[first..]
+            .iter()
+            .rev()
+            .find(|&&id| inner.lives(id))
+            .and_then(|&id| {
+                Some((
+                    inner.nested_id(id)?,
+                    inner.name(id).unwrap_or_default().to_string(),
+                ))
+            });
+        for _ in first..shown.len() {
+            self.ascend();
+        }
+        match living {
+            Some((nested_id, name)) => {
+                self.show_live(&nested_id, &name);
+            }
+            None => self.set_notice(crate::histories::UP_TO_LIVE.to_string()),
+        }
+        true
+    }
+
+    /// Shows the inner net `nested_id`, called `name`, live on the canvas
+    /// where it is now: one level down when a token or a subnet place of the
+    /// net the canvas shows holds it; else, in process, down its whole path
+    /// from the net in process, and remotely as a view of its own, read by
+    /// its nested id, its path the one its state gives, from the loaded
+    /// net. Whether it will.
+    fn show_live(&mut self, nested_id: &str, name: &str) -> bool {
+        if let Some((place, token, at)) = crate::histories::live_holder(self.as_ref(), nested_id) {
+            return self.descend(place, token, at);
+        }
+        let canvas = self.as_ref().canvas();
+        let subnet_place = canvas
+            .places()
+            .into_iter()
+            .find(|place| {
+                canvas
+                    .subnet(place.id)
+                    .is_some_and(|subnet| subnet.nested_id == nested_id)
+            })
+            .map(|place| place.id);
+        if let Some(place) = subnet_place {
+            return self.descend_subnet(place);
+        }
+        match self {
+            InnersMut::Local { views, net } => nested_id
+                .parse::<u32>()
+                .is_ok_and(|id| views.show_live(net, id)),
+            InnersMut::Remote(remote) => {
+                while remote.ascend() {}
+                remote.descend_by_id(nested_id, name)
+            }
         }
     }
 

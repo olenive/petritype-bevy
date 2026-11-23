@@ -125,10 +125,12 @@ pub struct TokenView {
     pub place: PlaceId,
     /// The token rendered with `Net::label`, refreshed when it is mutated.
     pub label: String,
-    /// How many tokens the nets it holds hold between them, which its
-    /// badge shows, or `None` for a token that holds no nets: read with
+    /// How many tokens the nets it holds hold between them, or `None` for
+    /// a token that holds no nets: read with
     /// [`NetView::inner_count`](crate::NetView::inner_count) and refreshed
-    /// when an inner net moves (DESIGN §3.5).
+    /// when an inner net moves (DESIGN §3.5). A token with a count is drawn
+    /// with a ring round it, and its badge shows the count while it is
+    /// hovered or selected.
     pub inner_count: Option<usize>,
 }
 
@@ -220,6 +222,14 @@ pub struct InPane(
     /// The pane's root entity.
     pub Entity,
 );
+
+/// On a token whose badge is drawn now: a token that holds nets, hovered or
+/// selected, with the count of the tokens its nets hold in a disc at its
+/// top-right (DESIGN §3.5). Kept by [`RenderPlugin`](crate::RenderPlugin)
+/// with the badge, and read by the click and the hover, so that a click on
+/// the badge picks its token. Headless, no token has one.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CountShown;
 
 /// A token past the [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)th in its place:
 /// it sits at the place's centre and is not drawn. The place's count says it

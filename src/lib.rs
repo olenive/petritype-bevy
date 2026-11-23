@@ -101,9 +101,12 @@
 //!   projection work over it as over a pipe: the server relays inner nets'
 //!   addresses, and keeps the connection's filter under a client id the
 //!   transport mints.
-//! - A token that holds nets of its own is drawn with a badge counting the
-//!   tokens inside ([`NetView::inner_count`], [`NetView::inner_nets`],
-//!   [`InnerNet`], [`TokenView::inner_count`]), from either source.
+//! - A token that holds nets of its own is drawn with a thin ring round
+//!   it, in every view, and while it is hovered or selected with a badge
+//!   counting the tokens inside, which selects it when clicked; its
+//!   tooltip and the inspector give the count too
+//!   ([`NetView::inner_count`], [`NetView::inner_nets`], [`InnerNet`],
+//!   [`TokenView::inner_count`]), from either source.
 //!   A remote connection follows any number of inner nets beside the
 //!   outer one, each in an inner view of its own ([`RemoteNet::open_inner`],
 //!   [`RemoteNet::open_inner_net`] for a token's other nets or a token of
@@ -167,7 +170,17 @@
 //!   `petritype-activity` model of that net with a whole-net layout and
 //!   grid of its own, fed the events the mirror drains and the counts it
 //!   holds, ticked every frame, and started afresh whenever the net's
-//!   [`Epoch`] moves. With an `Assets<Image>` it paints the canvas's
+//!   [`Epoch`] moves. A net the canvas leaves keeps its model and record
+//!   ([`Activities::kept`]), fed while its events still come, and the
+//!   canvas takes it up again on the way back, so that the history goes on
+//!   from where it was; a reset, a reload or a new connection drops them.
+//!   The event logs are [`Histories`]': every net of the session, the
+//!   loaded net or the net in process and every inner net at any depth,
+//!   shown or not, has one from its first event ([`NetHistory`]), each
+//!   entry on one sequence across nets with the labels and colours of the
+//!   tokens it put down or changed, all within one
+//!   [`budget`](RecordSettings::budget).
+//!   With an `Assets<Image>` it paints the canvas's
 //!   thumbnail, a pixel per cell, into [`ThumbnailImage`]. The render half
 //!   shows that texture in the thumbnail panel at the canvas's bottom-right
 //!   corner ([`ThumbnailPanel`]), first in a row with a picture beside it
@@ -182,26 +195,39 @@
 //!   node, and that view stops framing its net by itself until its next
 //!   Fit. The activity settings window stands above the
 //!   panel ([`ActivityWindow`]), a control per field of the settings, capped
-//!   to the room under the bar and scrolled by the wheel. The thumbnail's
-//!   controls, above the panel while the pointer is over it, move the
-//!   history along a slider, step it, play it, jump it to the oldest kept
-//!   and back to the live thumbnail, flip its mode, and show and hide the
-//!   window with a cog, as `G` does at any time. Under
+//!   to the room under the bar and scrolled by the wheel. The history
+//!   player, at the canvas's bottom-left corner and shown whatever the
+//!   pointer does, is closed while the history is off, a `History` button
+//!   that turns it on at the newest, as `H` does, and a cog that shows and
+//!   hides the window, as `G` does; open while it is on, it moves the
+//!   history along a slider, steps it, plays it, jumps it to the oldest
+//!   kept and back to the live thumbnail, which closes it, flips its mode,
+//!   and has the cog too; while nothing is recorded yet in the mode shown it
+//!   says so, `no bin recorded yet`, names no position
+//!   ([`History::position`] is `None`) and its moves do nothing. Under
 //!   Activate, with the settings' `decay_in_drawing` on, the drawing's
 //!   places and transitions take their colours from the same levels. Each
 //!   model is recorded while [`RecordSettings::on`], by default a ring of
-//!   ten minutes at 100 ms a bin, with an event log of its last 100 000
-//!   entries beside it; [`SaveRecord`] writes the canvas's record and log
+//!   ten minutes at 100 ms a bin, and each net's event log keeps its last
+//!   100 000 entries; [`SaveRecord`] writes the canvas's record and log
 //!   as JSON ([`LastSave`] says where), and [`History`] replays either in
-//!   the canvas's picture, outlined while it does, as its controls move it,
-//!   the panes' pictures staying live, while the
-//!   recording goes on: by bin, or in [`HistoryMode::Events`] an entry per
-//!   [`RecordSettings::dwell`]. While [`RecordSettings::drawing`] is on, as
+//!   the canvas's picture, outlined while it does, as the player moves it,
+//!   the panes' pictures following the same moment, while the
+//!   recording goes on: by event, an entry per [`RecordSettings::dwell`],
+//!   as it turns on, or in [`HistoryMode::Bins`] by bin. While
+//!   [`RecordSettings::drawing`] is on, as
 //!   it is by default, the canvas's drawing follows the history too: the
 //!   live tokens hide, their entities kept, and each place holds a
-//!   [`HistoryDisc`] per token the history's fold counts there, with no
-//!   label or badge, its count text reads that count, and the places and
-//!   transitions take their colours from the fold's levels. While
+//!   [`HistoryDisc`] per token the history's fold counts there, standing
+//!   for the token the history names in its slot ([`HistoryToken`]), in
+//!   the colour it had, ringed if it held nets, its label in the tooltip,
+//!   picked by a click and opening by a double-click the net it held as it
+//!   stood at the moment shown, drawn from what the history kept of it
+//!   whether that net lives where it was, lives elsewhere or is gone, its
+//!   count text reads that count, and the
+//!   places and transitions take their colours from the fold's levels, but
+//!   by event the places the entry shown took from and put into, which
+//!   take the input and the output colour as a live firing gives them. While
 //!   [`RecordSettings::motion`] is on, a step by event moves the discs of
 //!   the entry stepped over along the arrows, each with a [`Motion`] over
 //!   [`STEP_MOTION`] or a dwell under play, a launch leaving
@@ -212,8 +238,18 @@
 //!   theme's active colour runs along the canvas's edge, under the bar,
 //!   right of the filter bar while it is open and left of the inspector and
 //!   the side panel while they are open, with the history's position
-//!   captioned under the bar, the inspector's first row says `live`, and
-//!   the panes, which stay live, draw at half opacity.
+//!   captioned under the bar, the inspector shows a selected place or
+//!   token as the history has it, and the side panel and the inner windows
+//!   show their nets at the same moment, each from its own history, with
+//!   no veil. Going into an inner net or back out keeps the moment
+//!   ([`History::moment`]): the net shown then is shown at it, by event
+//!   before its first entry where that came later
+//!   ([`History::at_base`]), and by time by its log where its bins do not
+//!   reach back ([`History::by_log`]). A net opened from the history has no
+//!   live net behind it: what needs one (a token's full value, a window on
+//!   a net inside it) says why, the run controls work on the net in process
+//!   or the loaded net as ever, and turning the history off shows it live
+//!   where it is now, or takes the canvas up to the nearest net that lives.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
 //!   edges, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
@@ -221,7 +257,10 @@
 //!   ([`SpeedPanel`]), which sets [`Pace`] with `slower` and `faster`
 //!   buttons, a logarithmic slider and a box to type the time in; a
 //!   button's tooltip names its key once the pointer has rested on it for
-//!   400 ms.
+//!   400 ms. The `?` at the bar's right end, which a crowded bar never
+//!   pushes off, opens the key sheet ([`KeySheet`]) under the bar at the
+//!   right, above every other panel: every key with a few words on what it
+//!   does, under headings, and what the pointer does.
 //! - [`CameraPlugin`] frames the net, and pans and zooms it: the wheel and
 //!   the trackpad pinch zoom about the pointer (clamped to [`ZOOM_RANGE`]
 //!   times the fitting scale either way), a left or middle drag pans, and a
@@ -231,13 +270,28 @@
 //!   it back on. [`FitMargin`] reserves screen room, on top of the control
 //!   bar and the inspector, for an app's own overlay. Neither the wheel nor a drag starts over the UI.
 //! - The inspector is a read-only panel on the right, [`INSPECTOR_WIDTH`]
-//!   wide: the net's overview, or the place, transition, token or group in
-//!   the [`Selection`], a group with its places, transitions and the tokens
-//!   inside. [`Inspector`] says whether it is open; [`FiringStats`]
-//!   counts each transition's firings and keeps its last failure. All three
-//!   are headless state kept by [`MirrorPlugin`], so they are tested
-//!   without a window. With the `serde` feature, a token of a serializable
-//!   place is also shown as JSON.
+//!   wide at first: the net's overview, or the place, transition, token or
+//!   group in the [`Selection`], a group with its places, transitions and
+//!   the tokens inside. [`Inspector`] says whether it is open;
+//!   [`FiringStats`] counts each transition's firings and keeps its last
+//!   failure. All three are headless state kept by [`MirrorPlugin`], so
+//!   they are tested without a window. With the `serde` feature, a token of
+//!   a serializable place is also shown as JSON.
+//! - The side panel, [`SIDE_PANEL_WIDTH`] wide at first, stands left of the
+//!   inspector, and the canvas left of both. A line at each panel's left
+//!   edge sets its width ([`PanelWidths`]): a press on it and a drag moves
+//!   it, the views on both sides following, and a double-click puts it back
+//!   where it stands by default. The line at the inspector moves the edge
+//!   it shares with the side panel while that is unfolded, the panel's
+//!   other edge staying. The widths hold for the session, through a fold
+//!   and an unfold. The canvas keeps [`LEAST_CANVAS_WIDTH`] and each panel
+//!   its own least width ([`LEAST_SIDE_PANEL_WIDTH`],
+//!   [`LEAST_INSPECTOR_WIDTH`]); a window resized keeps the panels' widths
+//!   where there is room and gives the canvas the rest. A press on a line
+//!   reaches neither the canvas nor a pane, and everything placed from the
+//!   canvas's edges follows it: the canvas's fit, the history player, the
+//!   thumbnail stack and the settings window above it, the key sheet and
+//!   the history's frame.
 //! - [`NetFactory`] rebuilds the net for Reset ([`ResetNet`]); a
 //!   [`Generation`] keeps results of bodies from before a reset out of the
 //!   new net. A remote net needs no factory: Reset asks its process.
@@ -250,18 +304,21 @@
 //!
 //! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
-//! the inspector, `K` the filter bar, and `Escape` clears the selection.
+//! the inspector, `K` the filter bar, and `Escape` clears the selection
+//! (or closes the key sheet, below, while that is open).
 //! `-` makes a move 100 ms longer (slower) and `+` (or `=`) 100 ms shorter
 //! (faster), as the speed control's buttons do, open or not. While the
 //! speed control's box is typed in, the keys are the box's: digits,
 //! `Backspace`, `Enter` to set the time and `Escape` to drop what was typed.
 //! `M` hides and shows the thumbnail panel, and `G` the activity settings
-//! window, as the cog in the thumbnail's controls does. `H` turns the
-//! thumbnail's history on and off, and the drawing's with it while
-//! [`RecordSettings::drawing`] is on, `E` flips it between the record's bins
-//! and the event log's entries, on or off, and `,` and `.` step it a bin
-//! or an entry back and on, turning it on at the newest first: the keys of
-//! the controls' mode button and steps.
+//! window, as the cog in the history player does. `H` turns the
+//! thumbnail's history on and off, as the player's `History` button turns
+//! it on, by event, and the drawing's with it while
+//! [`RecordSettings::drawing`] is on, `E` flips it between the event log's
+//! entries and the record's bins, on or off, and `,` and `.` step it a net
+//! event (an entry of the canvas's net's log) or a bin back and on,
+//! turning it on at the newest first: the keys of the player's mode button
+//! and steps.
 //! `L` folds and unfolds the legend, and `1` to `9` press its rows; while
 //! a row's box is typed in, the keys are the box's, as the speed
 //! control's.
@@ -269,23 +326,32 @@
 //! first inner net one level down, and the selected subnet place's subnet
 //! (or a double-click on its box), `Backspace` goes one level back up, and
 //! `P` unfolds or folds the side panel, read-only or not, for a remote net
-//! and for a net in process alike. Over the side panel or in an inner
+//! and for a net in process alike. The side panel goes down from the net
+//! it was opened on, its root, by a double-click on a token that holds nets
+//! or a subnet place's box in it, or `Enter` over it for its selection, and
+//! back up by the Up in its status line or `Backspace` over it, never above
+//! its root; a new selection on the canvas takes it to that net, at a new
+//! root ([`SidePanel::root`], [`SidePanel::request_down`],
+//! [`SidePanel::request_up`]). Over the side panel or in an inner
 //! window, the wheel and a drag zoom and pan that pane, and `F` fits it.
 //! `O` (or a double-click on it) opens the selected group if it is closed
 //! and closes it if it is open, `[` closes every group of the view and `]`
 //! opens every one: of the view the keys are for, as `F` fits it, the
 //! canvas, the side panel under the pointer or the inner window that has
 //! the focus, which has no selected group for `O`.
+//! `?`, read as the character typed on any keyboard layout, opens and
+//! closes the key sheet, which lists all of these, and `Escape` closes it
+//! before it clears the selection.
 //!
 //! # Read-only
 //!
 //! Insert [`ViewMode::ReadOnly`] to make the view a pure viewer, for a net
 //! somebody else drives. The Step, Repeat Step, Activate and Reset buttons
 //! are not spawned and `Space`, `Right` and `R` do nothing; Speed, Theme,
-//! Fit, Inspector, Filter, the thumbnail panel, its history and the
+//! Fit, Inspector, Filter, the thumbnail panel, the history player and the
 //! settings window, their keys (`-`, `+`, `T`, `F`, `I`, `K`, `M`, `G`,
-//! `H`, `E`, `,`, `.`), the groups' (`O`, `[`, `]`) and
-//! `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
+//! `H`, `E`, `,`, `.`), the groups' (`O`, `[`, `]`), the key sheet and
+//! its `?`, `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
 //! `start`, `stop` or `reset`. The legend stays, and folds with `L`, but
 //! every row is dim and nothing is pressed. See [`ViewMode`] for changing
@@ -306,18 +372,23 @@ mod activity_window;
 mod camera;
 mod controls;
 mod convert;
+mod dividers;
 mod filter;
 mod filter_bar;
 mod groups;
+mod histories;
 mod history_view;
 mod inner_nets;
 mod inner_views;
 mod inspector;
+mod key_sheet;
 mod legend;
 mod local_views;
 mod mirror;
 mod pane;
+mod pane_history;
 mod pane_render;
+mod player;
 mod reader;
 mod remote;
 mod render;
@@ -340,13 +411,18 @@ pub use camera::{
 };
 pub use controls::BAR_HEIGHT;
 pub use convert::ToBevy;
+pub use dividers::{
+    LEAST_CANVAS_WIDTH, LEAST_INSPECTOR_WIDTH, LEAST_SIDE_PANEL_WIDTH, PanelWidths,
+};
 pub use filter::{FilterBar, HiddenTokens, TokenFilter};
 pub use filter_bar::FILTER_BAR_WIDTH;
 pub use groups::{ClosedGroups, GroupsAtStart};
-pub use history_view::{HistoryDisc, InFlightDisc, Motion, STEP_MOTION};
+pub use histories::{Histories, NetHistory, NetName};
+pub use history_view::{HistoryDisc, HistoryToken, InFlightDisc, Motion, STEP_MOTION};
 pub use inner_views::{
     Hovered, InnerWindow, InnerWindows, OpenInnerWindow, OpenSubnetWindow, PaneClick, SidePanel,
 };
+pub use key_sheet::KeySheet;
 pub use legend::Legend;
 pub use mirror::{LayoutRes, MirrorPlugin, MirrorSystems, NetRes, PetritypeEvent};
 pub use pane::{

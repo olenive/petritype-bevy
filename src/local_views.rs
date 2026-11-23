@@ -11,7 +11,10 @@
 //! view of the net it names, unwrapped once per level, and kept for the
 //! frame, as a remote view's are. A change inside it that is not one of its
 //! own firings is the firing of the net above touching it, noted as a
-//! remote one is.
+//! remote one is. While the canvas shows an inner net, the log's events are
+//! kept for the frame as they came too, for the activity of the net in
+//! process that the thumbnail keeps meanwhile, as a remote connection keeps
+//! the loaded net's.
 //!
 //! The inner net is found by its id, the core's [`NetId`], which stays the
 //! same while its token moves and changes id: where the token was last seen
@@ -47,6 +50,9 @@ use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch
 pub(crate) const IN_A_BODY: &str = "its token is in a body's hands";
 /// Why a view of a place's subnet would not open: the place holds none.
 pub(crate) const NO_SUBNET: &str = "this place holds no subnet";
+/// Why nothing live opens inside a net the canvas shows from the history
+/// (DESIGN §3.14): there is no live net behind it.
+pub(crate) const FROM_HISTORY: &str = "this net is shown from the history: nothing in it is live";
 
 /// Where a view's net is held in the net above it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +101,9 @@ struct LocalView {
     pending: bool,
     /// Its own firing under way, for the views below it.
     firing: Option<(String, u64)>,
+    /// Shown from the history rather than live (DESIGN §3.14): its mirror is
+    /// the kept shape, never read again, and nothing is routed to it.
+    kept: bool,
 }
 
 /// The inner views of a net in process: what [`RemoteNet`]'s are for a
@@ -120,6 +129,16 @@ pub(crate) struct LocalViews {
     outer: Option<NetId>,
     /// The firing of the net in process under way.
     outer_firing: Option<(String, u64)>,
+    /// The events the net in process logged in this frame while the canvas
+    /// showed an inner net, which the canvas's drain did not hand on: what
+    /// the activity of the net in process, kept while the canvas is inside,
+    /// takes (`ThumbnailPlugin`).
+    outer_events: Vec<Event>,
+    /// Every event the net in process logged in this frame, in the order it
+    /// logged them, whatever the canvas shows: what the thumbnail's
+    /// histories record every net from, each event one position on the
+    /// session's sequence.
+    tape: Vec<Event>,
     /// Counts the firings, at every level.
     serial: u64,
     /// Counts the touches, for their stamps.
@@ -161,6 +180,47 @@ fn find(net: &Net, id: u32, seen: (PlaceId, Held)) -> Option<(PlaceId, Held, &Ne
         })
 }
 
+/// The way down to a net, each level's place and, for a token's net, the
+/// token and which of its nets ([`path_to`]).
+pub(crate) type Path = Vec<(PlaceId, Option<(TokenId, usize)>)>;
+
+/// The way down from `net` to the net `id` inside it, at any depth: each
+/// level's place and, for a token's net, the token and which of its nets,
+/// from 0; for a subnet, `None`. `None` when no net inside holds it now, a
+/// net whose token a body holds among them. A port is crossed through its
+/// subnet, as [`find`] crosses it.
+pub(crate) fn path_to(net: &Net, id: u32) -> Option<Path> {
+    for (place, info) in net.places() {
+        if info.subnet
+            && let Some(subnet) = net.subnet(place)
+        {
+            if subnet.id().get() == id {
+                return Some(vec![(place, None)]);
+            }
+            if let Some(mut rest) = path_to(subnet, id) {
+                rest.insert(0, (place, None));
+                return Some(rest);
+            }
+        }
+        if info.nested && info.port_of.is_none() {
+            for (token, _) in net.tokens(place) {
+                let nets = net.nested(place, token).unwrap_or_default();
+                for (index, (_, inner)) in nets.into_iter().enumerate() {
+                    let step = (place, Some((token, index)));
+                    if inner.id().get() == id {
+                        return Some(vec![step]);
+                    }
+                    if let Some(mut rest) = path_to(inner, id) {
+                        rest.insert(0, step);
+                        return Some(rest);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// How a view's version stands: its net's state counter, and the changes
 /// of its ports the net above told.
 fn version_of(inner: &Net, told: u64) -> u64 {
@@ -169,7 +229,7 @@ fn version_of(inner: &Net, told: u64) -> u64 {
 
 /// A change of a port a net told, which the view of its subnet takes too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Change {
+pub(crate) enum Change {
     /// A token came into it.
     Added,
     /// A token left it.
@@ -181,7 +241,7 @@ enum Change {
 /// The tokens an event of a net put into, took from or changed in its
 /// places, in the order it tells them: what a port of a subnet place takes
 /// from it.
-fn changes(event: &Event) -> Vec<(PlaceId, TokenId, Change)> {
+pub(crate) fn changes(event: &Event) -> Vec<(PlaceId, TokenId, Change)> {
     let each = |entries: &[(PlaceId, TokenId)], change: Change| {
         entries
             .iter()
@@ -257,7 +317,7 @@ impl LocalViews {
     pub(crate) fn resolve<'n>(&self, outer: &'n Net, id: InnerViewId) -> Option<&'n Net> {
         let mut net = outer;
         for level in self.chain(id) {
-            let view = self.views.get(&level)?;
+            let view = self.views.get(&level).filter(|view| !view.kept)?;
             net = find(net, view.net_id, (view.place, view.held))?.2;
         }
         Some(net)
@@ -267,7 +327,7 @@ impl LocalViews {
     fn locate<'n>(&mut self, outer: &'n Net, id: InnerViewId) -> Option<&'n Net> {
         let mut net = outer;
         for level in self.chain(id) {
-            let view = self.views.get(&level)?;
+            let view = self.views.get(&level).filter(|view| !view.kept)?;
             let (place, held, inner) = find(net, view.net_id, (view.place, view.held))?;
             if let Some(view) = self.views.get_mut(&level) {
                 view.place = place;
@@ -279,16 +339,148 @@ impl LocalViews {
     }
 
     /// The view of the inner net with this id, if one is open.
-    fn view_of(&self, net_id: u32) -> Option<InnerViewId> {
+    pub(crate) fn view_of(&self, net_id: u32) -> Option<InnerViewId> {
         self.views
             .iter()
-            .find(|(_, view)| view.net_id == net_id)
+            .find(|(_, view)| view.net_id == net_id && !view.kept)
             .map(|(&id, _)| id)
+    }
+
+    /// Whether a view shows its net from the history rather than live.
+    pub(crate) fn is_kept(&self, id: InnerViewId) -> bool {
+        self.views.get(&id).is_some_and(|view| view.kept)
+    }
+
+    /// The net id of a view's net.
+    pub(crate) fn net_id(&self, id: InnerViewId) -> Option<u32> {
+        self.views.get(&id).map(|view| view.net_id)
+    }
+
+    /// Opens and holds a view of the net `net_id` as the history kept it,
+    /// `mirror` its kept shape and `epoch` its own (DESIGN §3.14): held in
+    /// `place` of the net of `within` (the net in process for `None`) by
+    /// `token` at the moment shown, or as the subnet of `place` for `None`,
+    /// and called `name`, one level below `within`, which it holds. Its view
+    /// follows nothing: it is the history's to draw. What the canvas and a
+    /// pane opened from the history hold.
+    pub(crate) fn open_kept(
+        &mut self,
+        within: Option<InnerViewId>,
+        (place, token): (PlaceId, Option<TokenId>),
+        name: &str,
+        net_id: u32,
+        mirror: Mirror,
+        epoch: Epoch,
+    ) -> InnerViewId {
+        if let Some(parent) = within.and_then(|parent| self.views.get_mut(&parent)) {
+            parent.holds += 1;
+        }
+        self.next += 1;
+        let id = InnerViewId::new(self.next);
+        // Its fields are the remote module's; the mirror alone is set here.
+        #[allow(clippy::field_reassign_with_default)]
+        let net = {
+            let mut net = Followed::default();
+            net.mirror = mirror;
+            net
+        };
+        self.views.insert(
+            id,
+            LocalView {
+                net_id,
+                name: name.to_string(),
+                parent: within,
+                place,
+                held: token.map_or(Held::Subnet, Held::Token),
+                told: 0,
+                net,
+                epoch,
+                holds: 1,
+                read_at: 0,
+                reachable: false,
+                outer_fired: 0,
+                touched_by: 0,
+                touch: None,
+                pending: false,
+                firing: None,
+                kept: true,
+            },
+        );
+        self.revision += 1;
+        id
+    }
+
+    /// Shows a view this source opened on the canvas, one level down: a view
+    /// of a net as the history kept it ([`open_kept`](LocalViews::open_kept)).
+    pub(crate) fn show_opened(&mut self, id: InnerViewId) {
+        self.shown.push(id);
+        self.notice = None;
+        self.revision += 1;
+    }
+
+    /// Opens and holds a live view of the net `net_id` where it is now, down
+    /// its whole path from the net in process ([`path_to`]), each level
+    /// above it held by the one below as ever: what a pane that showed the
+    /// net from the history comes to when the history goes off (DESIGN
+    /// §3.14). `None` when the net is not found, nothing then held.
+    pub(crate) fn open_live(&mut self, outer: &Net, net_id: u32) -> Option<InnerViewId> {
+        let path = path_to(outer, net_id)?;
+        let mut opened: Vec<InnerViewId> = Vec::new();
+        for (place, held) in path {
+            let within = opened.last().copied();
+            let next = match held {
+                Some((token, index)) => self.open(outer, within, place, token, index),
+                None => self.open_subnet(outer, within, place),
+            };
+            match next {
+                Ok(id) => opened.push(id),
+                Err(_) => {
+                    for id in opened.into_iter().rev() {
+                        self.close(id);
+                    }
+                    return None;
+                }
+            }
+        }
+        let last = opened.pop()?;
+        // Each level above is held by the one below it; this open's own
+        // holds of them go.
+        for id in opened.into_iter().rev() {
+            self.close(id);
+        }
+        Some(last)
     }
 
     /// The view the canvas shows, after a descend.
     pub(crate) fn canvas_view(&self) -> Option<InnerViewId> {
         self.shown.last().copied()
+    }
+
+    /// The views the canvas descended through, outermost first.
+    pub(crate) fn shown_levels(&self) -> &[InnerViewId] {
+        &self.shown
+    }
+
+    /// Shows the net `net_id` live on the canvas where it is now, down its
+    /// whole path from the net in process ([`path_to`]), every level the
+    /// canvas showed left first: what a net the canvas showed from the
+    /// history comes to when the history goes off (DESIGN §3.14). Whether
+    /// it was found and shown.
+    pub(crate) fn show_live(&mut self, outer: &Net, net_id: u32) -> bool {
+        let Some(path) = path_to(outer, net_id) else {
+            return false;
+        };
+        while self.ascend() {}
+        for (place, held) in path {
+            let went = match held {
+                Some((token, index)) => self.descend(outer, place, token, index),
+                None => self.descend_subnet(outer, place),
+            };
+            if !went {
+                return false;
+            }
+        }
+        true
     }
 
     /// A view of the canvas's view's net, if the canvas shows one.
@@ -332,6 +524,20 @@ impl LocalViews {
         self.views
             .get(&id)
             .map_or(&[][..], |view| &view.net.mirror.events)
+    }
+
+    /// The events the net in process logged in this frame while the canvas
+    /// showed an inner net, its `Nested` and `Subnet` events among them, as
+    /// the canvas takes them while it shows the net in process.
+    pub(crate) fn outer_events(&self) -> &[Event] {
+        &self.outer_events
+    }
+
+    /// Every event the net in process logged in this frame, its `Nested`
+    /// and `Subnet` events among them, in the order it logged them,
+    /// whatever the canvas shows.
+    pub(crate) fn tape(&self) -> &[Event] {
+        &self.tape
     }
 
     /// A view's firings: its net's own, and the firings above that touched
@@ -418,6 +624,9 @@ impl LocalViews {
                 let Some(above) = self.views.get(&view) else {
                     return Some(GONE.to_string());
                 };
+                if above.kept {
+                    return Some(FROM_HISTORY.to_string());
+                }
                 if !above.reachable {
                     return Some(IN_A_BODY.to_string());
                 }
@@ -446,6 +655,9 @@ impl LocalViews {
                 let Some(above) = self.views.get(&view) else {
                     return Some(GONE.to_string());
                 };
+                if above.kept {
+                    return Some(FROM_HISTORY.to_string());
+                }
                 if !above.reachable {
                     return Some(IN_A_BODY.to_string());
                 }
@@ -558,6 +770,7 @@ impl LocalViews {
                 touch: None,
                 pending: false,
                 firing: None,
+                kept: false,
             },
         );
         self.revision += 1;
@@ -685,18 +898,23 @@ impl LocalViews {
         self.revision += 1;
     }
 
-    /// Forgets the events routed in the last frame: the start of a frame.
+    /// Forgets the events routed in the last frame, and those the net in
+    /// process logged while the canvas was inside: the start of a frame.
     pub(crate) fn new_frame(&mut self) {
         for view in self.views.values_mut() {
             view.net.mirror.events.clear();
         }
+        self.outer_events.clear();
+        self.tape.clear();
     }
 
     /// Routes events the net in process logged to the views of the nets
     /// they happened in, at any depth, and returns the ones of the net the
-    /// canvas shows, when it shows an inner one, its mirror read again.
-    /// Every event an outer firing lifted from inside a token is a touch of
-    /// that net when it is not one of the net's own firings.
+    /// canvas shows, when it shows an inner one, its mirror read again; the
+    /// events of the net in process are then kept for the frame
+    /// ([`outer_events`](LocalViews::outer_events)). Every event an outer
+    /// firing lifted from inside a token is a touch of that net when it is
+    /// not one of the net's own firings.
     pub(crate) fn route(&mut self, outer: &Net, events: &[Event]) -> Option<Vec<Event>> {
         if self.outer != Some(outer.id()) {
             // A new net in process: a reset, which takes every view.
@@ -705,6 +923,7 @@ impl LocalViews {
             }
             self.outer = Some(outer.id());
         }
+        self.tape.extend_from_slice(events);
         let canvas = self.canvas_view();
         let before = canvas.map(|id| self.events(id).len());
         if !self.views.is_empty() {
@@ -714,6 +933,7 @@ impl LocalViews {
             self.claim_pending(None, None);
         }
         let canvas = canvas?;
+        self.outer_events.extend_from_slice(events);
         self.refresh(outer, canvas);
         let routed = self.events(canvas);
         Some(routed[before.unwrap_or(0).min(routed.len())..].to_vec())
@@ -923,6 +1143,9 @@ impl LocalViews {
     /// Finds a view's net again and reads its mirror afresh if it changed;
     /// returns whether the net was reached.
     fn refresh(&mut self, outer: &Net, id: InnerViewId) -> bool {
+        if self.is_kept(id) {
+            return true;
+        }
         let Some(inner) = self.locate(outer, id) else {
             if let Some(view) = self.views.get_mut(&id) {
                 view.reachable = false;
@@ -1010,7 +1233,7 @@ impl LocalViews {
 
 /// Starts a frame: forgets the events routed to the views in the last.
 pub(crate) fn new_frame(mut views: ResMut<LocalViews>) {
-    if !views.views.is_empty() {
+    if !views.views.is_empty() || !views.outer_events.is_empty() || !views.tape.is_empty() {
         views.new_frame();
     }
 }

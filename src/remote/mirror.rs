@@ -428,7 +428,7 @@ pub(crate) struct Mirror {
     /// it is in.
     holders: HashMap<String, (PlaceId, TokenId)>,
     /// Tokens whose inner counts changed with no event of their own, for the
-    /// view to redraw their badges; drained by the view.
+    /// view to read again; drained by the view.
     pub(crate) touched: Vec<TokenId>,
     /// Tokens whose nets must be read: put into a nested place by a
     /// notification, which carries no `nets`, or put back by a failure
@@ -521,7 +521,7 @@ fn remote_place(place: wire::Place) -> RemotePlace {
 }
 
 /// Reads a wire token id.
-fn token_id(id: &str) -> Result<TokenId, Gap> {
+pub(crate) fn token_id(id: &str) -> Result<TokenId, Gap> {
     id.parse::<u64>()
         .map(TokenId::new)
         .map_err(|_| Gap::BadId(id.to_string()))
@@ -1076,11 +1076,57 @@ impl Mirror {
     }
 
     /// A transition by name.
-    fn transition_id(&self, name: &str) -> Result<TransitionId, Gap> {
+    pub(crate) fn transition_id(&self, name: &str) -> Result<TransitionId, Gap> {
         self.transition_ids
             .get(name)
             .copied()
             .ok_or_else(|| Gap::UnknownName(name.to_string()))
+    }
+
+    /// The same net kept as a shape for the history to draw it from
+    /// (DESIGN §3.14): its places, transitions, edges, groups and subnets,
+    /// each place's count as read, and nothing that is the live net's: no
+    /// token, no control, no event, nothing in flight, nothing pending.
+    pub(crate) fn kept_shape(&self) -> Mirror {
+        let mut kept = self.clone();
+        kept.tokens.clear();
+        kept.port_tokens.clear();
+        kept.airborne.clear();
+        kept.holders.clear();
+        kept.controls.clear();
+        kept.events.clear();
+        kept.touched.clear();
+        kept.landed_nested.clear();
+        kept.released.clear();
+        kept.subnet_activity.clear();
+        kept.fireable.clear();
+        kept.doubt = false;
+        kept.running = false;
+        kept.last_heartbeat = None;
+        for place in &mut kept.places {
+            place.tokens.clear();
+            place.matching = None;
+        }
+        for transition in &mut kept.transitions {
+            transition.in_flight = false;
+        }
+        kept
+    }
+
+    /// About how many bytes a kept shape holds: what the history's budget
+    /// counts for it.
+    pub(crate) fn shape_bytes(&self) -> usize {
+        let places: usize = self
+            .places
+            .iter()
+            .map(|place| 160 + place.name.len() + place.type_name.as_ref().map_or(0, String::len))
+            .sum();
+        let transitions: usize = self
+            .transitions
+            .iter()
+            .map(|transition| 96 + transition.name.len())
+            .sum();
+        std::mem::size_of::<Mirror>() + places + transitions + self.edges.len() * 64
     }
 
     /// A place's record.
@@ -1301,7 +1347,7 @@ impl Mirror {
     }
 
     /// Sets the nets a token known to be in `place` holds, from a full
-    /// listing of it: an empty list is none. The view redraws its badge.
+    /// listing of it: an empty list is none. The view reads its count again.
     pub(crate) fn set_nets(&mut self, place: PlaceId, token: TokenId, nets: Option<Vec<NetRef>>) {
         let Some(mut known) = self.remove_known(place, token) else {
             return;
@@ -1310,7 +1356,7 @@ impl Mirror {
         known.nets = nets.filter(|nets| !nets.is_empty());
         self.index(token, &known);
         self.insert_known(token, known);
-        // A port's token has no badge to redraw out here.
+        // A port's token has no count to read again out here.
         if self.owner(place).is_none() {
             self.landed_nested.retain(|t| *t != token);
             self.touched.push(token);
@@ -1365,7 +1411,7 @@ impl Mirror {
         let Some(&(place, token)) = self.holders.get(nested_id) else {
             return Touch::Nobody;
         };
-        // A port's token has no badge out here, and its id is its subnet's:
+        // A port's token has no count out here, and its id is its subnet's:
         // it is read through the subnet, never through this net.
         let window = self.owner(place).is_some();
         let Some(delta) = delta else {

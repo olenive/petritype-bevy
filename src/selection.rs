@@ -18,17 +18,40 @@ use petritype_layout::{Layout, LayoutNode};
 use crate::convert::ToBevy;
 use crate::filter::TokenFilter;
 use crate::groups::ClosedGroups;
-use crate::history_view::HiddenForHistory;
+use crate::histories::Histories;
+use crate::history_view::{HiddenForHistory, HistoryDisc, HistoryToken};
 use crate::inner_nets::InnerNetsMut;
 use crate::mirror::{LayoutRes, PetritypeEvent};
 use crate::reader::{Epoch, NetReader};
+use crate::thumbnail::{Activities, DrawingSource};
 use crate::view::{
-    FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView, TransitionView, ViewIndex,
+    CountShown, FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView,
+    TransitionView, ViewIndex,
 };
 
 /// How soon a second click on the same token must follow the first to be a
 /// double-click, which descends into a token that holds nets.
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// How much larger than a token the badge is, the disc that shows how many
+/// tokens a token's nets hold while it is hovered or selected (DESIGN
+/// §3.5). The transit city fits a 1280 by 720 window at about 1.6 world
+/// units a pixel, so the default disc is about 11 pixels across.
+pub(crate) const BADGE_GROWTH: f32 = 3.0;
+/// How far the badge's outline, in the page's colour, reaches past its
+/// disc, in world units.
+pub(crate) const BADGE_OUTLINE: f32 = 1.0;
+
+/// Where a token's badge is drawn, from the token's centre, and its disc's
+/// radius: at the token's top-right, a little larger than the token, so
+/// that its number reads at the fitted zoom while most of the token stays
+/// in sight.
+pub(crate) fn badge_disc(layout: &Layout) -> (Vec2, f32) {
+    (
+        Vec2::splat(layout.token_radius),
+        layout.token_radius + BADGE_GROWTH,
+    )
+}
 
 /// What the inspector is showing: nothing in particular, or one place,
 /// transition, token or group.
@@ -252,14 +275,24 @@ pub(crate) fn refuse_filtered_selection(
 /// Turns each [`CanvasClick`] into a [`Selection`], and opens the
 /// inspector when the click picked something. A token the token filter
 /// hides is not there to pick, nor is a live token while the drawing
-/// follows the history: a click there picks the place. A click selects and
-/// never fires, the history shown or not.
+/// follows the history: a history disc that stands for a token
+/// ([`HistoryToken`]) is picked in its place, as that token, and a plain
+/// disc is not, a click there picking the place. A click selects and never
+/// fires, the history shown or not.
 ///
 /// A second click on the same token that holds nets within
 /// [`DOUBLE_CLICK`] is a double-click, which descends into it, as `Enter`
 /// does (DESIGN §3.5); so is one on the same subnet place, which descends
 /// into its subnet (DESIGN §3.12). One on the same group, its open frame's
 /// title or its closed box, opens or closes it, as `O` does (DESIGN §3.13).
+/// While the history is on and the drawing follows it, a double-click on a
+/// history disc opens the net its token held at the moment shown, across a
+/// drain and refill, and one on a subnet place opens its subnet, each as it
+/// stood then, drawn from what the history kept of it whatever has become
+/// of it since: alive where it was, alive elsewhere, or gone; a net the
+/// history kept nothing of, one that never did anything, opens live where
+/// the canvas's net holds it, and otherwise the status line says why not
+/// (DESIGN §3.14).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn select_at(
     mut clicks: MessageReader<CanvasClick>,
@@ -271,7 +304,7 @@ pub(crate) fn select_at(
     mut closed: ResMut<ClosedGroups>,
     mut last: Local<Option<(Duration, Selection)>>,
     tokens: Query<
-        (&TokenView, &Transform),
+        (&TokenView, &Transform, Has<CountShown>),
         (
             Without<TokenOverflow>,
             Without<FilteredOut>,
@@ -282,14 +315,29 @@ pub(crate) fn select_at(
     transitions: Query<(&TransitionView, &Transform), Without<InPane>>,
     places: Query<(&PlaceView, &Transform), Without<InPane>>,
     ghosts: Query<(&GhostView, &Transform), Without<InPane>>,
+    (discs, histories, activities, source): (
+        Query<(&HistoryDisc, &HistoryToken, &Transform), Without<InPane>>,
+        Option<Res<Histories>>,
+        Option<Res<Activities>>,
+        DrawingSource,
+    ),
 ) {
+    let held_by = activities
+        .as_deref()
+        .and_then(Activities::canvas_name)
+        .and_then(|name| histories.as_deref()?.get(name.as_deref()));
     for click in clicks.read() {
         let picked = pick(
             &layout,
             click.world,
             tokens
                 .iter()
-                .map(|(view, at)| (view.place, view.id, at.translation.truncate())),
+                .map(|(view, at, counted)| {
+                    (view.place, view.id, at.translation.truncate(), counted)
+                })
+                .chain(discs.iter().map(|(disc, named, at)| {
+                    (disc.place, named.token, at.translation.truncate(), false)
+                })),
             transitions
                 .iter()
                 .map(|(view, at)| (view.id, at.translation.truncate())),
@@ -317,6 +365,30 @@ pub(crate) fn select_at(
         let (true, Some(mut inner)) = (double, inner.get()) else {
             continue;
         };
+        let disc = |place: PlaceId, token: TokenId| {
+            discs
+                .iter()
+                .any(|(disc, named, _)| disc.place == place && named.token == token)
+        };
+        // While the history is on, the net as it stood at the moment shown.
+        if let (Some(histories), true) = (histories.as_deref(), source.descends_from_history()) {
+            let held = match picked {
+                Selection::Token { place, token } if disc(place, token) => {
+                    Some((place, Some(token)))
+                }
+                Selection::Place(place) if inner.as_ref().canvas().subnet(place).is_some() => {
+                    Some((place, None))
+                }
+                _ => None,
+            };
+            if let Some((place, token)) = held {
+                crate::histories::descend_from_history(
+                    &mut inner, histories, held_by, place, token,
+                );
+                *last = None;
+            }
+            continue;
+        }
         match picked {
             Selection::Token { place, token }
                 if inner.as_ref().canvas().inner_count(place, token).is_some() =>
@@ -334,7 +406,7 @@ pub(crate) fn select_at(
     }
 }
 
-/// What is at `world`: the nearest drawn token within reach, else a
+/// What is at `world`: the drawn token whose drawing it is on, else a
 /// transition whose box contains it, else a place whose circle does, each
 /// by its own radius (a port's circle in its subnet place's box is
 /// smaller), else the place a ghost whose circle does is a ghost of, else a
@@ -345,21 +417,30 @@ pub(crate) fn select_at(
 /// drawn over it (DESIGN §3.12). The groups are read from the layout, whose
 /// boxes and titles nothing else is drawn over.
 ///
+/// Each token is given as its place, its id, its centre and whether its
+/// badge is drawn ([`CountShown`]). A token's drawing is its disc, with
+/// the ring round one that holds nets, all within one unit of its radius,
+/// and its badge when that is drawn ([`badge_disc`], with its outline).
+/// Where the drawings of two tokens both hold `world`, the token whose
+/// centre is nearer wins.
+///
 /// The hover tooltip and the click share this, so what the tooltip
 /// describes is what a click selects.
 pub(crate) fn pick(
     layout: &Layout,
     world: Vec2,
-    tokens: impl IntoIterator<Item = (PlaceId, TokenId, Vec2)>,
+    tokens: impl IntoIterator<Item = (PlaceId, TokenId, Vec2, bool)>,
     transitions: impl IntoIterator<Item = (TransitionId, Vec2)>,
     places: impl IntoIterator<Item = (PlaceId, Vec2)>,
     ghosts: impl IntoIterator<Item = (PlaceId, Vec2)>,
 ) -> Selection {
     let reach = layout.token_radius + 1.0;
+    let (corner, badge) = badge_disc(layout);
+    let on_badge = |at: Vec2| (at + corner).distance(world) <= badge + BADGE_OUTLINE;
     let token = tokens
         .into_iter()
-        .map(|(place, token, at)| (place, token, at.distance(world)))
-        .filter(|(_, _, distance)| *distance <= reach)
+        .filter(|&(_, _, at, counted)| at.distance(world) <= reach || (counted && on_badge(at)))
+        .map(|(place, token, at, _)| (place, token, at.distance(world)))
         .min_by(|a, b| a.2.total_cmp(&b.2));
     if let Some((place, token, _)) = token {
         return Selection::Token { place, token };
@@ -457,6 +538,47 @@ mod tests {
             [(place, at)],
         );
         assert_eq!(missed, Selection::None);
+    }
+
+    #[test]
+    fn a_click_on_a_shown_badge_picks_its_token_and_where_two_drawings_meet_the_nearer_centre_wins()
+    {
+        use crate::convert::ToBevy;
+        let layout = Layout::default();
+        let place = PlaceId::new(0);
+        let (a, b) = (TokenId::new(1), TokenId::new(2));
+        // `a` at the place's centre, `b` beside it at its top-right, under
+        // `a`'s badge.
+        let a_at = Vec2::ZERO;
+        let b_at = layout.token_offset(2).expect("a slot").to_bevy();
+        let (corner, radius) = badge_disc(&layout);
+        assert!((a_at + corner).distance(b_at) < radius, "under the badge");
+        let pick_at = |world: Vec2, counted: bool| {
+            pick(
+                &layout,
+                world,
+                [(place, a, a_at, counted), (place, b, b_at, false)],
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+            )
+        };
+        let token = |token| Selection::Token { place, token };
+        // On the badge, past `a`'s disc and clear of `b`'s.
+        let lone = a_at + corner + Vec2::new(-0.5, 1.0).normalize() * radius * 0.8;
+        assert!(lone.distance(a_at) > layout.token_radius + 1.0);
+        assert!(lone.distance(b_at) > layout.token_radius + 1.0);
+        assert_eq!(pick_at(lone, true), token(a), "the badge is a's");
+        assert_eq!(pick_at(lone, false), Selection::None, "no badge, nothing");
+        // On the badge's outline, and just past it.
+        let rim = |scale: f32| {
+            a_at + corner + Vec2::new(-1.0, 1.0).normalize() * (radius + BADGE_OUTLINE) * scale
+        };
+        assert_eq!(pick_at(rim(0.999), true), token(a));
+        assert_eq!(pick_at(rim(1.05), true), Selection::None);
+        // Where the badge covers `b`, `b`'s centre is the nearer.
+        assert_eq!(pick_at(b_at, true), token(b));
+        assert_eq!(pick_at(a_at, true), token(a));
     }
 
     #[test]

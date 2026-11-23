@@ -37,7 +37,27 @@ in place of clusters by name prefix (§3.13). Slice 19 (§9), the same day:
 closing and opening groups, each view its own, every group closed at the
 start (§3.13). Slice 20 (§9), the same day: the history's discs through a
 closed box as the live tokens go, and a firing inside a subnet place
-hidden in a box flashing the box (§3.13).** This document
+hidden in a box flashing the box (§3.13). Slice 21 (§9), on 2026-11-23: a
+thin ring round a token that holds nets in place of its badge at rest,
+the badge shown for the token hovered or selected and taking clicks
+(§3.5). Slice 22 (§9), the same day: the history player at the canvas's
+bottom-left corner, open while the history is on and closed to a `History`
+button and the cog while it is off, in place of the controls shown above
+the thumbnail on hover (§10). Slice 23 (§9), the same day: a `?` button
+at the bar's right end and a sheet of every key and of what the pointer
+does (§3.9). Slice 24 (§9), the same day: the history names no position
+while it has nothing to show, and its moves do nothing then (§10). Slice
+25 (§9), the same day: a net keeps its record and its log while the canvas
+shows another, and its history goes on from there (§10). Slice 26 (§9),
+the same day: by event, the history's entry lights the places it took
+from and put into as a live firing does (§10). Slice 27 (§9), the same
+day: every inner net recorded from its first event on one sequence, a
+history disc standing for its token as it was, and going inside a net that
+lives at the moment shown (§3.14). Slice 28 (§9), the same day: the
+history turns on by event (§10). Slice 29 (§9), the same day: a net opened
+from the history as it stood, whether it lives where it was, lives
+elsewhere or is gone (§3.14, §10). Slice 30 (§9), the same day: the
+panes and the inner windows at the history's moment (§3.14, §10).** This document
 covers one change: letting the visualiser show a net it does not own.
 The first cut of the crate is described in `../petritype-rs/DESIGN.md`
 §15, the interop decisions in §19 of the same file, and the protocol
@@ -447,7 +467,7 @@ blocking, on `std` threads.
   October 2026; an older one's plain 404 reaches `RemoteNet` as
   `http_404` and ends that place's paging, as a test still checks.)
 
-### 3.5 Nested nets: the badge, and inner nets four ways
+### 3.5 Nested nets: the ring and the badge, and inner nets four ways
 
 As built 2026-10-09: phase 4 of nets as tokens
 (`Cyberpunk2020-Simulation/dev-docs/NETS_AS_TOKENS.md`, R9; "minimum for
@@ -479,35 +499,60 @@ the cabin meant losing it.
   it moves no outer version and is never a gap (protocol §7.2, §12.3). The
   `produced` entries of a firing, `added` and `mutated` carry no `nets`
   (§12.2).
-- **The badge.** `NetView::inner_count(place, token)` is the number of
-  tokens in all the nets a token holds, `None` for a token that holds none;
+- **The ring and the badge** (the ring since 2026-11-23, slice 21).
+  `NetView::inner_count(place, token)` is the number of tokens in all the
+  nets a token holds, `None` for a token that holds none;
   `NetView::inner_nets` lists them as `InnerNet` (name, nested id, path,
   template, count), and `PlaceSummary` says `nested` and `stepping`.
   `TokenView::inner_count` carries the count, set when the entity is
-  spawned and refreshed with the label (`StaleLabel`); the renderer draws
-  it in a disc at the token's top-right, in the palette's `badge()` with
-  `badge_text()` for the number and a thin ring, `99+` past 99. Its
-  radius is the token's and three world units more, its digits 13 units
-  tall: the transit city fits a 1280 by 720 window at about 1.6 units a
-  pixel, where the disc is 11 pixels across and its digits as tall as a
-  transition's name. A net in process answers from `Net::nested` and the
-  inner nets' place counts; a
-  change inside comes out of its log as `Event::Nested`, which marks the
-  token stale. A remote token keeps the `nets` its last full listing gave,
-  and a `nested` for an id a known token holds moves that token's count:
-  `added` +1, `removed` −1, `fired` +produced −consumed, `launched`
-  −consumed, `distributed` +produced, a `failed` that restored +consumed;
-  `mutated`, `toggled`, `param_changed` and `fireable` nothing; an inner
-  `reloaded` (the net replaced wholesale) reads the token again. A
+  spawned and refreshed with the label (`StaleLabel`). A token with a
+  count is drawn with a thin ring round it, in every view (the canvas, the
+  side panel, the inner windows), so that it reads as one that opens: an
+  annulus 2 world units wide in the palette's `nets_ring()`, the badge's
+  colour (the place outline's, opaque), its outer edge half a unit past
+  the token's, which is half way to the nearest other token of the place
+  (`token_room`: neighbours sit one diameter and a unit apart), and the
+  rest over the token's own rim, so that nothing drawn for a token at rest
+  covers another. The count itself is shown on demand, for the token
+  hovered on the canvas (`Hovered`), the one selected there, the one
+  selected in the side panel and the one under the pointer in a pane
+  (`PaneHover`, the side panel's or an inner window's): the badge, a disc
+  at the token's top-right above its neighbours, in the palette's
+  `badge()` with `badge_text()` for the number and a thin outline, `99+`
+  past 99. Its radius is the token's and three world units more, its
+  digits 13 units tall: the transit city fits a 1280 by 720 window at
+  about 1.6 units a pixel, where the disc is 11 pixels across and its
+  digits as tall as a transition's name. The tooltip says the count after
+  the label, `3 tokens inside`, as a subnet place's does, and the
+  inspector `inside: 3 tokens`. A click on anything drawn for a token
+  selects it, the badge included: `pick` takes each token with whether its
+  badge is drawn (`CountShown`, kept with the badge), a token's disc and
+  ring are picked within a unit of its radius and its badge within its
+  disc and outline, and where two tokens' drawings both hold the click the
+  token whose centre is nearer wins; a double-click there is a
+  double-click on the token. Until slice 21 every token that held nets
+  wore its badge at rest: in a place of several such tokens each badge
+  covered most of its neighbour, and a click counted only within a
+  token's own radius, so a click on a badge picked nothing or the wrong
+  token. A net in process answers from `Net::nested` and the inner nets'
+  place counts; a change inside comes out of its log as `Event::Nested`,
+  which marks the token stale. A remote token keeps the `nets` its last
+  full listing gave, and a `nested` for an id a known token holds moves
+  that token's count: `added` +1, `removed` −1, `fired` +produced
+  −consumed, `launched` −consumed, `distributed` +produced, a `failed`
+  that restored +consumed; `mutated`, `toggled`, `param_changed` and
+  `fireable` nothing; an inner `reloaded` (the net replaced wholesale)
+  reads the token again. A
   `nested` for an id no known token holds is ignored, as is any while a
   whole state is on its way, which will say it. The remote mirror tells the
   view which tokens' counts moved, since no event of the outer net says so.
 - **Reading a token's nets.** A token a firing or an `added` puts into a
   nested place is read with `get_token`, the request the selection makes,
-  and its `nets` are taken from the answer; until then it has no badge. The
-  answer is later than every `nested` read before it, so it simply replaces
-  the count. While a body holds a token (from `launched` to the landing) the
-  mirror does not have it, and the token's inner events are not counted:
+  and its `nets` are taken from the answer; until then it has no count,
+  and no ring. The answer is later than every `nested` read before it, so
+  it simply replaces the count. While a body holds a token (from
+  `launched` to the landing) the mirror does not have it, and the token's
+  inner events are not counted:
   the read on landing covers them. A token a restoring `failed` puts back is
   read again, since what the body did inside stands (core DESIGN §6.6). A
   `nested` that touches a token also drops its fetched value, so that a
@@ -535,14 +580,14 @@ the cabin meant losing it.
   `inner_net_view` (a `NetView` of the view's net, which every system that
   reads a net can read) describe them; `shown_inner` says which one the
   canvas shows.
-- **Routing.** A `nested {path, nested_id, event}` moves the badge of the
+- **Routing.** A `nested {path, nested_id, event}` moves the count of the
   outer token holding that net (§ above), and of a token of an open view's
   net holding it (a second level); it marks a peek of that net out of date;
   and if a view of that net is open, its event is unwrapped and applied to
   that view's mirror as a top-level notification would be, its `path`
   becoming the view's address (the breadcrumb follows the bus from `Depot`
   to `In Transit`). A `nested` for a net no view has open only moves
-  badges, as before. Every read made of a view names it by `nested_id`,
+  counts, as before. Every read made of a view names it by `nested_id`,
   never `path`: `get_state`, `get_place_tokens` and `get_token`. A view's
   events are read by whatever draws it in the frame they were applied,
   without draining them, since the canvas and several panes may draw one
@@ -577,10 +622,12 @@ the cabin meant losing it.
      holds nets is (the hover is kept in `Hovered` by the tooltip), so that a
      user learns the net allows it. Controls stay outer-level (§10).
   2. *The side panel* (`SidePanel`), a second viewport on the right of the
-     canvas, left of the inspector, `SIDE_PANEL_WIDTH` (420) wide, folded at
-     first; `P` (free: `ArrowRight`, `Backspace`, `Enter`, `Escape`, `F`,
-     `I`, `K`, `R`, `T` and `Space` were taken) and the Panel button unfold
-     and fold it, and the canvas's fit leaves room for it. Unfolded, it
+     canvas, left of the inspector, `SIDE_PANEL_WIDTH` (420) wide at first
+     and as wide as the line at its left edge is dragged since slice 33
+     (below), folded at first; `P` (free: `ArrowRight`, `Backspace`,
+     `Enter`, `Escape`, `F`, `I`, `K`, `R`, `T` and `Space` were taken)
+     and the Panel button unfold and fold it, and the canvas's fit leaves
+     room for it. Unfolded, it
      opens a view on the token selected on the canvas when that token holds
      nets and follows the selection, releasing the view when the selection
      moves on or the panel folds; while the token stays selected it stays on
@@ -619,9 +666,9 @@ the cabin meant losing it.
      fireable transitions, from one `get_state {nested_id, token_limit: 0}`
      (`RemoteNet::peek`), asked again only when a `nested` of that net has
      moved its version past the answer's, one request in the air per net at
-     most. The hover tooltip of a badged token gives the counts when a
-     current peek knows them: `holds cabin: Door 3 | Doors Open 1`, places
-     with tokens only.
+     most. The hover tooltip of a token that holds nets gives the counts
+     when a current peek knows them: `holds cabin: Door 3 | Doors Open 1`,
+     places with tokens only.
 - **Panes.** The panel's and each window's drawing is a `Pane`: a root
   entity with the view drawn, its own `ViewIndex`, layout and dirty
   places, whose drawing's entities are its children marked `InPane`. The
@@ -630,8 +677,8 @@ the cabin meant losing it.
   entities equal to its view's mirror with the canvas's own functions
   (`spawn_view`, `Apply`, `place_tokens`, `transition_state`). Each pane
   sits far from the canvas and from the others (`PANE_SPACING`), its
-  drawing on `PANE_LAYER` (by propagation from the root, labels and badges
-  included) and its edges on `PANE_EDGE_LAYER`, which only the panes'
+  drawing on `PANE_LAYER` (by propagation from the root, labels, rings and
+  badges included) and its edges on `PANE_EDGE_LAYER`, which only the panes'
   cameras see; the panel's camera renders after the canvas's into its
   viewport, and the canvas's camera is the default UI camera.
 - **Outer firings seen from inside.** The runner writes what an outer
@@ -664,8 +711,8 @@ the cabin meant losing it.
   (`Transport::addresses_inner_nets` false) still refuses every inner view,
   with `descend needs a connection that can name an inner net`: `descend`
   and `open_inner`, the side panel (which says so), a window (the canvas's
-  notice says so) and a peek (nothing is asked); badges work without, as
-  they need no address.
+  notice says so) and a peek (nothing is asked); the rings and the counts
+  work without, as they need no address.
 - **Controls and status.** The status line begins with the breadcrumb
   while the canvas shows an inner net, `transit > Depot/#17/cabin`, then
   the notice if there is one (`inner net gone: reset`, `descend waits for
@@ -687,7 +734,7 @@ the cabin meant losing it.
   probed at that firing's landing, as at the top). A `nested` names the
   innermost net and carries the full path whatever the depth (protocol
   §12.4), so it is routed to the view of that net wherever it is in the
-  tree, and moves the badge of the token holding it in whichever mirror
+  tree, and moves the count of the token holding it in whichever mirror
   knows that token. The canvas keeps a stack: `descend` opens a view on a
   token of the net it shows, one level further down, and holds every level
   it went through; `ascend` (`Backspace`, Up) goes one level back up, to a
@@ -748,7 +795,7 @@ the cabin meant losing it.
   rule, inner first unless the net's definition says otherwise, at every
   level, and the viewer has no order of its own; an inner firing is one
   piece, inline, and its events are lifted into the outer log, which the
-  badge, the views and the panes follow. (From slice 9 until then they
+  counts, the views and the panes follow. (From slice 9 until then they
   called `Net::step_inside` when the net's own selector picked nothing, or
   nothing was fireable out here: the old order, outer first, written again
   in the viewer.)
@@ -764,9 +811,78 @@ the cabin meant losing it.
   `F` fits the pane under the pointer, or the inner window that has the
   focus, and the canvas otherwise. A click in the panel that moved less than
   `CLICK_SLOP` is still a `PaneClick`.
+- **The widths of the side panel and the inspector** (slice 33). Left to
+  right the window holds the filter bar while it is open, the canvas, the
+  side panel while it is unfolded and the inspector while it is open. A
+  line stands at the left edge of the side panel and of the inspector
+  while each is on screen: a node 8 px wide over the edge (`Divider`),
+  above the panels (`GlobalZIndex` 8, under the history's frame, the
+  speed control, the key sheet and the tooltip), with `Interaction` and
+  `FocusPolicy::Block`. Over it, or held, the edge is lit in the theme's
+  active colour, drawn rightwards from the edge since the side panel's
+  drawing is rendered over the UI left of the inspector, and the pointer
+  takes `SystemCursorIcon::ColResize` on the primary window. A press on a
+  line and a drag moves it with the pointer, the views on both sides
+  following in each frame: the line at the side panel sets the side
+  panel's width, the canvas taking up the difference; the line at the
+  inspector sets the inspector's, and the side panel takes up the
+  difference while it is unfolded, so that its left edge stays, as the
+  line between two views in an editor does, or the canvas while the panel
+  is folded. A second press within `DOUBLE_CLICK` of a click on the same
+  line, one that moved less than `CLICK_SLOP`, puts the line back where
+  it stands by default. `PanelWidths` holds the widths set,
+  `SIDE_PANEL_WIDTH` and `INSPECTOR_WIDTH` at first, for the session and
+  through folds. Each panel is drawn at its width where the window has
+  room for it beside `LEAST_CANVAS_WIDTH` of canvas, 120 px, the closed
+  player and its margins, and narrower where it has not, the side panel
+  first, never below `LEAST_SIDE_PANEL_WIDTH` (200) or
+  `LEAST_INSPECTOR_WIDTH` (220, a net's three buttons in a row); the canvas
+  has the rest, so a window resized moves the canvas's edge and the panels
+  come back to their widths when it has room again. A line held still
+  leaves a width the window squeezed as it was set. The widths as drawn
+  are worked out in one place, `Edges` in `camera.rs`, read through the
+  `CanvasEdges` system parameter by the canvas's fit, the side panel's
+  frame and viewport, the inspector, the player, the thumbnail stack with
+  the settings window, the key sheet and the history's frame; the legend
+  stands from the canvas's left edge, which no line moves. The drag runs in
+  `PreUpdate`, after Bevy UI's focus, so that every view placed in
+  `Update` follows the line in the frame it moves. A press on a line
+  reaches neither the canvas nor a pane: the canvas's camera sees UI under
+  the pointer (`UiPointer::over_ui`, which a held line keeps wherever the
+  pointer goes), and the panes see no pane under it (`PaneAim` says the
+  canvas, and the side panel's click asks for the panel aimed at), though
+  the line reaches 4 px into the panel's drawing. Inner windows are windows
+  of their own, with no lines.
 - **Not yet.** Keys of inner tokens by path. The projection of a net a
   pane shows (the token filter is the canvas's).
 
+
+**The side panel goes down and comes back up** (2026-11-23, slice 34). The
+net the panel is opened on, for the selection on the canvas, is its
+**root**; from there it goes down one level at a time and back up, never
+above the root, the canvas where it was. It is built as a view with a root
+and a path below it (`Drill` in `inner_views.rs`), each level held once and
+opened in the net of the level above (`InnersMut::open_within`, or from
+the history while a descent opens nets from it, `open_from_history` with
+that level's net and history, `opening_in`, `open_kept` under that level),
+so that an inner window could be given the same later. A double-click on a
+token that holds nets (a disc that stands for one, while the history is
+on) or on a subnet place's box in the panel, and `Enter` with the keys for
+the panel (the pointer over it, `PaneAim`) on its selection, ask to go
+down (`SidePanel::request_down`); `Backspace` with the keys for the panel
+and the **Up** in its status line (`ControlButton::PanelUp`, dim at the
+root with a tooltip saying so) ask to go up (`request_up`); `drill_panel`
+makes the move in the next frame. At the root, Up stays and the status
+line says `the side panel is at the net it was opened on`; with nothing to
+open, it says why, as the canvas does. The status line names the path,
+the breadcrumb of the level shown. A new selection on the canvas that
+changes what the panel follows lets go of every level and opens the new
+root. A level whose net goes takes the panel up one level, saying why; the
+root's takes it to nothing, as before. The panel's pane, its picture in the
+thumbnail row (a level it went down from has none), its selection, the
+inspector's rows for a pick in it, `F`, `O`, `[` and `]` follow the level
+shown. With the history off, a panel showing a net from the history shows
+it live where it lives now, as its new root.
 ### 3.7 Token colours
 
 As built 2026-10-12 (slice 9). A token entry's `color` (`"#rrggbb"`,
@@ -836,10 +952,10 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   source: the viewer has no parameter values over the wire, and the same
   rule on both sources keeps a local and a remote view of one net alike.
 - **Hidden is not absent.** A token the filter hides keeps its entity,
-  marked `FilteredOut`: not drawn (nor its badge), not picked by a click or
-  the tooltip, and given no slot, so the drawn tokens pack from the centre
-  and the hidden ones wait at it, as a token past the place's capacity
-  does. The entities stay the mirror's tokens (the tests' invariant holds),
+  marked `FilteredOut`: not drawn (nor its ring or badge), not picked by
+  a click or the tooltip, and given no slot, so the drawn tokens pack from
+  the centre and the hidden ones wait at it, as a token past the place's
+  capacity does. The entities stay the mirror's tokens (the tests' invariant holds),
   and changing the filter rebuilds nothing. `HiddenTokens` counts the
   hidden tokens of every shown place. A place's count reads `matching /
   count` (`1 / 2 tokens`) while a filter is active and `2 tokens`
@@ -1085,7 +1201,7 @@ As built (slice 10, 2026-10-13).
   pace it sets, and there in a read-only view too, since tokens still
   travel. It opens and closes a panel dropped down under it
   (`SpeedPanel::open`; an absolutely placed child of the button, above the
-  rest of the UI but the tooltip): `ms per move`, a `slower` button, a
+  rest of the UI but the key sheet and the tooltip): `ms per move`, a `slower` button, a
   slider, a `faster` button and the time, `700 ms` by default. The slider is a track with a
   thumb, hand-rolled on `Interaction` and `RelativeCursorPosition` like
   the rest of the bar: a press on the track sets the time from the
@@ -1093,8 +1209,8 @@ As built (slice 10, 2026-10-13).
   pointer goes, until the button is released. No experimental widgets.
   The panel holds the pointer as the bar does: no pan, zoom or click of
   the canvas under it. It stays open until Speed is pressed again; Escape
-  keeps its meaning, clearing the selection, except while the time is
-  typed in (below).
+  keeps its meaning, clearing the selection (or closing the key sheet
+  while that is open, below), except while the time is typed in (below).
 - **The time** is a step's move, from 5000 ms at the left end of the
   track to 100 at the right, so that further right is faster. The track is
   logarithmic (revised 2026-10-13, §10): equal distances are equal ratios,
@@ -1141,7 +1257,48 @@ As built (slice 10, 2026-10-13).
   same table) and presses the button through `BarActions::press`, the
   function a click goes through, so a key does exactly what its button
   does and a tooltip cannot name a key that is not bound. A test presses
-  every key and its button and compares what changed.
+  every key and its button and compares what changed. Each entry is a
+  `KeyBinding` that holds the key sheet's words for it and its heading
+  there, beside the binding.
+- **The key sheet** (slice 23, 2026-11-23, Oleg). A button named `?`
+  (`ControlButton::KeySheet`) stands at the bar's right end, after the
+  status line. The bar's buttons and status line never wrap (§10) and the
+  bar clips what does not fit, so a button in the row would be the first
+  thing cut on a narrow window: `?` is out of the row instead, the bar's
+  last child, positioned at its right end inside a node in the bar's
+  colour that the rest runs under, so that however crowded the bar is `?`
+  stays whole. A press opens the sheet (`KeySheet::open`), and a second
+  press, `?` typed or `Escape` closes it; the button is lit while it is
+  open. `?` is read from Bevy's `KeyboardInput` by its `logical_key`, the
+  character typed, so it works on any layout, and the bar's keyboard
+  reads it, so that it is off with the rest while the speed box or a
+  legend row's box is typed in or an inner window has the focus; the
+  messages are read every frame, so that a `?` typed into a box is never
+  read later. `Escape` closes the sheet first and clears the selection
+  only when the sheet is closed: one press, one thing. The sheet hangs
+  under the bar at the window's right edge, over the inspector, or left
+  of the side panel while that is unfolded, since the side panel's
+  drawing is rendered by a camera of its own after the UI; it is above
+  every other panel (`GlobalZIndex` 10) and under the tooltip alone, which
+  moved to 11 so that the `?` button's own tooltip shows over it. It takes
+  the pointer, so no click falls through it, and the wheel over it scrolls
+  its rows. **Its rows** are every key of `KEYS` with the words beside
+  its binding, under seven headings (running the net, the view, inner
+  nets, history, groups, a net's own controls, the pointer), and what
+  the table does not hold, each beside its reader: `Escape` beside the
+  bar's keyboard (`ESCAPE_ROW`), the legend's digits beside the legend's
+  (`DIGITS_ROW`), `?` and what the pointer does (click, double-click,
+  drag, the wheel and a pinch, over a pane, a click on the thumbnail, a
+  hover) in `key_sheet.rs`. A key at most 12 characters and its words at
+  most 36 at 12 px, each line as wide as its characters at the bundled
+  font's advance, so that the sheet's size is known before the text is
+  measured: two columns of 355 px, 746 px wide with the padding, side by
+  side where the window has room, 800 px included, and wrapped one under
+  the other where it has not, at most as high as the room under the bar
+  less a margin and scrolled past that. A test fails if a key is bound in
+  `KEYS` and not on the sheet with its words, or named on the sheet and
+  read nowhere: each row that is not the table's is pressed and must do
+  what the sheet says.
 - **Key tooltips.** With the pointer resting on a button that has a key
   for 400 ms (`KEY_TIP_DELAY`), the tooltip box names the key on its
   first line: Step `Right`, Repeat Step `Space`, Reset `R`, Light/Dark
@@ -1434,8 +1591,9 @@ around it reaches only through the subnet's port places (protocol §12.7).
     reads its state again for a change it was told. The count inside a
     box, a hint as a token's nets' count is, moves with the tokens the net
     around puts into its ports or takes out of them, and with the
-    subnet's own events by the badge's rule (§3.5), an entry naming a port
-    of the subnet's own subnet places left to that one's count; it agrees
+    subnet's own events by the rule a token's count is kept by (§3.5), an
+    entry naming a port of the subnet's own subnet places left to that
+    one's count; it agrees
     with the runners' `count`, which leaves out the places a net has for
     its subnets' ports.
   - *The box's flash and the ports' lights.* A remote mirror cannot build
@@ -1636,6 +1794,215 @@ every group starts closed.
   Activate leaves a box as it was, and a pane's boxes stay live, as the
   panes do. A net with no groups, or with every group open, moves exactly
   as before.
+
+### 3.14 The history of every net
+
+Asked for by Oleg on 2026-11-23, after rewinding `transit` and finding he
+could not open a vehicle's net as it stood then. Three steps: every inner
+net recorded, tokens as they were, and going inside one that still lives at
+the moment shown (step 1); a net opened from the history whatever has
+become of it since, alive where it was, alive elsewhere or gone (step 2);
+the panes and inner windows following the same moment (step 3).
+
+**Every net recorded, shown or not.** `Histories` (a resource of
+`ThumbnailPlugin`, `histories.rs`) keeps an `EventLog` for the loaded net,
+or the net in process, and for every inner net, a net a token carries or a
+subnet, at any depth, from that net's first event, by the id that stays
+with it while its token moves: its nested id, or in process its own
+`NetId`. A net that never does anything has no history, and costs nothing:
+no model, no log, no layout. Every inner net's events already reach the
+viewer whole in every mode, so nothing changes on the wire. In process the
+recorder reads the frame's whole drain (`LocalViews::tape`), walks each
+`Nested` and `Subnet` wrapper into the net it names, and gives a change of
+a subnet's port that the net around it told to the subnet as its own
+`Added`, `Removed` or `Mutated`, as a view of the subnet takes it; it reads
+a net by its id, where it was last seen or by a search (`find_deep`).
+Remotely the connection keeps a record of each inner net it hears of
+(`remote/record.rs`): at its first `nested` it asks once for its state with
+`get_state {nested_id}` (or takes the mirror of a view already open on it,
+which is that read), keeps what comes meanwhile, and from the state's
+topology reads every later notification of that net into the core's events
+in its ids, the per-net version settling the race with lines in flight; a
+port change told by the net around is read for the subnet too. What each
+notification meant for each net goes on a tape (`Taped`) the recorder reads
+once a frame. A connection records only while the thumbnail's recording is
+on (`RemoteNet::set_recording`, steered by `steer_recording`).
+
+**The log's start.** An inner net is first read after its first events
+came: in process at the end of the frame (or at the landing, when a body
+holds its token: its entries wait), remotely when its state answers. Its
+log begins on that state worked back through those entries
+(`Standing::worked_back`, `Roster::worked_back` in `petritype-activity`),
+so that its base is the state before its first event. A failure among them
+is read as staged when a launch of its transition comes before it there,
+as a firing in one go otherwise; a correction of a count keeps its count.
+
+**One sequence.** Every entry of every net of a session takes a position
+on one sequence: in process each event of the drain is one, and an inner
+event takes its wrapper's; remotely each notification that moves a net is
+one, in arrival order. A correction a view's state makes, a count or a
+flight the log did not lead to, takes one of its own. Each net's recorder
+marks its bins with the first and last positions its log took in the
+frame. The `History` holds a moment on the sequence (`History::moment`):
+by event the shown entry's position, at a log's base the position just
+before its oldest entry, by time the last position the bin marks. When the
+canvas goes into a net or back out with the history on, the history lands
+at the same moment in the net it then shows: the last entry at or before
+it (`EventLog::index_at`), or the base when every entry is after it
+(`History::at_base`), and by time the last bin whose events start at or
+before it. Landing never moves the moment; a step does.
+
+**Tokens as they were.** Each logged entry carries the look of each token
+it put down or changed (`Logged::looks`, a `Look`: the label cut to
+`RecordSettings::label_cap`, 200 characters by default, with the wire's
+`...`, and the colour), read off the net in process at the end of the
+frame, or from the line that told it. A log's base carries a `Roster` of
+the tokens named in each place with their looks, and `EventPlayer::tokens_at`
+folds it to any entry. A token's full value is never kept. While the
+drawing follows the history, a disc whose token the history names stands
+for it (`HistoryToken`): drawn in the colour it had (`TokenColour`), ringed
+when it held nets then, its label in the tooltip with its nets' count at
+the moment where the histories tell it, picked by a click as a live token
+is. A token past the first page of a place read by pages, or after a
+correction of the place's count, is named by nothing: a plain disc, never
+picked. The inspector shows a selected place or token of the canvas as the
+history has it (`history_rows`), under a first row `history`, and says that
+a token's full value is shown only for the live net.
+
+**Which net a disc is.** Each net's history keeps which inner nets each of
+its tokens holds (`NetHistory::carried`): from a read of the net in
+process, from the outer mirror's reads of a token's nets remotely, and from
+where an inner net's own events say it is (a `Nested` wrapper in process, a
+`nested`'s path remotely). A token id is never reused within a net, so a
+disc's token names its nets at any moment, across a drain and refill.
+
+**Going inside, from what the history kept.** While the history is on and
+the drawing follows it, a double-click on a disc, Descend and `Enter` open
+the net its token held at the moment shown (`NetHistory::carried`), and a
+double-click on a subnet place's box opens its subnet, each as it stood
+then, whatever has become of it since. One path serves every such descent,
+for a net that lives where it was, one that lives elsewhere and one that is
+gone alike (`histories::opening`): the canvas shows a **kept view**, a view
+of the net built from the shape the history kept of it and drawn from its
+log, with no live net behind it. A live view for a net that lives and a
+kept one for a net that does not would have been two paths through the
+canvas, the inspector and the controls for the same thing, and a live view
+of a net at another moment draws nothing live anyway.
+
+- *The shape.* `Histories` keeps each inner net's shape (`Shape`, a
+  `Mirror` cut to its places, transitions, edges, groups, subnets and
+  counts by `Mirror::kept_shape`, with no token, control, event or
+  flight) from its first event: in process read off the net when its
+  history begins, its subnets' with it at any depth so that a gone net's
+  idle subnet opens too; remotely the record's one read of its state
+  (`Taped::Read`). A shape counts toward the budget and goes with its
+  history. It is laid out only when shown, as any view is.
+- *The kept view.* `LocalViews::descend_kept` and `RemoteNet::descend_kept`
+  push it on the canvas one level down, its path the one the disc or box
+  gave at the moment (the breadcrumb names the path as it was then). It is
+  live at once, never read again, never found or followed, routed no
+  event and no line, and nothing is asked of the net process about it
+  (`RemoteNet::send` refuses a request scoped to it; the projection is
+  off). The histories never correct its net's log to it. Its model on the
+  canvas (`NetActivity`) is never recorded or kept, and never mixed with
+  the live net's kept model (`NetKey::from_history`); so by time it has no
+  bins and is shown by its log, a step moving it an entry along the log.
+  It is drawn from the history whatever `RecordSettings::drawing` says,
+  framed, and a descent inside it is again from the history, to any depth.
+- *What needs the live net.* A token's full value, a window or the side
+  panel on a token or subnet inside it, and anything that reads or writes
+  the net say why not, `this net is shown from the history: nothing in it
+  is live` (`FROM_HISTORY`); the inspector shows the net as a whole, a
+  transition and a group under `history` by name. The legend's controls
+  and the bar's run controls are the loaded net's or the net in process's,
+  and work as ever while the history is on.
+- *The ends of its log.* Stepped past its last entry, the moment holds
+  (a step on at the newest never moves it), the drawing showing its last
+  state; for a gone net the caption says `its last event: the net ended
+  after it` (remotely, for a net no followed mirror holds, `its last event:
+  nothing after it was heard`). Before its first entry, at its base, it
+  shows its state when first seen, worked back through its first events,
+  and the caption says `before its first event the net is shown as it
+  began`; a moment before the net existed shows the same, there being
+  nothing earlier to show. The session's positions start at 1, so that the
+  moment before a first entry is never that entry's own.
+- *Up and the history off.* Up and `Backspace` close the kept view and come
+  back to the net above at the moment shown, live or kept. Turning the
+  history off (`leave_kept_views`, which also runs when the recording goes
+  off) takes the canvas off every kept level: the deepest whose net lives
+  is shown live where it is now, in process down its whole path from the
+  net in process (`local_views::path_to`), remotely one level down when the
+  net shown holds it, else read by its nested id from the loaded net
+  (`RemoteNet::descend_by_id`), Up then going to the loaded net; when none
+  lives the canvas goes up to the nearest net that does, and the status line
+  says `inner net gone: up to the nearest net that lives`.
+- *A net the history kept nothing of*, one that never did anything, opens
+  live where the canvas's net holds it, being as it was; anywhere else it
+  does not open, and says `nothing of its net was kept, and it is not here
+  to open`. A disc's tooltip says where its net is now when that is not
+  the net shown: gone, elsewhere, or out of sight remotely, and that it
+  opens as it stood then.
+
+**The panes at the moment (step 3).** While the history is on and the
+drawing follows it, every view beside the canvas (the side panel, each
+inner window, and each level the canvas went down through) shows its net
+as it stood at the moment, drawn from that net's own history as the
+canvas's is (`pane_history.rs`). `fold_panes`, after the canvas's fold,
+keeps one `EventPlayer` per net on screen and one fold of it at the moment
+(`PaneFold`: counts and levels, the tokens it names with their looks, by
+event its entry's highlights, where its log stands, and the caption's words
+at its ends), however many views show the net, made again only when the
+moment, the mode or the net's log moves; a view of a net with no history,
+one that never did anything, has none and is drawn live, its status line
+saying so. By time a pane is shown by its log at the moment, a pane having
+no bins of its own to go by. `follow_pane_tokens` hides a pane's live
+tokens and keeps a disc per token the fold counts, standing for the token
+it names, with no motion; the pane's counts, its places' and transitions'
+colours, its status line (`history: net event 3`, and the caption's words), the
+inspector's rows for a place or token picked in the side panel and its
+picture in the thumbnail row read the same fold. The veil over the panes
+is gone, nothing on screen being at another time. While a descent opens a
+net from the history, so do the side panel and the Window button
+(`open_from_history`, the same `opening` as a descent): a kept view held by
+the pane (`open_kept`), from a live canvas or a canvas shown from the
+history alike. Turning the history off has each pane holding a kept view
+show its net live where it lives now (`InnersMut::relive`: in process down
+its path, `open_live`; remotely by its nested id), the side panel saying
+`inner net gone` of one that lives no more and a window on one closing; a
+pane on a live net is live again; and the canvas's selection, which named
+a part of a net the canvas no longer shows, is cleared. A pane has no
+descent of its own, so there is nothing of one to follow the moment; a
+closed group's box in a pane keeps its live colour.
+
+**One budget.** All histories share `RecordSettings::budget`, counted in
+bytes with the labels (`EventLog::bytes`), 100 MB by default. Past it the
+net whose last event is oldest loses its history, whole, never the net on
+the canvas, and begins a fresh one at its next event (a remote record is
+forgotten so that its state is read again). `RecordSettings::events` stays:
+it bounds each log, the canvas's among them, which the budget never takes.
+`RecordSettings::kept_nets` stays: it bounds the activity models and
+records kept for nets the canvas left, which are not logs; the logs are the
+histories', whatever it says. The settings window edits the budget and the
+label cap and says what is in use.
+
+**By time.** An inner net never on the canvas before has no bins from
+before it was shown. By time, at a moment its bins do not reach back to,
+the history shows it by its log instead (`History::by_log`): its counts at
+the moment and its glow folded from its entries, until the history is
+moved.
+
+**A filtered connection.** Protocol §13.4 says a connection's filter
+projects the net it names, and says nothing of the nets inside a token it
+hides. Both runners send them whole: the Rust runner (0.2.1) tells every
+event lifted out of an inner net as a `nested` line through that inner
+net's own projection, "whatever the outer net's is" (`Loaded::lift`), and
+the Python runner writes every `Nested` event of its drain as a `nested`
+line, rendered by the inner net's own filter (`Owner._flush`). The path of
+such a line names the hidden token's place and id, and neither runner's
+addressing of an inner net by its nested id looks at the filter of the net
+around it (read in the code, not run). So the viewer records the
+net of a hidden token like any other; the hidden token itself has no disc
+the history can name, the outer mirror never having listed it.
 
 ## 4. Applying the protocol
 
@@ -1909,8 +2276,10 @@ line shows `mode: read-only`.
   rest, then this net`, `stepping: take turns: its nets and this net fire
   in turn`, `stepping: outer first: its nets fire when this net has nothing
   to fire`, or `stepping: passive: only a body or the program steps its
-  nets`. A remote rule this viewer cannot read shows no rule. A token that holds nets lists them under `Inner
-  nets`, one row each, `cabin: 3 tokens, template Cabin` (`(the panel's)`
+  nets`. A remote rule this viewer cannot read shows no rule. A token
+  that holds nets says how many tokens they hold under its place, `inside:
+  3 tokens`, the number its badge shows (since slice 21), and lists them
+  under `Inner nets`, one row each, `cabin: 3 tokens, template Cabin` (`(the panel's)`
   after the one the side panel shows, when there are several), each row
   with Descend, Window and Panel buttons of its own (slice 9: Descend shows
   that net on the canvas, Window opens it in a window, Panel unfolds the
@@ -1938,7 +2307,8 @@ line shows `mode: read-only`.
   does not apply there. The next click on the canvas gives the inspector
   back to the canvas's selection.
 - **Tooltip.** Names, counts and states come from `NetReader`; a token that
-  holds nets adds `holds cabin (3 tokens)`, or while a current peek knows
+  holds nets adds the count its badge shows, `3 tokens inside` (since slice
+  21), then `holds cabin (3 tokens)`, or while a current peek knows
   them the counts of the places with tokens, `holds cabin: Door 3 | Doors
   Open 1` (`|` for the brief's `·`, which the bundled font lacks); one that
   holds several names them, `holds cabin, luggage`, then a line each,
@@ -1990,7 +2360,7 @@ an inner net's path as a list of steps and a place's `stepping` in place of
 | token identity across frames | stable token ids within a generation |
 | token labels | `label` on `marking`, `fired`, `distributed`, `added`, `mutated` |
 | token colour (its fill, ringed in the theme's token colour, §3.7) | `color?` on token entries, the fourth element of `produced`, `added` (and a `mutated`'s, read if sent); nothing local has one |
-| a token's badge: the tokens its nets hold | `nets[].count` on token entries (`get_state`, `get_place_tokens`, `get_token`), kept from `nested` (§3.5) |
+| a token's count (its badge, tooltip and inspector): the tokens its nets hold | `nets[].count` on token entries (`get_state`, `get_place_tokens`, `get_token`), kept from `nested` (§3.5) |
 | a place whose tokens hold nets, and its stepping rule (inspector) | `topology.places[].nested`, `stepping` |
 | the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
 | what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
@@ -2720,8 +3090,511 @@ Slices, each with tests, each approved before it starts:
    hidden transition, a firing inside one box, and the box's counts
    through the steps (`history_view.rs`), and of the box's mark
    (`render.rs`).
+21. **A ring in place of the badge** (§3.5), on petritype-rs `bf8483d`,
+   where the layout reckons a place's name 9 units a character and a
+   transition's 8.4; no test here pinned a position or a size that moved
+   with it. Done 2026-11-23. A game where every soldier is a token
+   holding a net showed a place of five soldiers as five overlapping
+   badges, each saying 3, over tokens that could be neither seen nor
+   clicked. A token that holds nets is now drawn with a thin ring round it
+   in every view, and its badge shows only while it is hovered or selected:
+   on the canvas, in the side panel, and under the pointer in a pane, the
+   side panel's or an inner window's. The tooltip says the count, `3
+   tokens inside`, and the inspector `inside: 3 tokens`; a click or a
+   double-click on a shown badge is one on its token. Changed: `pick` takes
+   each token with whether its badge is drawn, and a token carries
+   `CountShown` while it is; `PaneHover` keeps the token under the pointer
+   in a pane; `badge_tokens` is `ring_tokens` and `show_badges`; the
+   badge's own ring is its outline (`badge_outline`, `badge_outline_mesh`),
+   and a coloured token's ring its outline mesh (`token_outline_mesh`), so
+   that "ring" names the new ring alone; the badge's size moved beside the
+   click (`badge_disc`, `BADGE_GROWTH`, `BADGE_OUTLINE` in `selection.rs`);
+   `Palette::nets_ring`; `ViewAssets::new` builds the shared meshes and
+   materials. Fixed on the way: a token without nets had an empty `holds `
+   line at the foot of its tooltip. Choices: the ring is an annulus 2
+   world units wide whose outer edge is half way to the nearest other slot
+   of a place (`token_room`, 6.5 with the default token radius of 6), so
+   it lies over the token's rim from 4.5 and reaches half a unit past it,
+   above the token and under its badge; it is the badge's colour, the
+   place outline's, opaque, which stands off the place's fill as the
+   place's own outline does, in either theme; the badge keeps its size and
+   place, at the token's top-right above its neighbours; a click on it is
+   its token's unless the click is also on another token's drawing whose
+   centre is nearer; an inner window takes no clicks, but its hover shows
+   a badge. Tests: unit tests of the ring and the badge on hover, on
+   selection, as the count moves, as the nets go and come back and as the
+   token goes; of five ringed tokens in a place, the meshes as built within
+   the room the layout gives a token and every two slots two rooms apart,
+   each token picked at its centre and at its ring's edge; on a running
+   yard of five ships, the badge for the hovered and the selected ship, a
+   click and a double-click on the badge, a badge refused with a filtered
+   selection and none on the history's discs; in the side panel, the ring,
+   the badge for the panel's selection and for the pane's hover, and a
+   click on it (`render.rs`); the pick on a badge and its outline and the
+   nearer centre where two drawings meet (`selection.rs`); the tooltip's
+   count for one net and two (`controls.rs`); and the inspector's count
+   (`inspector.rs`). The tests of the count kept on a token's entity read
+   it through `count_inside` where they said `badge` (`tests/nested.rs`,
+   `tests/remote_http.rs`), and say count where they said badge
+   (`tests/remote_process.rs`).
+22. **The history player at the bottom left** (§10, "The history player
+   at the bottom left"), on the same libraries. Done 2026-11-23. Oleg
+   turned the history on with `H`, saw no player and took it for missing:
+   the controls showed above the thumbnail panel only while the pointer was
+   over it. Now one player stands at the canvas's bottom-left corner,
+   shown without any hovering: open while the history is on, with
+   everything the controls had, and closed while it is off, a `History`
+   button and the cog. The thumbnail panel has no controls, and the
+   pointer over it brings its pictures' tooltips alone; the settings
+   window stands the margin above the panel, capped to the room between
+   the bar and the panel. Changed: the controls, their glyphs and the
+   glyphs' tests moved from `thumbnail_panel.rs` to `player.rs`;
+   `ControlsBox` is `PlayerBox`, `CONTROLS_WIDTH` and `CONTROLS_HEIGHT`
+   are `PLAYER_WIDTH` and `PLAYER_HEIGHT`, and `CONTROLS_ROW_GAP` is
+   `ROW_GAP`; `ControlsRoot`, `InControls`, `CONTROLS_GAP`,
+   `controls_shift` and the system that showed the controls on hover went;
+   `ShownIn` says which form shows each part; `STACK_GAP` is the margin;
+   `ControlButton::History` has a button, whose tooltip names `H`; the
+   canvas picture's outline is a system of the panel's own,
+   `outline_history`; the names of the player's nodes start `petritype
+   history player` and `petritype player`. Tests: unit tests of the
+   player's sizes, of where it stands beside the filter bar and a legend
+   and of the room a narrow canvas leaves it, with the glyphs' and the
+   slider's maths moved along (`player.rs`); in the crate beside the
+   panels' other layout tests (`legend.rs`), the player whole in its corner
+   with every `Interaction` none, closed and open, through `H`, the jump to
+   the newest and `M`, nothing of one form left in the other; its rows
+   open and closed; right of the filter bar, and of a legend made to reach
+   down to it, and cut at the edge of an 80 pixel canvas on an 800 by 600
+   window; the slider pressed and dragged past its end, the `History`
+   button on at the newest, and `G` with the player open and closed; a
+   press on it sending no click to the canvas, closed and open; both
+   themes on it; the thumbnail panel's layout, with the pointer over the
+   panel and over a pane's picture showing nothing more than that
+   picture's tooltip, and the player left alone by a picture's tooltip; the
+   tooltips and what each button does from the history off, the `History`
+   button among them (`controls.rs`). The test that the controls showed on
+   hover went with the hover; the corner test and the slider's test take
+   its other checks.
+23. **The key sheet** (§3.9, "The key sheet"), on the same libraries. Done
+   2026-11-23. A `?` button at the bar's right end, and `?` typed, open a
+   sheet under the bar at the right listing every key with a few words on
+   what it does, under headings, and what the pointer does; a second
+   press, `?` or `Escape` closes it. Changed: `KEYS` holds `KeyBinding`s
+   (a button, its key codes, its name, and the sheet's words and heading
+   for it) in place of tuples, in the sheet's order; `ControlButton`
+   gained `KeySheet`; the bar's keyboard reads `?` from the typed
+   characters, and `Escape` closes the sheet before it clears the
+   selection; the bar's last child, `SheetEnd`, holds `?`; the tooltip's
+   `GlobalZIndex` is 11; `KeySheet` is public; `ESCAPE_ROW` and
+   `DIGITS_ROW` stand beside their readers. Tests: unit tests of the
+   sheet's rows, every line within its width, the two columns within 800
+   by 600, every bound key once with its words, and where it hangs beside
+   the side panel and the inspector (`key_sheet.rs`); the `?` button's
+   tooltip (`controls.rs`); in the crate beside the panels' layout tests
+   (`legend.rs`), `?` whole at the bar's right end after the status line,
+   at 1280 by 720 and 800 by 600, and where it was with a status line far
+   wider than the bar; the button, `?` on two keys and `Escape` opening
+   and closing it, lit while open, `/` not `?`, `Escape` leaving the
+   selection while it closes the sheet, read-only too; `?` and `Escape`
+   the box's while the legend's text box or the speed box is typed in;
+   every bound key on the sheet as drawn with its words, and every key the
+   sheet names pressed and doing what it says; the sheet whole under the
+   bar at the right, above every node it meets with every panel open, two
+   columns and every line whole at 1280 by 720 and 800 by 600, and left of
+   the side panel at 800 wide in one column, scrolled by the wheel over it
+   and left alone by the wheel elsewhere; both themes on it and its button;
+   and a press on it sending no click to the canvas.
+24. **The history with nothing to show** (§10, "The history with nothing
+   to show"), on the same libraries. Done 2026-11-23. Oleg stepped
+   `transit` in another process, went inside a vehicle and back, turned
+   the history on by event, and read `event 23, 0:00.0`: `,` and `.` moved
+   the number and nothing else, the slider's thumb sat at the right end,
+   and the drawing showed the live net. The canvas's event log had started
+   afresh on the way back (slice 25 is about that) and held no entry, and
+   the history still named the position it stood at before, `seek` moving
+   it unclamped. Now, while the history is on with nothing kept in the mode
+   shown, it has no position: the player's line and the canvas's caption
+   say `no bin recorded yet` or `no event recorded yet`, the slider has no
+   thumb, the jump to the oldest, the steps and play are dim and do
+   nothing, their tooltips saying why on a second line as a dim Reset's
+   does, and a press on the slider does nothing; the first bin or entry
+   kept puts the history at the newest, as turning it on does. Changed:
+   `History::position` is an `Option<u64>`, `None` while off or with
+   nothing to show, and never outside the range kept; `seek`, the steps,
+   `jump_oldest` and `toggle_play` act only with something to show;
+   `History::has_nothing_to_show` says so; `time_text` says what there is
+   to say; `controls::history_blocker` says why a player's button is dim,
+   read by the bar's colours and the key tooltips; `DIM` is the crate's.
+   Tests: headless, by time and by event, a history turned on with nothing
+   kept naming no position, the steps, the jump, play and a seek leaving it
+   so at once and frames later, and the first bin or entry putting it at
+   the newest (`tests/thumbnail.rs`); in the crate, the player by event
+   with no step taken, its line, no thumb, the four buttons dim, each of
+   them, `,`, `.` and a press along the slider leaving it so, and the first
+   entry putting it at the newest with the thumb back and the buttons lit
+   (`legend.rs`); the dim buttons' tooltips in both modes, and none off
+   (`controls.rs`); the caption with no position before the first bin
+   (`history_view.rs`).
+25. **A net keeps its history while the canvas shows another** (§10, "A
+   net keeps its history while the canvas shows another"), on the same
+   libraries. Done 2026-11-23. The fault slice 24 made plain: a trip
+   inside a vehicle and back threw away the record and the log of the net
+   left, since the canvas's model was built afresh for every net it
+   showed. Now the model of a net the canvas leaves is kept, fed while its
+   events still come, and taken up again on the way back, so the history
+   of the net shown again holds what it held with the times it had and
+   goes on from there; a net nothing followed meanwhile shows the time
+   away as a gap and its counts corrected. Changed: `Activities` keeps the
+   nets left (`Activities::kept`), keyed by the run and the net shown, and
+   `feed_kept` feeds those still followed; `NetActivity` stands at a time
+   of its own (`at`), caught up over a time away; `RecordSettings::kept_nets`
+   bounds them, 8 by default; `LocalViews` keeps the net in process's own
+   events of the frame while the canvas is inside (`outer_events`), and
+   finds an open view by its net's id for the thumbnail. Tests: in the
+   crate (`thumbnail.rs`), in process: a trip inside a cabin of a yard and
+   back, the yard stepping while the canvas is inside, the same entries at
+   the same positions with the same times, the step made inside after them
+   with nothing corrected, the history by event turned on after the trip
+   from the same oldest at the newest, a step after the trip adding entries
+   after them, and the history stepped back from the newest across the
+   trip, the fold's counts and the drawing's discs those the log leads to
+   at each entry; the history on as the canvas leaves, nothing to show in
+   the cabin, and at the newest on the way back; the same through a subnet
+   place, the world's own firing while inside taken as it came, and the
+   level, unseen while the world fires on, taken up again with its entries
+   from before and the changes meanwhile as corrections, its counts the
+   level's own; a reset dropping every net kept and starting the recording
+   afresh; the bound, the one left longest ago dropped, a net kept coming
+   back with its record and the gap, one dropped starting afresh, and none
+   kept at a bound of 0. Against `transit` in a process of the Rust runner
+   (`tests/remote_process.rs`, skipping with a message when the runner is
+   not built): a boarding, a trip inside the bus with a second boarding
+   meanwhile, the way back up, the same entries with the same times and the
+   second boarding's after them, the history by event from the same oldest
+   at the newest, a third boarding's entries after them, and the history
+   stepped back across the trip with the fold's counts the log's at each
+   entry.
+26. **The history's entry lights its places** (§10, "The history's entry
+   lights its places"), on the same libraries. Done 2026-11-23. Oleg asked
+   for the history by event to colour the places of the entry shown as a
+   live firing colours them: until now every place took the activity
+   scale from the fold in both modes. By event, the places the entry
+   shown took tokens from take the theme's input colour and the places it
+   put tokens into the output colour, for as long as that entry is shown,
+   and the colours move on with each entry under play; every other place,
+   the mode by time, the thumbnail and the transitions are as they were.
+   Changed: `HistoryFold` carries beside the fold the highlight the entry
+   shown gives each place it touched, made by `entry_highlights` in the
+   live drawing's order; `DrawingSource::highlight` hands it out while the
+   drawing follows the history; `restyle_places` fills such a place with
+   the shared input or output material, and `restyle_ghosts` gives its
+   ghosts the matching ghost material, every frame while the drawing
+   follows the history. Tests: in the crate (`render.rs`), in both themes,
+   a firing's entry with its place taken from in the input colour, its
+   place put into in the output colour and the third from the fold, held
+   while the history stands still, the next entry moving the colours to
+   its places and clearing the last one's, by time every place from the
+   fold, turning the history off giving the live colours back, and the
+   thumbnail's pixels the fold's throughout; a place filled by its token's
+   colour, both taken from and put into by the entry, in the output
+   colour; the test of the colours at the newest entry now has the entry's
+   two places lit; and (`thumbnail.rs`) the highlight of each kind of
+   entry.
+
+27. **The history of every inner net, step 1** (§3.14), on petritype-rs
+   branch `inner-histories`, whose activity crate gains the tokens as they
+   were (`Look`, `Roster`, `Logged::looks`, `EventLog::push_with`,
+   `EventLog::with_tokens`, `EventPlayer::tokens_at`), one moment across
+   logs (`EventLog::index_at`, `EventPlayer::index_at`,
+   `EventPlayer::before_first`) and a log's start worked back
+   (`Standing::worked_back`, `Roster::worked_back`), and counts a log's
+   bytes. Done 2026-11-23. Every inner net is recorded from its first
+   event, shown or not, keyed by its id, on one sequence with the outer
+   net's; a disc of the history stands for its token as it was, label,
+   colour and ring, and opens its net at the moment shown, across a drain
+   and refill; Up comes back at that moment; one budget bounds every
+   history; by time a net with no bins then is shown by its log. Changed:
+   the event logs leave `NetActivity` for `Histories` (`histories.rs`),
+   whose recorder reads the frame's tape of the source
+   (`LocalViews::tape`; `RemoteNet::tape`, kept by `remote/record.rs`)
+   and corrects each log to the views of its net; `NetActivity`'s recorder
+   marks the session's positions; the `History` holds a moment, lands at
+   it when the canvas changes net, and stands at a log's base
+   (`at_base`), and by time shows a net by its log (`by_log`);
+   `HistoryToken` on a disc, coloured, ringed (`ring_history_discs`),
+   picked, and described in the tooltip (`history_token_tip`) and the
+   inspector (`history_rows`); `opening` and `live_holder` for a
+   double-click, Descend and `Enter`; `RecordSettings::label_cap` and
+   `budget`, in the settings window with a line of use. Replaced tests: the
+   history on as the canvas leaves a net now stands at the same moment
+   when it comes back, not the newest; a level unseen while its world fires
+   on is now recorded as it fires, its entries as they came and no
+   correction; a disc that names a token is picked as that token. Tests:
+   in the crate (`histories/tests.rs`), in process: a net never shown has
+   a history from its first event, worked back to the state before it, with
+   its tokens named and labelled, and an idle one none; every entry on one
+   sequence, an inner one at its wrapper's position; a subnet never shown
+   takes a port arrival its world told; a drain and refill keeps the net's
+   history and the tokens' link to it; a reset drops every history; going
+   in and out keeps the moment, a step inside moves it, the base before an
+   inner net's first event; a disc with the label and the colour its token
+   had; a label past the cap cut, and a mutation storing the new label
+   once; a double-click on a disc opening its net at the moment across a
+   drain and refill, and Up at the moment; a disc whose net is gone saying
+   so and not opening; a disc's tooltip with its net's count at the moment;
+   a subnet's box opening at the moment; two levels deep, a subnet inside a
+   subnet; the budget taking the oldest first and never the canvas's net,
+   a net taken beginning afresh, and the settings window's line; by time a
+   net never shown shown by its log at the moment; (`inspector.rs`) the
+   inspector's rows of the history while it is on and the live net's when
+   it is off. Against real runners (`tests/remote_process.rs`, each
+   skipping with a message when its runner is not there): under the Rust
+   runner over `transit`, every cabin recorded unseen from its first
+   boarding, read once, begun on the open door alone, each boarding at a
+   position of its own, an idle ferry with none, the bus's token linked to
+   its cabin; and the bus's disc rewound between two boardings, named and
+   ringed, opening the cabin by a double-click at the same moment with the
+   counts it had then, a step back inside moving the moment, and Up
+   landing on the city there; under both runners over `levels`, the level
+   recorded unseen from its world's port arrival and opened by its box at
+   a moment of the history, the hero in its lobby then.
+
+28. **The history turns on by event** (§10, "The history turns on by
+   event"), on the same libraries. Done 2026-11-23. `HistoryMode`'s
+   default is `Events`; the docs, the key sheet's words for `E` and the
+   tests that assumed by time follow. Tests: the history turns on by event
+   from `H`, the `History` button, play, the steps and the jumps, and `E`
+   and the mode button flip it to by time and back, on and off
+   (`controls.rs`, `legend.rs`, `tests/thumbnail.rs`); the tests of the
+   mode by time flip to it first.
+
+29. **The history of every inner net, step 2: a net opened from the
+   history whatever has become of it** (§3.14, "Going inside, from what
+   the history kept"), on the same libraries, petritype-rs unchanged.
+   Done 2026-11-23. Each inner net's shape is kept from its first event
+   (`Shape`, `Mirror::kept_shape`, `Taped::Read`'s shape), counted in the
+   budget; a descent made while the history is on and the drawing follows
+   it opens a kept view (`opening`, `descend_from_history`,
+   `descend_kept` in `inner_nets.rs`, `local_views.rs`, `remote/inner.rs`)
+   that nothing live reaches, for a net that lives where it was, one that
+   lives elsewhere and one that is gone alike; the histories never
+   correct a log to a kept view, its model is never recorded or kept
+   (`NetKey::from_history`), and by time it is shown by its log, stepped
+   along it (`History::step_log`); the frame and the caption show for it
+   whatever the drawing setting, the caption saying when it stands before
+   its first event or at its last (`kept_edge`); the inspector shows its
+   net, transitions and groups under `history` (`kept_rows`); what needs
+   the live net says why (`FROM_HISTORY`); the history off leaves every
+   kept level (`leave_kept_views`, `InnersMut::leave_kept`), showing the
+   deepest net that lives live where it is (`path_to`,
+   `RemoteNet::descend_by_id`) or going up to the nearest that does
+   (`UP_TO_LIVE`); a disc's tooltip says where its net is now
+   (`where_line`, `whereabouts`). Also: a step on at a log's newest entry
+   holds the moment, which may stand past it; in process the first
+   frame's entries of a new history keep their tokens' looks; the
+   session's positions start at 1. Replaced test: a gone net that did
+   something now opens from the history; the step 1 test of a gone net
+   now covers one the history kept nothing of, which still does not open
+   and says why. Tests (`histories/tests.rs`, in process): a consumed
+   net-carrying token's net opens at the moment, its counts, labels and
+   the entry's colours as they were, stepped to its base and past its end
+   with the caption's lines, refusing a window inside with the history's
+   words, drawn from the history with the drawing set live, nothing
+   written to the net in process, and Up at the moment; a net moved into
+   another net's place opens the same, says it lives elsewhere, and the
+   history off shows it live in that net, down its path; a gone ship's
+   hold two levels down opens at the moment, Up twice at it, and the
+   history off goes up to the harbour saying so; by time a kept net is
+   shown by its log, stepped along it, and `E` keeps its moment; a step of
+   the city while a cabin is shown from the history fires as ever, the
+   canvas staying on the cabin at its moment. In
+   `remote/inner.rs`: a kept view on a scripted connection asks nothing of
+   the process however it is read, and its blockers say why. In
+   `inspector.rs`: a kept net's rows. Against both runners
+   (`tests/remote_process.rs`), on the conformance net `harbour`: the
+   scrapped ship and its hold opened from the history at the moment,
+   nothing asked of the runner, Up twice at the moment, and the history off
+   taking the canvas up to the harbour.
+
+30. **The history of every inner net, step 3: the panes and the inner
+   windows at the moment** (§3.14, "The panes at the moment"), on the same
+   libraries, petritype-rs unchanged. Done 2026-11-23. One fold per net
+   beside the canvas (`PaneFolds`, `fold_panes`), discs in panes
+   (`follow_pane_tokens`), pane counts, place fills and transition colours
+   from the fold (`update_pane_counts`, `restyle_pane_places`,
+   `restyle_transitions`), pane status lines (`inner_status_line`), the
+   inspector's side panel rows, the thumbnail row's pane pictures
+   (`painted`), the veil removed; the side panel and windows opened from the
+   history (`open_from_history`, `open_kept`, `show_opened`), and on the
+   history off made live again or said gone (`relive`, `open_live`,
+   `open_by_id`); the side panel picks a pane's discs. Replaced test: the
+   pane's veil at half opacity, now no veil at all, the panes following.
+   Tests (`histories/tests.rs`, in process): a live side panel on a cabin
+   boarded through a mutating edge shows it at each of the city's entries
+   from its own log, discs for its tokens with their labels then, its live
+   tokens hidden, the line on the history, and the live pane again with
+   the history off; with the drawing set live a side panel and a window on
+   one net stay live, and following again they fold that net once per
+   move; a side panel and a window opened on a gone ship's hold from the
+   ship shown from the history show it at the moment, the panel's line
+   saying it ended, a step moving both, and the history off leaving the
+   panel saying `inner net gone` and closing the window. Against the
+   runners (`tests/remote_process.rs`): a live side panel on `transit`'s
+   cabin at the moment and through a step (Rust), and a side panel opened
+   from the history on `levels`' level and on `harbour`'s scrapped hold
+   (both runners).
+
+31. **The history says "net event"** (2026-11-23, asked for while testing
+   slice 30). Done 2026-11-23. A step by event moves one entry of the log
+   of the net on the canvas, and what its inner nets do falls between
+   those entries; stepping is unchanged, and the words say so: the time
+   text (the caption and the player's line) reads `net event 7` and `before
+   net event 7`, by its log `by its log, net event 7`, a pane's line
+   `history: net event 7`; by time is unchanged. The player's line is a
+   control with no action (`ControlButton::HistoryLine`) whose tooltip, and
+   the steps' by event, say in three lines what a step moves through,
+   naming the net on the canvas (`net_event_tip`, `canvas_net_name`); a dim
+   step keeps to why it is dim. The key sheet's words for `,` and `.`:
+   `back one net event, or bin`. Tests: the tooltips' words and the line's
+   (`controls.rs`), and the new words in every place that names the
+   position (`histories/tests.rs`, `history_view.rs`, `legend.rs`,
+   `tests/thumbnail.rs`).
+
+32. **The inspector says where a token is when it is in flight**
+   (2026-11-23). Done 2026-11-23. A token selected that the history does
+   not name in its place at the moment said `The history does not name
+   this token at this moment.`, whatever the reason; it said so of a token
+   a launch had taken. The inspector now reads the net's log up to the
+   moment (`token_fate`): in flight with the transition whose launch took
+   it, until that transition lands or fails; taken by a firing, or removed,
+   before then; put there only later; and the old words only for a token
+   the log does not name, past a place's first page or after a correction
+   (`fate_text`). Tests (`histories/tests.rs`): at a launch the token is in
+   flight with its transition, with those words; after the landing it was
+   taken; its landed token is not there yet before; one the log never names
+   keeps the old words.
+
+33. **The lines between the canvas, the side panel and the inspector can be
+   dragged** (2026-11-23). Done 2026-11-23. The side panel's and the
+   inspector's widths were constants; a line at each panel's left edge
+   now sets them (§3.5, "The widths of the side panel and the
+   inspector"). `PanelWidths`, the least widths, the lines and their drag
+   are in `dividers.rs` (`DividerPlugin`, added by `RenderPlugin`); `Edges`
+   and `CanvasEdges` in `camera.rs` take the place of
+   `canvas_right_inset`, and `canvas_room`, `panel_viewport`, the side
+   panel's frame, the inspector's, `place_player`, `place_stack`,
+   `click_thumbnail`, `sheet_right` and `show_frame` read them; `fit_room`
+   keeps the inspector's default width. The key sheet's pointer rows add
+   `Panel's edge`, `drag to resize; double-click resets`. Changed test: the
+   player cut at the edge of an 80 px canvas on an 800 by 600 window with
+   both panels open is now cut at the edge of a 120 px one, the side panel
+   drawn narrower so that the canvas keeps its least width. Tests
+   (`dividers.rs`): the widths drawn in a window, the side panel giving way
+   first; a line moved, the view beside it taking up the difference, and
+   stopped at the least widths, beside the filter bar too; a line held
+   still leaving a squeezed width as set; the double-click's widths, and a
+   width set back coming whole with the room. In `key_sheet.rs` and
+   `history_view.rs`, the key sheet and the history's frame at dragged
+   widths. In `legend.rs`, with Bevy UI's layout: each line dragged, the
+   views on both sides, the player and the thumbnail stack following in
+   every frame of the drag, and the widths through a fold and an unfold;
+   the least widths, the closed player whole on the narrowest canvas, and
+   a window resized narrower and wider; the double-click on each line, and
+   a slow second click or a drag followed by a click that is not one; the
+   line stopping Bevy UI's focus above the panels, its lit part letting it
+   through; a click and a drag on a line selecting and panning nothing on
+   the canvas, the line lit and the pointer's shape set while it has the
+   pointer, and the canvas clicked and panned as ever after; a press on
+   the side panel's line over its drawing neither panning nor clicking in
+   the pane, where a click and a drag still do.
+
+34. **The side panel goes down and comes back up** (§3.5, "The side panel
+   goes down and comes back up", 2026-11-23). Done 2026-11-23. `Drill`, a
+   root and the levels below it, in `SidePanel` in place of its one view;
+   `request_down`, `request_up`, `root`, `at_root` and `drill_panel`;
+   `open_within`, `opening_in`, `held_net_in`, `live_holder_in` and
+   `open_from_history` and `open_kept` taking the view to open within;
+   `ControlButton::PanelUp` in the panel's status line; `Enter` and
+   `Backspace` for the panel when the keys are for it; the thumbnail row
+   leaves out the levels the panel went down from. Tests
+   (`histories/tests.rs`, in process): a double-click on a subnet's box in
+   the panel goes down, its line naming the path, Up comes back and stays
+   at the root saying why, a place with no subnet and a token with no nets
+   say so, and a new selection resets the root, the canvas unmoved; with
+   the history on, the panel on a gone ship's disc goes down into its hold
+   from the history at the moment and back, the canvas and the moment
+   unmoved. Against both runners (`tests/remote_process.rs`): on `harbour`
+   live, down into the ship's hold and back, never above the ship, and a
+   new selection resetting it; on `harbour` with the history, the panel on
+   the scrapped ship goes down into its hold at the moment and back; on
+   `levels`, Up at the root stays and says why, and the other level's
+   selection takes the panel to a new root.
 
 ## 10. Decisions of this pass
+
+- **The history turns on by event** (2026-11-23, slice 28). Oleg found the
+  mode by time confusing as the first thing a user meets: the picture
+  moves and it is not clear what the controls do. `HistoryMode::Events` is
+  the default, so `H`, the `History` button and every other way of turning
+  the history on start by event; `E` and the mode button flip to by time
+  and back, as before, on or off.
+
+- **The panes follow the moment, one fold per net** (2026-11-23, §3.14,
+  slice 30). The brief asked for one fold per net on screen, never one per
+  pane: `PaneFolds` keys a player and its fold by the net's key in the
+  histories and makes the fold again only when the moment, the mode or the
+  log moves, so that a paused history costs a lookup per pane and frame,
+  and moving it one fold per net shown, each as cheap as the canvas's (a
+  player resumes from its checkpoints). Choices the brief left: by time a
+  pane is shown by its log, as the canvas shows a net with no bins then;
+  by event a pane lights its net's entry at or before the moment, as the
+  canvas lights the entry it lands on; a pane's discs move at once, the
+  canvas's being the ones that travel; a net with no history is drawn live
+  and says so, there being nothing earlier to show of it; the veil is
+  removed rather than kept for any case, since every pane now shows the
+  moment or is unchanged since it; the side panel and a window open from
+  the history whenever a descent would, so that the panes and the canvas
+  never disagree about which net a disc stands for; when the history goes
+  off and the canvas leaves a net shown from it, the selection, which
+  named a part of that net, is cleared. Superseded: the panes staying live
+  under a veil while the drawing follows the history, from "The drawing
+  follows the history" (2026-10-21).
+
+- **A net opened from the history is a kept view, one path for every
+  descent** (2026-11-23, §3.14, slice 29). The brief preferred one path for
+  every descent made while the history is on over a live path for a net
+  that lives and another for one that does not. The canvas already draws
+  a view from a mirror, so a view built from the kept shape and never
+  followed was the smaller change, and it is the same for a net alive
+  where it was, alive elsewhere or gone. Choices the brief left: a net
+  the history kept nothing of (it never did anything) opens live where
+  the canvas's net holds it, since it stands as it did; a moment before a
+  net existed shows its first state, there being nothing earlier; a step
+  on at a log's newest entry now holds the moment rather than pulling it
+  back to that entry, so that coming out never jumps back in time; by time
+  a kept view has no bins and is shown by its log, a step moving it an
+  entry, and play waits for by event; with the history off, a net that
+  lives is shown live where it is now, remotely read by its nested id
+  from the loaded net (Up then goes to the loaded net), and the status
+  line speaks only when the canvas had to go up past nets that are gone;
+  the caption says a net ended after its last event only when the viewer
+  sees it is gone now, the moment its token was consumed being something
+  no log records.
+
+- **The history of every inner net** (2026-11-23, §3.14, slice 27). Oleg
+  agreed the spec the same day: every inner net recorded from its first
+  event, one sequence across nets, labels and colours as they were capped
+  at 200 characters a token, one budget of 100 MB, and going inside at the
+  moment shown, in three steps with his test after each. Choices made in
+  step 1: the history's position stays an entry's or a bin's index, beside
+  which it holds the moment; a step back from a log's oldest entry goes to
+  its base, the moment just before that entry; `RecordSettings::events`
+  and `kept_nets` both stay, the first bounding each log, the canvas's
+  among them, the second the activity models and records kept, which are
+  not logs; a disc of the history is picked as its token; a net whose
+  token went from the canvas's net, or that lives elsewhere, does not open,
+  and says so.
 
 - **The bar's text is 13 px and never wraps** (2026-10-13). On a laptop
   window at 15 px `Repeat Step` broke into two lines and bulged out of the
@@ -2735,7 +3608,10 @@ Slices, each with tests, each approved before it starts:
   dropped down. Found 2026-10-16 (slice 14); the panel now ignores the
   clip it inherits (`OverrideClip`), and a test lays the bar out with
   Bevy UI's own layout and clipping, headless, and checks the panel is
-  shown whole under the button, not clipped and not covered.
+  shown whole under the button, not clipped and not covered. The `?` at
+  the bar's right end (slice 23, §3.9) is out of the row, the bar's last
+  child at its right end over what runs under it, so that the clip cuts
+  the status line and the buttons before it and never `?`.
 
 - **Own wire types, not `petritype_runner::protocol`.** The runner's types
   are the server's and strict where a client must be lenient: they would
@@ -3173,7 +4049,10 @@ Slices, each with tests, each approved before it starts:
   net's `Epoch` moves (a rebuild for another net, a descend or ascend, a
   reload, a resync, a reset) and when the layout's direction or ghosting
   changes, and the frame's events are dropped then, since they
-  may be the old net's. A change of the view filter alone keeps it: the
+  may be the old net's. (Since slice 25, a descend or an ascend keeps the
+  model of the net the canvas leaves and takes up the one kept of the net
+  it shows: "A net keeps its history while the canvas shows another",
+  below.) A change of the view filter alone keeps it: the
   thumbnail is of the whole net, from a whole-net layout each model keeps
   beside it, computed with `LayoutRes`'s configuration but never read
   from `LayoutRes`. A remote net has no core `Topology`, so the models and
@@ -3209,7 +4088,9 @@ Slices, each with tests, each approved before it starts:
   eight teeth round a hole in the theme's button text colour, painted
   again when the theme changes. The word `settings` stays beside it: a cog
   alone would leave its name to the tooltip, which opens right of the
-  pointer and at that corner would run off the window.
+  pointer and at that corner would run off the window. (The button moved
+  into the controls on 2026-10-21, below, and the cog is in the history
+  player at the bottom-left corner since 2026-11-23, slice 22.)
 - **The thumbnail's controls in one panel** (2026-10-21, after the record
   and the event log). The settings button, the history's bar and its play
   button were three things in three places; Oleg asked for one control
@@ -3229,7 +4110,10 @@ Slices, each with tests, each approved before it starts:
   to the room between the bar and the controls, scrolling with the wheel
   as the inspector does. The cog stands alone now, so the tooltip opens
   left of the pointer when there is no room to its right, and above it
-  when there is none below.
+  when there is none below. Since 2026-11-23 (slice 22, "The history
+  player at the bottom left" below) these controls are the history player
+  at the canvas's bottom-left corner, shown without hovering, and nothing
+  shows above the thumbnail.
 - **The drawing follows the history** (2026-10-21, after the controls).
   The thumbnail could show a past bin or entry while the canvas stayed
   live; Oleg wanted the review on the drawing itself, with its names and
@@ -3242,7 +4126,10 @@ Slices, each with tests, each approved before it starts:
   draws fireable, which the fold does not know; the live place highlights
   (and the ghosts' copies of them), the step's chosen transition, the
   failure flashes and the outer flashes do not draw, and a place filled by
-  its token takes its glow, the token being live. Tokens: the live tokens
+  its token takes its glow, the token being live. (Since slice 26, by
+  event, the places the entry shown took from and put into take the input
+  and the output colour, as a live firing gives them: "The history's entry
+  lights its places", below.) Tokens: the live tokens
   hide with their entities, tweens and `Departing` state kept, so the step
   machine, which waits on tweens, is not held up; each place shown holds a
   `HistoryDisc` per token the fold counts, at the slots the live tokens take
@@ -3313,13 +4200,14 @@ Slices, each with tests, each approved before it starts:
   9 px label in the bar's text gives the net's name (the loaded net's, an
   inner net's within its token, `net` for one with none), cut as a tooltip
   is, its width its characters at the bundled monospace font's advance so
-  that the panel's size, which places the controls and caps the settings
-  window, is known before the text is measured; a label wider than its
+  that the panel's size, which placed the controls then and caps the
+  settings window, is known before the text is measured; a label wider than its
   picture widens its column. The history is the canvas's, so the outline
   moves from the panel to the canvas's picture and the panes' pictures stay
-  live. Hovering a picture shows the controls, as the panel does, and a
-  tooltip at once with the net's name and, for a pane, `pane 1` by its
-  place; a click on a pane's picture does nothing until a later round says
+  live. Hovering a picture showed the controls, as the panel did (until
+  slice 22 moved them to the history player at the bottom left), and
+  shows a tooltip at once with the net's name and, for a pane, `pane 1` by
+  its place; a click on a pane's picture does nothing until a later round says
   what it should. `ThumbnailPanel::thumbnails_for_panes`, a viewer setting
   and none of the activity crate's, is on by default and flips in the
   settings window under *Decay in the drawing*; off, the panel is the
@@ -3327,7 +4215,8 @@ Slices, each with tests, each approved before it starts:
   the panel's other layout tests, which need the bar and the UI layout:
   the canvas and two panes laid out in order at one cell size, a gap apart,
   aligned at the top and labelled, the panel the row and its padding and
-  the controls centred on it; a pane closing and opening changing the row
+  the controls centred on it (since slice 22, the pointer over a pane's
+  picture showing its tooltip alone); a pane closing and opening changing the row
   in that frame; the outline round the canvas's picture alone with the
   history on, the canvas's texture the fold's and the panes' their live
   models'; the setting off; the tooltips. The earlier layout test runs with
@@ -3422,6 +4311,133 @@ Slices, each with tests, each approved before it starts:
   window on one net both panned by their shared picture; a press on an
   empty cell moving no camera; a Fit after the press framing the net
   again; and the centring maths on its own.
+- **The history player at the bottom left** (Oleg, 2026-11-23, slice 22).
+  The controls above the thumbnail, shown only while the pointer was over
+  the panel, were taken for missing. One player now stands at the canvas's
+  bottom-left corner, `MARGIN` (8 px) in from its left and bottom edges as
+  the thumbnail stack is from the right and bottom ones, and is shown
+  whatever the pointer does. Open while the history is on, 176 by 63 px,
+  it is the old controls whole: the slider, the jumps to the oldest and
+  the newest, the two steps, play and pause, the mode, the cog and the
+  line, each behaving as before; the jump to the newest still turns the
+  history off, which closes the player. Closed while the history is off,
+  104 by 30 px, it is a `History` button, 68 px wide with its word at the
+  bar's 13 px, which goes through the same press as `H`, the history on at
+  the newest, and the cog; nothing else of the player shows. Play runs
+  forward only; the steps go both ways. One box holds both forms, so that
+  the cog is one entity: each part is marked with the forms it shows in
+  (`ShownIn`) and the box takes the form's width. Where it stands: right
+  of the filter bar while that is open, as the legend is; and the margin
+  right of the legend when the legend, as laid out the frame before,
+  reaches down to the margin above the player's top, which takes a short
+  window or a net with many controls. It is never wider than the canvas
+  less a margin each side and is cut there, its overflow clipped: the side
+  panel's drawing is rendered by a camera of its own after the UI, so a
+  node under it would be painted over, and the inspector is UI that the
+  player would cover. The box carries `Interaction` and blocks the
+  pointer, so no click falls through it. The settings window stays above
+  the thumbnail panel, the activity's own corner, a margin over it; the
+  panel keeps its floor of 40 by 40 px to point at. Left as it was: on a
+  canvas narrower than the player and the thumbnail panel side by side,
+  some 370 px, the two meet; `M` hides the panel.
+- **The history with nothing to show** (Oleg, 2026-11-23, slice 24). The
+  history's position is a bin's or an entry's absolute index, and there is
+  none to stand at until the recorder has closed a bin or the log has
+  taken an entry: a log started afresh, a record of long bins, a net that
+  has not fired. The history then names no position, rather than the last
+  one it stood at: `History::position` is `None`, and every reader shows
+  that plainly, the line and the caption in words that name the mode by
+  its unit (`no bin recorded yet`, `no event recorded yet`), the slider
+  with no thumb, since a thumb drawn dim would still point at a place on a
+  track that spans nothing. The buttons that move the position are dim,
+  the way the bar dims a button that would do nothing, and their tooltips
+  give the same words as the reason, so the cue is in one vocabulary; the
+  jump to the newest, the mode and the cog act as ever. When the first bin
+  or entry comes, the history stands at the newest, as turning it on puts
+  it, and then holds still as the recording grows, as it always does.
+- **A net keeps its history while the canvas shows another** (Oleg,
+  2026-11-23, slice 25). Until now the canvas's model was built afresh
+  whenever the epoch moved, and a descend or an ascend moves it, so a trip
+  inside a vehicle threw away the record and the log of the net left.
+  `Activities` now keeps the model of a net the canvas leaves, its record,
+  its log and its clocks, keyed by the net: the run it belongs to (the net
+  in process by its id, or the loaded net by its generation, which is 0
+  before a connection's first state), and within it the outer net or an
+  inner net by the id that stays with it while its token moves (its nested
+  id, or for a net in process its own net id). They are kept for as long
+  as the run holds: a reset, a reload and a new connection move it, and
+  drop them, as they start the canvas's afresh; turning the recording off
+  drops them too. Coming back, the kept model is taken up if it still fits
+  the net: the same net in process at the same topology, or the same
+  remote generation whatever the canvas's count of whole states read,
+  which a descend or an ascend moves with nothing read again; and the same
+  layout direction and ghosting. Otherwise one is built afresh, as before.
+  Whether a net's events reach the viewer while the canvas is elsewhere:
+  over a connection, in another process, over HTTP or attached alike, the
+  loaded net's mirror stays live while the canvas is inside (§3.5) and its
+  events stand for the frame they were applied in, so the kept model of
+  the loaded net takes them each frame and misses nothing; in process the
+  canvas's drain handed on the inner net's events alone and dropped the
+  net in process's own, so `LocalViews` now keeps those for the frame
+  while the canvas is inside, and the kept model takes them. An inner net
+  the canvas left is followed only while a pane holds its view, and its
+  kept model then takes the view's events as the pane's model does; once
+  nothing follows it, nothing comes, and its model waits. Taken up again,
+  a model that waited decays over the time away, its recorder takes that
+  time at once as empty bins, a gap before the frame, and its counts and
+  in-flight state are set from the view, each change a correction in the
+  log at the time of the return, as the log takes the counts a resync
+  gives: the entries from before stay, the gap shows, and the counts are
+  right. In the frame the canvas changes net its events are dropped as
+  before, the model taken up or built reading the state as it stands; an
+  event of the net left in that frame, which a double-click's descend
+  drains before the switch, reaches its kept model as a correction the
+  next frame, its version having moved. At most
+  `RecordSettings::kept_nets` are kept, 8 by default, the one left longest
+  ago dropped first, the bound applied every frame so that lowering it
+  drops at once, and 0 keeps none. Each is bounded as a net shown is, by
+  the record's length and the log's count of events, so the default keeps
+  at most some 120 MB of logs at the default count, and far less for nets
+  that fire less; eight covers a net and a few of its vehicles, a level or
+  two down, which is what a trip inside visits. The history turned on
+  after the trip is at the newest, as ever. On when the canvas leaves a
+  net, it follows the net shown, and on the way back it stands at the
+  newest of the net shown again: its players follow the canvas's recorder
+  and log, and those it comes back to are followed afresh, as a net shown
+  for the first time is, which puts it at the newest, where the live net
+  stands. Keeping a position per net would bring the history back to a
+  moment chosen before the trip, with no sign of why it stands there, and
+  the newest is one step from wherever the user wants to go. A pane's
+  thumbnail is as before: its model is built when its view opens and
+  dropped when it closes. The settings are as before: a new bin, length
+  or count of events starts every recording afresh, a kept one's when it
+  is next fed or taken up.
+- **The history's entry lights its places** (Oleg, 2026-11-23, slice 26).
+  By event the history shows one entry at a time, so it can light the
+  places that entry touched as the live drawing lights the places of the
+  event it applies: the places the entry took tokens from in the theme's
+  input colour (`place_input`) and the places it put tokens into in the
+  output colour (`place_output`). The live rule decides every case: the
+  live drawing lights the places an event took from and then the places it
+  put into, so a place both taken from and put into is in the output
+  colour; a `Launched` entry lights the places it took from and a
+  `Distributed` entry those it put into, a `Fired` entry both; a failure,
+  an `Added`, a `Removed` and a `Mutated` light nothing, as their events do
+  not, nor does a correction, which has no event. Live, a firing's
+  highlight wins over a place's token fill, so in the history a place
+  filled by its token takes the entry's colour too. Live, a place hidden in
+  a closed group's box has no entity to light and the box takes no
+  highlight; so too here, and the box keeps the colour the history gives
+  the transitions it hides. A port's circle lights as a place does; a
+  closed subnet place's box itself is touched by no entry of its net and
+  keeps the history's colour, and what happened inside the subnet is not
+  in the net's log, which keeps the net's own events, so its ports light
+  only for the net's own firings. A ghost takes its place's highlight, as
+  live it mirrors it. The colours hold for as long as the entry is shown,
+  with no fade, since the entry is the moment shown and not an event that
+  just happened; under play they move on with each entry. By time a bin
+  covers many firings, so the places keep the activity scale, and the
+  thumbnail and the transitions are unchanged in both modes.
 - **Not in these slices:** enable and disable from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
   richer local token view (`local()` is where it would go); the

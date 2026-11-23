@@ -13,10 +13,11 @@
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module after
 //! `--module` swapped for `tests.protocol_nets.slow_body`. One runs only
 //! under the Rust runner, on the conformance net `transit` its example
-//! binary carries: a bus's badge, and descending into its cabin and back;
+//! binary carries: a bus's count, and descending into its cabin and back;
 //! four more there: a descent by double-click, the side panel showing the
 //! cabin while the city steps, a peek into the bus, and a window on the
-//! ferry while the canvas shows the bus.
+//! ferry while the canvas shows the bus; and one more, the city's history
+//! kept through a trip inside the bus and going on from there.
 //! Another runs only under the Rust runner too, on `wildlife`: the token
 //! filter's `Mammal` tab, and a migration while it stands; a second one
 //! projects the connection through that tab, through the same migration;
@@ -57,6 +58,12 @@
 //! runners, steps the letter into the box and seals it there: `Packing`'s
 //! box flashes for the firing inside the box it hides, and with every group
 //! open the box's own outline flashes instead.
+//! One more runs under both runners on the conformance net `harbour`
+//! (protocol §11, §12.7), whose ship is scrapped: the ship and its hold
+//! opened from the history after both are gone, and the history turned off
+//! inside them taking the canvas up to the harbour. Under the Python runner
+//! its command line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
+//! `tests.protocol_nets.harbour`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -67,11 +74,14 @@ use std::time::Instant;
 use common::*;
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
 use petritype::style::PlaceStyle;
+use petritype_activity::{Entry, Logged, Standing};
 use petritype_bevy::{
-    CanvasClick, ChildTransport, ClosedGroups, FilteredOut, GroupFlash, GroupView, GroupsAtStart,
-    HiddenTokens, InnerStatus, InnerViewId, InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents,
-    OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer, PressStatus, ResetNet, RunMode,
-    SidePanel, StepPhase, Stepper, SubnetFlash, ToBevy, TokenFilter,
+    Activities, CanvasClick, ChildTransport, ClosedGroups, FilteredOut, GroupFlash, GroupView,
+    GroupsAtStart, HiddenTokens, Histories, History, HistoryDisc, HistoryMode, HistoryToken,
+    InPane, InnerStatus, InnerViewId, InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents,
+    OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer, PressStatus, RecordSettings,
+    ResetNet, RunMode, SidePanel, StepPhase, Stepper, SubnetFlash, ThumbnailPlugin, ToBevy,
+    TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -94,6 +104,8 @@ const TRAFFIC_LIGHT_MODULE: &str = "tests.protocol_nets.traffic_light";
 const LEVELS_MODULE: &str = "tests.protocol_nets.levels";
 /// The Python module carrying the conformance net `groups` alone.
 const GROUPS_MODULE: &str = "tests.protocol_nets.groups";
+/// The Python module carrying the conformance net `harbour` alone.
+const HARBOUR_MODULE: &str = "tests.protocol_nets.harbour";
 
 /// The Rust runner's example nets, the conformance net `groups` among them,
 /// included by path to build the net in process and lay it out, as the
@@ -299,9 +311,39 @@ fn rust_descends_a_second_level_where_a_cabin_holds_a_net() {
     );
 }
 
+/// Rust only, on `transit`: the city's history kept through a trip into
+/// the bus's cabin and back, and going on from there (DESIGN §10, "A net
+/// keeps its history while the canvas shows another").
+#[test]
+fn rust_keeps_the_citys_history_through_a_trip_inside_the_bus() {
+    run(
+        rust_runner(),
+        "keeps_the_citys_history_through_a_trip_inside_the_bus",
+        keeps_the_citys_history_through_a_trip_inside_the_bus,
+    );
+}
+
 /// On `shop`, which the Rust runner's example binary carries since slice
 /// 22, reduced to the survey since the split: a survey read over the wire,
 /// and transcript 07's script driven through it.
+#[test]
+fn rust_records_every_inner_net_unseen() {
+    run(
+        rust_runner(),
+        "records_every_inner_net_unseen",
+        records_every_inner_net_unseen,
+    );
+}
+
+#[test]
+fn rust_opens_the_buses_cabin_from_the_history_at_its_moment() {
+    run(
+        rust_runner(),
+        "opens_the_buses_cabin_from_the_history_at_its_moment",
+        opens_the_buses_cabin_from_the_history_at_its_moment,
+    );
+}
+
 #[test]
 fn rust_surveys_the_shop() {
     run(rust_runner(), "surveys_the_shop", surveys_the_shop);
@@ -378,6 +420,71 @@ fn python_climbs_the_levels() {
         python_runner_for(LEVELS_MODULE),
         "climbs_the_levels",
         climbs_the_levels,
+    );
+}
+
+/// On `levels` with the thumbnail's histories: the level recorded unseen
+/// from the port arrival its world told, and opened by its box at a moment
+/// of the history.
+#[test]
+fn rust_opens_a_level_from_the_history_at_its_moment() {
+    run(
+        rust_runner(),
+        "opens_a_level_from_the_history_at_its_moment",
+        opens_a_level_from_the_history_at_its_moment,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.levels`.
+#[test]
+fn python_opens_a_level_from_the_history_at_its_moment() {
+    run(
+        python_runner_for(LEVELS_MODULE),
+        "opens_a_level_from_the_history_at_its_moment",
+        opens_a_level_from_the_history_at_its_moment,
+    );
+}
+
+/// On `harbour` with the thumbnail's histories (protocol §11): a ship that
+/// stows its crate in its hold, sails and is scrapped, opened from the
+/// history with its hold after it is gone (DESIGN §3.14).
+#[test]
+fn rust_opens_a_scrapped_ship_and_its_hold_from_the_history() {
+    run(
+        rust_runner(),
+        "opens_a_scrapped_ship_and_its_hold_from_the_history",
+        opens_a_scrapped_ship_and_its_hold_from_the_history,
+    );
+}
+
+/// On `harbour`, live (DESIGN §3.5): the side panel on the ship goes down
+/// into its hold and back up, never above the ship, the canvas unmoved.
+#[test]
+fn rust_the_side_panel_goes_down_into_the_ships_hold_and_back() {
+    run(
+        rust_runner(),
+        "the_side_panel_goes_down_into_the_ships_hold_and_back",
+        the_side_panel_goes_down_into_the_ships_hold_and_back,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.harbour`.
+#[test]
+fn python_the_side_panel_goes_down_into_the_ships_hold_and_back() {
+    run(
+        python_runner_for(HARBOUR_MODULE),
+        "the_side_panel_goes_down_into_the_ships_hold_and_back",
+        the_side_panel_goes_down_into_the_ships_hold_and_back,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.harbour`.
+#[test]
+fn python_opens_a_scrapped_ship_and_its_hold_from_the_history() {
+    run(
+        python_runner_for(HARBOUR_MODULE),
+        "opens_a_scrapped_ship_and_its_hold_from_the_history",
+        opens_a_scrapped_ship_and_its_hold_from_the_history,
     );
 }
 
@@ -750,7 +857,8 @@ fn listed(app: &mut App, place: PlaceId) -> Vec<TokenId> {
         .expect("the reader runs")
 }
 
-/// What a token's badge counts, as the reader answers it.
+/// How many tokens a token's nets hold, which its badge shows while it is
+/// hovered or selected, as the reader answers it.
 fn inner_count(app: &mut App, place: PlaceId, token: TokenId) -> Option<usize> {
     app.world_mut()
         .run_system_once(move |net: NetReader| net.view().inner_count(place, token))
@@ -800,11 +908,11 @@ fn hold_the_city(app: &mut App) {
 }
 
 /// Transcript 05's opening over `transit`, then the viewer's part: the
-/// city held, three boardings counted on the bus's badge (over the cabin's
+/// city held, three boardings counted on the bus's count (over the cabin's
 /// one open door, `Front`, which every cabin holds as built), a descent
 /// into its cabin by the nested id the mirror holds, a step that fires
 /// `Sit` inside (a token from `Door` to `Seats`), the way back up, and one
-/// more step inside that leaves the badge at four.
+/// more step inside that leaves the count at four.
 fn descends_into_a_cabin_and_back(runner: &Runner) {
     let mut app = spawn_net(runner, "transit", json!({}));
     wait_live(&mut app);
@@ -825,7 +933,7 @@ fn descends_into_a_cabin_and_back(runner: &Runner) {
     assert_eq!(
         shown.inner_count,
         Some(4),
-        "the badge says three aboard and the open door"
+        "the count says three aboard and the open door"
     );
 
     let nested_id = read(&mut app, |view| {
@@ -889,6 +997,444 @@ fn descends_into_a_cabin_and_back(runner: &Runner) {
         token_view(&mut app, bus).and_then(|view| view.inner_count),
         Some(4)
     );
+}
+
+/// The log of the net the canvas shows.
+fn canvas_log(app: &App) -> &petritype_activity::EventLog {
+    let name = app
+        .world()
+        .resource::<Activities>()
+        .canvas_name()
+        .expect("a net on the canvas");
+    app.world()
+        .resource::<Histories>()
+        .log(name.as_deref())
+        .expect("the canvas's log")
+}
+
+/// The canvas's event log, entry by entry with its absolute index.
+fn canvas_entries(app: &App) -> Vec<(u64, Logged)> {
+    let log = canvas_log(app);
+    (log.first()..).zip(log.iter().cloned()).collect()
+}
+
+/// The counts the canvas's log leads to through the entry at `at`, place
+/// by place, from its base.
+fn logged_counts(app: &App, at: u64, places: &[PlaceId]) -> Vec<usize> {
+    let log = canvas_log(app);
+    let mut standing: Standing = log.base().clone();
+    for (index, logged) in (log.first()..).zip(log.iter()) {
+        if index > at {
+            break;
+        }
+        standing.advance(&logged.entry);
+    }
+    places.iter().map(|&place| standing.count(place)).collect()
+}
+
+/// The history on by event, as it stands.
+fn history_by_event(app: &mut App) {
+    if app.world().resource::<History>().mode() != HistoryMode::Events {
+        app.world_mut().resource_mut::<History>().toggle_mode();
+    }
+    if !app.world().resource::<History>().is_on() {
+        app.world_mut().resource_mut::<History>().toggle();
+    }
+    update(app);
+}
+
+/// Transcript 05's opening over `transit` with the thumbnail's model, the
+/// city held: a boarding, a descent into the bus's cabin, a second
+/// boarding while the canvas is inside, the way back up, and a third
+/// boarding. The city's log keeps the first boarding's entries at the same
+/// positions with the same times, takes the second's as they came, and the
+/// third's after them; the history by event, turned on after the trip,
+/// starts at the same oldest entry, stands at the newest, and stepped back
+/// across the trip shows each entry's counts.
+fn keeps_the_citys_history_through_a_trip_inside_the_bus(runner: &Runner) {
+    let mut app = spawn_net(runner, "transit", json!({}));
+    app.add_plugins(ThumbnailPlugin);
+    app.world_mut().resource_mut::<RecordSettings>().motion = false;
+    wait_live(&mut app);
+    hold_the_city(&mut app);
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    let aboard = |n: usize| move |app: &mut App| inner_count(app, depot, bus) == Some(n + 1);
+    step_until(&mut app, "the first boarding", aboard(1));
+    let before = canvas_entries(&app);
+    assert!(!before.is_empty(), "the boarding logged");
+
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(depot, bus)
+    );
+    wait_for(&mut app, "the cabin", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("cabin")
+    });
+    assert_eq!(app.world().resource::<Activities>().kept().count(), 1);
+    let door = place_named(&mut app, "Door");
+    let waiting = count_in(&mut app, door);
+    step_until(&mut app, "the second boarding, seen inside", move |app| {
+        count_in(app, door) == waiting + 1
+    });
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    wait_for(&mut app, "the city", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("transit")
+    });
+
+    // The same entries at the same positions with the same times, and the
+    // second boarding's after them, taken as it came.
+    let after = canvas_entries(&app);
+    assert_eq!(&after[..before.len()], &before[..]);
+    assert!(
+        after[before.len()..].iter().any(|(_, logged)| matches!(
+            logged.entry,
+            Entry::Fired { .. } | Entry::Launched { .. } | Entry::Distributed { .. }
+        )),
+        "the boarding while inside: {after:?}"
+    );
+    history_by_event(&mut app);
+    let (first, newest) = app
+        .world()
+        .resource::<History>()
+        .range()
+        .expect("entries to show");
+    assert_eq!(first, before[0].0, "from the same oldest");
+    assert_eq!(
+        app.world().resource::<History>().position(),
+        Some(newest),
+        "at the newest"
+    );
+    for (at, logged) in &before {
+        assert_eq!(
+            app.world()
+                .resource::<History>()
+                .events()
+                .and_then(|events| events.get(*at)),
+            Some(logged),
+            "entry {at}"
+        );
+    }
+
+    // A third boarding: new entries after them, the history holding still.
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    let aboard = move |app: &mut App| inner_count(app, depot, bus) == Some(4);
+    step_until(&mut app, "the third boarding", aboard);
+    let (_, later) = app
+        .world()
+        .resource::<History>()
+        .range()
+        .expect("entries to show");
+    assert!(later > newest, "{later} after {newest}");
+    assert_eq!(app.world().resource::<History>().position(), Some(newest));
+
+    // Back from the newest across the trip, entry by entry: the position
+    // and the fold's counts move, each the log's own.
+    let places: Vec<PlaceId> = read(&mut app, |view| {
+        view.places().into_iter().map(|place| place.id).collect()
+    });
+    app.world_mut().resource_mut::<History>().seek(later);
+    update(&mut app);
+    let mut seen: Vec<Vec<usize>> = Vec::new();
+    for at in (first..=later).rev() {
+        if at != later {
+            app.world_mut().resource_mut::<History>().step_back();
+            update(&mut app);
+        }
+        assert_eq!(app.world().resource::<History>().position(), Some(at));
+        let wanted = logged_counts(&app, at, &places);
+        let fold: Vec<usize> = {
+            let mut history = app.world_mut().resource_mut::<History>();
+            let fold = history.fold().expect("a fold");
+            places
+                .iter()
+                .map(|&place| fold.place(place).map_or(0, |p| p.count))
+                .collect()
+        };
+        assert_eq!(fold, wanted, "the fold at {at}");
+        seen.push(wanted);
+    }
+    seen.dedup();
+    assert!(
+        seen.len() >= 3,
+        "the counts change across the trip: {seen:?}"
+    );
+}
+
+/// The nested id of the first net of `token` in `place` of the loaded net.
+fn nested_id_of(app: &mut App, place: &'static str) -> String {
+    app.world_mut()
+        .run_system_once(move |net: NetReader| {
+            let view = net.view();
+            let place = view
+                .places()
+                .into_iter()
+                .find(|found| found.name == place)
+                .expect("the place");
+            let token = view.tokens(place.id)[0];
+            view.inner_nets(place.id, token)
+                .expect("the token holds a net")[0]
+                .nested_id
+                .clone()
+        })
+        .expect("the reader runs")
+}
+
+/// Every token a standing counts.
+fn total(standing: &Standing) -> usize {
+    standing.counts.iter().map(|(_, count)| count).sum()
+}
+
+/// Transcript 05's opening over `transit` with the thumbnail's histories,
+/// the city held and no view opened: the bus's cabin has a history from its
+/// first boarding, kept by its nested id, begun on the state before it (the
+/// open door alone, as built) and read once from the runner, each boarding
+/// an entry at a position of its own that the city's log never takes; the
+/// ferry's cabin, which nothing touched, has none; and the city's history
+/// names the bus as holding the cabin.
+fn records_every_inner_net_unseen(runner: &Runner) {
+    let mut app = spawn_net(runner, "transit", json!({}));
+    app.add_plugins(ThumbnailPlugin);
+    wait_live(&mut app);
+    hold_the_city(&mut app);
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    let cabin = nested_id_of(&mut app, "Depot");
+    let ferry = nested_id_of(&mut app, "Harbour");
+    assert!(
+        app.world()
+            .resource::<Histories>()
+            .get(Some(&cabin))
+            .is_none()
+    );
+    for aboard in 1..=2 {
+        step_until(&mut app, "a boarding", move |app| {
+            inner_count(app, depot, bus) == Some(aboard + 1)
+        });
+    }
+    wait_for(&mut app, "the cabin's history", |app| {
+        app.world()
+            .resource::<Histories>()
+            .log(Some(&cabin))
+            .is_some_and(|log| log.len() >= 2)
+    });
+    assert!(remote(&app).inner_views().is_empty(), "no view opened");
+    let histories = app.world().resource::<Histories>();
+    let log = histories.log(Some(&cabin)).expect("the cabin's");
+    assert_eq!(total(log.base()), 1, "the open door, before any boarding");
+    assert_eq!(
+        total(histories.get(Some(&cabin)).expect("the cabin's").standing()),
+        3,
+        "two aboard and the door"
+    );
+    assert!(
+        log.iter()
+            .all(|logged| matches!(logged.entry, Entry::Added { .. })),
+        "{:?}",
+        log.iter().collect::<Vec<_>>()
+    );
+    assert!(
+        log.iter().all(|logged| !logged.looks.is_empty()),
+        "each passenger's label kept"
+    );
+    assert!(
+        histories.get(Some(&ferry)).is_none(),
+        "the idle ferry has none"
+    );
+    let city = histories.log(None).expect("the city's");
+    let cabin_seqs: Vec<u64> = log.iter().map(|logged| logged.seq).collect();
+    assert!(
+        city.iter().all(|logged| !cabin_seqs.contains(&logged.seq)),
+        "one sequence, each position one net's"
+    );
+    let bus = listed(&mut app, depot)[0];
+    assert_eq!(
+        app.world()
+            .resource::<Histories>()
+            .get(None)
+            .map(|city| city.carried(bus).to_vec()),
+        Some(vec![cabin])
+    );
+}
+
+/// The history discs of `place` on the canvas, by slot, with the tokens
+/// they stand for and where they are drawn.
+fn history_discs(app: &mut App, place: PlaceId) -> Vec<(Option<HistoryToken>, Vec2)> {
+    let mut query = app
+        .world_mut()
+        .query::<(&HistoryDisc, Option<&HistoryToken>, &Transform)>();
+    let mut found: Vec<(usize, Option<HistoryToken>, Vec2)> = query
+        .iter(app.world())
+        .filter(|(disc, _, _)| disc.place == place)
+        .map(|(disc, named, at)| (disc.slot, named.cloned(), at.translation.truncate()))
+        .collect();
+    found.sort_by_key(|(slot, _, _)| *slot);
+    found
+        .into_iter()
+        .map(|(_, named, at)| (named, at))
+        .collect()
+}
+
+/// The count of every place of the history's fold, together.
+fn folded_total(app: &mut App) -> usize {
+    let mut history = app.world_mut().resource_mut::<History>();
+    let fold = history.fold().expect("a fold");
+    (0..fold.place_count())
+        .filter_map(|k| u32::try_from(k).ok())
+        .map(|k| fold.place(PlaceId::new(k)).map_or(0, |p| p.count))
+        .sum()
+}
+
+/// Transcript 05's opening over `transit` with the thumbnail's histories,
+/// the city held: two boardings, then the history by event rewound to the
+/// city's last entry before the second boarding reached the cabin. The
+/// bus's disc at `Depot` stands for the bus: named, its label then, and
+/// ringed for the cabin it held. A double-click on it opens the cabin at
+/// the same moment, drawn from what the history kept of it (its shape from
+/// the one read of its state the record made, and its log): the open door
+/// and one aboard.
+/// A step back inside moves the moment to before the cabin's first
+/// boarding, the open door alone, and Up comes back to the city at it.
+fn opens_the_buses_cabin_from_the_history_at_its_moment(runner: &Runner) {
+    let mut app = spawn_net(runner, "transit", json!({}));
+    app.add_plugins(ThumbnailPlugin);
+    app.world_mut().resource_mut::<RecordSettings>().motion = false;
+    wait_live(&mut app);
+    hold_the_city(&mut app);
+    let depot = place_named(&mut app, "Depot");
+    let bus = listed(&mut app, depot)[0];
+    let cabin = nested_id_of(&mut app, "Depot");
+    for aboard in 1..=2 {
+        step_until(&mut app, "a boarding", move |app| {
+            inner_count(app, depot, bus) == Some(aboard + 1)
+        });
+    }
+    wait_for(&mut app, "the cabin's history", |app| {
+        app.world()
+            .resource::<Histories>()
+            .log(Some(&cabin))
+            .is_some_and(|log| log.len() >= 2)
+    });
+    let cabin_seqs: Vec<u64> = app
+        .world()
+        .resource::<Histories>()
+        .log(Some(&cabin))
+        .expect("the cabin's")
+        .iter()
+        .map(|logged| logged.seq)
+        .collect();
+    let at = app
+        .world()
+        .resource::<Histories>()
+        .log(None)
+        .and_then(|city| city.index_at(cabin_seqs[1] - 1))
+        .expect("a city entry before the second boarding reached the cabin");
+    // The side panel open on the bus's cabin, live, before the history is
+    // on: no disc of the history in it.
+    let (_, pane) = panel_on(
+        &mut app,
+        Selection::Token {
+            place: depot,
+            token: bus,
+        },
+    );
+    assert_eq!(pane_discs(&mut app, pane), 0, "live");
+    history_by_event(&mut app);
+    app.world_mut().resource_mut::<History>().seek(at);
+    update(&mut app);
+    update(&mut app);
+    let moment = app
+        .world()
+        .resource::<History>()
+        .moment()
+        .expect("a moment");
+    assert!(
+        cabin_seqs[0] <= moment && moment < cabin_seqs[1],
+        "{moment} in {cabin_seqs:?}"
+    );
+    // The pane shows the cabin at the moment too, from its own log: the
+    // open door and one aboard, where live there are two aboard; a step of
+    // the city moves it, and a step back brings it back (DESIGN §3.14).
+    assert_eq!(
+        pane_discs(&mut app, pane),
+        total_at_the_moment(&app, &cabin)
+    );
+    assert_eq!(
+        pane_discs(&mut app, pane),
+        2,
+        "the open door and one aboard"
+    );
+    app.world_mut().resource_mut::<History>().step_forward();
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(
+        pane_discs(&mut app, pane),
+        total_at_the_moment(&app, &cabin)
+    );
+    app.world_mut().resource_mut::<History>().step_back();
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(app.world().resource::<History>().moment(), Some(moment));
+    panel_off(&mut app);
+    let discs = history_discs(&mut app, depot);
+    let (named, drawn) = discs
+        .iter()
+        .find(|(named, _)| named.as_ref().is_some_and(|named| named.token == bus))
+        .cloned()
+        .expect("a disc stands for the bus");
+    let named = named.expect("named");
+    assert_eq!(
+        named.nets,
+        std::slice::from_ref(&cabin),
+        "ringed for its cabin"
+    );
+    assert!(named.label.is_some(), "with the label it had");
+
+    // A double-click on it: the cabin, at the same moment.
+    for _ in 0..2 {
+        app.world_mut().write_message(CanvasClick { world: drawn });
+        update(&mut app);
+    }
+    wait_for(&mut app, "the cabin", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("cabin")
+    });
+    wait_for(&mut app, "the cabin's history on the canvas", |app| {
+        app.world().resource::<History>().range().is_some()
+    });
+    update(&mut app);
+    assert_eq!(app.world().resource::<History>().moment(), Some(moment));
+    assert_eq!(folded_total(&mut app), 2, "the open door and one aboard");
+    // A step back inside: before the cabin's first boarding.
+    app.world_mut().resource_mut::<History>().step_back();
+    update(&mut app);
+    assert!(app.world().resource::<History>().at_base());
+    let before = app
+        .world()
+        .resource::<History>()
+        .moment()
+        .expect("a moment");
+    assert!(before < cabin_seqs[0]);
+    assert_eq!(folded_total(&mut app), 1, "the open door alone");
+    // Up: the city at that moment.
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    wait_for(&mut app, "the city", |app| {
+        phase(app) == Phase::Live && remote(app).net_name() == Some("transit")
+    });
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(app.world().resource::<History>().moment(), Some(before));
+    let city = app
+        .world()
+        .resource::<Histories>()
+        .log(None)
+        .expect("the city's");
+    let shown = app.world().resource::<History>();
+    match city.index_at(before) {
+        Some(index) => assert_eq!(shown.position(), Some(index)),
+        None => assert!(shown.at_base()),
+    }
 }
 
 /// `transit` live and held ([`HOLDS`]), and the bus at `Depot`: its place
@@ -1455,6 +2001,519 @@ fn climbs_the_levels(runner: &Runner) {
     step_until(&mut app, "a step that fires nothing", |_| true);
     assert_eq!(read(&mut app, |view| view.fired_count()), fired);
     assert_eq!(whereabouts(&mut app, views), levels_story()[8].1);
+}
+
+/// On `levels` with the thumbnail's histories and no view opened: the hero
+/// enters `Level 1` and fights inside. The level has a history from the
+/// arrival its world told, begun on its empty lobby, and its own firing
+/// after it, by the one sequence. The world's history rewound to the
+/// moment the hero stood in the lobby, the level's box opens the level
+/// there: the hero in the lobby, none in the arena.
+fn opens_a_level_from_the_history_at_its_moment(runner: &Runner) {
+    let mut app = spawn_net(runner, "levels", json!({}));
+    app.add_plugins(ThumbnailPlugin);
+    app.world_mut().resource_mut::<RecordSettings>().motion = false;
+    if !live_or_skip(&mut app, "levels") {
+        return;
+    }
+    let level_1 = place_named(&mut app, "Level 1");
+    let level_id = app
+        .world_mut()
+        .run_system_once(move |net: NetReader| net.view().subnet(level_1).map(|net| net.nested_id))
+        .expect("the reader runs")
+        .expect("level 1 holds its subnet");
+    let door = place_named(&mut app, "Door");
+    step_until(&mut app, "Enter", move |app| count_in(app, door) == 0);
+    wait_for(&mut app, "the level's history, a fight inside", |app| {
+        step_requested(app);
+        app.world()
+            .resource::<Histories>()
+            .log(Some(&level_id))
+            .is_some_and(|log| {
+                log.iter().any(|logged| {
+                    matches!(
+                        logged.entry,
+                        Entry::Fired { .. } | Entry::Distributed { .. }
+                    )
+                })
+            })
+    });
+    assert!(remote(&app).inner_views().is_empty(), "no view opened");
+    let level_log = app
+        .world()
+        .resource::<Histories>()
+        .log(Some(&level_id))
+        .expect("the level's");
+    assert_eq!(total(level_log.base()), 0, "an empty level before the hero");
+    assert!(
+        matches!(
+            level_log.get(level_log.first()).map(|l| &l.entry),
+            Some(Entry::Added { .. })
+        ),
+        "the arrival its world told first: {:?}",
+        level_log.iter().collect::<Vec<_>>()
+    );
+    let arrived = level_log
+        .get(level_log.first())
+        .map(|logged| logged.seq)
+        .expect("the arrival");
+    let fought = level_log
+        .iter()
+        .find(|logged| !matches!(logged.entry, Entry::Added { .. }))
+        .map(|logged| logged.seq)
+        .expect("the fight");
+    let at = app
+        .world()
+        .resource::<Histories>()
+        .log(None)
+        .and_then(|world| world.index_at(fought - 1))
+        .expect("a world entry between the arrival and the fight");
+    history_by_event(&mut app);
+    app.world_mut().resource_mut::<History>().seek(at);
+    update(&mut app);
+    update(&mut app);
+    let moment = app
+        .world()
+        .resource::<History>()
+        .moment()
+        .expect("a moment");
+    assert!(
+        arrived <= moment && moment < fought,
+        "{arrived} <= {moment} < {fought}"
+    );
+    // The side panel on the level, opened from the history: the hero in
+    // its lobby then (DESIGN §3.14).
+    let (view, pane) = panel_on(&mut app, Selection::Place(level_1));
+    wait_for(&mut app, "the level's pane at the moment", |app| {
+        pane_discs(app, pane) == 1
+    });
+    assert_eq!(
+        pane_discs(&mut app, pane),
+        total_at_the_moment(&app, &level_id)
+    );
+    // Up at the panel's root stays, and says why; a new selection on the
+    // canvas, the other level, takes the panel there, at its new root.
+    app.world_mut().resource_mut::<SidePanel>().request_up();
+    update(&mut app);
+    assert_eq!(app.world().resource::<SidePanel>().view(), Some(view));
+    let line = app
+        .world()
+        .resource::<SidePanel>()
+        .status_line(Some(remote(&app)), app.world().resource::<OuterNotes>());
+    assert!(
+        line.ends_with("the side panel is at the net it was opened on"),
+        "{line}"
+    );
+    let level_2 = place_named(&mut app, "Level 2");
+    let (other, _) = panel_on(&mut app, Selection::Place(level_2));
+    assert_ne!(other, view);
+    assert!(app.world().resource::<SidePanel>().at_root());
+    panel_off(&mut app);
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend_subnet(level_1)
+    );
+    wait_for(&mut app, "the level", move |app| {
+        phase(app) == Phase::Live
+            && remote(app)
+                .address()
+                .map(|address| address.nested_id.as_str())
+                == Some(level_id.as_str())
+    });
+    wait_for(&mut app, "the level's history on the canvas", |app| {
+        app.world().resource::<History>().range().is_some()
+    });
+    update(&mut app);
+    assert_eq!(app.world().resource::<History>().moment(), Some(moment));
+    let (lobby, arena) = (
+        place_named(&mut app, "Lobby"),
+        place_named(&mut app, "Arena"),
+    );
+    let folded = |app: &mut App, place: PlaceId| {
+        let mut history = app.world_mut().resource_mut::<History>();
+        history
+            .fold()
+            .and_then(|fold| fold.place(place))
+            .map_or(0, |p| p.count)
+    };
+    assert_eq!(folded(&mut app, lobby), 1, "the hero in the lobby then");
+    assert_eq!(folded(&mut app, arena), 0, "none in the arena yet");
+}
+
+/// The count of `place` in the history's fold.
+fn folded_count(app: &mut App, place: PlaceId) -> usize {
+    let mut history = app.world_mut().resource_mut::<History>();
+    history
+        .fold()
+        .and_then(|fold| fold.place(place))
+        .map_or(0, |p| p.count)
+}
+
+/// Two clicks at `world`, a frame apart, and a frame more: a double-click.
+fn double_click_at(app: &mut App, world: Vec2) {
+    for _ in 0..2 {
+        app.world_mut().write_message(CanvasClick { world });
+        update(app);
+    }
+    update(app);
+}
+
+/// Where the canvas's layout puts the box of `place`.
+fn box_of(app: &mut App, place: PlaceId) -> Vec2 {
+    app.world()
+        .resource::<LayoutRes>()
+        .position_of_place(place)
+        .map(ToBevy::to_bevy)
+        .expect("the place is laid out")
+}
+
+/// The counts of `places` the history of `net` gives at the moment the
+/// history shows: its base advanced by each entry up to the moment, or its
+/// base alone where the history stands before its first entry.
+fn counts_at_the_moment(app: &App, net: &str, places: &[PlaceId]) -> Vec<usize> {
+    let history = app.world().resource::<History>();
+    let log = app
+        .world()
+        .resource::<Histories>()
+        .log(Some(net))
+        .expect("its log");
+    let mut standing = log.base().clone();
+    if !history.at_base() {
+        let moment = history.moment().expect("a moment");
+        for logged in log.iter().take_while(|logged| logged.seq <= moment) {
+            standing.advance(&logged.entry);
+        }
+    }
+    places.iter().map(|&place| standing.count(place)).collect()
+}
+
+/// The history discs a pane draws, all its places together.
+fn pane_discs(app: &mut App, pane: Entity) -> usize {
+    let mut query = app.world_mut().query::<(&HistoryDisc, &InPane)>();
+    query
+        .iter(app.world())
+        .filter(|(_, in_pane)| in_pane.0 == pane)
+        .count()
+}
+
+/// The side panel unfolded on `selection` of the canvas, once its net is
+/// in: its view and its pane.
+fn panel_on(app: &mut App, selection: Selection) -> (InnerViewId, Entity) {
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    *app.world_mut().resource_mut::<Selection>() = selection;
+    wait_for(app, "the side panel's net", |app| {
+        let panel = app.world().resource::<SidePanel>();
+        panel.pane().is_some()
+            && panel
+                .view()
+                .is_some_and(|view| remote(app).inner_status(view) == Some(InnerStatus::Live))
+    });
+    let panel = app.world().resource::<SidePanel>();
+    (panel.view().expect("a view"), panel.pane().expect("a pane"))
+}
+
+/// The side panel folded away.
+fn panel_off(app: &mut App) {
+    app.world_mut().resource_mut::<SidePanel>().open = false;
+    update(app);
+}
+
+/// How many tokens the history of `net` counts at the history's moment,
+/// all its places together: its base, advanced by each entry up to the
+/// moment.
+fn total_at_the_moment(app: &App, net: &str) -> usize {
+    let moment = app
+        .world()
+        .resource::<History>()
+        .moment()
+        .expect("a moment");
+    let log = app
+        .world()
+        .resource::<Histories>()
+        .log(Some(net))
+        .expect("its log");
+    let mut standing = log.base().clone();
+    for logged in log.iter().take_while(|logged| logged.seq <= moment) {
+        standing.advance(&logged.entry);
+    }
+    total(&standing)
+}
+
+/// The key the canvas's net has in the histories.
+fn canvas_key(app: &App) -> Option<Option<String>> {
+    app.world().resource::<Activities>().canvas_name()
+}
+
+/// `harbour` with the thumbnail's histories (protocol §11): the ship stows
+/// its crate in its hold, the hold settles it, the ship sails and is
+/// scrapped, each step waited for so that each inner net's state is read
+/// while it lives. The ship and its hold are gone. The harbour's history
+/// rewound to before the ship sailed, the ship's disc at `Quay` opens it
+/// from what the history kept, at the same moment, its crate stowed; its
+/// hold's box opens the hold the same way, the crate settled in its bay,
+/// and a step back inside shows it at the hatch. Nothing is asked of the
+/// runner about either. Up twice comes back to the harbour at that moment,
+/// the ship at the quay. Down both again and the history off, neither
+/// lives: the canvas goes up to the harbour and the status line says so.
+fn opens_a_scrapped_ship_and_its_hold_from_the_history(runner: &Runner) {
+    let mut app = spawn_net(runner, "harbour", json!({}));
+    app.add_plugins(ThumbnailPlugin);
+    app.world_mut().resource_mut::<RecordSettings>().motion = false;
+    if !live_or_skip(&mut app, "harbour") {
+        return;
+    }
+    let (quay, sea) = (place_named(&mut app, "Quay"), place_named(&mut app, "Sea"));
+    let ship = nested_id_of(&mut app, "Quay");
+    let log_len = |app: &App, net: &str| {
+        app.world()
+            .resource::<Histories>()
+            .log(Some(net))
+            .map_or(0, |log| log.len())
+    };
+    let ship_id = ship.clone();
+    step_until(&mut app, "Stow", move |app| log_len(app, &ship_id) >= 1);
+    let hold = app
+        .world()
+        .resource::<Histories>()
+        .nets()
+        .find_map(|(net, _)| net.filter(|net| *net != ship).map(str::to_string))
+        .expect("the hold's history, from the crate its ship stowed");
+    let hold_id = hold.clone();
+    let settled = move |app: &App| {
+        app.world()
+            .resource::<Histories>()
+            .log(Some(&hold_id))
+            .is_some_and(|log| {
+                log.iter().any(|logged| {
+                    matches!(
+                        logged.entry,
+                        Entry::Fired { .. } | Entry::Distributed { .. }
+                    )
+                })
+            })
+    };
+    step_until(&mut app, "Settle", move |app| settled(app));
+    step_until(&mut app, "Sail", move |app| count_in(app, sea) == 1);
+    step_until(&mut app, "Scrap", move |app| count_in(app, sea) == 0);
+    assert_eq!(count_in(&mut app, quay), 0, "the ship is gone");
+
+    // The harbour before the ship sailed: its disc at the quay stands for
+    // it, and opens it as the history kept it.
+    history_by_event(&mut app);
+    app.world_mut().resource_mut::<History>().jump_oldest();
+    app.world_mut().resource_mut::<History>().step_back();
+    update(&mut app);
+    update(&mut app);
+    assert!(app.world().resource::<History>().at_base());
+    let moment = app.world().resource::<History>().moment();
+    let (named, drawn) = history_discs(&mut app, quay)
+        .into_iter()
+        .next()
+        .expect("the ship's disc");
+    let named = named.expect("the ship is named");
+    assert_eq!(named.nets, std::slice::from_ref(&ship), "ringed for itself");
+    // The side panel on the ship's disc, the ship gone: it opens from the
+    // history, goes down into the hold at the moment, the crate settled
+    // there, and back up to the ship, no further (DESIGN §3.5, §3.14).
+    let (root, pane) = panel_on(
+        &mut app,
+        Selection::Token {
+            place: quay,
+            token: named.token,
+        },
+    );
+    let hold_in_ship = remote(&app)
+        .inner_net_view(root)
+        .and_then(|net| net.places().into_iter().find(|p| p.name == "Hold"))
+        .map(|p| p.id)
+        .expect("the ship's hold");
+    app.world_mut()
+        .resource_mut::<SidePanel>()
+        .request_down(hold_in_ship, None);
+    wait_for(&mut app, "the hold in the panel, from the history", |app| {
+        app.world().resource::<SidePanel>().view() != Some(root) && pane_discs(app, pane) == 1
+    });
+    for _ in 0..2 {
+        app.world_mut().resource_mut::<SidePanel>().request_up();
+        update(&mut app);
+    }
+    assert_eq!(app.world().resource::<SidePanel>().view(), Some(root));
+    assert_eq!(canvas_key(&app), Some(None), "the canvas unmoved");
+    panel_off(&mut app);
+    double_click_at(&mut app, drawn);
+    wait_for(&mut app, "the ship, from the history", |app| {
+        canvas_key(app) == Some(Some(ship.clone()))
+    });
+    update(&mut app);
+    assert_eq!(app.world().resource::<History>().moment(), moment);
+    let deck = place_named(&mut app, "Deck");
+    assert_eq!(folded_count(&mut app, deck), 0, "its crate stowed by then");
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request("get_state", json!({}))
+            .is_err(),
+        "nothing is asked of the runner about it"
+    );
+
+    // The side panel on its hold, opened from the history, the ship and
+    // its hold both gone: the crate settled in its bay then.
+    let hold_place = place_named(&mut app, "Hold");
+    let (_, pane) = panel_on(&mut app, Selection::Place(hold_place));
+    wait_for(&mut app, "the hold's pane at the moment", |app| {
+        pane_discs(app, pane) == 1
+    });
+    assert_eq!(pane_discs(&mut app, pane), total_at_the_moment(&app, &hold));
+    panel_off(&mut app);
+
+    // Its hold, by its box: the crate settled, then at the hatch.
+    let at = box_of(&mut app, hold_place);
+    double_click_at(&mut app, at);
+    wait_for(&mut app, "the hold, from the history", |app| {
+        canvas_key(app) == Some(Some(hold.clone()))
+    });
+    update(&mut app);
+    let crumb = remote(&app).breadcrumb().expect("a breadcrumb");
+    assert!(
+        crumb.contains("Quay/#") && crumb.ends_with(" > Hold"),
+        "{crumb}"
+    );
+    let (hatch, bay) = (place_named(&mut app, "Hatch"), place_named(&mut app, "Bay"));
+    assert_eq!(
+        (folded_count(&mut app, hatch), folded_count(&mut app, bay)),
+        (0, 1)
+    );
+    // A step back inside: the hold as its own log has it then, whatever
+    // the runner's steps were (a body landing in one piece or two).
+    let before = app.world().resource::<History>().moment();
+    app.world_mut().resource_mut::<History>().step_back();
+    update(&mut app);
+    let stepped = app.world().resource::<History>().moment();
+    assert!(stepped < before, "{stepped:?} before {before:?}");
+    assert_eq!(
+        vec![folded_count(&mut app, hatch), folded_count(&mut app, bay)],
+        counts_at_the_moment(&app, &hold, &[hatch, bay])
+    );
+
+    // Up twice: the ship had stowed the crate by then, and the harbour
+    // had done nothing yet.
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(canvas_key(&app), Some(Some(ship.clone())));
+    assert_eq!(app.world().resource::<History>().moment(), stepped);
+    assert_eq!(folded_count(&mut app, deck), 0);
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(canvas_key(&app), Some(None));
+    assert!(app.world().resource::<History>().at_base());
+    assert_eq!(folded_count(&mut app, quay), 1, "the ship at the quay");
+
+    // Down both again, and the history off: neither lives.
+    let (_, drawn) = history_discs(&mut app, quay)
+        .into_iter()
+        .next()
+        .expect("the ship's disc");
+    double_click_at(&mut app, drawn);
+    update(&mut app);
+    let hold_place = place_named(&mut app, "Hold");
+    let at = box_of(&mut app, hold_place);
+    double_click_at(&mut app, at);
+    update(&mut app);
+    assert_eq!(canvas_key(&app), Some(Some(hold.clone())));
+    app.world_mut().resource_mut::<History>().toggle();
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(canvas_key(&app), Some(None), "up to the harbour");
+    assert_eq!(
+        remote(&app).notice(),
+        Some("inner net gone: up to the nearest net that lives")
+    );
+}
+
+/// `harbour` live, the ship at the quay (DESIGN §3.5): the side panel on
+/// the ship goes down into its hold, a subnet, by a request as a
+/// double-click or `Enter` over it makes, its line naming the path; back up
+/// to the ship, and no further, its line saying why; and a new selection on
+/// the canvas, the quay's ship again after none, starts at the ship. The
+/// canvas never moves.
+fn the_side_panel_goes_down_into_the_ships_hold_and_back(runner: &Runner) {
+    let mut app = spawn_net(runner, "harbour", json!({}));
+    if !live_or_skip(&mut app, "harbour") {
+        return;
+    }
+    let quay = place_named(&mut app, "Quay");
+    let ship = listed(&mut app, quay)[0];
+    let (root, _) = panel_on(
+        &mut app,
+        Selection::Token {
+            place: quay,
+            token: ship,
+        },
+    );
+    let hold = remote(&app)
+        .inner_net_view(root)
+        .and_then(|net| net.places().into_iter().find(|p| p.name == "Hold"))
+        .map(|p| p.id)
+        .expect("the ship's hold");
+    app.world_mut()
+        .resource_mut::<SidePanel>()
+        .request_down(hold, None);
+    wait_for(&mut app, "the hold in the panel", move |app| {
+        app.world()
+            .resource::<SidePanel>()
+            .view()
+            .is_some_and(|view| {
+                view != root && remote(app).inner_status(view) == Some(InnerStatus::Live)
+            })
+    });
+    assert_eq!(app.world().resource::<SidePanel>().root(), Some(root));
+    let line = |app: &App| {
+        app.world()
+            .resource::<SidePanel>()
+            .status_line(Some(remote(app)), app.world().resource::<OuterNotes>())
+    };
+    assert!(line(&app).contains(" > Hold"), "{}", line(&app));
+    assert!(remote(&app).address().is_none(), "the canvas unmoved");
+    for _ in 0..2 {
+        app.world_mut().resource_mut::<SidePanel>().request_up();
+        update(&mut app);
+    }
+    assert_eq!(app.world().resource::<SidePanel>().view(), Some(root));
+    assert!(
+        line(&app).ends_with("the side panel is at the net it was opened on"),
+        "{}",
+        line(&app)
+    );
+    // Down again, then no selection and the ship again: at its root.
+    app.world_mut()
+        .resource_mut::<SidePanel>()
+        .request_down(hold, None);
+    wait_for(&mut app, "the hold again", move |app| {
+        !app.world().resource::<SidePanel>().at_root()
+    });
+    *app.world_mut().resource_mut::<Selection>() = Selection::None;
+    update(&mut app);
+    let (again, _) = panel_on(
+        &mut app,
+        Selection::Token {
+            place: quay,
+            token: ship,
+        },
+    );
+    assert!(app.world().resource::<SidePanel>().at_root());
+    assert_eq!(app.world().resource::<SidePanel>().root(), Some(again));
+    assert!(remote(&app).address().is_none(), "the canvas never moved");
+}
+
+/// Asks for one more step whenever the stepper is ready: for waiting on
+/// what several steps make.
+fn step_requested(app: &mut App) {
+    if step_phase(app) == StepPhase::Ready {
+        app.world_mut().resource_mut::<Stepper>().request_step();
+    }
 }
 
 /// Each closed group's name and box, in the order the layout draws them.

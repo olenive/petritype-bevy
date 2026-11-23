@@ -5,8 +5,8 @@
 //! flashes of the places an outer firing touched.
 //!
 //! Every entity of a pane's drawing is a child of its root, which carries
-//! `Propagate(RenderLayers::layer(PANE_LAYER))`: the whole drawing, labels
-//! and badges included, is on [`PANE_LAYER`], which only the panes'
+//! `Propagate(RenderLayers::layer(PANE_LAYER))`: the whole drawing, labels,
+//! rings and badges included, is on [`PANE_LAYER`], which only the panes'
 //! cameras see, and its edges are drawn with [`PaneEdgeGizmos`] on
 //! [`PANE_EDGE_LAYER`] for the panes' edge cameras. Each pane sits far from
 //! the canvas and from the other panes ([`PANE_SPACING`](crate::PANE_SPACING)),
@@ -29,33 +29,39 @@ use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::camera::{RenderTarget, Viewport};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowRef, WindowResolution};
+use petritype::TokenId;
 use petritype_layout::PlaceKind;
 
 use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::MouseWheel;
 
 use crate::camera::{
-    Aim, CLICK_SLOP, PaneAim, ViewCamera, canvas_right_inset, fit_view, framed_bounds, pan,
+    Aim, CLICK_SLOP, CanvasEdges, Edges, PaneAim, ViewCamera, fit_view, framed_bounds, pan,
     screen_to_world, wheel_factor, zoom_pane,
 };
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
 use crate::convert::ToBevy;
+use crate::dividers::DividerDrag;
 use crate::filter::HiddenTokens;
 use crate::inner_nets::InnerNets;
 use crate::inner_views::{InnerWindows, PaneClick, SidePanel};
 use crate::legend::LegendDraft;
 use crate::mirror::MirrorSystems;
 use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
+use crate::pane_history::PaneFolds;
 use crate::remote::InnerViewId;
 use crate::render::{
-    ArrowNodes, PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, group_outline, outer_ring,
-    place_count, place_outline, place_visuals, transition_visuals,
+    ArrowNodes, GlowFill, PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, glow_fill,
+    group_outline, history_count, outer_ring, place_count, place_outline, place_visuals,
+    transition_visuals,
 };
-use crate::selection::{Inspector, Selection};
+use crate::selection::{Selection, pick};
 use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
+use crate::thumbnail::{Drawing, drawing_palette};
 use crate::view::{
-    EdgeView, GroupFlash, GroupView, InPane, PlaceView, PortRing, SubnetFlash, TransitionView,
+    CountShown, EdgeView, GroupFlash, GroupView, InPane, PlaceView, PortRing, SubnetFlash,
+    TokenOverflow, TokenView, TransitionView,
 };
 
 /// The render layer a pane's drawing is on, which only the panes' cameras
@@ -64,7 +70,9 @@ pub const PANE_LAYER: usize = 29;
 /// The render layer the panes' edges are on, which only the panes' edge
 /// cameras see.
 pub const PANE_EDGE_LAYER: usize = 30;
-/// The width of the side panel, in logical pixels.
+/// The side panel's width by default, in logical pixels: the line at its
+/// left edge drags it wider or narrower
+/// ([`PanelWidths`](crate::PanelWidths)).
 pub const SIDE_PANEL_WIDTH: f32 = 420.0;
 /// The width of the side panel's left border, in logical pixels.
 const SIDE_PANEL_BORDER: f32 = 2.0;
@@ -110,7 +118,7 @@ struct PanePart(Entity);
 /// The side panel's frame: its status line, and the room its camera draws
 /// in below it.
 #[derive(Component, Debug)]
-struct SidePanelRoot;
+pub(crate) struct SidePanelRoot;
 
 /// The side panel's status line.
 #[derive(Component, Debug)]
@@ -128,6 +136,14 @@ struct InnerWindowText(InnerViewId);
 #[derive(Component, Debug)]
 pub(crate) struct IsInnerWindow;
 
+/// The token under the pointer in a pane, the side panel's or an inner
+/// window's, by the pane's root, as a click there would pick it: a token
+/// that holds nets shows its badge while it is here, as one hovered on the
+/// canvas does ([`Hovered`](crate::Hovered)). `None` while the pointer is
+/// over no token of a pane.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PaneHover(pub(crate) Option<(Entity, TokenId)>);
+
 /// Draws the panes. Added by [`RenderPlugin`](crate::RenderPlugin).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PaneRenderPlugin;
@@ -143,11 +159,18 @@ impl Plugin for PaneRenderPlugin {
         );
         app.init_gizmo_group::<PaneGizmos>()
             .init_gizmo_group::<PaneEdgeGizmos>()
+            .init_resource::<PaneHover>()
             .add_systems(Startup, setup_panes)
             .add_systems(
                 Update,
                 (
-                    (layer_panes, attach_pane_visuals, update_pane_counts),
+                    (
+                        layer_panes,
+                        attach_pane_visuals,
+                        update_pane_counts,
+                        restyle_pane_places,
+                    ),
+                    hover_panes,
                     (
                         show_side_panel,
                         panel_camera,
@@ -218,6 +241,8 @@ fn setup_panes(
                         height: Val::Px(PANEL_HEADER),
                         padding: UiRect::all(Val::Px(6.0)),
                         overflow: Overflow::clip(),
+                        align_items: AlignItems::FlexStart,
+                        column_gap: Val::Px(6.0),
                         ..default()
                     },
                     BackgroundColor(palette.bar),
@@ -225,6 +250,15 @@ fn setup_panes(
                     Name::new("petritype side panel status"),
                 ))
                 .with_children(|bar| {
+                    // Up, one level toward the net the panel was opened on
+                    // (DESIGN §3.5); dim there.
+                    bar.spawn((
+                        crate::controls::button_bundle(ControlButton::PanelUp, &palette),
+                        Name::new("petritype side panel up"),
+                    ))
+                    .with_children(|button| {
+                        button.spawn(crate::controls::label_bundle("Up", &palette));
+                    });
                     bar.spawn((
                         SidePanelText,
                         Text::new(String::new()),
@@ -236,8 +270,8 @@ fn setup_panes(
         });
 }
 
-/// Puts every new pane's drawing on [`PANE_LAYER`], labels and badges
-/// included, by propagation from its root.
+/// Puts every new pane's drawing on [`PANE_LAYER`], labels, rings and
+/// badges included, by propagation from its root.
 fn layer_panes(mut commands: Commands, panes: Query<Entity, Added<Pane>>) {
     for root in &panes {
         commands
@@ -304,9 +338,12 @@ fn attach_pane_visuals(
 }
 
 /// Keeps the count beside each pane place equal to what its net holds. The
-/// token filter is the canvas's: a pane counts every token.
+/// token filter is the canvas's: a pane counts every token. While the pane
+/// follows the history, its fold's count at the moment, as the canvas's
+/// count reads its own (DESIGN §3.14).
 fn update_pane_counts(
     inner: InnerNets,
+    folds: Res<PaneFolds>,
     panes: Query<&Pane>,
     places: Query<(&PlaceView, &InPane)>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
@@ -318,37 +355,93 @@ fn update_pane_counts(
         let Ok((view, in_pane)) = places.get(parent.parent()) else {
             continue;
         };
-        let Some(net) = panes
+        let Some((id, net)) = panes
             .get(in_pane.0)
             .ok()
             .and_then(|pane| pane.built())
-            .and_then(|id| remote.net_view(id))
+            .and_then(|id| Some((id, remote.net_view(id)?)))
         else {
             continue;
         };
-        let count = place_count(&HiddenTokens::default(), &net, view.id);
+        let count = match folds.of_view(id) {
+            Some(fold) => history_count(&net, &fold.activity, view.id),
+            None => place_count(&HiddenTokens::default(), &net, view.id),
+        };
         if text.0 != count {
             text.0 = count;
         }
     }
 }
 
-/// The side panel's viewport, in logical pixels: below its status line and
-/// inside its border, on the right of the window, left of the inspector
-/// when it is open.
-pub(crate) fn panel_viewport(window: Vec2, inspector_open: bool) -> Rect {
-    // The panel's right edge is the canvas's with the panel folded.
-    let right = window.x - canvas_right_inset(inspector_open, false);
-    let left = (right - SIDE_PANEL_WIDTH + SIDE_PANEL_BORDER).max(0.0);
+/// Fills each pane place as the canvas fills its own while the pane follows
+/// the history (DESIGN §3.14): by its fold's levels, in a material of its
+/// own ([`GlowFill`]), and by event, for the places the entry at the moment
+/// took from and put into, in the input and the output colour, as a live
+/// firing lights them. A pane that stops following has its places filled
+/// by their own state again.
+#[allow(clippy::type_complexity)]
+fn restyle_pane_places(
+    mut commands: Commands,
+    assets: Res<ViewAssets>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    theme: Res<Theme>,
+    folds: Res<PaneFolds>,
+    panes: Query<&Pane>,
+    mut places: Query<(
+        Entity,
+        &PlaceView,
+        &InPane,
+        &mut MeshMaterial2d<ColorMaterial>,
+        Option<&GlowFill>,
+    )>,
+) {
+    let palette = drawing_palette(*theme);
+    for (entity, view, in_pane, mut material, glow) in &mut places {
+        let fold = panes
+            .get(in_pane.0)
+            .ok()
+            .and_then(Pane::built)
+            .and_then(|id| folds.of_view(id));
+        let wanted = match fold {
+            Some(fold) => match fold.highlights.get(&view.id) {
+                Some(&state) => assets.place_material(state),
+                None => glow_fill(
+                    &mut commands,
+                    &mut materials,
+                    entity,
+                    glow,
+                    Drawing::History(&fold.activity).place_colour(view.id, &palette),
+                ),
+            },
+            // Its own state again, once it no longer follows.
+            None if glow.is_some() => {
+                commands.entity(entity).remove::<GlowFill>();
+                assets.place_material(view.state)
+            }
+            None => continue,
+        };
+        if material.0 != wanted {
+            material.0 = wanted;
+        }
+    }
+}
+
+/// The side panel's viewport in a window of size `window`, in logical
+/// pixels: below its status line and inside its border, on the right of
+/// the window, left of the inspector when it is open, as wide as `edges`
+/// draws the panel.
+pub(crate) fn panel_viewport(window: Vec2, edges: Edges) -> Rect {
+    let right = window.x - edges.side_right();
+    let left = (right - edges.side + SIDE_PANEL_BORDER).max(0.0);
     let top = (BAR_HEIGHT + PANEL_HEADER).min(window.y - 1.0).max(0.0);
     Rect::new(left, top, right.max(left + 1.0), window.y.max(top + 1.0))
 }
 
 /// Shows or hides the side panel's frame, left of the inspector when it is
-/// open.
-fn show_side_panel(
+/// open, as wide as the panel is drawn.
+pub(crate) fn show_side_panel(
     panel: Res<SidePanel>,
-    inspector: Res<Inspector>,
+    edges: CanvasEdges,
     mut frame: Query<&mut Node, With<SidePanelRoot>>,
 ) {
     let display = if panel.open {
@@ -356,14 +449,18 @@ fn show_side_panel(
     } else {
         Display::None
     };
-    // The panel's right edge is the canvas's with the panel folded.
-    let right = Val::Px(canvas_right_inset(inspector.open, false));
+    let edges = edges.get();
+    let right = Val::Px(edges.side_right());
+    let width = Val::Px(edges.side);
     for mut node in &mut frame {
         if node.display != display {
             node.display = display;
         }
         if node.right != right {
             node.right = right;
+        }
+        if node.width != width {
+            node.width = width;
         }
     }
 }
@@ -376,7 +473,7 @@ fn show_side_panel(
 fn panel_camera(
     mut commands: Commands,
     panel: Res<SidePanel>,
-    inspector: Res<Inspector>,
+    edges: CanvasEdges,
     windows: Query<&Window, With<PrimaryWindow>>,
     ui_cameras: Query<(), With<IsDefaultUiCamera>>,
     canvas: Query<Entity, ViewCameraFilter>,
@@ -389,7 +486,7 @@ fn panel_camera(
     let Ok(window) = windows.single() else {
         return;
     };
-    let rect = panel_viewport(window.size(), inspector.open);
+    let rect = panel_viewport(window.size(), edges.get());
     let scale = window.scale_factor();
     let viewport = Viewport {
         physical_position: (rect.min * scale).as_uvec2(),
@@ -544,11 +641,12 @@ fn status_texts(
     inner: InnerNets,
     panel: Res<SidePanel>,
     notes: Res<OuterNotes>,
+    folds: Option<Res<PaneFolds>>,
     mut panel_text: Query<&mut Text, With<SidePanelText>>,
     mut window_texts: Query<(&InnerWindowText, &mut Text), Without<SidePanelText>>,
 ) {
     let inner = inner.get();
-    let line = panel.line(inner, &notes);
+    let line = panel.line(inner, &notes, folds.as_deref());
     for mut text in &mut panel_text {
         if text.0 != line {
             text.0.clone_from(&line);
@@ -558,7 +656,7 @@ fn status_texts(
         return;
     };
     for (window, mut text) in &mut window_texts {
-        let line = inner_status_line(inner, window.0, &notes);
+        let line = inner_status_line(inner, window.0, &notes, folds.as_deref());
         if text.0 != line {
             text.0 = line;
         }
@@ -796,10 +894,13 @@ fn draw_panes(
 
 /// Works out what the pointer is over, for the wheel, a drag and `F`: the
 /// side panel's drawing, an inner window, or the canvas ([`PaneAim`]); the
-/// keys go to an inner window that has the focus.
-fn aim_pointer(
+/// keys go to an inner window that has the focus. Over a line beside a
+/// panel, or holding one, the pointer is no pane's, and the canvas's
+/// camera leaves it to the line as it does any UI.
+pub(crate) fn aim_pointer(
     panel: Res<SidePanel>,
-    inspector: Res<Inspector>,
+    edges: CanvasEdges,
+    lines: Option<Res<DividerDrag>>,
     primary: Query<&Window, With<PrimaryWindow>>,
     inner_windows: Query<(Entity, &Window), With<IsInnerWindow>>,
     mut aim: ResMut<PaneAim>,
@@ -807,14 +908,18 @@ fn aim_pointer(
     let primary = primary.single().ok();
     let rect = primary
         .filter(|_| panel.open && panel.pane().is_some())
-        .map(|window| panel_viewport(window.size(), inspector.open));
-    let pointer = crate::camera::aim(
-        primary.and_then(Window::cursor_position),
-        rect,
-        inner_windows
-            .iter()
-            .map(|(entity, window)| (entity, window.cursor_position().is_some())),
-    );
+        .map(|window| panel_viewport(window.size(), edges.get()));
+    let pointer = if lines.is_some_and(|lines| lines.takes_pointer()) {
+        Aim::Canvas
+    } else {
+        crate::camera::aim(
+            primary.and_then(Window::cursor_position),
+            rect,
+            inner_windows
+                .iter()
+                .map(|(entity, window)| (entity, window.cursor_position().is_some())),
+        )
+    };
     let keys = inner_windows
         .iter()
         .find(|(_, window)| window.focused)
@@ -822,9 +927,95 @@ fn aim_pointer(
     aim.set_if_neq(PaneAim { pointer, keys });
 }
 
+/// The pane `aim` names, the window it is drawn in, and where its drawing
+/// is in that window, in logical pixels: the side panel's viewport in the
+/// main window, `primary`, or the whole of an inner window. `None` for the
+/// canvas, and for a pane or window that is not there.
+fn aimed_pane(
+    aim: Aim,
+    primary: Option<(Entity, &Window)>,
+    panel: &SidePanel,
+    edges: Edges,
+    registry: &InnerWindows,
+    windows: &Query<&Window>,
+) -> Option<(Entity, Entity, Rect)> {
+    match aim {
+        Aim::Canvas => None,
+        Aim::Panel => {
+            let (window, size) = primary.map(|(entity, window)| (entity, window.size()))?;
+            Some((panel.pane()?, window, panel_viewport(size, edges)))
+        }
+        Aim::Window(window) => {
+            let entry = registry.iter().find(|entry| entry.window == Some(window))?;
+            let size = windows.get(window).ok()?.size();
+            Some((entry.pane, window, Rect::from_corners(Vec2::ZERO, size)))
+        }
+    }
+}
+
+/// Works out which token of a pane the pointer is over, [`PaneHover`], as
+/// a click there would pick it ([`pick`], a token's badge counted while it
+/// is drawn): in the side panel's drawing, or in an inner window, which
+/// takes no clicks but shows a badge on hover all the same.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn hover_panes(
+    aim: Res<PaneAim>,
+    panel: Res<SidePanel>,
+    edges: CanvasEdges,
+    registry: Res<InnerWindows>,
+    primary: Query<(Entity, &Window), With<PrimaryWindow>>,
+    windows: Query<&Window>,
+    cameras: Query<(&PaneCamera, &Transform, &Projection)>,
+    panes: Query<&Pane>,
+    tokens: Query<(&TokenView, &Transform, &InPane, Has<CountShown>), Without<TokenOverflow>>,
+    mut hover: ResMut<PaneHover>,
+) {
+    let over = (|| {
+        let (root, window, rect) = aimed_pane(
+            aim.pointer,
+            primary.single().ok(),
+            &panel,
+            edges.get(),
+            &registry,
+            &windows,
+        )?;
+        let cursor = windows.get(window).ok()?.cursor_position()?;
+        let Some((_, camera, Projection::Orthographic(ortho))) =
+            cameras.iter().find(|(camera, _, _)| camera.0 == root)
+        else {
+            return None;
+        };
+        let pane = panes.get(root).ok()?;
+        let world = screen_to_world(
+            cursor - rect.min,
+            rect.size(),
+            camera.translation.truncate(),
+            ortho.scale,
+        );
+        let picked = pick(
+            pane.layout(),
+            world - pane.origin(),
+            tokens
+                .iter()
+                .filter(|(_, _, in_pane, _)| in_pane.0 == root)
+                .map(|(view, at, _, counted)| {
+                    (view.place, view.id, at.translation.truncate(), counted)
+                }),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+        );
+        match picked {
+            Selection::Token { token, .. } => Some((root, token)),
+            _ => None,
+        }
+    })();
+    hover.set_if_neq(PaneHover(over));
+}
+
 /// A press in a pane that may become a drag.
 #[derive(Debug, Clone, Copy)]
-struct PanePress {
+pub(crate) struct PanePress {
     /// The pane's root.
     pane: Entity,
     /// The window the drag is in: the main one for the side panel.
@@ -842,7 +1033,7 @@ struct PanePress {
 /// [`ZOOM_RANGE`](crate::ZOOM_RANGE) times the pane's fitting scale either
 /// way.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn pan_zoom_panes(
+pub(crate) fn pan_zoom_panes(
     mut wheel: MessageReader<MouseWheel>,
     mut pinch: MessageReader<PinchGesture>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -851,7 +1042,7 @@ fn pan_zoom_panes(
     legend: Option<Res<LegendDraft>>,
     aim: Res<PaneAim>,
     panel: Res<SidePanel>,
-    inspector: Res<Inspector>,
+    edges: CanvasEdges,
     registry: Res<InnerWindows>,
     primary: Query<(Entity, &Window), With<PrimaryWindow>>,
     all_windows: Query<&Window>,
@@ -859,21 +1050,8 @@ fn pan_zoom_panes(
     mut press: Local<Option<PanePress>>,
 ) {
     let primary = primary.single().ok();
-    // The pane a window shows, and where in it its drawing is.
-    let place_of = |aim: Aim| -> Option<(Entity, Entity, Rect)> {
-        match aim {
-            Aim::Canvas => None,
-            Aim::Panel => {
-                let (window, size) = primary.map(|(entity, window)| (entity, window.size()))?;
-                Some((panel.pane()?, window, panel_viewport(size, inspector.open)))
-            }
-            Aim::Window(window) => {
-                let entry = registry.iter().find(|entry| entry.window == Some(window))?;
-                let size = all_windows.get(window).ok()?.size();
-                Some((entry.pane, window, Rect::from_corners(Vec2::ZERO, size)))
-            }
-        }
-    };
+    let edges = edges.get();
+    let place_of = |aim: Aim| aimed_pane(aim, primary, &panel, edges, &registry, &all_windows);
     // An `F` typed into the speed control's box is nobody's.
     if key_pressed(&keys, ControlButton::Fit)
         && !draft.is_some_and(|draft| draft.editing())
@@ -990,13 +1168,15 @@ fn pan_zoom_panes(
 
 /// A left press and release in the side panel's drawing that moved less
 /// than [`CLICK_SLOP`] is a click in its pane, sent as a [`PaneClick`] in
-/// the pane's own coordinates.
+/// the pane's own coordinates. A press on the line at the panel's edge is
+/// the line's ([`PaneAim`]).
 #[allow(clippy::too_many_arguments)]
-fn click_side_panel(
+pub(crate) fn click_side_panel(
     buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     panel: Res<SidePanel>,
-    inspector: Res<Inspector>,
+    edges: CanvasEdges,
+    aim: Res<PaneAim>,
     cameras: Query<(&PaneCamera, &Transform, &Projection)>,
     panes: Query<&Pane>,
     mut clicks: MessageWriter<PaneClick>,
@@ -1012,8 +1192,9 @@ fn click_side_panel(
     let Some(cursor) = window.cursor_position() else {
         return;
     };
-    let rect = panel_viewport(window.size(), inspector.open);
-    if buttons.just_pressed(MouseButton::Left) && rect.contains(cursor) {
+    let rect = panel_viewport(window.size(), edges.get());
+    if buttons.just_pressed(MouseButton::Left) && rect.contains(cursor) && aim.pointer == Aim::Panel
+    {
         *press = Some(cursor);
     }
     if !buttons.just_released(MouseButton::Left) {

@@ -11,9 +11,9 @@ use petritype::style::Rgb;
 use petritype::{BuildError, Marking};
 use petritype_activity::{Delta, Entry, EventLog, Grid, Record, Thumbnail};
 use petritype_bevy::{
-    Activities, Executor, Ghosting, History, HistoryMode, LastSave, Layout, LayoutNode, LayoutRes,
-    NetActivity, NetFactory, NetRes, RecordSettings, ResetNet, RunMode, SaveRecord, StepPhase,
-    Stepper, Theme, ThumbnailImage, ThumbnailPlugin,
+    Activities, Executor, Ghosting, Histories, History, HistoryMode, LastSave, Layout, LayoutNode,
+    LayoutRes, NetActivity, NetFactory, NetRes, RecordSettings, ResetNet, RunMode, SaveRecord,
+    StepPhase, Stepper, Theme, ThumbnailImage, ThumbnailPlugin,
 };
 
 /// `A -> Move -> B -> Pass -> C`, seeded into `A`, resettable.
@@ -568,7 +568,7 @@ fn a_step_under_repeat_step_adds_a_bin_that_counts_it_and_the_ring_drops_the_old
     assert!(marked.iter().all(|&(first, last)| first <= last));
     assert_eq!(
         marked.last().map(|&(_, last)| last + 1),
-        Some(shown(&app).events_applied())
+        Some(applied(&app))
     );
     let first_firing = shown(&app).recorder().map(|r| r.dropped()).unwrap() + moved as u64;
 
@@ -605,13 +605,16 @@ fn the_record_flip_off_drops_the_recorders_and_a_new_bin_clears_them() {
     app.update();
     assert!(shown(&app).recorder().is_none(), "off: dropped");
     assert!(shown(&app).record().is_none());
-    assert!(shown(&app).log().is_none(), "and the log with it");
+    assert!(
+        app.world().resource::<Histories>().is_empty(),
+        "and the logs with it"
+    );
 
     record_settings(&mut app).on = true;
     app.update();
     let fresh = shown(&app).recorder().expect("on again: a fresh one");
     assert!(fresh.is_empty() && fresh.dropped() == 0);
-    let fresh = shown(&app).log().expect("and a fresh log");
+    let fresh = log(&app);
     assert!(fresh.is_empty() && fresh.dropped() == 0);
     assert_eq!(fresh.base().count(B), 1, "on the model as it stands");
     // Started on the model as it stands: B holds the token.
@@ -685,8 +688,7 @@ fn save_writes_the_canvas_record_under_the_directory_named_by_the_net_and_its_st
     assert_eq!(events, path.with_file_name(format!("{stem}.events.json")));
     let file = std::fs::File::open(&events).expect("the log's file is there");
     let back = EventLog::read_json(file).expect("it reads back");
-    let log = shown(&app).log().expect("logging by default");
-    assert_eq!(&back, log, "the same log");
+    assert_eq!(&back, log(&app), "the same log");
     assert!(back.len() >= 2, "the step's launch and distribute");
     std::fs::remove_dir_all(&directory).expect("cleaned up");
 }
@@ -694,7 +696,21 @@ fn save_writes_the_canvas_record_under_the_directory_named_by_the_net_and_its_st
 // ----- the event log ---------------------------------------------------------------
 
 fn log(app: &App) -> &EventLog {
-    shown(app).log().expect("logging by default")
+    let name = app
+        .world()
+        .resource::<Activities>()
+        .canvas_name()
+        .expect("a net on the canvas");
+    app.world()
+        .resource::<Histories>()
+        .log(name.as_deref())
+        .expect("logging by default")
+}
+
+/// The next position on the session's sequence: one past every event
+/// logged and every correction so far, the positions starting at 1.
+fn applied(app: &App) -> u64 {
+    app.world().resource::<Histories>().next_position()
 }
 
 fn history(app: &mut App) -> Mut<'_, History> {
@@ -721,10 +737,10 @@ fn a_repeat_step_logs_an_entry_per_event_each_inside_the_range_of_its_frames_bin
     // One entry per event, at the positions the bins mark, none skipped:
     // no correction, since the counts the view holds are the model's.
     assert_eq!(log.dropped(), 0);
-    assert_eq!(log.len() as u64, shown(&app).events_applied());
+    assert_eq!(log.len() as u64 + 1, applied(&app));
     assert_eq!(
         log.iter().map(|logged| logged.seq).collect::<Vec<_>>(),
-        (0..log.len() as u64).collect::<Vec<_>>()
+        (1..=log.len() as u64).collect::<Vec<_>>()
     );
     let mut kinds = Vec::new();
     for logged in log.iter() {
@@ -801,7 +817,7 @@ fn a_count_from_the_view_is_logged_only_when_it_changes_the_model() {
     let mut app = local(serial());
     app.update();
     let before = log(&app).len();
-    let applied = shown(&app).events_applied();
+    let applied = applied(&app);
     // A resync that moves the token and adds one: the counts change with no
     // event the model acts on.
     let mut marking = Marking::new();
@@ -866,12 +882,12 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
 
     history(&mut app).toggle();
     app.update();
-    history(&mut app).toggle_mode();
-    app.update();
     assert_eq!(
         app.world().resource::<History>().mode(),
-        HistoryMode::Events
+        HistoryMode::Events,
+        "on by event"
     );
+    app.update();
     let (first, last) = app
         .world()
         .resource::<History>()
@@ -893,7 +909,7 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
         }
     }
     assert!(log(&app).first() <= last, "still kept");
-    assert_eq!(app.world().resource::<History>().position(), last);
+    assert_eq!(app.world().resource::<History>().position(), Some(last));
     // Once the ring drops past it, it is at the oldest kept.
     for _ in 0..200 {
         app.update();
@@ -903,13 +919,93 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
     }
     let oldest = log(&app).first();
     assert!(oldest > last + 2);
-    assert_eq!(app.world().resource::<History>().position(), oldest);
+    assert_eq!(app.world().resource::<History>().position(), Some(oldest));
     // A new count of events starts a fresh log, and the history at its
     // newest.
     record_settings(&mut app).events = 6;
     app.update();
     assert_eq!(log(&app).capacity(), Some(6));
     assert!(log(&app).len() <= 2, "afresh: {}", log(&app).len());
+}
+
+/// What the history stands at: on, with nothing to show, its position, its
+/// range, and playing.
+fn standing_of(app: &App) -> (bool, bool, Option<u64>, Option<(u64, u64)>, bool) {
+    let history = app.world().resource::<History>();
+    (
+        history.is_on(),
+        history.has_nothing_to_show(),
+        history.position(),
+        history.range(),
+        history.is_playing(),
+    )
+}
+
+#[test]
+fn a_history_turned_on_with_nothing_recorded_names_no_position_moves_for_nothing_and_the_first_bin_or_entry_puts_it_at_the_newest()
+ {
+    for mode in [HistoryMode::Bins, HistoryMode::Events] {
+        let mut app = local(chain().expect("the net builds"));
+        // A bin of a second: no bin closes for some sixty frames; and no
+        // step yet, so the log holds no entry.
+        record_settings(&mut app).bin = Duration::from_secs(1);
+        app.update();
+        if mode == HistoryMode::Bins {
+            history(&mut app).toggle_mode();
+        }
+        assert_eq!(app.world().resource::<History>().mode(), mode);
+        history(&mut app).toggle();
+        app.update();
+        let nothing = (true, true, None, None, false);
+        assert_eq!(standing_of(&app), nothing, "{mode:?}");
+        let says = match mode {
+            HistoryMode::Bins => "no bin recorded yet",
+            HistoryMode::Events => "no event recorded yet",
+        };
+        assert_eq!(app.world().resource::<History>().time_text(), says);
+
+        // Each move does nothing, at once and frames later: the steps, the
+        // jump to the oldest, play and a seek anywhere.
+        {
+            let mut history = history(&mut app);
+            history.step_back();
+            history.step_forward();
+            history.jump_oldest();
+            history.toggle_play();
+            history.seek(0);
+            history.seek(23);
+        }
+        assert_eq!(standing_of(&app), nothing, "{mode:?}, at once");
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(standing_of(&app), nothing, "{mode:?}, frames later");
+        assert_eq!(app.world().resource::<History>().time_text(), says);
+
+        // The first bin or entry kept: at the newest, as when turned on.
+        if mode == HistoryMode::Events {
+            app.world_mut().resource_mut::<Stepper>().request_step();
+        }
+        let mut frames = 0;
+        while app.world().resource::<History>().range().is_none() {
+            app.update();
+            frames += 1;
+            assert!(frames < 100, "{mode:?}: something is kept");
+        }
+        let (on, empty, position, range, playing) = standing_of(&app);
+        let (_, last) = range.expect("a range");
+        assert_eq!(
+            (on, empty, position, playing),
+            (true, false, Some(last), false),
+            "{mode:?}"
+        );
+        let unit = match mode {
+            HistoryMode::Bins => "bin",
+            HistoryMode::Events => "net event",
+        };
+        let text = app.world().resource::<History>().time_text();
+        assert!(text.starts_with(&format!("{unit} {last}, ")), "{text}");
+    }
 }
 
 #[test]
@@ -925,37 +1021,46 @@ fn the_history_turns_on_at_the_newest_at_once_jumps_to_the_oldest_and_the_newest
     history(&mut app).jump_oldest();
     history(&mut app).jump_newest();
     assert!(!app.world().resource::<History>().is_on());
+    assert_eq!(
+        app.world().resource::<History>().mode(),
+        HistoryMode::Events,
+        "by event at first"
+    );
+    history(&mut app).toggle_mode();
+    assert_eq!(app.world().resource::<History>().mode(), HistoryMode::Bins);
     history(&mut app).toggle_mode();
     assert_eq!(
         app.world().resource::<History>().mode(),
         HistoryMode::Events
     );
+    // By time for what follows.
     history(&mut app).toggle_mode();
     assert_eq!(app.world().resource::<History>().mode(), HistoryMode::Bins);
     assert!(!app.world().resource::<History>().is_on());
 
     // On at the newest, with the range there at once, before a frame runs.
-    let (activities, settings) = {
+    let (activities, histories, settings) = {
         let world = app.world_mut();
         (
             world.remove_resource::<Activities>().expect("activities"),
+            world.remove_resource::<Histories>().expect("histories"),
             world.remove_resource::<RecordSettings>().expect("settings"),
         )
     };
     {
         let mut history = history(&mut app);
-        history.turn_on_at_newest(&activities, &settings);
+        history.turn_on_at_newest(&activities, &histories, &settings);
         assert!(history.is_on());
         let (first, last) = history.range().expect("bins at once");
         assert!(last > first + 2, "a few bins: {first} to {last}");
-        assert_eq!(history.position(), last, "at the newest");
+        assert_eq!(history.position(), Some(last), "at the newest");
         history.step_back();
-        assert_eq!(history.position(), last - 1, "a step acts at once");
+        assert_eq!(history.position(), Some(last - 1), "a step acts at once");
         // On already, it does nothing.
-        history.turn_on_at_newest(&activities, &settings);
-        assert_eq!(history.position(), last - 1);
+        history.turn_on_at_newest(&activities, &histories, &settings);
+        assert_eq!(history.position(), Some(last - 1));
         history.jump_oldest();
-        assert_eq!(history.position(), first, "the oldest kept");
+        assert_eq!(history.position(), Some(first), "the oldest kept");
         history.toggle_play();
         assert!(history.is_playing());
         // The newest is the live thumbnail: the history off, playing
@@ -965,6 +1070,7 @@ fn the_history_turns_on_at_the_newest_at_once_jumps_to_the_oldest_and_the_newest
         assert_eq!(history.range(), None, "the players dropped");
     }
     app.insert_resource(activities);
+    app.insert_resource(histories);
     app.insert_resource(settings);
     app.update();
     assert!(!app.world().resource::<History>().is_on());

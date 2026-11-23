@@ -6,9 +6,20 @@
 //! them, with Descend, Window and Panel buttons of its own, and what a peek
 //! into the one the side panel shows found (DESIGN §3.5, §6). Under a
 //! projection a place's count says how many of its tokens match, `N of M`
-//! (§3.6). It shows the live net while the canvas's drawing follows the
-//! history too, the one place on screen with token values, and its first
-//! row says `live` then, in the history frame's colour.
+//! (§3.6). While the canvas's drawing follows the history, a selected place
+//! or token of the canvas is shown as the history has it at the moment
+//! shown: a place's count and the tokens the history names in it with the
+//! labels they had, a token's label and colour then and the nets it held
+//! (or, for a token its place did not hold then, where it was by its net's
+//! log: in flight with the transition whose launch took it, taken by a
+//! firing or removed before then, or put there later, [`token_fate`]),
+//! under a first row saying `history` in the history frame's colour, and a
+//! last one saying that a token's full value is shown only for the live
+//! net, which the history never keeps. A place or a token selected in the
+//! side panel is shown the same way, from the side panel's net's own fold
+//! at the moment (DESIGN §3.14). The net as a whole and a transition are
+//! shown live then, under a first row saying `live`, except in a net the
+//! canvas shows from the history.
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
@@ -23,13 +34,15 @@ use std::collections::HashMap;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, Stepping, TokenId, TransitionId};
+use petritype_activity::Roster;
 use petritype_layout::PlaceKind;
 
-use crate::camera::{INSPECTOR_WIDTH, InspectorRoot, UiPointer};
+use crate::camera::{CanvasEdges, INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::controls::{BAR_HEIGHT, state_label, truncate};
 use crate::convert::ToBevy;
 use crate::filter::{TokenFilter, filter_text};
 use crate::groups::{group_count, group_members};
+use crate::histories::{Histories, NetHistory};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked};
 use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems};
@@ -40,7 +53,7 @@ use crate::render::{group_outline, place_outline};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
-use crate::thumbnail::{DrawingSource, ThumbnailSystems};
+use crate::thumbnail::{Activities, DrawingSource, History, ThumbnailSystems};
 use crate::view::{
     FilteredOut, GhostView, TokenOverflow, TransitionState, TransitionView, ViewIndex,
 };
@@ -213,10 +226,14 @@ struct PanelKey {
     /// Whether the canvas's drawing follows the history, which puts `live`
     /// over the rows.
     follows: bool,
+    /// Where the history stands while the drawing follows it: its moment,
+    /// and whether at a log's base.
+    moment: Option<(Option<u64>, bool)>,
 }
 
 /// The panel's root: a scrolling column on the right, below the bar,
-/// hidden until opened.
+/// hidden until opened, [`INSPECTOR_WIDTH`] wide until `show_panel` gives
+/// it the width it is drawn at.
 fn setup_panel(mut commands: Commands, theme: Res<Theme>) {
     let palette = theme.palette();
     commands.spawn((
@@ -244,19 +261,25 @@ fn setup_panel(mut commands: Commands, theme: Res<Theme>) {
     ));
 }
 
-/// Shows or hides the panel to match [`Inspector::open`].
-fn show_panel(inspector: Res<Inspector>, mut panel: Query<&mut Node, With<InspectorRoot>>) {
-    if !inspector.is_changed() {
-        return;
-    }
+/// Shows or hides the panel to match [`Inspector::open`], as wide as it is
+/// drawn ([`PanelWidths`](crate::PanelWidths)).
+pub(crate) fn show_panel(
+    inspector: Res<Inspector>,
+    edges: CanvasEdges,
+    mut panel: Query<&mut Node, With<InspectorRoot>>,
+) {
     let wanted = if inspector.open {
         Display::Flex
     } else {
         Display::None
     };
+    let width = Val::Px(edges.get().inspector);
     for mut node in &mut panel {
         if node.display != wanted {
             node.display = wanted;
+        }
+        if node.width != width {
+            node.width = width;
         }
     }
 }
@@ -272,6 +295,12 @@ fn refresh_panel(
     inspector: Res<Inspector>,
     stats: Res<FiringStats>,
     (mode, executor, theme, source): (Res<RunMode>, Res<Executor>, Res<Theme>, DrawingSource),
+    (histories, activities, history, folds): (
+        Option<Res<Histories>>,
+        Option<Res<Activities>>,
+        Option<Res<History>>,
+        Option<Res<crate::pane_history::PaneFolds>>,
+    ),
     index: Res<ViewIndex>,
     token_filter: Res<TokenFilter>,
     (side_panel, inner_nets, panes): (Res<SidePanel>, InnerNets, Query<&Pane>),
@@ -335,6 +364,17 @@ fn refresh_panel(
             .filter(|views| views.is_local())
             .map(|_| net.version()),
         follows: source.follows_history(),
+        moment: (source.follows_history()
+            || folds
+                .as_deref()
+                .is_some_and(crate::pane_history::PaneFolds::following))
+        .then(|| {
+            let history = history.as_deref();
+            (
+                history.and_then(History::moment),
+                history.is_some_and(History::at_base),
+            )
+        }),
     };
     if shown.as_ref() == Some(&key) && !stats.is_changed() && !token_filter.is_changed() {
         return;
@@ -342,6 +382,73 @@ fn refresh_panel(
     let follows = key.follows;
     *shown = Some(key);
 
+    // While the drawing follows the history, a place or a token of the
+    // canvas as the history has it.
+    let past = match (&selection, inner, source.history()) {
+        (Selection::Place(_) | Selection::Token { .. }, None, Some(fold)) => {
+            let held_by = activities
+                .as_deref()
+                .and_then(Activities::canvas_name)
+                .and_then(|name| histories.as_deref()?.get(name.as_deref()));
+            let moment = history.as_deref().and_then(History::moment);
+            Some(history_rows(
+                &net,
+                &selection,
+                fold,
+                source.tokens(),
+                held_by,
+                histories.as_deref().zip(moment),
+            ))
+        }
+        // The side panel's net at the moment, from its own fold, while
+        // the panes follow the history (DESIGN §3.14).
+        (Selection::Place(_) | Selection::Token { .. }, Some(view), _) => folds
+            .as_deref()
+            .and_then(|folds| folds.of_view(view))
+            .map(|fold| {
+                let held_by = histories.as_deref().and_then(|h| h.get(Some(&fold.net)));
+                let moment = history.as_deref().and_then(History::moment);
+                history_rows(
+                    &net,
+                    &selection,
+                    &fold.activity,
+                    Some(&fold.tokens),
+                    held_by,
+                    histories.as_deref().zip(moment),
+                )
+            }),
+        _ => None,
+    };
+    if let Some(mut content) = past {
+        content.insert(0, Row::new(RowKind::Live, "history"));
+        content.push(Row::new(RowKind::Heading, "Values"));
+        content.push(Row::new(RowKind::Body, FULL_VALUE_LIVE));
+        write_rows(
+            &mut commands,
+            root,
+            &content,
+            &theme,
+            &mut rows,
+            &mut texts,
+            &buttons,
+        );
+        return;
+    }
+    // The net the canvas shows from the history, as a whole or by a part
+    // the history's own rows do not cover: nothing of it is live.
+    if inner.is_none() && inner_views.is_some_and(Inners::canvas_is_kept) {
+        let content = kept_rows(&net, &selection);
+        write_rows(
+            &mut commands,
+            root,
+            &content,
+            &theme,
+            &mut rows,
+            &mut texts,
+            &buttons,
+        );
+        return;
+    }
     // The canvas's firing statistics and token filter are not the inner
     // net's.
     let none = TokenFilter::default();
@@ -364,9 +471,307 @@ fn refresh_panel(
     if follows {
         content.insert(0, Row::new(RowKind::Live, "live"));
     }
+    write_rows(
+        &mut commands,
+        root,
+        &content,
+        &theme,
+        &mut rows,
+        &mut texts,
+        &buttons,
+    );
+}
+
+/// What the inspector's last rows say of token values while it shows the
+/// history: the history keeps labels, never a token's full value.
+pub(crate) const FULL_VALUE_LIVE: &str =
+    "a token's full value is shown only for the live net: the history keeps its label alone";
+
+/// The rows for the net the canvas shows from the history (DESIGN §3.14)
+/// where the history's own rows do not apply: the net as a whole by its
+/// shape, or a transition, a group, a place or a token by name, under a
+/// first row saying `history`, and a last saying that nothing in it is
+/// live, which is why its counts, its firings and its tokens' values are
+/// not shown here.
+fn kept_rows(net: &NetView, selection: &Selection) -> Vec<Row> {
+    let body = |text: String| Row::new(RowKind::Body, text);
+    let mut rows = vec![Row::new(RowKind::Live, "history")];
+    match selection {
+        Selection::Transition(transition) => {
+            let name = net
+                .transitions()
+                .into_iter()
+                .find(|info| info.id == *transition)
+                .map_or_else(|| "<unknown>".to_string(), |info| info.name);
+            rows.push(Row::new(RowKind::Title, format!("Transition: {name}")));
+        }
+        Selection::Group(group) => {
+            rows.push(Row::new(RowKind::Title, format!("Group: {group}")));
+            let (places, transitions) = group_members(net, group);
+            rows.push(body(format!("places: {places}")));
+            rows.push(body(format!("transitions: {transitions}")));
+        }
+        Selection::Place(place) | Selection::Token { place, .. } => {
+            let name = net
+                .place(*place)
+                .map_or_else(|| "<unknown>".to_string(), |info| info.name);
+            rows.push(Row::new(RowKind::Title, format!("Place: {name}")));
+        }
+        Selection::None => {
+            rows.push(Row::new(RowKind::Title, "Inner net"));
+            rows.push(body(format!("places: {}", net.places().len())));
+            rows.push(body(format!("transitions: {}", net.transitions().len())));
+            rows.push(body(format!("edges: {}", net.edges().len())));
+        }
+    }
+    rows.push(body(crate::local_views::FROM_HISTORY.to_string()));
+    rows
+}
+
+/// The rows for a place or a token of the canvas as the history has it at
+/// the moment shown: `fold`'s count of the place and the tokens `tokens`
+/// names in it with their labels then, the rest counted as not named; a
+/// token's place, label and colour then, and the nets it held, as
+/// `held_by`, its net's history, knows them, with how many tokens they held
+/// then where the histories in `at` tell it.
+fn history_rows(
+    net: &NetView,
+    selection: &Selection,
+    fold: &petritype_activity::Activity,
+    tokens: Option<&Roster>,
+    held_by: Option<&NetHistory>,
+    at: Option<(&Histories, u64)>,
+) -> Vec<Row> {
+    let body = |text: String| Row::new(RowKind::Body, text);
+    let place_name = |place: PlaceId| {
+        net.place(place)
+            .map_or_else(|| "<unknown>".to_string(), |info| info.name)
+    };
+    let mut rows = Vec::new();
+    match *selection {
+        Selection::Place(place) => {
+            rows.push(Row::new(
+                RowKind::Title,
+                format!("Place: {}", place_name(place)),
+            ));
+            let count = fold.place(place).map_or(0, |p| p.count);
+            rows.push(body(format!("count: {count}")));
+            let named = tokens.map_or(&[][..], |tokens| tokens.tokens(place));
+            rows.push(Row::new(RowKind::Heading, "Tokens"));
+            if count == 0 {
+                rows.push(body("none".to_string()));
+            }
+            for &token in named.iter().take(count.min(TOKEN_ROWS)) {
+                let label = tokens
+                    .and_then(|tokens| tokens.look(token))
+                    .map_or_else(|| "(no label kept)".to_string(), |look| look.label.clone());
+                rows.push(body(format!(
+                    "{} {}",
+                    token_number(token),
+                    truncate(&label, ROW_LABEL_CHARS)
+                )));
+            }
+            let unnamed = count.saturating_sub(named.len().min(count));
+            if unnamed > 0 {
+                rows.push(body(format!("{unnamed} more the history does not name")));
+            }
+        }
+        Selection::Token { place, token } => {
+            rows.push(Row::new(
+                RowKind::Title,
+                format!("Token {}", token_number(token)),
+            ));
+            rows.push(body(format!("place: {}", place_name(place))));
+            let named = tokens.is_some_and(|tokens| tokens.tokens(place).contains(&token));
+            if !named {
+                let fate = match (held_by, at) {
+                    (Some(history), Some((_, moment))) => token_fate(history.log(), moment, token),
+                    _ => TokenFate::Unnamed,
+                };
+                let transition = |id: TransitionId| {
+                    fold.transition_name(id)
+                        .map_or_else(|| format!("transition {}", id.index()), str::to_owned)
+                };
+                rows.push(body(fate_text(fate, &place_name(place), transition)));
+                return rows;
+            }
+            let look = tokens.and_then(|tokens| tokens.look(token));
+            if let Some(colour) = look.and_then(|look| look.colour) {
+                rows.push(body(format!("colour: {colour}")));
+            }
+            let nets = held_by.map_or(&[][..], |history| history.carried(token));
+            if !nets.is_empty() {
+                let inside = at.and_then(|(histories, moment)| {
+                    nets.iter()
+                        .map(|id| histories.count_at(id, moment))
+                        .sum::<Option<usize>>()
+                });
+                if let Some(count) = inside {
+                    rows.push(body(format!(
+                        "inside: {}",
+                        crate::filter::count_text(count)
+                    )));
+                }
+            }
+            rows.push(Row::new(RowKind::Heading, "Label"));
+            rows.push(Row::new(
+                RowKind::Block,
+                look.map_or_else(
+                    || "(no label kept)".to_string(),
+                    |look| truncate(&look.label, BLOCK_CHARS),
+                ),
+            ));
+            if !nets.is_empty() {
+                rows.push(Row::new(RowKind::Heading, "Inner nets"));
+                for id in nets {
+                    rows.push(body(format!("net {id}")));
+                }
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
+/// What the inspector says of a token the history cannot name at the
+/// moment shown, past the first page of a place read by pages or after a
+/// correction of its count.
+pub(crate) const NOT_NAMED: &str = "The history does not name this token at this moment.";
+
+/// Where a token the history does not name in its place at the moment
+/// shown is then, by its net's log: what the inspector says of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenFate {
+    /// A launch of this transition took it, and it had not landed.
+    InFlight(TransitionId),
+    /// A firing of this transition took it, or for `None` it was removed,
+    /// before then.
+    Taken(Option<TransitionId>),
+    /// It was put down after then.
+    NotYet,
+    /// The log does not say: the history cannot name it.
+    Unnamed,
+}
+
+/// What the inspector says of a token the history does not name in
+/// `place` at the moment shown, by its `fate`, a transition named by
+/// `transition`: in flight with it, taken by it or removed before then,
+/// put there later, or that the history cannot name it.
+pub(crate) fn fate_text(
+    fate: TokenFate,
+    place: &str,
+    transition: impl Fn(TransitionId) -> String,
+) -> String {
+    match fate {
+        TokenFate::InFlight(id) => format!(
+            "In flight at this moment, with {}: taken from {place} and not yet put down.",
+            transition(id)
+        ),
+        TokenFate::Taken(Some(id)) => format!(
+            "Not in {place} at this moment: {} took it before then.",
+            transition(id)
+        ),
+        TokenFate::Taken(None) => {
+            format!("Not in {place} at this moment: it was removed before then.")
+        }
+        TokenFate::NotYet => format!("Not in {place} yet at this moment: it is put there later."),
+        TokenFate::Unnamed => NOT_NAMED.to_string(),
+    }
+}
+
+/// Where `token` stood at `moment` by `log`, the history of its net: each
+/// entry up to the moment that names it, in order, says where it went; a
+/// launch that took it keeps it in flight until that transition lands or
+/// fails; one put down only after the moment is not there yet. A token's
+/// id is never reused within a net, so its place does not matter.
+pub(crate) fn token_fate(
+    log: &petritype_activity::EventLog,
+    moment: u64,
+    token: TokenId,
+) -> TokenFate {
+    use petritype_activity::Entry;
+    let has = |tokens: &[(PlaceId, TokenId)]| tokens.iter().any(|(_, t)| *t == token);
+    let mut fate: Option<TokenFate> = None;
+    let mut present = false;
+    for logged in log.iter() {
+        if logged.seq > moment {
+            let put = match &logged.entry {
+                Entry::Fired { produced, .. } | Entry::Distributed { produced, .. } => {
+                    has(produced)
+                }
+                Entry::Added { token: t, .. } => *t == token,
+                _ => false,
+            };
+            if fate.is_none() && !present && put {
+                return TokenFate::NotYet;
+            }
+            continue;
+        }
+        match &logged.entry {
+            Entry::Launched {
+                transition,
+                consumed,
+            } if has(consumed) => fate = Some(TokenFate::InFlight(*transition)),
+            Entry::Fired {
+                transition,
+                consumed,
+                produced,
+            } => {
+                if has(consumed) {
+                    fate = Some(TokenFate::Taken(Some(*transition)));
+                } else if has(produced) {
+                    (fate, present) = (None, true);
+                }
+            }
+            Entry::Distributed {
+                transition,
+                produced,
+            } => {
+                if fate == Some(TokenFate::InFlight(*transition)) {
+                    fate = Some(TokenFate::Taken(Some(*transition)));
+                } else if has(produced) {
+                    (fate, present) = (None, true);
+                }
+            }
+            Entry::Failed {
+                transition,
+                consumed,
+                restored,
+                ..
+            } if has(consumed) || fate == Some(TokenFate::InFlight(*transition)) => {
+                if *restored {
+                    (fate, present) = (None, true);
+                } else {
+                    fate = Some(TokenFate::Taken(Some(*transition)));
+                }
+            }
+            Entry::Added { token: t, .. } | Entry::Mutated { token: t, .. } if *t == token => {
+                (fate, present) = (None, true);
+            }
+            Entry::Removed { token: t, .. } if *t == token => {
+                fate = Some(TokenFate::Taken(None));
+            }
+            _ => {}
+        }
+    }
+    fate.unwrap_or(TokenFate::Unnamed)
+}
+
+/// Writes `content` into the panel's rows: each row's text, size, colour,
+/// margin and buttons, the rows it needs made and the rest hidden.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn write_rows(
+    commands: &mut Commands,
+    root: Entity,
+    content: &[Row],
+    theme: &Theme,
+    rows: &mut Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
+    texts: &mut Query<(&mut Text, &mut TextFont, &mut TextColor, &mut Paint), With<PanelText>>,
+    buttons: &Query<&NetButtons>,
+) {
     let palette = theme.palette();
     let mut used = vec![false; content.len()];
-    for (entity, row, mut node, children) in &mut rows {
+    for (entity, row, mut node, children) in rows.iter_mut() {
         let Some(wanted) = content.get(row.0) else {
             if node.display != Display::None {
                 node.display = Display::None;
@@ -406,7 +811,7 @@ fn refresh_panel(
                     commands.entity(child).despawn();
                 }
                 if let Some(net) = wanted {
-                    spawn_net_buttons(&mut commands, entity, net, &palette);
+                    spawn_net_buttons(commands, entity, net, &palette);
                 }
             }
         }
@@ -444,7 +849,7 @@ fn refresh_panel(
             ChildOf(row),
         ));
         if let Some(net) = wanted.kind.buttons() {
-            spawn_net_buttons(&mut commands, row, net, &palette);
+            spawn_net_buttons(commands, row, net, &palette);
         }
     }
 }
@@ -1107,6 +1512,14 @@ fn panel_rows(
                 ));
                 return rows;
             }
+            // The tokens its nets hold between them, which its badge shows,
+            // as a subnet place's and a group's are said.
+            if let Some(count) = net.inner_count(place, token) {
+                rows.push(body(format!(
+                    "inside: {}",
+                    crate::filter::count_text(count)
+                )));
+            }
             if let Some(keys) = net.keys(place, token).filter(|keys| !keys.is_empty()) {
                 rows.push(Row::new(RowKind::Heading, "Keys"));
                 for (name, value) in keys.iter() {
@@ -1416,6 +1829,104 @@ mod tests {
         rows.iter().map(|row| row.text.as_str()).collect()
     }
 
+    /// The panel's rows as drawn, in order, the hidden ones left out.
+    fn drawn_rows(app: &mut App) -> Vec<String> {
+        let mut rows = app.world_mut().query::<(&PanelRow, &Node, &Children)>();
+        let mut found: Vec<(usize, Entity, bool)> = rows
+            .iter(app.world())
+            .map(|(row, node, children)| (row.0, children[0], node.display != Display::None))
+            .collect();
+        found.sort_by_key(|(k, _, _)| *k);
+        found
+            .into_iter()
+            .filter(|(_, _, shown)| *shown)
+            .filter_map(|(_, text, _)| app.world().get::<Text>(text).map(|text| text.0.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_inspector_shows_the_historys_tokens_while_the_history_is_on_and_the_live_ones_when_off()
+    {
+        use std::time::Duration;
+
+        use bevy::time::TimeUpdateStrategy;
+        use petritype::{NetBuilder, TakeEdge};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Pace, Stepper};
+        use crate::thumbnail::{History, HistoryMode, ThumbnailPlugin};
+
+        let mut b = NetBuilder::new();
+        let door = b.place::<String>("Door");
+        let seats = b.place::<String>("Seats");
+        b.seed(door, ["ann".to_string(), "bob".to_string()]);
+        b.transition("Sit", (TakeEdge(door),), (seats,), |p: String| (p,));
+        let net = b.build().expect("it builds");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Inline)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        app.update();
+        // Ann sits, and the door holds bob alone.
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..8 {
+            app.update();
+        }
+        *app.world_mut().resource_mut::<Selection>() = Selection::Place(door.id());
+        app.update();
+        let live = drawn_rows(&mut app);
+        assert!(live.contains(&"Place: Door".to_string()), "{live:?}");
+        assert!(live.contains(&"count: 1".to_string()), "{live:?}");
+        assert!(!live.iter().any(|row| row.contains("ann")), "{live:?}");
+
+        // The history by event, at its base: both at the door, with the
+        // labels they had, under `history`, and the line on full values.
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            assert_eq!(history.mode(), HistoryMode::Events, "by event at first");
+            history.toggle();
+        }
+        app.update();
+        {
+            let mut history = app.world_mut().resource_mut::<History>();
+            history.jump_oldest();
+            history.step_back();
+        }
+        app.update();
+        app.update();
+        let past = drawn_rows(&mut app);
+        assert_eq!(
+            past.first().map(String::as_str),
+            Some("history"),
+            "{past:?}"
+        );
+        assert!(past.contains(&"count: 2".to_string()), "{past:?}");
+        assert!(past.iter().any(|row| row.ends_with("\"ann\"")), "{past:?}");
+        assert!(past.iter().any(|row| row.ends_with("\"bob\"")), "{past:?}");
+        assert_eq!(past.last().map(String::as_str), Some(FULL_VALUE_LIVE));
+
+        // Off: the live net again.
+        app.world_mut().resource_mut::<History>().toggle();
+        app.update();
+        app.update();
+        let again = drawn_rows(&mut app);
+        assert!(again.contains(&"count: 1".to_string()), "{again:?}");
+        assert_ne!(again.first().map(String::as_str), Some("history"));
+        let _ = seats;
+    }
+
     #[test]
     fn a_token_that_holds_nets_lists_them_and_how_to_descend() {
         use crate::remote::testing::live_city;
@@ -1436,6 +1947,11 @@ mod tests {
             0,
         );
         let shown = texts(&rows);
+        assert_eq!(
+            shown[..3],
+            ["Token #1", "place: Depot", "inside: 3 tokens"],
+            "the count its badge shows"
+        );
         let at = shown
             .iter()
             .position(|t| *t == "Inner nets")
@@ -1466,6 +1982,10 @@ mod tests {
             0,
         );
         assert!(!texts(&rows).contains(&"Inner nets"));
+        assert!(
+            !texts(&rows).iter().any(|t| t.starts_with("inside:")),
+            "{rows:?}"
+        );
     }
 
     #[test]
@@ -1529,6 +2049,7 @@ mod tests {
             0,
         );
         let shown = texts(&rows);
+        assert!(shown.contains(&"inside: 2 tokens"), "{shown:?}");
         assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
         assert!(shown.contains(&"Enter: descend"), "{shown:?}");
         assert!(
@@ -1628,6 +2149,57 @@ mod tests {
         assert_eq!(
             texts(&rows),
             ["Group: Nope", "This group is not in the net."]
+        );
+    }
+
+    /// The net the canvas shows from the history (DESIGN §3.14), as a whole
+    /// or by a transition, a group or a place the history's own rows do not
+    /// cover: under `history`, its shape by name, never a live count, and
+    /// a last row saying why.
+    #[test]
+    fn a_net_shown_from_the_history_says_by_name_what_is_selected_and_that_nothing_is_live() {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let hall = b.group("Hall");
+        let door = b.place::<u32>("Door");
+        let seats = b.place::<u32>("Seats");
+        b.in_group(hall, door);
+        b.seed(door, [1, 2]);
+        b.transition("Sit", (TakeEdge(door),), (seats,), |n: u32| (n,));
+        let net = b.build().expect("a net");
+        let view = NetView::of_local(&net);
+        let from_history = crate::local_views::FROM_HISTORY;
+        assert_eq!(
+            texts(&kept_rows(&view, &Selection::None)),
+            [
+                "history",
+                "Inner net",
+                "places: 2",
+                "transitions: 1",
+                "edges: 2",
+                from_history
+            ]
+        );
+        assert_eq!(
+            texts(&kept_rows(
+                &view,
+                &Selection::Transition(TransitionId::new(0))
+            )),
+            ["history", "Transition: Sit", from_history]
+        );
+        assert_eq!(
+            texts(&kept_rows(&view, &Selection::Group("Hall".into()))),
+            [
+                "history",
+                "Group: Hall",
+                "places: 1",
+                "transitions: 0",
+                from_history
+            ]
+        );
+        assert_eq!(
+            texts(&kept_rows(&view, &Selection::Place(door.id()))),
+            ["history", "Place: Door", from_history]
         );
     }
 
@@ -1779,6 +2351,10 @@ mod tests {
             )
         };
         let first = rows(&remote, 0);
+        assert!(
+            texts(&first).contains(&"inside: 5 tokens"),
+            "both nets' tokens, as the badge counts them: {first:?}"
+        );
         let at = texts(&first)
             .iter()
             .position(|t| *t == "Inner nets")

@@ -1,7 +1,8 @@
 //! The canvas's drawing while it follows the [`History`]: the history
 //! discs in place of the live tokens, the frame round the canvas with the
-//! history's position captioned under the bar, and the panes veiled to
-//! half opacity.
+//! history's position captioned under the bar. The panes beside it follow
+//! the same moment, each drawn from its own net's history
+//! (`pane_history.rs`).
 //!
 //! Whether the drawing follows is [`DrawingSource`]'s to say, the one place
 //! that decides: while the history shows a fold and
@@ -16,7 +17,7 @@
 //! step machine, which waits on tweens, goes on as before; and each place
 //! shown holds a [`HistoryDisc`] per token the fold counts there, at the
 //! slots the live tokens take at rest, as many as a place has room to draw
-//! ([`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)), with no label or badge.
+//! ([`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)), with no label, ring or badge.
 //! When it stops, the discs go and the live tokens show where they are.
 //! [`RenderPlugin`](crate::RenderPlugin) gives each disc the theme's plain
 //! token disc, and a disc fading in or out a material of its own.
@@ -52,7 +53,7 @@
 //! stands. A closed box on the canvas is lit as the fold's levels light
 //! the transitions it hides, `render.rs`'s to draw.
 //!
-//! The frame and the veils are Bevy UI, added by `RenderPlugin`. The frame
+//! The frame is Bevy UI, added by `RenderPlugin`. It
 //! shows while the history is on and `RecordSettings::drawing` is on,
 //! before the history's first fold too, so that it comes in the same frame
 //! as the thumbnail panel's outline; the drawing follows once there is a
@@ -62,13 +63,13 @@
 //! of the inspector and the side panel while they are open. It has a 2
 //! pixel inset border in the theme's active colour, and a caption centred
 //! under the bar (the legend has the top-left and the inspector the
-//! right): the history's time text, `bin 1234, 0:12.3` or `event 5678,
-//! 0:12.3`, as the thumbnail's controls say it, and by event a second line
+//! right): the history's time text, `bin 1234, 0:12.3` or `net event 5678,
+//! 0:12.3`, as the history player's line says it, or while nothing is
+//! recorded yet in the mode shown `no bin recorded yet` or `no event
+//! recorded yet`, with no position and no second line; and by event a second line
 //! saying what the entry at the position is, with the net's names:
-//! `fired dispatch: inbox -2, queue +1`. Each pane camera gets a veil, a node
-//! over its drawing in the colour the drawing is cleared to at half alpha,
-//! under the camera's other UI: shown, the pane reads at half opacity, so
-//! that the live panes and the canvas's past are told apart.
+//! `fired dispatch: inbox -2, queue +1`. The panes are not veiled: they
+//! show the same moment (DESIGN §3.14).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -79,25 +80,21 @@ use petritype::{PlaceId, TokenId, TransitionId};
 use petritype_activity::{Activity, Entry};
 use petritype_layout::{GhostSide, Layout, LayoutNode};
 
-use crate::camera::{canvas_left_inset, canvas_right_inset};
+use crate::camera::CanvasEdges;
 use crate::controls::{BAR_FONT_SIZE, BAR_HEIGHT, TOOLTIP_CHARS, truncate};
 use crate::convert::ToBevy;
-use crate::filter::FilterBar;
-use crate::inner_views::SidePanel;
+use crate::histories::Histories;
+use crate::inner_nets::InnerNets;
 use crate::mirror::{LayoutRes, TOKEN_Z};
-use crate::pane_render::PaneCamera;
 use crate::route;
-use crate::selection::Inspector;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Activities, DrawingSource, History, HistoryMode, RecordSettings};
-use crate::view::{Departing, InPane, TokenView, Tween, ViewIndex};
+use crate::view::{Departing, InPane, TokenColour, TokenView, Tween, ViewIndex};
 
 /// How thick the frame's border is, in logical pixels.
 const FRAME_BORDER: f32 = 2.0;
 /// How far the caption stands below the bar, in logical pixels.
 const CAPTION_GAP: f32 = 4.0;
-/// How opaque a pane's veil is: the pane drawn at half opacity.
-const VEIL_ALPHA: f32 = 0.5;
 
 /// How long a step of the history by event moves its discs: 350 ms. Under
 /// play a motion takes the dwell instead, so that the discs arrive as the
@@ -111,20 +108,42 @@ const LEG: f32 = 0.4;
 /// A disc the canvas draws in a place while its drawing follows the
 /// [`History`]: one per token the history's fold counts in the place, at
 /// the slot the `slot`th token takes at rest, up to the
-/// [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY) a place has room for. The log
-/// keeps ids and counts and no values, so a disc carries no label and no
-/// badge, has no tooltip, and is never picked. A disc with a [`Motion`] is
-/// on its way to this slot, and rests there when the motion ends.
+/// [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY) a place has room for. A disc
+/// whose token the history names at the moment shown stands for it, with
+/// a [`HistoryToken`]: drawn in the colour it had, ringed when it held
+/// nets then, its label in the tooltip, and picked by a click as a live
+/// token is. One the history cannot name, past the first page of a place
+/// read by pages or after a correction of the place's count, is a plain
+/// disc with no tooltip, never picked. A disc with a [`Motion`] is on its
+/// way to this slot, and rests there when the motion ends.
 ///
 /// Spawned and despawned by [`ThumbnailPlugin`](crate::ThumbnailPlugin) to
 /// match the fold's counts, headless, like the mirror's view entities;
-/// [`RenderPlugin`](crate::RenderPlugin) draws it as a plain token.
+/// [`RenderPlugin`](crate::RenderPlugin) draws it as a token.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryDisc {
     /// The place it is drawn in.
     pub place: PlaceId,
     /// Which of the place's token slots it takes, from 0.
     pub slot: usize,
+}
+
+/// The token a [`HistoryDisc`] stands for at the moment the history shows,
+/// as the history names it: its id, the label it had, cut to
+/// [`RecordSettings::label_cap`](crate::RecordSettings::label_cap), the
+/// colour it had, and the inner nets it held, by their ids, for a disc
+/// that wears the ring. Kept on the disc by
+/// [`ThumbnailPlugin`](crate::ThumbnailPlugin) as the history moves.
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct HistoryToken {
+    /// The token.
+    pub token: TokenId,
+    /// Its label at the moment shown, or `None` when the history kept none.
+    pub label: Option<String>,
+    /// Its colour at the moment shown, when it had one.
+    pub colour: Option<Color>,
+    /// The inner nets it held, by their ids: what a double-click opens.
+    pub nets: Vec<String>,
 }
 
 /// A disc on a transition the history's fold has in flight, at its centre:
@@ -318,8 +337,10 @@ pub(crate) struct HiddenForHistory;
 /// asks. Kept by [`ThumbnailPlugin`](crate::ThumbnailPlugin).
 #[derive(Resource, Debug, Default)]
 pub(crate) struct Replay {
-    /// The history's mode and position, or `None` while the drawing did not
-    /// follow it.
+    /// The history's mode and how far it stood, the entries applied by
+    /// event (the base before the oldest entry one fewer than the oldest),
+    /// the bin's position plus one by time; or `None` while the drawing did
+    /// not follow it.
     last: Option<(HistoryMode, u64)>,
     /// Whether the history was playing.
     playing: bool,
@@ -378,6 +399,7 @@ pub(crate) fn follow_tokens(
     mut commands: Commands,
     source: DrawingSource,
     (history, record, time): (Res<History>, Res<RecordSettings>, Res<Time>),
+    (histories, activities): (Res<Histories>, Res<Activities>),
     mut replay: ResMut<Replay>,
     layout: Res<LayoutRes>,
     index: Res<ViewIndex>,
@@ -389,7 +411,7 @@ pub(crate) fn follow_tokens(
             Without<HiddenForHistory>,
         ),
     >,
-    hidden: Query<(Entity, Option<&Visibility>), With<HiddenForHistory>>,
+    hidden: Query<(Entity, Option<&Visibility>), (With<HiddenForHistory>, Without<InPane>)>,
     mut discs: Query<
         (
             Entity,
@@ -398,14 +420,16 @@ pub(crate) fn follow_tokens(
             Option<&Motion>,
             &mut Transform,
             Option<&mut Visibility>,
+            Option<&HistoryToken>,
         ),
         (
             Or<(With<HistoryDisc>, With<InFlightDisc>, With<Motion>)>,
             Without<HiddenForHistory>,
+            Without<InPane>,
         ),
     >,
 ) {
-    let Some(fold) = source.history() else {
+    let (Some(fold), Some(position)) = (source.history(), history.position()) else {
         for (entity, ..) in &discs {
             commands.entity(entity).despawn();
         }
@@ -425,8 +449,38 @@ pub(crate) fn follow_tokens(
             .insert((HiddenForHistory, Visibility::Hidden));
     }
     let now = time.elapsed();
-    let at = (history.mode(), history.position());
+    // By event, the base before the oldest entry is one step before it: a
+    // count of the entries applied, which a step moves by one.
+    let at = (
+        history.mode(),
+        if history.at_base() {
+            position
+        } else {
+            position + 1
+        },
+    );
     let moved = replay.last != Some(at);
+    // The token each slot's disc stands for, as the history names it.
+    let roster = source.tokens();
+    let held_by = activities
+        .canvas_name()
+        .and_then(|name| histories.get(name.as_deref()));
+    let named = |rest: Rest| -> Option<HistoryToken> {
+        let Rest::Place(place, slot) = rest else {
+            return None;
+        };
+        let roster = roster?;
+        let token = *roster.tokens(place).get(slot)?;
+        let look = roster.look(token);
+        Some(HistoryToken {
+            token,
+            label: look.map(|look| look.label.clone()),
+            colour: look
+                .and_then(|look| look.colour)
+                .map(|petritype::style::Rgb(red, green, blue)| Color::srgb_u8(red, green, blue)),
+            nets: held_by.map_or_else(Vec::new, |history| history.carried(token).to_vec()),
+        })
+    };
     let mut all: Vec<Disc> = discs
         .iter()
         .map(|(entity, disc, held, motion, ..)| {
@@ -466,7 +520,7 @@ pub(crate) fn follow_tokens(
         // The entry stepped over: the one now shown, or back, the one left.
         let entry = history
             .events()
-            .and_then(|events| events.get(if forward { at.1 } else { at.1 + 1 }));
+            .and_then(|events| events.get(if forward { at.1 - 1 } else { at.1 }));
         let flying = |transition: TransitionId| {
             if forward {
                 replay.in_flight.contains(&transition)
@@ -526,6 +580,7 @@ pub(crate) fn follow_tokens(
             Visibility::Hidden
         };
         let at = at.extend(TOKEN_Z);
+        let wanted = named(disc.rest);
         let Some(entity) = disc.entity else {
             let mut spawned = commands.spawn((
                 Transform::from_translation(at),
@@ -544,11 +599,37 @@ pub(crate) fn follow_tokens(
             if let Some(motion) = disc.motion {
                 spawned.insert(motion);
             }
+            if let Some(colour) = wanted.as_ref().and_then(|token| token.colour) {
+                spawned.insert(TokenColour(colour));
+            }
+            if let Some(token) = wanted {
+                spawned.insert(token);
+            }
             continue;
         };
-        let Ok((_, _, _, _, mut transform, shown)) = discs.get_mut(entity) else {
+        let Ok((_, _, _, _, mut transform, shown, standing_for)) = discs.get_mut(entity) else {
             continue;
         };
+        if standing_for != wanted.as_ref() {
+            let colour = wanted.as_ref().and_then(|token| token.colour);
+            let mut entity = commands.entity(entity);
+            match colour {
+                Some(colour) => {
+                    entity.insert(TokenColour(colour));
+                }
+                None => {
+                    entity.remove::<TokenColour>();
+                }
+            }
+            match wanted {
+                Some(token) => {
+                    entity.insert(token);
+                }
+                None => {
+                    entity.remove::<HistoryToken>();
+                }
+            }
+        }
         if transform.translation != at {
             transform.translation = at;
         }
@@ -642,7 +723,7 @@ fn settle(all: &mut Vec<Disc>, fold: &Activity, layout: &Layout, index: &ViewInd
 /// How many of `count` tokens `place` has slots to draw: none for a port
 /// drawn in its subnet place's box, which is no node of the layout and
 /// holds no discs, as it holds no tokens out there (DESIGN §3.12).
-fn drawn(layout: &Layout, place: PlaceId, count: usize) -> usize {
+pub(crate) fn drawn(layout: &Layout, place: PlaceId, count: usize) -> usize {
     if layout.placement(LayoutNode::Place(place)).is_none() {
         return 0;
     }
@@ -1293,18 +1374,11 @@ struct HistoryFrame;
 #[derive(Component, Debug)]
 struct HistoryCaption;
 
-/// A veil over a pane camera's drawing, which it names, shown while the
-/// canvas's drawing follows the history.
-#[derive(Component, Debug)]
-struct PaneVeil(Entity);
-
-/// The frame, the caption's text and the panes' veils. Added by
+/// The frame and the caption's text. Added by
 /// [`RenderPlugin`](crate::RenderPlugin).
 pub(crate) fn build(app: &mut App) {
-    app.add_systems(Startup, spawn_frame).add_systems(
-        Update,
-        (show_frame, veil_panes).after(crate::thumbnail::ThumbnailSystems),
-    );
+    app.add_systems(Startup, spawn_frame)
+        .add_systems(Update, show_frame.after(crate::thumbnail::ThumbnailSystems));
 }
 
 /// Spawns the frame, not displayed, and the caption's text in it.
@@ -1365,19 +1439,24 @@ fn spawn_frame(mut commands: Commands, theme: Res<Theme>) {
 /// and right edges at the canvas's; and writes the caption's text: the
 /// history's time text, and by event a second line for the entry at the
 /// position.
+#[allow(clippy::too_many_arguments)]
 fn show_frame(
     record: Option<Res<RecordSettings>>,
     history: Option<Res<History>>,
     activities: Option<Res<Activities>>,
     theme: Res<Theme>,
-    (inspector, side, filter_bar): (Res<Inspector>, Res<SidePanel>, Res<FilterBar>),
+    edges: CanvasEdges,
+    (source, inner): (DrawingSource, InnerNets),
     mut frames: Query<(&mut Node, &mut BorderColor), With<HistoryFrame>>,
     mut captions: Query<&mut Text, With<HistoryCaption>>,
 ) {
+    // A net shown from the history is the history's to draw, whatever the
+    // drawing is set to.
+    let kept = source.canvas_is_kept();
     let history = history
         .as_deref()
         .filter(|history| history.is_on())
-        .filter(|_| record.as_deref().is_none_or(|record| record.drawing));
+        .filter(|_| kept || record.as_deref().is_none_or(|record| record.drawing));
     let display = if history.is_some() {
         Display::Flex
     } else {
@@ -1387,8 +1466,9 @@ fn show_frame(
     // The canvas's left edge, as the legend takes it; and its right edge,
     // as the thumbnail's stack takes it, the side panel's drawing being
     // rendered by its own camera over this UI.
-    let left = Val::Px(canvas_left_inset(filter_bar.open));
-    let right = Val::Px(canvas_right_inset(inspector.open, side.open));
+    let edges = edges.get();
+    let left = Val::Px(edges.left);
+    let right = Val::Px(edges.right());
     for (mut node, mut border) in &mut frames {
         if node.display != display {
             node.display = display;
@@ -1407,7 +1487,13 @@ fn show_frame(
         return;
     };
     let names = activities.as_deref().and_then(Activities::canvas);
-    let text = caption_text(history, names.map(|shown| shown.activity()));
+    let edge = kept
+        .then(|| {
+            let net = activities.as_deref()?.canvas_name()??;
+            kept_edge(history, inner.get()?, &net)
+        })
+        .flatten();
+    let text = caption_text(history, names.map(|shown| shown.activity()), edge);
     for mut caption in &mut captions {
         if caption.0 != text {
             caption.0.clone_from(&text);
@@ -1415,24 +1501,71 @@ fn show_frame(
     }
 }
 
+/// What the caption says of a net shown from the history before its first
+/// event, a moment before it was first seen among them: it is shown as it
+/// began (DESIGN §3.14).
+pub(crate) const KEPT_BEFORE_FIRST: &str = "before its first event the net is shown as it began";
+/// What it says at the last event of such a net that is gone now.
+pub(crate) const KEPT_ENDED: &str = "its last event: the net ended after it";
+/// What it says at the last event of such a net that the connection
+/// follows nothing holding now, gone or out of sight.
+pub(crate) const KEPT_LAST_HEARD: &str = "its last event: nothing after it was heard";
+
+/// The caption's last line for `net`, the net the canvas shows from the
+/// history, by where the history stands in its log: before its first
+/// event, by event at its base or by time by its log, that it is shown as
+/// it began; at its last event, or a moment past it, when no net the
+/// viewer follows holds it now, that it ended there, or remotely that
+/// nothing after it was heard. `None` anywhere else.
+pub(crate) fn kept_edge(
+    history: &History,
+    inner: crate::inner_nets::Inners,
+    net: &str,
+) -> Option<&'static str> {
+    let events = history.events().filter(|events| !events.is_empty())?;
+    let last = events.first() + events.len() as u64 - 1;
+    let shown = if history.by_log() {
+        events.index_at(history.moment()?)
+    } else if history.mode() != HistoryMode::Events {
+        return None;
+    } else if history.at_base() {
+        None
+    } else {
+        Some(history.position()?)
+    };
+    let Some(index) = shown else {
+        return Some(KEPT_BEFORE_FIRST);
+    };
+    if index < last {
+        return None;
+    }
+    use crate::histories::Whereabouts;
+    match crate::histories::whereabouts(inner, net) {
+        Whereabouts::Gone => Some(KEPT_ENDED),
+        Whereabouts::OutOfSight => Some(KEPT_LAST_HEARD),
+        Whereabouts::Here | Whereabouts::Elsewhere => None,
+    }
+}
+
 /// What the caption says of `history`: its time text, and by event a second
 /// line for the entry at its position, named by `names`, cut as a tooltip
-/// is.
-fn caption_text(history: &History, names: Option<&Activity>) -> String {
-    let time = history.time_text();
-    if history.mode() != HistoryMode::Events {
-        return time;
-    }
+/// is; then `edge`, for a net shown from the history before its first event
+/// or at its last ([`kept_edge`]).
+fn caption_text(history: &History, names: Option<&Activity>, edge: Option<&str>) -> String {
+    let mut text = history.time_text();
     let entry = history
-        .events()
-        .and_then(|events| events.get(history.position()));
-    match (entry, names) {
-        (Some(logged), Some(names)) => format!(
-            "{time}\n{}",
-            truncate(&entry_text(&logged.entry, names), TOOLTIP_CHARS)
-        ),
-        _ => time,
+        .position()
+        .filter(|_| history.mode() == HistoryMode::Events)
+        .and_then(|at| history.events().and_then(|events| events.get(at)));
+    if let (Some(logged), Some(names)) = (entry, names) {
+        text.push('\n');
+        text.push_str(&truncate(&entry_text(&logged.entry, names), TOOLTIP_CHARS));
     }
+    if let Some(edge) = edge {
+        text.push('\n');
+        text.push_str(edge);
+    }
+    text
 }
 
 /// What an entry of the log is, with the places and transitions named as
@@ -1526,68 +1659,6 @@ pub(crate) fn entry_text(entry: &Entry, names: &Activity) -> String {
     }
 }
 
-/// Gives every pane camera a veil, shows it while the canvas's drawing
-/// follows the history, in the page colour the pane's drawing is cleared to
-/// at half alpha, and drops the veils of cameras gone.
-fn veil_panes(
-    mut commands: Commands,
-    source: DrawingSource,
-    theme: Res<Theme>,
-    cameras: Query<Entity, With<PaneCamera>>,
-    mut veils: Query<(Entity, &PaneVeil, &mut Node, &mut BackgroundColor)>,
-) {
-    let display = if source.follows_history() {
-        Display::Flex
-    } else {
-        Display::None
-    };
-    let colour = veil_colour(*theme);
-    let mut veiled = Vec::new();
-    for (entity, veil, mut node, mut background) in &mut veils {
-        if !cameras.contains(veil.0) {
-            commands.entity(entity).despawn();
-            continue;
-        }
-        veiled.push(veil.0);
-        if node.display != display {
-            node.display = display;
-        }
-        if background.0 != colour {
-            background.0 = colour;
-        }
-    }
-    for camera in &cameras {
-        if veiled.contains(&camera) {
-            continue;
-        }
-        commands.spawn((
-            PaneVeil(camera),
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(0.0),
-                left: Val::Px(0.0),
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                display,
-                ..default()
-            },
-            BackgroundColor(colour),
-            UiTargetCamera(camera),
-            // Under the camera's other UI, an inner window's status line.
-            GlobalZIndex(-1),
-            FocusPolicy::Pass,
-            Pickable::IGNORE,
-            Name::new("petritype pane veil"),
-        ));
-    }
-}
-
-/// A veil's colour in `theme`: the page, which a pane's drawing is cleared
-/// to, at half alpha, so that the drawing under it reads at half opacity.
-fn veil_colour(theme: Theme) -> Color {
-    theme.palette().page.with_alpha(VEIL_ALPHA)
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1598,13 +1669,16 @@ mod tests {
 
     use super::*;
     use crate::camera::INSPECTOR_WIDTH;
+    use crate::filter::FilterBar;
     use crate::filter_bar::FILTER_BAR_WIDTH;
+    use crate::inner_views::SidePanel;
     use crate::mirror::{MirrorPlugin, NetRes};
     use crate::pane_render::SIDE_PANEL_WIDTH;
     use crate::run::{Executor, Pace};
+    use crate::selection::Inspector;
     use crate::thumbnail::ThumbnailPlugin;
 
-    /// The mirror, the thumbnail's model, the frame and the veils, headless,
+    /// The mirror, the thumbnail's model and the frame, headless,
     /// on `A -> Move -> B -> Pass -> C` with two tokens in `A`, after two
     /// firings in one piece and a few bins of the record.
     fn framed() -> App {
@@ -1672,7 +1746,8 @@ mod tests {
         let mut app = framed();
         assert!(!frame(&mut app).0, "not while the history is off");
 
-        // By bin: the time text alone.
+        // By bin, flipped to before it is on: the time text alone.
+        history(&mut app).toggle_mode();
         history(&mut app).toggle();
         app.update();
         let (shown, lines) = frame(&mut app);
@@ -1684,12 +1759,12 @@ mod tests {
         history(&mut app).toggle_mode();
         app.update();
         let (first, last) = app.world().resource::<History>().range().expect("a range");
-        assert_eq!(app.world().resource::<History>().position(), last);
+        assert_eq!(app.world().resource::<History>().position(), Some(last));
         let (shown, lines) = frame(&mut app);
         assert!(shown);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
-            lines[0].starts_with(&format!("event {last}, ")),
+            lines[0].starts_with(&format!("net event {last}, ")),
             "{lines:?}"
         );
         history(&mut app).seek(first);
@@ -1722,12 +1797,19 @@ mod tests {
         // some sixty frames, so there is nothing to fold.
         app.world_mut().resource_mut::<RecordSettings>().bin = Duration::from_secs(1);
         app.update();
+        // By time, flipped to before it is on.
+        history(&mut app).toggle_mode();
         history(&mut app).toggle();
         app.update();
         assert!(history(&mut app).fold().is_none(), "no fold yet");
         let (shown, lines) = frame(&mut app);
         assert!(shown, "the frame comes with the history");
-        assert_eq!(lines, [app.world().resource::<History>().time_text()]);
+        assert_eq!(
+            lines,
+            ["no bin recorded yet"],
+            "no position named while nothing is kept"
+        );
+        assert_eq!(app.world().resource::<History>().position(), None);
         let mut discs = app.world_mut().query::<&HistoryDisc>();
         assert_eq!(
             discs.iter(app.world()).count(),
@@ -1750,7 +1832,10 @@ mod tests {
             .sum();
         assert_eq!(tokens, 2);
         assert_eq!(discs.iter(app.world()).count(), tokens, "a disc a token");
-        assert!(frame(&mut app).0);
+        let (shown, lines) = frame(&mut app);
+        assert!(shown);
+        let at = app.world().resource::<History>().position().expect("a bin");
+        assert!(lines[0].starts_with(&format!("bin {at}, ")), "{lines:?}");
     }
 
     #[test]
@@ -1819,6 +1904,17 @@ mod tests {
             (Val::ZERO, Val::ZERO),
             "back at the window's edges"
         );
+        // At the widths the lines beside the panels are dragged to.
+        app.insert_resource(crate::PanelWidths {
+            side: 500.0,
+            inspector: 250.0,
+        });
+        app.world_mut().resource_mut::<Inspector>().open = true;
+        app.update();
+        assert_eq!(sides(&mut app), (Val::ZERO, Val::Px(250.0)));
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        app.update();
+        assert_eq!(sides(&mut app), (Val::ZERO, Val::Px(750.0)), "left of both");
         assert!(frame(&mut app).0, "shown throughout");
     }
 
@@ -2245,45 +2341,6 @@ mod tests {
             "the full place stays"
         );
         assert_eq!(all.len(), 1 + full, "nothing spawned");
-    }
-
-    #[test]
-    fn a_pane_is_veiled_to_half_opacity_while_the_drawing_follows_and_clear_after() {
-        let mut app = framed();
-        let camera = app.world_mut().spawn(PaneCamera(Entity::PLACEHOLDER)).id();
-        app.update();
-        let veil = |app: &mut App| {
-            let mut veils = app
-                .world_mut()
-                .query::<(&PaneVeil, &Node, &BackgroundColor, &UiTargetCamera)>();
-            veils
-                .iter(app.world())
-                .map(|(veil, node, colour, target)| {
-                    assert_eq!(target.entity(), veil.0, "on its camera");
-                    (veil.0, node.display, colour.0)
-                })
-                .collect::<Vec<_>>()
-        };
-        let page = Theme::default().palette().page;
-        assert_eq!(
-            veil(&mut app),
-            [(camera, Display::None, page.with_alpha(0.5))]
-        );
-
-        history(&mut app).toggle();
-        app.update();
-        let shown = veil(&mut app);
-        assert_eq!(shown, [(camera, Display::Flex, page.with_alpha(0.5))]);
-        assert_eq!(shown[0].2.alpha(), 0.5, "half opacity");
-
-        history(&mut app).toggle();
-        app.update();
-        assert_eq!(veil(&mut app)[0].1, Display::None, "full opacity after");
-
-        app.world_mut().despawn(camera);
-        app.update();
-        app.update();
-        assert!(veil(&mut app).is_empty(), "gone with its camera");
     }
 
     // ----- through closed groups' boxes ------------------------------------------
@@ -2972,7 +3029,6 @@ mod tests {
         {
             let mut history = app.world_mut().resource_mut::<History>();
             history.toggle();
-            history.toggle_mode();
         }
         app.update();
         let (first, last) = app.world().resource::<History>().range().expect("a range");
