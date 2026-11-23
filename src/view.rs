@@ -571,6 +571,19 @@ pub enum EdgeViewKind {
     Merged,
 }
 
+/// The ports of its tokens' nets an input edge says its body reaches, as
+/// the net declares them (petritype's `reaching`, the protocol's
+/// `reaches`, §5.1), in their declared order, on that edge's
+/// [`EdgeView`]: written on the canvas beside the edge, `reaches Orders
+/// In`, so that the outer drawing shows where the edge ends inside. Only
+/// an edge that names some has it. A closed group's arrow, which may stand
+/// for several edges, has none; the inspector still lists each edge's.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct EdgeReach(
+    /// The port names, never empty.
+    pub Vec<String>,
+);
+
 /// Which part of the net the view shows.
 ///
 /// The default shows everything. [`Group`](ViewFilter::Group) shows one

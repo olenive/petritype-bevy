@@ -283,8 +283,9 @@ fn transition_name(net: &Net, transition: TransitionId) -> Option<String> {
         .map(|(_, info)| info.name.to_string())
 }
 
-/// A peek into a net in process: every place with its count, and the
-/// fireable transitions, read straight off it.
+/// A peek into a net in process: every place with its count, the fireable
+/// transitions, and whether it is closed or declared open, read straight
+/// off it.
 pub(crate) fn peek_of(net: &Net) -> Peek {
     let fireable = net.fireable();
     Peek::new(
@@ -296,6 +297,7 @@ pub(crate) fn peek_of(net: &Net) -> Peek {
             .filter(|(id, _)| fireable.contains(id))
             .map(|(_, info)| info.name.to_string())
             .collect(),
+        (net.is_closed(), net.is_open()),
     )
 }
 

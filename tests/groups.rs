@@ -659,7 +659,7 @@ fn the_merged_arrows_of_several_edges_and_a_ghost_beside_the_box() {
     );
     assert!(index.places.contains_key(&MAP));
     // Three arrows: `Home` in, `Map`'s two snapshots as one from its
-    // ghost, drawn as the reads they are, and out to `Out`.
+    // ghost, drawn as the snapshots they are, and out to `Out`.
     let arrows: Vec<(Entity, Entity, EdgeViewKind)> = index
         .edges
         .iter()

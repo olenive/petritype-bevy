@@ -141,6 +141,14 @@
 //!   process and a remote one, whose notifications give the new version of
 //!   each net a change of a port moves, so that neither view reads its
 //!   state again.
+//! - A place its own net marks a port wears that second ring in every net
+//!   drawn, the loaded net and a token's net as well as a subnet, in
+//!   process and over a connection, whose topologies show every net's
+//!   ports since 2026-11-23. An input edge on a place of nets may name the
+//!   ports it reaches in its tokens' nets (`EdgeInfo::Input`'s `reaches`):
+//!   its entity carries them ([`EdgeReach`]), they are written beside it,
+//!   `reaches Orders In`, on the canvas and in a pane, and the inspector
+//!   lists them with the edge's kind.
 //! - A token with a colour, a remote one's `#rrggbb` or the style its place
 //!   is declared with in process, is drawn in it ([`NetView::colour`],
 //!   [`TokenColour`]), ringed in the theme's token colour; a place whose
@@ -461,10 +469,10 @@ pub use thumbnail::{
 };
 pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
-    Departing, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash, GhostBeside,
-    GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing,
-    SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
-    ViaGhost, ViewFilter, ViewIndex,
+    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash,
+    GhostBeside, GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView,
+    PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView,
+    Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and

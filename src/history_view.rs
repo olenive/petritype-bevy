@@ -2042,6 +2042,7 @@ mod tests {
                     transition: t,
                     kind: EdgeKind::Take,
                     filter: None,
+                    reaches: Vec::new(),
                 },
                 EdgeInfo::Output {
                     transition: t,

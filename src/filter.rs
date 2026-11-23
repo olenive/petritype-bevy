@@ -36,9 +36,10 @@ use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 /// within one), and it lies in the filter's [`places`](Filter::places) and
 /// under its [`prefix`](Filter::prefix), when they are set. The filter bar
 /// uses neither; code may. A token whose place declares no keys passes only
-/// a filter without clauses, and a
+/// a filter without clauses, a
 /// [`Clause::IsParam`] passes nothing, the viewer having no parameter
-/// values to compare with.
+/// values to compare with, and a [`Clause::IsInput`] passes nothing outside
+/// a firing.
 ///
 /// The default is inactive and draws every token. Set it from any system,
 /// as the filter bar does:
@@ -298,8 +299,11 @@ pub(crate) fn banner_text(total: usize, partial: bool, projected: bool) -> Strin
 }
 
 /// A filter as the status line and the inspector write it:
-/// `class in {Bird, Mammal} and diet in {Insectivore}`, then the places it
-/// is restricted to; `everything` for one that restricts nothing.
+/// `class in {Bird, Mammal} and diet in {Insectivore}`, a parameter clause
+/// as `class = param season`, and a clause that chooses by another input of
+/// the firing as `name = Orders.courier`, the source place as `place_name`
+/// names it and then its key; then the places it is restricted to, named
+/// by `place_name` too; `everything` for one that restricts nothing.
 pub(crate) fn filter_text(filter: &Filter, place_name: impl Fn(PlaceId) -> String) -> String {
     let mut parts: Vec<String> = filter
         .clauses
@@ -310,6 +314,9 @@ pub(crate) fn filter_text(filter: &Filter, place_name: impl Fn(PlaceId) -> Strin
                 format!("{key} in {{{}}}", values.join(", "))
             }
             Clause::IsParam { key, param } => format!("{key} = param {param}"),
+            Clause::IsInput { key, input } => {
+                format!("{key} = {}.{}", place_name(input.place), input.key)
+            }
             _ => "(a clause this viewer cannot show)".to_string(),
         })
         .collect();
@@ -606,6 +613,35 @@ mod tests {
             filter_text(&filter, |_| "Forest".to_string()),
             "class in {Bird, Mammal} and class = param season and in places {Forest} \
              and in places named Fo*"
+        );
+        // A clause that chooses by another input: its source as the caller
+        // names a place, then the source's key.
+        let (orders, bay) = (PlaceId::new(1), PlaceId::new(4));
+        let by_input = |key: &str, place, input_key: &str| Clause::IsInput {
+            key: key.into(),
+            input: petritype::InputKey {
+                place,
+                key: input_key.into(),
+            },
+        };
+        let filter = Filter {
+            clauses: vec![
+                by_input("name", orders, "courier"),
+                by_input("name", bay, "courier"),
+            ],
+            ..Filter::new()
+        }
+        .key_in("kind", ["Van"]);
+        let name = |place| {
+            if place == orders {
+                "Orders".to_string()
+            } else {
+                "Yard/Bay".to_string()
+            }
+        };
+        assert_eq!(
+            filter_text(&filter, name),
+            "name = Orders.courier and name = Yard/Bay.courier and kind in {Van}"
         );
         assert_eq!(filter_text(&Filter::new(), |_| String::new()), "everything");
         assert_eq!(

@@ -9,9 +9,14 @@
 //! drawn, and its place's count reads `matching / count`), and edges are
 //! gizmo arrows: straight for forward edges, curved for the back-edges the
 //! layout set aside, dashed for a keyed edge, which takes or mutates the
-//! oldest token its filter accepts, and with a hollow head for an edge that
-//! accepts an empty place, a drain or a survey ([`Arrowhead`]). Every
-//! colour comes from the [`Theme`]'s palette.
+//! oldest token its filter accepts, dotted for a read edge, which lends its
+//! tokens to look at, a dash and a dot by turns for a read-where, which is
+//! both ([`Line`]), and with a hollow head for an edge that accepts an
+//! empty place, a drain, a survey or a read-all ([`Arrowhead`]). An edge
+//! that names the ports it reaches in its tokens' nets has them written
+//! beside it, halfway along, `reaches Orders In` ([`EdgeReach`],
+//! [`reach_text`]), and a place its net marks a port has a second ring
+//! ([`PortRing`]). Every colour comes from the [`Theme`]'s palette.
 //!
 //! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
@@ -33,7 +38,7 @@ use bevy::mesh::ConvexPolygonMeshBuilder;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::style::Fill;
-use petritype::{PlaceId, TokenId};
+use petritype::{EdgeKind, PlaceId, TokenId};
 use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, PortCircle, TOKEN_CAPACITY};
 
 use crate::camera::CameraPlugin;
@@ -57,9 +62,9 @@ use crate::selection::{BADGE_OUTLINE, Selection, badge_disc};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
-    CountShown, Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView, GroupFlash,
-    GroupView, InPane, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour, TokenOverflow,
-    TokenView, TransitionState, TransitionView, Tween, ViewIndex,
+    CountShown, Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView,
+    GroupFlash, GroupView, InPane, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour,
+    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
 };
 
 /// How long an arrowhead is.
@@ -73,6 +78,12 @@ const GHOST_DASHES: usize = 10;
 /// How long one dash of a keyed edge is, and the gap after it, in world
 /// units.
 const DASH: f32 = 7.0;
+/// How long one dot of a read edge is, in world units: short enough beside
+/// a [`DASH`] to read as a dot.
+const DOT: f32 = 2.0;
+/// The gap after a read edge's dot, and after a read-where's dash, in world
+/// units.
+const DOT_GAP: f32 = 4.0;
 /// How long one dash of a group's frame is, and the gap after it, in world
 /// units: longer than a keyed edge's, since a frame is much larger.
 const FRAME_DASH: f32 = 14.0;
@@ -97,6 +108,15 @@ const BADGE_FONT: f32 = 13.0;
 /// The badge's font size for three characters (`99+`), which then still
 /// fit the disc.
 const BADGE_FONT_SMALL: f32 = 9.5;
+/// The font size of the ports an edge reaches, written beside it: smaller
+/// than a place's or a transition's name, which it must not be read as.
+const REACH_FONT: f32 = 11.0;
+/// How far from its edge the ports it reaches are written, in world units.
+const REACH_GAP: f32 = 4.0;
+/// How far above its edge's entity, at [`EDGE_Z`](crate::mirror::EDGE_Z),
+/// the ports it reaches are written: level with the names beside the
+/// nodes, a unit above the nodes themselves.
+const REACH_Z: f32 = 1.0 - crate::mirror::EDGE_Z;
 
 /// The render layer the edges are drawn on. Keep it free of anything else:
 /// only an [`EdgeCamera`] sees it.
@@ -341,6 +361,7 @@ impl Plugin for RenderPlugin {
                 .after(attach_token_visuals)
                 .after(history_view::follow_tokens),
         );
+        app.add_systems(Update, attach_edge_reaches.after(MirrorSystems::Refresh));
         app.add_systems(Startup, setup_render)
             .add_systems(
                 PostUpdate,
@@ -1010,6 +1031,97 @@ pub(crate) fn transition_visuals(
         ChildOf(entity),
         Name::new("transition name"),
     ));
+}
+
+/// The ports an edge reaches as the canvas writes them beside it, and the
+/// inspector after its kind: `reaches Orders In`, or `reaches Orders In,
+/// Shots Out` for two, in their declared order, as petritype-dot writes
+/// the last line of its label; `None` for an edge that names none.
+pub(crate) fn reach_text(ports: &[String]) -> Option<String> {
+    (!ports.is_empty()).then(|| format!("reaches {}", ports.join(", ")))
+}
+
+/// Where an edge's reach is written, from the points its arrow is drawn
+/// through ([`drawn_arrow`]): halfway along the arrow, [`REACH_GAP`] to one
+/// side, the text running away from the line. Beside a stretch that runs
+/// more up and down than across, to its right, the text's left end there;
+/// above one that runs across, the text centred on it. So in a top-down
+/// layout, whose edges run between ranks, it reads to the right of the
+/// edge, and in a left-right one above it. `None` for fewer than two
+/// points.
+pub(crate) fn reach_label_at(points: &[Vec2]) -> Option<(Vec2, Anchor)> {
+    let last = points.len().checked_sub(2)?;
+    let length: f32 = points
+        .windows(2)
+        .map(|pair| pair[0].distance(pair[1]))
+        .sum();
+    let mut left = length / 2.0;
+    for (k, pair) in points.windows(2).enumerate() {
+        let (from, to) = (pair[0], pair[1]);
+        let step = from.distance(to);
+        if left <= step || k == last {
+            let along = if step > 0.0 {
+                from.lerp(to, (left / step).min(1.0))
+            } else {
+                from
+            };
+            let across = to - from;
+            return Some(if across.y.abs() >= across.x.abs() {
+                (along + Vec2::new(REACH_GAP, 0.0), Anchor::CENTER_LEFT)
+            } else {
+                (along + Vec2::new(0.0, REACH_GAP), Anchor::BOTTOM_CENTER)
+            });
+        }
+        left -= step;
+    }
+    None
+}
+
+/// Writes the ports `reach` names beside the edge whose entity is
+/// `entity`: [`reach_text`] at [`reach_label_at`] of the edge's arrow
+/// `points`, in the `label` colour, as a child of that entity, which is at
+/// its drawing's origin, so that the text goes with the edge when the view
+/// is built again. Level with the names beside the nodes, over the edges.
+pub(crate) fn reach_visuals(
+    commands: &mut Commands,
+    label: Color,
+    entity: Entity,
+    reach: &EdgeReach,
+    points: &[Vec2],
+) {
+    let (Some(text), Some((at, anchor))) = (reach_text(&reach.0), reach_label_at(points)) else {
+        return;
+    };
+    // The text inherits its visibility through the edge's entity.
+    commands.entity(entity).insert(Visibility::Inherited);
+    commands.spawn((
+        Text2d::new(text),
+        TextFont::from_font_size(REACH_FONT),
+        TextColor(label),
+        Paint::Label,
+        anchor,
+        Transform::from_translation(at.extend(REACH_Z)),
+        ChildOf(entity),
+        Name::new("edge reach"),
+    ));
+}
+
+/// The ports an edge of the canvas reaches, written beside it when it is
+/// drawn ([`reach_visuals`]); a pane's are written by its own drawing.
+#[allow(clippy::type_complexity)]
+fn attach_edge_reaches(
+    mut commands: Commands,
+    layout: Res<LayoutRes>,
+    theme: Res<Theme>,
+    edges: Query<(Entity, &EdgeView, &EdgeReach), (Added<EdgeReach>, Without<InPane>)>,
+    nodes: ArrowNodes,
+) {
+    let label = theme.palette().label;
+    for (entity, edge, reach) in &edges {
+        if let Some(points) = drawn_arrow(&layout, edge, &nodes) {
+            reach_visuals(&mut commands, label, entity, reach, &points);
+        }
+    }
 }
 
 /// A small circle, for every token entity that has none yet, including a
@@ -1952,9 +2064,10 @@ pub(crate) fn place_outline<G: GizmoConfigGroup>(
 }
 
 /// The colour `edge` is drawn in: the palette's edge colour for one that
-/// moves tokens, its read colour for an input edge that leaves them where
-/// they are (a snapshot, a mutation, a survey), and either fainter for an
-/// edge that crosses a group's frame.
+/// moves tokens, its fainter [`edge_read`](Palette::edge_read) for a
+/// non-consuming edge, an input edge that leaves its tokens in their place
+/// (a snapshot, a survey, a mutation, a read edge), and either fainter
+/// still for an edge that crosses a group's frame.
 pub(crate) fn edge_colour(palette: &Palette, edge: &EdgeView) -> Color {
     let colour = match edge.kind {
         EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
@@ -1976,18 +2089,20 @@ pub(crate) enum Arrowhead {
     Open,
     /// The same two strokes closed into a triangle by a third across their
     /// ends, the line stopping at that one, and nothing drawn inside: an
-    /// input edge that accepts an empty place (`Drain`, `Survey`), which
-    /// never holds its transition back. With nothing inside, the triangle
-    /// shows whatever the edge is drawn on, the page, the side panel's
-    /// backdrop or an inner window's, in either theme; so a drain reads
-    /// apart from a `TakeAll` and a survey from a `Snapshot`.
+    /// input edge that accepts an empty place (`Drain`, `Survey`,
+    /// `ReadAll`), which never holds its transition back. With nothing
+    /// inside, the triangle shows whatever the edge is drawn on, the page,
+    /// the side panel's backdrop or an inner window's, in either theme; so
+    /// a drain reads apart from a `TakeAll`, a survey from a `Snapshot` and
+    /// a read-all from a `Read`.
     Hollow,
 }
 
 impl Arrowhead {
     /// The head an edge of `kind` is drawn with: hollow for an input edge
     /// that does not require presence, open for every other. Independent of
-    /// the dashes of a keyed edge, so a kind could have both.
+    /// its [`Line`], so a read-all is dotted with a hollow head, and a kind
+    /// both keyed and accepting an empty place would be dashed with one.
     pub(crate) fn of(kind: EdgeViewKind) -> Self {
         match kind {
             EdgeViewKind::Input(kind) if !kind.requires_presence() => Arrowhead::Hollow,
@@ -2015,12 +2130,71 @@ impl Arrowhead {
     }
 }
 
+/// How an edge's line is drawn, by its kind ([`Line::of`]): what a keyed
+/// edge and a read edge add to it, each its own mark, so that a read-where,
+/// which is both, has both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Line {
+    /// Unbroken: a take, a take-all, a snapshot, a mutation, a drain and a
+    /// survey, every output edge, and a closed group's arrow of edges of
+    /// more than one kind.
+    Solid,
+    /// Dashes, [`DASH`] on and [`DASH`] off: a keyed edge that takes or
+    /// mutates the oldest token its filter accepts (`TakeWhere`,
+    /// `MutateWhere`).
+    Dashed,
+    /// Dots, [`DOT`] on and [`DOT_GAP`] off: a read edge that is not keyed
+    /// (`Read`, `ReadAll`), which lends its tokens to look at. Its colour
+    /// is a snapshot's and a mutation's, and the dots tell it from both.
+    Dotted,
+    /// A dash and a dot by turns, each followed by [`DOT_GAP`]: a
+    /// read-where, a read edge that is keyed.
+    DashDotted,
+}
+
+impl Line {
+    /// The line an edge of `kind` is drawn with: dashed for a keyed input
+    /// edge, dotted for a read edge, both by turns for a read-where, and
+    /// solid for every other.
+    pub(crate) fn of(kind: EdgeViewKind) -> Self {
+        let EdgeViewKind::Input(kind) = kind else {
+            return Line::Solid;
+        };
+        match (kind.is_keyed(), is_read(kind)) {
+            (true, true) => Line::DashDotted,
+            (true, false) => Line::Dashed,
+            (false, true) => Line::Dotted,
+            (false, false) => Line::Solid,
+        }
+    }
+
+    /// The lengths drawn and left out by turns, each pair a stroke and the
+    /// gap after it, repeated along the line; `None` for a solid line.
+    fn pattern(self) -> Option<&'static [[f32; 2]]> {
+        match self {
+            Line::Solid => None,
+            Line::Dashed => Some(&[[DASH, DASH]]),
+            Line::Dotted => Some(&[[DOT, DOT_GAP]]),
+            Line::DashDotted => Some(&[[DASH, DOT_GAP], [DOT, DOT_GAP]]),
+        }
+    }
+}
+
+/// Whether `kind` is a read edge, which lends its tokens to look at:
+/// `Read`, `ReadWhere` or `ReadAll`.
+fn is_read(kind: EdgeKind) -> bool {
+    matches!(
+        kind,
+        EdgeKind::Read | EdgeKind::ReadWhere | EdgeKind::ReadAll
+    )
+}
+
 /// Draws one edge through `points`, its arrow's (two for a forward edge,
-/// more for a back-edge's curve), in `colour`: its line, solid or for a
-/// keyed edge dashed, then its head on the last segment, open or hollow
-/// ([`Arrowhead::of`]). The line into the head is solid: a curve's last
-/// segment, and a dashed straight line's last [`TIP_LENGTH`], so that a
-/// head never hangs off a gap.
+/// more for a back-edge's curve), in `colour`: its line, solid, dashed,
+/// dotted or both by turns ([`Line::of`]), then its head on the last
+/// segment, open or hollow ([`Arrowhead::of`]). The line into the head is
+/// solid: a curve's last segment, and a broken straight line's last
+/// [`TIP_LENGTH`], so that a head never hangs off a gap.
 pub(crate) fn draw_edge<G: GizmoConfigGroup>(
     gizmos: &mut GizmoBuffer<G, ()>,
     kind: EdgeViewKind,
@@ -2030,20 +2204,19 @@ pub(crate) fn draw_edge<G: GizmoConfigGroup>(
     let [.., last, tip] = points[..] else {
         return;
     };
-    // A keyed edge takes or mutates the oldest token its filter accepts.
-    let keyed = matches!(kind, EdgeViewKind::Input(kind) if kind.is_keyed());
+    let pattern = Line::of(kind).pattern();
     // The line before the solid stretch into the head, and where that
     // stretch starts.
     let (body, neck) = match *points {
-        [start, _] if !keyed => (Vec::new(), start),
+        [start, _] if pattern.is_none() => (Vec::new(), start),
         [start, _] => {
             let neck = tip - (tip - start).normalize_or_zero() * TIP_LENGTH;
             (vec![start, neck], neck)
         }
         _ => (points[..points.len() - 1].to_vec(), last),
     };
-    if keyed {
-        dashes(gizmos, &body, DASH, colour);
+    if let Some(pattern) = pattern {
+        broken(gizmos, &body, pattern, colour);
     } else if !body.is_empty() {
         gizmos.linestrip_2d(body, colour);
     }
@@ -2169,26 +2342,40 @@ fn dashes<G: GizmoConfigGroup>(
     dash: f32,
     colour: Color,
 ) {
-    // How far into the current dash or gap the pen is, and whether it is
-    // drawing.
+    broken(gizmos, points, &[[dash, dash]], colour);
+}
+
+/// Draws the polyline through `points` broken by `pattern`: each pair a
+/// stroke drawn and the gap after it, the pairs in turn and then again
+/// from the first, carried across its corners. Every length must be above
+/// zero.
+fn broken<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    points: &[Vec2],
+    pattern: &[[f32; 2]],
+    colour: Color,
+) {
+    // Which length of the pattern the pen is in, a stroke at an even
+    // count and a gap at an odd one, and how far into it.
+    let mut at = 0;
     let mut into = 0.0;
-    let mut on = true;
+    let length = |at: usize| pattern[at / 2][at % 2];
     for pair in points.windows(2) {
         let (mut from, to) = (pair[0], pair[1]);
         let mut left = from.distance(to);
         let direction = (to - from).normalize_or_zero();
         while left > 0.0 {
-            let step = (dash - into).min(left);
+            let step = (length(at) - into).min(left);
             let next = from + direction * step;
-            if on {
+            if at % 2 == 0 {
                 gizmos.line_2d(from, next, colour);
             }
             into += step;
             left -= step;
             from = next;
-            if into >= dash {
+            if into >= length(at) {
                 into = 0.0;
-                on = !on;
+                at = (at + 1) % (2 * pattern.len());
             }
         }
     }
@@ -2706,7 +2893,7 @@ mod tests {
         let base = Vec2::new(0.0, reach);
         let input = EdgeViewKind::Input;
 
-        for kind in [EdgeKind::Drain, EdgeKind::Survey] {
+        for kind in [EdgeKind::Drain, EdgeKind::Survey, EdgeKind::ReadAll] {
             assert_eq!(Arrowhead::of(input(kind)), Arrowhead::Hollow, "{kind:?}");
             let (lines, _) = drawn_lines(input(kind), &[start, tip], Color::WHITE);
             for (a, b) in [(tip, left), (tip, right), (left, right)] {
@@ -2715,8 +2902,14 @@ mod tests {
                     "{kind:?}: no {a} to {b} in {lines:?}"
                 );
             }
+            // A solid line runs whole to the base; the read-all's dots stop
+            // where its solid stretch into the head starts.
+            let from = match Line::of(input(kind)) {
+                Line::Solid => start,
+                _ => Vec2::new(0.0, TIP_LENGTH),
+            };
             assert!(
-                has_line(&lines, start, base),
+                has_line(&lines, from, base),
                 "{kind:?}: the line stops at the base"
             );
             assert!(!crosses_inside(&lines, head), "{kind:?}: nothing inside");
@@ -2733,8 +2926,8 @@ mod tests {
             );
         }
 
-        // Every other edge, the take-all and the snapshot among them, has
-        // the open head, its line running into the tip.
+        // Every other edge, the take-all, the snapshot and the read among
+        // them, has the open head, its line running into the tip.
         let open = [
             EdgeKind::TakeAll,
             EdgeKind::Snapshot,
@@ -2742,6 +2935,8 @@ mod tests {
             EdgeKind::Mutate,
             EdgeKind::TakeWhere,
             EdgeKind::MutateWhere,
+            EdgeKind::Read,
+            EdgeKind::ReadWhere,
         ]
         .map(input)
         .into_iter()
@@ -2758,6 +2953,224 @@ mod tests {
         let (lines, _) = drawn_lines(input(EdgeKind::TakeWhere), &[start, tip], Color::WHITE);
         assert!(lines.len() > 6, "{lines:?}");
         assert!(has_line(&lines, Vec2::new(0.0, TIP_LENGTH), tip));
+    }
+
+    #[test]
+    fn a_keyed_edge_is_dashed_a_read_edge_dotted_and_a_read_where_both_by_turns() {
+        let input = EdgeViewKind::Input;
+        for (kind, line) in [
+            (EdgeKind::Take, Line::Solid),
+            (EdgeKind::TakeAll, Line::Solid),
+            (EdgeKind::Snapshot, Line::Solid),
+            (EdgeKind::Mutate, Line::Solid),
+            (EdgeKind::Drain, Line::Solid),
+            (EdgeKind::Survey, Line::Solid),
+            (EdgeKind::TakeWhere, Line::Dashed),
+            (EdgeKind::MutateWhere, Line::Dashed),
+            (EdgeKind::Read, Line::Dotted),
+            (EdgeKind::ReadAll, Line::Dotted),
+            (EdgeKind::ReadWhere, Line::DashDotted),
+        ] {
+            assert_eq!(Line::of(input(kind)), line, "{kind:?}");
+        }
+        assert_eq!(Line::of(EdgeViewKind::Output { slot: 0 }), Line::Solid);
+        assert_eq!(Line::of(EdgeViewKind::Merged), Line::Solid);
+
+        // Straight down onto its tip at the origin: the strokes above the
+        // solid stretch into the head, as their top and bottom ends, from
+        // the top.
+        let (start, tip) = (Vec2::new(0.0, 100.0), Vec2::ZERO);
+        let strokes = |kind| {
+            let (lines, _) = drawn_lines(input(kind), &[start, tip], Color::WHITE);
+            let mut strokes: Vec<(f32, f32)> = lines
+                .iter()
+                .filter(|[a, b]| a.x.abs() < 1e-3 && b.x.abs() < 1e-3)
+                .map(|[a, b]| (a.y.max(b.y), a.y.min(b.y)))
+                .filter(|(top, bottom)| *bottom > TIP_LENGTH - 1e-3 && top - bottom > 1e-3)
+                .collect();
+            strokes.sort_by(|p, q| q.0.total_cmp(&p.0));
+            strokes
+        };
+        // The strokes `pattern` lays from the start down to the solid
+        // stretch, the last one cut short there.
+        let laid = |pattern: &[[f32; 2]]| {
+            let mut laid = Vec::new();
+            let mut top = start.y;
+            for [on, off] in pattern.iter().cycle() {
+                if top <= TIP_LENGTH {
+                    break;
+                }
+                laid.push((top, (top - on).max(TIP_LENGTH)));
+                top -= on + off;
+            }
+            laid
+        };
+        let near = |drawn: &[(f32, f32)], expected: &[(f32, f32)]| {
+            drawn.len() == expected.len()
+                && drawn
+                    .iter()
+                    .zip(expected)
+                    .all(|(d, e)| (d.0 - e.0).abs() < 1e-3 && (d.1 - e.1).abs() < 1e-3)
+        };
+        for (kind, pattern) in [
+            (EdgeKind::TakeWhere, &[[DASH, DASH]][..]),
+            (EdgeKind::Read, &[[DOT, DOT_GAP]][..]),
+            (EdgeKind::ReadAll, &[[DOT, DOT_GAP]][..]),
+            (EdgeKind::ReadWhere, &[[DASH, DOT_GAP], [DOT, DOT_GAP]][..]),
+        ] {
+            let (drawn, expected) = (strokes(kind), laid(pattern));
+            assert!(expected.len() > 4, "{kind:?}: {expected:?}");
+            assert!(
+                near(&drawn, &expected),
+                "{kind:?}: {drawn:?}, not {expected:?}"
+            );
+        }
+        // A solid edge is one stroke, from the start into the head.
+        let (lines, _) = drawn_lines(input(EdgeKind::Snapshot), &[start, tip], Color::WHITE);
+        assert!(has_line(&lines, start, tip), "{lines:?}");
+    }
+
+    #[test]
+    fn the_ports_an_edge_reaches_are_written_halfway_along_it_and_to_one_side() {
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        assert_eq!(reach_text(&[]), None);
+        assert_eq!(
+            reach_text(&names(&["Orders In"])).as_deref(),
+            Some("reaches Orders In")
+        );
+        assert_eq!(
+            reach_text(&names(&["Shots Out", "Orders In"])).as_deref(),
+            Some("reaches Shots Out, Orders In"),
+            "in their declared order"
+        );
+
+        let near = |(at, anchor): (Vec2, Anchor), expected: Vec2, wanted: Anchor| {
+            (at - expected).length() < 1e-3 && anchor == wanted
+        };
+        // Down a top-down layout's edge: to its right, the text running
+        // away from it.
+        let down = [Vec2::new(10.0, 100.0), Vec2::new(10.0, 0.0)];
+        let at = reach_label_at(&down).expect("a place");
+        assert!(
+            near(at, Vec2::new(10.0 + REACH_GAP, 50.0), Anchor::CENTER_LEFT),
+            "{at:?}"
+        );
+        // Across a left-right layout's edge, either way: above it, centred.
+        for across in [
+            [Vec2::new(0.0, 20.0), Vec2::new(100.0, 20.0)],
+            [Vec2::new(100.0, 20.0), Vec2::new(0.0, 20.0)],
+        ] {
+            let at = reach_label_at(&across).expect("a place");
+            assert!(
+                near(at, Vec2::new(50.0, 20.0 + REACH_GAP), Anchor::BOTTOM_CENTER),
+                "{at:?}"
+            );
+        }
+        // A back-edge's curve, by the length along it: 30 up, then 40
+        // across, its middle 5 into the stretch across.
+        let curve = [Vec2::ZERO, Vec2::new(0.0, 30.0), Vec2::new(40.0, 30.0)];
+        let at = reach_label_at(&curve).expect("a place");
+        assert!(
+            near(at, Vec2::new(5.0, 30.0 + REACH_GAP), Anchor::BOTTOM_CENTER),
+            "{at:?}"
+        );
+        assert_eq!(reach_label_at(&[Vec2::ZERO]), None);
+        assert_eq!(reach_label_at(&[]), None);
+    }
+
+    #[test]
+    fn an_edge_that_reaches_ports_has_them_written_beside_it_and_no_other_edge_has_text() {
+        use petritype::{MutateEdge, Net, NetBuilder, ReadEdge, TakeEdge};
+
+        // The trays: `Hand Over` hands an order into a unit's `Orders In`,
+        // `Collect` takes its shots from `Shots Out`, and `Count` reads a
+        // unit and names nothing.
+        let mut unit = NetBuilder::new();
+        let orders_in = unit.place::<String>("Orders In");
+        let shots_out = unit.place::<String>("Shots Out");
+        unit.port(orders_in);
+        unit.port(shots_out);
+        let unit = unit.build().expect("a unit");
+        let mut b = NetBuilder::new();
+        let orders = b.place::<String>("Orders");
+        let field = b.place_nested::<Net>("Field");
+        let reports = b.place::<String>("Reports");
+        b.seed(field, [unit]);
+        b.transition(
+            "Hand Over",
+            (TakeEdge(orders), MutateEdge(field).reaching(["Orders In"])),
+            (),
+            |_: String, _: &mut Net| {},
+        );
+        b.transition(
+            "Collect",
+            (MutateEdge(field).reaching(["Shots Out"]),),
+            (reports,),
+            |_: &mut Net| (String::new(),),
+        );
+        b.transition("Count", (ReadEdge(field),), (reports,), |_: &Net| {
+            (String::new(),)
+        });
+        let mut app = drawn_app(b.build().expect("the trays build"));
+        app.update();
+        let world = app.world_mut();
+        world.run_system_once(attach_edge_reaches).unwrap();
+        world.flush();
+
+        let mut written: Vec<(String, Vec2, Anchor, EdgeView, Paint)> = world
+            .query::<(&Text2d, &Name, &ChildOf, &Transform, &Anchor, &Paint)>()
+            .iter(world)
+            .filter(|(_, name, ..)| name.as_str() == "edge reach")
+            .map(|(text, _, parent, at, anchor, paint)| {
+                let edge = *world.get::<EdgeView>(parent.parent()).expect("an edge's");
+                (
+                    text.0.clone(),
+                    at.translation.truncate(),
+                    *anchor,
+                    edge,
+                    *paint,
+                )
+            })
+            .collect();
+        written.sort_by(|a, b| a.0.cmp(&b.0));
+        let texts: Vec<&str> = written.iter().map(|(text, ..)| text.as_str()).collect();
+        assert_eq!(texts, ["reaches Orders In", "reaches Shots Out"]);
+        let index = world.resource::<ViewIndex>();
+        let field_entity = index.places[&field.id()];
+        let transition_entity = |k: u32| index.transitions[&petritype::TransitionId::new(k)];
+        let ends = [transition_entity(0), transition_entity(1)];
+        for ((_, at, anchor, edge, paint), to) in written.iter().zip(ends) {
+            assert_eq!((edge.from, edge.to), (field_entity, to));
+            assert_eq!(edge.kind, EdgeViewKind::Input(EdgeKind::Mutate));
+            assert_eq!(*paint, Paint::Label);
+            // Where the arrow drawn for it puts it.
+            let edge = *edge;
+            let points = world
+                .run_system_once(move |layout: Res<LayoutRes>, nodes: ArrowNodes| {
+                    drawn_arrow(&layout, &edge, &nodes)
+                })
+                .unwrap()
+                .expect("drawn");
+            let expected = reach_label_at(&points).expect("a place");
+            assert!(
+                (*at - expected.0).length() < 1e-3,
+                "{at:?}, not {expected:?}"
+            );
+            assert_eq!(*anchor, expected.1);
+        }
+        // The component says what is written, and the read edge, which
+        // names nothing, has none.
+        let mut reaches: Vec<Vec<String>> = world
+            .query::<&EdgeReach>()
+            .iter(world)
+            .map(|reach| reach.0.clone())
+            .collect();
+        reaches.sort();
+        assert_eq!(
+            reaches,
+            [vec!["Orders In".to_string()], vec!["Shots Out".to_string()]]
+        );
     }
 
     /// How far `point` is from the polyline through `points`.
@@ -3121,6 +3534,9 @@ mod tests {
                 (EdgeKind::TakeAll, palette.edge),
                 (EdgeKind::Survey, palette.edge_read),
                 (EdgeKind::Snapshot, palette.edge_read),
+                (EdgeKind::ReadAll, palette.edge_read),
+                (EdgeKind::Read, palette.edge_read),
+                (EdgeKind::ReadWhere, palette.edge_read),
             ] {
                 let colour = edge_colour(&palette, &edge(kind));
                 assert_eq!(colour, expected, "{theme:?} {kind:?}");

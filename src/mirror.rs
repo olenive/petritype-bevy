@@ -29,10 +29,10 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    Departing, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostBeside, GhostView,
-    GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing, SubnetFlash,
-    TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
-    ViewFilter, ViewIndex,
+    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostBeside,
+    GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing,
+    SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// The z a place or transition is drawn at.
@@ -382,7 +382,8 @@ fn build_view(
 /// net declares and those named in `closed` drawn closed, and spawns one
 /// entity per place, transition, edge, ghost, group and token drawn,
 /// returning the index of them (its epoch and filter left for the caller
-/// to set).
+/// to set). An input edge that names the ports it reaches in its tokens'
+/// nets carries them ([`EdgeReach`]), for the drawing to write.
 ///
 /// A node hidden in a closed group's box has no entity, nor do the tokens
 /// of a place hidden there: the box is one entity, a [`GroupView`], and
@@ -615,16 +616,19 @@ pub(crate) fn spawn_view(
     // groups' arrows that stand for it.
     let mut kinds: HashMap<(LayoutNode, LayoutNode), EdgeViewKind> = HashMap::new();
     for edge in edges {
-        let (from, to, kind) = match edge {
+        // The ports an input edge says it reaches, written beside it.
+        let (from, to, kind, reaches) = match edge {
             EdgeInfo::Input {
                 place,
                 transition,
                 kind,
+                reaches,
                 ..
             } => (
                 LayoutNode::Place(place),
                 LayoutNode::Transition(transition),
                 EdgeViewKind::Input(kind),
+                reaches,
             ),
             EdgeInfo::Output {
                 transition,
@@ -634,6 +638,7 @@ pub(crate) fn spawn_view(
                 LayoutNode::Transition(transition),
                 LayoutNode::Place(place),
                 EdgeViewKind::Output { slot },
+                Vec::new(),
             ),
             // `EdgeInfo` is `#[non_exhaustive]`: a direction this version
             // does not know about is simply not drawn.
@@ -677,6 +682,9 @@ pub(crate) fn spawn_view(
             Name::new("edge"),
             Transform::from_xyz(0.0, 0.0, EDGE_Z),
         ));
+        if !reaches.is_empty() {
+            entity.insert(EdgeReach(reaches));
+        }
         in_pane(&mut entity);
         let entity = entity.id();
         index.edges.push(entity);

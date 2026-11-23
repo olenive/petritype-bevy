@@ -271,6 +271,40 @@ pub(crate) struct Topology {
     /// none.
     #[serde(default)]
     pub(crate) groups: Vec<String>,
+    /// Whether the net's definition declares it open (§5.1, since
+    /// 2026-11-23), so that anyone outside it may write to any of its
+    /// places; absent, it does not. Read leniently ([`declared_open`]).
+    #[serde(default, deserialize_with = "declared_open")]
+    pub(crate) open: bool,
+}
+
+impl Topology {
+    /// Whether the net is closed (§5.1, §12.7, since 2026-11-23): it marks
+    /// one of its own places a port and does not declare itself open, so
+    /// that from outside it a token is put, taken or replaced only at its
+    /// ports. A port listed in a subnet place's `ports` is the subnet's,
+    /// and closes only the subnet, in the subnet's own topology. In this
+    /// version of the rule a net that marks no port is open whatever it
+    /// says; the next will close every net that does not declare itself
+    /// open, and this is then `!self.open` alone.
+    pub(crate) fn is_closed(&self) -> bool {
+        !self.open && self.places.iter().any(|place| place.port)
+    }
+}
+
+/// Reads a topology's `open` leniently: `true` declares the net open, and
+/// `false`, `null` and absence do not. Anything else (a string, a number,
+/// an object) declares nothing, with a warning: the net reads as one that
+/// does not declare itself open, and the rest of the topology as ever.
+fn declared_open<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        None => false,
+        Some(Value::Bool(open)) => open,
+        Some(other) => {
+            warn!("ignored a topology's `open`, which is neither true nor false: {other}");
+            false
+        }
+    })
 }
 
 /// A control in [`Topology`] (protocol §5.1): what the net asks the viewer
@@ -434,27 +468,58 @@ pub(crate) struct Edge {
     pub(crate) transition: String,
     /// `"in"` or `"out"`.
     pub(crate) direction: String,
-    /// How an input edge reads its place.
+    /// How an input edge reads its place, as written: a name this version
+    /// does not know reads, and the mirror draws it as a plain edge.
     #[serde(default)]
     pub(crate) kind: Option<String>,
     /// The output slot.
     #[serde(default)]
     pub(crate) slot: Option<usize>,
-    /// The filter of a keyed edge (`take_where`, `mutate_where`), as
-    /// declared (§13.5).
+    /// The filter of a keyed edge (`take_where`, `mutate_where`,
+    /// `read_where`), as declared (§13.5).
     #[serde(default)]
     pub(crate) filter: Option<Filter>,
+    /// The ports of its tokens' nets an input edge on a place of nets says
+    /// its body reaches, as declared (§5.1, since 2026-11-23); absent, and
+    /// so empty, for an edge that names none. Read leniently ([`reaches`]).
+    #[serde(default, deserialize_with = "reaches")]
+    pub(crate) reaches: Vec<String>,
+}
+
+/// Reads an edge's `reaches` leniently: a list of names, an entry that is
+/// not a string dropped with a warning. Anything but a list (a lone name,
+/// an object, a number) is no names, with a warning, and `null` is no names
+/// too: the edge and the rest of the topology read as ever.
+fn reaches<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(Value::Array(names)) => names
+            .into_iter()
+            .filter_map(|name| match name {
+                Value::String(name) => Some(name),
+                other => {
+                    warn!("ignored a port an edge reaches that is not a name: {other}");
+                    None
+                }
+            })
+            .collect(),
+        Some(other) => {
+            warn!("ignored the ports an edge reaches, which are not a list of names: {other}");
+            Vec::new()
+        }
+    })
 }
 
 /// A filter as the protocol writes it (§13.2): clauses by key, and the
-/// places by name, a port by its pair. A clause with neither `values` nor
-/// `param` is kept and read as accepting nothing; a value that is not a key
-/// value is dropped, and so is a place entry that is neither a name nor a
-/// pair.
+/// places by name, a port by its pair. A clause with none of `values`,
+/// `param` and `input` is kept and read as accepting nothing; a clause that
+/// does not read (an `input` that is not `{place, port?, key}`, say) is
+/// dropped with a warning, a value that is not a key value is dropped, and
+/// so is a place entry that is neither a name nor a pair.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub(crate) struct Filter {
     /// Every one must pass.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "clauses")]
     pub(crate) clauses: Vec<Clause>,
     /// The places to look in.
     #[serde(default, deserialize_with = "place_names")]
@@ -464,7 +529,8 @@ pub(crate) struct Filter {
     pub(crate) prefix: Option<String>,
 }
 
-/// One clause of a [`Filter`]: `{key, values}` or `{key, param}`.
+/// One clause of a [`Filter`]: `{key, values}`, `{key, param}` or, in a
+/// keyed edge's filter only, `{key, input}` (§13.5).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub(crate) struct Clause {
     /// The key's name.
@@ -476,6 +542,48 @@ pub(crate) struct Clause {
     /// The net parameter whose value is accepted.
     #[serde(default)]
     pub(crate) param: Option<String>,
+    /// The other input of the same firing whose key's value is accepted.
+    #[serde(default)]
+    pub(crate) input: Option<InputKey>,
+}
+
+/// The source of a clause that chooses by another input of the same firing
+/// (§13.5): `{place, port?, key}`, the input place named as an edge names
+/// it, a port by its subnet place and `port`, and the key of that place
+/// whose value is accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct InputKey {
+    /// The input place, or for a port its subnet place.
+    pub(crate) place: String,
+    /// The port of the subnet place `place`, for a source on a port.
+    #[serde(default)]
+    pub(crate) port: Option<String>,
+    /// The key of the input place.
+    pub(crate) key: String,
+}
+
+impl InputKey {
+    /// The input place by its name, or a port by its pair.
+    pub(crate) fn place_name(&self) -> PlaceName {
+        PlaceName::of(&self.place, self.port.as_deref())
+    }
+}
+
+/// Reads a filter's `clauses` leniently: a clause that does not read is
+/// dropped with a warning, and the rest of the filter, and of the state
+/// around it, still reads.
+fn clauses<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Clause>, D::Error> {
+    Ok(Option::<Vec<Value>>::deserialize(deserializer)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| match Clause::deserialize(&value) {
+            Ok(clause) => Some(clause),
+            Err(error) => {
+                warn!("ignored a clause of a filter that could not be read ({error}): {value}");
+                None
+            }
+        })
+        .collect())
 }
 
 /// A JSON value as a key value: a string, an integer that fits an `i64`, or
@@ -1989,7 +2097,12 @@ mod tests {
         let edge: Edge = serde_json::from_value(json!({
             "place": "Forest", "transition": "Migrate", "direction": "in", "kind": "take_where",
             "filter": {"clauses": [{"key": "class", "values": ["Bird", 3, true, null]},
-                                   {"key": "class", "param": "season"}, {"key": "odd"}],
+                                   {"key": "class", "param": "season"}, {"key": "odd"},
+                                   {"key": "name", "input": {"place": "Orders", "key": "courier"}},
+                                   {"key": "name",
+                                    "input": {"place": "Yard", "port": "Bay", "key": "courier"}},
+                                   {"key": "name", "input": {"place": 1, "key": "courier"}},
+                                   {"key": "name", "input": "Orders"}],
                        "places": ["Forest"], "prefix": "Fo"},
         }))
         .expect("it reads");
@@ -2002,10 +2115,24 @@ mod tests {
         assert_eq!(
             (
                 filter.clauses[2].values.as_ref(),
-                filter.clauses[2].param.as_ref()
+                filter.clauses[2].param.as_ref(),
+                filter.clauses[2].input.as_ref()
             ),
-            (None, None)
+            (None, None, None)
         );
+        // A clause that chooses by another input, its source a place or a
+        // port by its pair.
+        let input = filter.clauses[3].input.as_ref().expect("an input");
+        assert_eq!(
+            (filter.clauses[3].key.as_str(), input.key.as_str()),
+            ("name", "courier")
+        );
+        assert_eq!(input.place_name(), PlaceName::own("Orders"));
+        let input = filter.clauses[4].input.as_ref().expect("an input");
+        assert_eq!(input.place_name(), PlaceName::port("Yard", "Bay"));
+        // A source by the core's id, or by a bare name, does not read: the
+        // clause is dropped, and the rest of the filter reads.
+        assert_eq!(filter.clauses.len(), 5);
         assert_eq!(
             filter.places.as_deref(),
             Some(&[PlaceName::own("Forest")][..])
@@ -2018,6 +2145,135 @@ mod tests {
         assert_eq!(place.key_names, ["species", "class"]);
         let bare: Place = serde_json::from_value(json!({"name": "Sky"})).unwrap();
         assert!(bare.key_names.is_empty());
+    }
+
+    /// Protocol §5.1, since 2026-11-23: a topology carries `open: true`
+    /// when the net's definition declares it open, and a net is closed when
+    /// it shows a `port` among its own places and no `open`. Absent, `null`
+    /// or `false`, the net declares nothing; an odd value (a string, a
+    /// number, an object, a list) declares nothing too, and the topology
+    /// reads either way, its places and ports with it. A port listed in a
+    /// subnet place's `ports` is the subnet's, and closes nothing here.
+    #[test]
+    fn a_topology_reads_whether_its_net_is_open_leniently() {
+        let topology = |ports: bool, open: Option<Value>| -> Topology {
+            let mut value = json!({
+                "places": [{"name": "Inbox", "port": ports}, {"name": "Ledger"}],
+                "transitions": [],
+                "edges": [],
+            });
+            if let Some(open) = open {
+                value["open"] = open;
+            }
+            serde_json::from_value(value).expect("the topology reads")
+        };
+        // Present: the post declared open, its port or not.
+        let open = topology(true, Some(json!(true)));
+        assert!(open.open);
+        assert!(!open.is_closed(), "open, though it marks a port");
+        assert!(topology(false, Some(json!(true))).open);
+        assert!(!topology(false, Some(json!(true))).is_closed());
+        // Absent, `null` or `false`: a port closes the net, and no port
+        // leaves it open.
+        for said in [None, Some(Value::Null), Some(json!(false))] {
+            let with_port = topology(true, said.clone());
+            assert!(!with_port.open, "{said:?}");
+            assert!(with_port.is_closed(), "a port and no open: {said:?}");
+            let without = topology(false, said.clone());
+            assert!(!without.is_closed(), "no port: {said:?}");
+        }
+        // Odd: nothing declared, and the rest read as ever.
+        for odd in [
+            json!("yes"),
+            json!("true"),
+            json!(1),
+            json!({"open": true}),
+            json!([true]),
+        ] {
+            let read = topology(true, Some(odd.clone()));
+            assert!(!read.open, "{odd} declares nothing");
+            assert!(read.is_closed(), "{odd}: closed by its port");
+            assert_eq!(read.places.len(), 2, "{odd}");
+            assert!(read.places[0].port, "{odd}");
+        }
+
+        // A subnet place's ports are the subnet's: the net around it marks
+        // none of its own, and stays open.
+        let around: Topology = serde_json::from_value(json!({
+            "places": [{"name": "Level 1", "subnet": true,
+                        "ports": [{"name": "Lobby", "port": true}]}],
+        }))
+        .expect("a net with a subnet place reads");
+        assert!(!around.is_closed());
+    }
+
+    /// Protocol §5.1, since 2026-11-23: an input edge on a place of nets
+    /// may carry `reaches`, the ports of its tokens' nets its body reaches,
+    /// in the order written. Absent, it is empty; a value that is not a
+    /// list of names is empty too, an entry that is not a name is dropped,
+    /// and the edge reads either way, its kind and filter with it.
+    #[test]
+    fn an_edge_reads_the_ports_it_reaches_leniently() {
+        let edge = |reaches: Option<Value>| -> Edge {
+            let mut value = json!({"place": "Field", "transition": "Hand Over",
+                                   "direction": "in", "kind": "mutate_where",
+                                   "filter": {"clauses": [{"key": "size", "values": [0]}]}});
+            if let Some(reaches) = reaches {
+                value["reaches"] = reaches;
+            }
+            serde_json::from_value(value).expect("the edge reads")
+        };
+        let both = edge(Some(json!(["Shots Out", "Orders In"])));
+        assert_eq!(
+            both.reaches,
+            ["Shots Out", "Orders In"],
+            "in the order written"
+        );
+        assert_eq!(both.kind.as_deref(), Some("mutate_where"));
+        assert!(both.filter.is_some());
+        assert!(edge(None).reaches.is_empty(), "absent: none");
+        assert!(edge(Some(Value::Null)).reaches.is_empty());
+        for odd in [
+            json!("Orders In"),
+            json!({"port": "Orders In"}),
+            json!(3),
+            json!(true),
+        ] {
+            let read = edge(Some(odd.clone()));
+            assert!(read.reaches.is_empty(), "{odd} is no names");
+            assert_eq!(read.kind.as_deref(), Some("mutate_where"), "{odd}");
+            assert!(read.filter.is_some(), "{odd}");
+        }
+        assert_eq!(
+            edge(Some(
+                json!(["Orders In", 3, null, {"port": "x"}, "Shots Out"])
+            ))
+            .reaches,
+            ["Orders In", "Shots Out"],
+            "an entry that is not a name dropped"
+        );
+
+        // In a topology, an odd value on one edge leaves every other edge,
+        // and the places, as they are.
+        let topology: Topology = serde_json::from_value(json!({
+            "places": [{"name": "Orders"}, {"name": "Field", "nested": true}],
+            "transitions": [{"name": "Hand Over"}, {"name": "Collect"}],
+            "edges": [
+                {"place": "Orders", "transition": "Hand Over", "direction": "in", "kind": "take"},
+                {"place": "Field", "transition": "Hand Over", "direction": "in", "kind": "mutate",
+                 "reaches": ["Orders In"]},
+                {"place": "Field", "transition": "Collect", "direction": "in", "kind": "mutate",
+                 "reaches": {"Shots Out": true}},
+            ],
+        }))
+        .expect("a topology with an odd reaches still reads");
+        let reaches: Vec<&[String]> = topology
+            .edges
+            .iter()
+            .map(|edge| edge.reaches.as_slice())
+            .collect();
+        assert_eq!(reaches, [&[][..], &["Orders In".to_string()][..], &[][..]]);
+        assert_eq!(topology.places.len(), 2);
     }
 
     /// Protocol §12.7: a port is named by its pair, the object `{place,

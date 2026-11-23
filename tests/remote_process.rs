@@ -64,6 +64,29 @@
 //! inside them taking the canvas up to the harbour. Under the Python runner
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
 //! `tests.protocol_nets.harbour`.
+//! One more runs only under the Rust runner, on the conformance net
+//! `couriers` (protocol §11, §13.5): its keyed edges, which choose their
+//! courier by the order or the call the same firing takes, read with their
+//! filters as the net in process has them.
+//! One more runs only under the Rust runner, on the conformance net
+//! `roll-call` (protocol §11, §5.1): its three read edges, which lend the
+//! squads in `Barracks` to look at, read and drawn with their kinds as the
+//! net in process has them, and a roll called over the pipe that names no
+//! squad.
+//! One more runs only under the Rust runner, on the conformance net
+//! `trays` (protocol §11, §5.1): its two mutate edges, which name the port
+//! of the unit's net each reaches, read and drawn with them as the net in
+//! process has them; the unit's net, on the canvas and in the side panel,
+//! with its two ports rung; and an order handed over, shot inside the unit
+//! and collected over the pipe.
+//! One more runs under both runners on the conformance net `post-office`
+//! (protocol §11, §5.1, §6.4): a closed post and an open one, each shown
+//! closed or open on the canvas, in a peek and in the side panel as the
+//! net in process has them; a host's `inject` by path landing at the
+//! closed post's port, refused at its other place and landing there in the
+//! open post; and a forgery that fails. Under the Python runner its command
+//! line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
+//! `tests.protocol_nets.post_office`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -106,6 +129,8 @@ const LEVELS_MODULE: &str = "tests.protocol_nets.levels";
 const GROUPS_MODULE: &str = "tests.protocol_nets.groups";
 /// The Python module carrying the conformance net `harbour` alone.
 const HARBOUR_MODULE: &str = "tests.protocol_nets.harbour";
+/// The Python module carrying the conformance net `post-office` alone.
+const POST_OFFICE_MODULE: &str = "tests.protocol_nets.post_office";
 
 /// The Rust runner's example nets, the conformance net `groups` among them,
 /// included by path to build the net in process and lay it out, as the
@@ -525,6 +550,67 @@ fn python_flashes_the_box_for_a_firing_inside() {
         python_runner_for(GROUPS_MODULE),
         "flashes_the_box_for_a_firing_inside",
         flashes_the_box_for_a_firing_inside,
+    );
+}
+
+/// Rust only, on `couriers`, the conformance net of keyed edges that choose
+/// by another input of the firing (protocol §11, §13.5): its keyed edges
+/// read with their filters as the net in process has them.
+#[test]
+fn rust_reads_the_couriers_keyed_edges() {
+    run(
+        rust_runner(),
+        "reads_the_couriers_keyed_edges",
+        reads_the_couriers_keyed_edges,
+    );
+}
+
+/// Rust only, on `roll-call`, the conformance net of the read edges
+/// (protocol §11, §5.1): its edges read and drawn as the net in process
+/// has them, and a roll called over the pipe that names no squad.
+#[test]
+fn rust_reads_the_roll_calls_read_edges() {
+    run(
+        rust_runner(),
+        "reads_the_roll_calls_read_edges",
+        reads_the_roll_calls_read_edges,
+    );
+}
+
+/// Rust only, on `trays`, the conformance net of a token's net with ports
+/// and of an edge that names the ports it reaches (protocol §11, §5.1):
+/// its edges read and drawn with their reaches as the net in process has
+/// them, the unit's ports rung, and an order handed over, shot and
+/// collected over the pipe.
+#[test]
+fn rust_reads_the_trays_reaches_and_rings_the_units_ports() {
+    run(
+        rust_runner(),
+        "reads_the_trays_reaches_and_rings_the_units_ports",
+        reads_the_trays_reaches_and_rings_the_units_ports,
+    );
+}
+
+/// On `post-office`, the conformance net of closed nets (protocol §11,
+/// §5.1, §6.4): a closed post and an open one, each shown as such, and a
+/// host's `inject` landing at a closed post's port and refused elsewhere.
+#[test]
+fn rust_shows_the_closed_post_and_the_open_one() {
+    run(
+        rust_runner(),
+        "shows_the_closed_post_and_the_open_one",
+        shows_the_closed_post_and_the_open_one,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.post_office`.
+#[test]
+fn python_shows_the_closed_post_and_the_open_one() {
+    run(
+        python_runner_for(POST_OFFICE_MODULE),
+        "shows_the_closed_post_and_the_open_one",
+        shows_the_closed_post_and_the_open_one,
     );
 }
 
@@ -2628,6 +2714,525 @@ fn draws_the_groups(runner: &Runner) {
     assert_eq!(frames_of(pane.layout()), frames_of(&inside));
     // The canvas kept its own: every group open.
     assert!(app.world().resource::<ClosedGroups>().closed().is_empty());
+}
+
+/// The conformance net `couriers` against the real process (protocol §11,
+/// §13.5): `Load` mutates the courier the order it takes names, and
+/// `Dispatch` takes the courier the call it takes names. Both keyed edges
+/// are read with their clauses, each source by the id the net in process
+/// gives it.
+fn reads_the_couriers_keyed_edges(runner: &Runner) {
+    use petritype::{Clause, EdgeInfo, Filter, InputKey};
+
+    let mut app = spawn_net(runner, "couriers", json!({}));
+    if !live_or_skip(&mut app, "couriers") {
+        return;
+    }
+    let net = nets::couriers::couriers(&Params::new()).expect("the net builds");
+    let keyed = |edges: Vec<EdgeInfo>| -> Vec<EdgeInfo> {
+        edges
+            .into_iter()
+            .filter(|edge| matches!(edge, EdgeInfo::Input { kind, .. } if kind.is_keyed()))
+            .collect()
+    };
+    let here = keyed(net.edges().collect());
+    let there = keyed(read(&mut app, |view| view.edges()));
+    let place = |name: &str| net.place_named(name).expect("a place of the net");
+    let by_input = |key: &str, source: &str, source_key: &str| Filter {
+        clauses: vec![Clause::IsInput {
+            key: key.into(),
+            input: InputKey {
+                place: place(source),
+                key: source_key.into(),
+            },
+        }],
+        ..Filter::new()
+    };
+    let filters: Vec<Option<&Filter>> = here
+        .iter()
+        .map(|edge| match edge {
+            EdgeInfo::Input { filter, .. } => filter.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        filters,
+        [
+            Some(&by_input("name", "Orders", "courier")),
+            Some(&by_input("name", "Calls", "courier")),
+        ],
+        "the net in process, as the conformance net declares it"
+    );
+    assert_eq!(there.len(), here.len(), "{there:?}");
+    for edge in &here {
+        assert!(there.contains(edge), "{edge:?} is not among {there:?}");
+    }
+}
+
+/// The places of the conformance net `roll-call` (protocol §11), in
+/// declaration order, which is the order of their ids.
+const ROLL_CALL_PLACES: [&str; 5] = ["Barracks", "Calls", "Checks", "Inspections", "Roll"];
+
+/// The conformance net `roll-call` against the real process (protocol §11,
+/// §5.1): `Call the Roll` reads every squad in `Barracks`, `Check the
+/// Front` the front one, and `Inspect` the one led by the leader the
+/// inspection it takes names. Every edge reads as the net in process has
+/// it, each read edge drawn with its kind. Then a call, `"Sarge"`,
+/// injected and one step: `Call the Roll` fires, taking the call alone and
+/// writing the roll line of both squads; the squads stay in `Barracks`, ids
+/// and all, and no event names one.
+fn reads_the_roll_calls_read_edges(runner: &Runner) {
+    use petritype::{Clause, EdgeInfo, EdgeKind, Filter, InputKey};
+    use petritype_bevy::{EdgeView, EdgeViewKind};
+
+    let mut app = spawn_net(runner, "roll-call", json!({}));
+    if !live_or_skip(&mut app, "roll-call") {
+        return;
+    }
+    let net = nets::roll_call::roll_call(&Params::new()).expect("the net builds");
+    let place = |name: &str| net.place_named(name).expect("a place of the net");
+    let (barracks, calls, roll) = (place("Barracks"), place("Calls"), place("Roll"));
+
+    // The read edges of the net in process, as the conformance net
+    // declares them, and every edge read from the process as they are.
+    let here: Vec<EdgeInfo> = net.edges().collect();
+    let readers: Vec<(EdgeKind, Option<&Filter>)> = here
+        .iter()
+        .filter_map(|edge| match edge {
+            EdgeInfo::Input {
+                place,
+                kind,
+                filter,
+                ..
+            } if *place == barracks => Some((*kind, filter.as_ref())),
+            _ => None,
+        })
+        .collect();
+    let by_leader = Filter {
+        clauses: vec![Clause::IsInput {
+            key: "leader".into(),
+            input: InputKey {
+                place: place("Inspections"),
+                key: "leader".into(),
+            },
+        }],
+        ..Filter::new()
+    };
+    assert_eq!(
+        readers,
+        [
+            (EdgeKind::ReadAll, None),
+            (EdgeKind::Read, None),
+            (EdgeKind::ReadWhere, Some(&by_leader)),
+        ],
+        "the net in process, as the conformance net declares it"
+    );
+    let there = read(&mut app, |view| view.edges());
+    assert_eq!(there.len(), here.len(), "{there:?}");
+    for edge in &here {
+        assert!(there.contains(edge), "{edge:?} is not among {there:?}");
+    }
+    // Each drawn with its kind.
+    let reads = [EdgeKind::Read, EdgeKind::ReadWhere, EdgeKind::ReadAll].map(EdgeViewKind::Input);
+    wait_for(&mut app, "the read edges drawn", move |app| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&EdgeView, Without<InPane>>();
+        let drawn: Vec<EdgeViewKind> = query.iter(app.world()).map(|edge| edge.kind).collect();
+        reads.iter().all(|kind| drawn.contains(kind))
+    });
+
+    // A roll called: the call taken, the squads read where they are.
+    let squads = listed(&mut app, barracks);
+    assert_eq!(squads.len(), 2, "two squads in the barracks");
+    let seen = app.world().resource::<Seen>().0.len();
+    let mut inject = inject_over_the_pipe(&ROLL_CALL_PLACES);
+    inject(&mut app, calls, "Sarge");
+    let call = listed(&mut app, calls);
+    let mut step = step_over_the_pipe();
+    step(&mut app);
+    wait_for(&mut app, "the roll line", move |app| {
+        step_phase(app) == StepPhase::Ready && count_in(app, roll) == 1
+    });
+    assert_eq!(values(&mut app, roll), ["Sarge: Ada 2, Cy 1"]);
+    assert_eq!(
+        listed(&mut app, barracks),
+        squads,
+        "the squads, ids and all"
+    );
+    // The firing, in one piece or in two, took the call alone.
+    let events = &app.world().resource::<Seen>().0[seen..];
+    let taken: Vec<&[(PlaceId, TokenId)]> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Fired { consumed, .. } | Event::Launched { consumed, .. } => Some(&consumed[..]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(taken, [&[(calls, call[0])][..]], "the call alone taken");
+    let names_a_squad = |event: &Event| match event {
+        Event::Fired {
+            consumed, produced, ..
+        } => consumed
+            .iter()
+            .chain(produced)
+            .any(|(place, _)| *place == barracks),
+        Event::Launched { consumed, .. } | Event::Failed { consumed, .. } => {
+            consumed.iter().any(|(place, _)| *place == barracks)
+        }
+        Event::Distributed { produced, .. } => produced.iter().any(|(place, _)| *place == barracks),
+        Event::Added { place, .. }
+        | Event::Removed { place, .. }
+        | Event::Mutated { place, .. }
+        | Event::Nested { place, .. } => *place == barracks,
+        _ => false,
+    };
+    assert!(
+        !events.iter().any(names_a_squad),
+        "no event names a squad: {events:?}"
+    );
+}
+
+/// The places of the conformance net `trays` (protocol §11), in
+/// declaration order, which is the order of their ids.
+const TRAYS_PLACES: [&str; 3] = ["Orders", "Field", "Reports"];
+
+/// The places that wear a port's second ring in the canvas's drawing, for
+/// `pane` `None`, or in that pane's.
+fn rung(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
+    use petritype_bevy::{PlaceView, PortRing};
+
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&PlaceView, Option<&InPane>), With<PortRing>>();
+    query
+        .iter(app.world())
+        .filter(|(_, in_pane)| in_pane.map(|in_pane| in_pane.0) == pane)
+        .map(|(view, _)| view.id)
+        .collect()
+}
+
+/// The conformance net `trays` against the real process (protocol §11,
+/// §5.1): `Hand Over` takes an order and hands it into the front unit's
+/// `Orders In`, and `Collect` takes the unit's shots from `Shots Out` into
+/// `Reports`, each a mutate edge on `Field` that names the port it
+/// reaches. Every edge reads as the net in process has it, the two reaches
+/// among them, and each is drawn with them. The unit's net, read by its
+/// nested id on the canvas and in the side panel, has its two ports rung.
+/// Then an order, `"Hold the bridge"`, injected and three steps, the
+/// panel showing the unit: `Hand Over` puts it in the unit's `Orders In`,
+/// the unit's `Fire` shoots it into `Shots Out`, inner first, and
+/// `Collect` writes the shot to `Reports`.
+fn reads_the_trays_reaches_and_rings_the_units_ports(runner: &Runner) {
+    use petritype::{EdgeInfo, EdgeKind};
+    use petritype_bevy::{EdgeReach, EdgeView};
+
+    let mut app = spawn_net(runner, "trays", json!({}));
+    if !live_or_skip(&mut app, "trays") {
+        return;
+    }
+    let net = nets::trays::trays(&Params::new()).expect("the net builds");
+    let place = |name: &str| net.place_named(name).expect("a place of the net");
+    let (orders, field, reports) = (place("Orders"), place("Field"), place("Reports"));
+    let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+
+    // The edges on `Field` of the net in process, as the conformance net
+    // declares them, and every edge read from the process as they are.
+    let here: Vec<EdgeInfo> = net.edges().collect();
+    let on_field: Vec<(EdgeKind, Vec<String>)> = here
+        .iter()
+        .filter_map(|edge| match edge {
+            EdgeInfo::Input {
+                place,
+                kind,
+                reaches,
+                ..
+            } if *place == field => Some((*kind, reaches.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        on_field,
+        [
+            (EdgeKind::Mutate, names(&["Orders In"])),
+            (EdgeKind::Mutate, names(&["Shots Out"])),
+        ],
+        "the net in process, as the conformance net declares it"
+    );
+    let there = read(&mut app, |view| view.edges());
+    assert_eq!(there.len(), here.len(), "{there:?}");
+    for edge in &here {
+        assert!(there.contains(edge), "{edge:?} is not among {there:?}");
+    }
+    // Each drawn with its reach, and no other edge with one.
+    let drawn = names(&["Orders In", "Shots Out"]);
+    wait_for(&mut app, "the reaches drawn", move |app| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&EdgeReach, (With<EdgeView>, Without<InPane>)>();
+        let mut reaches: Vec<String> = query
+            .iter(app.world())
+            .flat_map(|reach| reach.0.clone())
+            .collect();
+        reaches.sort();
+        reaches == drawn
+    });
+    let outer = read(&mut app, |view| view.places());
+    assert!(
+        outer.iter().all(|place| !place.port),
+        "the trays' own places are no ports: {outer:?}"
+    );
+
+    // The unit's net on the canvas, its two ports rung, and back up.
+    let unit = listed(&mut app, field)[0];
+    assert!(
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .descend(field, unit)
+    );
+    wait_for(&mut app, "the unit", |app| {
+        phase(app) == Phase::Live
+            && read(app, |view| view.places())
+                .iter()
+                .any(|place| place.name == "Orders In")
+    });
+    let marked: Vec<String> = read(&mut app, |view| {
+        view.places()
+            .into_iter()
+            .filter(|place| place.port)
+            .map(|place| place.name)
+            .collect()
+    });
+    assert_eq!(
+        marked,
+        names(&["Orders In", "Shots Out"]),
+        "the unit's topology marks both"
+    );
+    let ports = HashSet::from([
+        place_named(&mut app, "Orders In"),
+        place_named(&mut app, "Shots Out"),
+    ]);
+    assert_eq!(rung(&mut app, None), ports, "rung on the canvas");
+    assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+    wait_for(&mut app, "the trays", |app| {
+        phase(app) == Phase::Live
+            && read(app, |view| view.places())
+                .iter()
+                .any(|place| place.name == "Field")
+    });
+
+    // The side panel on the unit, its two ports rung there too.
+    let (view, pane) = panel_on(
+        &mut app,
+        Selection::Token {
+            place: field,
+            token: unit,
+        },
+    );
+    let ports: HashSet<PlaceId> = remote(&app)
+        .inner_net_view(view)
+        .expect("live")
+        .places()
+        .into_iter()
+        .filter(|place| ["Orders In", "Shots Out"].contains(&place.name.as_str()))
+        .map(|place| place.id)
+        .collect();
+    assert_eq!(ports.len(), 2, "the unit's two trays");
+    wait_for(&mut app, "the unit's ports rung in the panel", move |app| {
+        app.world().get::<Pane>(pane).and_then(Pane::built) == Some(view)
+            && rung(app, Some(pane)) == ports
+    });
+    assert!(rung(&mut app, None).is_empty(), "the trays have no port");
+
+    // An order handed over, shot inside the unit, and collected.
+    let mut inject = inject_over_the_pipe(&TRAYS_PLACES);
+    inject(&mut app, orders, "Hold the bridge");
+    step_until(&mut app, "Hand Over", move |app| {
+        count_in(app, orders) == 0 && inner_count_in(app, view, "Orders In") == Some(1)
+    });
+    step_until(&mut app, "Fire inside the unit", move |app| {
+        inner_count_in(app, view, "Orders In") == Some(0)
+            && inner_count_in(app, view, "Shots Out") == Some(1)
+    });
+    step_until(&mut app, "Collect", move |app| {
+        count_in(app, reports) == 1 && inner_count_in(app, view, "Shots Out") == Some(0)
+    });
+    assert_eq!(values(&mut app, reports), ["Shot: Hold the bridge"]);
+    assert_eq!(
+        listed(&mut app, field),
+        [unit],
+        "the unit stays where it is, its id and all"
+    );
+}
+
+/// What the reader says of a net that is closed, and of one declared
+/// open: `(is_closed, is_open)`.
+const CLOSED: (bool, bool) = (true, false);
+const OPEN: (bool, bool) = (false, true);
+
+/// `(is_closed, is_open)` of the net the canvas shows.
+fn closed_and_open(app: &mut App) -> (bool, bool) {
+    read(app, |view| (view.is_closed(), view.is_open()))
+}
+
+/// An `inject` of the string `value` into `place` of the net `path` names,
+/// as a host program sends it through `RemoteNet::request`: the viewer
+/// sends none of its own (DESIGN §3.17).
+fn inject_by_path(app: &mut App, path: &Value, place: &str, value: &str) {
+    app.world_mut()
+        .resource_mut::<RemoteNet>()
+        .request(
+            "inject",
+            json!({"place": place, "token": value, "path": path}),
+        )
+        .expect("sent");
+}
+
+/// The conformance net `post-office` against the real process (protocol
+/// §11, §5.1, §6.4, since 2026-11-23): `Posts` holds a `Post`, which marks
+/// its `Inbox` a port and so is closed, and an `Open Post`, the same
+/// declared open; the office itself marks no port and is open. Each post's
+/// net, read by its nested id as the viewer reads every token's net, says
+/// so on the canvas, in a peek and, for the closed one, in the side panel,
+/// as the net in process has them. Then `Deliver` puts the letter into the
+/// closed post's `Inbox`; a host's `inject` by the post's path lands at
+/// that port, is refused at its `Ledger` with nothing told, and lands at
+/// the open post's `Ledger`; and `Forge`, which writes a forgery into the
+/// closed post's `Ledger`, fails and, restoring nothing, loses the post.
+fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
+    let mut app = spawn_net(runner, "post-office", json!({}));
+    if !live_or_skip(&mut app, "post-office") {
+        return;
+    }
+    // The net in process, as the conformance net builds it.
+    let net = nets::post_office::post_office(&Params::new()).expect("the net builds");
+    let posts_here = net.place_named("Posts").expect("a place of the net");
+    let here: Vec<(bool, bool)> = net
+        .tokens(posts_here)
+        .flat_map(|(token, _)| net.nested(posts_here, token).expect("a post"))
+        .map(|(_, post)| (post.is_closed(), post.is_open()))
+        .collect();
+    assert_eq!(here, [CLOSED, OPEN], "the posts in process");
+    assert_eq!((net.is_closed(), net.is_open()), (false, false));
+
+    // Over the pipe, the office first: open, marking no port of its own.
+    assert_eq!(closed_and_open(&mut app), (false, false), "the office");
+    let letters = place_named(&mut app, "Letters");
+    let forgeries = place_named(&mut app, "Forgeries");
+    let posts = place_named(&mut app, "Posts");
+    let both = listed(&mut app, posts);
+    assert_eq!(both.len(), 2, "two posts: {both:?}");
+    let (closed_post, open_post) = (both[0], both[1]);
+
+    // Each post's net on the canvas, and back up.
+    for (post, fact) in [(closed_post, CLOSED), (open_post, OPEN)] {
+        assert!(
+            app.world_mut()
+                .resource_mut::<RemoteNet>()
+                .descend(posts, post)
+        );
+        wait_for(&mut app, "the post", |app| {
+            phase(app) == Phase::Live
+                && read(app, |view| view.places())
+                    .iter()
+                    .any(|place| place.name == "Ledger")
+        });
+        assert_eq!(closed_and_open(&mut app), fact, "post {post:?}");
+        let ports: Vec<String> = read(&mut app, |view| {
+            view.places()
+                .into_iter()
+                .filter(|place| place.port)
+                .map(|place| place.name)
+                .collect()
+        });
+        assert_eq!(ports, ["Inbox"], "post {post:?}");
+        assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
+        wait_for(&mut app, "the office", |app| {
+            phase(app) == Phase::Live
+                && read(app, |view| view.places())
+                    .iter()
+                    .any(|place| place.name == "Posts")
+        });
+    }
+
+    // A peek into each, from the post's own topology.
+    for (post, fact) in [(closed_post, CLOSED), (open_post, OPEN)] {
+        let nested_id = app
+            .world_mut()
+            .run_system_once(move |net: NetReader| {
+                net.view().inner_nets(posts, post).expect("a post")[0]
+                    .nested_id
+                    .clone()
+            })
+            .expect("the reader runs");
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: posts,
+            token: post,
+        };
+        let id = nested_id.clone();
+        wait_for(&mut app, "the peek", move |app| {
+            remote(app).peek_answer(&id).is_some()
+        });
+        let peek = remote(&app)
+            .peek_answer(&nested_id)
+            .cloned()
+            .expect("answered");
+        assert_eq!((peek.closed, peek.open), fact, "the peek of {post:?}");
+    }
+
+    // The side panel on the closed post.
+    let (view, _pane) = panel_on(
+        &mut app,
+        Selection::Token {
+            place: posts,
+            token: closed_post,
+        },
+    );
+    let inner = remote(&app).inner_net_view(view).expect("live");
+    assert_eq!((inner.is_closed(), inner.is_open()), CLOSED, "the panel's");
+
+    // `Deliver` puts the letter into the closed post's `Inbox`, its port.
+    step_until(&mut app, "Deliver", move |app| {
+        count_in(app, letters) == 0 && inner_count_in(app, view, "Inbox") == Some(1)
+    });
+
+    // A host's `inject` by path: at the closed post's port it lands; at
+    // its `Ledger` the runner answers `closed_net` and tells nothing; at
+    // the open post's `Ledger` it lands. The answers come in order, so
+    // once the last has landed the refusal has been answered.
+    let path =
+        |post: TokenId| json!([{"place": "Posts", "token": post.get().to_string(), "net": ""}]);
+    inject_by_path(&mut app, &path(closed_post), "Inbox", "Note");
+    wait_for(
+        &mut app,
+        "the note in the closed post's inbox",
+        move |app| inner_count_in(app, view, "Inbox") == Some(2),
+    );
+    inject_by_path(&mut app, &path(closed_post), "Ledger", "Note");
+    inject_by_path(&mut app, &path(open_post), "Ledger", "Note");
+    wait_for(&mut app, "the note in the open post's ledger", move |app| {
+        inner_count(app, posts, open_post) == Some(1)
+    });
+    assert_eq!(
+        inner_count_in(&app, view, "Ledger"),
+        Some(0),
+        "refused, and nothing told"
+    );
+    assert_eq!(inner_count_in(&app, view, "Inbox"), Some(2));
+    assert_eq!(
+        inner_count(&mut app, posts, closed_post),
+        Some(2),
+        "the letter and the note"
+    );
+
+    // `Forge` takes the forgery and the closed post and writes into its
+    // `Ledger`, which the post refuses: the firing fails and, restoring
+    // nothing, loses both. The open post stays, its note in it.
+    panel_off(&mut app);
+    step_until(&mut app, "Forge", move |app| {
+        count_in(app, forgeries) == 0 && listed(app, posts) == [open_post]
+    });
+    assert_eq!(inner_count(&mut app, posts, open_post), Some(1));
 }
 
 /// The conformance net `groups` against the real process, every group

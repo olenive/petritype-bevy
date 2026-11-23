@@ -176,10 +176,12 @@ player and its margins; `LEAST_SIDE_PANEL_WIDTH`, 200; and
 `LEAST_INSPECTOR_WIDTH`, 220, room for a net's three buttons side by side.
 
 The inspector is read-only. With nothing selected it shows the net: counts
-of places, transitions and edges, the fired count, the tie-break, whether the
+of places, transitions and edges, whether the net is closed or open
+([below](#closed-nets)), the fired count, the tie-break, whether the
 net is resettable, the run mode and the executor. For a place: its name, its
-token type, its count, for a place that holds nets its stepping rule in
-plain words, the tokens in it (oldest first, up to 50), and the
+token type, its count, whether its net marks it a port (`port: yes,
+reached from outside this net`), for a place that holds nets its stepping
+rule in plain words, the tokens in it (oldest first, up to 50), and the
 transitions that read or take from it and fill it. For a transition: its
 state, current priority, whether it is enabled, in flight and detachable,
 how many times it has fired, its last failure, its inputs, outputs and
@@ -187,7 +189,8 @@ parameters. For a token: its place, its keys, its full label, and, with this
 crate's `serde` feature, its JSON if the place is serializable; for a token
 that holds nets, its nets, each with Descend, Window and Panel buttons, and
 a peek inside the one the side panel shows (`Inside cabin`: each place with
-its count, then the fireable transitions). For a subnet place: its
+its count, the fireable transitions, then whether that net is closed or
+open). For a subnet place: its
 template's name, its stepping rule, the count of tokens inside, each port
 with its count, and its subnet with Descend, Window and Panel buttons. For a
 port: its name, the subnet place it belongs to, and the rest as for any
@@ -640,7 +643,10 @@ reaches only through the subnet's port places (`NetBuilder::subnet_place`,
   **Descend** shows the subnet on the canvas, **Window** in a window and
   **Panel** in the side panel, as for a token that holds nets; `Backspace`
   goes back up. Inside, each port is drawn as a place with a second ring,
-  the border of the subnet. A subnet place inside the subnet opens the same
+  the border of the subnet. Any net's ports wear it, the loaded net's and
+  a token's net's as well as a subnet's, in process and, since every net
+  shows its own ports on the wire (2026-11-23), over a connection. A
+  subnet place inside the subnet opens the same
   way, at any depth, and the breadcrumb names each level by its subnet
   place, `Level 1 > Floor`. A subnet lives as long as its net, so its view
   closes only on a reset.
@@ -669,6 +675,47 @@ id and kept from the subnet's events. The net around a subnet and the
 subnet each tell a change of a port once, and each notification of such a
 change gives the new version of both nets, so the viewer applies it to
 both views and neither of them reads its state again (protocol §12.7).
+
+## Closed nets
+
+Since 2026-11-23 a net that marks any place as a port is closed: from
+outside it (the program, a runner's requests, a body of a net around it)
+tokens land only at its ports. A net that marks no port is open, and a net
+whose definition declares it open (petritype's `NetBuilder::open`) lets
+anyone outside write to any of its places. The inspector says which, in
+the overview right after the counts, for the canvas's net and the side
+panel's alike, and last in a peek into a token's net:
+
+| row | the net |
+|---|---|
+| `closed: writes from outside land only at its ports` | marks a port and does not declare itself open |
+| `open: declared open, writes from outside land at any place` | declares itself open |
+| `open: it marks no port` | marks no port |
+
+A net in process says so itself (`Net::is_closed`, `Net::is_open`); over a
+connection each net's own topology does, a `port` among its places and no
+`open` being closed, so a token's net and a subnet say it once opened or
+peeked. `NetView::is_closed` and `NetView::is_open` give the same for any
+source. A subnet place's own rows leave it out: the net around a subnet
+does not say whether the subnet declares itself open.
+
+The viewer sends no `inject` of its own, and writes no token into a net in
+process, so nothing it does can be refused. A host program may send an
+`inject` through `RemoteNet::request`; a runner answers one outside the
+ports of a closed net with the error `closed_net`, which the viewer logs
+at warning level with the runner's message, naming the net and the place,
+and nothing in the view changes. The conformance net `post-office` shows a
+closed post beside an open one:
+
+```text
+cargo run --example remote -- --net post-office -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net post-office -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.post_office
+```
+
+`Posts` holds a `Post`, which marks its `Inbox` a port, and an `Open
+Post`, the same declared open. `Deliver` puts a letter into the front
+post's `Inbox`; `Forge` writes a forgery into its `Ledger`, which the
+closed post refuses, and the firing fails.
 
 ## A net in another process
 
@@ -963,29 +1010,42 @@ An edge is drawn by what it does to its place, and the styles combine:
 | Drawn | Edge |
 |---|---|
 | in the theme's edge colour | one that moves tokens: an input edge that takes them (`TakeEdge`, `TakeAllEdge`, `TakeWhereEdge`, `DrainEdge`), and every output edge |
-| in the theme's fainter read colour | an input edge that leaves its tokens where they are (`SnapshotEdge`, `MutateEdge`, `MutateWhereEdge`, `SurveyEdge`) |
+| in the theme's fainter colour, `edge_read` | a non-consuming edge, an input edge that leaves its tokens in their place (`SnapshotEdge`, `SurveyEdge`, `MutateEdge`, `MutateWhereEdge`, and the read edges `ReadEdge`, `ReadWhereEdge`, `ReadAllEdge`) |
 | dashed | a keyed edge, which takes or mutates the oldest token its filter accepts (`TakeWhereEdge`, `MutateWhereEdge`) |
-| with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` reads them all) |
+| dotted | a read edge, which lends the body its tokens to look at without taking or copying them (`ReadEdge` the front token, `ReadAllEdge` every token) |
+| a dash and a dot by turns | a read-where, a read edge that is keyed: it lends the oldest token its filter accepts (`ReadWhereEdge`) |
+| with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` copies them all, `ReadAllEdge` lends them all) |
 | curved | a back-edge, set aside to break a cycle |
 | at under half its opacity | an edge that crosses a group's frame |
 | from or to a closed group's dashed box, ending at its edge | one arrow of the box: every edge in one direction between the box and one node, or another box, drawn as those edges are when they are all of one kind, and plainly, solid with an open head in the edge colour, when they are not |
+| with `reaches Orders In` written beside it, halfway along | an input edge on a place of nets that names the ports of its tokens' nets its body reaches (`MutateEdge(field).reaching(["Orders In"])`, on any edge kind): a declaration, which changes nothing about firing, so that the outer drawing shows where the edge ends inside |
 
 So a drain is a take-all's colour with a hollow head, and a survey a
-snapshot's. The inspector names each input edge's kind, `Waiting
-(Drain)`, and a keyed one's filter. The protocol has a conformance net for
-each:
+snapshot's. A read is a snapshot's colour, dotted, and so told from a
+snapshot and a mutation, which are solid; a read-all is dotted with a
+hollow head, and a read-where adds a keyed edge's dashes to a read's dots.
+The inspector names each input edge's kind, `Waiting (Drain)` or
+`Barracks (ReadAll)`, a keyed one's filter, `Barracks (ReadWhere
+leader = Inspections.leader)`, and last the ports an edge reaches, `Field
+(Mutate, reaches Orders In)`. The reach is written beside the edge itself,
+to the right of one that runs up and down and above one that runs across;
+a closed group's arrow has none written, and the inspector lists each
+edge's. The protocol has a conformance net for each:
 
 ```
 cargo run --example remote -- --net shop -- ../petritype-rs/target/debug/examples/parcel_runner
 cargo run --example remote -- --net traffic-light -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net roll-call -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net trays -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
 In the shop, `Price Order` surveys the promotions running and leaves them
 running; it starts empty. In the traffic light, the light is one place,
 `Light`, whose one token is its colour, `"red"`, `"green"` or `"amber"`,
 and there are two transitions. `Go` drains the cars waiting, every one in
-one firing, and reads the light through a plain snapshot, an open head in
-the read colour, leaving its token where it is; `Change` takes the light
+one firing, and reads the light through a plain snapshot, solid with an
+open head in the fainter colour, leaving its token where it is; `Change`
+takes the light
 and writes the next colour back. `Go` is guarded on green and someone
 waiting, so its drain never fires on an empty queue here (the shop's
 survey shows the zero case); `Change` is not guarded. The guard is not on
@@ -996,6 +1056,24 @@ light cycles by itself, so Repeat Step and Activate run on until stopped.
 Tokens, orders and promotions and cars, reach both through the protocol's
 `inject`, which the viewer's controls do not send. (On 2026-10-16 the
 light went from three places to one place, and then to two transitions.)
+
+In the roll call, `Barracks` holds two squads, each a net, keyed by
+`leader`, its first member: Ada and Ben, and Cy. `Call the Roll` takes a
+call and reads every squad through a read-all, `Check the Front` takes a
+check and reads the front squad through a read, and `Inspect` takes an
+inspection and reads, through a read-where, the squad led by the leader it
+names. Each writes one roll line to `Roll`, `Sarge: Ada 2, Cy 1` for a
+call. The squads stay in the barracks, ids and all: a firing names only
+the request it took, and no `mutated` comes for a squad read. Calls,
+checks and inspections reach it through `inject`.
+
+In the trays, `Field` holds one unit, a net with two trays, `Orders In`
+and `Shots Out`, both ports, so both wear the second ring when the unit
+is opened. `Hand Over` takes an order and hands it into the unit's `Orders
+In`, its edge on `Field` written `reaches Orders In`; the unit's `Fire`
+shoots it into `Shots Out`; and `Collect`, its edge written `reaches Shots
+Out`, takes the shot into `Reports`. Orders reach it through `inject`, and
+three steps take one from `Orders` to `Reports`.
 
 ### Groups
 
@@ -1170,7 +1248,13 @@ its count reads `1+ / 300 tokens`, and when the filter bar opens the
 process is asked for each key's values over the whole net (`distinct`).
 `RemoteNet::query` asks the process for every token a filter lets through,
 with its data. A keyed edge, which takes the oldest token its filter
-accepts, is drawn dashed, and the inspector shows its filter.
+accepts, is drawn dashed, and the inspector shows its filter; a
+read-where, which lends that token to look at, is drawn with a dash and a
+dot by turns. A filter
+that chooses by another input of the same firing reads `name =
+Orders.courier`: the courier whose `name` is the `courier` of the order
+the firing gets from `Orders`, with a source on a port named by its pair,
+`name = Yard/Bay.courier`.
 
 For a remote net, on a pipe or on petritype-server, **Project** in the
 filter bar (or `TokenFilter::projected`) has the far end apply the filter
@@ -1306,7 +1390,13 @@ derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`, and the shop's and the
 traffic light's, under both runners, for `tests.protocol_nets.shop` and
 `tests.protocol_nets.traffic_light` (the traffic light's drained by Step,
-and its controls pressed). A test whose runner is
+and its controls pressed), and the post office's, for
+`tests.protocol_nets.post_office` (each post shown closed or open, and a
+host's `inject` landing at the closed post's port and refused at its
+`Ledger`). The keyed edges of `couriers`, the read
+edges of `roll-call`, a roll called among them, and the reaches of
+`trays`, the unit's ports rung and an order taken through to `Reports`,
+run under the Rust runner alone. A test whose runner is
 not there says what to set and passes, as do the token filter's and the
 projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the survey's and the drain's, on `shop` and `traffic-light`, under a runner from before the traffic light took the shop's drain (2026-10-16). `tests/remote_http.rs`, with
 `--features http`, runs the HTTP transport against a fake control plane

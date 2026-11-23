@@ -29,8 +29,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use bevy::log::warn;
 use petritype::{
-    Clause, EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, Stepping, TokenId,
-    TransitionId,
+    Clause, EdgeInfo, EdgeKind, Event, Filter, InputKey, KeyValue, Keys, Net, PlaceId, Stepping,
+    TokenId, TransitionId,
 };
 use serde_json::Value;
 
@@ -415,6 +415,14 @@ pub(crate) struct Mirror {
     /// and transitions are drawn under. Its subnets and the nets its tokens
     /// hold have their own, in their own mirrors.
     pub(crate) groups: Vec<String>,
+    /// Whether the net's definition declares it open: the topology's
+    /// `open`, or [`Net::is_open`] for a net in process (DESIGN §3.17).
+    pub(crate) open: bool,
+    /// Whether the net is closed, so that from outside it tokens land only
+    /// at its ports: a topology with a `port` and no `open`
+    /// ([`wire::Topology::is_closed`]), or [`Net::is_closed`] for a net in
+    /// process (DESIGN §3.17).
+    pub(crate) closed: bool,
     pub(crate) generation: u64,
     pub(crate) marking_version: u64,
     pub(crate) running: bool,
@@ -538,6 +546,9 @@ fn edge_kind(kind: Option<&str>) -> EdgeKind {
         Some("mutate_where") => EdgeKind::MutateWhere,
         Some("drain") => EdgeKind::Drain,
         Some("survey") => EdgeKind::Survey,
+        Some("read") => EdgeKind::Read,
+        Some("read_where") => EdgeKind::ReadWhere,
+        Some("read_all") => EdgeKind::ReadAll,
         _ => EdgeKind::Take,
     }
 }
@@ -578,6 +589,8 @@ impl Mirror {
             net_name: Some(state.net),
             path: state.path,
             template: state.template,
+            open: state.topology.open,
+            closed: state.topology.is_closed(),
             groups: state.topology.groups,
             ..Mirror::default()
         };
@@ -730,6 +743,8 @@ impl Mirror {
             marking_version: net.state_counter(),
             net_name: Some(name.to_string()),
             template: crate::reader::local_template(net),
+            open: net.is_open(),
+            closed: net.is_closed(),
             ..Mirror::default()
         };
         mirror.progress.step_count = net.fired_count();
@@ -906,7 +921,9 @@ impl Mirror {
     /// An edge of the topology as the core's, or `None` if it names a node
     /// the net does not have or a direction this version does not know. A
     /// keyed edge carries its filter (protocol §13.5); a filter on any other
-    /// kind is not the core's to carry, and is dropped.
+    /// kind is not the core's to carry, and is dropped. An input edge
+    /// carries the ports it says it reaches, as the wire names them (§5.1),
+    /// none when it names none.
     fn edge(&self, edge: &wire::Edge) -> Option<EdgeInfo> {
         let place = self
             .resolve_name(&PlaceName::of(&edge.place, edge.port.as_deref()))
@@ -924,6 +941,7 @@ impl Mirror {
                     transition,
                     kind,
                     filter,
+                    reaches: edge.reaches.clone(),
                 })
             }
             "out" => Some(EdgeInfo::Output {
@@ -937,22 +955,30 @@ impl Mirror {
 
     /// A wire filter as the core's: places by name, and ports by their
     /// pairs, become ids, a name the net does not have is dropped (with a
-    /// warning), and a clause with neither `values` nor `param` accepts
-    /// nothing.
+    /// warning), a clause with `input` chooses by that input's key
+    /// ([`Clause::IsInput`]), and a clause with none of `values`, `param`
+    /// and `input` accepts nothing.
+    ///
+    /// A clause whose `input` names a place the net does not have is
+    /// dropped with a warning, as such a name in `places` is: the edge
+    /// keeps its other clauses, and none is made up in its place.
     pub(crate) fn filter(&self, filter: &wire::Filter) -> Filter {
         let clauses = filter
             .clauses
             .iter()
-            .map(|clause| match (&clause.values, &clause.param) {
-                (None, Some(param)) => Clause::IsParam {
-                    key: clause.key.clone(),
-                    param: param.clone(),
+            .filter_map(
+                |clause| match (&clause.input, &clause.values, &clause.param) {
+                    (Some(input), _, _) => self.input_clause(&clause.key, input),
+                    (None, None, Some(param)) => Some(Clause::IsParam {
+                        key: clause.key.clone(),
+                        param: param.clone(),
+                    }),
+                    (None, values, _) => Some(Clause::In {
+                        key: clause.key.clone(),
+                        values: values.clone().unwrap_or_default(),
+                    }),
                 },
-                (values, _) => Clause::In {
-                    key: clause.key.clone(),
-                    values: values.clone().unwrap_or_default(),
-                },
-            })
+            )
             .collect();
         let places = filter.places.as_ref().map(|names| {
             names
@@ -973,9 +999,39 @@ impl Mirror {
         }
     }
 
+    /// A clause on `key` that chooses by another input as the core's, its
+    /// source by id; `None`, with a warning, for a source the net does not
+    /// have.
+    fn input_clause(&self, key: &str, input: &wire::InputKey) -> Option<Clause> {
+        let name = input.place_name();
+        match self.resolve_name(&name) {
+            Ok(place) => Some(Clause::IsInput {
+                key: key.to_string(),
+                input: InputKey {
+                    place,
+                    key: input.key.clone(),
+                },
+            }),
+            Err(_) => {
+                warn!(
+                    "ignored the clause on {key:?} of a filter, whose input {name} is not a \
+                     place of the net"
+                );
+                None
+            }
+        }
+    }
+
     /// A core filter in the protocol's shape (§13.2), places by name and a
     /// port by its pair (§12.7), for a request that carries one (`query`,
-    /// `set_filter`). A place this net does not have is left out.
+    /// `set_filter`). A place this net does not have is left out, and so is
+    /// a clause that chooses by such a place.
+    ///
+    /// A clause that chooses by another input is written as a keyed edge's
+    /// filter has it, `{key, input: {place, port?, key}}` (§13.5). The
+    /// viewer's own token filter never holds one; a filter from code that
+    /// does reaches the runner whole, and the runner refuses it with
+    /// `invalid_params` and says why.
     pub(crate) fn filter_json(&self, filter: &Filter) -> Value {
         let clauses: Vec<Value> = filter
             .clauses
@@ -988,6 +1044,13 @@ impl Mirror {
                 Clause::IsParam { key, param } => {
                     Some(serde_json::json!({ "key": key, "param": param }))
                 }
+                Clause::IsInput { key, input } => self.wire_name(input.place).map(|name| {
+                    let mut source = serde_json::json!({ "place": name.place, "key": input.key });
+                    if let Some(port) = name.port {
+                        source["port"] = Value::String(port);
+                    }
+                    serde_json::json!({ "key": key, "input": source })
+                }),
                 // A clause this version does not know cannot be written.
                 _ => None,
             })
@@ -2408,7 +2471,7 @@ mod tests {
     /// The wire's `drain` and `survey` (protocol §5.1; transcripts
     /// `07_empty_place_edges.json`, the shop's survey, and
     /// `08_traffic_light.json`, the traffic light's drain beside a plain
-    /// read, both `Go`'s) are the core's `Drain` and `Survey`, with no
+    /// snapshot, both `Go`'s) are the core's `Drain` and `Survey`, with no
     /// filter even when one is sent; a kind this version does not know is
     /// still a plain edge.
     #[test]
@@ -2418,6 +2481,7 @@ mod tests {
             transition: TransitionId::new(transition),
             kind,
             filter: None,
+            reaches: Vec::new(),
         };
         let shop = mirror_of(
             "shop",
@@ -2439,7 +2503,7 @@ mod tests {
             [input(0, 0, EdgeKind::Take), input(1, 0, EdgeKind::Survey)]
         );
         // `Change`'s take of `Light` sent as a kind this version does not
-        // know, and `Go`'s drain with a filter beside its plain read.
+        // know, and `Go`'s drain with a filter beside its plain snapshot.
         let light = mirror_of(
             "traffic-light",
             0,
@@ -2465,6 +2529,270 @@ mod tests {
                 input(0, 0, EdgeKind::Snapshot),
                 input(0, 1, EdgeKind::Take),
             ]
+        );
+    }
+
+    /// The wire's `read`, `read_where` and `read_all` (protocol §5.1, the
+    /// conformance net `roll-call`) are the core's `Read`, `ReadWhere` and
+    /// `ReadAll`. The read-where keeps its filter as any keyed edge does,
+    /// a clause that chooses by another input among its clauses; a filter
+    /// sent on the other two is dropped. A kind this version does not know
+    /// is still a plain edge, and the edges around it read.
+    #[test]
+    fn read_edges_are_read_as_the_cores_kinds() {
+        let mirror = mirror_of(
+            "roll-call",
+            0,
+            json!({
+                "places": [{"name": "Barracks", "nested": true, "key_names": ["leader"]},
+                           {"name": "Calls"}, {"name": "Checks"},
+                           {"name": "Inspections", "key_names": ["leader"]}, {"name": "Roll"}],
+                "transitions": [{"name": "Call the Roll"}, {"name": "Check the Front"},
+                                {"name": "Inspect"}, {"name": "Muster"}],
+                "edges": [
+                    {"place": "Calls", "transition": "Call the Roll", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Barracks", "transition": "Call the Roll", "direction": "in",
+                     "kind": "read_all",
+                     "filter": {"clauses": [{"key": "leader", "values": ["Ada"]}]}},
+                    {"place": "Roll", "transition": "Call the Roll", "direction": "out"},
+                    {"place": "Checks", "transition": "Check the Front", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Barracks", "transition": "Check the Front", "direction": "in",
+                     "kind": "read"},
+                    {"place": "Inspections", "transition": "Inspect", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Barracks", "transition": "Inspect", "direction": "in",
+                     "kind": "read_where",
+                     "filter": {"clauses": [
+                         {"key": "leader", "input": {"place": "Inspections", "key": "leader"}},
+                         {"key": "leader", "values": ["Ada", "Cy"]}],
+                                "places": ["Barracks"]}},
+                    {"place": "Barracks", "transition": "Muster", "direction": "in",
+                     "kind": "read_some"},
+                    {"place": "Roll", "transition": "Muster", "direction": "out"},
+                ],
+            }),
+            json!({}),
+        );
+        let (barracks, inspections, roll) = (PlaceId::new(0), PlaceId::new(3), PlaceId::new(4));
+        let input = |place: u32, transition: u32, kind, filter| EdgeInfo::Input {
+            place: PlaceId::new(place),
+            transition: TransitionId::new(transition),
+            kind,
+            filter,
+            reaches: Vec::new(),
+        };
+        let leaders = Filter {
+            clauses: vec![
+                Clause::IsInput {
+                    key: "leader".into(),
+                    input: InputKey {
+                        place: inspections,
+                        key: "leader".into(),
+                    },
+                },
+                Clause::In {
+                    key: "leader".into(),
+                    values: vec!["Ada".into(), "Cy".into()],
+                },
+            ],
+            places: Some(vec![barracks]),
+            ..Filter::new()
+        };
+        assert_eq!(
+            mirror.edges,
+            [
+                input(1, 0, EdgeKind::Take, None),
+                input(0, 0, EdgeKind::ReadAll, None),
+                EdgeInfo::Output {
+                    transition: TransitionId::new(0),
+                    place: roll,
+                    slot: 0,
+                },
+                input(2, 1, EdgeKind::Take, None),
+                input(0, 1, EdgeKind::Read, None),
+                input(3, 2, EdgeKind::Take, None),
+                input(0, 2, EdgeKind::ReadWhere, Some(leaders.clone())),
+                input(0, 3, EdgeKind::Take, None),
+                EdgeInfo::Output {
+                    transition: TransitionId::new(3),
+                    place: roll,
+                    slot: 0,
+                },
+            ]
+        );
+        // Written back as the wire has it, for a request that carries it.
+        assert_eq!(
+            mirror.filter_json(&leaders),
+            json!({"clauses": [
+                       {"key": "leader", "input": {"place": "Inspections", "key": "leader"}},
+                       {"key": "leader", "values": ["Ada", "Cy"]}],
+                   "places": ["Barracks"]})
+        );
+    }
+
+    /// The ports an input edge says it reaches in its tokens' nets
+    /// (protocol §5.1, since 2026-11-23, the conformance net `trays`) are
+    /// carried on the core's edge as the wire names them, beside its kind
+    /// and filter. An edge that names none, and one whose `reaches` is not
+    /// a list of names, carry none, and the topology reads either way.
+    #[test]
+    fn an_input_edge_carries_the_ports_it_reaches() {
+        let mirror = mirror_of(
+            "trays",
+            0,
+            json!({
+                "places": [{"name": "Orders"}, {"name": "Field", "nested": true},
+                           {"name": "Reports"}],
+                "transitions": [{"name": "Hand Over"}, {"name": "Collect"}, {"name": "Check"}],
+                "edges": [
+                    {"place": "Orders", "transition": "Hand Over", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Field", "transition": "Hand Over", "direction": "in",
+                     "kind": "mutate", "reaches": ["Orders In"]},
+                    {"place": "Field", "transition": "Collect", "direction": "in",
+                     "kind": "mutate_where", "reaches": ["Shots Out", "Orders In"],
+                     "filter": {"clauses": [{"key": "size", "values": [0]}]}},
+                    {"place": "Reports", "transition": "Collect", "direction": "out",
+                     "reaches": ["Shots Out"]},
+                    {"place": "Field", "transition": "Check", "direction": "in",
+                     "kind": "read", "reaches": "Shots Out"},
+                ],
+            }),
+            json!({}),
+        );
+        let (orders, field, reports) = (PlaceId::new(0), PlaceId::new(1), PlaceId::new(2));
+        let (hand_over, collect, check) = (
+            TransitionId::new(0),
+            TransitionId::new(1),
+            TransitionId::new(2),
+        );
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        assert_eq!(
+            mirror.edges,
+            [
+                EdgeInfo::Input {
+                    place: orders,
+                    transition: hand_over,
+                    kind: EdgeKind::Take,
+                    filter: None,
+                    reaches: Vec::new(),
+                },
+                EdgeInfo::Input {
+                    place: field,
+                    transition: hand_over,
+                    kind: EdgeKind::Mutate,
+                    filter: None,
+                    reaches: names(&["Orders In"]),
+                },
+                EdgeInfo::Input {
+                    place: field,
+                    transition: collect,
+                    kind: EdgeKind::MutateWhere,
+                    filter: Some(Filter::new().key_in("size", [0i64])),
+                    reaches: names(&["Shots Out", "Orders In"]),
+                },
+                // An output edge has no reaches: what one sends is dropped.
+                EdgeInfo::Output {
+                    transition: collect,
+                    place: reports,
+                    slot: 0,
+                },
+                // A lone name is not a list of names: none.
+                EdgeInfo::Input {
+                    place: field,
+                    transition: check,
+                    kind: EdgeKind::Read,
+                    filter: None,
+                    reaches: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    /// A keyed edge that chooses by another input of the firing (protocol
+    /// §13.5): its source, a place by its name or a port by its pair, is
+    /// read as the core's id and written back by name; a source the net
+    /// does not have drops its own clause and keeps the rest.
+    #[test]
+    fn a_clause_that_chooses_by_another_input_is_read_by_its_source() {
+        let mirror = mirror_of(
+            "couriers",
+            0,
+            json!({
+                "places": [{"name": "Couriers", "key_names": ["name"]},
+                           {"name": "Orders", "key_names": ["courier"]},
+                           {"name": "Yard", "subnet": true,
+                            "ports": [{"name": "Bay", "key_names": ["name"]}]}],
+                "transitions": [{"name": "Load"}, {"name": "Send"}],
+                "edges": [
+                    {"place": "Orders", "transition": "Load", "direction": "in", "kind": "take"},
+                    {"place": "Couriers", "transition": "Load", "direction": "in",
+                     "kind": "mutate_where",
+                     "filter": {"clauses": [
+                         {"key": "name", "input": {"place": "Orders", "key": "courier"}}]}},
+                    {"place": "Yard", "port": "Bay", "transition": "Send", "direction": "in",
+                     "kind": "snapshot"},
+                    {"place": "Orders", "transition": "Send", "direction": "in",
+                     "kind": "take_where",
+                     "filter": {"clauses": [
+                         {"key": "courier",
+                          "input": {"place": "Yard", "port": "Bay", "key": "name"}},
+                         {"key": "courier", "input": {"place": "Nowhere", "key": "name"}},
+                         {"key": "courier",
+                          "input": {"place": "Yard", "port": "Dock", "key": "name"}},
+                         {"key": "kind", "values": ["urgent"]}]}},
+                ],
+            }),
+            json!({}),
+        );
+        let (couriers, orders, bay) = (PlaceId::new(0), PlaceId::new(1), PlaceId::new(3));
+        let by_input = |key: &str, place, input_key: &str| Clause::IsInput {
+            key: key.into(),
+            input: InputKey {
+                place,
+                key: input_key.into(),
+            },
+        };
+        let filter_of = |place| {
+            mirror
+                .edges
+                .iter()
+                .find_map(|edge| match edge {
+                    EdgeInfo::Input {
+                        place: p,
+                        filter: Some(filter),
+                        ..
+                    } if *p == place => Some(filter.clone()),
+                    _ => None,
+                })
+                .expect("a keyed edge")
+        };
+        let load = filter_of(couriers);
+        assert_eq!(load.clauses, [by_input("name", orders, "courier")]);
+        assert_eq!((load.places.as_ref(), load.prefix.as_ref()), (None, None));
+        let send = filter_of(orders);
+        assert_eq!(
+            send.clauses,
+            [
+                by_input("courier", bay, "name"),
+                Clause::In {
+                    key: "kind".into(),
+                    values: vec!["urgent".into()],
+                },
+            ],
+            "the two sources the net does not have are dropped, with their clauses alone"
+        );
+        // Written back as the wire has it.
+        assert_eq!(
+            mirror.filter_json(&load)["clauses"],
+            json!([{"key": "name", "input": {"place": "Orders", "key": "courier"}}])
+        );
+        assert_eq!(
+            mirror.filter_json(&send)["clauses"],
+            json!([{"key": "courier", "input": {"place": "Yard", "port": "Bay", "key": "name"}},
+                   {"key": "kind", "values": ["urgent"]}])
         );
     }
 
@@ -2902,5 +3230,62 @@ mod tests {
         let inside = Mirror::from_local(net.subnet(level_1).expect("a subnet"), "Level 1");
         let lobby = inside.place_summary(inner_lobby).expect("the lobby");
         assert!(lobby.port && lobby.kind == PlaceKind::Ordinary);
+    }
+
+    /// Whether a net is closed (DESIGN §3.17, protocol §5.1, since
+    /// 2026-11-23). A mirror of a net in process takes the core's answers,
+    /// `Net::is_closed` and `Net::is_open`: a level, which marks its lobby
+    /// a port, is closed, and the world around it, which marks none of its
+    /// own, is open. A mirror of a state takes the topology's: a `port` and
+    /// no `open` is closed, `open: true` open, and the net around a subnet
+    /// place, whose ports are the subnet's, open. A kept shape keeps both.
+    #[test]
+    fn a_mirror_says_whether_its_net_is_closed_or_declared_open() {
+        let net = world();
+        let around = Mirror::from_local(&net, "world");
+        assert_eq!((around.closed, around.open), (false, false));
+        let level = net.subnet(PlaceId::new(1)).expect("a subnet");
+        assert!(level.is_closed(), "the core's answer");
+        let inside = Mirror::from_local(level, "Level 1");
+        assert_eq!((inside.closed, inside.open), (true, false));
+        let open_post = {
+            let mut b = petritype::NetBuilder::new();
+            let inbox = b.place::<String>("Inbox");
+            b.place::<String>("Ledger");
+            b.port(inbox);
+            b.open();
+            b.build().expect("a post")
+        };
+        let mirror = Mirror::from_local(&open_post, "");
+        assert_eq!((mirror.closed, mirror.open), (false, true));
+
+        let post = |open: Option<bool>| {
+            let mut topology = json!({
+                "places": [{"name": "Inbox", "port": true}, {"name": "Ledger"}],
+            });
+            if let Some(open) = open {
+                topology["open"] = json!(open);
+            }
+            mirror_of("", 0, topology, json!({}))
+        };
+        let closed = post(None);
+        assert_eq!((closed.closed, closed.open), (true, false));
+        let said_false = post(Some(false));
+        assert_eq!((said_false.closed, said_false.open), (true, false));
+        let open = post(Some(true));
+        assert_eq!((open.closed, open.open), (false, true));
+        let kept = closed.kept_shape();
+        assert_eq!((kept.closed, kept.open), (true, false), "kept");
+        let levels = mirror_of(
+            "levels",
+            0,
+            json!({
+                "places": [{"name": "Door"},
+                           {"name": "Level 1", "subnet": true, "stepping": "inner_first",
+                            "ports": [{"name": "Lobby", "port": true}]}],
+            }),
+            json!({}),
+        );
+        assert_eq!((levels.closed, levels.open), (false, false));
     }
 }

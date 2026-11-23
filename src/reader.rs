@@ -668,7 +668,8 @@ impl<'a> NetView<'a> {
     /// ([`places`](Filter::places), [`prefix`](Filter::prefix)) and its keys
     /// pass every clause, by [`Filter::matches`]. A token whose place
     /// declares no keys passes only a filter without clauses, and a
-    /// [`Clause::IsParam`](petritype::Clause::IsParam) passes nothing: the
+    /// [`Clause::IsParam`](petritype::Clause::IsParam) or a
+    /// [`Clause::IsInput`](petritype::Clause::IsInput) passes nothing: the
     /// viewer asks with the keys alone, from either source. A token that
     /// is not in `place` is asked as one without keys would be.
     pub fn matches(&self, filter: &Filter, place: PlaceId, token: TokenId) -> bool {
@@ -868,6 +869,32 @@ impl<'a> NetView<'a> {
         match self.source {
             Source::Local(net) => net.is_resettable(),
             Source::Mirror { resettable, .. } => resettable,
+        }
+    }
+
+    /// Whether the net is **closed**: it marks a port and does not declare
+    /// itself open, so that from outside it (the program, a runner's
+    /// requests, a body of a net around it) tokens are put, taken, removed
+    /// or replaced only at its ports (petritype DESIGN §6.9, protocol §5.1,
+    /// since 2026-11-23; DESIGN §3.17 here). A net in process answers with
+    /// [`Net::is_closed`]; a remote net, a token's net and a subnet as
+    /// their own topology says, a `port` and no `open`.
+    pub fn is_closed(&self) -> bool {
+        match self.source {
+            Source::Local(net) => net.is_closed(),
+            Source::Mirror { net, .. } => net.mirror.closed,
+        }
+    }
+
+    /// Whether the net's definition declares it open, so that anyone
+    /// outside it may write to any of its places: [`Net::is_open`] in
+    /// process, the topology's `open` over a connection. The declaration,
+    /// where [`is_closed`](NetView::is_closed) is the rule's answer: a net
+    /// that marks no port is neither closed nor declared open.
+    pub fn is_open(&self) -> bool {
+        match self.source {
+            Source::Local(net) => net.is_open(),
+            Source::Mirror { net, .. } => net.mirror.open,
         }
     }
 
@@ -1247,6 +1274,52 @@ mod tests {
             "d94f4f", "#d94f4", "#d94f4f0", "#+f0000", "#gg0000", "red", "", "#",
         ] {
             assert_eq!(parse_colour(unreadable), None, "{unreadable:?}");
+        }
+    }
+
+    /// A net in process says whether it is closed and whether it declares
+    /// itself open through the core's own answers (DESIGN §3.17), and so
+    /// does the mirror of a net in process an inner view draws from: a post
+    /// that marks its inbox a port is closed, the same post declared open
+    /// is open, and a net that marks no port is neither closed nor
+    /// declared open.
+    #[test]
+    fn a_net_in_process_says_whether_it_is_closed_or_declared_open() {
+        use petritype::NetBuilder;
+
+        let post = |port: bool, open: bool| {
+            let mut b = NetBuilder::new();
+            let inbox = b.place::<String>("Inbox");
+            b.place::<String>("Ledger");
+            if port {
+                b.port(inbox);
+            }
+            if open {
+                b.open();
+            }
+            b.build().expect("a post")
+        };
+        for (port, open, closed) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let net = post(port, open);
+            let view = NetView::of_local(&net);
+            assert_eq!(
+                (view.is_closed(), view.is_open()),
+                (closed, open),
+                "port {port}, open {open}"
+            );
+            let mut followed = Followed::default();
+            followed.mirror = crate::remote::Mirror::from_local(&net, "");
+            let mirrored = NetView::of_mirror(&followed, view.epoch(), false);
+            assert_eq!(
+                (mirrored.is_closed(), mirrored.is_open()),
+                (closed, open),
+                "mirrored: port {port}, open {open}"
+            );
         }
     }
 }

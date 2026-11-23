@@ -22,8 +22,8 @@ use common::*;
 use petritype::Stepping;
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
-    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, PathStep, SidePanel, ToBevy,
-    TokenFilter, Transport, Tween,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, PathStep, PlaceView, PortRing,
+    SidePanel, ToBevy, TokenFilter, Transport, Tween,
 };
 
 const DEPOT: PlaceId = PlaceId::new(0);
@@ -462,6 +462,96 @@ fn descend_reads_the_inner_net_by_its_nested_id_and_rebuilds_the_view() {
         .fetch_token(token(1));
     let (_, params) = one_request(&handle, "get_token");
     assert_eq!(params, json!({"id": "1", "nested_id": CABIN}));
+}
+
+/// The places that wear a port's second ring ([`PortRing`]): the canvas's
+/// for `pane` `None`, or those of that pane's drawing.
+fn rung(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&PlaceView, Option<&InPane>), With<PortRing>>();
+    query
+        .iter(app.world())
+        .filter(|(_, in_pane)| in_pane.map(|in_pane| in_pane.0) == pane)
+        .map(|(view, _)| view.id)
+        .collect()
+}
+
+/// The city with `Platform@Depot` marked a port, as a runner shows the
+/// loaded net's own ports since 2026-11-23 (protocol §5.1).
+fn city_with_a_port(aboard: usize) -> Value {
+    let mut city = city(aboard, 0);
+    city["topology"]["places"][PLATFORM.index() as usize]["port"] = json!(true);
+    city
+}
+
+/// The cabin with `Door` and `Seats` marked ports, as a runner shows the
+/// ports of a net a token carries since 2026-11-23 (protocol §5.1).
+fn cabin_with_ports(door: u64) -> Value {
+    let mut cabin = cabin(door);
+    for place in [DOOR, SEATS] {
+        cabin["topology"]["places"][place.index() as usize]["port"] = json!(true);
+    }
+    cabin
+}
+
+/// Every net shows its own ports on the wire since 2026-11-23 (protocol
+/// §5.1), the loaded net and a net a token carries as a subnet always has,
+/// and the viewer rings them over a connection as it does in process: the
+/// city's platform on the canvas, the cabin's door and seats once the
+/// canvas descends into the bus, the platform again back up, and the
+/// cabin's two in the side panel opened on the bus.
+#[test]
+fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_rung_over_a_connection() {
+    let (mut app, handle) = scripted(Some("transit"));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        city_with_a_port(3),
+    );
+    assert_eq!(rung(&mut app, None), HashSet::from([PLATFORM]));
+
+    take_requests(&handle);
+    assert!(remote_mut(&mut app).descend(DEPOT, token(BUS)));
+    let (id, params) = one_request(&handle, "get_state");
+    assert_eq!(params, json!({"nested_id": CABIN}));
+    respond(&handle, &id, cabin_with_ports(3));
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("cabin"));
+    assert_eq!(rung(&mut app, None), HashSet::from([DOOR, SEATS]));
+
+    assert!(remote_mut(&mut app).ascend());
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("transit"));
+    assert_eq!(rung(&mut app, None), HashSet::from([PLATFORM]));
+
+    // The side panel on the bus, in an app of its own, so that its view is
+    // the panel's alone.
+    let (mut app, handle) = scripted(Some("transit"));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        city_with_a_port(3),
+    );
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, bus_selected());
+    update(&mut app);
+    let (id, params) = one_view_read(&handle);
+    assert_eq!(params, json!({"nested_id": CABIN}));
+    respond(&handle, &id, cabin_with_ports(3));
+    update(&mut app);
+    update(&mut app);
+    let pane = panel(&app).pane().expect("the panel's pane");
+    assert_eq!(rung(&mut app, Some(pane)), HashSet::from([DOOR, SEATS]));
+    assert_eq!(
+        rung(&mut app, None),
+        HashSet::from([PLATFORM]),
+        "the canvas keeps the city's"
+    );
 }
 
 #[test]

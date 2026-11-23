@@ -781,6 +781,7 @@ pub fn the_shop_script(
             transition: PRICE_ORDER,
             kind: EdgeKind::Survey,
             filter: None,
+            reaches: Vec::new(),
         },
     );
 
@@ -865,7 +866,7 @@ pub fn traffic_light_table(app: &mut App) -> [Vec<String>; 3] {
 /// and what is fireable after each step and arrival; `inject`, `step` and
 /// `until` as for [`the_shop_script`]. `Light` always holds one token, its
 /// colour: a new one after every `Change`, the same one, id and all, after
-/// `Go`, which only reads it.
+/// `Go`, whose snapshot leaves it in its place.
 #[track_caller]
 pub fn the_traffic_light_script(
     app: &mut App,
@@ -875,7 +876,7 @@ pub fn the_traffic_light_script(
 ) {
     use petritype::{EdgeInfo, EdgeKind};
 
-    // The drain, an edge that accepts an empty place, and the plain read
+    // The drain, an edge that accepts an empty place, and the plain snapshot
     // beside it, both `Go`'s, read as the core's kinds, with no filter,
     // and drawn with them.
     for (place, transition, kind) in [
@@ -889,6 +890,7 @@ pub fn the_traffic_light_script(
                 transition,
                 kind,
                 filter: None,
+                reaches: Vec::new(),
             },
         );
     }

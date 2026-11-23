@@ -51,17 +51,17 @@ use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
 use crate::pane_history::PaneFolds;
 use crate::remote::InnerViewId;
 use crate::render::{
-    ArrowNodes, GlowFill, PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, glow_fill,
-    group_outline, history_count, outer_ring, place_count, place_outline, place_visuals,
-    transition_visuals,
+    ArrowNodes, GlowFill, PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, drawn_arrow,
+    glow_fill, group_outline, history_count, outer_ring, place_count, place_outline, place_visuals,
+    reach_visuals, transition_visuals,
 };
 use crate::selection::{Selection, pick};
 use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Drawing, drawing_palette};
 use crate::view::{
-    CountShown, EdgeView, GroupFlash, GroupView, InPane, PlaceView, PortRing, SubnetFlash,
-    TokenOverflow, TokenView, TransitionView,
+    CountShown, EdgeReach, EdgeView, GroupFlash, GroupView, InPane, PlaceView, PortRing,
+    SubnetFlash, TokenOverflow, TokenView, TransitionView,
 };
 
 /// The render layer a pane's drawing is on, which only the panes' cameras
@@ -282,7 +282,7 @@ fn layer_panes(mut commands: Commands, panes: Query<Entity, Added<Pane>>) {
 
 /// A pane's places and transitions get their circles, boxes, names and
 /// counts as the canvas's do, read from the pane's view and laid out by
-/// its layout.
+/// its layout, and its edges the ports they reach written beside them.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn attach_pane_visuals(
     mut commands: Commands,
@@ -293,11 +293,24 @@ fn attach_pane_visuals(
     panes: Query<&Pane>,
     places: Query<(Entity, &PlaceView, &InPane), Added<PlaceView>>,
     transitions: Query<(Entity, &TransitionView, &InPane), Added<TransitionView>>,
+    (edges, nodes): (
+        Query<(Entity, &EdgeView, &EdgeReach, &InPane), Added<EdgeReach>>,
+        ArrowNodes,
+    ),
 ) {
+    let palette = theme.palette();
+    // An edge carries its reach, so it is written whatever the source.
+    for (entity, edge, reach, in_pane) in &edges {
+        let Ok(pane) = panes.get(in_pane.0) else {
+            continue;
+        };
+        if let Some(points) = drawn_arrow(pane.layout(), edge, &nodes) {
+            reach_visuals(&mut commands, palette.label, entity, reach, &points);
+        }
+    }
     let Some(remote) = inner.get() else {
         return;
     };
-    let palette = theme.palette();
     for (entity, view, in_pane) in &places {
         let Ok(pane) = panes.get(in_pane.0) else {
             continue;

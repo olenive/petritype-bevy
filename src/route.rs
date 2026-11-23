@@ -396,6 +396,7 @@ mod tests {
             transition: t,
             kind: EdgeKind::Take,
             filter: None,
+            reaches: Vec::new(),
         };
         let output = |place, slot| EdgeInfo::Output {
             transition: t,

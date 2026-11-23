@@ -5,7 +5,7 @@
 //! Each runs on its own conformance net of protocol §11 (since 2026-10-16,
 //! when the shop's example was split in two): the survey on the `shop`,
 //! through the script of transcript `07_empty_place_edges.json`
-//! ([`the_shop_script`]), and the drain, beside a plain read, on the
+//! ([`the_shop_script`]), and the drain, beside a plain snapshot, on the
 //! `traffic-light`, through the script of transcript `08_traffic_light.json`
 //! ([`the_traffic_light_script`]), each checking the net's places after
 //! every step through the view. Each net is run twice: on the Rust runner's

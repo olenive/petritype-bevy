@@ -114,8 +114,9 @@ impl OuterTouch {
 }
 
 /// A look inside an inner net without opening a view of it: its places'
-/// counts and its fireable transitions, from one `get_state {nested_id,
-/// token_limit: 0}`, or read straight off a net in process (DESIGN §6).
+/// counts, its fireable transitions and whether it is closed, from one
+/// `get_state {nested_id, token_limit: 0}`, or read straight off a net in
+/// process (DESIGN §6, §3.17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Peek {
@@ -125,19 +126,31 @@ pub struct Peek {
     pub places: Vec<(String, usize)>,
     /// The transitions that could fire, in topology order.
     pub fireable: Vec<String>,
+    /// Whether the net is closed, so that from outside it tokens land only
+    /// at its ports, as [`NetView::is_closed`](crate::NetView::is_closed)
+    /// says of a net shown.
+    pub closed: bool,
+    /// Whether its definition declares it open, as
+    /// [`NetView::is_open`](crate::NetView::is_open) says of a net shown.
+    pub open: bool,
 }
 
 impl Peek {
-    /// A peek of a net read whole.
+    /// A peek of a net read whole, `closed` and `open` as
+    /// [`NetView::is_closed`](crate::NetView::is_closed) and
+    /// [`NetView::is_open`](crate::NetView::is_open) would say them.
     pub(crate) fn new(
         marking_version: u64,
         places: Vec<(String, usize)>,
         fireable: Vec<String>,
+        (closed, open): (bool, bool),
     ) -> Self {
         Self {
             marking_version,
             places,
             fireable,
+            closed,
+            open,
         }
     }
 }
@@ -1445,7 +1458,8 @@ pub(crate) fn crumb(outer: &str, path: &[PathStep], name: &str) -> String {
 
 /// A peek from an inner net's state: every place with its count, a subnet
 /// place with the count inside its subnet, and the fireable transitions,
-/// both in topology order.
+/// both in topology order, and whether its topology says it is closed or
+/// declared open.
 fn peek_of(state: &wire::State) -> Peek {
     let places = state
         .topology
@@ -1473,11 +1487,12 @@ fn peek_of(state: &wire::State) -> Peek {
         })
         .map(|transition| transition.name.clone())
         .collect();
-    Peek {
-        marking_version: state.marking_version,
+    Peek::new(
+        state.marking_version,
         places,
         fireable,
-    }
+        (state.topology.is_closed(), state.topology.open),
+    )
 }
 
 #[cfg(test)]

@@ -2458,7 +2458,12 @@ mod tests {
             template: None,
             count,
         };
-        let cabin = Peek::new(9, vec![("Door".into(), 3), ("Seats".into(), 0)], vec![]);
+        let cabin = Peek::new(
+            9,
+            vec![("Door".into(), 3), ("Seats".into(), 0)],
+            vec![],
+            (false, false),
+        );
         assert_eq!(
             holds_lines(&[net("cabin", 3)], &[None]),
             ["holds cabin (3 tokens)"]
@@ -2486,6 +2491,8 @@ mod tests {
                 ("Doors Open".into(), 1),
             ],
             fireable: vec!["Sit".into()],
+            closed: false,
+            open: false,
         };
         assert_eq!(
             holds_counts("cabin", &peek),

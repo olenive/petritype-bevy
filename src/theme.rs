@@ -71,7 +71,8 @@ pub struct Palette {
     pub token: Color,
     /// An edge that moves tokens.
     pub edge: Color,
-    /// An edge that only reads its place.
+    /// A non-consuming edge, an input edge that leaves its tokens in their
+    /// place: a snapshot, a survey, a mutation or a read edge.
     pub edge_read: Color,
     /// Text, on the page and in the bar.
     pub text: Color,

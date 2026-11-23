@@ -49,7 +49,7 @@ use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{Pane, fired_text};
 use crate::reader::{Epoch, NetReader, NetView, PlaceSummary};
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
-use crate::render::{group_outline, place_outline};
+use crate::render::{group_outline, place_outline, reach_text};
 use crate::run::{Executor, RunMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
@@ -522,6 +522,7 @@ fn kept_rows(net: &NetView, selection: &Selection) -> Vec<Row> {
             rows.push(body(format!("places: {}", net.places().len())));
             rows.push(body(format!("transitions: {}", net.transitions().len())));
             rows.push(body(format!("edges: {}", net.edges().len())));
+            rows.push(body(closed_row(net).to_string()));
         }
     }
     rows.push(body(crate::local_views::FROM_HISTORY.to_string()));
@@ -1150,17 +1151,27 @@ fn token_number(token: TokenId) -> String {
 }
 
 /// How an input edge reads its place, as the panel says it: its kind's
-/// name (`Take`, or `Drain` and `Survey` for the two that accept an empty
-/// place), and for a keyed edge its filter too, `TakeWhere class in
-/// {Bird}`.
+/// name (`Take`, `Read`, or `Drain`, `Survey` and `ReadAll` for the three
+/// that accept an empty place), and for a keyed edge its filter too,
+/// `TakeWhere class in {Bird}`, or for one that chooses by another input of
+/// the firing `MutateWhere name = Orders.courier` and `ReadWhere leader =
+/// Inspections.leader`, its places named by `place_name`. Last, after a
+/// comma, the ports of its tokens' nets the edge says it reaches, as the
+/// canvas writes them beside it ([`reach_text`]): `Mutate, reaches Orders
+/// In`.
 fn edge_kind_text(
     kind: EdgeKind,
     filter: Option<&Filter>,
+    reaches: &[String],
     place_name: impl Fn(PlaceId) -> String,
 ) -> String {
-    match filter {
+    let text = match filter {
         Some(filter) => format!("{kind:?} {}", filter_text(filter, place_name)),
         None => format!("{kind:?}"),
+    };
+    match reach_text(reaches) {
+        Some(reach) => format!("{text}, {reach}"),
+        None => text,
     }
 }
 
@@ -1192,6 +1203,17 @@ fn panel_rows(
         .map(|info| (info.id, info.name.as_str()))
         .collect();
     let place_name = |p: PlaceId| place_names.get(&p).copied().unwrap_or("<unknown>");
+    // A place as a keyed edge's filter names it: a port by its pair,
+    // `Yard/Bay`, as petritype-dot writes it, its own name being unique only
+    // among its subnet place's ports.
+    let filter_place_name = |p: PlaceId| match places.iter().find(|info| info.id == p) {
+        Some(PlaceSummary {
+            kind: PlaceKind::Port(subnet),
+            name,
+            ..
+        }) => format!("{}/{name}", place_name(*subnet)),
+        _ => place_name(p).to_string(),
+    };
     let transition_name =
         |t: TransitionId| transition_names.get(&t).copied().unwrap_or("<unknown>");
     let body = |text: String| Row::new(RowKind::Body, text);
@@ -1204,6 +1226,7 @@ fn panel_rows(
             rows.push(Row::new(RowKind::Title, "Inner net"));
             rows.push(body(format!("places: {}", places.len())));
             rows.push(body(format!("transitions: {}", transitions.len())));
+            rows.push(body(closed_row(net).to_string()));
             if let (Some(views), Some(view)) = (views, inner) {
                 rows.extend(inner_rows(views, view).into_iter().map(body));
             }
@@ -1217,6 +1240,7 @@ fn panel_rows(
             rows.push(body(format!("places: {}", places.len())));
             rows.push(body(format!("transitions: {}", transitions.len())));
             rows.push(body(format!("edges: {}", net.edges().len())));
+            rows.push(body(closed_row(net).to_string()));
             rows.push(body(format!("fired: {}", net.fired_count())));
             // What only a net in process can say.
             let local = net.local();
@@ -1294,10 +1318,11 @@ fn panel_rows(
                 }
                 _ => {
                     rows.push(Row::new(RowKind::Title, format!("Place: {}", info.name)));
+                    // Any net may mark a port, the loaded net too, which
+                    // has no net around it but the program and the runner
+                    // outside it.
                     if info.port {
-                        rows.push(body(
-                            "port: yes, the net around this one reaches it".to_string(),
-                        ));
+                        rows.push(body(PORT_ROW.to_string()));
                     }
                 }
             }
@@ -1383,12 +1408,13 @@ fn panel_rows(
                         transition,
                         kind,
                         filter,
+                        reaches,
                         ..
                     } if p == place => {
                         takers.push(format!(
                             "{} ({})",
                             transition_name(transition),
-                            edge_kind_text(kind, filter.as_ref(), |p| place_name(p).to_string())
+                            edge_kind_text(kind, filter.as_ref(), &reaches, filter_place_name)
                         ));
                     }
                     EdgeInfo::Output {
@@ -1447,23 +1473,29 @@ fn panel_rows(
             if info.inputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            // A keyed edge's filter, from the edges: the summary's inputs
-            // carry the kind alone.
+            // A keyed edge's filter and the ports an edge reaches, from the
+            // edges: the summary's inputs carry the kind alone.
             let edges = net.edges();
             for &(place, kind) in &info.inputs {
-                let filter = edges.iter().find_map(|edge| match edge {
-                    EdgeInfo::Input {
-                        place: p,
-                        transition: t,
-                        filter,
-                        ..
-                    } if *p == place && *t == transition => filter.as_ref(),
-                    _ => None,
-                });
+                let (filter, reaches) = edges
+                    .iter()
+                    .find_map(|edge| match edge {
+                        EdgeInfo::Input {
+                            place: p,
+                            transition: t,
+                            filter,
+                            reaches,
+                            ..
+                        } if *p == place && *t == transition => {
+                            Some((filter.as_ref(), reaches.as_slice()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or((None, &[]));
                 rows.push(body(format!(
                     "{} ({})",
                     place_name(place),
-                    edge_kind_text(kind, filter, |p| place_name(p).to_string())
+                    edge_kind_text(kind, filter, reaches, filter_place_name)
                 )));
             }
             rows.push(Row::new(RowKind::Heading, "Outputs"));
@@ -1722,7 +1754,31 @@ fn peek_rows(
             format!("fireable: {}", peek.fireable.join(", "))
         },
     ));
+    rows.push(Row::new(RowKind::Body, closed_text(peek.closed, peek.open)));
     rows
+}
+
+/// The row of a place its net marks a port, which the program, a runner
+/// and a net around it reach from outside, the net closed or open (DESIGN
+/// §3.16, §3.17).
+const PORT_ROW: &str = "port: yes, reached from outside this net";
+
+/// Whether tokens from outside a net land only at its ports, in plain
+/// words (DESIGN §3.17): the row of a peek, where `closed` and `open` are
+/// what [`NetView::is_closed`] and [`NetView::is_open`] say. A net that
+/// marks no port is neither, and open.
+fn closed_text(closed: bool, open: bool) -> &'static str {
+    match (closed, open) {
+        (true, _) => "closed: writes from outside land only at its ports",
+        (false, true) => "open: declared open, writes from outside land at any place",
+        (false, false) => "open: it marks no port",
+    }
+}
+
+/// [`closed_text`] for a net shown: the row of the overview, of the side
+/// panel's net and of the net the canvas shows from the history.
+fn closed_row(net: &NetView) -> &'static str {
+    closed_text(net.is_closed(), net.is_open())
 }
 
 /// The overview's rows for an inner view's net: where it is and what has
@@ -2177,6 +2233,7 @@ mod tests {
                 "places: 2",
                 "transitions: 1",
                 "edges: 2",
+                "open: it marks no port",
                 from_history
             ]
         );
@@ -2248,7 +2305,7 @@ mod tests {
         let rows = place_rows(&inside, PlaceId::new(0));
         assert!(
             rows.iter()
-                .any(|r| r == "port: yes, the net around this one reaches it"),
+                .any(|r| r == "port: yes, reached from outside this net"),
             "{rows:?}"
         );
     }
@@ -2483,8 +2540,8 @@ mod tests {
         }
 
         // The traffic light's readers of `Waiting` and `Light`: `Go`'s
-        // drain, sent with a filter that is not shown, and its plain read
-        // beside it, in process and remote. The light is one place whose
+        // drain, sent with a filter that is not shown, and its plain
+        // snapshot beside it, in process and remote. The light is one place whose
         // token is its colour, and `Change` takes it and writes it back;
         // the guard that holds `Go` is not on the wire and plays no part in
         // the rows.
@@ -2539,6 +2596,314 @@ mod tests {
                 &net,
                 Selection::Transition(TransitionId::new(1)),
                 &["Light (Take)"],
+            );
+        }
+    }
+
+    #[test]
+    fn read_edges_are_named_by_their_kinds_and_a_read_where_with_its_filter() {
+        use crate::remote::testing::live_on;
+        use petritype::{Filter, NetBuilder, ReadAllEdge, ReadEdge, ReadWhereEdge, TakeEdge};
+
+        // The roll call's readers of `Barracks`, in process and remote: `Call
+        // the Roll` reads every squad, `Check the Front` the front one, and
+        // `Inspect` the one whose leader the inspection it takes names.
+        let mut b = NetBuilder::new();
+        let barracks = b.place::<String>("Barracks");
+        let calls = b.place::<String>("Calls");
+        let checks = b.place::<String>("Checks");
+        let inspections = b.place::<String>("Inspections");
+        let roll = b.place::<String>("Roll");
+        b.keys(barracks, ["leader"], |leader: &String| {
+            [leader.as_str().into()]
+        });
+        b.keys(inspections, ["leader"], |leader: &String| {
+            [leader.as_str().into()]
+        });
+        b.transition(
+            "Call the Roll",
+            (TakeEdge(calls), ReadAllEdge(barracks)),
+            (roll,),
+            |caller: String, squads: Vec<&String>| (format!("{caller}: {}", squads.len()),),
+        );
+        b.transition(
+            "Check the Front",
+            (TakeEdge(checks), ReadEdge(barracks)),
+            (roll,),
+            |checker: String, squad: &String| (format!("{checker}: {squad}"),),
+        );
+        b.transition(
+            "Inspect",
+            (
+                TakeEdge(inspections),
+                ReadWhereEdge(
+                    barracks,
+                    Filter::new().key_is_input("leader", inspections, "leader"),
+                ),
+            ),
+            (roll,),
+            |_: String, squad: &String| (squad.clone(),),
+        );
+        let roll_call = b.build().expect("the roll call builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 2, "runtime": "rust", "net": "roll-call", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Barracks", "key_names": ["leader"]},
+                    {"name": "Calls"},
+                    {"name": "Checks"},
+                    {"name": "Inspections", "key_names": ["leader"]},
+                    {"name": "Roll"},
+                ],
+                "transitions": [{"name": "Call the Roll"}, {"name": "Check the Front"},
+                                {"name": "Inspect"}],
+                "edges": [
+                    {"place": "Calls", "transition": "Call the Roll", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Barracks", "transition": "Call the Roll", "direction": "in",
+                     "kind": "read_all"},
+                    {"place": "Roll", "transition": "Call the Roll", "direction": "out"},
+                    {"place": "Checks", "transition": "Check the Front", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Barracks", "transition": "Check the Front", "direction": "in",
+                     "kind": "read"},
+                    {"place": "Roll", "transition": "Check the Front", "direction": "out"},
+                    {"place": "Inspections", "transition": "Inspect", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Barracks", "transition": "Inspect", "direction": "in",
+                     "kind": "read_where",
+                     "filter": {"clauses": [
+                         {"key": "leader", "input": {"place": "Inspections", "key": "leader"}}]}},
+                    {"place": "Roll", "transition": "Inspect", "direction": "out"},
+                ],
+            },
+        }));
+        for net in [NetView::of_local(&roll_call), NetView::of_remote(&remote)] {
+            assert_rows(
+                &net,
+                Selection::Place(barracks.id()),
+                &[
+                    "Call the Roll (ReadAll)",
+                    "Check the Front (Read)",
+                    "Inspect (ReadWhere leader = Inspections.leader)",
+                ],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &["Calls (Take)", "Barracks (ReadAll)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(1)),
+                &["Checks (Take)", "Barracks (Read)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(2)),
+                &[
+                    "Inspections (Take)",
+                    "Barracks (ReadWhere leader = Inspections.leader)",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn the_ports_an_edge_reaches_follow_its_kind_and_filter() {
+        use crate::remote::testing::live_on;
+        use petritype::{
+            Filter, KeyValue, MutateEdge, MutateWhereEdge, Net, NetBuilder, ReadEdge, TakeEdge,
+        };
+
+        // The trays, in process and remote: `Hand Over` hands an order into
+        // a unit's `Orders In`, `Collect` takes the shots of an idle unit
+        // from `Shots Out` and says it may put an order back, and `Count`
+        // reads a unit and names nothing.
+        let mut b = NetBuilder::new();
+        let orders = b.place::<String>("Orders");
+        let field = b.place_nested::<Net>("Field");
+        let reports = b.place::<String>("Reports");
+        b.keys(field, ["busy"], |_: &Net| [KeyValue::Bool(false)]);
+        b.transition(
+            "Hand Over",
+            (TakeEdge(orders), MutateEdge(field).reaching(["Orders In"])),
+            (),
+            |_: String, _: &mut Net| {},
+        );
+        b.transition(
+            "Collect",
+            (
+                MutateWhereEdge(field, Filter::new().key_in("busy", [false]))
+                    .reaching(["Shots Out", "Orders In"]),
+            ),
+            (reports,),
+            |_: &mut Net| (String::new(),),
+        );
+        b.transition("Count", (ReadEdge(field),), (reports,), |_: &Net| {
+            (String::new(),)
+        });
+        let trays = b.build().expect("the trays build");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 2, "runtime": "rust", "net": "trays", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Orders"},
+                    {"name": "Field", "nested": true, "key_names": ["busy"]},
+                    {"name": "Reports"},
+                ],
+                "transitions": [{"name": "Hand Over"}, {"name": "Collect"}, {"name": "Count"}],
+                "edges": [
+                    {"place": "Orders", "transition": "Hand Over", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Field", "transition": "Hand Over", "direction": "in",
+                     "kind": "mutate", "reaches": ["Orders In"]},
+                    {"place": "Field", "transition": "Collect", "direction": "in",
+                     "kind": "mutate_where", "reaches": ["Shots Out", "Orders In"],
+                     "filter": {"clauses": [{"key": "busy", "values": [false]}]}},
+                    {"place": "Reports", "transition": "Collect", "direction": "out"},
+                    {"place": "Field", "transition": "Count", "direction": "in",
+                     "kind": "read"},
+                    {"place": "Reports", "transition": "Count", "direction": "out"},
+                ],
+            },
+        }));
+        let collect = "MutateWhere busy in {false}, reaches Shots Out, Orders In";
+        for net in [NetView::of_local(&trays), NetView::of_remote(&remote)] {
+            assert_rows(
+                &net,
+                Selection::Place(field.id()),
+                &[
+                    "Hand Over (Mutate, reaches Orders In)",
+                    &format!("Collect ({collect})"),
+                    "Count (Read)",
+                ],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &["Orders (Take)", "Field (Mutate, reaches Orders In)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(1)),
+                &[&format!("Field ({collect})")],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(2)),
+                &["Field (Read)"],
+            );
+        }
+    }
+
+    #[test]
+    fn an_edge_that_chooses_by_another_input_names_its_source_and_its_key() {
+        use crate::remote::testing::live_on;
+        use petritype::{
+            Filter, MutateWhereEdge, NetBuilder, SnapshotEdge, TakeEdge, TakeWhereEdge,
+        };
+
+        // `Load` takes an order and gives its body the courier the order
+        // names; `Send` reads a courier in the yard's bay, a port, and takes
+        // the order that names it. In process and remote.
+        let mut yard = NetBuilder::new();
+        let bay = yard.place::<String>("Bay");
+        yard.keys(bay, ["name"], |name: &String| [name.as_str().into()]);
+        yard.port(bay);
+        let yard = yard.build().expect("a yard");
+        let mut b = NetBuilder::new();
+        let couriers = b.place::<String>("Couriers");
+        let orders = b.place::<(String, String)>("Orders");
+        let done = b.place::<String>("Done");
+        b.keys(couriers, ["name"], |name: &String| [name.as_str().into()]);
+        b.keys(orders, ["courier"], |(_, courier): &(String, String)| {
+            [courier.as_str().into()]
+        });
+        let yard = b.subnet_place("Yard", yard);
+        let bay = b.port_of::<String>(yard, "Bay");
+        b.transition(
+            "Load",
+            (
+                TakeEdge(orders),
+                MutateWhereEdge(
+                    couriers,
+                    Filter::new().key_is_input("name", orders, "courier"),
+                ),
+            ),
+            (done,),
+            |(item, _): (String, String), _: &mut String| (item,),
+        );
+        b.transition(
+            "Send",
+            (
+                SnapshotEdge(bay),
+                TakeWhereEdge(orders, Filter::new().key_is_input("courier", bay, "name")),
+            ),
+            (done,),
+            |_: String, (item, _): (String, String)| (item,),
+        );
+        let depot = b.build().expect("the depot builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 2, "runtime": "rust", "net": "depot", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Couriers", "key_names": ["name"]},
+                    {"name": "Orders", "key_names": ["courier"]},
+                    {"name": "Done"},
+                    {"name": "Yard", "subnet": true,
+                     "ports": [{"name": "Bay", "key_names": ["name"]}]},
+                ],
+                "transitions": [{"name": "Load"}, {"name": "Send"}],
+                "edges": [
+                    {"place": "Orders", "transition": "Load", "direction": "in", "kind": "take"},
+                    {"place": "Couriers", "transition": "Load", "direction": "in",
+                     "kind": "mutate_where",
+                     "filter": {"clauses": [
+                         {"key": "name", "input": {"place": "Orders", "key": "courier"}}]}},
+                    {"place": "Done", "transition": "Load", "direction": "out"},
+                    {"place": "Yard", "port": "Bay", "transition": "Send", "direction": "in",
+                     "kind": "snapshot"},
+                    {"place": "Orders", "transition": "Send", "direction": "in",
+                     "kind": "take_where",
+                     "filter": {"clauses": [
+                         {"key": "courier",
+                          "input": {"place": "Yard", "port": "Bay", "key": "name"}}]}},
+                    {"place": "Done", "transition": "Send", "direction": "out"},
+                ],
+            },
+        }));
+        for net in [NetView::of_local(&depot), NetView::of_remote(&remote)] {
+            // The source a place of the net's own, by its name; a port by
+            // its pair.
+            assert_rows(
+                &net,
+                Selection::Place(couriers.id()),
+                &["Load (MutateWhere name = Orders.courier)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Place(orders.id()),
+                &["Load (Take)", "Send (TakeWhere courier = Yard/Bay.name)"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &[
+                    "Orders (Take)",
+                    "Couriers (MutateWhere name = Orders.courier)",
+                ],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(1)),
+                &[
+                    "Bay (Snapshot)",
+                    "Orders (TakeWhere courier = Yard/Bay.name)",
+                ],
             );
         }
     }
@@ -2730,6 +3095,218 @@ mod tests {
             shown.contains(&"fetching the full value..."),
             "the inner token's value, asked by its nested id: {shown:?}"
         );
+    }
+
+    /// The overview's rows for `net`, nothing selected, the canvas's.
+    fn overview(net: &NetView) -> Vec<String> {
+        let rows = panel_rows(
+            net,
+            Selection::None,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        texts(&rows).into_iter().map(str::to_string).collect()
+    }
+
+    /// The row that says whether a net is closed (DESIGN §3.17), right
+    /// after the counts in the overview: for a net in process from the
+    /// core's answers, for a remote one from its topology, `port` and
+    /// `open`. A post that marks its inbox a port is closed, the same
+    /// declared open is open, and a net that marks no port is open too.
+    #[test]
+    fn the_overview_says_whether_the_net_is_closed_or_open() {
+        use crate::remote::testing::{city, live_on};
+        use petritype::NetBuilder;
+
+        const CLOSED: &str = "closed: writes from outside land only at its ports";
+        const OPEN: &str = "open: declared open, writes from outside land at any place";
+        const NO_PORT: &str = "open: it marks no port";
+        let after_edges = |rows: &[String]| -> String {
+            let at = rows
+                .iter()
+                .position(|row| row.starts_with("edges: "))
+                .unwrap_or_else(|| panic!("no edges row: {rows:?}"));
+            rows[at + 1].clone()
+        };
+
+        // In process.
+        let post = |port: bool, open: bool| {
+            let mut b = NetBuilder::new();
+            let inbox = b.place::<String>("Inbox");
+            b.place::<String>("Ledger");
+            if port {
+                b.port(inbox);
+            }
+            if open {
+                b.open();
+            }
+            b.build().expect("a post")
+        };
+        for (port, open, row) in [
+            (true, false, CLOSED),
+            (true, true, OPEN),
+            (false, false, NO_PORT),
+            (false, true, OPEN),
+        ] {
+            let net = post(port, open);
+            assert_eq!(
+                after_edges(&overview(&NetView::of_local(&net))),
+                row,
+                "port {port}, open {open}"
+            );
+        }
+
+        // Over a connection: the platform a port, then declared open too,
+        // then neither.
+        let mut state = city(0);
+        state["topology"]["places"][1]["port"] = serde_json::json!(true);
+        let (closed, _handle) = live_on(state.clone());
+        assert_eq!(after_edges(&overview(&NetView::of_remote(&closed))), CLOSED);
+        state["topology"]["open"] = serde_json::json!(true);
+        let (open, _handle) = live_on(state);
+        assert_eq!(after_edges(&overview(&NetView::of_remote(&open))), OPEN);
+        let (plain, _handle) = live_on(city(0));
+        assert_eq!(after_edges(&overview(&NetView::of_remote(&plain))), NO_PORT);
+
+        // The net the canvas shows from the history says it too, from the
+        // kept shape.
+        let kept = texts(&kept_rows(&NetView::of_remote(&closed), &Selection::None))
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(after_edges(&kept), CLOSED);
+    }
+
+    /// The side panel's net and a peek into a token's net say whether that
+    /// net is closed, each from the net's own topology over a connection
+    /// and from the core in process: the bus's cabin, its door a port, is
+    /// closed; a yard's two posts, one closed and one declared open, peeked
+    /// into in process.
+    #[test]
+    fn the_side_panels_net_and_a_peek_say_whether_the_net_inside_is_closed() {
+        use crate::local_views::LocalViews;
+        use crate::remote::testing::{CABIN, answer, cabin, live_city};
+        use petritype::{Net, NetBuilder};
+
+        const CLOSED: &str = "closed: writes from outside land only at its ports";
+        const OPEN: &str = "open: declared open, writes from outside land at any place";
+        let closed_cabin = || {
+            let mut cabin = cabin(2);
+            cabin["topology"]["places"][0]["port"] = serde_json::json!(true);
+            cabin
+        };
+
+        // The side panel's cabin, under its counts.
+        let (mut remote, handle) = live_city(2);
+        let view = remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("opens");
+        answer(&handle, closed_cabin());
+        remote.pump();
+        let net = remote.inner_net_view(view).expect("live");
+        assert!(net.is_closed() && !net.is_open());
+        let rows = panel_rows(
+            &net,
+            Selection::None,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            Some(view),
+            Some(Inners::Remote(&remote)),
+            0,
+        );
+        let shown = texts(&rows);
+        assert_eq!(
+            shown[..4],
+            ["Inner net", "places: 2", "transitions: 1", CLOSED],
+            "{shown:?}"
+        );
+
+        // A peek into the bus's cabin, last after what can fire.
+        let (mut remote, handle) = live_city(2);
+        remote.peek(CABIN);
+        answer(&handle, closed_cabin());
+        remote.pump();
+        let rows = panel_rows(
+            &NetView::of_remote(&remote),
+            Selection::Token {
+                place: PlaceId::new(0),
+                token: TokenId::new(1),
+            },
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            Some(Inners::Remote(&remote)),
+            0,
+        );
+        let shown = texts(&rows);
+        let at = shown
+            .iter()
+            .position(|t| *t == "Inside cabin")
+            .unwrap_or_else(|| panic!("no peek: {shown:?}"));
+        assert_eq!(
+            shown[at + 1..at + 5],
+            ["Door: 2", "Seats: 0", "fireable: none", CLOSED]
+        );
+
+        // In process: a yard of two posts, each peeked on the spot.
+        let post = |open: bool| {
+            let mut b = NetBuilder::new();
+            let inbox = b.place::<String>("Inbox");
+            b.place::<String>("Ledger");
+            b.port(inbox);
+            if open {
+                b.open();
+            }
+            b.build().expect("a post")
+        };
+        let mut b = NetBuilder::new();
+        let yard = b.place_nested::<Net>("Yard");
+        b.seed(yard, [post(false), post(true)]);
+        let net = b.build().expect("the net builds");
+        let views = LocalViews::default();
+        let tokens: Vec<TokenId> = net.tokens(yard.id()).map(|(token, _)| token).collect();
+        for (token, row) in tokens.into_iter().zip([CLOSED, OPEN]) {
+            let rows = panel_rows(
+                &NetView::of_local(&net),
+                Selection::Token {
+                    place: yard.id(),
+                    token,
+                },
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                Some(Inners::Local {
+                    views: &views,
+                    net: &net,
+                }),
+                0,
+            );
+            let shown = texts(&rows);
+            let at = shown
+                .iter()
+                .position(|t| *t == "Inside its net")
+                .unwrap_or_else(|| panic!("no peek: {shown:?}"));
+            assert_eq!(
+                shown[at + 1..at + 4],
+                ["Inbox: 0", "Ledger: 0", "fireable: none"],
+            );
+            assert_eq!(shown[at + 4], row, "{token:?}");
+        }
     }
 
     #[test]
