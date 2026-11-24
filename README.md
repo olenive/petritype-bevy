@@ -1569,6 +1569,32 @@ workflow checks out petritype-rs and petritype beside this repository, builds
 the Rust runner, syncs the Python one and runs `just check`. A weekly advisory
 audit and Dependabot cover the dependencies.
 
+## Housekeeping
+
+`just housekeeping` looks at the checkout and prints one line per check: the free space on
+the disk, the size of `target`, how much of `target` was built by an earlier Rust and so can
+never be used again, Time Machine's local snapshots, newer versions of the dependencies
+(`cargo update --dry-run`), whether rustup knows of a newer Rust, and the advisory audit
+when `cargo audit` is installed. It deletes nothing and changes nothing. It exits with 1 when
+something needs attention and with 0 otherwise. `just housekeeping --offline` skips the
+checks that need the network.
+
+This crate's build folder grows fast, since every test binary and example links all of Bevy
+with its debug information, and cargo never deletes old build output. The limits are in the
+recipe: attention below 50 GB free, above 60 GB in `target`, and above 5 GB built by an
+earlier Rust.
+
+`just housekeeping-clean` lists the build output in `target` that the active Rust can never
+use, with its size, and deletes nothing. `just housekeeping-clean --yes` deletes it. Adding
+`--older-than-days N` also takes the per-variant folders,
+`target/<profile>/build/<crate>/<hash>/`, whose newest file is older than N days; cargo
+builds them again when it needs them. The clean stops while cargo or rustc is running with
+the build folder. Time Machine snapshots are yours to delete: the report prints the command
+when it counts some.
+
+Both recipes run `scripts/housekeeping.py`, which needs Python 3.9 or newer and nothing
+else. It is the same file as in petritype-rs.
+
 ## Not here yet
 
 A control's button mirrored at the node it acts on, a badge on the canvas
