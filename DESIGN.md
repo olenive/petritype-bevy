@@ -317,30 +317,44 @@ with a personal access token (`petri_pat_...`, scope `read` to watch,
 `operate` to drive), and `RemoteNet::connect_http(server, net_id, token)`
 makes one and connects. It speaks protocol §9 as the server serves it
 (`petritype_server/execution/proxy.py`, `workers/routes.py`); ureq,
-blocking, on `std` threads.
+blocking, on `std` threads. Since 2026-11-24 it is in two parts, so that
+another carrier can share the rules. `src/remote/relay.rs` decides: the
+route of each request line, the response line of each answer, which
+stream events become notifications, the hold rule, the filter gate, the
+stream's cursor, gaps and waits between reconnects. It calls no clock,
+starts no thread and waits on nothing, and is given the time as a value.
+`src/remote/http.rs` is the carrier: ureq, the threads, the wait at the
+filter gate, the naps between reconnects and the reading of bytes.
 
 - **Requests.** Each request line becomes a route under `/api/nets/{net}`
-  with `Authorization: Bearer <token>`: `get_state` is `GET
-  /execution/state?token_limit=`, `get_log` `GET
-  /execution/history?after=&limit=`, `get_token` `GET /tokens/{id}`,
-  `get_place_tokens` `GET /places/{place}/tokens?offset=&limit=`, `step`,
-  `start`, `stop` and `reset` `POST /execution/...`, `inject` `POST
-  /inject` with `{place, token}`, `enable` and `disable` `POST
-  /transitions/{name}/enable` or `/disable`; since slice 12, `query` `POST
-  /query` with `{filter?, token_limit?}`, `distinct` `GET
-  /distinct?key=&places=` (`places` repeated, one parameter a place), and
+  with `Authorization: Bearer <token>`, the routes of the server's version
+  2 build (since 2026-11-24), where no name is a segment of a route:
+  `get_state` is `GET /execution/state?token_limit=`, `get_log` `GET
+  /execution/history?after=&limit=`, `get_token` `GET /tokens/{id}` (an
+  id, not a name), `get_place_tokens` `GET
+  /place-tokens?place=&offset=&limit=`, `step`, `start`, `stop` and `reset`
+  `POST /execution/...`, `inject` `POST /inject` with `{place, token}`,
+  `enable` and `disable` `POST /enable` or `POST /disable` with
+  `{transition}`; since slice 12, `query` `POST /query` with `{filter?,
+  token_limit?}`, `distinct` `POST /distinct` with `{key, places?}`, and
   `set_filter` `POST /filter` with `{filter?}`; since 2026-10-19, `press`
-  `POST /press` with `{control, value?}` (§3.11). An inner net's `path` and
-  `nested_id` (§3.5) ride the reads as query parameters, after the
-  method's own (`get_state`, `get_log`, `get_token`, `get_place_tokens`,
-  `distinct`), and the bodies of `inject`, `query` and `set_filter` as
-  fields. A path is a list of steps (protocol §12.1, version 2): in a body
-  it is that list, and in a query the JSON text of the list,
-  percent-encoded, so that no name in it has to be spelt (since slice 15,
-  2026-11-21; until then the path was text and rode as it was). A port of
-  a subnet place (§3.12) is named by its pair: `get_place_tokens` `GET
-  /places/{subnet place}/tokens?port=&offset=&limit=`, and `inject` with
-  `port` in its body beside `place` (since slice 17). A path
+  `POST /press` with `{control, value?}` (§3.11). The server keeps `GET
+  /distinct?key=&places=` for plain place names, and a `places` entry that
+  is a `{place, port}` pair needs the `POST`, so the `POST` is used always.
+  (Until 2026-11-24 a place and a transition were segments of the route,
+  `/places/{place}/tokens` and `/transitions/{name}/enable`, and `distinct`
+  was the `GET`.) An inner net's `path` and `nested_id` (§3.5) ride the
+  reads as query parameters, after the method's own (`get_state`,
+  `get_log`, `get_token`, `get_place_tokens`), and the bodies of `inject`,
+  `query`, `distinct` and `set_filter` as fields. In a query a text, a
+  number or a boolean is plain; in a body every value is its JSON value. A
+  path is a list of steps (protocol §12.1, version 2): in a body it is that
+  list, and in a query the JSON text of the list, percent-encoded, so that
+  no name in it has to be spelt (since slice 15, 2026-11-21; until then the
+  path was text and rode as it was). A port of a subnet place (§3.12) is
+  named by its pair: `get_place_tokens` `GET
+  /place-tokens?place=&port=&offset=&limit=`, and `inject` with `port` in
+  its body beside `place` (since slice 17). A path
   that is not a list, or a nested id that is not a string, is
   `invalid_params` without a request. `step`, `start`, `stop`, `reset`,
   `enable`, `disable` and `press` act on the outer net only, and one that
@@ -352,17 +366,22 @@ blocking, on `std` threads.
   `POST /filter`. A query parameter or body field the params lack, or give
   as `null`, is left out; a query value is percent-encoded, and so is a
   segment of a route, as the server's `quote(text, safe='')` does, so a
-  `#` or a `/` in a name is `%23` or `%2F`. Each request runs on a thread of its own (connect timeout 10 s;
-  read timeout 60 s for `start` and `reset`, 30 s otherwise), so a slow
-  `step` does not hold up a `get_token` sent after it, and `send` never
-  blocks. A 2xx body is the `result`. An error status
-  whose body carries a string `reason` (a protocol error, or one of the
-  control plane's own refusals: `worker_unreachable`, `not_loaded`,
-  `not_assigned`, `net_not_found`, `timeout`) is an error with that code
-  and the `detail` as its message; any other error status is
-  `http_<status>` with the status line and up to 300 characters of the
-  body; a request that got no answer (refused, timed out, TLS) is
-  `unreachable`. `describe`, `load`, `set_param` and anything else without
+  `#` or a `/` in a name is `%23` or `%2F`. Each request runs on a thread
+  of its own (connect timeout 10 s; read timeout 70 s for `start` and
+  `reset`, 30 s otherwise, each above the control plane's own bound, 60 s
+  and 15 s, after which it answers `timeout`, so that the viewer reads that
+  answer rather than give up first), so a slow `step` does not hold up a
+  `get_token` sent after it, and `send` never blocks. A 2xx body is the
+  `result`. A refusal is read by its body's `reason`, not its status: an
+  error status whose body carries a string `reason` (a protocol error, at
+  any status, `closed_net` with 409 and a code the control plane does not
+  know with 500 among them, or one of the control plane's own refusals:
+  `worker_unreachable`, `not_loaded`, `not_assigned`, `net_not_found`,
+  `timeout`, `net_busy`) is an error with that code and the `detail` as
+  its message; any other error status is `http_<status>` with the status
+  line and up to 300 characters of the body; a request that got no answer
+  (refused, timed out, TLS) is `unreachable`. A 401 is no response line
+  (below). `describe`, `load`, `set_param` and anything else without
   a route answer `unsupported`, and a name a path needs and the params lack
   `invalid_params`, without a request.
 - **No handshake.** The net is loaded on the server's page and the server
@@ -460,17 +479,218 @@ blocking, on `std` threads.
   lines already queued, then fails with one line (`the server refused the
   token: 401 Unauthorized: ...`, `net <id> is not on a worker`, `the event
   stream was refused: 403 Forbidden: ...`) and keeps failing, and `send`
-  fails the same way. `RemoteNet` closes as it does for a pipe. A 403 on a
-  route that changes the net (a `read` token driving it) is only that
-  request's error.
+  fails the same way. `RemoteNet` closes as it does for a pipe. A request
+  refused 401 gets no response line, so the connection ends in the sign-in's
+  words whichever refusal comes back first (until 2026-11-24 a refused
+  `get_state` could close it first with `get_state failed: http_401`). An
+  ended transport closes its event stream at once and opens no other: the
+  stream thread's connections come from a connector of its own
+  (`Closing`, on `ureq`'s `unversioned` transport interface), whose reads
+  wait for the server a twentieth of a second at a time and give up
+  between those waits once the transport has ended or been dropped, since
+  a blocking read cannot be ended from another thread and a quiet stream
+  carries nothing for up to thirty seconds. A 403 on a route that changes
+  the net (a `read` token driving it) is only that request's error.
+- **A busy net** (since 2026-11-24). A Rust net answers nothing while a
+  transition body runs inline, and the control plane then answers a
+  relayed route with `timeout` (504: the worker took the request, and the
+  net did not answer within the bound; a step, press, start or stop goes on,
+  and its effect arrives on the stream) or `net_busy` (503: sixteen
+  requests already wait behind the body, and this one was not sent). The
+  relay reads them as any refusal, by their `reason`; what they mean is
+  `RemoteNet`'s, the same over every transport. Neither is a failure of the
+  net or the worker. The connection keeps the state it has, and its status
+  (`RemoteNet::status`, which the status line, the inspector's
+  `connection:` row and the proof page's `viewer_status()` show) says `the
+  net is busy` after the phase from that answer until the next answer or
+  the next event of the net; a relay's `projection` or a `stream_gap` is
+  not one. A `get_state` it is owed, the first or the one after a gap, of
+  the loaded net or of an inner view, is not answered by closing: the net
+  stays syncing, its mirror as it was and no notification applied to it,
+  and it is asked again at the first frame five seconds after the refusal
+  by the app's real clock (`Time<Real>`), never sooner, whatever else asks
+  for it meanwhile, and never faster for having been refused. A `get_token`
+  refused so is not marked unfetchable, and the selection's token waits
+  while the net is busy. A `step` answered either way lets the stepper go
+  (`Outcome::StepBusy`, back to `Ready`, Repeat Step to idle) and is not
+  sent again; a `start` answered `timeout` leaves the mode at Activate, and
+  one answered `net_busy` puts it back to idle so that it may be pressed
+  again; a `stop` or a `press` is only logged and noted as before.
+  `worker_unreachable` (502) is treated as before: a refused `get_state`
+  closes the connection.
 - **Not yet.** A transient worker outage is met only by the stream's
   reconnect: a `get_state` refused `worker_unreachable` meanwhile closes
-  the connection, as any refused `get_state` does (§9, slice 2); riding
-  out an outage is for a later slice. The worker is looked up once, so a net moved to
+  the connection, as any refused `get_state` but a busy net's does (§9,
+  slice 2); riding out an outage is for a later slice. The worker is looked up once, so a net moved to
   another worker while connected is not followed. (`get_place_tokens`,
   listed here until slice 12, is relayed by the control plane since 6
   October 2026; an older one's plain 404 reaches `RemoteNet` as
   `http_404` and ends that place's paging, as a test still checks.)
+- **In a browser.** As built 2026-11-24, behind the cargo feature
+  `browser` and on `wasm32` only: `BrowserTransport`
+  (`src/remote/browser.rs`) is a second carrier of the same rules, and
+  `RemoteNet::connect_browser(api_origin, net_id)` makes one. Requests and
+  the event stream are the browser's `fetch`, with `credentials: include`
+  and no `Authorization` header: the sign-in is the page's session cookie,
+  so a 401 anywhere ends the transport with `the session has ended: 401
+  Unauthorized: ...` where the desktop says the token was refused. The
+  stream's body is read as it arrives, not through `EventSource`, which
+  hides a refusal's status; it resumes by `after=` and sends no
+  `Last-Event-ID`. A request held at the filter gate waits in a queue
+  (`relay::Queue`), the waits between reconnects and each request's
+  timeout are browser timers, and the hold rule reads `performance.now()`.
+  No response header is read, an answer's body has no 16 MiB limit, and
+  the client id is `crypto.randomUUID()`. A `Transport` must be `Send` and
+  `Sync` and JavaScript's handles are neither, so the transport holds
+  plain data and a key, and its abort controllers, timers and page
+  listener sit in a registry on the page's thread under that key. It has
+  two rules the desktop's lacks:
+  - *A hidden page holds no stream.* When the document becomes hidden the
+    stream's fetch is aborted and nothing reopens it, and
+    `Stream::paused` forgets the cursor. When the page is shown again the
+    stream opens with the skip-replay cursor, as a first connection does,
+    and its opening is a `stream_gap` (`the page was hidden`), so
+    `RemoteNet` fetches the state again. A browser stops a hidden tab's
+    frames while a stream would keep arriving, so without this the events
+    of hours would land in one burst on return, and the account's limited
+    event streams would be held while nobody looks. A page already hidden
+    when the transport starts opens no stream until it is shown, and that
+    first opening is a gap too, since a state read meanwhile may be old.
+  - *Dropping it stops everything at once.* The stream's fetch and every
+    request in the air are aborted, every timer is cleared and its wait
+    ended, and the listener is removed, so nothing goes on or keeps memory
+    and the server sees the stream close at once, which its count of
+    streams per account needs. The desktop's stream thread closes its
+    connection within a twentieth of a second of a drop, by `Closing`
+    above.
+
+  For one comparison, `BrowserTransport::streaming_while_hidden` switches
+  the first rule off: the stream stays open while the page is hidden.
+- **What is held unread** (since 2026-11-24, both carriers). The relay's
+  inbox counts the stream's events it holds unread, and their bytes. Past
+  twenty thousand events, or 16 MiB of them, it drops every event it holds
+  and puts one `stream_gap` (`the viewer fell behind the stream and dropped
+  N events unread`) where the first of them stood, so `RemoteNet` fetches
+  the state afresh; answers are kept, in their places, each waiting for its
+  request's notifications as before, and the stream's versions move with
+  every event dropped, for the hold rule. An open page reads its inbox
+  every frame it draws, some hundreds of events at the busiest a worker
+  streams, so the bound is met only by a page that is shown and not drawn,
+  or a hidden one under `streaming_while_hidden`: twenty thousand events
+  take a frame of about a tenth of a second, where the burst of a hidden
+  minute took seconds and 2.5 GB. The `subprocess_output` lines held are
+  bounded at a thousand, the oldest dropped. The hidden-page rule stays the
+  first defence.
+- **A wake for each line** (since 2026-11-24). `Transport::set_wake`, a
+  provided method that does nothing by default, hands a transport a
+  `Wake`, a function that wakes the app's event loop; every transport here
+  calls it for the first line to arrive after each `receive`, and when the
+  far end goes, from whatever thread noticed: the inbox for both HTTP
+  carriers, the reading threads of the pipe and TCP transports, and the
+  scripted one's `push`. `RemoteNet::set_wake` passes one on, and
+  `DrawOnChangePlugin` (below) hands every connection one made from the
+  windowing library's event loop proxy, so that an app that draws only on
+  change draws the frame that reads the line.
+- **The bundle a page holds** (since 2026-11-24, stage two). The example
+  `browser` is the bundle, and its exported functions are a contract with
+  the hosting page, version 1, written for the page's author in
+  `web/EMBEDDING.md`: `contract_version()`, `start(options)`, `stop()`,
+  `shutdown()` (a promise resolved once the app has ended), `set_theme`,
+  `set_read_only`, `status()` and `facts()`, a `petritype-status`
+  `CustomEvent` on the canvas whenever the status text changes, and a
+  closed set of status words (`no app`, `syncing`, `live`, `closed: ...`,
+  `failed: ...`, with `, the net is busy` after the first two while the
+  net is busy). The logic is the library's `page` module: `PageOptions`,
+  read from the page's object with every key checked, so that an unknown
+  one, a missing one or a mistyped one is refused by name; `PageFacts`;
+  `watch`, `stop`, `set_theme` and `set_read_only`, which a frame applies
+  to the app; and on `wasm32` the app itself (Bevy's default plugins, the
+  window on the page's canvas at its parent's size, the page's keys left to
+  it, the focus left where it is, Bevy's panic handler left out and its
+  logger added once per page, `PetritypePlugin` and
+  `DrawOnChangePlugin`), the check for WebGL2 on a scratch canvas never put
+  on the page, the canvas found by its selector, and the status event,
+  dispatched from a microtask. The example keeps what the functions must
+  hold between calls, the one page-level state of the crate: whether an app
+  runs, the orders for its next frame, its status and facts, the wake that
+  brings that frame at once, whether the logger and the panic hook have
+  been set, and the promises a shutdown resolves. Without WebGL2 `start`
+  builds nothing and says `failed: this browser offers no WebGL2, which
+  the viewer draws with`, the page's canvas untouched; a panic later says
+  `failed: the viewer stopped on an error: ` and its message, through the
+  hook the example installs once per page, and logs it with its stack. The
+  bundle no longer reads the page's address: the proof page's own script,
+  `start.js`, reads `api`, `net`, `theme`, `read_only` and `stream_hidden`
+  and passes them as options, and follows the status by the event. The
+  viewer's plugins read a source every frame, and
+  `NetReader` and `NetEvents` panic with none, so the remote net cannot be
+  taken away while the app runs. A stop therefore inserts in its place a
+  `RemoteNet` over a transport closed from the start (`closed: the page
+  stopped the viewer`), and a start a fresh `connect_browser`. Either drops
+  the old connection at that moment, and puts the run mode, the stepper
+  and the selection back as they start. In a page the bar offers no
+  Window button and the activity settings window no Save record button,
+  neither meaning anything there. `just build-browser` writes the bundle's
+  paths without the build machine's folders (rustc's
+  `--remap-path-prefix`, for that build alone), fails if the home folder's
+  path is left, and writes `manifest.json` beside the two files. (Until
+  2026-11-24 the example read `api` and `net` from the address itself and
+  exported `start_viewer`, `stop_viewer`, `shutdown_app`, `launch_app`,
+  `viewer_status`, `viewer_facts` and `app_alive`.)
+- **Drawing only on change** (since 2026-11-24). `DrawOnChangePlugin`, off
+  unless added and added by the bundle, sets Bevy's `WinitSettings` to a
+  reactive mode that wakes for the window's events and the event loop's
+  own wake-ups, not raw device events, and waits at most a safety tick of
+  a second. Each frame, in `Last`, it asks for the next one
+  (`RequestRedraw`) while anything moves or waits: a token's `Tween` or
+  one waiting for its slot, a flash of any kind, a history disc's
+  `Motion`, a run mode or a step in hand, a body on a thread of the app's,
+  a request not yet answered or a busy net's state owed, a line that moved
+  what is shown, the history playing, a note on a status line, a bar
+  button's key tooltip still to show, a change of theme or mode, the
+  thumbnail's pulse while the panel is open; and for one frame after the
+  last of them. Only slow glows left (the thumbnail's ember and flow, the
+  dim of a stale picture, the history's newest bin, the save note), it
+  waits a quarter of a second instead. `DrawOnChange` keeps what each frame
+  asked for and why. Two clocks matter after a wait. The virtual clock's
+  longest frame is raised to twice the safety tick, so that its elapsed
+  time counts a wait whole and a double-click, which compares elapsed
+  times, is told from two clicks a second apart; and the frame after one
+  that asked for no frame or a slow one is given at most a sixtieth of a
+  second of `Time`, its elapsed time kept, so that a token's move or a
+  flash it starts begins at its start rather than part way or done. The
+  activity's models and their recorders add the time taken off
+  (`DrawOnChange::eased`), so that they fade and record by the whole time.
+  Measured on the proof page in the three engines: an idle `post-office`
+  draws one frame a second where it drew sixty, its frames taking 5 to 7 ms
+  of each second where they took 195, and a step made on the server is
+  drawn about as soon after as before, 5 to 14 ms.
+  `proof_server`, grew from the fake control plane, whose request reader
+  and envelope shapes it shares (`tests/control_plane/wire.rs`). It listens
+  on two loopback origins. The page's sends the policy header with a nonce
+  fresh on every answer and neither cross-origin isolation header. The
+  API's signs in with an `HttpOnly` session cookie (`SameSite=Lax`, or
+  `SameSite=None; Secure` by a flag) or a bearer token, sends the
+  cross-origin headers to a configured page origin, refuses a change that
+  carries the cookie from a foreign `Origin`, and counts its event streams,
+  refusing the twenty-fifth. Behind the routes the runner's state machine
+  runs in process, holding `post-office` or the traffic light, and each
+  route is read back as the request line it came from
+  (`stand_in/inverse.rs`). Where it differs from the server: it passes
+  `set_filter` to the runner, which projects its one connection, so one
+  viewer's filter is every viewer's, and its `projection` announcement
+  lists the runner's filters to every client; and it serves one net on one
+  worker and counts every stream against one account. It answers the
+  version 2 routes the relay writes, waits for the runner as long as the
+  control plane waits for a worker (15 s, 60 s for `start` and `reset`),
+  and has a hook of its own for tests, outside `/api` and taken from the
+  loopback address only: `POST /busy?answer=net_busy&count=N` (or
+  `answer=timeout`) makes the next `N` routes it would pass to the runner,
+  the filter route aside, answer as a busy net, `503 net_busy` and not
+  sent, or `504 timeout` at once and sent to the runner a second later, its
+  answer discarded. `GET /busy` says how many are left.
+  `tests/proof_server.rs` drives it with `HttpTransport` and over plain
+  sockets.
 
 ### 3.5 Nested nets: the ring and the badge, and inner nets four ways
 
@@ -1015,8 +1235,8 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   the net shown, as `RemoteNet::query_answer`. The viewer does not use it
   itself; it is there for an app that wants the matching tokens' data. Both
   requests name the inner net shown by its nested id (§3.5). Over HTTP
-  they are the server's `POST /query` and `GET /distinct` (§3.4) since
-  slice 12; until then the transport answered `unsupported` and the
+  they are the server's `POST /query` and `POST /distinct` (§3.4) since
+  slice 12, `distinct` the `GET` until 2026-11-24; until slice 12 the transport answered `unsupported` and the
   mirror's own values stood in. `distinct` is not projected; `query`
   without a filter is answered through the connection's.
 - **The projection** (built 2026-10-12, slice 9; deferred on 2026-10-09,
@@ -2425,10 +2645,12 @@ line shows `mode: read-only`.
   ports`, since 2026-11-23, §3.17), `fired`, the mode, for both sources.
   Local only: tie-break, resettable, executor. Remote
   only: `source: remote`, the runtime and its version, the net's name,
-  generation, version, the connection phase, the last heartbeat's
+  generation, version, the connection phase (with `, the net is busy`
+  after it while a busy net's answer stands, §3.4), the last heartbeat's
   `executing_transition` and when its body started. The panel refreshes
   on `RemoteNet::revision`, which moves with what the version does not
-  say: the phase, a heartbeat, `running`, a token's value.
+  say: the phase, a busy net's words, a heartbeat, `running`, a token's
+  value.
 - **Place.** Name, type name, count, its key names, the tokens oldest
   first (up to 50, of the mirror's known prefix), readers and fillers from
   `edges()`, a keyed edge with its filter (`Migrate Forest Wetland
@@ -3114,15 +3336,16 @@ Slices, each with tests, each approved before it starts:
    and in a place, unreadable paths read as unknown, and a subnet's step
    (`wire.rs`); a descent into a token in `#Depot/North`, its breadcrumb,
    the view following the bus to `In/Transit`, and a read named by path
-   (`inner.rs`); the routes' paths (`http.rs`); the inspector's rule for
-   each name and in process (`inspector.rs`); the version refused in
-   `describe`, in a piped state, in a state over HTTP and from a host
-   attached over TCP (`tests/remote.rs`, `tests/remote_http.rs`,
-   `tests/remote_attach.rs`); the five rules in process under Step, Repeat
-   Step and Activate, and a world of two levels in process run to its end
-   (`tests/nested.rs`); per-net progress over the Rust runner's state
-   machine, its count read whole again (`tests/nested.rs`). Every fixture
-   moved to version 2's shapes. The attached program's world in
+   (`inner.rs`); the routes' paths (`http.rs` then, `relay.rs` now); the
+   inspector's rule for each name and in process (`inspector.rs`); the
+   version refused in `describe`, in a piped state, in a state over HTTP
+   and from a host attached over TCP (`tests/remote.rs`,
+   `tests/remote_http.rs`, `tests/remote_attach.rs`); the five rules in
+   process under Step, Repeat Step and Activate, and a world of two levels
+   in process run to its end (`tests/nested.rs`); per-net progress over
+   the Rust runner's state machine, its count read whole again
+   (`tests/nested.rs`). Every fixture moved to version 2's shapes. The
+   attached program's world in
    `tests/remote_attach.rs` states outer first on its machines, as the
    transit net does on its vehicles, so that its story holds.
 

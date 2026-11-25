@@ -88,7 +88,11 @@ impl RunMode {
 /// - For a [`RemoteNet`](crate::RemoteNet) the drive systems never send
 ///   `step`, `start`, `stop` or `reset`; `describe`, `load`, `get_state`
 ///   and `get_token` (what showing the net takes) still go out. Completions
-///   of firings already launched are still distributed.
+///   of firings already launched are still distributed. The connection
+///   itself refuses to send `step`, `start`, `stop`, `reset`, `inject`,
+///   `enable`, `disable`, `press` and `set_param`, whoever asks
+///   ([`RemoteNet::is_read_only`](crate::RemoteNet::is_read_only)); the
+///   reads, `query`, `distinct` and `set_filter` among them, still go.
 ///
 /// The mode may change while the app runs: the bar's four buttons are
 /// removed or put back to match. Driving is *paused* by switching to

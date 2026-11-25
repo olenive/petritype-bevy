@@ -694,39 +694,42 @@ fn spawn_rows(window: &mut ChildSpawnerCommands, palette: &Palette, shown: Shown
             window.spawn(text(CLEARS_NOTE.to_string()));
         }
     }
-    window
-        .spawn(Node {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(6.0),
-            min_height: Val::Px(TRACK_HEIGHT),
-            ..default()
-        })
-        .with_children(|line| {
-            line.spawn((
-                Button,
-                SaveButton,
-                Node {
-                    padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
-                    ..default()
-                },
-                BackgroundColor(palette.button_idle),
-                Name::new("petritype save record"),
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    Text::new("Save record"),
-                    TextFont::from_font_size(FONT_SIZE),
-                    TextLayout {
-                        linebreak: LineBreak::NoWrap,
+    // A page has no file to save to, so there the button is not offered.
+    if cfg!(not(target_arch = "wasm32")) {
+        window
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                min_height: Val::Px(TRACK_HEIGHT),
+                ..default()
+            })
+            .with_children(|line| {
+                line.spawn((
+                    Button,
+                    SaveButton,
+                    Node {
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
                         ..default()
                     },
-                    TextColor(palette.button_text),
-                    Paint::ButtonText,
-                ));
+                    BackgroundColor(palette.button_idle),
+                    Name::new("petritype save record"),
+                ))
+                .with_children(|button| {
+                    button.spawn((
+                        Text::new("Save record"),
+                        TextFont::from_font_size(FONT_SIZE),
+                        TextLayout {
+                            linebreak: LineBreak::NoWrap,
+                            ..default()
+                        },
+                        TextColor(palette.button_text),
+                        Paint::ButtonText,
+                    ));
+                });
+                line.spawn((SaveNote, text(String::new())));
             });
-            line.spawn((SaveNote, text(String::new())));
-        });
+    }
     window.spawn((HistoriesUse, text(String::new())));
 }
 
@@ -969,6 +972,12 @@ fn press_save(
     }
 }
 
+/// Whether the note beside the Save record button shows at `now`: for
+/// [`SAVE_NOTE`] after a save.
+pub(crate) fn save_note_showing(last: &LastSave, now: Duration) -> bool {
+    last.outcome().is_some() && now.saturating_sub(last.at()) < SAVE_NOTE
+}
+
 /// The Save record button in the theme's colours, and its note: the file
 /// the last save wrote, or why it wrote none, for [`SAVE_NOTE`] after it.
 #[allow(clippy::type_complexity)]
@@ -992,7 +1001,7 @@ fn show_save(
     }
     let note = last
         .as_deref()
-        .filter(|last| time.elapsed().saturating_sub(last.at()) < SAVE_NOTE)
+        .filter(|last| save_note_showing(last, time.elapsed()))
         .and_then(LastSave::outcome)
         .map(|outcome| match outcome {
             Ok(path) => format!("saved {}", path.display()),

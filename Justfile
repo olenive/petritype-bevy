@@ -4,6 +4,16 @@
 # The runners tests/remote_process.rs spawns: these defaults, or the variables when set
 rust_runner := env('PETRITYPE_RUNNER_BIN', '../petritype-rs/target/debug/examples/parcel_runner')
 python_runner := env('PETRITYPE_PYTHON_RUNNER', 'uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution')
+# Where `build-browser` puts the bundle the proof page loads, which the stand-in serves under /bundle/
+bundle_dir := 'target/browser-bundle'
+# The version of the wasm-bindgen crate in Cargo.lock, which the wasm-bindgen command must match exactly
+wasm_bindgen_version := `awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock`
+# The build machine's folders the bundle's paths are written without: the home folder, cargo's, this checkout and ../petritype-rs
+home_dir := env('HOME')
+cargo_dir := env('CARGO_HOME', home_dir / '.cargo')
+rs_dir := parent_directory(justfile_directory()) / 'petritype-rs'
+# rustc's remappings for the bundle alone, the most general first, since the last that matches a path is the one applied
+remap_paths := '--remap-path-prefix=' + home_dir + '=~ --remap-path-prefix=' + cargo_dir + '=cargo --remap-path-prefix=' + rs_dir + '=petritype-rs --remap-path-prefix=' + justfile_directory() + '=petritype-bevy'
 
 # List the recipes
 default:
@@ -23,6 +33,70 @@ lint:
     cargo clippy --all-targets --features serde,http -- -D warnings
     cargo clippy --lib --examples -- -D warnings
     cargo fmt --check
+
+# Not part of check, since CI has no wasm32 target yet; it needs `rustup target add wasm32-unknown-unknown` once.
+# The library and the browser example for a browser, wasm32-unknown-unknown with the browser feature, with and without serde: the check, then clippy with warnings denied
+check-browser:
+    cargo check --lib --target wasm32-unknown-unknown --features browser
+    cargo check --lib --target wasm32-unknown-unknown --features browser,serde
+    cargo check --example browser --target wasm32-unknown-unknown --features browser
+    cargo clippy --lib --target wasm32-unknown-unknown --features browser -- -D warnings
+    cargo clippy --lib --target wasm32-unknown-unknown --features browser,serde -- -D warnings
+    cargo clippy --example browser --target wasm32-unknown-unknown --features browser -- -D warnings
+
+# The bundle a page loads: the browser example for wasm32 in the browser profile, its paths remapped (that build alone), then wasm-bindgen --target web into the bundle directory, a check that no path of this machine is left, and manifest.json; needs wasm-bindgen at the lockfile's version
+build-browser:
+    @command -v wasm-bindgen >/dev/null 2>&1 || { echo "wasm-bindgen is not installed. The bundle needs wasm-bindgen {{wasm_bindgen_version}} exactly, the version of the wasm-bindgen crate in Cargo.lock (cargo install wasm-bindgen-cli --version {{wasm_bindgen_version}} --locked)." >&2; exit 1; }
+    @found="$(wasm-bindgen --version 2>/dev/null)"; test "$found" = "wasm-bindgen {{wasm_bindgen_version}}" || { echo "This is ${found:-a wasm-bindgen that does not say its version}, and the bundle needs wasm-bindgen {{wasm_bindgen_version}} exactly, the version of the wasm-bindgen crate in Cargo.lock (cargo install wasm-bindgen-cli --version {{wasm_bindgen_version}} --locked)." >&2; exit 1; }
+    RUSTFLAGS='{{remap_paths}}' cargo build --example browser --target wasm32-unknown-unknown --features browser --profile browser
+    wasm-bindgen --target web --no-typescript --out-dir {{bundle_dir}} --out-name browser target/wasm32-unknown-unknown/browser/examples/browser.wasm
+    @for file in browser_bg.wasm browser.js; do if LC_ALL=C grep -q -a -F '{{home_dir}}' {{bundle_dir}}/$file; then echo "{{bundle_dir}}/$file still holds the path of the home folder, {{home_dir}}." >&2; exit 1; fi; done
+    @{{just_executable()}} _manifest
+    @ls -l {{bundle_dir}}
+
+# manifest.json beside the bundle: the contract version, the viewer's commit and whether its tracked files had changes, the protocol version, and each file's name, size in bytes and SHA-256
+_manifest:
+    #!/bin/sh
+    set -eu
+    contract=$(sed -n 's/^pub const CONTRACT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' src/page.rs)
+    protocol=$(sed -n 's/^const PROTOCOL_VERSION: u64 = \([0-9][0-9]*\);$/\1/p' src/remote/mod.rs)
+    test -n "$contract" -a -n "$protocol" || { echo "The contract or protocol version could not be read from src/." >&2; exit 1; }
+    commit=$(git rev-parse HEAD)
+    if test -n "$(git status --porcelain --untracked-files=no)"; then dirty=true; else dirty=false; fi
+    digest() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+    entry() { printf '    {"name": "%s", "bytes": %s, "sha256": "%s"}' "$1" "$(wc -c < "{{bundle_dir}}/$1" | tr -d ' ')" "$(digest "{{bundle_dir}}/$1")"; }
+    {
+      printf '{\n'
+      printf '  "contract_version": %s,\n' "$contract"
+      printf '  "protocol_version": %s,\n' "$protocol"
+      printf '  "viewer_commit": "%s",\n' "$commit"
+      printf '  "viewer_tree_dirty": %s,\n' "$dirty"
+      printf '  "files": [\n'
+      entry browser.js; printf ',\n'
+      entry browser_bg.wasm; printf '\n'
+      printf '  ]\n'
+      printf '}\n'
+    } > {{bundle_dir}}/manifest.json
+    cat {{bundle_dir}}/manifest.json
+
+# The stand-in for petritype-server with the proof page and its bundle, on the loopback address; arguments go to it, for example --net traffic-light
+proof-server *args:
+    cargo run --example proof_server -- --page web/proof --bundle {{bundle_dir}} {{args}}
+
+# Not part of check, since CI has neither the wasm32 target nor the browsers.
+# The proof page's Playwright tests, headless, each against a stand-in of its own on free loopback ports; arguments go to Playwright, for example a file under web/proof-tests/tests. Needs the bundle and `npm ci` once in web/proof-tests
+proof-test *args: _proof-ready
+    cd web/proof-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npx playwright test {{args}}
+
+# The measurements for the report (time to the first net, memory, processor use, a long hidden spell), into web/proof-tests/measurements; slow
+proof-measure *args: _proof-ready
+    cd web/proof-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PROOF_MEASURE=1 npx playwright test {{args}}
+
+# What proof-test and proof-measure need: the bundle, Playwright in web/proof-tests, and the stand-in built
+_proof-ready:
+    @test -f {{bundle_dir}}/browser.js -a -f {{bundle_dir}}/browser_bg.wasm || { echo "No bundle at {{bundle_dir}}: run just build-browser first." >&2; exit 1; }
+    @test -d web/proof-tests/node_modules/@playwright/test || { echo "No Playwright in web/proof-tests: run npm ci there once, and npx playwright install webkit firefox for those two engines; Chromium is the installed Google Chrome." >&2; exit 1; }
+    cargo build --example proof_server
 
 # Format this crate in place, leaving its path dependencies in ../petritype-rs alone
 fmt:

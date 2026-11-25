@@ -30,22 +30,34 @@
 //! through (DESIGN §3.6).
 //!
 //! The transports are in `transport` (a child process on pipes, and the
-//! scripted one) and, with the `http` feature, `http` (a net on a
-//! petritype-server worker, DESIGN §3.4).
+//! scripted one), with the `http` feature in `http` (a net on a
+//! petritype-server worker, DESIGN §3.4), and with the `browser` feature on
+//! `wasm32` in `browser` (the same net, from a page). What `http` and
+//! `browser` send and what each answer and event means is decided in
+//! `relay`, which performs nothing, so that both carriers share it.
 
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+mod browser;
 pub(crate) mod drive;
 #[cfg(feature = "http")]
 mod http;
 mod inner;
 mod mirror;
 mod record;
+// Every carrier of the server's routes shares it; compiled with each
+// feature that brings one.
+#[cfg(any(feature = "http", all(feature = "browser", target_arch = "wasm32")))]
+mod relay;
 mod transport;
 mod wire;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
+use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{Filter, KeyValue, Keys, PlaceId, TokenId};
@@ -53,6 +65,8 @@ use serde_json::{Value, json};
 
 use crate::reader::PressStatus;
 
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use browser::BrowserTransport;
 #[cfg(feature = "http")]
 pub use http::HttpTransport;
 use inner::PeekEntry;
@@ -62,9 +76,10 @@ pub(crate) use mirror::Mirror;
 use mirror::Touch;
 use record::Recorded;
 pub(crate) use record::{NetChange, Taped, WireLook};
-pub use transport::{
-    ChildTransport, ScriptedHandle, ScriptedTransport, TcpTransport, Transport, TransportError,
-};
+pub use transport::{ScriptedHandle, ScriptedTransport, Transport, TransportError, Wake};
+// A process to spawn and a socket to open: neither exists in a browser.
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::{ChildTransport, TcpTransport};
 use wire::{HeldFilter, Line, Notification};
 
 /// The protocol version this viewer speaks, and the only one it reads
@@ -76,6 +91,26 @@ const LOG_LINES: usize = 1000;
 const PAGE: usize = 200;
 /// What a phase reads while the canvas waits for an inner net's state.
 const SYNCING: &Phase = &Phase::Syncing;
+/// What the status says while the net is busy in a transition body.
+const BUSY: &str = "the net is busy";
+/// The least wait before a whole state a busy net refused is asked again,
+/// counted from the refusal, whatever the refusal was.
+const BUSY_RETRY: Duration = Duration::from_secs(5);
+/// The code of an answer the net did not give in time: a relay took the
+/// request, and the net, running a transition body, did not answer within
+/// the relay's bound. A step, press, start or stop goes on, and its effect
+/// arrives as notifications.
+const TIMEOUT: &str = "timeout";
+/// The code of a request a relay did not send, since enough requests
+/// already wait behind the transition body the net runs.
+const NET_BUSY: &str = "net_busy";
+
+/// Whether an error says the net is busy in a transition body, which is no
+/// failure of the net or of whatever carries the request: `timeout` or
+/// `net_busy`.
+fn says_busy(error: &wire::ErrorBody) -> bool {
+    matches!(error.code.as_str(), TIMEOUT | NET_BUSY)
+}
 
 /// Where a connection to a net process is (DESIGN §3.2).
 ///
@@ -295,7 +330,13 @@ pub(crate) enum Outcome {
     Step { fired: bool, failed: bool },
     /// `step` answered with an error.
     StepError(String),
-    /// `start` answered with an error.
+    /// `step` answered that the net is busy (`timeout` or `net_busy`): no
+    /// failure, and nothing to wait for. Answered `timeout`, the step goes
+    /// on and its notifications come in their time; answered `net_busy`, it
+    /// was not sent.
+    StepBusy(String),
+    /// `start` answered with an error, or with `net_busy`: the net is not
+    /// running for it.
     StartError(String),
     /// `reset` answered with an error.
     ResetError(String),
@@ -406,6 +447,10 @@ pub(crate) struct Followed {
     pub(crate) mirror: Mirror,
     /// The id of the most recent `get_state` of it, while it is unanswered.
     awaiting_state: Option<String>,
+    /// When the whole state is asked again, by the time [`RemoteNet`] was
+    /// last given, after a busy net refused it; set, the net is syncing,
+    /// and nothing else asks for its state meanwhile.
+    owed: Option<Duration>,
     /// The places with a `get_place_tokens` in the air.
     paging: HashSet<PlaceId>,
     /// The `get_token` answers of this generation.
@@ -455,6 +500,7 @@ impl Followed {
     fn install(&mut self, mut mirror: Mirror) {
         mirror.projected = self.projected;
         self.mirror = mirror;
+        self.owed = None;
         self.paging.clear();
         self.recounting = None;
         self.recount_again = false;
@@ -476,9 +522,9 @@ impl Followed {
         self.distinct.get(key).map(Vec::as_slice)
     }
 
-    /// Whether a whole state is on its way.
+    /// Whether a whole state is on its way, or owed by a busy net.
     pub(crate) fn is_syncing(&self) -> bool {
-        self.awaiting_state.is_some()
+        self.awaiting_state.is_some() || self.owed.is_some()
     }
 
     /// Forgets the token values: ids from another generation.
@@ -599,6 +645,17 @@ pub struct RemoteNet {
     /// The tape's entry for the notification being handled, once it moved
     /// a net.
     arriving: Option<usize>,
+    /// The time the frame was given, by the app's real clock: what the wait
+    /// before a busy net is asked again for a state is read against.
+    now: Duration,
+    /// Whether the last answer said the net is busy in a transition body,
+    /// until the next answer or notification.
+    busy: bool,
+    /// Whether the view is read-only ([`ViewMode`](crate::ViewMode)), as
+    /// the frame was given it: then nothing that changes the net is sent.
+    read_only: bool,
+    /// Whether the transport has been handed a wake.
+    woken: bool,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -615,6 +672,8 @@ impl fmt::Debug for RemoteNet {
             .field("sync", &self.sync)
             .field("revision", &self.revision)
             .field("notice", &self.notice)
+            .field("busy", &self.busy)
+            .field("read_only", &self.read_only)
             .finish_non_exhaustive()
     }
 }
@@ -666,11 +725,16 @@ impl RemoteNet {
             recorded: HashMap::new(),
             tape: Vec::new(),
             arriving: None,
+            now: Duration::ZERO,
+            busy: false,
+            read_only: false,
+            woken: false,
         }
     }
 
     /// Spawns the net process with [`ChildTransport::spawn`] and connects
-    /// to it; see [`connect`](RemoteNet::connect).
+    /// to it; see [`connect`](RemoteNet::connect). Not on `wasm32`: a
+    /// browser spawns no process.
     ///
     /// ```no_run
     /// use std::process::Command;
@@ -689,6 +753,7 @@ impl RemoteNet {
     /// When the process cannot be started. Anything that goes wrong once it
     /// has started, a net it does not carry or an early exit, closes the
     /// connection instead: [`phase`](RemoteNet::phase) says why.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn(command: Command, net: Option<&str>, params: Value) -> io::Result<Self> {
         Ok(Self::connect(ChildTransport::spawn(command)?, net, params))
     }
@@ -696,7 +761,7 @@ impl RemoteNet {
     /// Attaches to a program that hosts its own net and listens at
     /// `address`, with [`TcpTransport::connect`]; see
     /// [`connect`](RemoteNet::connect). There is no handshake: the first
-    /// frame sends `get_state`.
+    /// frame sends `get_state`. Not on `wasm32`: a browser opens no socket.
     ///
     /// The program fires its net itself and answers reads only, so insert
     /// [`ViewMode::ReadOnly`](crate::ViewMode::ReadOnly) beside the
@@ -719,6 +784,7 @@ impl RemoteNet {
     /// When nothing listens at the address. Anything that goes wrong once
     /// connected, the program exiting above all, closes the connection
     /// instead: [`phase`](RemoteNet::phase) says why.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn attach(address: impl std::net::ToSocketAddrs) -> io::Result<Self> {
         Ok(Self::connect(
             TcpTransport::connect(address)?,
@@ -760,6 +826,33 @@ impl RemoteNet {
         )
     }
 
+    /// Connects, from a page in a browser, to the net `net_id`, already
+    /// loaded on a petritype-server worker whose API is at `api_origin`,
+    /// with [`BrowserTransport::connect`] and the session cookie the
+    /// browser holds for that origin; see [`connect`](RemoteNet::connect).
+    /// There is no handshake: the first frame sends `get_state`.
+    ///
+    /// ```ignore
+    /// let remote = RemoteNet::connect_browser(
+    ///     "https://api.petritype.example",
+    ///     "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e",
+    /// );
+    /// ```
+    ///
+    /// Nothing is sent at construction, so this cannot fail. A session that
+    /// has ended, a net that is not on a worker, or an event stream the
+    /// server will not open closes the connection instead:
+    /// [`phase`](RemoteNet::phase) says why. With the `browser` feature on
+    /// `wasm32` only.
+    #[cfg(all(feature = "browser", target_arch = "wasm32"))]
+    pub fn connect_browser(api_origin: &str, net_id: &str) -> Self {
+        Self::connect(
+            BrowserTransport::connect(api_origin, net_id),
+            None,
+            json!({}),
+        )
+    }
+
     /// Where the connection is, as far as the net shown is concerned:
     /// [`Syncing`](Phase::Syncing) too while the canvas waits for the whole
     /// state of the inner net it descended into, or of the one it shows
@@ -781,6 +874,68 @@ impl RemoteNet {
     /// and follows it.
     pub fn is_live(&self) -> bool {
         *self.phase() == Phase::Live
+    }
+
+    /// `the net is busy` while the net is busy in a transition body, as the
+    /// last answer said (`timeout` or `net_busy`): from that answer until
+    /// the next answer or notification arrives. It is no failure of the net
+    /// or of the connection: the state the connection has is kept, a whole
+    /// state the net refused is asked again no sooner than five seconds
+    /// after each refusal, and a step, press, start or stop the net did not
+    /// answer in time goes on, its notifications coming in their time.
+    pub fn busy(&self) -> Option<&str> {
+        (self.busy && !self.is_closed()).then_some(BUSY)
+    }
+
+    /// The connection's status as the status line, the inspector and a page
+    /// word it: the phase's [`label`](Phase::label), and while the net is
+    /// [`busy`](RemoteNet::busy) the words after it, `syncing, the net is
+    /// busy`.
+    pub fn status(&self) -> String {
+        let label = self.phase().label();
+        match self.busy() {
+            Some(busy) => format!("{label}, {busy}"),
+            None => label,
+        }
+    }
+
+    /// Whether the connection refuses to send what would change the net:
+    /// while the view is [`ViewMode::ReadOnly`](crate::ViewMode::ReadOnly),
+    /// as the mirror's systems tell it at the start of every frame. Then
+    /// [`request`](RemoteNet::request) sends no `step`, `start`, `stop`,
+    /// `reset`, `inject`, `enable`, `disable`, `press` or `set_param`,
+    /// whoever asks, and answers each with an error; reads, `query`,
+    /// `distinct` and `set_filter` among them, go out as before.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Hands the transport the function that wakes the app's event loop
+    /// when a line arrives ([`Transport::set_wake`]), which
+    /// [`DrawOnChangePlugin`](crate::DrawOnChangePlugin) does for every
+    /// connection it finds.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.transport.set_wake(wake);
+        self.woken = true;
+    }
+
+    /// Whether the transport has been handed a wake
+    /// ([`set_wake`](RemoteNet::set_wake)).
+    pub fn has_wake(&self) -> bool {
+        self.woken
+    }
+
+    /// Whether the connection waits on something that may change what is
+    /// shown at a time of its own: a request sent and not yet answered, or
+    /// the state a busy net is to be asked again for at its time. An app
+    /// that draws only on change keeps drawing while it waits, so that an
+    /// answer a transport holds back for its notifications, and a wait that
+    /// ends with no line arriving, are drawn in their time.
+    pub fn is_waiting(&self) -> bool {
+        !self.is_closed()
+            && (!self.pending.is_empty()
+                || self.outer.owed.is_some()
+                || self.inner.values().any(|view| view.net.owed.is_some()))
     }
 
     /// The runtime behind the net, `"python"` or `"rust"`, once the process
@@ -1046,8 +1201,9 @@ impl RemoteNet {
 
     /// Asks for a token of the net shown's full value with `get_token`,
     /// unless it is known already, already asked for, already refused in
-    /// this generation, or the connection is not live. The answer is read
-    /// by [`token_value`](RemoteNet::token_value).
+    /// this generation, the connection is not live, or the net is
+    /// [`busy`](RemoteNet::busy). The answer is read by
+    /// [`token_value`](RemoteNet::token_value).
     pub fn fetch_token(&mut self, token: TokenId) {
         if !self.is_live() {
             return;
@@ -1268,7 +1424,7 @@ impl RemoteNet {
         let Some(net) = self.followed_mut(scope) else {
             return;
         };
-        if net.awaiting_state.is_some() {
+        if net.is_syncing() {
             return;
         }
         if net.recounting.is_some() {
@@ -1310,7 +1466,7 @@ impl RemoteNet {
                 return;
             }
         };
-        if net.awaiting_state.is_some() {
+        if net.is_syncing() {
             return;
         }
         if state.marking_version > net.mirror.marking_version {
@@ -1657,6 +1813,12 @@ impl RemoteNet {
         params: Value,
         pending: Pending,
     ) -> Result<String, TransportError> {
+        // A read-only view changes nothing, whoever asks.
+        if self.read_only && changes_net(method) {
+            return Err(TransportError(format!(
+                "not sent: `{method}` would change the net, and the view is read-only"
+            )));
+        }
         // Nothing is asked of a net shown from the history: it may be gone,
         // and what is drawn of it is what the history kept (DESIGN §3.14).
         if let Some(Scope::Inner(view)) = pending.scope()
@@ -1721,8 +1883,12 @@ impl RemoteNet {
     }
 
     /// Asks for the whole state of one net; only the answer to the most
-    /// recent ask counts.
+    /// recent ask counts. A state a busy net owes is asked at its time and
+    /// not before, whatever else asks for it meanwhile.
     fn fetch_state(&mut self, scope: Scope) {
+        if self.followed(scope).is_some_and(|net| net.owed.is_some()) {
+            return;
+        }
         let params = self.addressed(scope, json!({}));
         if let Some(id) = self.send_quietly("get_state", params, Pending::GetState(scope))
             && let Some(net) = self.followed_mut(scope)
@@ -1742,9 +1908,10 @@ impl RemoteNet {
 
     /// Asks for a token's full value in one net, unless it is known
     /// already, asked for, refused in this generation, or the net's state
-    /// is not in.
+    /// is not in. While the net is busy it waits: the selection asks every
+    /// frame, and a busy net is not asked faster for being busy.
     fn fetch_token_in(&mut self, scope: Scope, token: TokenId) {
-        if !self.holds_state(scope) {
+        if !self.holds_state(scope) || self.busy {
             return;
         }
         let Some(net) = self.followed(scope) else {
@@ -1831,9 +1998,46 @@ impl RemoteNet {
                 }
             }
         }
+        if !self.is_closed() {
+            self.ask_owed();
+        }
         for line in self.transport.stderr() {
             info!("net process: {line}");
             self.log_line(line);
+        }
+    }
+
+    /// Asks again for every whole state a busy net owes whose time has
+    /// come, by the time the frame was given.
+    fn ask_owed(&mut self) {
+        let now = self.now;
+        let due = |net: &Followed| net.owed.is_some_and(|at| at <= now);
+        let mut scopes: Vec<Scope> = Vec::new();
+        if due(&self.outer) {
+            scopes.push(Scope::Outer);
+        }
+        scopes.extend(
+            self.inner
+                .iter()
+                .filter(|(_, view)| due(&view.net))
+                .map(|(&id, _)| Scope::Inner(id)),
+        );
+        for scope in scopes {
+            if let Some(net) = self.followed_mut(scope) {
+                net.owed = None;
+            }
+            debug!("asking a busy net for its state again");
+            self.fetch_state(scope);
+        }
+    }
+
+    /// A whole state of one net was refused by a busy net: it is asked
+    /// again no sooner than five seconds from now, and the net is syncing
+    /// until then, its mirror kept as it was.
+    fn owe_state(&mut self, scope: Scope) {
+        let at = self.now + BUSY_RETRY;
+        if let Some(net) = self.followed_mut(scope) {
+            net.owed = Some(at);
         }
     }
 
@@ -1847,6 +2051,18 @@ impl RemoteNet {
             warn!("the net process answered request {id:?}, which was never sent");
             return;
         };
+        // The status says the net is busy from such an answer until the
+        // next answer or notification.
+        let busy = matches!(&outcome, Err(error) if says_busy(error));
+        if let Err(error) = &outcome
+            && busy
+        {
+            info!("the net is busy: {error}");
+        }
+        if self.busy != busy {
+            self.busy = busy;
+            self.revision += 1;
+        }
         match (pending, outcome) {
             (Pending::Describe, Ok(result)) => self.on_described(result),
             (Pending::Describe, Err(error)) => self.close(format!("describe failed: {error}")),
@@ -1889,6 +2105,10 @@ impl RemoteNet {
                 // must not wait for ever.
                 Err(error) => self.outcomes.push(Outcome::StepError(error)),
             },
+            // Not sent again, and not waited for.
+            (Pending::Step, Err(error)) if busy => {
+                self.outcomes.push(Outcome::StepBusy(error.to_string()));
+            }
             (Pending::Step, Err(error)) => {
                 self.outcomes.push(Outcome::StepError(error.to_string()))
             }
@@ -1898,9 +2118,15 @@ impl RemoteNet {
                     self.note_running(running);
                 }
             }
+            // It goes on, and the notifications say when the net runs;
+            // `net_busy` was not sent, and leaves the mode as for an error.
+            (Pending::Start, Err(error)) if error.code == TIMEOUT => {
+                info!("`start` was not answered in time, and goes on: {error}");
+            }
             (Pending::Start, Err(error)) => {
                 self.outcomes.push(Outcome::StartError(error.to_string()));
             }
+            (Pending::Stop, Err(error)) if busy => info!("`stop` was answered busy: {error}"),
             (Pending::Stop, Err(error)) => warn!("`stop` failed: {error}"),
             (Pending::Reset, Ok(result)) => debug!("`reset` answered: {result}"),
             (Pending::Reset, Err(error)) => {
@@ -1989,7 +2215,7 @@ impl RemoteNet {
             warn!("{error}");
         }
         self.set_phase(Phase::Syncing);
-        if self.outer.awaiting_state.is_none() {
+        if !self.outer.is_syncing() {
             self.fetch_state(Scope::Outer);
         }
     }
@@ -2005,6 +2231,8 @@ impl RemoteNet {
         self.outer.awaiting_state = None;
         let result = match outcome {
             Ok(result) => result,
+            // A busy net: the mirror is kept, and the state asked again.
+            Err(error) if says_busy(&error) => return self.owe_state(Scope::Outer),
             Err(error) => return self.close(format!("get_state failed: {error}")),
         };
         let state: wire::State = match wire::decode("get_state", result) {
@@ -2056,6 +2284,8 @@ impl RemoteNet {
         net.fetching.remove(&token);
         let result = match outcome {
             Ok(result) => result,
+            // Asked again once the net is no longer busy.
+            Err(error) if says_busy(&error) => return,
             Err(error) => {
                 if let (Scope::Inner(view), "unknown_net") = (scope, error.code.as_str()) {
                     return self.inner_gone(view, inner::GONE.to_string());
@@ -2205,7 +2435,7 @@ impl RemoteNet {
                 return;
             }
         };
-        if net.awaiting_state.is_some() {
+        if net.is_syncing() {
             return;
         }
         match wire::decode::<wire::PlaceTokens>("get_place_tokens", result) {
@@ -2227,7 +2457,18 @@ impl RemoteNet {
     /// whatever the canvas shows. A `reloaded` means every inner net is
     /// gone (protocol §12.6): every inner view closes, and the canvas goes
     /// back up if it showed one.
+    ///
+    /// An event of the net ends what the status said of a busy net. A
+    /// `projection` and a `stream_gap` do not: they are a relay's word on
+    /// the connection, not the net's.
     fn on_notification(&mut self, notification: Notification) {
+        let the_nets = !matches!(
+            notification,
+            Notification::Projection { .. } | Notification::StreamGap { .. }
+        );
+        if the_nets && std::mem::take(&mut self.busy) {
+            self.revision += 1;
+        }
         let running = notification.running();
         let was_running = self.outer.mirror.running;
         // One notification, one arrival on the history's sequence, once it
@@ -2435,7 +2676,7 @@ impl RemoteNet {
         let Some(net) = self.followed_mut(scope) else {
             return;
         };
-        if !ready || net.awaiting_state.is_some() {
+        if !ready || net.is_syncing() {
             return;
         }
         let outcome = apply(&mut net.mirror);
@@ -2497,7 +2738,7 @@ impl RemoteNet {
             return;
         };
         // A whole state on its way will say it.
-        if !ready || net.awaiting_state.is_some() {
+        if !ready || net.is_syncing() {
             return;
         }
         match net.mirror.apply_nested(nested_id, event) {
@@ -2564,9 +2805,37 @@ fn wrong_version(version: Option<u64>) -> Option<String> {
     }
 }
 
+/// Whether a request of `method` changes the net, which a read-only view
+/// never sends.
+fn changes_net(method: &str) -> bool {
+    matches!(
+        method,
+        "step"
+            | "start"
+            | "stop"
+            | "reset"
+            | "inject"
+            | "enable"
+            | "disable"
+            | "press"
+            | "set_param"
+    )
+}
+
 /// Sends what has to be sent and applies every line that has arrived:
-/// the first of the mirror's systems, in `Startup` and every frame.
-pub(crate) fn pump(mut remote: ResMut<RemoteNet>) {
+/// the first of the mirror's systems, in `Startup` and every frame. The
+/// app's real clock, when it has one, is the time a busy net's waits are
+/// read against, and the view's mode says whether the connection may send
+/// what changes the net.
+pub(crate) fn pump(
+    mut remote: ResMut<RemoteNet>,
+    time: Option<Res<Time<Real>>>,
+    mode: Option<Res<crate::ViewMode>>,
+) {
+    if let Some(time) = time {
+        remote.now = time.elapsed();
+    }
+    remote.read_only = mode.is_some_and(|mode| mode.is_read_only());
     remote.pump();
 }
 

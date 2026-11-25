@@ -521,6 +521,55 @@ fn a_read_only_remote_net_sends_no_firing_request_whatever_asks() {
     one_request(&handle, "step");
 }
 
+#[test]
+fn a_read_only_connection_refuses_to_send_what_changes_the_net_whoever_asks_and_reads_go_out() {
+    let (mut app, handle) = live_python();
+    *app.world_mut().resource_mut::<ViewMode>() = ViewMode::ReadOnly;
+    update(&mut app);
+    take_requests(&handle);
+    let changes = [
+        ("step", json!({})),
+        ("start", json!({})),
+        ("stop", json!({})),
+        ("reset", json!({})),
+        ("inject", json!({"place": "Receiving", "token": "p9"})),
+        ("enable", json!({"transition": "Sort"})),
+        ("disable", json!({"transition": "Sort"})),
+        ("press", json!({"control": "serve"})),
+        ("set_param", json!({"name": "rate", "value": 2})),
+    ];
+    let mut remote = app.world_mut().resource_mut::<RemoteNet>();
+    assert!(remote.is_read_only());
+    for (method, params) in changes {
+        let refused = remote.request(method, params).expect_err(method);
+        assert!(refused.0.contains("read-only"), "{method}: {}", refused.0);
+    }
+    // Reads, those that go by POST among them, still go out, and the
+    // connection is as it was.
+    for (method, params) in [
+        ("get_state", json!({})),
+        ("query", json!({"token_limit": 5})),
+        ("distinct", json!({"key": "class"})),
+        ("set_filter", json!({"filter": null})),
+    ] {
+        remote.request(method, params).expect(method);
+    }
+    assert!(remote.is_live());
+    let sent: Vec<String> = take_requests(&handle)
+        .into_iter()
+        .map(|(_, method, _)| method)
+        .collect();
+    assert_eq!(sent, ["get_state", "query", "distinct", "set_filter"]);
+
+    // Interactive again, from the next frame: a step goes.
+    *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
+    update(&mut app);
+    let mut remote = app.world_mut().resource_mut::<RemoteNet>();
+    assert!(!remote.is_read_only());
+    remote.request("step", json!({})).expect("sent");
+    one_request(&handle, "step");
+}
+
 // ----- Activate --------------------------------------------------------------------
 
 #[test]

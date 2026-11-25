@@ -533,10 +533,22 @@ pub(crate) struct Tooltip;
 #[derive(Component, Debug)]
 pub(crate) struct TooltipText;
 
+/// The bar's button the pointer rests on and for how long, as [`key_tip`]
+/// counts it: its tip shows after [`KEY_TIP_DELAY`].
+#[derive(Resource, Debug, Default)]
+pub(crate) struct KeyTipRest(Option<(Entity, Duration)>);
+
+impl KeyTipRest {
+    /// Whether the pointer rests on a button whose tip has yet to show.
+    pub(crate) fn waiting(&self) -> bool {
+        self.0.is_some_and(|(_, rest)| rest < KEY_TIP_DELAY)
+    }
+}
+
 /// Adds the bar, the keyboard and the tooltip to an app.
 pub(crate) fn build(app: &mut App) {
     // The legend's fold is the bar's to press, by its header or `L`.
-    app.init_resource::<Legend>();
+    app.init_resource::<Legend>().init_resource::<KeyTipRest>();
     app.add_systems(Startup, setup_controls).add_systems(
         Update,
         (
@@ -807,10 +819,13 @@ fn sync_nest_controls(
         return;
     }
     let up = inner.shown().is_some();
+    // A page opens no window of the operating system's, so there Window
+    // is not offered.
+    let windows = cfg!(not(target_arch = "wasm32"));
     let wanted: Vec<(ControlButton, &str)> = [
         (true, ControlButton::Panel, "Panel"),
         (true, ControlButton::Descend, "Descend"),
-        (true, ControlButton::Window, "Window"),
+        (windows, ControlButton::Window, "Window"),
         (up, ControlButton::Up, "Up"),
     ]
     .into_iter()
@@ -1589,15 +1604,22 @@ fn status_line(
     match remote.filter(|remote| !remote.is_live()) {
         Some(remote) => line.push_str(&format!(
             "{}   mode: {}   {filter}{up}F: fit",
-            remote.phase().label(),
+            remote.status(),
             mode
         )),
-        None => line.push_str(&format!(
-            "{fired}   state: {}   mode: {}   in flight: {}   {filter}{up}F: fit",
-            net.version(),
-            mode,
-            net.in_flight_count(),
-        )),
+        None => {
+            // A live net the last answer said is busy says so first.
+            if let Some(busy) = remote.and_then(|remote| remote.busy()) {
+                line.push_str(busy);
+                line.push_str("   ");
+            }
+            line.push_str(&format!(
+                "{fired}   state: {}   mode: {}   in flight: {}   {filter}{up}F: fit",
+                net.version(),
+                mode,
+                net.in_flight_count(),
+            ));
+        }
     }
     line
 }
@@ -1835,7 +1857,7 @@ fn key_tip(
     (factory, inner, panel): (Option<Res<NetFactory>>, InnerNets, Option<Res<SidePanel>>),
     history: Option<Res<History>>,
     buttons: Query<(Entity, &Interaction, &ControlButton)>,
-    mut rested: Local<Option<(Entity, Duration)>>,
+    mut rested: ResMut<KeyTipRest>,
     mut tooltip: Query<&mut Node, With<Tooltip>>,
     mut tooltip_text: Query<&mut Text, With<TooltipText>>,
 ) {
@@ -1843,14 +1865,14 @@ fn key_tip(
         .iter()
         .find(|(_, interaction, _)| **interaction != Interaction::None)
     else {
-        *rested = None;
+        rested.0 = None;
         return;
     };
-    let rest = match *rested {
+    let rest = match rested.0 {
         Some((on, rest)) if on == entity => rest + time.delta(),
         _ => Duration::ZERO,
     };
-    *rested = Some((entity, rest));
+    rested.0 = Some((entity, rest));
     if rest < KEY_TIP_DELAY {
         return;
     }
@@ -2447,6 +2469,69 @@ mod tests {
             line(&remote, ViewMode::Interactive, None),
             "fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
         );
+    }
+
+    #[test]
+    fn the_status_line_says_the_net_is_busy_until_the_next_answer_or_event() {
+        use crate::remote::ScriptedHandle;
+        use crate::remote::testing::live_city;
+        use serde_json::json;
+        let (mut remote, handle) = live_city(3);
+        let line = |remote: &RemoteNet| {
+            status_line(
+                &NetView::of_remote(remote),
+                None,
+                RunMode::Idle,
+                ViewMode::Interactive,
+                None,
+                None,
+                None,
+            )
+        };
+        // The last request sent is refused with `code`.
+        let refuse = |handle: &ScriptedHandle, code: &str| {
+            let (id, _, _) = handle.sent_requests().pop().expect("a request was sent");
+            handle.take_sent();
+            let error = json!({"code": code, "message": "the net runs a transition body"});
+            handle.push(json!({"id": id, "error": error}).to_string());
+        };
+        remote.request("step", json!({})).expect("sent");
+        refuse(&handle, "timeout");
+        remote.pump();
+        assert_eq!(
+            line(&remote),
+            "the net is busy   fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
+        );
+        assert_eq!(remote.status(), "live, the net is busy");
+        // An event of the net ends the words.
+        handle.push(
+            json!({"method": "fireable",
+                   "params": {"transitions": [], "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(remote.busy(), None);
+        assert_eq!(
+            line(&remote),
+            "fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
+        );
+        // A gap while the net is busy: the state it owes is refused, and
+        // the status line says both; a relay's gap is no event of the net.
+        handle
+            .push(json!({"method": "stream_gap", "params": {"reason": "reconnected"}}).to_string());
+        remote.pump();
+        refuse(&handle, "net_busy");
+        remote.pump();
+        assert_eq!(
+            line(&remote),
+            "syncing, the net is busy   mode: idle   F: fit"
+        );
+        // Any other answer ends the words too.
+        remote.request("get_log", json!({})).expect("sent");
+        let (id, _, _) = handle.sent_requests().pop().expect("a request was sent");
+        handle.push(json!({"id": id, "result": {"entries": []}}).to_string());
+        remote.pump();
+        assert_eq!(line(&remote), "syncing   mode: idle   F: fit");
     }
 
     #[test]

@@ -644,7 +644,7 @@ fn an_answer_that_changed_nothing_is_not_held_on_a_quiet_stream() {
     );
     rig.cp.on(
         "POST",
-        &net_path("/transitions/Sort/enable"),
+        &net_path("/enable"),
         Answer::ok(json!({"marking_version": 7})),
     );
     rig.cp.on(
@@ -654,11 +654,7 @@ fn an_answer_that_changed_nothing_is_not_held_on_a_quiet_stream() {
     );
     let asks = [
         ("stop", json!({}), "/execution/stop"),
-        (
-            "enable",
-            json!({"transition": "Sort"}),
-            "/transitions/Sort/enable",
-        ),
+        ("enable", json!({"transition": "Sort"}), "/enable"),
     ];
     for (method, params, path) in asks {
         let id = remote_mut(&mut rig.app)
@@ -861,7 +857,12 @@ fn a_refused_token_or_event_stream_closes_the_connection() {
     let Phase::Closed(reason) = phase(&app) else {
         unreachable!()
     };
-    assert!(reason.contains("401"), "{reason}");
+    // The token's words, whether the net's row or the state was refused
+    // first.
+    assert_eq!(
+        reason,
+        r#"the server refused the token: 401 Unauthorized: {"detail":"Invalid or expired token"}"#
+    );
     idle(&mut app, 5);
     assert_eq!(cp.streams_opened(), 0);
 
@@ -885,6 +886,338 @@ fn a_refused_token_or_event_stream_closes_the_connection() {
     };
     assert!(reason.contains("event stream"), "{reason}");
     assert!(reason.contains("403"), "{reason}");
+}
+
+/// Updates the app, napping between updates, until the connection closes,
+/// and says why it closed.
+#[track_caller]
+fn until_closed(app: &mut App) -> String {
+    let started = Instant::now();
+    loop {
+        update(app);
+        if let Phase::Closed(reason) = phase(app) {
+            return reason;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "timed out waiting for the connection to close: phase {:?}",
+            phase(app)
+        );
+        std::thread::sleep(NAP);
+    }
+}
+
+#[test]
+fn a_token_refused_on_a_request_ends_the_connection_in_its_words_and_closes_the_stream_at_once() {
+    let mut rig = Rig::live(python_state(1));
+    rig.cp.on(
+        "POST",
+        &net_path("/execution/step"),
+        Answer::status(401, json!({"detail": "Invalid or expired token"})),
+    );
+    request_step(&mut rig.app);
+    let reason = until_closed(&mut rig.app);
+    assert_eq!(
+        reason,
+        r#"the server refused the token: 401 Unauthorized: {"detail":"Invalid or expired token"}"#
+    );
+    // The stream, quiet all along, is closed at once, not at its next line.
+    assert!(
+        rig.stream.closed_within(Duration::from_millis(500)),
+        "the ended transport's stream is still open"
+    );
+    // No response line for the refused step, nothing asked after, and no
+    // stream opened again, past the first reconnect's wait.
+    let asked = rig.cp.requests().len();
+    std::thread::sleep(Duration::from_millis(1500));
+    idle(&mut rig.app, 10);
+    assert_eq!(rig.cp.requests().len(), asked);
+    assert_eq!(rig.cp.streams_opened(), 1);
+    assert_eq!(rig.lines.answer_at(&rig.lines.id_of("step")), None);
+    assert_eq!(step_phase(&rig.app), StepPhase::Ready);
+    assert_eq!(mode(&rig.app), RunMode::Idle);
+}
+
+#[test]
+fn a_write_a_closed_net_refuses_with_409_is_that_requests_error_and_changes_nothing() {
+    let mut rig = Rig::live(python_state(1));
+    let detail = "Receiving is not a port of the net parcels: a write from outside a closed \
+                  net lands only at its ports";
+    rig.cp.on(
+        "POST",
+        &net_path("/inject"),
+        Answer::status(409, json!({"detail": detail, "reason": "closed_net"})),
+    );
+    let before = tokens_of(&mut rig.app, RECEIVING);
+    let id = remote_mut(&mut rig.app)
+        .request(
+            "inject",
+            json!({"place": "Receiving", "token": {"id": 99, "deferrals": 0}}),
+        )
+        .expect("sent");
+    let lines = rig.lines.clone();
+    rig.wait("the refusal", |_| lines.error_for(&id).is_some());
+    // The protocol's code, read from the body's `reason`, with the
+    // runner's words, which the viewer logs as it logs a pipe's.
+    assert_eq!(
+        lines.error_for(&id),
+        Some(json!({"code": "closed_net", "message": detail}))
+    );
+    idle(&mut rig.app, 10);
+    assert_eq!(phase(&rig.app), Phase::Live);
+    assert_eq!(version(&mut rig.app), 0);
+    assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
+    assert_eq!(remote(&rig.app).busy(), None);
+    assert_eq!(remote(&rig.app).status(), "live");
+}
+
+// ----- a busy net ------------------------------------------------------------------------
+
+/// The control plane's answer for a request not sent to a busy net.
+fn net_busy() -> Answer {
+    Answer::status(
+        503,
+        json!({"detail": "Sixteen requests already wait behind the transition body the net \
+                          is running, so this one was not sent. Ask again later.",
+               "reason": "net_busy"}),
+    )
+}
+
+/// The control plane's answer for a request a busy net did not answer.
+fn timed_out() -> Answer {
+    Answer::status(
+        504,
+        json!({"detail": "The net did not answer within 15 seconds: it is running a \
+                          transition body.",
+               "reason": "timeout"}),
+    )
+}
+
+/// The app's own time, by its real clock, which a headless app moves by
+/// one frame each update.
+fn app_time(app: &App) -> Duration {
+    app.world().resource::<Time<Real>>().elapsed()
+}
+
+impl Lines {
+    /// The ids of every `method` request sent, oldest first.
+    fn ids_sent(&self, method: &str) -> Vec<String> {
+        let sent = self.sent.lock().expect("not poisoned");
+        sent.iter()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+            .filter(|request| request["method"] == method)
+            .filter_map(|request| request["id"].as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+/// Updates the app frame by frame until the connection is live, noting by
+/// the app's clock when each refusal of a `get_state` was read and when
+/// each `get_state` was sent, the first included.
+#[track_caller]
+fn state_asks_until_live(app: &mut App, lines: &Lines) -> (Vec<Duration>, Vec<Duration>) {
+    let started = Instant::now();
+    let (mut refused, mut asked) = (Vec::new(), Vec::new());
+    let mut sent = lines.ids_sent("get_state").len();
+    loop {
+        update(app);
+        let now = app_time(app);
+        let ids = lines.ids_sent("get_state");
+        if ids.len() > sent {
+            asked.push(now);
+            sent = ids.len();
+        }
+        let errors = ids
+            .iter()
+            .filter(|id| lines.error_for(id).is_some())
+            .count();
+        if errors > refused.len() {
+            refused.push(now);
+            // From the refusal until the next answer, the status says so.
+            assert_eq!(remote(app).busy(), Some("the net is busy"));
+            assert_eq!(remote(app).status(), "syncing, the net is busy");
+        }
+        if phase(app) == Phase::Live {
+            return (refused, asked);
+        }
+        assert!(!matches!(phase(app), Phase::Closed(_)), "{:?}", phase(app));
+        assert!(
+            started.elapsed() < PATIENCE * 2,
+            "timed out: {:?}",
+            phase(app)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_busy_net_is_asked_for_its_first_state_again_no_sooner_than_five_seconds_after_each_refusal() {
+    let cp = ControlPlane::start();
+    serve_net(&cp);
+    let state = net_path("/execution/state");
+    cp.once("GET", &state, net_busy());
+    cp.once("GET", &state, timed_out());
+    cp.on("GET", &state, Answer::ok(python_state(1)));
+    let (mut app, lines) = app_on(&cp);
+    let (refused, asked) = state_asks_until_live(&mut app, &lines);
+    assert_eq!(
+        (refused.len(), asked.len()),
+        (2, 3),
+        "{refused:?} {asked:?}"
+    );
+    for (refusal, ask) in refused.iter().zip(&asked[1..]) {
+        let waited = *ask - *refusal;
+        // Never sooner, and not much later: within a frame of the floor.
+        assert!(
+            waited >= Duration::from_secs(5) && waited < Duration::from_millis(5100),
+            "asked again {waited:?} after a refusal"
+        );
+    }
+    assert_eq!(cp.count("GET", &state), 3);
+    // The answer that came ends the words.
+    assert_eq!(remote(&app).busy(), None);
+    assert_eq!(remote(&app).status(), "live");
+    assert!(!read(&mut app, |view| view.places()).is_empty());
+}
+
+#[test]
+fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_but_not_the_wait() {
+    let mut rig = Rig::live(python_state(1));
+    let state = net_path("/execution/state");
+    rig.cp.once("GET", &state, timed_out());
+    rig.cp
+        .on("GET", &state, Answer::ok(python_state_with(1, 1, 2..=8, 7)));
+    let before = tokens_of(&mut rig.app, RECEIVING);
+    let places = read(&mut rig.app, |view| view.places().len());
+    // A dropped stream: the reopen is a gap, and the state read after it
+    // is answered `timeout`.
+    rig.stream.close();
+    rig.stream = rig.cp.wait_stream(1);
+    let lines = rig.lines.clone();
+    rig.wait("the refusal", |app| {
+        lines.ids_sent("get_state").len() == 2 && remote(app).busy().is_some()
+    });
+    let refused = app_time(&rig.app);
+    assert_eq!(remote(&rig.app).status(), "syncing, the net is busy");
+    // The drawing stays as it was.
+    assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
+    assert_eq!(read(&mut rig.app, |view| view.places().len()), places);
+    // An event of the net ends the words; the state is still owed, and
+    // the event is not applied to a state that may have missed others.
+    rig.event("launched", launched(1, 1));
+    rig.wait("the words to go", |app| remote(app).busy().is_none());
+    assert_eq!(remote(&rig.app).status(), "syncing");
+    assert_eq!(lines.ids_sent("get_state").len(), 2);
+    assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
+    // Five seconds after the refusal, by the app's clock, it is asked
+    // again, and the connection is live on it.
+    rig.wait("the state again", |_| {
+        lines.ids_sent("get_state").len() == 3
+    });
+    assert!(app_time(&rig.app) - refused >= Duration::from_secs(5));
+    rig.wait("live again", |app| phase(app) == Phase::Live);
+    assert_eq!(
+        tokens_of(&mut rig.app, RECEIVING),
+        (2..=8).map(token).collect::<Vec<_>>()
+    );
+    assert_eq!(rig.cp.count("GET", &state), 3);
+}
+
+#[test]
+fn a_step_a_busy_net_did_not_answer_is_let_go_and_its_effect_arrives_on_the_stream() {
+    let mut rig = Rig::live(python_state(1));
+    let step = net_path("/execution/step");
+    rig.cp.on("POST", &step, timed_out());
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    rig.wait("the step to be let go", |app| {
+        step_phase(app) == StepPhase::Ready && remote(app).busy().is_some()
+    });
+    // Not sent again, Repeat Step over, and the net still live.
+    assert_eq!(mode(&rig.app), RunMode::Idle);
+    idle(&mut rig.app, 30);
+    assert_eq!(rig.cp.count("POST", &step), 1);
+    assert_eq!(phase(&rig.app), Phase::Live);
+    assert_eq!(remote(&rig.app).status(), "live, the net is busy");
+    // The step went on: what it did arrives on the stream, and ends the
+    // words.
+    rig.event("launched", launched(1, 1));
+    rig.event("distributed", distributed(9, 1, 2));
+    rig.wait("the firing", |app| version(app) == 2);
+    assert_eq!(remote(&rig.app).busy(), None);
+    assert_eq!(read(&mut rig.app, |view| view.fired_count()), 1);
+    assert_eq!(rig.cp.count("POST", &step), 1);
+
+    // A step not sent may be asked again, and goes.
+    rig.cp.on("POST", &step, net_busy());
+    request_step(&mut rig.app);
+    rig.wait("the refusal", |app| {
+        step_phase(app) == StepPhase::Ready && remote(app).busy().is_some()
+    });
+    rig.cp.on(
+        "POST",
+        &step,
+        Answer::ok(json!({"fired": false, "marking_version": 2, "running": false})),
+    );
+    request_step(&mut rig.app);
+    rig.wait("the second step's answer", |app| {
+        step_phase(app) == StepPhase::Ready && remote(app).busy().is_none()
+    });
+    assert_eq!(rig.cp.count("POST", &step), 3);
+}
+
+#[test]
+fn a_start_a_busy_net_did_not_answer_goes_on_and_one_not_sent_leaves_the_mode() {
+    let mut rig = Rig::live(python_state(1));
+    let start = net_path("/execution/start");
+    let stop = net_path("/execution/stop");
+    rig.cp.on(
+        "POST",
+        &stop,
+        Answer::ok(json!({"status": "stopped", "marking_version": 0, "running": false})),
+    );
+    rig.cp.on("POST", &start, timed_out());
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+    rig.wait("the start's answer", |app| remote(app).busy().is_some());
+    idle(&mut rig.app, 10);
+    // It goes on: the mode stays, and nothing is sent again.
+    assert_eq!(mode(&rig.app), RunMode::Activate);
+    assert_eq!(rig.cp.count("POST", &start), 1);
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
+    rig.wait_request("the stop", |r| r.is("POST", &stop));
+
+    // A start not sent leaves the mode, so that it may be asked again.
+    rig.cp.on("POST", &start, net_busy());
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+    rig.wait("the mode to go back", |app| {
+        mode(app) == RunMode::Idle && remote(app).busy().is_some()
+    });
+    assert_eq!(rig.cp.count("POST", &start), 2);
+}
+
+#[test]
+fn an_inner_view_a_busy_net_refused_stays_and_is_read_again_later() {
+    let mut rig = Rig::city();
+    rig.cp.once_where(
+        "GET",
+        &net_path("/execution/state"),
+        &[("nested_id", CABIN)],
+        net_busy(),
+    );
+    let view = remote_mut(&mut rig.app)
+        .open_inner(DEPOT, token(1))
+        .expect("a view of the cabin");
+    rig.wait("the refusal", |app| remote(app).busy().is_some());
+    let refused = app_time(&rig.app);
+    assert_eq!(
+        remote(&rig.app).inner_status(view),
+        Some(InnerStatus::Opening)
+    );
+    rig.wait("the cabin", |app| {
+        remote(app).inner_status(view) == Some(InnerStatus::Live)
+    });
+    assert!(app_time(&rig.app) - refused >= Duration::from_secs(5));
+    assert_eq!(rig.cabin_reads().len(), 2);
+    assert_eq!(phase(&rig.app), Phase::Live);
 }
 
 // ----- the stream ---------------------------------------------------------------------
@@ -954,20 +1287,17 @@ fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
 fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
     let mut rig = Rig::live(python_state_with(1, 0, 1..=200, 300));
     rig.event("launched", launched(250, 1));
-    let page = rig.wait_request("the page", |r| {
-        r.path() == net_path("/places/Receiving/tokens")
-    });
+    let page = rig.wait_request("the page", |r| r.path() == net_path("/place-tokens"));
     assert_eq!(page.method, "GET");
     assert_eq!(
         page.target,
         net_path(&format!(
-            "/places/Receiving/tokens?offset=0&limit=200&client={}",
+            "/place-tokens?place=Receiving&offset=0&limit=200&client={}",
             rig.client
         ))
     );
-    // A control plane that does not relay this route (one from before 6
-    // October 2026) answers a plain 404, which stops the paging and nothing
-    // else.
+    // A control plane without this route answers a plain 404, which stops
+    // the paging and nothing else.
     let lines = rig.lines.clone();
     let id = lines.id_of("get_place_tokens");
     rig.wait("the 404", |_| lines.error_for(&id).is_some());
@@ -976,14 +1306,18 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
     assert_eq!(phase(&rig.app), Phase::Live);
     assert_eq!(version(&mut rig.app), 1);
     assert_eq!(read(&mut rig.app, |view| view.count(RECEIVING)), 299);
-    assert_eq!(
-        rig.cp.count("GET", &net_path("/places/Receiving/tokens")),
-        1
-    );
+    assert_eq!(rig.cp.count("GET", &net_path("/place-tokens")), 1);
 
-    // Names and ids land in the path percent-encoded.
+    // A name is a body's field or a query's value, never a segment of the
+    // route; an id lands in the path percent-encoded.
     remote_mut(&mut rig.app)
         .request("disable", json!({"transition": "Dispatch Truck"}))
+        .expect("sent");
+    remote_mut(&mut rig.app)
+        .request(
+            "distinct",
+            json!({"key": "class", "places": ["Forest", {"place": "Level 1", "port": "Lobby"}]}),
+        )
         .expect("sent");
     remote_mut(&mut rig.app)
         .request("get_token", json!({"id": "7/8 x"}))
@@ -994,12 +1328,19 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
             json!({"place": "Staging Area", "token": {"id": 9, "deferrals": 0}}),
         )
         .expect("sent");
-    let disable = rig.cp.wait_request("the switch", |r| {
-        r.method == "POST" && r.path().contains("/transitions/")
-    });
+    let disable = rig
+        .cp
+        .wait_request("the switch", |r| r.is("POST", &net_path("/disable")));
+    assert_eq!(disable.target, net_path("/disable"));
+    assert_eq!(disable.json(), json!({"transition": "Dispatch Truck"}));
+    assert_eq!(disable.header("content-type"), Some("application/json"));
+    let distinct = rig
+        .cp
+        .wait_request("the values", |r| r.is("POST", &net_path("/distinct")));
+    assert_eq!(distinct.target, net_path("/distinct"));
     assert_eq!(
-        disable.target,
-        net_path("/transitions/Dispatch%20Truck/disable")
+        distinct.json(),
+        json!({"key": "class", "places": ["Forest", {"place": "Level 1", "port": "Lobby"}]})
     );
     let fetch = rig.cp.wait_request("the token", |r| {
         r.method == "GET" && r.path().contains("/tokens/7")
@@ -1530,13 +1871,13 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
             json!({"place": "Level 1", "port": "Lobby", "token": {"name": "Bram", "fought": false}}),
         )
         .expect("sent");
-    let page = rig.cp.wait_request("the port's page", |r| {
-        r.path() == net_path("/places/Level%201/tokens")
-    });
+    let page = rig
+        .cp
+        .wait_request("the port's page", |r| r.path() == net_path("/place-tokens"));
     assert_eq!(
         page.target,
         net_path(&format!(
-            "/places/Level%201/tokens?port=Exit%20Hall&offset=0&limit=10&client={}",
+            "/place-tokens?place=Level%201&port=Exit%20Hall&offset=0&limit=10&client={}",
             rig.client
         ))
     );

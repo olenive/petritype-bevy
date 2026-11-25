@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>petritype: an inline script the policy must refuse</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>An inline script without the nonce</h1>
+    <p id="verdict">The inline script on this page did not run: the policy header is live,
+      and the browser's console shows the refusal.</p>
+  </header>
+  <script>
+    document.getElementById("verdict").textContent =
+      "The inline script ran: the policy header is not in force.";
+  </script>
+</body>
+</html>

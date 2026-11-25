@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>petritype: the viewer in a browser, a proof</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="start.js"></script>
+</head>
+<body>
+  <header>
+    <h1>The viewer in a browser: a proof</h1>
+    <nav>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="start" type="button" disabled>Start</button>
+      <button id="restart" type="button" disabled>Shutdown and start again</button>
+      <button id="rounds" type="button" disabled>25 rounds of stop and start</button>
+      <a id="sign-in" class="button" href="#">Sign in</a>
+      <a id="sign-out" class="button" href="#">Sign out</a>
+    </nav>
+    <p id="status" role="status">Loading the viewer.</p>
+  </header>
+  <main id="frame">
+    <canvas id="viewer" tabindex="0"></canvas>
+  </main>
+  <pre id="log" aria-label="What the buttons did"></pre>
+</body>
+</html>

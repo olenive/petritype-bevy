@@ -130,15 +130,21 @@ pub(crate) fn step(
         .read()
         .map(|PetritypeEvent(event)| event.clone())
         .collect();
-    let outcomes = remote
-        .take_outcomes(|outcome| matches!(outcome, Outcome::Step { .. } | Outcome::StepError(_)));
+    let outcomes = remote.take_outcomes(|outcome| {
+        matches!(
+            outcome,
+            Outcome::Step { .. } | Outcome::StepError(_) | Outcome::StepBusy(_)
+        )
+    });
 
     match stepper.phase() {
         StepPhase::Ready => {
             // The answer to a `step` someone sent by hand.
             for outcome in outcomes {
-                if let Outcome::StepError(error) = outcome {
-                    warn!("`step` failed: {error}");
+                match outcome {
+                    Outcome::StepError(error) => warn!("`step` failed: {error}"),
+                    Outcome::StepBusy(error) => info!("`step` was answered busy: {error}"),
+                    _ => {}
                 }
             }
             if *mode != RunMode::RepeatStep && !stepper.wants_step() {
@@ -177,6 +183,17 @@ pub(crate) fn step(
                     }
                     Outcome::StepError(error) => {
                         warn!("`step` failed: {error}");
+                        stepper.set_phase(StepPhase::Ready);
+                        *mode = RunMode::Idle;
+                        return;
+                    }
+                    // A busy net: nothing waits for an answer that will not
+                    // come, and Repeat Step sends no other. A step the net
+                    // did not answer in time goes on, and what it does
+                    // arrives as from outside; one not sent may be asked
+                    // again.
+                    Outcome::StepBusy(error) => {
+                        info!("`step` was answered busy: {error}");
                         stepper.set_phase(StepPhase::Ready);
                         *mode = RunMode::Idle;
                         return;

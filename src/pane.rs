@@ -203,6 +203,14 @@ struct OuterNote {
 }
 
 impl OuterNotes {
+    /// Whether a note still runs: one of them goes when its time is up.
+    pub(crate) fn is_running(&self) -> bool {
+        self.press
+            .as_ref()
+            .is_some_and(|(_, left)| !left.is_finished())
+            || self.notes.values().any(|note| !note.left.is_finished())
+    }
+
     /// What a status line says of the last outer touch of `view`, while it
     /// lasts: `outer: Alight Central`, or `outer: from outside` for one no
     /// firing made.

@@ -1833,7 +1833,7 @@ fn remote_rows(remote: &RemoteNet) -> Vec<String> {
     }
     rows.push(format!("generation: {}", remote.generation()));
     rows.push(format!("version: {}", remote.marking_version()));
-    rows.push(format!("connection: {}", remote.phase().label()));
+    rows.push(format!("connection: {}", remote.status()));
     if let Some((started, Some(transition))) = remote.heartbeat() {
         rows.push(match started {
             Some(started) => format!("executing: {transition} since {started}"),

@@ -66,7 +66,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::ecs::system::SystemParam;
@@ -86,6 +86,7 @@ use crate::history_view;
 use crate::inner_nets::{InnerNets, Inners};
 use crate::mirror::{LayoutRes, MirrorSystems, PetritypeEvent};
 use crate::reader::{Epoch, NetReader, NetView, PlaceSummary, TransitionSummary};
+use crate::redraw::{DrawOnChange, Redraw};
 use crate::remote::InnerViewId;
 use crate::run::RunMode;
 use crate::theme::{NODE_ALPHA, Theme};
@@ -183,7 +184,63 @@ pub struct Activities {
     recordings: u64,
 }
 
+/// The least level of a glow that is drawn: a step below it changes no
+/// pixel of the thumbnail.
+const SEEN_LEVEL: f32 = 1.0 / 256.0;
+
+/// How soon `activity` changes by itself, as its levels fade on the wall
+/// clock: every frame while a pulse or a failure is seen, slowly while only
+/// an ember or a flow is, which fade on the ember's half-life, or while the
+/// dim of a stale picture still fades. A transition in flight holds its
+/// pulse, which does not fade until it lands.
+fn activity_redraw(activity: &Activity) -> Redraw {
+    let settings = activity.settings();
+    let wall = |clock: petritype_activity::Clock| clock == petritype_activity::Clock::Wall;
+    let (mut quick, mut slow) = (0.0_f32, 0.0_f32);
+    for index in 0..activity.place_count() {
+        if let Some(place) = u32::try_from(index)
+            .ok()
+            .and_then(|i| activity.place(PlaceId::new(i)))
+        {
+            quick = quick.max(place.pulse);
+            slow = slow.max(place.ember).max(place.flow);
+        }
+    }
+    for index in 0..activity.transition_count() {
+        if let Some(transition) = u32::try_from(index)
+            .ok()
+            .and_then(|i| activity.transition(TransitionId::new(i)))
+        {
+            if !transition.in_flight {
+                quick = quick.max(transition.pulse);
+            }
+            quick = quick.max(transition.failure);
+            slow = slow.max(transition.ember);
+        }
+    }
+    if wall(settings.pulse.clock) && quick >= SEEN_LEVEL {
+        return Redraw::EveryFrame;
+    }
+    let floor = settings.stale_floor.clamp(0.0, 1.0);
+    let dimming = settings.stale_dim() && activity.freshness() - floor >= SEEN_LEVEL;
+    if (wall(settings.ember.clock) && slow >= SEEN_LEVEL) || dimming {
+        return Redraw::Slowly;
+    }
+    Redraw::Idle
+}
+
 impl Activities {
+    /// How soon the models of the nets shown change by themselves: the
+    /// soonest any of them needs a frame.
+    pub(crate) fn redraw(&self) -> Redraw {
+        self.canvas
+            .iter()
+            .chain(self.views.values())
+            .map(|shown| activity_redraw(&shown.activity))
+            .max()
+            .unwrap_or_default()
+    }
+
     /// No net yet, run by `settings` once there is one.
     pub fn new(settings: ActivitySettings) -> Self {
         Self {
@@ -465,7 +522,8 @@ impl RecordSettings {
     /// A recorder by these settings, started now on `activity` as it
     /// stands.
     fn start(&self, activity: &Activity) -> Recorder {
-        let mut recorder = Recorder::new(self.bin, Some(self.capacity()), Some(SystemTime::now()));
+        let mut recorder =
+            Recorder::new(self.bin, Some(self.capacity()), Some(crate::clock::now()));
         recorder.observe(activity.standing(), Duration::ZERO);
         recorder
     }
@@ -477,8 +535,9 @@ impl RecordSettings {
 /// [`Record::file_name`] after the net, and the canvas's event log beside
 /// it under the same stem, `<net>-<YYYYMMDD-HHMMSS>.events.json`. A net in
 /// another process is named as it was loaded; a net in process, which has
-/// no name, is `net`. With the `serde` feature only; without it the save
-/// says so in [`LastSave`].
+/// no name, is `net`. With the `serde` feature only, and not in a browser,
+/// which has no files to write; otherwise the save says why not in
+/// [`LastSave`].
 #[derive(Message, Debug, Clone, Copy, Default)]
 pub struct SaveRecord;
 
@@ -1839,9 +1898,17 @@ impl ThumbnailImage {
     }
 }
 
+/// The time a frame after a wait was not given of the clock, which the
+/// models count as well, so that they fade and record by the whole time
+/// ([`DrawOnChange::eased`]); none unless the app draws only on change.
+fn eased(draw: Option<&DrawOnChange>) -> Duration {
+    draw.map_or(Duration::ZERO, DrawOnChange::eased)
+}
+
 /// Ticks every model by the frame's time, giving it the settings first if
 /// they changed.
-fn tick(time: Res<Time>, mut activities: ResMut<Activities>) {
+fn tick(time: Res<Time>, draw: Option<Res<DrawOnChange>>, mut activities: ResMut<Activities>) {
+    let frame = time.delta() + eased(draw.as_deref());
     let Activities {
         settings,
         canvas,
@@ -1852,7 +1919,7 @@ fn tick(time: Res<Time>, mut activities: ResMut<Activities>) {
         if shown.activity.settings() != settings {
             shown.activity.set_settings(settings.clone());
         }
-        shown.activity.tick(time.delta());
+        shown.activity.tick(frame);
     }
 }
 
@@ -1999,11 +2066,13 @@ fn feed_kept(
 /// in the frame: [`NetActivity::observe`].
 fn observe(
     time: Res<Time>,
+    draw: Option<Res<DrawOnChange>>,
     settings: Res<RecordSettings>,
     inner: InnerNets,
     histories: Res<Histories>,
     mut activities: ResMut<Activities>,
 ) {
+    let frame = time.delta() + eased(draw.as_deref());
     let canvas_name = activities.canvas_name();
     let Activities {
         canvas,
@@ -2016,12 +2085,7 @@ fn observe(
             .and_then(|history| history.frame())
     };
     if let Some(shown) = canvas.as_mut() {
-        shown.observe(
-            &settings,
-            time.delta(),
-            recordings,
-            marks(canvas_name.as_ref()),
-        );
+        shown.observe(&settings, frame, recordings, marks(canvas_name.as_ref()));
         shown.at = time.elapsed();
     }
     for (&id, shown) in views.iter_mut() {
@@ -2029,7 +2093,7 @@ fn observe(
             let view = inner.net_view(id)?;
             Some(crate::histories::view_name(inner, &view, id))
         });
-        shown.observe(&settings, time.delta(), recordings, marks(name.as_ref()));
+        shown.observe(&settings, frame, recordings, marks(name.as_ref()));
         shown.at = time.elapsed();
     }
 }
@@ -2076,7 +2140,7 @@ fn save_record(
 
 /// The name of the event log's file beside a record's file named
 /// `record`: the same stem, `.events.json` in place of `.record.json`.
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "serde", not(target_arch = "wasm32")))]
 fn events_name(record: &str) -> String {
     let stem = record.strip_suffix(".record.json").unwrap_or(record);
     format!("{stem}.events.json")
@@ -2085,7 +2149,7 @@ fn events_name(record: &str) -> String {
 /// Writes the canvas's record under the settings' directory, named after
 /// `net`, and its event log beside it while the log is on: the paths
 /// written, or why not.
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "serde", not(target_arch = "wasm32")))]
 fn save(
     activities: &Activities,
     histories: &Histories,
@@ -2116,7 +2180,7 @@ fn save(
 }
 
 /// Without the `serde` feature there is no JSON to write.
-#[cfg(not(feature = "serde"))]
+#[cfg(all(not(feature = "serde"), not(target_arch = "wasm32")))]
 fn save(
     _: &Activities,
     _: &Histories,
@@ -2124,6 +2188,17 @@ fn save(
     _: &str,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     Err("saving a record needs the serde feature".to_owned())
+}
+
+/// A browser has no files to write.
+#[cfg(target_arch = "wasm32")]
+fn save(
+    _: &Activities,
+    _: &Histories,
+    _: &RecordSettings,
+    _: &str,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    Err("saving a record to a file is not available in a browser".to_owned())
 }
 
 /// Keeps the [`History`]'s players on the canvas's recorder and event log

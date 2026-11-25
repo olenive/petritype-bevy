@@ -9,7 +9,29 @@ repository = "https://github.com/olenive/petritype-bevy"
 readme = "README.md"
 
 [dependencies]
-bevy = "0.19.1"
+# Bevy's parts the viewer draws with: 2D meshes, materials, text, sprites
+# and gizmos, the UI, the window and WebGL2, and picking's `Pickable`. Not
+# its 3D, audio, gamepads, scenes, states, post-processing, clipboard,
+# widgets or picking backends, which a page would download for nothing.
+bevy = { version = "0.19.1", default-features = false, features = [
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "reflect_auto_register",
+    "std",
+    "multi_threaded",
+    "bevy_winit",
+    "x11",
+    "wayland",
+    "webgl2",
+    "default_font",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite_render",
+    "bevy_gizmos_render",
+    "bevy_ui_render",
+    "bevy_picking",
+] }
 # switch to crates.io versions once petritype, petritype-layout and
 # petritype-activity are published
 petritype = { path = "../petritype-rs/petritype" }
@@ -22,8 +44,47 @@ petritype-activity = { path = "../petritype-rs/petritype-activity" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The HTTP client of the `http` feature: blocking, on threads, with rustls
-# and webpki roots (its defaults). Absent from the default build.
+# and webpki roots (its defaults). Absent from the default build. The event
+# stream's connections are wrapped through its `unversioned` transport
+# interface, so that an ended stream closes at once; that interface may
+# change in a minor version of ureq.
 ureq = { version = "3", optional = true, default-features = true }
+
+# The page's own interfaces, for the `browser` feature on wasm32 only: the
+# versions Bevy already brings, so the lockfile gains no crate.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# JavaScript's built-ins: the wall clock, `Date.now()`, and promises.
+js-sys = { version = "0.3.105", optional = true }
+# Rust and JavaScript calling each other: the page's listener.
+wasm-bindgen = { version = "0.2.128", optional = true }
+# A promise as a future, and work started on the page's one thread.
+wasm-bindgen-futures = { version = "0.4.78", optional = true }
+# The browser's interfaces `BrowserTransport` uses: fetch and its stream,
+# abort controllers, timers, the page's visibility, `crypto.randomUUID()`
+# and `performance.now()`; and those a page's program uses: the canvas and
+# the check for WebGL2, and the status event dispatched on the canvas.
+web-sys = { version = "0.3.105", optional = true, features = [
+    "AbortController",
+    "AbortSignal",
+    "Crypto",
+    "CustomEvent",
+    "CustomEventInit",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "Headers",
+    "HtmlCanvasElement",
+    "Performance",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamReadResult",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Window",
+] }
 
 [dev-dependencies]
 # The Rust runner's state machine, driven in process by tests/remote.rs.
@@ -38,9 +99,43 @@ serde = ["petritype/serde", "petritype-activity/serde"]
 # server-sent events: `HttpTransport` and `RemoteNet::connect_http`. Pulls in
 # ureq and rustls, which the pipe path does not need.
 http = ["dep:ureq"]
+# The viewer in a browser, built for wasm32-unknown-unknown: Bevy's browser
+# interfaces, the wall clock read from JavaScript, and `BrowserTransport`
+# and `RemoteNet::connect_browser`, a net on a petritype-server worker
+# reached with the page's session cookie. On that target the pipe and TCP
+# transports, spawning a runner and saving the activity record to a file
+# are compiled out. It changes nothing on the desktop.
+browser = [
+    "bevy/web",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+]
 
 # The in-process traffic light: petritype-rs's example net, included by
 # path, whose places are serializable.
 [[example]]
 name = "traffic_light"
 required-features = ["serde"]
+
+# The bundle a page loads: the viewer on a page's canvas, watching a net
+# over the server's routes with the page's session cookie, and the
+# functions a page drives it by (`web/EMBEDDING.md`). Built for
+# wasm32-unknown-unknown only, by `just build-browser`; elsewhere it says
+# so and ends.
+[[example]]
+name = "browser"
+required-features = ["browser"]
+
+# The browser build, `just build-browser`: the release profile made as small
+# as it will go, since a page downloads every byte. Optimised for size
+# ("z"), whole-program link-time optimisation, one codegen unit so that it
+# sees everything at once, and the symbols stripped. Slower to build than
+# `release`, and the wasm is not run through wasm-opt.
+[profile.browser]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

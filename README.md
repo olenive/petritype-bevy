@@ -937,11 +937,29 @@ server relays it. In code:
 server's route for its method: the reads, `step`, `start`, `stop`, `reset`,
 `inject`, `enable`, `disable`, `query`, `distinct`, the filter, and `press`,
 a legend's control, which needs a worker whose net answers it (a Python net
-from petritype 0.3.0). A dropped event stream is
-reopened, and the state fetched again since what was missed is unknown; a
-refused token, a net that is not on a worker, or a refused event stream
-closes the connection and the status line says why. A place holding more
-tokens than the state lists is paged through the server as through a pipe.
+from petritype 0.3.0). These are the routes of the server's version 2
+build, where no name is part of a route's path: a place's tokens are read
+at `/place-tokens` with the place as a query value, `enable` and `disable`
+carry the transition in their body, and `distinct` is always a `POST` with
+a body, so that a port is named by its pair. A refusal is read by its
+`reason`, the protocol's code, whatever its status. A dropped event stream
+is reopened, and the state fetched again since what was missed is unknown;
+a refused token, a net that is not on a worker, or a refused event stream
+closes the connection and the status line says why. A token refused on any
+request closes it with `the server refused the token`, and the event stream
+closes at once. A place holding more tokens than the state lists is paged
+through the server as through a pipe.
+
+A Rust net answers nothing while a transition body runs inline, so the
+server may answer `timeout` (it took the request and the net did not answer
+in time) or `net_busy` (enough requests already wait, and this one was not
+sent). Neither is a failure. The viewer keeps the state it has, and the
+status line and the inspector say `the net is busy` until the next answer
+or event. A state it is owed, the first or the one after a gap, is asked
+again no sooner than five seconds after each refusal. A step, press, start
+or stop answered `timeout` goes on and is not sent again: what it does
+arrives on the event stream. One answered `net_busy` was not sent, and may
+be pressed again.
 
 Tokens that hold nets work over HTTP as over a pipe: descend, the side
 panel, a window and the peek, at any depth. The server relays an inner
@@ -988,6 +1006,131 @@ status line says the connection closed. In code:
 
 `TcpTransport` is the transport underneath. Several viewers may attach to
 one program at once.
+
+### The viewer in a browser
+
+With the `browser` feature the viewer builds for `wasm32-unknown-unknown`
+and runs on a page, where it shows a net already loaded on a
+petritype-server worker, signed in by the page's session cookie. The
+feature changes nothing on the desktop. In code:
+
+```rust
+.insert_resource(RemoteNet::connect_browser(api_origin, net_id))
+```
+
+`BrowserTransport` is the transport underneath, on the browser's `fetch`. It
+speaks to the server by the same rules as `HttpTransport`, with these
+differences: requests carry the page's cookie and no token, so a 401 anywhere
+closes the connection with `the session has ended`, whichever request was
+refused first; the event stream closes while the page is hidden and opens
+again when it is shown, and the state is fetched again then; and dropping
+the transport ends its stream at once.
+Several things are left out there: the pipe and TCP transports, so a page
+spawns no net process and attaches to no program; saving the activity
+record to a file, whose button is not offered there, nor the bar's Window
+button, since a page opens no window of the operating system's; and a net in
+process, whose stepper needs a thread. The viewer draws through WebGL2,
+Bevy's default graphics path on the web. What a transport holds unread is
+bounded, on both carriers: past twenty thousand events of the stream, or
+16 MiB of them, it drops them and says there is a gap, so the state is
+fetched afresh.
+
+**The bundle a page holds** is the example `browser`, built by `just
+build-browser` into `target/browser-bundle`: `browser.js`, `browser_bg.wasm`
+and `manifest.json`, which gives the contract's version, the viewer's
+commit, the protocol version and each file's size and SHA-256. The build
+writes the bundle's paths without the build machine's folders and fails if
+the home folder's path is left in it. Its functions are a contract with the
+hosting page, `web/EMBEDDING.md`, which is all a page's author needs:
+`contract_version`, `start` with an object of options (the canvas, the API
+origin, the net, the theme, read-only), `stop`, `shutdown`, `set_theme`,
+`set_read_only`, `status` and `facts`, a `petritype-status` event on the
+canvas whenever the status changes, and a closed set of status words. It
+draws only on change (`DrawOnChangePlugin`). Without WebGL2 it starts
+nothing and says `failed: ` and why, leaving the canvas to the page, and a
+panic later says `failed: ` too. Its logic is the library's
+`petritype_bevy::page`; the example keeps only what the page's functions
+must hold between calls.
+
+The proof page is `web/proof`, a hosting page as the contract describes
+one: its script reads `api`, `net` and the rest from its own address and
+passes them to `start`.
+The example `proof_server`, a stand-in for petritype-server on the loopback
+address, serves both: the page under the content security policy the server
+intends to send, and the server's routes with the Rust runner behind them,
+holding `post-office`. Building the page needs the `wasm-bindgen` command at
+exactly the version of the `wasm-bindgen` crate in `Cargo.lock`, 0.2.128;
+`just build-browser` says so and stops when it is missing.
+
+```
+just build-browser
+just proof-server
+just proof-server --net traffic-light
+```
+
+`just build-browser` builds the example for `wasm32-unknown-unknown` in the
+`browser` profile, the release profile made as small as it goes, with
+rustc's `--remap-path-prefix` for the home folder, cargo's folder, this
+checkout and `../petritype-rs`, applied to that build alone, runs
+`wasm-bindgen --target web` into `target/browser-bundle`, checks that the
+home folder's path is not in either file, and writes `manifest.json`. `just
+proof-server` prints the address to open; `&theme=light`, `&read_only=1`
+and `&stream_hidden=1` on it pass those options. There **Sign in** sets the
+stand-in's cookie and comes back to the page, which connects again with it.
+The page's buttons stop the viewer and start it again on the same page,
+shut the app down and start a fresh one, and run twenty-five rounds of stop
+and start against the stand-in's count of event streams; `breach.html`
+holds an inline script the policy must refuse. `--net traffic-light` holds
+a net that never runs dry. The stand-in prints a bearer token too, so the
+desktop viewer can watch the same net with `--server`. It answers the
+server's version 2 routes, and can be told to answer as a busy net: `POST
+/busy?answer=net_busy&count=3` on its API origin, from the loopback address,
+makes the next three routes it would pass to the runner answer `503
+net_busy`, and `answer=timeout` makes them answer `504 timeout` and go on.
+It differs from the server in places, its filter above all:
+`examples/proof_server/stand_in/mod.rs` says where. As of 24 November 2026 the page and its program are built and
+checked for the target, the stand-in is tested on the desktop, and the page
+is tested in browsers by the tests below.
+
+#### The proof page's tests
+
+The page's tests are Playwright tests in `web/proof-tests`, a small Node
+project of its own beside the page. They run headless, each test against a
+stand-in of its own on free ports of the loopback address, and they stop
+everything they start.
+
+```
+just build-browser
+(cd web/proof-tests && npm ci)
+just proof-test
+just proof-measure
+```
+
+`npm ci` installs Playwright 1.65.1 and downloads no browser. The tests
+drive Chromium through the installed Google Chrome, drawing through Metal,
+and Playwright's own WebKit and Firefox builds, which
+`npx playwright install webkit firefox` in `web/proof-tests` downloads once
+into `~/Library/Caches/ms-playwright`. `PROOF_ENGINES=chromium`, `webkit` or
+`firefox` runs one engine.
+
+They check that the page loads under its policy and draws a net, that the
+policy refuses an inline script, that Step, Reset, Start and Stop change the
+net and the viewer follows, that the viewer stops and starts again on one
+page and shuts down and starts a second app with a clean console, that a
+hidden page holds no stream, that an ended session ends the viewer without
+retries, that a busy net is waited out with the drawing kept and no ask
+faster than every five seconds, that without WebGL2 the status says so and
+the canvas is left to the page, and a later start goes live, that a panic
+says `failed: `, that a read-only view sends nothing that changes the net
+whatever is pressed or clicked, the contract's functions and their refusals,
+and whether a cross-site cookie works on loopback. A hidden
+page is emulated, since headless browsers keep every page visible: the
+tests make the page say it is hidden and hold its animation frames back, as
+a browser does for a background tab. `just proof-measure` takes the numbers
+of the measurements report (time to the first net, memory, processor use,
+the time from a step to the frame that shows it, a long hidden spell) into
+`web/proof-tests/measurements`. Neither is part
+of `just check`, since CI has neither the wasm32 target nor the browsers.
 
 ## Layout
 
@@ -1329,6 +1472,22 @@ firings, and the zebra never leaves the grass.
   are slightly see-through (`NODE_ALPHA`) so an edge under a node still shows. It includes **`ThemePlugin`**
   (`Theme::Light` or `Theme::Dark`, each with a `Palette`; dark is the
   default) and **`CameraPlugin`** (framing, panning and zooming).
+- **`DrawOnChangePlugin`**, not part of `PetritypePlugin` and off unless
+  added, draws a frame only when something changed, where Bevy otherwise
+  draws one as often as the display shows one. The windowing library's
+  loop then waits for an input on the window (the pointer, a key, a
+  resize), a line from the connection, which every transport wakes the loop
+  for (`Transport::set_wake`), or the viewer's own animations and waits,
+  which ask for every frame while they run (tokens moving, flashes, the run
+  modes, a request waiting for its answer, notes on the status line, a key's
+  tooltip, the history playing, the thumbnail's pulse) and a frame a quarter
+  of a second at a time for the slow ones (the thumbnail's ember, the
+  history's newest bin); an idle net is drawn once a second.
+  `DrawOnChange` says what each frame asked for and why. The frame after a
+  wait is given one frame of the clock, so that an animation it starts
+  begins at its start, and the virtual clock counts a wait whole, so that a
+  double-click is told from two clicks a second apart. The browser bundle
+  adds it; the desktop viewer and the games that embed it draw as before.
 
 Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
 `MinimalPlugins` + `MirrorPlugin` with time stepped by hand, bodies run inline

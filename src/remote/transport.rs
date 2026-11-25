@@ -2,16 +2,28 @@
 //! [`ChildTransport`], a net process on pipes, [`TcpTransport`], a net
 //! inside a program that is already running, and [`ScriptedTransport`], the
 //! one a test drives by hand. The fourth, `HttpTransport`, a net on a
-//! petritype-server worker, is in `http.rs` behind the `http` feature.
+//! petritype-server worker, is in `http.rs` behind the `http` feature, and
+//! the fifth, `BrowserTransport`, the same net from a page in a browser, in
+//! `browser.rs` behind the `browser` feature on `wasm32`.
+//!
+//! A browser spawns no process and opens no socket, so the pipe and TCP
+//! transports are not compiled for `wasm32`.
 
 use std::collections::VecDeque;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -79,6 +91,89 @@ pub trait Transport: Send + Sync + 'static {
     fn sets_filters(&self) -> bool {
         true
     }
+
+    /// Hands the transport a function to call when a line arrives, so that
+    /// an app that draws only on change
+    /// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin)) draws the frame
+    /// that reads it. The transport calls it at most once between two calls
+    /// of [`receive`](Transport::receive), for the first line to arrive
+    /// after the last call, and when the far end goes, from whatever thread
+    /// noticed. Every transport here calls it; the default does nothing,
+    /// and a transport that keeps it is read at the next frame drawn for any
+    /// other reason.
+    fn set_wake(&mut self, wake: Wake) {
+        let _ = wake;
+    }
+}
+
+/// A function that wakes the app's event loop from outside it, so that a
+/// frame is drawn soon: what a [`Transport`] calls when a line arrives
+/// while the app draws only on change
+/// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) makes one from the
+/// windowing library's event loop). Cheap to clone, and safe to call from
+/// any thread.
+#[derive(Clone)]
+pub struct Wake(Arc<dyn Fn() + Send + Sync>);
+
+impl Wake {
+    /// A wake that calls `wake`.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Wake {
+        Wake(Arc::new(wake))
+    }
+
+    /// Wakes the event loop.
+    pub fn wake(&self) {
+        (self.0)();
+    }
+}
+
+impl fmt::Debug for Wake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Wake")
+    }
+}
+
+/// Where a transport keeps its [`Wake`], shared with the threads that fill
+/// it: the first line after each read calls the wake, and the lines after
+/// it, until the next read, do not.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WakeSlot(Arc<WakeSlotState>);
+
+#[derive(Debug, Default)]
+struct WakeSlotState {
+    wake: Mutex<Option<Wake>>,
+    /// Set once the wake has been called for the lines not yet read.
+    rung: AtomicBool,
+}
+
+impl WakeSlot {
+    /// Keeps `wake`, in place of any kept before.
+    pub(crate) fn set(&self, wake: Wake) {
+        *self.0.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+    }
+
+    /// A line has arrived, or the far end has gone: wakes the event loop,
+    /// unless it has been woken since the last read.
+    pub(crate) fn arrived(&self) {
+        if !self.0.rung.swap(true, Ordering::AcqRel) {
+            let wake = self
+                .0
+                .wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+        }
+    }
+
+    /// The lines are about to be read, so the next to arrive wakes the event
+    /// loop again. Called before the read, so that a line arriving during it
+    /// is not left waiting without a wake.
+    pub(crate) fn reading(&self) {
+        self.0.rung.store(false, Ordering::Release);
+    }
 }
 
 /// Why a [`Transport`] could not send or receive: the far end is gone, in
@@ -99,8 +194,10 @@ impl std::error::Error for TransportError {}
 
 /// How long dropping a [`ChildTransport`] waits for the net process to exit
 /// on its own before killing it.
+#[cfg(not(target_arch = "wasm32"))]
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// How often that wait looks.
+#[cfg(not(target_arch = "wasm32"))]
 const EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// A net process on pipes: requests go to its stdin, its stdout is read
@@ -129,6 +226,7 @@ const EXIT_POLL: Duration = Duration::from_millis(10);
 ///     .expect("the runner starts");
 /// # drop(remote);
 /// ```
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ChildTransport {
     child: Child,
     /// `None` once dropped, which is the end of file the process exits on.
@@ -142,8 +240,11 @@ pub struct ChildTransport {
     /// Set once stdout has ended and every line has been handed over;
     /// every later `receive` repeats it.
     receive_error: Option<TransportError>,
+    /// What the reading threads call when a line arrives.
+    wake: WakeSlot,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ChildTransport {
     /// Spawns `command` with stdin, stdout and stderr piped and reads its
     /// output on threads.
@@ -158,7 +259,8 @@ impl ChildTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
-        match Self::read_output(&mut child) {
+        let wake = WakeSlot::default();
+        match Self::read_output(&mut child, &wake) {
             Ok((stdout, stderr)) => Ok(ChildTransport {
                 stdin: child.stdin.take(),
                 child,
@@ -166,6 +268,7 @@ impl ChildTransport {
                 stderr: Mutex::new(stderr),
                 send_error: None,
                 receive_error: None,
+                wake,
             }),
             Err(error) => {
                 // Nothing will ever read it: stop it rather than leave it.
@@ -178,13 +281,16 @@ impl ChildTransport {
 
     /// Starts a thread per output pipe of `child`, and returns the channels
     /// they read into.
-    fn read_output(child: &mut Child) -> io::Result<(Receiver<String>, Receiver<String>)> {
+    fn read_output(
+        child: &mut Child,
+        wake: &WakeSlot,
+    ) -> io::Result<(Receiver<String>, Receiver<String>)> {
         let missing = |pipe: &str| io::Error::other(format!("the net process has no {pipe} pipe"));
         let stdout = child.stdout.take().ok_or_else(|| missing("stdout"))?;
         let stderr = child.stderr.take().ok_or_else(|| missing("stderr"))?;
         Ok((
-            read_lines("petritype net stdout", stdout)?,
-            read_lines("petritype net stderr", stderr)?,
+            read_lines("petritype net stdout", stdout, wake.clone())?,
+            read_lines("petritype net stderr", stderr, wake.clone())?,
         ))
     }
 
@@ -198,10 +304,16 @@ impl ChildTransport {
 }
 
 /// Starts a thread reading `pipe` line by line into a channel, without the
-/// line endings and without empty lines. It ends, closing the channel, when
-/// the pipe reaches end of file or fails. Bytes that are not UTF-8 are
-/// replaced rather than ending the pipe: a net process's stderr is free text.
-fn read_lines(name: &str, pipe: impl Read + Send + 'static) -> io::Result<Receiver<String>> {
+/// line endings and without empty lines, ringing `wake` for each line and
+/// at the end. It ends, closing the channel, when the pipe reaches end of
+/// file or fails. Bytes that are not UTF-8 are replaced rather than ending
+/// the pipe: a net process's stderr is free text.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_lines(
+    name: &str,
+    pipe: impl Read + Send + 'static,
+    wake: WakeSlot,
+) -> io::Result<Receiver<String>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new().name(name.into()).spawn(move || {
         let mut reader = BufReader::new(pipe);
@@ -223,12 +335,17 @@ fn read_lines(name: &str, pipe: impl Read + Send + 'static) -> io::Result<Receiv
                 // The transport is gone; nobody is listening.
                 break;
             }
+            wake.arrived();
         }
+        // The channel closes as the thread ends: the end is news too.
+        drop(tx);
+        wake.arrived();
     })?;
     Ok(rx)
 }
 
 /// Every line in `channel` now, and whether its thread has finished.
+#[cfg(not(target_arch = "wasm32"))]
 fn drain(channel: &mut Mutex<Receiver<String>>) -> (Vec<String>, bool) {
     let channel = channel.get_mut().unwrap_or_else(PoisonError::into_inner);
     let mut lines = Vec::new();
@@ -241,6 +358,7 @@ fn drain(channel: &mut Mutex<Receiver<String>>) -> (Vec<String>, bool) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Transport for ChildTransport {
     fn send(&mut self, line: &str) -> Result<(), TransportError> {
         if let Some(error) = &self.send_error {
@@ -264,6 +382,7 @@ impl Transport for ChildTransport {
         if let Some(error) = &self.receive_error {
             return Err(error.clone());
         }
+        self.wake.reading();
         let (lines, ended) = drain(&mut self.stdout);
         if ended && lines.is_empty() {
             // Every line written before the end has been handed over.
@@ -277,8 +396,13 @@ impl Transport for ChildTransport {
     fn stderr(&mut self) -> Vec<String> {
         drain(&mut self.stderr).0
     }
+
+    fn set_wake(&mut self, wake: Wake) {
+        self.wake.set(wake);
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ChildTransport {
     fn drop(&mut self) {
         // End of file on stdin is the protocol's way to say "exit".
@@ -296,6 +420,7 @@ impl Drop for ChildTransport {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl fmt::Debug for ChildTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChildTransport")
@@ -339,6 +464,7 @@ impl fmt::Debug for ChildTransport {
 /// let remote = RemoteNet::attach("127.0.0.1:7878").expect("the program is listening");
 /// # drop(remote);
 /// ```
+#[cfg(not(target_arch = "wasm32"))]
 pub struct TcpTransport {
     stream: TcpStream,
     /// A `Mutex` only because a `Receiver` is not `Sync`.
@@ -348,8 +474,11 @@ pub struct TcpTransport {
     /// Set once the connection has ended and every line has been handed
     /// over; every later `receive` repeats it.
     receive_error: Option<TransportError>,
+    /// What the reading thread calls when a line arrives.
+    wake: WakeSlot,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TcpTransport {
     /// Connects to a program hosting a net at `address`, for example
     /// `"127.0.0.1:7878"`, and reads what it sends on a thread.
@@ -362,16 +491,23 @@ impl TcpTransport {
         let stream = TcpStream::connect(address)?;
         // Requests are single small lines, each waiting for its answer.
         stream.set_nodelay(true)?;
-        let incoming = read_lines("petritype host connection", stream.try_clone()?)?;
+        let wake = WakeSlot::default();
+        let incoming = read_lines(
+            "petritype host connection",
+            stream.try_clone()?,
+            wake.clone(),
+        )?;
         Ok(TcpTransport {
             stream,
             incoming: Mutex::new(incoming),
             send_error: None,
             receive_error: None,
+            wake,
         })
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Transport for TcpTransport {
     fn send(&mut self, line: &str) -> Result<(), TransportError> {
         if let Some(error) = &self.send_error {
@@ -391,6 +527,7 @@ impl Transport for TcpTransport {
         if let Some(error) = &self.receive_error {
             return Err(error.clone());
         }
+        self.wake.reading();
         let (lines, ended) = drain(&mut self.incoming);
         if ended && lines.is_empty() {
             let error = TransportError("the host program closed the connection".into());
@@ -407,8 +544,13 @@ impl Transport for TcpTransport {
     fn sets_filters(&self) -> bool {
         false
     }
+
+    fn set_wake(&mut self, wake: Wake) {
+        self.wake.set(wake);
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for TcpTransport {
     fn drop(&mut self) {
         // Ends the reading thread, which holds a clone of the connection.
@@ -416,6 +558,7 @@ impl Drop for TcpTransport {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl fmt::Debug for TcpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpTransport")
@@ -431,6 +574,8 @@ struct Script {
     incoming: VecDeque<String>,
     stderr: VecDeque<String>,
     closed: bool,
+    /// What a pushed line or a close rings.
+    wake: WakeSlot,
 }
 
 /// A transport with nothing on the other end but a test: it records every
@@ -497,11 +642,16 @@ impl Transport for ScriptedTransport {
         if script.closed {
             return Err(TransportError(CLOSED.into()));
         }
+        script.wake.reading();
         Ok(script.incoming.drain(..).collect())
     }
 
     fn stderr(&mut self) -> Vec<String> {
         lock(&self.script).stderr.drain(..).collect()
+    }
+
+    fn set_wake(&mut self, wake: Wake) {
+        lock(&self.script).wake.set(wake);
     }
 }
 
@@ -524,9 +674,15 @@ impl ScriptedHandle {
     }
 
     /// A line for the app to receive on its next pump, as if the net
-    /// process had written it.
+    /// process had written it. It calls the transport's wake, as a line
+    /// from a net process does ([`Transport::set_wake`]).
     pub fn push(&self, line: impl Into<String>) {
-        lock(&self.script).incoming.push_back(line.into());
+        let wake = {
+            let mut script = lock(&self.script);
+            script.incoming.push_back(line.into());
+            script.wake.clone()
+        };
+        wake.arrived();
     }
 
     /// A line of stderr for the app to log on its next pump.
@@ -537,7 +693,12 @@ impl ScriptedHandle {
     /// Ends the connection: from now on the transport's `send` and
     /// `receive` fail, as if the net process had exited.
     pub fn close(&self) {
-        lock(&self.script).closed = true;
+        let wake = {
+            let mut script = lock(&self.script);
+            script.closed = true;
+            script.wake.clone()
+        };
+        wake.arrived();
     }
 }
 

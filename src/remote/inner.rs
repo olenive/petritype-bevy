@@ -755,10 +755,11 @@ impl RemoteNet {
 
     /// `get_state` of an inner view answered: if it is the most recent
     /// one, it replaces the view's mirror wholesale, and the canvas, if it
-    /// shows it, is rebuilt from it. An error closes the view: `unknown_net`
-    /// says its net is gone (the token holding it was consumed, or the
-    /// outer net reloaded, protocol §12.6), any other that it cannot be
-    /// read.
+    /// shows it, is rebuilt from it. A busy net's refusal keeps the view as
+    /// it was and asks again later. Any other error closes the view:
+    /// `unknown_net` says its net is gone (the token holding it was
+    /// consumed, or the outer net reloaded, protocol §12.6), any other that
+    /// it cannot be read.
     pub(crate) fn on_inner_state(
         &mut self,
         id: InnerViewId,
@@ -776,6 +777,11 @@ impl RemoteNet {
         view.net.awaiting_state = None;
         let result = match outcome {
             Ok(result) => result,
+            // A busy net: the view stays as it was, and its state is asked
+            // again.
+            Err(error) if super::says_busy(&error) => {
+                return self.owe_state(super::Scope::Inner(id));
+            }
             Err(error) if error.code == "unknown_net" => {
                 return self.inner_gone(id, GONE.to_string());
             }

@@ -45,7 +45,7 @@
 //! and turning the recording off drop them all.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{Event, Net, PlaceId, TokenId, TransitionId};
@@ -92,7 +92,7 @@ impl NetHistory {
         (at, now): (u64, Duration),
         events: usize,
     ) -> Self {
-        let log = EventLog::new(Some(events), Some(SystemTime::now()), standing.clone())
+        let log = EventLog::new(Some(events), Some(crate::clock::now()), standing.clone())
             .with_tokens(tokens);
         Self {
             log,
@@ -1363,7 +1363,7 @@ pub(crate) fn record(
             tokens.advance(logged);
         }
         histories.logs += 1;
-        history.log = EventLog::new(events, Some(SystemTime::now()), history.standing.clone())
+        history.log = EventLog::new(events, Some(crate::clock::now()), history.standing.clone())
             .with_tokens(tokens);
         history.number = histories.logs;
         history.began = now;

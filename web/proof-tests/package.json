@@ -1,0 +1,11 @@
+{
+  "name": "petritype-bevy-proof-tests",
+  "private": true,
+  "description": "Playwright tests of the browser proof page, run by `just proof-test`.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

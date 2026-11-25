@@ -100,7 +100,10 @@
 //!   events, and there is no `describe` or `load`. Inner views and the
 //!   projection work over it as over a pipe: the server relays inner nets'
 //!   addresses, and keeps the connection's filter under a client id the
-//!   transport mints.
+//!   transport mints. With the `browser` feature on `wasm32`,
+//!   `RemoteNet::connect_browser` reaches the same net from a page in a
+//!   browser over `BrowserTransport`, signed in by the page's session
+//!   cookie.
 //! - A token that holds nets of its own is drawn with a thin ring round
 //!   it, in every view, and while it is hovered or selected with a badge
 //!   counting the tokens inside, which selects it when clicked; its
@@ -362,8 +365,20 @@
 //! its `?`, `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
 //! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
 //! `start`, `stop` or `reset`. The legend stays, and folds with `L`, but
-//! every row is dim and nothing is pressed. See [`ViewMode`] for changing
-//! it at run time.
+//! every row is dim and nothing is pressed. The connection itself refuses
+//! to send anything that changes the net, whoever asks
+//! ([`RemoteNet::is_read_only`]), while reads go out. See [`ViewMode`] for
+//! changing it at run time.
+//!
+//! # Drawing only on change
+//!
+//! Add [`DrawOnChangePlugin`] and a frame is drawn only when something
+//! changed or still moves: an input on the window, a line from the
+//! connection, which the transport wakes the event loop for
+//! ([`Transport::set_wake`], [`Wake`]), or one of the viewer's animations
+//! and waits ([`DrawOnChange`] says which). An idle net is drawn once a
+//! second. Off unless added; the browser bundle adds it, and
+//! [`page`] holds what a page's program needs besides.
 //!
 //! # Not here yet
 //!
@@ -378,6 +393,7 @@
 
 mod activity_window;
 mod camera;
+mod clock;
 mod controls;
 mod convert;
 mod dividers;
@@ -393,11 +409,13 @@ mod key_sheet;
 mod legend;
 mod local_views;
 mod mirror;
+pub mod page;
 mod pane;
 mod pane_history;
 mod pane_render;
 mod player;
 mod reader;
+mod redraw;
 mod remote;
 mod render;
 mod reset;
@@ -448,13 +466,18 @@ pub use reader::{
     ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
     PressStatus, TransitionSummary,
 };
+pub use redraw::{DrawOnChange, DrawOnChangePlugin, EASED_FRAME, Redraw, SLOW_FRAME};
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use remote::BrowserTransport;
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{
-    Address, ChildTransport, InnerStatus, InnerViewId, OuterTouch, PathStep, Peek, Phase,
-    QueryAnswer, QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TcpTransport,
-    TokenValue, Transport, TransportError,
+    Address, InnerStatus, InnerViewId, OuterTouch, PathStep, Peek, Phase, QueryAnswer, QueryMatch,
+    RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport, TransportError, Wake,
 };
+// A process to spawn and a socket to open: neither exists in a browser.
+#[cfg(not(target_arch = "wasm32"))]
+pub use remote::{ChildTransport, TcpTransport};
 pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};
 pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode};
