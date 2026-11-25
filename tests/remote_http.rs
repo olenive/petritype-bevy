@@ -1081,7 +1081,7 @@ fn a_busy_net_is_asked_for_its_first_state_again_no_sooner_than_five_seconds_aft
 }
 
 #[test]
-fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_but_not_the_wait() {
+fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_and_the_wait() {
     let mut rig = Rig::live(python_state(1));
     let state = net_path("/execution/state");
     rig.cp.once("GET", &state, timed_out());
@@ -1102,19 +1102,17 @@ fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_but_not_
     // The drawing stays as it was.
     assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
     assert_eq!(read(&mut rig.app, |view| view.places().len()), places);
-    // An event of the net ends the words; the state is still owed, and
-    // the event is not applied to a state that may have missed others.
+    // An event of the net ends the busy time: the words go, the state it
+    // owes is asked in that frame, well before five seconds after the
+    // refusal, and the event is not applied to a state that may have
+    // missed others.
     rig.event("launched", launched(1, 1));
     rig.wait("the words to go", |app| remote(app).busy().is_none());
     assert_eq!(remote(&rig.app).status(), "syncing");
-    assert_eq!(lines.ids_sent("get_state").len(), 2);
+    assert_eq!(lines.ids_sent("get_state").len(), 3);
+    assert!(app_time(&rig.app) - refused < Duration::from_secs(5));
     assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
-    // Five seconds after the refusal, by the app's clock, it is asked
-    // again, and the connection is live on it.
-    rig.wait("the state again", |_| {
-        lines.ids_sent("get_state").len() == 3
-    });
-    assert!(app_time(&rig.app) - refused >= Duration::from_secs(5));
+    // The connection is live on it.
     rig.wait("live again", |app| phase(app) == Phase::Live);
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),

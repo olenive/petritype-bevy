@@ -1,0 +1,638 @@
+//! What the connection asks while the net is busy in a transition body
+//! (DESIGN §3.4).
+//!
+//! A net on a server's worker answers nothing while a body runs inline, and
+//! the server then answers a read with `timeout` or `net_busy`. A read with
+//! the same method and params as one the net still owes joins it, so asking
+//! the same read again piles nothing up; but each different read waits for
+//! the body as a request of its own, and once enough wait the server
+//! refuses every request to the net, the owner's step among them. So from
+//! such an answer until the busy time is over (the next answer of the net,
+//! or an event of it on the stream):
+//!
+//! - a read the connection made of its own accord and a busy net refused is
+//!   owed, and asked again no sooner than [`BUSY_RETRY`] after that refusal
+//!   ([`Owed::At`]);
+//! - any other read of its own accord waits until the busy time is over
+//!   ([`Owed::Free`]): an inner view's state and every recorded inner net's
+//!   after a gap in the stream, `distinct` for a net shown anew while the
+//!   filter bar is open. The one read that goes at once is the loaded net's
+//!   state after a gap, one read whose params never change, since a gap may
+//!   have taken the event that would have said the body ended;
+//! - a read asked for a person goes at once: whatever is asked by hand (a
+//!   request, a query, a descend, a view opened, a filter changed, the
+//!   filter bar opening), and the first ask of the selected token's value
+//!   and of a peek into its net, which the inspector repeats every frame;
+//!   once refused, those are owed too;
+//! - when the busy time is over, every read owed or waiting is asked in
+//!   that frame, whatever is left of its five seconds.
+//!
+//! Every other read the connection makes of its own accord (a page of a
+//! place, a count under a projection, a probe of an inner net, a token's
+//! nets, a recorded inner net's first state) is made while it handles an
+//! event of the net, which has ended the busy time already.
+
+use std::time::Duration;
+
+use bevy::prelude::*;
+
+use super::{BUSY_RETRY, Followed, RemoteNet, Scope};
+
+/// When a read the connection makes of its own accord is asked again while
+/// the net is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owed {
+    /// A busy net refused it: asked again at this time, by the app's real
+    /// clock, or once the busy time is over if that comes first.
+    At(Duration),
+    /// Wanted while the net is busy and not asked: asked once the busy time
+    /// is over.
+    Free,
+}
+
+impl Owed {
+    /// Whether it is asked at `now`, with the net `busy` or not.
+    pub(crate) fn due(self, now: Duration, busy: bool) -> bool {
+        !busy || matches!(self, Owed::At(at) if at <= now)
+    }
+
+    /// Whether it waits for a time still to come, which a frame must be
+    /// drawn at.
+    fn later(self, now: Duration) -> bool {
+        matches!(self, Owed::At(at) if at > now)
+    }
+}
+
+/// Whether the read a person's selection asks every frame, owed as `owed`,
+/// may go now: one not refused goes at once, busy or not; one a busy net
+/// refused waits for its time, or for the busy time to be over.
+pub(crate) fn may_ask_for_a_person(owed: Option<Owed>, now: Duration, busy: bool) -> bool {
+    owed.is_none_or(|owed| owed.due(now, busy))
+}
+
+impl RemoteNet {
+    /// What a read a busy net refuses now owes: to be asked again no sooner
+    /// than five seconds from now.
+    pub(crate) fn refused_now(&self) -> Owed {
+        Owed::At(self.now + BUSY_RETRY)
+    }
+
+    /// Reads one answer for the busy time: an answer that the net is busy
+    /// begins it, and any other answer of the net ends it.
+    pub(crate) fn note_busy(&mut self, busy: bool) {
+        if busy && !self.busy {
+            self.busy = true;
+            self.revision += 1;
+        } else if !busy && self.busy {
+            self.end_busy();
+        }
+    }
+
+    /// The busy time is over: every read owed or waiting is due now, and is
+    /// asked at the end of this frame's lines ([`ask_owed`](RemoteNet::ask_owed)),
+    /// even if another answer in the same frame says the net is busy again;
+    /// the reads a person's selection repeats are no longer held back.
+    pub(crate) fn end_busy(&mut self) {
+        self.busy = false;
+        self.revision += 1;
+        let now = Some(Owed::At(Duration::ZERO));
+        let free = |net: &mut Followed| {
+            if net.owed.is_some() {
+                net.owed = now;
+            }
+            for owed in net.distinct_owed.values_mut() {
+                *owed = Owed::At(Duration::ZERO);
+            }
+            net.values_owed.clear();
+        };
+        free(&mut self.outer);
+        for view in self.inner.values_mut() {
+            free(&mut view.net);
+        }
+        for peek in self.peeks.values_mut() {
+            peek.owed = None;
+        }
+        for recorded in self.recorded.values_mut() {
+            if recorded.owed.is_some() {
+                recorded.owed = now;
+            }
+        }
+    }
+
+    /// Asks again every read owed or waiting whose time has come, by the
+    /// time the frame was given: whole states first, then `distinct`, then
+    /// the recorded inner nets'.
+    pub(crate) fn ask_owed(&mut self) {
+        let (now, busy) = (self.now, self.busy);
+        let due = |owed: Option<Owed>| owed.is_some_and(|owed| owed.due(now, busy));
+        let mut scopes: Vec<Scope> = Vec::new();
+        if due(self.outer.owed) {
+            scopes.push(Scope::Outer);
+        }
+        scopes.extend(
+            self.inner
+                .iter()
+                .filter(|(_, view)| due(view.net.owed))
+                .map(|(&id, _)| Scope::Inner(id)),
+        );
+        for scope in scopes {
+            if let Some(net) = self.followed_mut(scope) {
+                net.owed = None;
+            }
+            debug!("asking again for a state a busy net owes");
+            self.fetch_state(scope);
+        }
+        let mut distinct: Vec<(Scope, String)> = Vec::new();
+        let nets = std::iter::once((Scope::Outer, &self.outer)).chain(
+            self.inner
+                .iter()
+                .filter(|(_, view)| view.live)
+                .map(|(&id, view)| (Scope::Inner(id), &view.net)),
+        );
+        for (scope, net) in nets {
+            distinct.extend(
+                net.distinct_owed
+                    .iter()
+                    .filter(|(_, owed)| due(Some(**owed)))
+                    .map(|(key, _)| (scope, key.clone())),
+            );
+        }
+        for (scope, key) in distinct {
+            self.send_distinct(scope, &key);
+        }
+        let recorded: Vec<String> = self
+            .recorded
+            .iter()
+            .filter(|(_, recorded)| due(recorded.owed))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for nested_id in recorded {
+            if let Some(recorded) = self.recorded.get_mut(&nested_id) {
+                recorded.owed = None;
+            }
+            self.ask_recorded(&nested_id);
+        }
+    }
+
+    /// A whole state of one net was refused by a busy net: it is owed, and
+    /// the net is syncing until it comes, its mirror kept as it was.
+    pub(crate) fn owe_state(&mut self, scope: Scope) {
+        let owed = self.refused_now();
+        if let Some(net) = self.followed_mut(scope) {
+            net.owed = Some(owed);
+        }
+    }
+
+    /// Reads a net's whole state again of the connection's own accord, as a
+    /// gap or a relay's word on its filters asks: the loaded net's at once,
+    /// an inner view's at once unless the net is busy, when it waits until
+    /// the busy time is over, the view syncing meanwhile.
+    pub(crate) fn resync_of_its_own(&mut self, scope: Scope) {
+        if scope == Scope::Outer || !self.busy {
+            return self.resync(scope);
+        }
+        if let Some(net) = self.followed_mut(scope) {
+            // An answer to a read made before is let go: the one asked
+            // later is after the gap.
+            net.awaiting_state = None;
+            net.owed.get_or_insert(Owed::Free);
+        }
+    }
+
+    /// Whether a read is owed at a time still to come, which a frame must
+    /// be drawn at. One waiting for the busy time to end waits for a line,
+    /// whose arrival wakes the app.
+    pub(crate) fn owes_later(&self) -> bool {
+        let now = self.now;
+        let later = |owed: Option<Owed>| owed.is_some_and(|owed| owed.later(now));
+        let net_owes = |net: &Followed| {
+            later(net.owed)
+                || net.distinct_owed.values().any(|owed| owed.later(now))
+                || net.values_owed.values().any(|owed| owed.later(now))
+        };
+        net_owes(&self.outer)
+            || self.inner.values().any(|view| net_owes(&view.net))
+            || self.peeks.values().any(|peek| later(peek.owed))
+            || self.recorded.values().any(|recorded| later(recorded.owed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Duration;
+
+    use petritype::{PlaceId, TokenId};
+    use serde_json::{Value, json};
+
+    use crate::remote::testing::live_on;
+    use crate::remote::{RemoteNet, ScriptedHandle};
+
+    /// How many buses the garage holds, each with a cabin of its own.
+    const BUSES: usize = 4;
+
+    /// The nested id of bus `n`'s cabin.
+    fn cabin_id(n: usize) -> String {
+        format!("c{n}")
+    }
+
+    /// The path of bus `n`'s cabin.
+    fn cabin_path(n: usize) -> Value {
+        json!([{"place": "Depot", "token": n.to_string(), "net": "cabin"}])
+    }
+
+    /// The loaded net: `Depot`, a nested place holding the buses, each with
+    /// a cabin of its own, and `Gate`, holding one token.
+    fn garage() -> Value {
+        let buses: Vec<Value> = (1..=BUSES)
+            .map(|n| {
+                json!({"id": n.to_string(), "label": format!("Bus {n}"),
+                       "nets": [{"name": "cabin", "nested_id": cabin_id(n), "path": cabin_path(n),
+                                 "template": "Cabin", "count": 1}]})
+            })
+            .collect();
+        json!({
+            "protocol_version": 2, "runtime": "rust", "net": "garage", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true},
+                    {"name": "Gate", "type_name": "String", "serializable": true},
+                ],
+                "transitions": [{"name": "Leave"}],
+                "edges": [{"place": "Depot", "transition": "Leave", "direction": "in", "kind": "take"}],
+            },
+            "transitions": {"Leave": {"enabled": true, "fireable": true, "in_flight": false}},
+            "marking": {"places": {
+                "Depot": {"count": BUSES, "tokens": buses},
+                "Gate": {"count": 1, "tokens": [{"id": "9", "label": "\"open\""}]},
+            }},
+        })
+    }
+
+    /// Bus `n`'s cabin, with one passenger at its door.
+    fn cabin(n: usize) -> Value {
+        json!({
+            "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+            "marking_version": 5, "running": false,
+            "path": cabin_path(n), "nested_id": cabin_id(n), "template": "Cabin",
+            "topology": {
+                "places": [{"name": "Door"}, {"name": "Seats"}],
+                "transitions": [{"name": "Sit"}],
+                "edges": [
+                    {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
+                    {"place": "Seats", "transition": "Sit", "direction": "out"},
+                ],
+            },
+            "marking": {"places": {"Door": {"count": 1, "tokens": [{"id": "1", "label": "\"P\""}]}}},
+        })
+    }
+
+    /// An event of bus `n`'s cabin, at the cabin's version `version`.
+    fn cabin_event(n: usize, version: u64) -> String {
+        json!({"method": "nested", "params": {
+            "path": cabin_path(n), "nested_id": cabin_id(n),
+            "event": {"method": "added", "params": {"place": "Seats", "id": format!("{}", 10 + version),
+                                                    "label": "\"Q\"", "marking_version": version,
+                                                    "running": false}},
+            "marking_version": 3, "running": false}})
+        .to_string()
+    }
+
+    /// A request as the far end reads it: its id, and its method with its
+    /// params, the pair a relay tells reads apart by.
+    struct Sent {
+        id: String,
+        read: String,
+        params: Value,
+    }
+
+    /// A connection live on the garage, and a clock of its own.
+    struct Rig {
+        remote: RemoteNet,
+        handle: ScriptedHandle,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let (remote, handle) = live_on(garage());
+            handle.take_sent();
+            Rig { remote, handle }
+        }
+
+        /// One frame, `step` after the last.
+        fn frame(&mut self, step: Duration) {
+            self.remote.now += step;
+            self.remote.pump();
+        }
+
+        /// The requests sent since the last call.
+        fn sent(&self) -> Vec<Sent> {
+            self.handle
+                .take_sent()
+                .iter()
+                .map(|line| {
+                    let request: Value = serde_json::from_str(line).expect("a JSON line");
+                    Sent {
+                        id: request["id"].as_str().unwrap_or_default().to_string(),
+                        read: format!(
+                            "{} {}",
+                            request["method"].as_str().unwrap_or_default(),
+                            request["params"]
+                        ),
+                        params: request["params"].clone(),
+                    }
+                })
+                .collect()
+        }
+
+        fn answer(&self, id: &str, result: Value) {
+            self.handle
+                .push(json!({ "id": id, "result": result }).to_string());
+        }
+
+        fn refuse(&self, id: &str, code: &str) {
+            let error = json!({"code": code, "message": "the net runs a transition body"});
+            self.handle
+                .push(json!({ "id": id, "error": error }).to_string());
+        }
+
+        fn push(&self, line: impl Into<String>) {
+            self.handle.push(line);
+        }
+    }
+
+    /// A rig recording the garage's inner nets, every cabin's record begun,
+    /// a view of the first cabin live, and a peek into the second answered.
+    fn recording() -> Rig {
+        let mut rig = Rig::new();
+        rig.remote.set_recording(true);
+        for n in 1..=BUSES {
+            rig.push(cabin_event(n, 6));
+        }
+        rig.frame(Duration::from_millis(16));
+        let asked = rig.sent();
+        assert_eq!(asked.len(), BUSES, "one read of each cabin for its record");
+        for (sent, n) in asked.iter().zip(1..) {
+            assert_eq!(sent.params["nested_id"], cabin_id(n));
+            rig.answer(&sent.id, cabin(n));
+        }
+        rig.frame(Duration::from_millis(16));
+        rig.remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("a view of the first cabin");
+        rig.remote.peek(&cabin_id(2));
+        for sent in rig.sent() {
+            match sent.params.get("token_limit") {
+                Some(_) => rig.answer(&sent.id, cabin(2)),
+                None => rig.answer(&sent.id, cabin(1)),
+            }
+        }
+        rig.frame(Duration::from_millis(16));
+        assert!(rig.sent().is_empty());
+        assert!(rig.remote.busy().is_none());
+        rig
+    }
+
+    /// The test's own request by hand, refused as a busy net refuses it:
+    /// the busy time begins.
+    fn begin_busy(rig: &mut Rig) {
+        rig.remote.request("step", json!({})).expect("sent");
+        for sent in rig.sent() {
+            rig.refuse(&sent.id, "timeout");
+        }
+        rig.frame(Duration::from_millis(16));
+        assert_eq!(rig.remote.busy(), Some("the net is busy"));
+    }
+
+    /// A busy spell of a minute, at ten frames a second: a stream gap every
+    /// ten seconds, as a page hidden and shown again has, and every request
+    /// refused `net_busy` at once. A second in, a person selects the third
+    /// bus.
+    /// Returns every read sent, by method and params, with the times it was
+    /// sent, and the reads asked by hand.
+    fn busy_minute(rig: &mut Rig) -> (BTreeMap<String, Vec<Duration>>, BTreeSet<String>) {
+        let mut sent: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+        let mut by_hand = BTreeSet::new();
+        let tick = Duration::from_millis(100);
+        for frame in 0..600 {
+            if frame % 100 == 0 {
+                rig.push(
+                    json!({"method": "stream_gap", "params": {"reason": "the page was hidden"}})
+                        .to_string(),
+                );
+            }
+            rig.frame(tick);
+            // A person selects the third bus, a second after the spell
+            // began: the inspector asks for its value and peeks into its
+            // cabin every frame from then on.
+            if frame >= 10 {
+                rig.remote.fetch_token(TokenId::new(3));
+                rig.remote.peek(&cabin_id(3));
+            }
+            for request in rig.sent() {
+                if frame == 10 {
+                    by_hand.insert(request.read.clone());
+                }
+                sent.entry(request.read).or_default().push(rig.remote.now);
+                rig.refuse(&request.id, "net_busy");
+            }
+            assert!(rig.remote.busy().is_some(), "busy all minute");
+        }
+        (sent, by_hand)
+    }
+
+    #[test]
+    fn a_busy_spell_asks_no_growing_set_of_different_reads() {
+        let mut rig = recording();
+        begin_busy(&mut rig);
+        let (sent, by_hand) = busy_minute(&mut rig);
+        for (read, times) in &sent {
+            eprintln!("{} times: {read}", times.len());
+        }
+        let different = sent.len();
+        let total: usize = sent.values().map(Vec::len).sum();
+        eprintln!("{different} different reads, {total} requests in a minute");
+        // What is sent while the net is busy: the loaded net's state, the
+        // one read whose params never change, which a gap needs, and the
+        // read a person asked for, each asked again no sooner than five
+        // seconds after its refusal; nothing of the cabins.
+        let outer = format!("get_state {}", json!({}));
+        let allowed: BTreeSet<String> = by_hand.iter().cloned().chain([outer]).collect();
+        let others: Vec<&String> = sent
+            .keys()
+            .filter(|read| !allowed.contains(*read))
+            .collect();
+        assert!(others.is_empty(), "reads begun while busy: {others:?}");
+        assert!(different <= allowed.len());
+        floor_kept(&sent);
+    }
+
+    /// Every read asked again no sooner than five seconds after the last.
+    #[track_caller]
+    fn floor_kept(sent: &BTreeMap<String, Vec<Duration>>) {
+        for (read, times) in sent {
+            for pair in times.windows(2) {
+                assert!(
+                    pair[1] - pair[0] >= Duration::from_secs(5),
+                    "{read} asked again {:?} after a refusal",
+                    pair[1] - pair[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_person_selects_while_the_net_is_busy_is_asked_at_once_and_then_each_five_seconds() {
+        let mut rig = recording();
+        begin_busy(&mut rig);
+        assert!(rig.remote.is_live());
+        // Twenty seconds at sixty frames a second, the third bus selected
+        // from the first: its value and a peek into its cabin are asked
+        // every frame, as the inspector asks them, and refused at once.
+        let mut sent: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+        let mut first = BTreeSet::new();
+        for frame in 0..1200 {
+            rig.frame(Duration::from_micros(16_667));
+            rig.remote.fetch_token(TokenId::new(3));
+            rig.remote.peek(&cabin_id(3));
+            for request in rig.sent() {
+                if frame == 0 {
+                    first.insert(request.read.clone());
+                }
+                sent.entry(request.read).or_default().push(rig.remote.now);
+                rig.refuse(&request.id, "net_busy");
+            }
+        }
+        for (read, times) in &sent {
+            eprintln!("{} times: {read}", times.len());
+        }
+        let value = format!("get_token {}", json!({"id": "3"}));
+        let peek = format!(
+            "get_state {}",
+            json!({"nested_id": cabin_id(3), "token_limit": 0})
+        );
+        // Each goes in the frame it is first asked for, the net busy or not.
+        assert_eq!(first, BTreeSet::from([value.clone(), peek.clone()]));
+        assert_eq!(sent.keys().cloned().collect::<BTreeSet<_>>(), first);
+        // And is asked again once each five seconds after its refusal.
+        for read in [&value, &peek] {
+            let times = sent[read].len();
+            assert!((4..=5).contains(&times), "{read} asked {times} times");
+        }
+        floor_kept(&sent);
+    }
+
+    /// The reads every frame of `rig` sent, by method and params, with the
+    /// ones of the frame that `then` comes before.
+    fn frame_after(rig: &mut Rig, then: impl FnOnce(&mut Rig)) -> BTreeSet<String> {
+        then(rig);
+        rig.frame(Duration::from_millis(16));
+        rig.sent().into_iter().map(|request| request.read).collect()
+    }
+
+    #[test]
+    fn when_an_event_of_the_net_lands_every_read_owed_or_waiting_goes_in_that_frame() {
+        let mut rig = recording();
+        // A cabin first heard of: its record's read is in the air when the
+        // busy time begins, and is refused.
+        let late = 9;
+        rig.push(cabin_event(late, 6));
+        rig.frame(Duration::from_millis(16));
+        let record = rig.sent();
+        assert_eq!(record.len(), 1);
+        begin_busy(&mut rig);
+        rig.refuse(&record[0].id, "timeout");
+        // A gap: the loaded net's state goes, and is refused; the view of
+        // the first cabin and the cabins' records wait.
+        rig.push(json!({"method": "stream_gap", "params": {"reason": "reconnected"}}).to_string());
+        rig.frame(Duration::from_millis(16));
+        let asked = rig.sent();
+        let reads: Vec<&str> = asked.iter().map(|request| request.read.as_str()).collect();
+        assert_eq!(reads, [format!("get_state {}", json!({}))]);
+        rig.refuse(&asked[0].id, "net_busy");
+        rig.frame(Duration::from_millis(16));
+        let refused = rig.remote.now;
+        // A second of frames: nothing more is asked.
+        for _ in 0..60 {
+            rig.frame(Duration::from_micros(16_667));
+            assert!(rig.sent().is_empty());
+        }
+        assert_eq!(rig.remote.status(), "syncing, the net is busy");
+        // An event of the net: the busy time is over, and every read owed
+        // or waiting goes in that frame, not five seconds after the refusal.
+        let went = frame_after(&mut rig, |rig| {
+            rig.push(json!({"method": "fireable",
+                            "params": {"transitions": ["Leave"], "marking_version": 3, "running": false}})
+            .to_string());
+        });
+        assert!(rig.remote.now - refused < Duration::from_secs(5));
+        assert_eq!(rig.remote.busy(), None);
+        let state = |nested: Option<String>| match nested {
+            None => format!("get_state {}", json!({})),
+            Some(id) => format!("get_state {}", json!({ "nested_id": id })),
+        };
+        let mut wanted: BTreeSet<String> = (1..=BUSES).map(|n| state(Some(cabin_id(n)))).collect();
+        wanted.insert(state(None));
+        wanted.insert(state(Some(cabin_id(late))));
+        assert_eq!(went, wanted);
+    }
+
+    #[test]
+    fn a_set_filter_answer_is_the_relays_own_and_leaves_the_busy_time_as_it_was() {
+        let mut rig = recording();
+        begin_busy(&mut rig);
+        let filter = petritype::Filter {
+            places: Some(vec![PlaceId::new(1)]),
+            ..petritype::Filter::default()
+        };
+        // A change of the filter by hand: `set_filter`, then the state read
+        // through it.
+        rig.remote.project(Some(&filter));
+        rig.frame(Duration::from_millis(16));
+        let asked = rig.sent();
+        let methods: Vec<&str> = asked
+            .iter()
+            .map(|request| request.read.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(methods, ["set_filter", "get_state"]);
+        rig.answer(&asked[0].id, json!({"projected": true}));
+        rig.frame(Duration::from_millis(16));
+        assert_eq!(rig.remote.busy(), Some("the net is busy"));
+        rig.refuse(&asked[1].id, "net_busy");
+        rig.frame(Duration::from_millis(16));
+        assert_eq!(rig.remote.status(), "syncing, the net is busy");
+    }
+
+    #[test]
+    fn a_distinct_a_busy_net_refused_is_asked_again_once_the_busy_time_ends() {
+        let mut rig = recording();
+        begin_busy(&mut rig);
+        // By hand, the filter bar opening: at once, and refused.
+        rig.remote.fetch_distinct("class");
+        rig.frame(Duration::from_millis(16));
+        let asked = rig.sent();
+        assert_eq!(asked.len(), 1);
+        rig.refuse(&asked[0].id, "net_busy");
+        // Of its own accord, the net shown changing under the open bar:
+        // it waits.
+        rig.remote.ask_distinct("colour", false);
+        for _ in 0..120 {
+            rig.frame(Duration::from_micros(16_667));
+            rig.remote.fetch_distinct("class");
+            assert!(rig.sent().is_empty());
+        }
+        let went = frame_after(&mut rig, |rig| {
+            rig.push(
+                json!({"method": "fireable",
+                            "params": {"transitions": [], "marking_version": 3, "running": false}})
+                .to_string(),
+            );
+        });
+        let keys: BTreeSet<String> = ["class", "colour"]
+            .into_iter()
+            .map(|key| format!("distinct {}", json!({ "key": key })))
+            .collect();
+        assert_eq!(went, keys);
+    }
+}

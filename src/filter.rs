@@ -529,15 +529,20 @@ pub(crate) fn project(filter: Res<TokenFilter>, mut remote: ResMut<RemoteNet>) {
 /// (`distinct`) when the filter bar opens, and again when the net shown
 /// changes while it is open; only when the mirror does not know every
 /// token, since otherwise its own values are all of them. Each key is asked
-/// at most once per marking version ([`RemoteNet::fetch_distinct`]).
+/// at most once per marking version ([`RemoteNet::fetch_distinct`]). The
+/// bar's opening is a person's ask, which goes at once; a change of the
+/// net shown while it is open is the viewer's own, which waits while the
+/// net is busy.
 pub(crate) fn ask_distinct(
     bar: Res<FilterBar>,
     index: Res<ViewIndex>,
     mut remote: ResMut<RemoteNet>,
     mut asked: Local<Option<Epoch>>,
+    mut opened: Local<bool>,
 ) {
     if !bar.open {
         *asked = None;
+        *opened = false;
         return;
     }
     if !remote.is_live() {
@@ -548,12 +553,13 @@ pub(crate) fn ask_distinct(
         return;
     }
     *asked = Some(epoch);
+    let by_hand = !std::mem::replace(&mut *opened, true);
     if remote.knows_every_token() {
         return;
     }
     let keys = shown_key_names(&NetView::of_remote(&remote), &index);
     for key in keys {
-        remote.fetch_distinct(&key);
+        remote.ask_distinct(&key, by_hand);
     }
 }
 

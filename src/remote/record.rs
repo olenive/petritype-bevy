@@ -25,6 +25,7 @@ use petritype::{Event, PlaceId, TokenId};
 use petritype_activity::Standing;
 use serde_json::{Value, json};
 
+use super::busy::Owed;
 use super::mirror::{self, Change, Mirror};
 use super::wire::{self, Notification, PlaceName};
 use super::{PathStep, Pending, RemoteNet, Scope};
@@ -117,6 +118,9 @@ pub(crate) struct Recorded {
     path: Vec<PathStep>,
     /// The token of the net above that holds it, as its path last said.
     held_by: Option<(Option<String>, TokenId)>,
+    /// A read of its state owed while the net is busy: refused, or asked
+    /// again after a gap and waiting.
+    pub(super) owed: Option<Owed>,
 }
 
 /// One thing that came for a recorded net before its state.
@@ -508,6 +512,7 @@ impl RemoteNet {
                 version,
                 path,
                 held_by: None,
+                owed: None,
             },
         );
         self.arriving = None;
@@ -524,7 +529,7 @@ impl RemoteNet {
     }
 
     /// Asks for a recorded net's state, unless that is asked already.
-    fn ask_recorded(&mut self, nested_id: &str) {
+    pub(super) fn ask_recorded(&mut self, nested_id: &str) {
         if self
             .recorded
             .get(nested_id)
@@ -667,14 +672,17 @@ impl RemoteNet {
 
     /// A recorded net's state answered: the first one begins its record on
     /// it, with what came before it; a later one, after a gap, gives its
-    /// counts as they stand. `unknown_net` says it is gone, and what came
-    /// for it is dropped with it, there being no state to begin on.
+    /// counts as they stand. A busy net's refusal keeps the record as it
+    /// is, what came for it included, and the read is owed. `unknown_net`
+    /// says it is gone, and what came for it is dropped with it, there being
+    /// no state to begin on.
     pub(crate) fn on_recorded_state(
         &mut self,
         nested_id: &str,
         request: &str,
         outcome: Result<Value, wire::ErrorBody>,
     ) {
+        let refused = self.refused_now();
         let Some(recorded) = self.recorded.get_mut(nested_id) else {
             return;
         };
@@ -682,6 +690,12 @@ impl RemoteNet {
             return;
         }
         recorded.asking = None;
+        if let Err(error) = &outcome
+            && super::says_busy(error)
+        {
+            recorded.owed = Some(refused);
+            return;
+        }
         let begun = recorded.begun;
         let mirror = outcome
             .map_err(|error| error.to_string())
@@ -752,8 +766,18 @@ impl RemoteNet {
     }
 
     /// Asks again for a recorded net's state, after a gap in what was heard
-    /// of it.
+    /// of it: at once, or while the net is busy, once the busy time is over.
     fn reread_recorded(&mut self, nested_id: &str) {
+        if self.busy {
+            if let Some(recorded) = self
+                .recorded
+                .get_mut(nested_id)
+                .filter(|recorded| recorded.asking.is_none())
+            {
+                recorded.owed.get_or_insert(Owed::Free);
+            }
+            return;
+        }
         self.ask_recorded(nested_id);
     }
 

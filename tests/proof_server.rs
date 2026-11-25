@@ -8,7 +8,8 @@
 //! comes back as the request line it came from, and a headless viewer goes
 //! live, steps and runs the net. The rules a browser meets are checked over
 //! plain sockets: the origin rule, sign-in and sign-out, the preflight, the
-//! count of event streams, and the page's policy header.
+//! count of event streams, and the page's policy header, the stand-in's and
+//! the one it serves the page alone under for a server outside it.
 
 #![cfg(feature = "http")]
 
@@ -28,7 +29,7 @@ use std::time::Instant;
 use common::*;
 use petritype_bevy::{HttpTransport, RunMode, StepPhase, Stepper};
 use stand_in::api::{BusyAnswer, COOKIE, EXPOSED};
-use stand_in::{Config, Held, StandIn, WORKER_ID};
+use stand_in::{Config, Held, PageAlone, StandIn, WORKER_ID};
 
 /// How long any one wait may take before the test fails.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -1044,4 +1045,120 @@ fn a_page_answer_carries_the_policy_with_a_fresh_nonce_and_no_isolation_header()
     assert_eq!(cached.status, 304);
     assert!(cached.body.is_empty());
     nonce(&cached);
+}
+
+// ----- the page alone, for a server outside the stand-in -------------------------------
+
+#[test]
+fn an_outside_api_origin_is_http_or_https_a_host_and_a_port_with_no_path() {
+    for (given, read) in [
+        ("http://localhost:8000", "http://localhost:8000"),
+        ("http://localhost:8000/", "http://localhost:8000"),
+        (
+            "https://api.petritype.example",
+            "https://api.petritype.example",
+        ),
+        ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+        ("http://[::1]:8000", "http://[::1]:8000"),
+    ] {
+        assert_eq!(
+            stand_in::outside_origin(given).as_deref(),
+            Some(read),
+            "{given}"
+        );
+    }
+    for refused in [
+        "localhost:8000",
+        "ftp://localhost:8000",
+        "http://",
+        "http://localhost:8000/api",
+        "http://localhost:8000?x=1",
+        "http://user@localhost:8000",
+        "http://localhost:",
+        "http://localhost:0",
+        "http://localhost:99999",
+        "http://local host:8000",
+    ] {
+        assert_eq!(stand_in::outside_origin(refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn for_an_outside_server_the_page_alone_is_served_under_a_policy_that_names_it() {
+    let outside = "http://localhost:8000";
+    // The proof page itself, and a port the stand-in's API would take,
+    // free a moment ago.
+    let page_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/proof");
+    let (_, bundle_dir) = site("outside");
+    let api_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let config = Config {
+        page_port: 0,
+        api_port,
+        page_dir,
+        bundle_dir,
+        net_id: "net-on-the-server".into(),
+        log: false,
+        outside_api: Some(outside.into()),
+        ..Config::default()
+    };
+    let page = PageAlone::start(&config, outside).expect("the page is served");
+    let port = page.port();
+    assert_eq!(page.api_origin(), outside);
+    assert_eq!(
+        page.page_url(),
+        format!("http://localhost:{port}/?api={outside}&net=net-on-the-server&outside=1")
+    );
+
+    // The policy names the outside origin where the stand-in's API origin
+    // stands otherwise, and no other.
+    let answer = exchange(port, "GET", "/", &[], "");
+    assert_eq!(answer.status, 200);
+    let policy = answer.header("content-security-policy").expect("a policy");
+    let nonce = policy
+        .split("'nonce-")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .expect("a nonce");
+    assert_eq!(policy, stand_in::page::policy(outside, nonce));
+    assert!(
+        policy.contains("connect-src 'self' http://localhost:8000 ws://localhost:8000;"),
+        "{policy}"
+    );
+    let origins: HashSet<&str> = policy
+        .split([' ', ';'])
+        .filter(|word| word.contains("://"))
+        .collect();
+    assert_eq!(
+        origins,
+        HashSet::from(["http://localhost:8000", "ws://localhost:8000"])
+    );
+
+    // No API of the stand-in's: nothing listens on its port, and the page's
+    // origin answers none of its routes, sign-in among them.
+    assert!(
+        TcpStream::connect(("127.0.0.1", api_port)).is_err(),
+        "something listens on the stand-in's API port"
+    );
+    for path in [
+        "/sign-in",
+        "/sign-out",
+        "/streams",
+        "/busy",
+        "/api/nets/net-on-the-server/execution/state",
+    ] {
+        let answer = exchange(port, "GET", path, &[("Origin", outside)], "");
+        assert_eq!(answer.status, 404, "{path}");
+        assert_eq!(answer.header("access-control-allow-origin"), None, "{path}");
+    }
+    // Nor does the page name one: the page and its script hold no origin
+    // of their own, and take the API from the address.
+    for path in ["/", "/start.js"] {
+        let body = exchange(port, "GET", path, &[], "").body;
+        for host in ["localhost:", "127.0.0.1:"] {
+            assert!(!body.contains(host), "{path} names {host}");
+        }
+    }
 }

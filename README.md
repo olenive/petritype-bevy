@@ -955,11 +955,15 @@ server may answer `timeout` (it took the request and the net did not answer
 in time) or `net_busy` (enough requests already wait, and this one was not
 sent). Neither is a failure. The viewer keeps the state it has, and the
 status line and the inspector say `the net is busy` until the next answer
-or event. A state it is owed, the first or the one after a gap, is asked
-again no sooner than five seconds after each refusal. A step, press, start
-or stop answered `timeout` goes on and is not sent again: what it does
-arrives on the event stream. One answered `net_busy` was not sent, and may
-be pressed again.
+or event of the net. Every read refused so is asked again no sooner than
+five seconds after its refusal, and meanwhile the viewer begins no other
+read of its own accord, since each different read waits on the server
+behind the body: after a gap in the stream it asks the loaded net's state,
+and the inner nets' wait. What a person asks for goes at once. When the
+next answer or event comes, everything that waited is asked at once. A
+step, press, start or stop answered `timeout` goes on and is not sent
+again: what it does arrives on the event stream. One answered `net_busy`
+was not sent, and may be pressed again.
 
 Tokens that hold nets work over HTTP as over a pipe: descend, the side
 panel, a window and the peek, at any depth. The server relays an inner
@@ -1092,6 +1096,28 @@ It differs from the server in places, its filter above all:
 checked for the target, the stand-in is tested on the desktop, and the page
 is tested in browsers by the tests below.
 
+**The page for petritype-server itself.** With `--outside-api` and the
+API origin of a server outside it, the stand-in serves the page alone, on
+the loopback address and port 8770 as before, its policy naming that
+origin in `connect-src` where the stand-in's own API origin stands
+otherwise. Neither the stand-in's API nor its runner starts, so it offers
+no sign-in of its own. `--net-id`, the net's id on that server, is needed:
+
+```
+just build-browser
+just proof-server --outside-api http://localhost:8000 --net-id NET_ID
+```
+
+It prints the address to open,
+`http://localhost:8770/?api=http://localhost:8000&net=NET_ID&outside=1`.
+`outside=1` tells the page that the API is not the stand-in's: it offers
+no Sign in, Sign out or rounds button, the rounds counting the stand-in's
+event streams, and Shutdown and start again counts none. Sign in on the
+server in the same browser first, so that the browser holds the session
+cookie for its API origin. The server must answer the page's origin,
+`http://localhost:8770` (`--page-port` moves it), with the cross-origin
+headers `web/EMBEDDING.md` asks for under Fetches.
+
 #### The proof page's tests
 
 The page's tests are Playwright tests in `web/proof-tests`, a small Node
@@ -1116,13 +1142,18 @@ into `~/Library/Caches/ms-playwright`. `PROOF_ENGINES=chromium`, `webkit` or
 They check that the page loads under its policy and draws a net, that the
 policy refuses an inline script, that Step, Reset, Start and Stop change the
 net and the viewer follows, that the viewer stops and starts again on one
-page and shuts down and starts a second app with a clean console, that a
+page and shuts down and starts a second app with a clean console, that the
+canvas may leave the document and come back under another parent, stopped,
+parked under a hidden parent, running, or after a shutdown not waited for,
+and is drawn at its new parent's size, that a
 hidden page holds no stream, that an ended session ends the viewer without
 retries, that a busy net is waited out with the drawing kept and no ask
-faster than every five seconds, that without WebGL2 the status says so and
+faster than every five seconds, and asked at once when an event of the net
+ends the wait, that without WebGL2 the status says so and
 the canvas is left to the page, and a later start goes live, that a panic
 says `failed: `, that a read-only view sends nothing that changes the net
 whatever is pressed or clicked, the contract's functions and their refusals,
+that with `outside=1` the page offers none of the stand-in's own buttons,
 and whether a cross-site cookie works on loopback. A hidden
 page is emulated, since headless browsers keep every page visible: the
 tests make the page say it is hidden and hold its animation frames back, as

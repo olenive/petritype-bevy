@@ -41,6 +41,12 @@
 //! or `504 timeout`, sent to the runner a second after its answer (see
 //! [`api`]). [`StandIn::set_busy`] does the same in process.
 //!
+//! **The page alone, for a server outside it.** [`PageAlone`] serves the
+//! page's origin only, its policy naming an outside API origin, a
+//! petritype-server's, where the stand-in's own API origin stands
+//! otherwise; no API origin and no runner of the stand-in's start, so the
+//! page offers no sign-in of the stand-in's.
+//!
 //! It is a stand-in for one machine and one person: its random text (the
 //! nonce, the session, the token) is not drawn from a cryptographic
 //! generator, and it reads requests without limits on their size.
@@ -158,6 +164,11 @@ pub struct Config {
     /// Whether every request is logged, beside the streams' opening and
     /// closing, which always are.
     pub log: bool,
+    /// The API origin of a server outside the stand-in, as
+    /// [`outside_origin`] reads it: set, only the page's origin is served
+    /// ([`PageAlone`]), its policy naming this origin, and the fields of
+    /// the stand-in's own API and runner are not used.
+    pub outside_api: Option<String>,
 }
 
 impl Default for Config {
@@ -176,7 +187,121 @@ impl Default for Config {
             keepalive: Duration::from_secs(3),
             stream_limit: 24,
             log: true,
+            outside_api: None,
         }
+    }
+}
+
+/// An outside API origin as the command line gives it, `http://` or
+/// `https://` and a host with an optional port, a trailing slash dropped;
+/// `None` for anything else, a path, a query or user information included.
+pub fn outside_origin(text: &str) -> Option<String> {
+    let origin = text.strip_suffix('/').unwrap_or(text);
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    // A host is a name or an IPv4 address, or an IPv6 one in brackets.
+    let (host_ok, after) = match rest.strip_prefix('[') {
+        Some(inside) => {
+            let (address, after) = inside.split_once(']')?;
+            let ok =
+                !address.is_empty() && address.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
+            (ok, after)
+        }
+        None => {
+            let end = rest.find(':').unwrap_or(rest.len());
+            let host = &rest[..end];
+            let ok = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+            (ok, &rest[end..])
+        }
+    };
+    let port_ok = match after.strip_prefix(':') {
+        None => after.is_empty(),
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port > 0)
+        }
+    };
+    (host_ok && port_ok).then(|| origin.to_string())
+}
+
+/// The page's origin alone, for a server outside the stand-in: the page and
+/// the bundle under a policy that names the outside API origin, on the
+/// loopback address, listening until the process exits.
+pub struct PageAlone {
+    site: Arc<Site>,
+    page_port: u16,
+    net_id: String,
+    v6: bool,
+}
+
+impl PageAlone {
+    /// Listens on the page's port, on `127.0.0.1` and, if it can, `::1`,
+    /// for the page `config` names, its policy naming the API origin `api`.
+    pub fn start(config: &Config, api: &str) -> Result<PageAlone, String> {
+        let page4 = TcpListener::bind(("127.0.0.1", config.page_port))
+            .map_err(|error| format!("127.0.0.1 port {}: {error}", config.page_port))?;
+        let page_port = page4
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let page6 = TcpListener::bind(("::1", page_port)).ok();
+        let v6 = page6.is_some();
+        let site = Arc::new(Site {
+            page: config.page_dir.clone(),
+            bundle: config.bundle_dir.clone(),
+            api: api.to_string(),
+            log: config.log,
+        });
+        let serve_page: Arc<dyn Fn(TcpStream) + Send + Sync> = {
+            let site = Arc::clone(&site);
+            Arc::new(move |connection| page::serve(&site, &connection))
+        };
+        for listener in [Some(page4), page6].into_iter().flatten() {
+            accept(listener, Arc::clone(&serve_page));
+        }
+        Ok(PageAlone {
+            site,
+            page_port,
+            net_id: config.net_id.clone(),
+            v6,
+        })
+    }
+
+    /// The page's origin, `http://localhost:<port>`.
+    pub fn page_origin(&self) -> String {
+        format!("http://localhost:{}", self.page_port)
+    }
+
+    /// The outside API origin the page's policy names.
+    pub fn api_origin(&self) -> &str {
+        &self.site.api
+    }
+
+    /// The page's port.
+    pub fn port(&self) -> u16 {
+        self.page_port
+    }
+
+    /// The address to open: the page, told the outside API origin, the net,
+    /// and that the API is not the stand-in's (`outside=1`), so that it
+    /// offers no sign-in and no count of the stand-in's event streams.
+    pub fn page_url(&self) -> String {
+        format!(
+            "{}/?api={}&net={}&outside=1",
+            self.page_origin(),
+            self.site.api,
+            self.net_id
+        )
+    }
+
+    /// Whether the IPv6 loopback address is listened on too.
+    pub fn on_v6(&self) -> bool {
+        self.v6
     }
 }
 

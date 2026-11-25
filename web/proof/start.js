@@ -1,15 +1,20 @@
 // The proof page's start-up module, a hosting page as web/EMBEDDING.md
 // describes one. It reads what to watch from the page's address
-// (`?api=...&net=...`, and `stream_hidden=1`, `theme=light|dark` and
-// `read_only=1`), loads the bundle, starts the viewer on the canvas with
-// those options, follows its status by the event on the canvas, and wires
-// the buttons. No inline script, no eval, no worker: the page's policy
-// allows none.
+// (`?api=...&net=...`, and `stream_hidden=1`, `theme=light|dark`,
+// `read_only=1` and `outside=1`), loads the bundle, starts the viewer on the
+// canvas with those options, follows its status by the event on the
+// canvas, and wires the buttons. No inline script, no eval, no worker: the
+// page's policy allows none.
 
 const params = new URLSearchParams(location.search);
 const api = params.get("api") ?? "";
 const net = params.get("net") ?? "";
 const yes = (name) => ["1", "true", "yes"].includes(params.get(name) ?? "");
+// The API is a petritype-server's, outside the stand-in, as the stand-in's
+// `--outside-api` prints the address: signing in is that server's, and it
+// keeps no count of event streams for the page to read, so the page offers
+// neither Sign in and Sign out nor the rounds that count streams.
+const outside = yes("outside");
 
 /** The options every start passes: the address's, as a real page would. */
 function options() {
@@ -79,7 +84,11 @@ function wireLinks() {
   const back = encodeURIComponent(location.href);
   const signIn = document.getElementById("sign-in");
   const signOut = document.getElementById("sign-out");
-  if (api) {
+  if (outside) {
+    signIn.hidden = true;
+    signOut.hidden = true;
+    document.getElementById("rounds").hidden = true;
+  } else if (api) {
     signIn.href = `${api}/sign-in?return=${back}`;
     signOut.href = `${api}/sign-out?return=${back}`;
   } else {
@@ -106,7 +115,9 @@ async function stop() {
 async function restart() {
   await viewer.shutdown();
   log(`shutdown: the app has ended, the status says ${status()}`);
-  log(`after shutdown: ${(await streams()).open} event stream(s) open at the stand-in`);
+  if (!outside) {
+    log(`after shutdown: ${(await streams()).open} event stream(s) open at the stand-in`);
+  }
   start();
   const live = await until(() => status() === "live", 10000);
   log(`after start: viewer ${status()}${live ? "" : " (not live after 10 s)"}`);
@@ -207,7 +218,9 @@ async function load() {
   wire("stop", stop);
   wire("start", start);
   wire("restart", restart);
-  wire("rounds", () => rounds(25));
+  if (!outside) {
+    wire("rounds", () => rounds(25));
+  }
   try {
     const said = start();
     if (said.startsWith("failed: ")) {

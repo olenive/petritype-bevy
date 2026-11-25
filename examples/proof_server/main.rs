@@ -22,6 +22,10 @@
 //! PETRITYPE_TOKEN=<token> cargo run --example remote --features http -- --server http://localhost:8771 --net <net id>
 //! ```
 //!
+//! With `--outside-api ORIGIN` and `--net-id ID` it serves the page alone,
+//! for a petritype-server at `ORIGIN`: the page's policy names that origin,
+//! and neither the stand-in's API nor its runner starts.
+//!
 //! Not production code: it is for one person on one machine.
 
 use std::path::PathBuf;
@@ -31,7 +35,7 @@ use std::time::Duration;
 
 mod stand_in;
 
-use stand_in::{Config, Held, StandIn};
+use stand_in::{Config, Held, PageAlone, StandIn};
 
 const USAGE: &str = "\
 usage: cargo run --example proof_server -- [OPTIONS]
@@ -47,37 +51,67 @@ usage: cargo run --example proof_server -- [OPTIONS]
   --cross-site-cookie   the session cookie is SameSite=None; Secure instead of SameSite=Lax
   --pace-ms MS          the least time a body takes, so that a running net can be followed (200)
   --quiet               log the event streams only, not every request
+  --outside-api ORIGIN  the API origin of a petritype-server outside the stand-in, for example
+                        http://localhost:8000: the page alone is served, its policy naming ORIGIN,
+                        and the stand-in's API and runner do not start; needs --net-id, the net's
+                        id on that server, and the flags of the stand-in's API and runner are unused
 
 Both origins listen on 127.0.0.1, and on ::1 too where the machine has it.";
 
-/// Reads the command line, or says why it cannot: `Err(true)` for
-/// `--help`, `Err(false)` for anything not understood.
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, bool> {
+/// Why the command line is not run.
+enum Refusal {
+    /// `--help`.
+    Help,
+    /// Something not understood.
+    Unread,
+    /// Something missing, in these words.
+    Needs(&'static str),
+}
+
+/// Reads the command line, or says why it cannot.
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, Refusal> {
     let mut config = Config::default();
+    let mut net_id_given = false;
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(false);
+        let mut value = || args.next().ok_or(Refusal::Unread);
+        let unread = |_| Refusal::Unread;
         match arg.as_str() {
-            "--help" | "-h" => return Err(true),
+            "--help" | "-h" => return Err(Refusal::Help),
             "--page" => config.page_dir = PathBuf::from(value()?),
             "--bundle" => config.bundle_dir = PathBuf::from(value()?),
-            "--page-port" => config.page_port = value()?.parse().map_err(|_| false)?,
-            "--api-port" => config.api_port = value()?.parse().map_err(|_| false)?,
-            "--net" => config.net = Held::named(&value()?).ok_or(false)?,
-            "--net-id" => config.net_id = value()?,
+            "--page-port" => config.page_port = value()?.parse().map_err(unread)?,
+            "--api-port" => config.api_port = value()?.parse().map_err(unread)?,
+            "--net" => config.net = Held::named(&value()?).ok_or(Refusal::Unread)?,
+            "--net-id" => {
+                config.net_id = value()?;
+                net_id_given = true;
+            }
             "--token" => config.token = Some(value()?),
             "--api-host" => {
                 config.api_host = value()?;
                 if !matches!(config.api_host.as_str(), "localhost" | "127.0.0.1") {
-                    return Err(false);
+                    return Err(Refusal::Unread);
                 }
             }
             "--cross-site-cookie" => config.cross_site_cookie = true,
             "--pace-ms" => {
-                config.pace = Duration::from_millis(value()?.parse().map_err(|_| false)?);
+                config.pace = Duration::from_millis(value()?.parse().map_err(unread)?);
             }
             "--quiet" => config.log = false,
-            _ => return Err(false),
+            "--outside-api" => {
+                let origin = stand_in::outside_origin(&value()?).ok_or(Refusal::Needs(
+                    "--outside-api takes an origin: http:// or https:// and a host, a port or none, \
+                     with no path",
+                ))?;
+                config.outside_api = Some(origin);
+            }
+            _ => return Err(Refusal::Unread),
         }
+    }
+    if config.outside_api.is_some() && !net_id_given {
+        return Err(Refusal::Needs(
+            "--outside-api needs --net-id, the net's id on that server",
+        ));
     }
     Ok(config)
 }
@@ -85,11 +119,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, bool> {
 fn main() -> ExitCode {
     let config = match parse(std::env::args().skip(1)) {
         Ok(config) => config,
-        Err(help) => {
+        Err(refusal) => {
+            if let Refusal::Needs(words) = refusal {
+                eprintln!("{words}.\n");
+            }
             eprintln!("{USAGE}");
-            return ExitCode::from(if help { 0 } else { 2 });
+            return ExitCode::from(if matches!(refusal, Refusal::Help) {
+                0
+            } else {
+                2
+            });
         }
     };
+    if let Some(api) = config.outside_api.clone() {
+        return page_alone(&config, &api);
+    }
     let (page_dir, bundle_dir, held) = (
         config.page_dir.clone(),
         config.bundle_dir.clone(),
@@ -149,6 +193,53 @@ fn main() -> ExitCode {
         println!(
             "No bundle at {}: `just build-browser` makes it, with wasm-bindgen 0.2.128.",
             bundle_dir.display()
+        );
+    }
+    loop {
+        thread::park();
+    }
+}
+
+/// Serves the page alone for the server at the API origin `api`, says what
+/// to open, and listens until the process is ended.
+fn page_alone(config: &Config, api: &str) -> ExitCode {
+    let page = match PageAlone::start(config, api) {
+        Ok(page) => page,
+        Err(error) => {
+            eprintln!("the page could not be served: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let v6 = if page.on_v6() {
+        "127.0.0.1 and ::1"
+    } else {
+        "127.0.0.1"
+    };
+    println!("The proof page for a petritype-server outside the stand-in, on {v6} only:");
+    println!(
+        "  the page's origin, port {}: {} and the bundle {} under /bundle/",
+        page.port(),
+        config.page_dir.display(),
+        config.bundle_dir.display()
+    );
+    println!(
+        "  its policy names the API origin {} in connect-src; the stand-in's own API and runner \
+         are not started",
+        page.api_origin()
+    );
+    println!();
+    println!("Sign in on that server in this browser first, then open this:");
+    println!("  {}", page.page_url());
+    println!(
+        "That server must answer this page's origin, {}, with Access-Control-Allow-Origin set to it \
+         and Access-Control-Allow-Credentials: true (web/EMBEDDING.md, Fetches).",
+        page.page_origin()
+    );
+    println!();
+    if !config.bundle_dir.join("browser.js").is_file() {
+        println!(
+            "No bundle at {}: `just build-browser` makes it, with wasm-bindgen 0.2.128.",
+            config.bundle_dir.display()
         );
     }
     loop {

@@ -38,6 +38,7 @@
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 mod browser;
+mod busy;
 pub(crate) mod drive;
 #[cfg(feature = "http")]
 mod http;
@@ -64,6 +65,7 @@ use petritype::{Filter, KeyValue, Keys, PlaceId, TokenId};
 use serde_json::{Value, json};
 
 use crate::reader::PressStatus;
+use busy::Owed;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use browser::BrowserTransport;
@@ -93,8 +95,9 @@ const PAGE: usize = 200;
 const SYNCING: &Phase = &Phase::Syncing;
 /// What the status says while the net is busy in a transition body.
 const BUSY: &str = "the net is busy";
-/// The least wait before a whole state a busy net refused is asked again,
-/// counted from the refusal, whatever the refusal was.
+/// The least wait before a read a busy net refused is asked again, counted
+/// from the refusal, whatever the refusal was, while the net is still busy
+/// (`busy`).
 const BUSY_RETRY: Duration = Duration::from_secs(5);
 /// The code of an answer the net did not give in time: a relay took the
 /// request, and the net, running a transition body, did not answer within
@@ -447,10 +450,10 @@ pub(crate) struct Followed {
     pub(crate) mirror: Mirror,
     /// The id of the most recent `get_state` of it, while it is unanswered.
     awaiting_state: Option<String>,
-    /// When the whole state is asked again, by the time [`RemoteNet`] was
-    /// last given, after a busy net refused it; set, the net is syncing,
-    /// and nothing else asks for its state meanwhile.
-    owed: Option<Duration>,
+    /// A whole state owed while the net is busy (`busy`): refused, or
+    /// wanted and waiting for the busy time to end. Set, the net is
+    /// syncing, and nothing else asks for its state meanwhile.
+    owed: Option<Owed>,
     /// The places with a `get_place_tokens` in the air.
     paging: HashSet<PlaceId>,
     /// The `get_token` answers of this generation.
@@ -460,6 +463,9 @@ pub(crate) struct Followed {
     /// The tokens whose `get_token` failed in this generation, which are
     /// not asked again: the selection would otherwise ask every frame.
     unfetchable: HashSet<TokenId>,
+    /// The tokens whose `get_token` a busy net refused, and when each may
+    /// be asked again while it is still busy.
+    values_owed: HashMap<TokenId, Owed>,
     /// The `distinct` answers of this generation, by key.
     distinct: HashMap<String, Vec<KeyValue>>,
     /// The version each key's `distinct` was last asked at, so that it is
@@ -467,6 +473,9 @@ pub(crate) struct Followed {
     distinct_asked: HashMap<String, u64>,
     /// The keys with a `distinct` in the air.
     distinct_fetching: HashSet<String>,
+    /// The keys whose `distinct` is owed while the net is busy: refused, or
+    /// asked of the connection's own accord and waiting.
+    distinct_owed: BTreeMap<String, Owed>,
     /// The answer to the last `query` of this generation.
     query_answer: Option<QueryAnswer>,
     /// Whether the connection projects this net through a filter
@@ -532,6 +541,7 @@ impl Followed {
         self.token_values.clear();
         self.fetching.clear();
         self.unfetchable.clear();
+        self.values_owed.clear();
     }
 
     /// Forgets the `distinct` and `query` answers: they were about another
@@ -540,6 +550,7 @@ impl Followed {
         self.distinct.clear();
         self.distinct_asked.clear();
         self.distinct_fetching.clear();
+        self.distinct_owed.clear();
         self.query_answer = None;
     }
 }
@@ -878,11 +889,13 @@ impl RemoteNet {
 
     /// `the net is busy` while the net is busy in a transition body, as the
     /// last answer said (`timeout` or `net_busy`): from that answer until
-    /// the next answer or notification arrives. It is no failure of the net
-    /// or of the connection: the state the connection has is kept, a whole
-    /// state the net refused is asked again no sooner than five seconds
-    /// after each refusal, and a step, press, start or stop the net did not
-    /// answer in time goes on, its notifications coming in their time.
+    /// the next answer of the net or notification of it arrives. It is no
+    /// failure of the net or of the connection: the state the connection
+    /// has is kept, a read the net refused is asked again no sooner than
+    /// five seconds after each refusal, or as soon as the busy time is
+    /// over, no other read begins of the connection's own accord meanwhile,
+    /// and a step, press, start or stop the net did not answer in time goes
+    /// on, its notifications coming in their time.
     pub fn busy(&self) -> Option<&str> {
         (self.busy && !self.is_closed()).then_some(BUSY)
     }
@@ -927,15 +940,12 @@ impl RemoteNet {
 
     /// Whether the connection waits on something that may change what is
     /// shown at a time of its own: a request sent and not yet answered, or
-    /// the state a busy net is to be asked again for at its time. An app
+    /// a read a busy net refused, to be asked again at its time. An app
     /// that draws only on change keeps drawing while it waits, so that an
     /// answer a transport holds back for its notifications, and a wait that
     /// ends with no line arriving, are drawn in their time.
     pub fn is_waiting(&self) -> bool {
-        !self.is_closed()
-            && (!self.pending.is_empty()
-                || self.outer.owed.is_some()
-                || self.inner.values().any(|view| view.net.owed.is_some()))
+        !self.is_closed() && (!self.pending.is_empty() || self.owes_later())
     }
 
     /// The runtime behind the net, `"python"` or `"rust"`, once the process
@@ -1223,25 +1233,56 @@ impl RemoteNet {
     /// `distinct` (protocol §13.3), unless one is in the air, it was asked
     /// already at this marking version, or the connection is not live. The
     /// answer is read by [`distinct_answer`](RemoteNet::distinct_answer).
+    /// It is asked by hand: it goes while the net is busy too, and one a
+    /// busy net refused is asked again no sooner than five seconds after,
+    /// or once the busy time is over.
     ///
     /// The mirror knows every token's keys only when it knows every token;
     /// a place holding more than its state listed (DESIGN §4.3) is why this
     /// exists. The filter bar asks once per key when it opens.
     pub fn fetch_distinct(&mut self, key: &str) {
+        self.ask_distinct(key, true);
+    }
+
+    /// [`fetch_distinct`](RemoteNet::fetch_distinct), asked by hand (the
+    /// filter bar opening) or of the connection's own accord (the net shown
+    /// changing under the open bar). One of its own accord waits while the
+    /// net is busy, and goes once the busy time is over.
+    pub(crate) fn ask_distinct(&mut self, key: &str, by_hand: bool) {
         if !self.is_live() {
             return;
         }
         let scope = self.canvas_scope();
+        let (now, busy) = (self.now, self.busy);
         let net = self.canvas();
         let version = net.mirror.marking_version;
         if net.distinct_fetching.contains(key) || net.distinct_asked.get(key) == Some(&version) {
             return;
         }
-        let pending = Pending::Distinct(scope, key.to_string(), net.mirror.generation);
+        let owed = net.distinct_owed.get(key).copied();
+        if !by_hand && !owed.map_or(!busy, |owed| owed.due(now, busy)) {
+            if owed.is_none()
+                && let Some(net) = self.followed_mut(scope)
+            {
+                net.distinct_owed.insert(key.to_string(), Owed::Free);
+            }
+            return;
+        }
+        self.send_distinct(scope, key);
+    }
+
+    /// Sends `distinct` for `key` of one net, whatever was asked before.
+    fn send_distinct(&mut self, scope: Scope, key: &str) {
+        let Some(net) = self.followed(scope) else {
+            return;
+        };
+        let (version, generation) = (net.mirror.marking_version, net.mirror.generation);
+        let pending = Pending::Distinct(scope, key.to_string(), generation);
         let params = self.addressed(scope, json!({ "key": key }));
         if self.send_quietly("distinct", params, pending).is_some()
             && let Some(net) = self.followed_mut(scope)
         {
+            net.distinct_owed.remove(key);
             net.distinct_fetching.insert(key.to_string());
             net.distinct_asked.insert(key.to_string(), version);
         }
@@ -1517,7 +1558,8 @@ impl RemoteNet {
     /// connection projects anything. Then, when the address it projects has
     /// no filter, or another, the relay has lost the projection: it is set
     /// again, and the net's state read again through it, superseding the
-    /// read the stream's reopen asked for. The clears go first, so that
+    /// read the stream's reopen asked for; an inner net's waits while the
+    /// net is busy, as the reopen's does. The clears go first, so that
     /// every read after them, which waits for them, sees the right filters.
     fn on_projection(&mut self, held: &[HeldFilter]) {
         // The projection standing on this connection, if any: its net, its
@@ -1553,11 +1595,11 @@ impl RemoteNet {
             if let Some(net) = self.followed_mut(scope) {
                 net.filter_request = sent;
             }
-            self.resync(scope);
+            self.resync_of_its_own(scope);
         }
         for scope in reread {
             if scope != Scope::Outer || matches!(self.phase, Phase::Live | Phase::Syncing) {
-                self.resync(scope);
+                self.resync_of_its_own(scope);
             }
         }
     }
@@ -1908,18 +1950,24 @@ impl RemoteNet {
 
     /// Asks for a token's full value in one net, unless it is known
     /// already, asked for, refused in this generation, or the net's state
-    /// is not in. While the net is busy it waits: the selection asks every
-    /// frame, and a busy net is not asked faster for being busy.
+    /// is not in. The selection asks every frame: while the net is busy a
+    /// token's first ask goes, a person having selected it, and one a busy
+    /// net refused waits five seconds, or for the busy time to be over, so
+    /// that a busy net is not asked faster for being busy. The connection
+    /// asks it of its own accord only while it handles an event of the
+    /// net, which has ended the busy time.
     fn fetch_token_in(&mut self, scope: Scope, token: TokenId) {
-        if !self.holds_state(scope) || self.busy {
+        if !self.holds_state(scope) {
             return;
         }
+        let (now, busy) = (self.now, self.busy);
         let Some(net) = self.followed(scope) else {
             return;
         };
         if net.token_values.contains_key(&token)
             || net.fetching.contains(&token)
             || net.unfetchable.contains(&token)
+            || !busy::may_ask_for_a_person(net.values_owed.get(&token).copied(), now, busy)
         {
             return;
         }
@@ -1928,6 +1976,7 @@ impl RemoteNet {
         if self.send_quietly("get_token", params, pending).is_some()
             && let Some(net) = self.followed_mut(scope)
         {
+            net.values_owed.remove(&token);
             net.fetching.insert(token);
         }
     }
@@ -2007,40 +2056,6 @@ impl RemoteNet {
         }
     }
 
-    /// Asks again for every whole state a busy net owes whose time has
-    /// come, by the time the frame was given.
-    fn ask_owed(&mut self) {
-        let now = self.now;
-        let due = |net: &Followed| net.owed.is_some_and(|at| at <= now);
-        let mut scopes: Vec<Scope> = Vec::new();
-        if due(&self.outer) {
-            scopes.push(Scope::Outer);
-        }
-        scopes.extend(
-            self.inner
-                .iter()
-                .filter(|(_, view)| due(&view.net))
-                .map(|(&id, _)| Scope::Inner(id)),
-        );
-        for scope in scopes {
-            if let Some(net) = self.followed_mut(scope) {
-                net.owed = None;
-            }
-            debug!("asking a busy net for its state again");
-            self.fetch_state(scope);
-        }
-    }
-
-    /// A whole state of one net was refused by a busy net: it is asked
-    /// again no sooner than five seconds from now, and the net is syncing
-    /// until then, its mirror kept as it was.
-    fn owe_state(&mut self, scope: Scope) {
-        let at = self.now + BUSY_RETRY;
-        if let Some(net) = self.followed_mut(scope) {
-            net.owed = Some(at);
-        }
-    }
-
     /// Reads a response by what its request was for.
     fn on_response(&mut self, id: String, outcome: Result<Value, wire::ErrorBody>) {
         // A request's notifications come before its answer (protocol §3):
@@ -2052,16 +2067,17 @@ impl RemoteNet {
             return;
         };
         // The status says the net is busy from such an answer until the
-        // next answer or notification.
+        // next answer of the net or notification. An answer to `set_filter`
+        // says nothing of the net: a relay keeps the filter itself and
+        // answers it at once, busy or not, and a pipe is never busy.
         let busy = matches!(&outcome, Err(error) if says_busy(error));
         if let Err(error) = &outcome
             && busy
         {
             info!("the net is busy: {error}");
         }
-        if self.busy != busy {
-            self.busy = busy;
-            self.revision += 1;
+        if !matches!(pending, Pending::SetFilter(..)) {
+            self.note_busy(busy);
         }
         match (pending, outcome) {
             (Pending::Describe, Ok(result)) => self.on_described(result),
@@ -2274,6 +2290,7 @@ impl RemoteNet {
         generation: u64,
         outcome: Result<Value, wire::ErrorBody>,
     ) {
+        let refused = self.refused_now();
         let Some(net) = self
             .followed_mut(scope)
             .filter(|net| net.mirror.generation == generation)
@@ -2284,8 +2301,11 @@ impl RemoteNet {
         net.fetching.remove(&token);
         let result = match outcome {
             Ok(result) => result,
-            // Asked again once the net is no longer busy.
-            Err(error) if says_busy(&error) => return,
+            // Asked again in five seconds, or once the busy time is over.
+            Err(error) if says_busy(&error) => {
+                net.values_owed.insert(token, refused);
+                return;
+            }
             Err(error) => {
                 if let (Scope::Inner(view), "unknown_net") = (scope, error.code.as_str()) {
                     return self.inner_gone(view, inner::GONE.to_string());
@@ -2334,6 +2354,7 @@ impl RemoteNet {
         generation: u64,
         outcome: Result<Value, wire::ErrorBody>,
     ) {
+        let refused = self.refused_now();
         let Some(net) = self
             .followed_mut(scope)
             .filter(|net| net.mirror.generation == generation)
@@ -2344,6 +2365,11 @@ impl RemoteNet {
         net.distinct_fetching.remove(&key);
         let result = match outcome {
             Ok(result) => result,
+            // Asked again in five seconds, or once the busy time is over.
+            Err(error) if says_busy(&error) => {
+                net.distinct_owed.insert(key, refused);
+                return;
+            }
             Err(error) => {
                 // The mirror's own values stand in; asked again at the next
                 // version, not before.
@@ -2458,16 +2484,17 @@ impl RemoteNet {
     /// gone (protocol §12.6): every inner view closes, and the canvas goes
     /// back up if it showed one.
     ///
-    /// An event of the net ends what the status said of a busy net. A
-    /// `projection` and a `stream_gap` do not: they are a relay's word on
-    /// the connection, not the net's.
+    /// An event of the net ends the busy time, and with it what the status
+    /// said of a busy net: every read owed or waiting goes at the end of
+    /// the frame's lines. A `projection` and a `stream_gap` do not: they are
+    /// a relay's word on the connection, not the net's.
     fn on_notification(&mut self, notification: Notification) {
         let the_nets = !matches!(
             notification,
             Notification::Projection { .. } | Notification::StreamGap { .. }
         );
-        if the_nets && std::mem::take(&mut self.busy) {
-            self.revision += 1;
+        if the_nets && self.busy {
+            self.end_busy();
         }
         let running = notification.running();
         let was_running = self.outer.mirror.running;
@@ -2532,7 +2559,8 @@ impl RemoteNet {
             Notification::StreamGap { reason } => {
                 // A relay lost part of the stream: what was missed is
                 // unknown, so the whole state is fetched again (DESIGN §4.2),
-                // of every net followed.
+                // of every net followed: the loaded net's at once, the
+                // others' once the net is no longer busy.
                 info!("stream gap: {reason}");
                 self.log_line(format!("stream gap: {reason}"));
                 match self.phase {
@@ -2551,7 +2579,7 @@ impl RemoteNet {
                     .map(|(&id, _)| id)
                     .collect();
                 for id in live {
-                    self.fetch_state(Scope::Inner(id));
+                    self.resync_of_its_own(Scope::Inner(id));
                 }
                 self.reread_every_recorded();
             }

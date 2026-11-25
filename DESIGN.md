@@ -502,16 +502,40 @@ filter gate, the naps between reconnects and the reading of bytes.
   net or the worker. The connection keeps the state it has, and its status
   (`RemoteNet::status`, which the status line, the inspector's
   `connection:` row and the proof page's `viewer_status()` show) says `the
-  net is busy` after the phase from that answer until the next answer or
-  the next event of the net; a relay's `projection` or a `stream_gap` is
-  not one. A `get_state` it is owed, the first or the one after a gap, of
-  the loaded net or of an inner view, is not answered by closing: the net
-  stays syncing, its mirror as it was and no notification applied to it,
-  and it is asked again at the first frame five seconds after the refusal
-  by the app's real clock (`Time<Real>`), never sooner, whatever else asks
-  for it meanwhile, and never faster for having been refused. A `get_token`
-  refused so is not marked unfetchable, and the selection's token waits
-  while the net is busy. A `step` answered either way lets the stepper go
+  net is busy` after the phase from that answer until the next answer of
+  the net or its next event; a relay's `projection` or a `stream_gap` is
+  not one, nor is the answer to a `set_filter`, which a relay keeps and
+  answers itself. A `get_state` refused so, of the loaded net or of an
+  inner view, is not answered by closing: the net stays syncing, its
+  mirror as it was and no notification applied to it. Every read a busy net
+  refused (a state, a `get_token`, a peek, `distinct`, a recorded inner
+  net's state) is owed, kept as it was (a `get_token` is not marked
+  unfetchable, a record keeps what came for it), and asked again at the
+  first frame five seconds after its refusal by the app's real clock
+  (`Time<Real>`), never sooner while the net is still busy, whatever else
+  asks for it meanwhile (`busy::Owed`). **Decided 2026-11-25**, on the
+  server's word that each different read waits behind the body as a
+  request of its own, and that at sixteen such the worker refuses every
+  request to the net, the owner's step among them: while the net is busy
+  the viewer begins no read of its own accord that it does not owe. After
+  a gap in the stream the loaded net's state is asked at once, one read
+  whose params never change, since the gap may have taken the event that
+  said the body ended; each inner view's state and each recorded inner
+  net's (§3.14) wait, and so does `distinct` for a net shown anew under the
+  open filter bar. A read asked for a person goes at once: by hand, and the
+  first ask of the selected token's value and of a peek into its net,
+  which the inspector repeats every frame. When the busy time ends, every
+  read owed or waiting is asked in that frame, whatever is left of its
+  five seconds. The other reads the viewer makes of its own accord (a page
+  of a place, a count under a projection, a probe, a token's nets, a
+  recorded net's first state) come while it handles an event of the net,
+  which has ended the busy time already. `src/remote/busy.rs` has the rule
+  and its tests. (Until then a gap while the net was busy asked every inner
+  view's and every recorded net's state at once, again at every gap, a
+  refused peek was asked again every frame, a refused record was dropped,
+  a selected token's value waited for the busy time to end, an answer to
+  `set_filter` ended it, and an event of the net ended the words but not
+  the wait.) A `step` answered either way lets the stepper go
   (`Outcome::StepBusy`, back to `Ready`, Repeat Step to idle) and is not
   sent again; a `start` answered `timeout` leaves the mode at Activate, and
   one answered `net_busy` puts it back to idle so that it may be pressed
@@ -619,6 +643,14 @@ filter gate, the naps between reconnects and the reading of bytes.
   the viewer draws with`, the page's canvas untouched; a panic later says
   `failed: the viewer stopped on an error: ` and its message, through the
   hook the example installs once per page, and logs it with its stack. The
+  canvas may leave the document and come back, the same element under
+  another parent, as a single-page app keeps one canvas for the life of
+  its document: while it has no parent, or one with `display: none`, the
+  window's fit to its parent leaves it 1 by 1 pixels, and under a parent
+  again it takes that parent's size; the app stays on the element it was
+  built on, whatever a later start's selector finds (`web/EMBEDDING.md`,
+  "When the canvas leaves the document", which `13-canvas-leaves.spec.js`
+  checks in the three engines). The
   bundle no longer reads the page's address: the proof page's own script,
   `start.js`, reads `api`, `net`, `theme`, `read_only` and `stream_hidden`
   and passes them as options, and follows the status by the event. The
@@ -645,8 +677,9 @@ filter gate, the naps between reconnects and the reading of bytes.
   (`RequestRedraw`) while anything moves or waits: a token's `Tween` or
   one waiting for its slot, a flash of any kind, a history disc's
   `Motion`, a run mode or a step in hand, a body on a thread of the app's,
-  a request not yet answered or a busy net's state owed, a line that moved
-  what is shown, the history playing, a note on a status line, a bar
+  a request not yet answered or a read a busy net refused, owed at a time
+  still to come, a line that moved what is shown, the history playing, a
+  note on a status line, a bar
   button's key tooltip still to show, a change of theme or mode, the
   thumbnail's pulse while the panel is open; and for one frame after the
   last of them. Only slow glows left (the thumbnail's ember and flow, the
@@ -688,7 +721,12 @@ filter gate, the naps between reconnects and the reading of bytes.
   `answer=timeout`) makes the next `N` routes it would pass to the runner,
   the filter route aside, answer as a busy net, `503 net_busy` and not
   sent, or `504 timeout` at once and sent to the runner a second later, its
-  answer discarded. `GET /busy` says how many are left.
+  answer discarded. `GET /busy` says how many are left. Since 2026-11-25,
+  for a first run against petritype-server itself, `--outside-api ORIGIN`
+  with `--net-id ID` serves the page's origin alone (`PageAlone`), its
+  policy naming that origin where the stand-in's API origin stands, and
+  starts neither the API nor the runner; the address it prints carries
+  `outside=1`, on which the page offers no Sign in, Sign out or rounds.
   `tests/proof_server.rs` drives it with `HttpTransport` and over plain
   sockets.
 

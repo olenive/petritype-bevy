@@ -70,6 +70,28 @@ test("1. the page's Sign in link sets the cookie and the page comes back live", 
   expect(await page.evaluate(() => document.cookie)).toBe("");
 });
 
+test("1. with outside=1, as for a server outside the stand-in, the page offers no Sign in, Sign out or rounds", async ({
+  page,
+  viewer,
+}) => {
+  // The stand-in's own API stands in for the outside server here.
+  await viewer.live({ outside: "1" });
+  for (const hidden of ["#sign-in", "#sign-out", "#rounds"]) {
+    expect(await page.isHidden(hidden), `${hidden} is hidden`).toBe(true);
+  }
+  for (const shown of ["#stop", "#start", "#restart"]) {
+    expect(await page.isEnabled(shown), `${shown} is offered`).toBe(true);
+  }
+  // Shutdown and start again asks nothing of the stand-in's own count of
+  // streams, which an outside server does not keep.
+  const mark = viewer.netMark();
+  await page.click("#restart");
+  await expect.poll(() => page.textContent("#log"), { timeout: 20000 }).toMatch(/after start: viewer live/);
+  expect(viewer.requested(mark, /\/streams$/)).toEqual([]);
+  expect(await page.textContent("#log")).not.toMatch(/failed/);
+  expect(viewer.errors()).toEqual([]);
+});
+
 test("2. breach.html: the inline script without the nonce is refused and reported", async ({
   page,
   standIn,

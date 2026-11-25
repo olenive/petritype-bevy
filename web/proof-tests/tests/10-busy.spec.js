@@ -3,8 +3,8 @@
 // the net runs a body that does not end: `503 net_busy`, the request not
 // sent, or `504 timeout`, the request taken and going on. Neither is a
 // failure: the viewer keeps what it has, says the net is busy, asks for an
-// owed state no sooner than five seconds after each refusal, and sends no
-// step again.
+// owed state no sooner than five seconds after each refusal, or at once
+// when an event of the net ends the busy time, and sends no step again.
 
 const { colourStats } = require("../lib/png.js");
 const { keep, keepFile } = require("../lib/results.js");
@@ -146,5 +146,52 @@ test("10. a step a busy net did not answer is not sent again, what it does arriv
     timedOut,
     steps: viewer.requested(again, stepAsk).map((ask) => ask.status ?? null),
   });
+  expect(onlyBusyStatuses(viewer.errors()), JSON.stringify(viewer.errors())).toBe(true);
+});
+
+test("10. an event of the net ends the busy time, and the state it owes is asked at once, not five seconds after the refusal", async ({
+  viewer,
+  standIn,
+  browserName,
+}) => {
+  await viewer.live();
+
+  // Hidden and shown again: the state read after the stream's reopening
+  // meets a busy net, once, and is owed.
+  await viewer.emulateHidden(true);
+  expect(await until(async () => (await standIn.streams()).open === 0, 3000)).toBe(true);
+  expect(await standIn.busy("net_busy", 1)).toEqual({ answer: "net_busy", left: 1 });
+  const shownAt = viewer.netMark();
+  await viewer.emulateHidden(false);
+  await viewer.untilStatus("syncing, the net is busy", 10000);
+  expect(await standIn.busyNow()).toEqual({ answer: null, left: 0 });
+
+  // A step made on the server: its events on the stream are the net's,
+  // and end the busy time.
+  const steppedAt = Date.now();
+  expect((await standIn.api("POST", "/execution/step")).status).toBe(200);
+  await viewer.untilStatus("live", 10000);
+  // The refusal, then the ask the event brought. The state read while the
+  // step's events still arrive may be read again after it, by the version
+  // rule, as after any gap.
+  await expect
+    .poll(() => viewer.requested(shownAt, stateFetch).slice(0, 2).map((ask) => ask.status ?? null), {
+      timeout: 5000,
+    })
+    .toEqual([503, 200]);
+  const asks = viewer.requested(shownAt, stateFetch);
+  const waited = asks[1].at - asks[0].answeredAt;
+  const state = await standIn.state();
+  await expect
+    .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
+    .toBe(state.marking_version);
+  keep("busy-event", browserName, {
+    asks: asks.map((ask) => ({ at: ask.at, answeredAt: ask.answeredAt, status: ask.status })),
+    steppedAt,
+    waited,
+  });
+  // Asked after the event, and well before the five seconds were out.
+  expect(asks[1].at).toBeGreaterThanOrEqual(steppedAt - REPORTING_MS);
+  expect(waited).toBeLessThan(FLOOR_MS - 2000);
   expect(onlyBusyStatuses(viewer.errors()), JSON.stringify(viewer.errors())).toBe(true);
 });

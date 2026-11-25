@@ -42,6 +42,7 @@ use petritype::{PlaceId, TokenId};
 use petritype_layout::PlaceKind;
 use serde_json::{Value, json};
 
+use super::busy::{self, Owed};
 use super::mirror;
 use super::wire::{self, Notification};
 use super::{Address, Followed, Mirror, PathStep, Pending, Phase, RemoteNet, Scope, path_text};
@@ -166,6 +167,9 @@ pub(crate) struct PeekEntry {
     asking: bool,
     /// Whether the inner net was answered `unknown_net`.
     gone: bool,
+    /// A busy net refused the last ask: when it may be asked again while
+    /// the net is still busy.
+    pub(super) owed: Option<Owed>,
 }
 
 /// One inner view.
@@ -1331,7 +1335,10 @@ impl RemoteNet {
     /// (no `nested` of that net has moved its version past the answer's),
     /// the net is known to be gone, or the transport cannot name an inner
     /// net. The inspector asks every frame for the selected token; the
-    /// answer is read by [`peek_answer`](RemoteNet::peek_answer).
+    /// answer is read by [`peek_answer`](RemoteNet::peek_answer). While the
+    /// net is busy the first ask goes, a person having selected the token,
+    /// and one a busy net refused is asked again no sooner than five
+    /// seconds after, or once the busy time is over.
     pub fn peek(&mut self, nested_id: &str) {
         if !self.transport.addresses_inner_nets()
             || self.phase != Phase::Live
@@ -1339,15 +1346,21 @@ impl RemoteNet {
         {
             return;
         }
+        let (now, busy) = (self.now, self.busy);
         let entry = self.peeks.entry(nested_id.to_string()).or_default();
         let current = entry
             .answer
             .as_ref()
             .is_some_and(|answer| entry.seen <= answer.marking_version);
-        if entry.asking || entry.gone || current {
+        if entry.asking
+            || entry.gone
+            || current
+            || !busy::may_ask_for_a_person(entry.owed, now, busy)
+        {
             return;
         }
         entry.asking = true;
+        entry.owed = None;
         let sent = self.send_quietly(
             "get_state",
             json!({ "nested_id": nested_id, "token_limit": 0 }),
@@ -1405,12 +1418,18 @@ impl RemoteNet {
     /// A peek answered: keep its counts and fireable transitions, or that
     /// the net is gone.
     pub(crate) fn on_peek(&mut self, nested_id: &str, outcome: Result<Value, wire::ErrorBody>) {
+        let refused = self.refused_now();
         let Some(entry) = self.peeks.get_mut(nested_id) else {
             debug!("discarded a peek asked before a reload");
             return;
         };
         entry.asking = false;
         match outcome {
+            // Asked again in five seconds, or once the busy time is over.
+            Err(error) if super::says_busy(&error) => {
+                entry.owed = Some(refused);
+                return;
+            }
             Err(error) if error.code == "unknown_net" => {
                 entry.gone = true;
                 entry.answer = None;

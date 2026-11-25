@@ -125,8 +125,9 @@ does nothing. Returns nothing.
 
 Ends the app. Returns a promise that resolves once it has ended, when the
 status has become `no app`; with no app it resolves at once. Its event
-stream and requests end with it. Once it has resolved, the canvas may be
-removed, and `start` builds a fresh app, on the same canvas or another,
+stream and requests end with it. The canvas may be removed at once, before
+the promise resolves (below, "When the canvas leaves the document"). Once
+it has resolved, `start` builds a fresh app, on the same canvas or another,
 which takes longer than a start on a running app (Bevy's start, some
 hundreds of milliseconds).
 
@@ -182,7 +183,11 @@ transition, `syncing` and `live` are followed by `, the net is busy`:
 `live, the net is busy`, `syncing, the net is busy`. The words go with the
 next answer or event of the net. A busy net is no failure: the viewer keeps
 what it drew and asks for the state again no sooner than five seconds
-later.
+later. Meanwhile it begins no read of its own accord beyond those the busy
+net refused, each asked again no sooner than five seconds after its
+refusal, so that what it leaves waiting on the server does not grow; what
+a person asks for, a click on a token among them, goes at once. When the
+words go, it asks what waited at once.
 
 ## The event
 
@@ -254,6 +259,62 @@ stream and asks for nothing, and the server sees the stream close at once.
 When the page is shown again it opens the stream from that moment, fetches
 the net's state once (`syncing`, then `live`), and draws the net as it then
 stands. Events from the hidden time are not replayed.
+
+## When the canvas leaves the document
+
+A page may take the canvas out of the document and later put the same
+element back, under its old parent or another one. A page that builds and
+destroys its views, as a single-page app does, can keep one canvas for the
+life of the document this way. What a page may do, and what the viewer then
+does:
+
+- **Stop, take it out, put it back, start.** After `stop()` the page may
+  remove the canvas from the document, or put it under a parent with
+  `display: none`, for as long as it likes. Meanwhile no event stream is
+  open and nothing is asked of the server. Once the canvas is under a
+  parent again, of any size, `start` with the same `canvas` selector goes
+  live on it, draws at the size of the parent the canvas then has, and
+  follows that parent's size as it changes.
+- **Take it out while the viewer runs.** Removing the canvas without
+  `stop()` stops nothing: the viewer stays `live`, keeps its event stream
+  open and follows the net. Put back under a parent, it draws at that
+  parent's size again. A page that keeps the canvas out for longer than a
+  moment calls `stop()` first, so that the server does not count a stream
+  that nobody is shown.
+- **Shut down and take it out at once.** After `shutdown()` the page may
+  remove the canvas at once, without waiting for the promise, and the
+  promise still resolves. A `start` after it builds a fresh app on the
+  canvas the selector then finds, a new element under the same selector
+  included.
+
+What holds meanwhile:
+
+- **Its size with no parent.** While the canvas is out of the document, or
+  under a parent with `display: none`, its CSS box is 0 by 0 and the viewer
+  draws on 1 by 1 of its pixels. Once it is under a parent with a size, the
+  viewer sizes it to that parent, as it does on a start: its CSS box takes
+  the parent's size, and its pixels are that size times the page's
+  `devicePixelRatio`.
+- **The element, not the selector.** An app stays on the element it was
+  built on. A `start` after `stop()` draws on that element wherever the
+  page has put it, and does not look the selector up again, so its
+  `canvas` must be the same text as before. To draw on another element, the
+  page calls `shutdown()`, waits for its promise, and starts on the new
+  element.
+- **The status event.** `petritype-status` is dispatched on the canvas
+  wherever it is. While the canvas is out of the document the event reaches
+  only listeners on the canvas itself and on parents taken out with it, not
+  the document's. The status a `stop()` brings comes at the viewer's next
+  frame, so a page that removes the canvas right after `stop()` hears
+  `closed: the page stopped the viewer` only on the canvas. A page that
+  takes the canvas out listens on the canvas, or reads `status()`.
+- **The focus.** The viewer reads keys only while the canvas has the
+  focus. Once the canvas is back, a page that wants the keys to work at once
+  calls `canvas.focus()` again.
+
+The proof page's tests do each of these in Chromium, WebKit and Firefox,
+with the canvas out for three seconds, and find the console clean and a
+step drawn on the canvas afterwards.
 
 ## Drawing
 
