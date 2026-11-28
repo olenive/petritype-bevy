@@ -1,0 +1,429 @@
+//! Whether the net process runs, as the viewer believes it (DESIGN §4.1).
+//!
+//! Every line says it: each notification carries `running`, and so do the
+//! answers to `start`, `stop` and `step`, and a whole state. On a pipe the
+//! lines come in the order the net process wrote them
+//! ([`Transport::keeps_order`](super::Transport::keeps_order)), so each is
+//! believed as it comes, as before. Over a relay an answer travels apart
+//! from the stream, and can come after a notification written later: a
+//! `start` answered `running: true` arriving after the stream said the run
+//! had stopped, a state read just before a stop arriving after the stop.
+//! Believed, such older news would say the net runs for as long as nothing
+//! else comes, so over a relay (decided 2026-11-25, on Oleg's word):
+//!
+//! - A notification's `running` is always believed: the stream's order is
+//!   the order the worker wrote it in. It is the latest word, and where it
+//!   stands is noted: its marking version, and its place on the
+//!   connection's sequence of lines heard and requests sent.
+//! - An answer's or a state's `running` counts only when it is at least as
+//!   new as the word the viewer holds. A higher marking version is newer
+//!   and a lower one older. At the same version, a word held from before
+//!   its request was sent is older; one heard on the stream since is not
+//!   older when it says stopped, so the answer counts only if it says
+//!   stopped too; and one from the answer to a request sent later is newer.
+//! - An answer to a request sent before a `reloaded` the stream has since
+//!   brought does not count: it is news of the generation before, or of
+//!   none the viewer can tell, since an answer names no generation. A
+//!   state names its own, and only the latest read's state is installed,
+//!   which is read after any `reloaded`.
+//! - A stream gap forgets the word held: what came between is unknown, and
+//!   the state read after it counts.
+//!
+//! At a tie, believing "stopped" is the safe side: if the net does run, its
+//! next line says so (both runners write a `launched`, an `idle` for a net
+//! that runs for ever, or `execution_stopped` after every start, and a
+//! worker sends heartbeats), while a wrong "running" could stand for ever
+//! once nothing more comes. A stop of a net that then starts at once,
+//! without a firing between, can so read as stopped until the run's next
+//! line. Notifications themselves are not weighed: one written before an
+//! answer but brought after it is believed, and the safe side holds there
+//! too, a stale "stopped" lasting until the next line.
+//!
+//! Only the loaded net's `running` is shown, and only it is said by
+//! answers: `start`, `stop` and `step` act on the loaded net. An inner
+//! net's mirror takes `running` from its versioned events and states alone,
+//! which the version rule and what is kept during its reads (`held`)
+//! already order.
+
+use bevy::prelude::*;
+
+use super::RemoteNet;
+
+/// Where the viewer's belief about `running` last came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunningWord {
+    /// Its place on the connection's sequence: when it was heard, for a
+    /// notification; when its request was sent, for an answer or a state.
+    seq: u64,
+    /// The marking version it was said at.
+    version: u64,
+    /// Whether the stream said it, rather than an answer or a state.
+    heard: bool,
+}
+
+impl RemoteNet {
+    /// The next place on the connection's sequence of lines heard and
+    /// requests sent.
+    fn next_on_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// A request whose answer says `running` has gone: its place on the
+    /// sequence, which its answer is weighed by.
+    pub(crate) fn note_asked(&mut self, id: &str) {
+        let seq = self.next_on_sequence();
+        self.asked_at.insert(id.to_string(), seq);
+    }
+
+    /// The place on the sequence of the request `id`, once it is answered.
+    pub(crate) fn asked_at(&mut self, id: &str) -> Option<u64> {
+        self.asked_at.remove(id)
+    }
+
+    /// A notification of the loaded net said `running` at `version`:
+    /// believed, and noted as the latest word.
+    pub(crate) fn heard_running(&mut self, version: u64, running: bool, reloaded: bool) {
+        let seq = self.next_on_sequence();
+        if reloaded {
+            self.reloaded_at = seq;
+        }
+        self.running_word = Some(RunningWord {
+            seq,
+            version,
+            heard: true,
+        });
+        self.outer.mirror.set_running(running);
+    }
+
+    /// An answer or a state at `version`, its request at `sent` on the
+    /// sequence, counted: it is the word held now.
+    pub(crate) fn note_answered(&mut self, sent: Option<u64>, version: u64) {
+        if let Some(seq) = sent {
+            self.running_word = Some(RunningWord {
+                seq,
+                version,
+                heard: false,
+            });
+        }
+    }
+
+    /// A gap in the stream: the word held is forgotten.
+    pub(crate) fn forget_running_word(&mut self) {
+        self.running_word = None;
+    }
+
+    /// Whether an answer, or a state when `state`, saying `running` at
+    /// `version`, its request at `sent` on the sequence, counts against the
+    /// word the viewer holds (see the module).
+    pub(crate) fn running_counts(
+        &self,
+        sent: Option<u64>,
+        version: u64,
+        running: bool,
+        state: bool,
+    ) -> bool {
+        if self.transport.keeps_order() {
+            return true;
+        }
+        let Some(sent) = sent else {
+            return true;
+        };
+        if !state && self.reloaded_at > sent {
+            return false;
+        }
+        let Some(word) = self.running_word else {
+            return true;
+        };
+        if version != word.version {
+            return version > word.version;
+        }
+        if word.seq < sent {
+            return true;
+        }
+        word.heard && !running
+    }
+
+    /// An answer, or a state when `state`, said `running` at `version`, its
+    /// request at `sent` on the sequence: believed if it counts, and then
+    /// the word held; whether it counted.
+    pub(crate) fn answered_running(
+        &mut self,
+        sent: Option<u64>,
+        version: u64,
+        running: bool,
+        state: bool,
+    ) -> bool {
+        if !self.running_counts(sent, version, running, state) {
+            debug!(
+                "an answer saying running is {running} at version {version} is older than what the viewer holds"
+            );
+            return false;
+        }
+        self.note_answered(sent, version);
+        if self.outer.mirror.running != running {
+            self.outer.mirror.set_running(running);
+            self.revision += 1;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::remote::testing::city;
+    use crate::remote::{Outcome, RemoteNet, ScriptedHandle, ScriptedTransport};
+
+    /// A connection live on `state`, through a scripted transport playing a
+    /// relay, or a pipe when `pipe`.
+    fn live(state: Value, pipe: bool) -> (RemoteNet, ScriptedHandle) {
+        let (transport, handle) = ScriptedTransport::new();
+        let transport = if pipe {
+            transport
+        } else {
+            transport.out_of_order()
+        };
+        let mut remote = RemoteNet::connect(transport, None, json!({}));
+        remote.pump();
+        let answer = |handle: &ScriptedHandle, result: Value| {
+            let (id, _, _) = handle.sent_requests().pop().expect("a request");
+            handle.take_sent();
+            handle.push(json!({ "id": id, "result": result }).to_string());
+        };
+        answer(
+            &handle,
+            json!({"protocol_version": 2, "runtime": "python", "nets": [{"name": "transit"}]}),
+        );
+        remote.pump();
+        answer(
+            &handle,
+            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        );
+        remote.pump();
+        answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_live());
+        handle.take_sent();
+        (remote, handle)
+    }
+
+    /// The transit net at `version` of `generation`, running or not.
+    fn transit(generation: u64, version: u64, running: bool) -> Value {
+        let mut state = city(2);
+        state["generation"] = json!(generation);
+        state["marking_version"] = json!(version);
+        state["running"] = json!(running);
+        state
+    }
+
+    fn respond(handle: &ScriptedHandle, id: &str, result: Value) {
+        handle.push(json!({ "id": id, "result": result }).to_string());
+    }
+
+    fn started(version: u64) -> Value {
+        json!({"status": "started", "marking_version": version, "running": true})
+    }
+
+    fn stopped(version: u64) -> Value {
+        json!({"status": "stopped", "marking_version": version, "running": false})
+    }
+
+    /// The run's end: nothing more to fire, at `version`.
+    fn ran_dry(version: u64) -> String {
+        json!({"method": "execution_stopped",
+               "params": {"reason": "no_fireable_transitions", "marking_version": version, "running": false}})
+        .to_string()
+    }
+
+    /// A passenger arriving on the platform while the net runs, at `version`.
+    fn arrives(id: u64, version: u64) -> String {
+        json!({"method": "added", "params": {"place": "Platform@Depot", "id": id.to_string(),
+                                               "label": "\"P\"", "marking_version": version,
+                                               "running": true}})
+        .to_string()
+    }
+
+    fn ask(remote: &mut RemoteNet, handle: &ScriptedHandle, method: &str) -> String {
+        let id = remote.request(method, json!({})).expect("sent");
+        handle.take_sent();
+        id
+    }
+
+    /// A gap: the loaded net's state is asked again; the request's id.
+    fn gap(remote: &mut RemoteNet, handle: &ScriptedHandle) -> String {
+        handle
+            .push(json!({"method": "stream_gap", "params": {"reason": "reconnected"}}).to_string());
+        remote.pump();
+        let (id, method, _) = handle.sent_requests().pop().expect("a read");
+        handle.take_sent();
+        assert_eq!(method, "get_state");
+        id
+    }
+
+    #[test]
+    fn a_start_answered_after_its_run_has_ended_does_not_say_the_net_runs() {
+        // Case 1: the run ends within a frame or two, and its end comes
+        // before the answer to `start`, which says running at the version
+        // it started at.
+        let (mut remote, handle) = live(transit(1, 3, false), false);
+        let start = ask(&mut remote, &handle, "start");
+        handle.push(arrives(9, 4));
+        handle.push(arrives(10, 5));
+        handle.push(ran_dry(5));
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(!remote.running(), "the run has ended");
+        // The controls are told it stopped, so the next Activate sends
+        // `start` (the app's systems; tests/remote_http.rs presses it).
+        let stops =
+            remote.take_outcomes(|outcome| matches!(outcome, Outcome::ExecutionStopped { .. }));
+        assert_eq!(stops.len(), 1);
+    }
+
+    #[test]
+    fn a_state_read_before_a_stop_and_answered_after_it_does_not_say_the_net_runs() {
+        // Case 2.
+        let (mut remote, handle) = live(transit(1, 3, true), false);
+        assert!(remote.running());
+        let read = gap(&mut remote, &handle);
+        handle.push(ran_dry(3));
+        respond(&handle, &read, transit(1, 3, true));
+        remote.pump();
+        assert!(remote.is_live());
+        assert!(!remote.running(), "the stop came after the state was read");
+    }
+
+    #[test]
+    fn at_a_tie_a_stop_heard_since_the_start_was_sent_wins() {
+        // Case 3: nothing to fire, so the net stops at once, at the version
+        // the answer gives, and the stop comes first.
+        let (mut remote, handle) = live(transit(1, 3, false), false);
+        let start = ask(&mut remote, &handle, "start");
+        handle.push(ran_dry(3));
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(!remote.running());
+    }
+
+    #[test]
+    fn an_ordinary_start_says_the_net_runs_at_once() {
+        // Case 4, a guard: an idle net, the answer at the mirror's own
+        // version before any event; a stop heard before it was sent is
+        // older.
+        let (mut remote, handle) = live(transit(1, 3, false), false);
+        handle.push(ran_dry(3));
+        remote.pump();
+        let start = ask(&mut remote, &handle, "start");
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(remote.running(), "running at once");
+        handle.push(arrives(9, 4));
+        remote.pump();
+        assert!(remote.running());
+    }
+
+    #[test]
+    fn a_stop_then_a_start_in_quick_succession() {
+        // Case 5. The stop answered first, then the start sent, then the
+        // stop's event, then the start's answer: the event is not older than
+        // the answer, so stopped stands until the run's next line.
+        let (mut remote, handle) = live(transit(1, 3, true), false);
+        let stop = ask(&mut remote, &handle, "stop");
+        respond(&handle, &stop, stopped(3));
+        remote.pump();
+        assert!(!remote.running());
+        let start = ask(&mut remote, &handle, "start");
+        handle.push(ran_dry(3));
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(!remote.running(), "briefly stopped");
+        handle.push(arrives(9, 4));
+        remote.pump();
+        assert!(remote.running(), "the run's next line corrects it");
+
+        // The stop's answer after its event, both before the start's answer:
+        // the later request's answer is the newer, and running at once.
+        let (mut remote, handle) = live(transit(1, 3, true), false);
+        let stop = ask(&mut remote, &handle, "stop");
+        let start = ask(&mut remote, &handle, "start");
+        handle.push(ran_dry(3));
+        respond(&handle, &stop, stopped(3));
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(remote.running());
+    }
+
+    #[test]
+    fn a_stop_answered_after_a_later_start_does_not_say_the_net_is_stopped() {
+        // The mirror image: two requests answered out of their order, as two
+        // requests over a relay can be.
+        let (mut remote, handle) = live(transit(1, 3, true), false);
+        let stop = ask(&mut remote, &handle, "stop");
+        let start = ask(&mut remote, &handle, "start");
+        respond(&handle, &start, started(3));
+        respond(&handle, &stop, stopped(3));
+        remote.pump();
+        assert!(remote.running(), "the stop was sent first");
+    }
+
+    #[test]
+    fn news_of_a_generation_before_a_reset_does_not_count_and_of_the_new_one_does() {
+        // Case 6: a Python net keeps its version across a reset.
+        let (mut remote, handle) = live(transit(1, 3, false), false);
+        let early = ask(&mut remote, &handle, "start");
+        handle.push(
+            json!({"method": "reloaded",
+                   "params": {"generation": 2, "reason": "reset", "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        let (read, method, _) = handle.sent_requests().pop().expect("the new state");
+        handle.take_sent();
+        assert_eq!(method, "get_state");
+        respond(&handle, &read, transit(2, 3, false));
+        remote.pump();
+        assert_eq!(remote.generation(), 2);
+        // The start sent before the reset, answered now.
+        respond(&handle, &early, started(3));
+        remote.pump();
+        assert!(!remote.running(), "news of the generation before");
+        // A start of the new generation.
+        let start = ask(&mut remote, &handle, "start");
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(remote.running(), "news of the new one");
+
+        // A net whose versions start over at a reset: the late answer's
+        // version is above the new generation's, and still does not count.
+        let (mut remote, handle) = live(transit(1, 40, false), false);
+        let early = ask(&mut remote, &handle, "start");
+        handle.push(
+            json!({"method": "reloaded",
+                   "params": {"generation": 2, "reason": "reset", "marking_version": 0, "running": false}})
+            .to_string(),
+        );
+        respond(&handle, &early, started(40));
+        remote.pump();
+        assert!(!remote.running());
+    }
+
+    #[test]
+    fn on_a_pipe_the_order_of_arrival_is_the_truth() {
+        // Case 7, a guard: case 1's lines in the same order mean, on a pipe,
+        // that the net stopped and was then started: running.
+        let (mut remote, handle) = live(transit(1, 3, false), true);
+        let start = ask(&mut remote, &handle, "start");
+        handle.push(ran_dry(3));
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(remote.running(), "as it came");
+        // And a state answered after a stop is the newer.
+        let read = gap(&mut remote, &handle);
+        handle.push(ran_dry(3));
+        respond(&handle, &read, transit(1, 3, true));
+        remote.pump();
+        assert!(remote.running());
+    }
+}

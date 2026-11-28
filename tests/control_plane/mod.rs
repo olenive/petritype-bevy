@@ -27,7 +27,7 @@
 //! event stream is sent in chunks, one per event, as uvicorn sends one.
 //!
 //! The request reader, [`Recorded`], [`Answer`] and the envelope's shapes
-//! are in `wire.rs`, which the stand-in of `examples/proof_server` shares.
+//! are in `wire.rs`, which the stand-in of `examples/test_server` shares.
 
 #![cfg(feature = "http")]
 #![allow(dead_code)]

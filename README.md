@@ -64,7 +64,7 @@ cargo run --example hike
 A walker on a hike, in process: walking and eating both read and change one
 place, the walker's `Energy`. The two concerns are groups, `Walk` and `Eat`,
 and `Energy`, which both change, is in neither. Each group starts closed, one
-box with a dashed outline, its name and the count of the tokens in its
+box with a dotted outline, its name and the count of the tokens in its
 places, with an arrow from `Energy` into each; click a box and press `O` (or
 double-click it) to open it into a frame of its own with its name as the
 title, or press `]` to open both ([below](#groups)).
@@ -537,14 +537,16 @@ always did.
   travel out. The next firing waits for that animation. Click the button
   again to stop after the current firing. A failed firing flashes the
   transition red; if the transition restores its tokens, they travel back.
-- **Activate** is for running. Every frame it takes one deep step's turns:
-  a firing in a net inside is that frame's, and the net's own turn launches
-  everything fireable, as the core's concurrent driver does (whatever the
-  selector chose), and distributes each result as soon as its thread
-  finishes. Tokens still travel, faster, but nothing waits for them.
+- **Activate** is for running. Every frame takes one deep step's turns: a
+  firing in a net inside is that frame's, and the net's own turn launches
+  what the net chooses until it chooses nothing, as the core's concurrent
+  driver does, each result distributed as its thread finishes. Tokens
+  travel faster, and nothing waits for them.
 
 Both go back to idle by themselves when nothing is fireable and nothing is in
-flight. Bodies already running when you stop a mode are still distributed.
+flight, or, with a warning, when the net cannot choose (a fireable
+transition's priority is `NaN`). Bodies running when you stop a mode are
+still distributed.
 
 A token travels along the arrow drawn for its edge, around the curve of a
 back-edge too: from its slot to where the arrow leaves its place, along the
@@ -642,11 +644,8 @@ reaches only through the subnet's port places (`NetBuilder::subnet_place`,
 - **Opened.** With the subnet place selected, `Enter`, a double-click or
   **Descend** shows the subnet on the canvas, **Window** in a window and
   **Panel** in the side panel, as for a token that holds nets; `Backspace`
-  goes back up. Inside, each port is drawn as a place with a second ring,
-  the border of the subnet. Any net's ports wear it, the loaded net's and
-  a token's net's as well as a subnet's, in process and, since every net
-  shows its own ports on the wire (2026-11-23), over a connection. A
-  subnet place inside the subnet opens the same
+  goes back up. Inside, each port is drawn dotted, as every net's ports
+  are ([Lines](#lines)). A subnet place inside the subnet opens the same
   way, at any depth, and the breadcrumb names each level by its subnet
   place, `Level 1 > Floor`. A subnet lives as long as its net, so its view
   closes only on a reset.
@@ -678,34 +677,34 @@ both views and neither of them reads its state again (protocol §12.7).
 
 ## Closed nets
 
-Since 2026-11-23 a net that marks any place as a port is closed: from
-outside it (the program, a runner's requests, a body of a net around it)
-tokens land only at its ports. A net that marks no port is open, and a net
-whose definition declares it open (petritype's `NetBuilder::open`) lets
-anyone outside write to any of its places. The inspector says which, in
-the overview right after the counts, for the canvas's net and the side
-panel's alike, and last in a peek into a token's net:
+Every net is closed unless its definition declares it open (petritype's
+`NetBuilder::open`): from outside it (the program, a runner's requests, a
+body of a net around it) tokens land only at its ports, so a net that
+marks none takes nothing from outside. The inspector says which, in the
+overview right after the counts, for the canvas's net and the side panel's
+alike, and last in a peek into a token's net:
 
 | row | the net |
 |---|---|
-| `closed: writes from outside land only at its ports` | marks a port and does not declare itself open |
+| `closed: writes from outside land only at its ports` | marks a port |
+| `closed: it marks no port, so nothing from outside can be put into it` | marks no port |
 | `open: declared open, writes from outside land at any place` | declares itself open |
-| `open: it marks no port` | marks no port |
 
-A net in process says so itself (`Net::is_closed`, `Net::is_open`); over a
-connection each net's own topology does, a `port` among its places and no
-`open` being closed, so a token's net and a subnet say it once opened or
-peeked. `NetView::is_closed` and `NetView::is_open` give the same for any
-source. A subnet place's own rows leave it out: the net around a subnet
-does not say whether the subnet declares itself open.
+A net in process answers itself (`Net::is_closed`, `Net::is_open`), a
+remote one by its own topology, closed unless it shows `open`;
+`NetView::is_closed` and `NetView::is_open` give either. A closed net also
+keeps the program and the runner out of every net inside it, so a net
+inside one has a second row, `shielded by Depot/#1/cabin, closed: the
+program and the runner write nothing into it`, naming the nearest closed
+net around as the breadcrumb does. A subnet place's own rows leave the
+rule out, since the net around a subnet does not say whether the subnet
+declares itself open.
 
-The viewer sends no `inject` of its own, and writes no token into a net in
-process, so nothing it does can be refused. A host program may send an
-`inject` through `RemoteNet::request`; a runner answers one outside the
-ports of a closed net with the error `closed_net`, which the viewer logs
-at warning level with the runner's message, naming the net and the place,
-and nothing in the view changes. The conformance net `post-office` shows a
-closed post beside an open one:
+The viewer writes no token itself. An `inject` a host program sends
+through `RemoteNet::request` that the rule refuses is answered
+`closed_net`, which the viewer logs as a warning, and nothing in the view
+changes. The conformance net `post-office` shows a closed post beside an
+open one:
 
 ```text
 cargo run --example remote -- --net post-office -- ../petritype-rs/target/debug/examples/parcel_runner
@@ -713,9 +712,10 @@ cargo run --example remote -- --net post-office -- uv run --directory ../petrity
 ```
 
 `Posts` holds a `Post`, which marks its `Inbox` a port, and an `Open
-Post`, the same declared open. `Deliver` puts a letter into the front
-post's `Inbox`; `Forge` writes a forgery into its `Ledger`, which the
-closed post refuses, and the firing fails.
+Post`, the same declared open; the office declares itself open, so that a
+host reaches the posts. `Deliver` puts a letter into the front post's
+`Inbox`; `Forge` writes a forgery into its `Ledger`, which the closed post
+refuses, and the firing fails.
 
 ## A net in another process
 
@@ -942,7 +942,13 @@ build, where no name is part of a route's path: a place's tokens are read
 at `/place-tokens` with the place as a query value, `enable` and `disable`
 carry the transition in their body, and `distinct` is always a `POST` with
 a body, so that a port is named by its pair. A refusal is read by its
-`reason`, the protocol's code, whatever its status. A dropped event stream
+`reason`, the protocol's code, whatever its status. The net's state is
+read once the event stream has reached the net's worker, so that no event
+falls between the two, and an event that comes while a state is being read
+is kept and applied once the state is in, unless the state holds it
+already. Whether the net runs is the latest word: an answer or a state
+older than what the stream last said, a `start` answered after its run
+has ended among them, does not say it runs. A dropped event stream
 is reopened, and the state fetched again since what was missed is unknown;
 a refused token, a net that is not on a worker, or a refused event stream
 closes the connection and the status line says why. A token refused on any
@@ -955,12 +961,18 @@ server may answer `timeout` (it took the request and the net did not answer
 in time) or `net_busy` (enough requests already wait, and this one was not
 sent). Neither is a failure. The viewer keeps the state it has, and the
 status line and the inspector say `the net is busy` until the next answer
-or event of the net. Every read refused so is asked again no sooner than
+or event of the net, a `heartbeat` aside, which only says that the body
+still runs. An answer of the net is a success or a refusal that carries a
+`reason`. A refusal with none, which the viewer can name only by its
+status, is the server's own word, such as the `409` it gives a step while
+another step of the net is in progress, and leaves the words and every
+wait as they were. Every read a busy net refused is asked again no sooner than
 five seconds after its refusal, and meanwhile the viewer begins no other
 read of its own accord, since each different read waits on the server
 behind the body: after a gap in the stream it asks the loaded net's state,
 and the inner nets' wait. What a person asks for goes at once. When the
-next answer or event comes, everything that waited is asked at once. A
+next answer or event that ends the words comes, everything that waited is
+asked at once. A
 step, press, start or stop answered `timeout` goes on and is not sent
 again: what it does arrives on the event stream. One answered `net_busy`
 was not sent, and may be pressed again.
@@ -1056,10 +1068,10 @@ panic later says `failed: ` too. Its logic is the library's
 `petritype_bevy::page`; the example keeps only what the page's functions
 must hold between calls.
 
-The proof page is `web/proof`, a hosting page as the contract describes
+The test page is `web/test-page`, a hosting page as the contract describes
 one: its script reads `api`, `net` and the rest from its own address and
 passes them to `start`.
-The example `proof_server`, a stand-in for petritype-server on the loopback
+The example `test_server`, a stand-in for petritype-server on the loopback
 address, serves both: the page under the content security policy the server
 intends to send, and the server's routes with the Rust runner behind them,
 holding `post-office`. Building the page needs the `wasm-bindgen` command at
@@ -1068,8 +1080,8 @@ exactly the version of the `wasm-bindgen` crate in `Cargo.lock`, 0.2.128;
 
 ```
 just build-browser
-just proof-server
-just proof-server --net traffic-light
+just page-server
+just page-server --net traffic-light
 ```
 
 `just build-browser` builds the example for `wasm32-unknown-unknown` in the
@@ -1078,7 +1090,7 @@ rustc's `--remap-path-prefix` for the home folder, cargo's folder, this
 checkout and `../petritype-rs`, applied to that build alone, runs
 `wasm-bindgen --target web` into `target/browser-bundle`, checks that the
 home folder's path is not in either file, and writes `manifest.json`. `just
-proof-server` prints the address to open; `&theme=light`, `&read_only=1`
+page-server` prints the address to open; `&theme=light`, `&read_only=1`
 and `&stream_hidden=1` on it pass those options. There **Sign in** sets the
 stand-in's cookie and comes back to the page, which connects again with it.
 The page's buttons stop the viewer and start it again on the same page,
@@ -1091,8 +1103,17 @@ server's version 2 routes, and can be told to answer as a busy net: `POST
 /busy?answer=net_busy&count=3` on its API origin, from the loopback address,
 makes the next three routes it would pass to the runner answer `503
 net_busy`, and `answer=timeout` makes them answer `504 timeout` and go on.
+A step while a step of the net is still in progress, one answered
+`timeout` among them until its runner has answered it, is refused `409`
+with no `reason`, as the server refuses it.
+`POST /hold-streams?on=1`, likewise, holds every event stream opened from
+then on before the worker's marker, as one waits whose worker the server
+has not yet reached, until `on=0`; and `POST /slow-states?ms=N&count=K`
+answers the next `K` whole state reads of a viewer `N` ms after the state
+was read, so that what the net does meanwhile reaches the viewer's stream
+first.
 It differs from the server in places, its filter above all:
-`examples/proof_server/stand_in/mod.rs` says where. As of 24 November 2026 the page and its program are built and
+`examples/test_server/stand_in/mod.rs` says where. As of 24 November 2026 the page and its program are built and
 checked for the target, the stand-in is tested on the desktop, and the page
 is tested in browsers by the tests below.
 
@@ -1105,7 +1126,7 @@ no sign-in of its own. `--net-id`, the net's id on that server, is needed:
 
 ```
 just build-browser
-just proof-server --outside-api http://localhost:8000 --net-id NET_ID
+just page-server --outside-api http://localhost:8000 --net-id NET_ID
 ```
 
 It prints the address to open,
@@ -1118,25 +1139,25 @@ cookie for its API origin. The server must answer the page's origin,
 `http://localhost:8770` (`--page-port` moves it), with the cross-origin
 headers `web/EMBEDDING.md` asks for under Fetches.
 
-#### The proof page's tests
+#### The test page's tests
 
-The page's tests are Playwright tests in `web/proof-tests`, a small Node
+The page's tests are Playwright tests in `web/test-page-tests`, a small Node
 project of its own beside the page. They run headless, each test against a
 stand-in of its own on free ports of the loopback address, and they stop
 everything they start.
 
 ```
 just build-browser
-(cd web/proof-tests && npm ci)
-just proof-test
-just proof-measure
+(cd web/test-page-tests && npm ci)
+just page-test
+just page-measure
 ```
 
 `npm ci` installs Playwright 1.65.1 and downloads no browser. The tests
 drive Chromium through the installed Google Chrome, drawing through Metal,
 and Playwright's own WebKit and Firefox builds, which
-`npx playwright install webkit firefox` in `web/proof-tests` downloads once
-into `~/Library/Caches/ms-playwright`. `PROOF_ENGINES=chromium`, `webkit` or
+`npx playwright install webkit firefox` in `web/test-page-tests` downloads once
+into `~/Library/Caches/ms-playwright`. `PAGE_ENGINES=chromium`, `webkit` or
 `firefox` runs one engine.
 
 They check that the page loads under its policy and draws a net, that the
@@ -1148,20 +1169,66 @@ parked under a hidden parent, running, or after a shutdown not waited for,
 and is drawn at its new parent's size, that a
 hidden page holds no stream, that an ended session ends the viewer without
 retries, that a busy net is waited out with the drawing kept and no ask
-faster than every five seconds, and asked at once when an event of the net
-ends the wait, that without WebGL2 the status says so and
+faster than every five seconds, and asked at once when a step's events end
+the wait, that without WebGL2 the status says so and
 the canvas is left to the page, and a later start goes live, that a panic
 says `failed: `, that a read-only view sends nothing that changes the net
 whatever is pressed or clicked, the contract's functions and their refusals,
 that with `outside=1` the page offers none of the stand-in's own buttons,
-and whether a cross-site cookie works on loopback. A hidden
+that a net the account does not hold closes the viewer with the server's
+reason, that a reset made while the stream waits for the worker, at the
+start or when a hidden page is shown again, is in the state the viewer
+reads after the worker's marker, that a step made while the state is read,
+its events ahead of the read's answer, is applied once the state is in,
+that Backspace on the canvas leaves the
+page where it is (WebKit goes back a page otherwise, so the page keeps
+that default from the
+canvas), and whether a cross-site cookie works on loopback. A hidden
 page is emulated, since headless browsers keep every page visible: the
 tests make the page say it is hidden and hold its animation frames back, as
-a browser does for a background tab. `just proof-measure` takes the numbers
+a browser does for a background tab. `just page-measure` takes the numbers
 of the measurements report (time to the first net, memory, processor use,
 the time from a step to the frame that shows it, a long hidden spell) into
-`web/proof-tests/measurements`. Neither is part
+`web/test-page-tests/measurements`. Neither is part
 of `just check`, since CI has neither the wasm32 target nor the browsers.
+
+#### Against petritype-server itself
+
+`just page-outside` runs the page against a real server, by the tests in
+`web/test-page-tests/tests-outside`, kept apart so that `just page-test` needs
+no server. The environment names the server: `PETRITYPE_OUTSIDE_API` its
+API origin, `PETRITYPE_OUTSIDE_LOGIN` its own sign-in page,
+`PETRITYPE_OUTSIDE_ACCOUNT` a file holding the account's email and
+password, and `PETRITYPE_OUTSIDE_NET` a net loaded there and stopped (one
+with subnet places shows the most). Three more name nets for the tests that
+need them, which skip without: `PETRITYPE_OUTSIDE_SLOW_NET` a net whose step
+outlasts the server's bound of 15 seconds; `PETRITYPE_OUTSIDE_SILENT_NET` a
+net that answers nothing while a body runs inline, a Rust net's, whose tests
+(`07-silent`) each wait out a body of about 40 seconds, one viewer at a
+time; and `PETRITYPE_OUTSIDE_RICH_NET` a Rust net with keys, controls, a
+subnet place and a place holding more tokens than a state lists, laid out
+as the server's `controls-rust` is (`08-rich`). It refuses to run unless
+the first four are set and the server answers. Each
+engine signs in once on the server's page, the session held in memory only;
+the page is served alone on port 8770 (`PETRITYPE_OUTSIDE_PAGE_PORT` moves
+it), an origin the server must allow; and every request the page makes is
+printed with its method, path, query names, the names of a body's fields
+and its status, and a refusal's `reason` and `detail`, never a header, a
+value or a body. Canvas screenshots go to
+`web/test-page-tests/outside-results/shots`, and each test's findings, as JSON,
+to `outside-results/findings`. The tests click the canvas where its pixels
+show a place, a token, a subnet place or a bar button (`lib/drawing.js`),
+in the light theme, so they need a net of a handful of nodes drawn whole. A
+test that changes a net resets it before it ends, and leaves it stopped.
+
+`just desktop-outside` does the same reads and commands over the desktop's
+carrier, headless (`tests/outside_server.rs`), with
+`PETRITYPE_OUTSIDE_TOKEN_FILE`, a file holding a personal access token of
+scope `operate`, in place of the account, and the same variables for the
+nets. One thing it sends only when asked: with `PETRITYPE_OUTSIDE_INJECT`
+set to `1`, one `inject` of a parcel straight to the rich net, which a
+server's owner may not allow. Without the variables each of its tests
+skips, saying so, which is all `just check` sees of it.
 
 ## Layout
 
@@ -1177,6 +1244,16 @@ core alone so that a renderer that is not Bevy can use it too. It gives
 positions as its own `Point` and frames as `Bounds`, and `ToBevy` turns them
 into Bevy's `Vec2` and `Rect`: `layout.position_of_place(id)?.to_bevy()`.
 
+### Lines
+
+The lines are those of the libraries' Graphviz drawings (`petritype-dot`):
+one meaning to each pattern in every drawing, nothing that looks nested but
+a nested net, and a quiet default that lets firings and moving tokens stand
+out. A port of its own net is dotted, another place of a net declared open
+dashed, and every other place solid, a subnet place's box and its ports'
+circles among them; a group's frame and box are dotted, and a ghost is a
+thin, faint, solid circle.
+
 ### Edges
 
 An edge is drawn by what it does to its place, and the styles combine:
@@ -1190,9 +1267,10 @@ An edge is drawn by what it does to its place, and the styles combine:
 | a dash and a dot by turns | a read-where, a read edge that is keyed: it lends the oldest token its filter accepts (`ReadWhereEdge`) |
 | with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` copies them all, `ReadAllEdge` lends them all) |
 | curved | a back-edge, set aside to break a cycle |
+| two or more arrows curving apart | as many take edges of one transition on one place, each taking a token of its own (`cargo run --example oxygen`): the middle one of an odd count straight, and the `k`th token a firing takes from the place travels the `k`th edge's arrow |
 | at under half its opacity | an edge that crosses a group's frame |
-| from or to a closed group's dashed box, ending at its edge | one arrow of the box: every edge in one direction between the box and one node, or another box, drawn as those edges are when they are all of one kind, and plainly, solid with an open head in the edge colour, when they are not |
-| with `reaches Orders In` written beside it, halfway along | an input edge on a place of nets that names the ports of its tokens' nets its body reaches (`MutateEdge(field).reaching(["Orders In"])`, on any edge kind): a declaration, which changes nothing about firing, so that the outer drawing shows where the edge ends inside |
+| from or to a closed group's box, ending at its edge | one arrow of the box: every edge in one direction between the box and one node, or another box, drawn as those edges are when they are all of one kind, and plainly, solid with an open head in the edge colour, when they are not |
+| with `reaches Orders In` written beside it, halfway along | an input edge on a place of nets that names the ports of its tokens' nets its body reaches (`MutateEdge(field).reaching(["Orders In"])`, on any edge kind): the only ports of a closed net its body may write, so that the outer drawing shows where the edge ends inside |
 
 So a drain is a take-all's colour with a hollow head, and a survey a
 snapshot's. A read is a snapshot's colour, dotted, and so told from a
@@ -1228,8 +1306,7 @@ alone, except at green with cars waiting, when `Go` is fireable beside it
 and, declared first, fires. It starts with the light at red and nobody waiting, and the
 light cycles by itself, so Repeat Step and Activate run on until stopped.
 Tokens, orders and promotions and cars, reach both through the protocol's
-`inject`, which the viewer's controls do not send. (On 2026-10-16 the
-light went from three places to one place, and then to two transitions.)
+`inject` at the nets' ports, which the viewer's controls do not send.
 
 In the roll call, `Barracks` holds two squads, each a net, keyed by
 `leader`, its first member: Ada and Ben, and Cy. `Call the Roll` takes a
@@ -1242,12 +1319,11 @@ the request it took, and no `mutated` comes for a squad read. Calls,
 checks and inspections reach it through `inject`.
 
 In the trays, `Field` holds one unit, a net with two trays, `Orders In`
-and `Shots Out`, both ports, so both wear the second ring when the unit
-is opened. `Hand Over` takes an order and hands it into the unit's `Orders
-In`, its edge on `Field` written `reaches Orders In`; the unit's `Fire`
-shoots it into `Shots Out`; and `Collect`, its edge written `reaches Shots
-Out`, takes the shot into `Reports`. Orders reach it through `inject`, and
-three steps take one from `Orders` to `Reports`.
+and `Shots Out`, both ports. `Hand Over` takes an order and hands it into
+the unit's `Orders In`, its edge on `Field` written `reaches Orders In`;
+the unit's `Fire` shoots it into `Shots Out`; and `Collect`, its edge
+written `reaches Shots Out`, takes the shot into `Reports`. Orders reach
+it through `inject`, and three steps take one from `Orders` to `Reports`.
 
 ### Groups
 
@@ -1264,26 +1340,23 @@ would with none.
 The groups come with the net, so every view draws them, with no setting to
 turn them on: the canvas, the side panel and the inner windows, for a net in
 process and for a remote one alike. An open group is laid out by the layered
-algorithm over only its own edges, in a frame with a faint dashed outline
-(dashed, so that it does not read as a subnet place's box) and the group's
-name as its title, under the nodes. The nodes in no group are laid out
-together first, with no frame, and the groups follow in the order the net
-declares them, packed in rows into the shape that fills a landscape window
-best, `Layout::group_gap` apart. An edge that crosses a frame is drawn
+algorithm over only its own edges, in a frame with a faint dotted outline
+and the group's name as its title, under the nodes. The nodes in no group
+are laid out together first, with no frame, and the groups follow in the
+order the net declares them, packed in rows into the shape that fills a
+landscape window best, `Layout::group_gap` apart. An edge that crosses a frame is drawn
 straight, fainter, and plays no part in ranking. A subnet place in a group
 is drawn inside its frame as anywhere else. Every node is drawn under its
 whole name: no character in a name means anything. The nodes of a rank are
-spaced so that the name beside each (estimated from its length) fits between
-it and its neighbour; setting `Layout::fit_labels` to `false` spaces them
-evenly whatever their names. `Layout::group_names`, `group_bounds` and `group_of`
-expose the result (the bounds include room for labels and a title strip),
-and each framed group is a `GroupView` entity. A net with no groups is drawn
-as it always was. `cargo run --example hike` shows two groups round the
-place they share.
+spaced so that the name beside each fits between it and its neighbour;
+`Layout::fit_labels` set to `false` spaces them evenly. `Layout::group_names`, `group_bounds` and
+`group_of` expose the result, and each framed group is a `GroupView`
+entity. `cargo run --example hike` shows two groups round the place they
+share.
 
 A group is drawn **closed** or **open**, and every group starts closed, so
 that a large net first shows as a few named boxes and the nodes in no group.
-Closed, a group is one box with a dashed outline in the places' outline
+Closed, a group is one box with a dotted outline in the places' outline
 colour, its name, and the count of the tokens in its places (a subnet
 place's being those its ports hold; the token filter is not applied),
 ranked among the nodes in no group as a place would be. Its members are not
@@ -1295,8 +1368,7 @@ in travels its arrow and vanishes at the box, one coming out starts at the
 box, and a firing wholly inside shows as the box's flash, in the firing
 colour, and its changed count. A subnet place hidden in the box has no box
 of its own, so a firing inside it flashes the group's box too, in every
-view. A ghosted place joined to a closed group
-gets one ghost beside the box on each side it needs.
+view.
 
 A click on a closed box, or on an open frame's title, selects the group; `O`
 or a double-click opens or closes it, `[` closes every group of the view and
@@ -1327,12 +1399,13 @@ click on a hidden node's cell pans to its box.
 A hub place that dozens of transitions read or write puts a long edge across
 the drawing for each one. Name it in `Layout::ghosting` (or ghost every place
 with at least some number of edges) and those edges are not drawn to it.
-The place keeps one home node, in its group's frame if it is in one, holding its tokens and count;
-each transition it is joined to gets a small, faint, dashed-outline ghost of
-it instead, above the transition for an input edge and below for an output
-one (left and right in a left-right layout), and the edge runs between the
-two; joined to a closed group, it gets one ghost beside the box on each side
-it needs, and the box's arrow runs from or to it. Ghosts and their edges are left out of ranking and ordering, so a hub no
+The place keeps one home node, in its group's frame if it is in one,
+holding its tokens and count; each transition it is joined to gets a small,
+faint ghost of it instead, above the transition for an input edge and below
+for an output one (left and right in a left-right layout), and the edge
+runs between the two; joined to a closed group, it gets one ghost beside
+the box on each side it needs, and the box's arrow runs from or to it.
+Ghosts and their edges are left out of ranking and ordering, so a hub no
 longer distorts the layout, and the layout leaves room for them.
 
 ```rust
@@ -1585,7 +1658,7 @@ and its controls pressed), and the post office's, for
 host's `inject` landing at the closed post's port and refused at its
 `Ledger`). The keyed edges of `couriers`, the read
 edges of `roll-call`, a roll called among them, and the reaches of
-`trays`, the unit's ports rung and an order taken through to `Reports`,
+`trays`, the unit's ports dotted and an order taken through to `Reports`,
 run under the Rust runner alone. A test whose runner is
 not there says what to set and passes, as do the token filter's and the
 projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the survey's and the drain's, on `shop` and `traffic-light`, under a runner from before the traffic light took the shop's drain (2026-10-16). `tests/remote_http.rs`, with

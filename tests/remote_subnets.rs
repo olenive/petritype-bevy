@@ -28,8 +28,8 @@ mod common;
 
 use common::*;
 use petritype_bevy::{
-    Activities, InnerViewId, LayoutNode, PathStep, PlaceFlash, PlaceKind, PlaceState, PlaceView,
-    PortRing, QueryMatch, SubnetFlash, ThumbnailPlugin,
+    Activities, InnerViewId, LayoutNode, PathStep, PlaceFlash, PlaceKind, PlaceLine, PlaceState,
+    PlaceView, QueryMatch, SubnetFlash, ThumbnailPlugin,
 };
 
 // ----- the world, as the wire gives it -------------------------------------------
@@ -1122,7 +1122,7 @@ fn a_page_and_a_query_name_a_port_by_its_pair() {
 }
 
 /// The canvas descends into a level by its place alone: the breadcrumb
-/// names it by its place, its ports wear a second ring, and the world stays
+/// names it by its place, its ports are drawn dotted, and the world stays
 /// live above it. A change of a port told by the world while the canvas
 /// shows the level comes in through the level's view, and back up the
 /// world has it too, nothing fetched.
@@ -1143,16 +1143,16 @@ fn the_canvas_descends_into_a_level_and_sees_the_worlds_change_of_its_port() {
         Some("levels > Level 1")
     );
     assert_eq!(remote(&app).net_name(), Some("Level 1"));
-    let rings: usize = {
+    let dotted: usize = {
         let mut query = app
             .world_mut()
-            .query_filtered::<&PlaceView, (With<PortRing>, Without<InPane>)>();
-        query.iter(app.world()).count()
+            .query_filtered::<(&PlaceView, &PlaceLine), Without<InPane>>();
+        query
+            .iter(app.world())
+            .filter(|(_, line)| **line == PlaceLine::Dotted)
+            .count()
     };
-    assert_eq!(
-        rings, 2,
-        "the lobby and the exit hall, the border seen from inside"
-    );
+    assert_eq!(dotted, 2, "the lobby and the exit hall, the level's ports");
     says(
         &handle,
         "fired",

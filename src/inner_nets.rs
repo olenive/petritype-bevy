@@ -103,6 +103,19 @@ pub(crate) enum Peeked {
     Found(Peek),
 }
 
+/// Whether a closed net around a net shields it, as the library's rule has
+/// it (DESIGN §3.17): from outside the nearest closed net around it, the
+/// program, its drivers and the runner write nothing into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Shield {
+    /// Every net around it is declared open, or none is around it.
+    None,
+    /// The nearest closed net around it, by the name the viewer gives it.
+    By(String),
+    /// A net around it is one the views have not read, or cannot place.
+    Unknown,
+}
+
 /// The inner views of one source.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Inners<'a> {
@@ -251,6 +264,77 @@ impl<'a> Inners<'a> {
             (Some(id), _) => self.net_view(id),
             (None, Inners::Remote(remote)) => Some(NetView::of_outer(remote)),
             (None, Inners::Local { net, .. }) => Some(NetView::of_local(net)),
+        }
+    }
+
+    /// What shields the net of view `id` (DESIGN §3.17): the nearest closed
+    /// net among the nets around it, from the one holding it outward.
+    pub(crate) fn shield_of(self, id: InnerViewId) -> Shield {
+        match self.holder(id) {
+            Some(holder) => self.shield_within(holder),
+            None => Shield::Unknown,
+        }
+    }
+
+    /// What shields a net that the net of `within` holds (the loaded net
+    /// or the net in process for `None`), in a token or as a subnet: that
+    /// net if it is closed, else the nearest closed net around it, as the
+    /// library finds it when the program reaches in through
+    /// `nested_scope` and `subnet_scope`.
+    pub(crate) fn shield_within(self, within: Option<InnerViewId>) -> Shield {
+        let mut at = within;
+        // A view's chain is short; the bound only guards a cycle.
+        for _ in 0..256 {
+            let Some(level) = at else {
+                return match self.view_net(None) {
+                    Some(net) if net.is_closed() => Shield::By(self.loaded_name()),
+                    Some(_) => Shield::None,
+                    None => Shield::Unknown,
+                };
+            };
+            let Some(net) = self.net_view(level) else {
+                return Shield::Unknown;
+            };
+            if net.is_closed() {
+                return Shield::By(
+                    self.level_name(level)
+                        .unwrap_or_else(|| "the net around it".to_string()),
+                );
+            }
+            match self.holder(level) {
+                Some(holder) => at = holder,
+                None => return Shield::Unknown,
+            }
+        }
+        Shield::Unknown
+    }
+
+    /// The net that holds the net of view `id`, `Some(None)` for the loaded
+    /// net or the net in process, `None` when the views cannot say.
+    fn holder(self, id: InnerViewId) -> Option<Option<InnerViewId>> {
+        match self {
+            Inners::Remote(remote) => remote.inner_holder(id),
+            Inners::Local { views, .. } => views.holder(id),
+        }
+    }
+
+    /// What the breadcrumb calls the level of view `id`.
+    fn level_name(self, id: InnerViewId) -> Option<String> {
+        match self {
+            Inners::Remote(remote) => remote.inner_level_name(id),
+            Inners::Local { views, net } => views.level_name(net, id),
+        }
+    }
+
+    /// The loaded net's name: a remote net's, the template that built a
+    /// net in process, or what it is when it has neither.
+    fn loaded_name(self) -> String {
+        match self {
+            Inners::Remote(remote) => remote
+                .outer_net_name()
+                .map_or_else(|| "the loaded net".to_string(), str::to_string),
+            Inners::Local { net, .. } => crate::reader::local_template(net)
+                .unwrap_or_else(|| "the net in process".to_string()),
         }
     }
 
@@ -500,7 +584,7 @@ impl InnersMut<'_> {
                 Some(remote.open_kept(within, address, shape.mirror.clone()))
             }
             InnersMut::Local { views, .. } => {
-                let (Ok(id), Some(epoch)) = (nested_id.parse::<u32>(), shape.epoch) else {
+                let (Ok(id), Some(epoch)) = (nested_id.parse::<u64>(), shape.epoch) else {
                     return None;
                 };
                 Some(views.open_kept(
@@ -553,7 +637,7 @@ impl InnersMut<'_> {
         let name = inner.name(view).unwrap_or_default().to_string();
         let opened = match (living, nested_id, &mut *self) {
             (true, Some(nested_id), InnersMut::Local { views, net }) => nested_id
-                .parse::<u32>()
+                .parse::<u64>()
                 .ok()
                 .and_then(|id| views.open_live(net, id)),
             (true, Some(nested_id), InnersMut::Remote(remote)) => {
@@ -627,7 +711,7 @@ impl InnersMut<'_> {
         }
         match self {
             InnersMut::Local { views, net } => nested_id
-                .parse::<u32>()
+                .parse::<u64>()
                 .is_ok_and(|id| views.show_live(net, id)),
             InnersMut::Remote(remote) => {
                 while remote.ascend() {}

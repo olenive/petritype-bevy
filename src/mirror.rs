@@ -29,8 +29,8 @@ use crate::run::{
 };
 use crate::selection;
 use crate::view::{
-    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FilteredOut, Flash, GhostBeside,
-    GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView, PortRing,
+    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, Fan, FilteredOut, Flash, GhostBeside,
+    GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceLine, PlaceState, PlaceView,
     SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
     ViaGhost, ViewFilter, ViewIndex,
 };
@@ -408,6 +408,9 @@ pub(crate) fn spawn_view(
         }
     };
     let places = view.places();
+    // Whether the net shown declares itself open: how its places are
+    // outlined, in every view of it.
+    let open = view.is_open();
     // Every port of the net, shown or not: its tokens carry its subnet's
     // ids, which the net's own tokens may carry too, so none of them is
     // ever looked up by id among the net's (DESIGN §3.12).
@@ -497,9 +500,7 @@ pub(crate) fn spawn_view(
             Name::new(format!("place {name}")),
             Transform::from_translation(centre.extend(z)),
         ));
-        if summary.port {
-            entity.insert(PortRing);
-        }
+        entity.insert(PlaceLine::of(summary, open));
         in_pane(&mut entity);
         let entity = entity.id();
         index.places.insert(*place, entity);
@@ -613,8 +614,9 @@ pub(crate) fn spawn_view(
     }
 
     // How each edge of the part is drawn, by its ends, for the closed
-    // groups' arrows that stand for it.
-    let mut kinds: HashMap<(LayoutNode, LayoutNode), EdgeViewKind> = HashMap::new();
+    // groups' arrows that stand for it: every edge's, two take edges on one
+    // place being two.
+    let mut kinds: HashMap<(LayoutNode, LayoutNode), Vec<EdgeViewKind>> = HashMap::new();
     for edge in edges {
         // The ports an input edge says it reaches, written beside it.
         let (from, to, kind, reaches) = match edge {
@@ -644,7 +646,10 @@ pub(crate) fn spawn_view(
             // does not know about is simply not drawn.
             _ => continue,
         };
-        kinds.insert((from, to), kind);
+        let ends = kinds.entry((from, to)).or_default();
+        // Which of the edges joining the two it is, in declaration order.
+        let fan = Fan::of(layout, (from, to), ends.len());
+        ends.push(kind);
         // An edge with an end hidden in a closed group's box is drawn as
         // one of its arrows, below, and one inside a box not at all.
         if layout.hidden_in(from).is_some() || layout.hidden_in(to).is_some() {
@@ -678,6 +683,7 @@ pub(crate) fn spawn_view(
                 // Its ends in two frames, or one in a frame and one among
                 // the nodes in no group.
                 cross_group: !ghosted_edge && layout.group_of(from) != layout.group_of(to),
+                fan,
             },
             Name::new("edge"),
             Transform::from_xyz(0.0, 0.0, EDGE_Z),
@@ -725,9 +731,16 @@ pub(crate) fn spawn_view(
             EdgeView {
                 from,
                 to,
-                kind: merged_kind(merged.edges.iter().filter_map(|edge| kinds.get(edge))),
+                kind: merged_kind(
+                    merged
+                        .edges
+                        .iter()
+                        .filter_map(|edge| kinds.get(edge))
+                        .flatten(),
+                ),
                 back: merged.back,
                 cross_group: !ghosted && part(&merged.from) != part(&merged.to),
+                fan: Fan::LONE,
             },
             Name::new("closed group's arrow"),
             Transform::from_xyz(0.0, 0.0, EDGE_Z),
@@ -892,6 +905,32 @@ pub(crate) struct Apply<'a, 'w, 's> {
     pub(crate) root: Option<Entity>,
 }
 
+/// One edge a token travels, by its transition, its side and which of the
+/// edges between that transition and the token's place on that side it is,
+/// from 0, in declaration order ([`Fan`]).
+type Edge = (TransitionId, GhostSide, usize);
+
+/// Each token of a firing's `consumed` or `produced` with the edge it
+/// travels, by its place: the `k`th token of a place goes by the `k`th of
+/// the edges between that place and the transition. The libraries name
+/// the tokens a firing takes in the order of its input edges, each edge's
+/// own (petritype's `Event::Launched`, protocol §13), and two edges share a
+/// place only when each takes one token, so the order says which edge took
+/// which token. A place of one edge, such as a take-all's or an output's,
+/// clamps every token to that edge ([`Fan::of`]).
+fn by_edge(tokens: &[(PlaceId, TokenId)]) -> Vec<(PlaceId, TokenId, usize)> {
+    let mut seen: HashMap<PlaceId, usize> = HashMap::new();
+    tokens
+        .iter()
+        .map(|&(place, token)| {
+            let nth = seen.entry(place).or_default();
+            let edge = (place, token, *nth);
+            *nth += 1;
+            edge
+        })
+        .collect()
+}
+
 impl Apply<'_, '_, '_> {
     /// Spawns the entity for a token that is now in `place`, unless it
     /// already has one. With `from`, it comes out of that transition along
@@ -907,8 +946,11 @@ impl Apply<'_, '_, '_> {
     ///
     /// Across an edge with an end hidden in a closed group's box, the token
     /// travels the box's arrow instead ([`arrive_through_box`](Apply::arrive_through_box)).
-    fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<(TransitionId, GhostSide)>) {
-        if let Some((transition, side)) = from
+    ///
+    /// `from` names the edge as well: the `nth` of the edges between the
+    /// two on that side, in declaration order ([`Edge`]).
+    fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<Edge>) {
+        if let Some((transition, side, _)) = from
             && route::through_box(self.layout, place, transition)
         {
             self.arrive_through_box(place, token, transition, side);
@@ -922,8 +964,8 @@ impl Apply<'_, '_, '_> {
         // transition goes along the arrow into the port's circle, and no
         // further.
         if self.index.windows.contains(&place) {
-            if let Some((transition, side)) = from {
-                self.enter_port(place, transition, side);
+            if let Some(edge) = from {
+                self.enter_port(place, edge);
             }
             return;
         }
@@ -931,9 +973,10 @@ impl Apply<'_, '_, '_> {
         if self.index.tokens.contains_key(&token) {
             return;
         }
-        let route = from
-            .and_then(|(transition, side)| route::route_out(self.layout, transition, place, side));
-        let via = from.and_then(|(transition, side)| {
+        let route = from.and_then(|(transition, side, nth)| {
+            route::route_out(self.layout, transition, place, side, nth)
+        });
+        let via = from.and_then(|(transition, side, _)| {
             route::ghost_beside(self.layout, place, transition, side)
         });
         self.spawn_arriving(place, token, route, via);
@@ -1051,14 +1094,15 @@ impl Apply<'_, '_, '_> {
     /// the token without a journey. A transition hidden in a closed group's
     /// box takes it along the box's arrow to the edge of the box, where it
     /// vanishes, from the place's ghost beside the box when the place is
-    /// ghosted (DESIGN §3.13).
-    fn depart(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
+    /// ghosted (DESIGN §3.13). It leaves along the arrow of the `nth` of the
+    /// input edges between the two, in declaration order.
+    fn depart(&mut self, place: PlaceId, token: TokenId, transition: TransitionId, nth: usize) {
         // A port's tokens have no discs, nor do a hidden place's: one taken
         // leaves from the port's circle, or the box's edge, along the arrow.
         if self.index.windows.contains(&place)
             || self.layout.hidden_in(LayoutNode::Place(place)).is_some()
         {
-            self.leave_unseen(place, token, transition);
+            self.leave_unseen(place, token, transition, nth);
             return;
         }
         self.dirty.0.insert(place);
@@ -1094,7 +1138,7 @@ impl Apply<'_, '_, '_> {
         let onward = if boxed {
             route::merged_route_in(self.layout, Some(reached), place, transition)
         } else {
-            route::route_in(self.layout, reached, place, transition)
+            route::route_in(self.layout, reached, place, transition, nth)
         }
         .unwrap_or_default();
         route.extend(onward.into_iter().skip(1));
@@ -1129,13 +1173,13 @@ impl Apply<'_, '_, '_> {
         }
     }
 
-    /// A token travelling out of `transition` along the arrow on `side`
+    /// A token travelling out of the transition of `edge` along its arrow
     /// into the circle of the port `place`, where it goes out of sight
-    /// ([`Entering`]): the output edge for a produced token, the input edge
+    /// ([`Entering`]): the output edge for a produced token, an input edge
     /// backwards for one a failed firing gave back. Nothing without an
     /// arrow to travel.
-    fn enter_port(&mut self, place: PlaceId, transition: TransitionId, side: GhostSide) {
-        let Some(route) = route::route_out(self.layout, transition, place, side) else {
+    fn enter_port(&mut self, place: PlaceId, (transition, side, nth): Edge) {
+        let Some(route) = route::route_out(self.layout, transition, place, side, nth) else {
             return;
         };
         self.spawn_entering(place, route);
@@ -1165,12 +1209,18 @@ impl Apply<'_, '_, '_> {
     /// the edge of the box hiding the transition, as a [`Departing`]
     /// token, which a step waits for as for any other. Between two nodes
     /// of one box nothing travels.
-    fn leave_unseen(&mut self, place: PlaceId, token: TokenId, transition: TransitionId) {
+    fn leave_unseen(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        transition: TransitionId,
+        nth: usize,
+    ) {
         let at = self.layout.position_of_place(place).map(ToBevy::to_bevy);
         let route = if route::through_box(self.layout, place, transition) {
             route::merged_route_in(self.layout, at, place, transition)
         } else {
-            at.and_then(|at| route::route_in(self.layout, at, place, transition))
+            at.and_then(|at| route::route_in(self.layout, at, place, transition, nth))
         };
         let Some(route) = route else {
             return;
@@ -1251,15 +1301,15 @@ impl Apply<'_, '_, '_> {
     }
 
     fn consumed(&mut self, transition: TransitionId, consumed: &[(PlaceId, TokenId)]) {
-        for &(place, token) in consumed {
-            self.depart(place, token, transition);
+        for (place, token, nth) in by_edge(consumed) {
+            self.depart(place, token, transition, nth);
             self.highlight(place, PlaceState::InputSelected);
         }
     }
 
     fn produced(&mut self, transition: TransitionId, produced: &[(PlaceId, TokenId)]) {
-        for &(place, token) in produced {
-            self.arrive(place, token, Some((transition, GhostSide::Output)));
+        for (place, token, nth) in by_edge(produced) {
+            self.arrive(place, token, Some((transition, GhostSide::Output, nth)));
             self.highlight(place, PlaceState::OutputSelected);
         }
     }
@@ -1395,15 +1445,15 @@ impl Apply<'_, '_, '_> {
                 restored,
                 ..
             } => {
-                for &(place, token) in consumed {
+                for (place, token, nth) in by_edge(consumed) {
                     if *restored {
                         // Back at the front of their places with the ids
                         // they had: travel back from the transition along
                         // their input edge, or stay put if a sequential
                         // `step` never moved them.
-                        self.arrive(place, token, Some((*transition, GhostSide::Input)));
+                        self.arrive(place, token, Some((*transition, GhostSide::Input, nth)));
                     } else {
-                        self.depart(place, token, *transition);
+                        self.depart(place, token, *transition, nth);
                     }
                 }
                 if let Some(&entity) = self.index.transitions.get(transition) {

@@ -42,9 +42,9 @@
 //! - [`Layout`] positions the nodes in ranks. It lays out each group the
 //!   net declares (a named set of places and transitions of one net, set in
 //!   its definition, that only drawings read) on its own, in a frame with a
-//!   dashed outline and the group's name as its title ([`GroupView`]), and
+//!   dotted outline and the group's name as its title ([`GroupView`]), and
 //!   the nodes in no group together with no frame, in every view of every
-//!   net. A group may be closed instead: one box with a dashed outline, its
+//!   net. A group may be closed instead: one box with a dotted outline, its
 //!   name and the count of the tokens in its places
 //!   ([`NetView::group_count`]), ranked among the nodes in no group, whose
 //!   arrows ([`MergedArrow`]) stand for its members' edges, the members
@@ -138,16 +138,16 @@
 //!   Each place's [`PlaceSummary`] says its [`PlaceKind`]. The box flashes
 //!   when a transition fires inside it ([`SubnetFlash`]). It opens as a
 //!   token's net does, by the place alone ([`RemoteNet::descend_subnet`],
-//!   [`RemoteNet::open_subnet`], [`OpenSubnetWindow`]), its ports drawn
-//!   with a second ring inside ([`PortRing`]), at any depth; a change of a
-//!   port told by either net shows in both views. The same for a net in
-//!   process and a remote one, whose notifications give the new version of
-//!   each net a change of a port moves, so that neither view reads its
-//!   state again.
-//! - A place its own net marks a port wears that second ring in every net
-//!   drawn, the loaded net and a token's net as well as a subnet, in
-//!   process and over a connection, whose topologies show every net's
-//!   ports since 2026-11-23. An input edge on a place of nets may name the
+//!   [`RemoteNet::open_subnet`], [`OpenSubnetWindow`]), at any depth; a
+//!   change of a port told by either net shows in both views. The same for
+//!   a net in process and a remote one, whose notifications give the new
+//!   version of each net a change of a port moves, so that neither view
+//!   reads its state again.
+//! - A place's outline follows the libraries' Graphviz drawings
+//!   ([`PlaceLine`]): a port, a place its own net marks, is dotted in every
+//!   view of that net, the loaded net, a token's net and a subnet alike, and
+//!   the other places of a net declared open are dashed, in process and over
+//!   a connection. An input edge on a place of nets may name the
 //!   ports it reaches in its tokens' nets (`EdgeInfo::Input`'s `reaches`):
 //!   its entity carries them ([`EdgeReach`]), they are written beside it,
 //!   `reaches Orders In`, on the canvas and in a pane, and the inspector
@@ -492,10 +492,10 @@ pub use thumbnail::{
 };
 pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
-    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, FilteredOut, Flash,
-    GhostBeside, GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceState, PlaceView,
-    PortRing, SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView,
-    Tween, ViaGhost, ViewFilter, ViewIndex,
+    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, Fan, FilteredOut,
+    Flash, GhostBeside, GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceLine,
+    PlaceState, PlaceView, SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState,
+    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and

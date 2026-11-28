@@ -40,11 +40,13 @@
 mod browser;
 mod busy;
 pub(crate) mod drive;
+mod held;
 #[cfg(feature = "http")]
 mod http;
 mod inner;
 mod mirror;
 mod record;
+mod running;
 // Every carrier of the server's routes shares it; compiled with each
 // feature that brings one.
 #[cfg(any(feature = "http", all(feature = "browser", target_arch = "wasm32")))]
@@ -66,6 +68,8 @@ use serde_json::{Value, json};
 
 use crate::reader::PressStatus;
 use busy::Owed;
+use held::Held;
+use running::RunningWord;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use browser::BrowserTransport;
@@ -113,6 +117,30 @@ const NET_BUSY: &str = "net_busy";
 /// `net_busy`.
 fn says_busy(error: &wire::ErrorBody) -> bool {
     matches!(error.code.as_str(), TIMEOUT | NET_BUSY)
+}
+
+/// Whether an answer may end the busy time: a success, or a refusal that
+/// carries a code of its own. A refusal a relay could name only by its
+/// HTTP status ([`by_status`](wire::ErrorBody::by_status)) says nothing of
+/// the net, so it neither ends the busy time nor begins one: the
+/// control plane's `409` to a step while another step of the net is in
+/// progress, given without asking the net, among them.
+fn may_end_busy(outcome: &Result<Value, wire::ErrorBody>) -> bool {
+    !matches!(outcome, Err(error) if error.by_status)
+}
+
+/// Whether a notification ends the busy time: every event of the net does
+/// but a `heartbeat`, which says a body still runs, whatever it names and
+/// wherever it comes from, inside a `nested` too. A relay's `projection`
+/// and `stream_gap` are its word on the connection, not the net's.
+fn ends_busy(notification: &Notification) -> bool {
+    match notification {
+        Notification::Projection { .. }
+        | Notification::StreamGap { .. }
+        | Notification::Heartbeat { .. } => false,
+        Notification::Nested { event, .. } => ends_busy(event),
+        _ => true,
+    }
 }
 
 /// Where a connection to a net process is (DESIGN §3.2).
@@ -450,6 +478,9 @@ pub(crate) struct Followed {
     pub(crate) mirror: Mirror,
     /// The id of the most recent `get_state` of it, while it is unanswered.
     awaiting_state: Option<String>,
+    /// What came for it meanwhile that the version rule would have applied,
+    /// oldest first, kept to be applied once the state is in (`held`).
+    held: Vec<Held>,
     /// A whole state owed while the net is busy (`busy`): refused, or
     /// wanted and waiting for the busy time to end. Set, the net is
     /// syncing, and nothing else asks for its state meanwhile.
@@ -660,13 +691,23 @@ pub struct RemoteNet {
     /// before a busy net is asked again for a state is read against.
     now: Duration,
     /// Whether the last answer said the net is busy in a transition body,
-    /// until the next answer or notification.
+    /// until the next answer of the net or notification of it.
     busy: bool,
     /// Whether the view is read-only ([`ViewMode`](crate::ViewMode)), as
     /// the frame was given it: then nothing that changes the net is sent.
     read_only: bool,
     /// Whether the transport has been handed a wake.
     woken: bool,
+    /// The last place taken on the connection's sequence of the loaded
+    /// net's notifications heard and of the requests sent whose answers say
+    /// whether it runs (`running`).
+    sequence: u64,
+    /// Where those requests stand on it, by id, until answered.
+    asked_at: HashMap<String, u64>,
+    /// What the viewer's belief that the net runs, or not, last came from.
+    running_word: Option<RunningWord>,
+    /// Where on the sequence the last `reloaded` was heard.
+    reloaded_at: u64,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -740,6 +781,10 @@ impl RemoteNet {
             busy: false,
             read_only: false,
             woken: false,
+            sequence: 0,
+            asked_at: HashMap::new(),
+            running_word: None,
+            reloaded_at: 0,
         }
     }
 
@@ -889,13 +934,17 @@ impl RemoteNet {
 
     /// `the net is busy` while the net is busy in a transition body, as the
     /// last answer said (`timeout` or `net_busy`): from that answer until
-    /// the next answer of the net or notification of it arrives. It is no
-    /// failure of the net or of the connection: the state the connection
-    /// has is kept, a read the net refused is asked again no sooner than
-    /// five seconds after each refusal, or as soon as the busy time is
-    /// over, no other read begins of the connection's own accord meanwhile,
-    /// and a step, press, start or stop the net did not answer in time goes
-    /// on, its notifications coming in their time.
+    /// the next answer of the net or notification of it arrives, a
+    /// `heartbeat` aside, which only says that the body still runs. An
+    /// answer of the net is a success or a refusal with a code of its own; a
+    /// refusal a relay could name only by its HTTP status leaves the busy
+    /// time as it was. It is no failure of the net or of the connection:
+    /// the state the connection has is kept, a read the net refused is
+    /// asked again no sooner than five seconds after each refusal, or as
+    /// soon as the busy time is over, no other read begins of the
+    /// connection's own accord meanwhile, and a step, press, start or stop
+    /// the net did not answer in time goes on, its notifications coming in
+    /// their time.
     pub fn busy(&self) -> Option<&str> {
         (self.busy && !self.is_closed()).then_some(BUSY)
     }
@@ -1710,6 +1759,7 @@ impl RemoteNet {
         if let Some(net) = self.followed_mut(scope) {
             if is_state {
                 net.awaiting_state = Some(id.clone());
+                net.held.clear();
             }
             if let Some(token) = fetching {
                 net.fetching.insert(token);
@@ -1877,6 +1927,14 @@ impl RemoteNet {
             self.close(format!("could not send `{method}`: {error}"));
             return Err(error);
         }
+        // Its answer says whether the loaded net runs, which is weighed by
+        // where the request stands (`running`).
+        if matches!(
+            pending,
+            Pending::Start | Pending::Stop | Pending::Step | Pending::GetState(Scope::Outer)
+        ) {
+            self.note_asked(&id);
+        }
         self.pending.insert(id.clone(), pending);
         Ok(id)
     }
@@ -1936,6 +1994,8 @@ impl RemoteNet {
             && let Some(net) = self.followed_mut(scope)
         {
             net.awaiting_state = Some(id);
+            // What came before this read, it reflects.
+            net.held.clear();
         }
     }
 
@@ -1954,8 +2014,8 @@ impl RemoteNet {
     /// token's first ask goes, a person having selected it, and one a busy
     /// net refused waits five seconds, or for the busy time to be over, so
     /// that a busy net is not asked faster for being busy. The connection
-    /// asks it of its own accord only while it handles an event of the
-    /// net, which has ended the busy time.
+    /// asks it of its own accord only while it handles an event that moves
+    /// the net, which has ended the busy time.
     fn fetch_token_in(&mut self, scope: Scope, token: TokenId) {
         if !self.holds_state(scope) {
             return;
@@ -2066,17 +2126,31 @@ impl RemoteNet {
             warn!("the net process answered request {id:?}, which was never sent");
             return;
         };
+        let sent = self.asked_at(&id);
+        // The version an answer saying whether the net runs was given at.
+        let said_at = |outcome: &Result<Value, wire::ErrorBody>, now: u64| {
+            outcome
+                .as_ref()
+                .ok()
+                .and_then(|result| result.get("marking_version"))
+                .and_then(Value::as_u64)
+                .unwrap_or(now)
+        };
+        let said_version = said_at(&outcome, self.outer.mirror.marking_version);
         // The status says the net is busy from such an answer until the
-        // next answer of the net or notification. An answer to `set_filter`
+        // next answer of the net or notification, a heartbeat aside
+        // (`ends_busy`). An answer to `set_filter`
         // says nothing of the net: a relay keeps the filter itself and
-        // answers it at once, busy or not, and a pipe is never busy.
+        // answers it at once, busy or not, and a pipe is never busy. A
+        // refusal a relay named by its status alone (`may_end_busy`) says
+        // nothing of the net either; a pipe never writes one.
         let busy = matches!(&outcome, Err(error) if says_busy(error));
         if let Err(error) = &outcome
             && busy
         {
             info!("the net is busy: {error}");
         }
-        if !matches!(pending, Pending::SetFilter(..)) {
+        if !matches!(pending, Pending::SetFilter(..)) && may_end_busy(&outcome) {
             self.note_busy(busy);
         }
         match (pending, outcome) {
@@ -2084,7 +2158,7 @@ impl RemoteNet {
             (Pending::Describe, Err(error)) => self.close(format!("describe failed: {error}")),
             (Pending::Load, Ok(result)) => self.on_loaded(result),
             (Pending::Load, Err(error)) => self.close(format!("load failed: {error}")),
-            (Pending::GetState(Scope::Outer), outcome) => self.on_state(&id, outcome),
+            (Pending::GetState(Scope::Outer), outcome) => self.on_state(&id, sent, outcome),
             (Pending::GetState(Scope::Inner(view)), outcome) => {
                 self.on_inner_state(view, &id, outcome);
             }
@@ -2111,7 +2185,7 @@ impl RemoteNet {
             }
             (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
                 Ok(step) => {
-                    self.note_running(step.running);
+                    self.answered_running(sent, said_version, step.running, false);
                     self.outcomes.push(Outcome::Step {
                         fired: step.fired,
                         failed: step.failed,
@@ -2131,7 +2205,7 @@ impl RemoteNet {
             (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
                 debug!("the net process answered: {result}");
                 if let Some(running) = result.get("running").and_then(Value::as_bool) {
-                    self.note_running(running);
+                    self.answered_running(sent, said_version, running, false);
                 }
             }
             // It goes on, and the notifications say when the net runs;
@@ -2177,14 +2251,6 @@ impl RemoteNet {
             }
             (Pending::Other(method), Ok(result)) => debug!("`{method}` answered: {result}"),
             (Pending::Other(method), Err(error)) => warn!("`{method}` failed: {error}"),
-        }
-    }
-
-    /// Records whether the net process said it is running.
-    fn note_running(&mut self, running: bool) {
-        if self.outer.mirror.running != running {
-            self.outer.mirror.set_running(running);
-            self.revision += 1;
         }
     }
 
@@ -2238,13 +2304,16 @@ impl RemoteNet {
 
     /// `get_state` of the loaded net answered: if it is the most recent
     /// one, it replaces the outer mirror wholesale, and while the canvas
-    /// reads the loaded net its epoch moves, which rebuilds the view.
-    fn on_state(&mut self, id: &str, outcome: Result<Value, wire::ErrorBody>) {
+    /// reads the loaded net its epoch moves, which rebuilds the view; then
+    /// what came for the net while it was read is applied (`held`). A
+    /// refusal drops that, the read asked again later reflecting it.
+    fn on_state(&mut self, id: &str, sent: Option<u64>, outcome: Result<Value, wire::ErrorBody>) {
         if self.outer.awaiting_state.as_deref() != Some(id) {
             debug!("discarded the answer to an earlier get_state");
             return;
         }
         self.outer.awaiting_state = None;
+        let held = std::mem::take(&mut self.outer.held);
         let result = match outcome {
             Ok(result) => result,
             // A busy net: the mirror is kept, and the state asked again.
@@ -2271,13 +2340,27 @@ impl RemoteNet {
             self.outer.forget_values();
             self.outer.forget_answers();
         }
-        if self.outer.mirror.running != mirror.running {
-            self.revision += 1;
-        }
+        // Whether the net runs: the state's word, if it is at least as new
+        // as the one held; otherwise the one held, which a stop heard while
+        // the state was read is (`running`).
+        let before = self.outer.mirror.running;
+        let (version, said) = (mirror.marking_version, mirror.running);
+        let counts = self.running_counts(sent, version, said, true);
         self.outer.install(mirror);
         self.set_phase(Phase::Live);
         if self.canvas_net().is_none() {
             self.bump_canvas();
+        }
+        self.replay_held(Scope::Outer, held, version);
+        let running = if counts {
+            self.note_answered(sent, version);
+            said
+        } else {
+            before
+        };
+        self.outer.mirror.set_running(running);
+        if running != before {
+            self.revision += 1;
         }
     }
 
@@ -2487,16 +2570,16 @@ impl RemoteNet {
     /// An event of the net ends the busy time, and with it what the status
     /// said of a busy net: every read owed or waiting goes at the end of
     /// the frame's lines. A `projection` and a `stream_gap` do not: they are
-    /// a relay's word on the connection, not the net's.
+    /// a relay's word on the connection, not the net's. Nor does a
+    /// `heartbeat`, whatever it names, over any transport: it is the word
+    /// of the worker or of the net that a body still runs, and is kept as
+    /// the last heartbeat.
     fn on_notification(&mut self, notification: Notification) {
-        let the_nets = !matches!(
-            notification,
-            Notification::Projection { .. } | Notification::StreamGap { .. }
-        );
-        if the_nets && self.busy {
+        if ends_busy(&notification) && self.busy {
             self.end_busy();
         }
-        let running = notification.running();
+        let said = notification.running().zip(notification.said_version());
+        let reloaded = matches!(notification, Notification::Reloaded { .. });
         let was_running = self.outer.mirror.running;
         // One notification, one arrival on the history's sequence, once it
         // moves a net; what it does to the loaded net is what the outer
@@ -2527,8 +2610,20 @@ impl RemoteNet {
                 }
                 self.fetch_state(Scope::Outer);
             }
-            Notification::Fireable { transitions, .. } => {
-                self.outer.mirror.set_fireable(&transitions);
+            Notification::Fireable {
+                transitions,
+                marking_version,
+                ..
+            } => {
+                if self.awaits_state(Scope::Outer) {
+                    let held = Held::Fireable {
+                        version: marking_version,
+                        transitions,
+                    };
+                    self.hold(Scope::Outer, held);
+                } else {
+                    self.outer.mirror.set_fireable(&transitions);
+                }
             }
             Notification::Idle { idle_since, .. } => {
                 debug!("the net process is idle since {idle_since:?}");
@@ -2563,6 +2658,7 @@ impl RemoteNet {
                 // others' once the net is no longer busy.
                 info!("stream gap: {reason}");
                 self.log_line(format!("stream gap: {reason}"));
+                self.forget_running_word();
                 match self.phase {
                     Phase::Live => {
                         self.set_phase(Phase::Syncing);
@@ -2607,8 +2703,9 @@ impl RemoteNet {
             });
         }
         self.arriving = None;
-        if let Some(running) = running {
-            self.outer.mirror.set_running(running);
+        // The stream's word on whether the net runs is believed as it comes.
+        if let Some((running, version)) = said {
+            self.heard_running(version, running, reloaded);
         }
         if self.outer.mirror.running != was_running {
             self.revision += 1;
@@ -2664,11 +2761,15 @@ impl RemoteNet {
     }
 
     /// A state notification of one net: applied at the next version while
-    /// its state is in and no whole state is on its way (DESIGN §4.1);
-    /// unknown tokens page their places (§4.3); any other gap fetches the
-    /// whole state of that net (§4.2). A token it put into a nested place is
-    /// read with `get_token`, for its nets.
+    /// its state is in (DESIGN §4.1); unknown tokens page their places
+    /// (§4.3); any other gap fetches the whole state of that net (§4.2). A
+    /// token it put into a nested place is read with `get_token`, for its
+    /// nets. While a whole state of the net is on its way it is kept, and
+    /// applied once the state is in (`held`).
     fn apply_state(&mut self, scope: Scope, notification: Notification) {
+        if self.awaits_state(scope) {
+            return self.hold(scope, Held::Event(notification));
+        }
         self.apply_with(scope, |mirror| mirror.apply(notification));
     }
 
@@ -2676,7 +2777,8 @@ impl RemoteNet {
     /// the ports told, at the version the notification gives for this net
     /// (protocol §12.7): applied under the same rules as its own
     /// notifications ([`Mirror::apply_told`]), queued for its view with
-    /// `tell`.
+    /// `tell`. While a whole state of the net is on its way, they are kept,
+    /// and applied once the state is in (`held`).
     pub(crate) fn apply_told(
         &mut self,
         scope: Scope,
@@ -2685,6 +2787,16 @@ impl RemoteNet {
         changes: &[mirror::Told],
         tell: bool,
     ) {
+        if self.awaits_state(scope) {
+            let changes = changes.to_vec();
+            let held = Held::Told {
+                version,
+                running,
+                changes,
+                tell,
+            };
+            return self.hold(scope, held);
+        }
         self.apply_with(scope, |mirror| {
             mirror.apply_told(version, running, changes, tell)
         });

@@ -92,6 +92,19 @@ pub trait Transport: Send + Sync + 'static {
         true
     }
 
+    /// Whether the order the lines arrive in is the order the net process
+    /// wrote them in, answers and notifications alike, as on a pipe or a
+    /// socket to it: then every line's word on whether the net runs is
+    /// believed as it comes. A relay's answers and its event stream travel
+    /// apart, so an answer can come after a notification written later
+    /// (`HttpTransport` and `BrowserTransport` say false), and an answer's
+    /// or a state's `running` then counts only when it is at least as new
+    /// as what the viewer holds (DESIGN §4.1). True by default; a transport
+    /// that wraps another says what the inner one says.
+    fn keeps_order(&self) -> bool {
+        true
+    }
+
     /// Hands the transport a function to call when a line arrives, so that
     /// an app that draws only on change
     /// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin)) draws the frame
@@ -597,6 +610,9 @@ struct Script {
 #[derive(Debug)]
 pub struct ScriptedTransport {
     script: Arc<Mutex<Script>>,
+    /// Whether it plays a pipe, whose lines come in the order they were
+    /// written, or a relay ([`out_of_order`](ScriptedTransport::out_of_order)).
+    keeps_order: bool,
 }
 
 /// The test's end of a [`ScriptedTransport`]. Cheap to clone; every clone
@@ -621,9 +637,21 @@ impl ScriptedTransport {
         (
             ScriptedTransport {
                 script: Arc::clone(&script),
+                keeps_order: true,
             },
             ScriptedHandle { script },
         )
+    }
+
+    /// The same transport playing a relay rather than a pipe: its
+    /// [`keeps_order`](Transport::keeps_order) is false, so that a test can
+    /// bring an answer after notifications the net wrote later, as a
+    /// relay's stream can.
+    pub fn out_of_order(self) -> ScriptedTransport {
+        ScriptedTransport {
+            keeps_order: false,
+            ..self
+        }
     }
 }
 
@@ -652,6 +680,10 @@ impl Transport for ScriptedTransport {
 
     fn set_wake(&mut self, wake: Wake) {
         lock(&self.script).wake.set(wake);
+    }
+
+    fn keeps_order(&self) -> bool {
+        self.keeps_order
     }
 }
 

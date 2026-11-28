@@ -134,17 +134,22 @@ pub struct Peek {
     /// Whether its definition declares it open, as
     /// [`NetView::is_open`](crate::NetView::is_open) says of a net shown.
     pub open: bool,
+    /// Whether it marks one of its own places a port, for the inspector to
+    /// say of a closed net that marks none that nothing from outside can
+    /// be put into it.
+    pub(crate) marks_port: bool,
 }
 
 impl Peek {
     /// A peek of a net read whole, `closed` and `open` as
     /// [`NetView::is_closed`](crate::NetView::is_closed) and
-    /// [`NetView::is_open`](crate::NetView::is_open) would say them.
+    /// [`NetView::is_open`](crate::NetView::is_open) would say them, and
+    /// whether it marks a port.
     pub(crate) fn new(
         marking_version: u64,
         places: Vec<(String, usize)>,
         fireable: Vec<String>,
-        (closed, open): (bool, bool),
+        (closed, open, marks_port): (bool, bool, bool),
     ) -> Self {
         Self {
             marking_version,
@@ -152,6 +157,7 @@ impl Peek {
             fireable,
             closed,
             open,
+            marks_port,
         }
     }
 }
@@ -623,6 +629,34 @@ impl RemoteNet {
         self.inner.get(&id).and_then(|view| view.parent)
     }
 
+    /// The net that holds the net of the open inner view `id`, as far as
+    /// the views say: `Some(Some(parent))` for the net of the view above,
+    /// `Some(None)` for the loaded net, and `None` when the views cannot
+    /// say, because its path does not run one step on from the path of the
+    /// view above (from the loaded net, for a view with none above it), as
+    /// for a view opened by its nested id alone below the first level.
+    pub(crate) fn inner_holder(&self, id: InnerViewId) -> Option<Option<InnerViewId>> {
+        let view = self.inner.get(&id)?;
+        let above: &[PathStep] = match view.parent {
+            None => &[],
+            Some(parent) => &self.inner.get(&parent)?.address.path,
+        };
+        let path = &view.address.path;
+        (path.len() == above.len() + 1 && path.starts_with(above)).then_some(view.parent)
+    }
+
+    /// What the breadcrumb calls the level of the open inner view `id`: the
+    /// last step of its path, `Depot/#17/cabin`, or a subnet's place's
+    /// name; `None` while its path is unknown.
+    pub(crate) fn inner_level_name(&self, id: InnerViewId) -> Option<String> {
+        self.inner
+            .get(&id)?
+            .address
+            .path
+            .last()
+            .map(ToString::to_string)
+    }
+
     /// The inner view the canvas shows, after
     /// [`descend`](RemoteNet::descend): the deepest level asked, set as
     /// soon as the descend is.
@@ -759,8 +793,10 @@ impl RemoteNet {
 
     /// `get_state` of an inner view answered: if it is the most recent
     /// one, it replaces the view's mirror wholesale, and the canvas, if it
-    /// shows it, is rebuilt from it. A busy net's refusal keeps the view as
-    /// it was and asks again later. Any other error closes the view:
+    /// shows it, is rebuilt from it; then what came for its net while it was
+    /// read is applied (`held`), as for the loaded net. A busy net's refusal
+    /// keeps the view as it was, drops what came meanwhile and asks again
+    /// later. Any other error closes the view:
     /// `unknown_net` says its net is gone (the token holding it was
     /// consumed, or the outer net reloaded, protocol §12.6), any other that
     /// it cannot be read.
@@ -779,6 +815,7 @@ impl RemoteNet {
             return;
         }
         view.net.awaiting_state = None;
+        let held = std::mem::take(&mut view.net.held);
         let result = match outcome {
             Ok(result) => result,
             // A busy net: the view stays as it was, and its state is asked
@@ -812,11 +849,14 @@ impl RemoteNet {
         view.net.install(mirror);
         view.live = true;
         view.sync += 1;
+        let version = view.net.mirror.marking_version;
         self.revision += 1;
         // The canvas reads it now, or reads it afresh.
         if self.canvas_net() == Some(id) || self.canvas_net() != before {
             self.bump_canvas();
         }
+        // What came for its net while it was read.
+        self.replay_held(super::Scope::Inner(id), held, version);
     }
 
     /// A `nested` notification (protocol §12.4), one wrapper whatever the
@@ -1082,9 +1122,20 @@ impl RemoteNet {
     fn on_inner_event(&mut self, id: InnerViewId, event: Notification) {
         let scope = Scope::Inner(id);
         match event {
-            // Until the state of this net arrives, there is nothing to set.
-            Notification::Fireable { transitions, .. } => {
-                if let Some(view) = self.inner.get_mut(&id)
+            // Kept while a state of this net is on its way; until the first
+            // arrives, there is nothing to set.
+            Notification::Fireable {
+                transitions,
+                marking_version,
+                ..
+            } => {
+                if self.awaits_state(scope) {
+                    let held = super::Held::Fireable {
+                        version: marking_version,
+                        transitions,
+                    };
+                    self.hold(scope, held);
+                } else if let Some(view) = self.inner.get_mut(&id)
                     && view.live
                 {
                     view.net.mirror.set_fireable(&transitions);
@@ -1483,8 +1534,8 @@ pub(crate) fn crumb(outer: &str, path: &[PathStep], name: &str) -> String {
 
 /// A peek from an inner net's state: every place with its count, a subnet
 /// place with the count inside its subnet, and the fireable transitions,
-/// both in topology order, and whether its topology says it is closed or
-/// declared open.
+/// both in topology order, whether its topology says it is closed or
+/// declared open, and whether it marks a port.
 fn peek_of(state: &wire::State) -> Peek {
     let places = state
         .topology
@@ -1516,7 +1567,11 @@ fn peek_of(state: &wire::State) -> Peek {
         state.marking_version,
         places,
         fireable,
-        (state.topology.is_closed(), state.topology.open),
+        (
+            state.topology.is_closed(),
+            state.topology.open,
+            state.topology.marks_port(),
+        ),
     )
 }
 

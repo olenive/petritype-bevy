@@ -2503,7 +2503,8 @@ mod tests {
             "the net is busy   fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
         );
         assert_eq!(remote.status(), "live, the net is busy");
-        // An event of the net ends the words.
+        // An event of the net, `fireable`, ends the words; a heartbeat would
+        // not.
         handle.push(
             json!({"method": "fireable",
                    "params": {"transitions": [], "marking_version": 3, "running": false}})
@@ -2526,7 +2527,7 @@ mod tests {
             line(&remote),
             "syncing, the net is busy   mode: idle   F: fit"
         );
-        // Any other answer ends the words too.
+        // An answer of the net ends the words too, a success here.
         remote.request("get_log", json!({})).expect("sent");
         let (id, _, _) = handle.sent_requests().pop().expect("a request was sent");
         handle.push(json!({"id": id, "result": {"entries": []}}).to_string());
@@ -2547,7 +2548,7 @@ mod tests {
             9,
             vec![("Door".into(), 3), ("Seats".into(), 0)],
             vec![],
-            (false, false),
+            (true, false, false),
         );
         assert_eq!(
             holds_lines(&[net("cabin", 3)], &[None]),
@@ -2576,8 +2577,9 @@ mod tests {
                 ("Doors Open".into(), 1),
             ],
             fireable: vec!["Sit".into()],
-            closed: false,
+            closed: true,
             open: false,
+            marks_port: false,
         };
         assert_eq!(
             holds_counts("cabin", &peek),

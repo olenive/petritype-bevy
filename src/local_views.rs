@@ -67,7 +67,7 @@ enum Held {
 #[derive(Debug)]
 struct LocalView {
     /// The inner net's id.
-    net_id: u32,
+    net_id: u64,
     /// Its name within its token, or for a subnet its subnet place's name.
     name: String,
     /// The view whose net holds this one's; `None` for a net of the net in
@@ -146,7 +146,7 @@ pub(crate) struct LocalViews {
 }
 
 /// The net `nested_id` among the nets of `token` in `place` of `net`.
-fn net_of(net: &Net, place: PlaceId, token: TokenId, id: u32) -> Option<&Net> {
+fn net_of(net: &Net, place: PlaceId, token: TokenId, id: u64) -> Option<&Net> {
     net.nested(place, token)?
         .into_iter()
         .find(|(_, inner)| inner.id().get() == id)
@@ -158,7 +158,7 @@ fn net_of(net: &Net, place: PlaceId, token: TokenId, id: u32) -> Option<&Net> {
 /// there, otherwise the first token of a nested place that holds it. A
 /// port is a place of its subnet, so a token in a port is found through
 /// the subnet's view, not here.
-fn find(net: &Net, id: u32, seen: (PlaceId, Held)) -> Option<(PlaceId, Held, &Net)> {
+fn find(net: &Net, id: u64, seen: (PlaceId, Held)) -> Option<(PlaceId, Held, &Net)> {
     let token = match seen.1 {
         Held::Subnet => {
             return net
@@ -189,7 +189,7 @@ pub(crate) type Path = Vec<(PlaceId, Option<(TokenId, usize)>)>;
 /// from 0; for a subnet, `None`. `None` when no net inside holds it now, a
 /// net whose token a body holds among them. A port is crossed through its
 /// subnet, as [`find`] crosses it.
-pub(crate) fn path_to(net: &Net, id: u32) -> Option<Path> {
+pub(crate) fn path_to(net: &Net, id: u64) -> Option<Path> {
     for (place, info) in net.places() {
         if info.subnet
             && let Some(subnet) = net.subnet(place)
@@ -284,8 +284,8 @@ fn transition_name(net: &Net, transition: TransitionId) -> Option<String> {
 }
 
 /// A peek into a net in process: every place with its count, the fireable
-/// transitions, and whether it is closed or declared open, read straight
-/// off it.
+/// transitions, whether it is closed or declared open, and whether it
+/// marks a port, read straight off it.
 pub(crate) fn peek_of(net: &Net) -> Peek {
     let fireable = net.fireable();
     Peek::new(
@@ -297,7 +297,11 @@ pub(crate) fn peek_of(net: &Net) -> Peek {
             .filter(|(id, _)| fireable.contains(id))
             .map(|(_, info)| info.name.to_string())
             .collect(),
-        (net.is_closed(), net.is_open()),
+        (
+            net.is_closed(),
+            net.is_open(),
+            net.places().any(|(_, info)| info.port),
+        ),
     )
 }
 
@@ -341,7 +345,7 @@ impl LocalViews {
     }
 
     /// The view of the inner net with this id, if one is open.
-    pub(crate) fn view_of(&self, net_id: u32) -> Option<InnerViewId> {
+    pub(crate) fn view_of(&self, net_id: u64) -> Option<InnerViewId> {
         self.views
             .iter()
             .find(|(_, view)| view.net_id == net_id && !view.kept)
@@ -354,7 +358,7 @@ impl LocalViews {
     }
 
     /// The net id of a view's net.
-    pub(crate) fn net_id(&self, id: InnerViewId) -> Option<u32> {
+    pub(crate) fn net_id(&self, id: InnerViewId) -> Option<u64> {
         self.views.get(&id).map(|view| view.net_id)
     }
 
@@ -370,7 +374,7 @@ impl LocalViews {
         within: Option<InnerViewId>,
         (place, token): (PlaceId, Option<TokenId>),
         name: &str,
-        net_id: u32,
+        net_id: u64,
         mirror: Mirror,
         epoch: Epoch,
     ) -> InnerViewId {
@@ -425,7 +429,7 @@ impl LocalViews {
     /// above it held by the one below as ever: what a pane that showed the
     /// net from the history comes to when the history goes off (DESIGN
     /// §3.14). `None` when the net is not found, nothing then held.
-    pub(crate) fn open_live(&mut self, outer: &Net, net_id: u32) -> Option<InnerViewId> {
+    pub(crate) fn open_live(&mut self, outer: &Net, net_id: u64) -> Option<InnerViewId> {
         let path = path_to(outer, net_id)?;
         let mut opened: Vec<InnerViewId> = Vec::new();
         for (place, held) in path {
@@ -468,7 +472,7 @@ impl LocalViews {
     /// canvas showed left first: what a net the canvas showed from the
     /// history comes to when the history goes off (DESIGN §3.14). Whether
     /// it was found and shown.
-    pub(crate) fn show_live(&mut self, outer: &Net, net_id: u32) -> bool {
+    pub(crate) fn show_live(&mut self, outer: &Net, net_id: u64) -> bool {
         let Some(path) = path_to(outer, net_id) else {
             return false;
         };
@@ -567,28 +571,47 @@ impl LocalViews {
     pub(crate) fn breadcrumb(&self, outer: &Net, id: InnerViewId) -> Option<String> {
         let mut levels = Vec::new();
         for level in self.chain(id) {
-            let view = self.views.get(&level)?;
-            // The place's name, from the net above: the net in process, or
-            // the view above's mirror.
-            let place = match view.parent {
-                None => outer
-                    .places()
-                    .find(|(place, _)| *place == view.place)
-                    .map(|(_, info)| info.name.to_string()),
-                Some(parent) => self
-                    .views
-                    .get(&parent)
-                    .and_then(|above| above.net.mirror.place(view.place))
-                    .map(|place| place.name.clone()),
-            }
-            .unwrap_or_default();
-            let step = match view.held {
-                Held::Token(token) => PathStep::token(place, token.to_string(), view.name.clone()),
-                Held::Subnet => PathStep::subnet(place),
-            };
-            levels.push(step.to_string());
+            levels.push(self.step(outer, level)?.to_string());
         }
         Some(levels.join(" > "))
+    }
+
+    /// The step down from the net above to the net of view `id`, as the
+    /// breadcrumb writes it: its place, token and net's name, or a subnet's
+    /// place.
+    fn step(&self, outer: &Net, id: InnerViewId) -> Option<PathStep> {
+        let view = self.views.get(&id)?;
+        // The place's name, from the net above: the net in process, or the
+        // view above's mirror.
+        let place = match view.parent {
+            None => outer
+                .places()
+                .find(|(place, _)| *place == view.place)
+                .map(|(_, info)| info.name.to_string()),
+            Some(parent) => self
+                .views
+                .get(&parent)
+                .and_then(|above| above.net.mirror.place(view.place))
+                .map(|place| place.name.clone()),
+        }
+        .unwrap_or_default();
+        Some(match view.held {
+            Held::Token(token) => PathStep::token(place, token.to_string(), view.name.clone()),
+            Held::Subnet => PathStep::subnet(place),
+        })
+    }
+
+    /// What the breadcrumb calls the level of view `id`, `Shipped/#3/`.
+    pub(crate) fn level_name(&self, outer: &Net, id: InnerViewId) -> Option<String> {
+        self.step(outer, id).map(|step| step.to_string())
+    }
+
+    /// The net that holds the net of view `id`: `Some(Some(parent))` for
+    /// the net of the view above, `Some(None)` for the net in process. A
+    /// view follows its net only inside the net above it, so this holds
+    /// while the view does.
+    pub(crate) fn holder(&self, id: InnerViewId) -> Option<Option<InnerViewId>> {
+        self.views.get(&id).map(|view| view.parent)
     }
 
     /// The canvas's notice: why a descend did nothing, or why the canvas
@@ -1052,7 +1075,7 @@ impl LocalViews {
                     return None;
                 };
                 let subnet = mirror.place(holder)?.subnet.as_ref()?;
-                (subnet.nested_id.parse::<u32>().ok()?, record.port_in?)
+                (subnet.nested_id.parse::<u64>().ok()?, record.port_in?)
             }
         };
         Some((self.view_of(subnet)?, place))
@@ -1228,7 +1251,7 @@ impl LocalViews {
             None => outer,
             Some(view) => self.resolve(outer, view)?,
         };
-        let id = nested_id.parse::<u32>().ok()?;
+        let id = nested_id.parse::<u64>().ok()?;
         net_of(above, place, token, id).map(peek_of)
     }
 }
@@ -1253,14 +1276,17 @@ mod tests {
     use super::*;
     use petritype::{NetBuilder, TakeEdge};
 
-    /// A desk holding a net with `Todo` 1 and 2, and `Ship` moving it to
-    /// `Shipped`, both nested places.
+    /// A desk holding a net with `Todo` 1 and 2, its port, and `Ship`
+    /// moving it to `Shipped`, both nested places. The office declares
+    /// itself open, so that the program reaches into it from outside.
     fn office() -> (Net, PlaceId, PlaceId) {
         let mut inner = NetBuilder::new();
         let todo = inner.place::<u32>("Todo");
+        inner.port(todo);
         inner.seed(todo, [1, 2]);
         let inner = inner.build().expect("the inner net builds");
         let mut b = NetBuilder::new();
+        b.open();
         let desk = b.place_nested::<Net>("Desk");
         let shipped = b.place_nested::<Net>("Shipped");
         b.seed(desk, [inner]);

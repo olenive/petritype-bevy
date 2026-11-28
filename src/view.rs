@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use petritype::{EdgeKind, PlaceId, TokenId, TransitionId};
-use petritype_layout::GhostSide;
+use petritype_layout::{GhostSide, PlaceKind};
 
-use crate::reader::Epoch;
+use crate::reader::{Epoch, PlaceSummary};
 
 /// How long a [`Flash`] or a [`PlaceFlash`] lasts.
 pub const FLASH_DURATION: Duration = Duration::from_millis(400);
@@ -202,11 +202,35 @@ impl Default for GroupFlash {
     }
 }
 
-/// A place its own net's definition marks a port (DESIGN §3.12): the port
-/// seen from inside its subnet, drawn with a second ring so that the border
-/// of the subnet shows from inside.
+/// How a place's outline is drawn (DESIGN §3.17): the line vocabulary of
+/// the libraries' Graphviz drawings, one meaning to each pattern, so that
+/// nothing looks nested but a nested net. Every place entity has one, set
+/// from its own net when the view is built, the same in every view of
+/// that net.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PortRing;
+pub enum PlaceLine {
+    /// One solid outline: a place of a closed net that is no port, a
+    /// subnet place's box, and a port's circle on that box.
+    #[default]
+    Solid,
+    /// Dashed: a place of a net declared open that is neither a port nor
+    /// a subnet place, which anyone outside may write.
+    Dashed,
+    /// Dotted: a port, a place its own net's definition marks, seen in
+    /// that net, open or closed.
+    Dotted,
+}
+
+impl PlaceLine {
+    /// The line of `place` in a net that declares itself `open` or not.
+    pub(crate) fn of(place: &PlaceSummary, open: bool) -> PlaceLine {
+        match place.kind {
+            PlaceKind::Ordinary if place.port => PlaceLine::Dotted,
+            PlaceKind::Ordinary if open => PlaceLine::Dashed,
+            _ => PlaceLine::Solid,
+        }
+    }
+}
 
 /// An entity of a pane's drawing rather than the canvas's: a place,
 /// transition, edge or token of the inner net a pane shows (the side panel
@@ -507,11 +531,11 @@ pub struct ViaGhost(
 ///
 /// A group is a named set of places and transitions of one net, set in its
 /// definition, that only drawings read. Open, it is the frame the renderer
-/// draws with a dashed outline around the group's places and transitions,
+/// draws with a dotted outline around the group's places and transitions,
 /// and its title: the entity sits just inside the frame's top-left corner,
 /// where the title starts, and the frame itself is read from the layout
 /// with [`group_bounds`](crate::Layout::group_bounds). Closed, it is one
-/// box with a dashed outline, the group's name and the count of tokens in
+/// box with a dotted outline, the group's name and the count of tokens in
 /// its places, which the arrows of its members end at: the entity sits at
 /// the box's centre, read from the layout with
 /// [`group_box`](crate::Layout::group_box), and the members have no entity
@@ -547,6 +571,49 @@ pub struct EdgeView {
     /// or an open group and the nodes in no group. It took no part in the
     /// layout, and is drawn fainter. Never true for an edge to a ghost.
     pub cross_group: bool,
+    /// Where it stands among the edges joining its two nodes in its
+    /// direction, which are drawn as arrows of their own. A closed group's
+    /// arrow is [`Fan::LONE`], whatever it stands for.
+    pub fan: Fan,
+}
+
+/// Where an edge stands among the edges that join its two nodes in one
+/// direction: the `nth` of `count`, from 0, in the order the net declares
+/// them. Two take edges of one transition on one place, each taking a
+/// token of its own, are two; each is drawn as an arrow of its own, a
+/// quadratic curve through the layout's control point for it
+/// ([`Layout::fan`](crate::Layout::fan)), and a lone edge straight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fan {
+    /// Which of them, from 0.
+    pub nth: usize,
+    /// How many there are: 1 for a lone edge.
+    pub count: usize,
+}
+
+impl Fan {
+    /// A lone edge, drawn straight.
+    pub const LONE: Fan = Fan { nth: 0, count: 1 };
+
+    /// The `nth` of the edges `layout` counts from `from` to `to`, the last
+    /// of them for an `nth` past the count.
+    pub(crate) fn of(
+        layout: &petritype_layout::Layout,
+        (from, to): (petritype_layout::LayoutNode, petritype_layout::LayoutNode),
+        nth: usize,
+    ) -> Fan {
+        let count = layout.edges_between(from, to).max(1);
+        Fan {
+            nth: nth.min(count - 1),
+            count,
+        }
+    }
+}
+
+impl Default for Fan {
+    fn default() -> Self {
+        Fan::LONE
+    }
 }
 
 /// The two directions an [`EdgeView`] can have, carrying what each one
@@ -755,6 +822,52 @@ impl ViewIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place's line comes from its own net: a port dotted, in a closed
+    /// net or one declared open; another place solid in a closed net and
+    /// dashed in an open one; a subnet place's box, and the circle on it
+    /// for its subnet's port, solid either way.
+    #[test]
+    fn a_places_line_says_whether_it_is_a_port_and_whether_its_net_is_open() {
+        use petritype::{NetBuilder, TakeEdge};
+
+        use crate::reader::NetView;
+
+        let world = |open: bool| {
+            let mut level = NetBuilder::new();
+            let lobby = level.place::<u32>("Lobby");
+            level.port(lobby);
+            let level = level.build().expect("the level builds");
+            let mut b = NetBuilder::new();
+            let door = b.place::<u32>("Door");
+            let hall = b.place::<u32>("Hall");
+            b.port(door);
+            let subnet = b.subnet_place("Level", level);
+            let lobby = b.port_of::<u32>(subnet, "Lobby");
+            b.transition("Enter", (TakeEdge(hall),), (lobby,), |n: u32| (n,));
+            if open {
+                b.open();
+            }
+            b.build().expect("the world builds")
+        };
+        for (open, hall) in [(false, PlaceLine::Solid), (true, PlaceLine::Dashed)] {
+            let net = world(open);
+            let view = NetView::of_local(&net);
+            let lines: Vec<(String, PlaceLine)> = view
+                .places()
+                .iter()
+                .map(|place| (place.name.clone(), PlaceLine::of(place, view.is_open())))
+                .collect();
+            let expected = [
+                ("Door", PlaceLine::Dotted),
+                ("Hall", hall),
+                ("Level", PlaceLine::Solid),
+                ("Lobby", PlaceLine::Solid),
+            ]
+            .map(|(name, line)| (name.to_string(), line));
+            assert_eq!(lines, expected, "open {open}");
+        }
+    }
 
     #[test]
     fn a_set_of_groups_is_normalised_and_asked_by_name() {

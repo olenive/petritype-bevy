@@ -46,14 +46,14 @@
 //!
 //! Each level is drawn as a box with a circle per port, and with the box
 //! selected `Enter`, a double-click, Descend, Panel or Window show the
-//! level's own net, its ports drawn with a second ring; a hero the world
+//! level's own net, its ports drawn dotted; a hero the world
 //! puts into a lobby shows inside at once.
 //!
 //! A net's groups, named sets of its places and transitions that only
 //! drawings read, come with the net and are drawn in every view, with no
-//! flag to ask for them. Each starts closed, one box with a dashed outline,
+//! flag to ask for them. Each starts closed, one box with a dotted outline,
 //! its name and the count of the tokens in its places; `--open-groups`
-//! starts each open instead, in a frame with a dashed outline. A click on a
+//! starts each open instead, in a frame with a dotted outline. A click on a
 //! box or on a frame's title selects the group, `O` or a double-click opens
 //! or closes it, `[` closes every group of the view and `]` opens every one.
 //! The conformance net `groups` has two, and a box whose net has one of its
@@ -161,7 +161,7 @@ that holds nets (transit's vehicles) has a ring round it, and hovered or
 selected shows the tokens inside: select it and press Enter to show its
 inner net, Backspace to go back up, over a pipe or --server alike. A subnet
 place (levels' levels) is a box: select it and press Enter to show its
-subnet. A net's groups start closed, each a dashed box: click one, or a
+subnet. A net's groups start closed, each a dotted box: click one, or a
 frame's title, and press O (or double-click it) to open or close it;
 [ closes every group, ] opens every one.
 

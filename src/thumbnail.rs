@@ -1047,7 +1047,7 @@ impl History {
         }
         match self.mode {
             HistoryMode::Bins => {
-                let width = self.record().map_or(0, |record| record.bin_width_ms);
+                let width = self.record().map_or(0, |record| record.bin_width_ms());
                 let end = position.saturating_add(1).saturating_mul(width);
                 format!("bin {position}, {}", clock_text(Duration::from_millis(end)))
             }

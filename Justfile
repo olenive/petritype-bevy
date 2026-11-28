@@ -4,7 +4,7 @@
 # The runners tests/remote_process.rs spawns: these defaults, or the variables when set
 rust_runner := env('PETRITYPE_RUNNER_BIN', '../petritype-rs/target/debug/examples/parcel_runner')
 python_runner := env('PETRITYPE_PYTHON_RUNNER', 'uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution')
-# Where `build-browser` puts the bundle the proof page loads, which the stand-in serves under /bundle/
+# Where `build-browser` puts the bundle the test page loads, which the stand-in serves under /bundle/
 bundle_dir := 'target/browser-bundle'
 # The version of the wasm-bindgen crate in Cargo.lock, which the wasm-bindgen command must match exactly
 wasm_bindgen_version := `awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock`
@@ -79,24 +79,34 @@ _manifest:
     } > {{bundle_dir}}/manifest.json
     cat {{bundle_dir}}/manifest.json
 
-# The stand-in for petritype-server with the proof page and its bundle, on the loopback address; arguments go to it, for example --net traffic-light
-proof-server *args:
-    cargo run --example proof_server -- --page web/proof --bundle {{bundle_dir}} {{args}}
+# The stand-in for petritype-server with the test page and its bundle, on the loopback address; arguments go to it, for example --net traffic-light
+page-server *args:
+    cargo run --example test_server -- --page web/test-page --bundle {{bundle_dir}} {{args}}
 
 # Not part of check, since CI has neither the wasm32 target nor the browsers.
-# The proof page's Playwright tests, headless, each against a stand-in of its own on free loopback ports; arguments go to Playwright, for example a file under web/proof-tests/tests. Needs the bundle and `npm ci` once in web/proof-tests
-proof-test *args: _proof-ready
-    cd web/proof-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npx playwright test {{args}}
+# The test page's Playwright tests, headless, each against a stand-in of its own on free loopback ports; arguments go to Playwright, for example a file under web/test-page-tests/tests. Needs the bundle and `npm ci` once in web/test-page-tests
+page-test *args: _page-ready
+    cd web/test-page-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npx playwright test {{args}}
 
-# The measurements for the report (time to the first net, memory, processor use, a long hidden spell), into web/proof-tests/measurements; slow
-proof-measure *args: _proof-ready
-    cd web/proof-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PROOF_MEASURE=1 npx playwright test {{args}}
+# The measurements for the report (time to the first net, memory, processor use, a long hidden spell), into web/test-page-tests/measurements; slow
+page-measure *args: _page-ready
+    cd web/test-page-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PAGE_MEASURE=1 npx playwright test {{args}}
 
-# What proof-test and proof-measure need: the bundle, Playwright in web/proof-tests, and the stand-in built
-_proof-ready:
+# Not part of check: it needs a petritype-server, an account on it and nets loaded there.
+# The test page against that server, served alone on port 8770 (an origin the server must allow), by the tests in web/test-page-tests/tests-outside, in the three engines; arguments go to Playwright. The environment names the server: PETRITYPE_OUTSIDE_API (its API origin), PETRITYPE_OUTSIDE_LOGIN (its sign-in page), PETRITYPE_OUTSIDE_ACCOUNT (a file holding the account's email and password), PETRITYPE_OUTSIDE_NET (a net loaded there, stopped); and, each for the tests that need it, PETRITYPE_OUTSIDE_SLOW_NET (a net whose step outlasts the server's bound), PETRITYPE_OUTSIDE_SILENT_NET (a Rust net silent while a body runs inline) and PETRITYPE_OUTSIDE_RICH_NET (a Rust net with keys, controls, a subnet place and a crowded place). Refuses to run unless the first four are set and the server answers
+page-outside *args: _page-ready
+    @for name in PETRITYPE_OUTSIDE_API PETRITYPE_OUTSIDE_LOGIN PETRITYPE_OUTSIDE_ACCOUNT PETRITYPE_OUTSIDE_NET; do eval "test -n \"\${$name:-}\"" || { echo "page-outside needs $name: see \`just --list\`." >&2; exit 1; }; done
+    cd web/test-page-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npx playwright test --config playwright.outside.config.js {{args}}
+
+# Not part of check: the desktop carrier against the same server, tests/outside_server.rs, one test at a time; with PETRITYPE_OUTSIDE_API, PETRITYPE_OUTSIDE_TOKEN_FILE (a file holding a personal access token of scope operate) and PETRITYPE_OUTSIDE_NET, and PETRITYPE_OUTSIDE_SLOW_NET, PETRITYPE_OUTSIDE_SILENT_NET and PETRITYPE_OUTSIDE_RICH_NET if set, and PETRITYPE_OUTSIDE_INJECT=1 to send one inject straight to the rich net. Each test skips, saying so, without them
+desktop-outside *args:
+    cargo test --features serde,http --test outside_server -- --test-threads=1 --nocapture {{args}}
+
+# What page-test, page-measure and page-outside need: the bundle, Playwright in web/test-page-tests, and the stand-in built
+_page-ready:
     @test -f {{bundle_dir}}/browser.js -a -f {{bundle_dir}}/browser_bg.wasm || { echo "No bundle at {{bundle_dir}}: run just build-browser first." >&2; exit 1; }
-    @test -d web/proof-tests/node_modules/@playwright/test || { echo "No Playwright in web/proof-tests: run npm ci there once, and npx playwright install webkit firefox for those two engines; Chromium is the installed Google Chrome." >&2; exit 1; }
-    cargo build --example proof_server
+    @test -d web/test-page-tests/node_modules/@playwright/test || { echo "No Playwright in web/test-page-tests: run npm ci there once, and npx playwright install webkit firefox for those two engines; Chromium is the installed Google Chrome." >&2; exit 1; }
+    cargo build --example test_server
 
 # Format this crate in place, leaving its path dependencies in ../petritype-rs alone
 fmt:

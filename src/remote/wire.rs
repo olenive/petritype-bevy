@@ -51,6 +51,12 @@ pub(crate) struct ErrorBody {
     /// One of the protocol's closed set of codes.
     #[serde(default)]
     pub(crate) code: String,
+    /// Set by a relay, never by a net, on a refusal whose body carried no
+    /// `reason`, which it could name only by its HTTP status
+    /// (`http_<status>`): the word of the server or of something in front
+    /// of it, not of the net (DESIGN §3.4).
+    #[serde(default)]
+    pub(crate) by_status: bool,
 }
 
 impl fmt::Display for ErrorBody {
@@ -82,6 +88,7 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
             Some(error) => Err(serde_json::from_value(error).unwrap_or_else(|_| ErrorBody {
                 message: "the error could not be read".into(),
                 code: "internal".into(),
+                by_status: false,
             })),
             None => Ok(object.remove("result").unwrap_or(Value::Null)),
         };
@@ -271,24 +278,27 @@ pub(crate) struct Topology {
     /// none.
     #[serde(default)]
     pub(crate) groups: Vec<String>,
-    /// Whether the net's definition declares it open (§5.1, since
-    /// 2026-11-23), so that anyone outside it may write to any of its
-    /// places; absent, it does not. Read leniently ([`declared_open`]).
+    /// Whether the net's definition declares it open (§5.1), so that
+    /// anyone outside it may write to any of its places; absent, it does
+    /// not. Read leniently ([`declared_open`]).
     #[serde(default, deserialize_with = "declared_open")]
     pub(crate) open: bool,
 }
 
 impl Topology {
-    /// Whether the net is closed (§5.1, §12.7, since 2026-11-23): it marks
-    /// one of its own places a port and does not declare itself open, so
-    /// that from outside it a token is put, taken or replaced only at its
-    /// ports. A port listed in a subnet place's `ports` is the subnet's,
-    /// and closes only the subnet, in the subnet's own topology. In this
-    /// version of the rule a net that marks no port is open whatever it
-    /// says; the next will close every net that does not declare itself
-    /// open, and this is then `!self.open` alone.
+    /// Whether the net is closed (§5.1, §12.7): every net is, unless it
+    /// declares itself open, so that from outside it a token is put, taken
+    /// or replaced only at its ports, and a net that marks none takes no
+    /// token from outside at all.
     pub(crate) fn is_closed(&self) -> bool {
-        !self.open && self.places.iter().any(|place| place.port)
+        !self.open
+    }
+
+    /// Whether the net marks one of its own places a port. A port listed
+    /// in a subnet place's `ports` is the subnet's, marked in the subnet's
+    /// own topology.
+    pub(crate) fn marks_port(&self) -> bool {
+        self.places.iter().any(|place| place.port)
     }
 }
 
@@ -1702,6 +1712,66 @@ impl Notification {
             Notification::StreamGap { .. } | Notification::Projection { .. } => None,
         }
     }
+
+    /// The loaded net's marking version it was said at, which a
+    /// notification that moves no version gives as the version now, or
+    /// `None` for a relay's `stream_gap` or `projection`, which give none.
+    pub(crate) fn said_version(&self) -> Option<u64> {
+        match self {
+            Notification::Fired {
+                marking_version, ..
+            }
+            | Notification::Launched {
+                marking_version, ..
+            }
+            | Notification::Distributed {
+                marking_version, ..
+            }
+            | Notification::Failed {
+                marking_version, ..
+            }
+            | Notification::Added {
+                marking_version, ..
+            }
+            | Notification::Removed {
+                marking_version, ..
+            }
+            | Notification::Mutated {
+                marking_version, ..
+            }
+            | Notification::Hidden {
+                marking_version, ..
+            }
+            | Notification::Toggled {
+                marking_version, ..
+            }
+            | Notification::ParamChanged {
+                marking_version, ..
+            }
+            | Notification::Reloaded {
+                marking_version, ..
+            }
+            | Notification::Fireable {
+                marking_version, ..
+            }
+            | Notification::Idle {
+                marking_version, ..
+            }
+            | Notification::ExecutionStopped {
+                marking_version, ..
+            }
+            | Notification::Heartbeat {
+                marking_version, ..
+            }
+            | Notification::LoadProgress {
+                marking_version, ..
+            }
+            | Notification::Nested {
+                marking_version, ..
+            } => Some(*marking_version),
+            Notification::StreamGap { .. } | Notification::Projection { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2147,13 +2217,13 @@ mod tests {
         assert!(bare.key_names.is_empty());
     }
 
-    /// Protocol §5.1, since 2026-11-23: a topology carries `open: true`
-    /// when the net's definition declares it open, and a net is closed when
-    /// it shows a `port` among its own places and no `open`. Absent, `null`
-    /// or `false`, the net declares nothing; an odd value (a string, a
-    /// number, an object, a list) declares nothing too, and the topology
-    /// reads either way, its places and ports with it. A port listed in a
-    /// subnet place's `ports` is the subnet's, and closes nothing here.
+    /// Protocol §5.1: a topology carries `open: true` when the net's
+    /// definition declares it open, and a net is closed unless it does,
+    /// whether or not it marks a port. Absent, `null` or `false`, the net
+    /// declares nothing; an odd value (a string, a number, an object, a
+    /// list) declares nothing too, and the topology reads either way, its
+    /// places and ports with it. A port listed in a subnet place's `ports`
+    /// is the subnet's, and the net around marks no port by it.
     #[test]
     fn a_topology_reads_whether_its_net_is_open_leniently() {
         let topology = |ports: bool, open: Option<Value>| -> Topology {
@@ -2171,16 +2241,18 @@ mod tests {
         let open = topology(true, Some(json!(true)));
         assert!(open.open);
         assert!(!open.is_closed(), "open, though it marks a port");
+        assert!(open.marks_port());
         assert!(topology(false, Some(json!(true))).open);
         assert!(!topology(false, Some(json!(true))).is_closed());
-        // Absent, `null` or `false`: a port closes the net, and no port
-        // leaves it open.
+        // Absent, `null` or `false`: the net is closed, a port or none.
         for said in [None, Some(Value::Null), Some(json!(false))] {
             let with_port = topology(true, said.clone());
             assert!(!with_port.open, "{said:?}");
             assert!(with_port.is_closed(), "a port and no open: {said:?}");
+            assert!(with_port.marks_port(), "{said:?}");
             let without = topology(false, said.clone());
-            assert!(!without.is_closed(), "no port: {said:?}");
+            assert!(without.is_closed(), "no port and no open: {said:?}");
+            assert!(!without.marks_port(), "{said:?}");
         }
         // Odd: nothing declared, and the rest read as ever.
         for odd in [
@@ -2192,19 +2264,20 @@ mod tests {
         ] {
             let read = topology(true, Some(odd.clone()));
             assert!(!read.open, "{odd} declares nothing");
-            assert!(read.is_closed(), "{odd}: closed by its port");
+            assert!(read.is_closed(), "{odd}: closed, declaring nothing");
             assert_eq!(read.places.len(), 2, "{odd}");
             assert!(read.places[0].port, "{odd}");
         }
 
         // A subnet place's ports are the subnet's: the net around it marks
-        // none of its own, and stays open.
+        // none of its own, and is closed as any net that declares nothing.
         let around: Topology = serde_json::from_value(json!({
             "places": [{"name": "Level 1", "subnet": true,
                         "ports": [{"name": "Lobby", "port": true}]}],
         }))
         .expect("a net with a subnet place reads");
-        assert!(!around.is_closed());
+        assert!(!around.marks_port());
+        assert!(around.is_closed());
     }
 
     /// Protocol §5.1, since 2026-11-23: an input edge on a place of nets

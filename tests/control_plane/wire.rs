@@ -1,5 +1,5 @@
 //! What the fake control plane of `tests/remote_http.rs` and the stand-in
-//! of `examples/proof_server` share: a request read off a socket, with the
+//! of `examples/test_server` share: a request read off a socket, with the
 //! helpers that read its query and body, and the shapes of the server's
 //! answers and of the worker's envelope around an event.
 //!

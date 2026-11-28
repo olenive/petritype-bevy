@@ -60,7 +60,7 @@ use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Drawing, drawing_palette};
 use crate::view::{
-    CountShown, EdgeReach, EdgeView, GroupFlash, GroupView, InPane, PlaceView, PortRing,
+    CountShown, EdgeReach, EdgeView, GroupFlash, GroupView, InPane, PlaceLine, PlaceView,
     SubnetFlash, TokenOverflow, TokenView, TransitionView,
 };
 
@@ -800,7 +800,7 @@ fn draw_panes(
         &InPane,
         Has<OuterFlash>,
         Has<SubnetFlash>,
-        Has<PortRing>,
+        Option<&PlaceLine>,
     )>,
     flashed: Query<(&GroupView, &InPane), With<GroupFlash>>,
     drawn: Query<&GlobalTransform>,
@@ -821,8 +821,13 @@ fn draw_panes(
             places
                 .iter()
                 .filter(|(_, _, in_pane, ..)| mine(in_pane))
-                .map(|(at, view, _, _, _, ring)| (view.id, at.translation().truncate(), ring)),
-            std::iter::empty(),
+                .map(|(at, view, _, _, _, line)| {
+                    (
+                        view.id,
+                        at.translation().truncate(),
+                        line.copied().unwrap_or_default(),
+                    )
+                }),
             pane.origin(),
         );
         for (at, view, in_pane, touched, fired, _) in &places {

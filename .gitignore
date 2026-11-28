@@ -1,8 +1,9 @@
 /target
 # Activity records and event logs that Save record writes, by default here
 /records/
-# The proof page's tests: their packages, Playwright's output and the measurements
-/web/proof-tests/node_modules/
-/web/proof-tests/test-results/
-/web/proof-tests/playwright-report/
-/web/proof-tests/measurements/
+# The test page's tests: their packages, Playwright's output, the measurements and what a run against an outside server keeps
+/web/test-page-tests/node_modules/
+/web/test-page-tests/test-results/
+/web/test-page-tests/playwright-report/
+/web/test-page-tests/measurements/
+/web/test-page-tests/outside-results/

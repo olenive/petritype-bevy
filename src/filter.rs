@@ -628,6 +628,7 @@ mod tests {
             input: petritype::InputKey {
                 place,
                 key: input_key.into(),
+                net: None,
             },
         };
         let filter = Filter {

@@ -733,7 +733,8 @@ pub(crate) fn drawn(layout: &Layout, place: PlaceId, count: usize) -> usize {
 }
 
 /// The way a disc goes out of `transition` to `place` along the arrow of
-/// the edge on `side`, the way a live token comes out of it, and on to
+/// the `nth` edge between them on `side`, the way a live token comes out of
+/// it, and on to
 /// `slot` when it has one to go to: along the edge's own arrow
 /// ([`route_out`](crate::route::route_out)), or, for an edge with an end
 /// hidden in a closed group's box, along the box's arrow that stands for it
@@ -748,14 +749,13 @@ pub(crate) fn drawn(layout: &Layout, place: PlaceId, count: usize) -> usize {
 fn leg_out(
     layout: &Layout,
     transition: TransitionId,
-    place: PlaceId,
-    side: GhostSide,
+    (place, side, nth): (PlaceId, GhostSide, usize),
     slot: Option<Vec2>,
 ) -> Option<Vec<Vec2>> {
     let mut path = if route::through_box(layout, place, transition) {
         route::merged_route_out(layout, transition, place, side)?
     } else {
-        route::route_out(layout, transition, place, side)?
+        route::route_out(layout, transition, place, side, nth)?
     };
     if route::ghost_beside(layout, place, transition, side).is_none() {
         path.extend(slot);
@@ -769,13 +769,28 @@ fn leg_out(
 fn leg_in(
     layout: &Layout,
     transition: TransitionId,
-    place: PlaceId,
-    side: GhostSide,
+    edge: (PlaceId, GhostSide, usize),
     slot: Option<Vec2>,
 ) -> Option<Vec<Vec2>> {
-    let mut path = leg_out(layout, transition, place, side, slot)?;
+    let mut path = leg_out(layout, transition, edge, slot)?;
     path.reverse();
     Some(path)
+}
+
+/// Each leg of a journey with which of the edges between its place and the
+/// transition on its side it travels, as a live token does: the `k`th leg
+/// of a place goes by the `k`th edge, in declaration order, the order the
+/// entry names its tokens in.
+fn by_edge(legs: &[(PlaceId, GhostSide)]) -> Vec<(PlaceId, GhostSide, usize)> {
+    let mut seen: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
+    legs.iter()
+        .map(|&(place, side)| {
+            let nth = seen.entry((place, side)).or_default();
+            let leg = (place, side, *nth);
+            *nth += 1;
+            leg
+        })
+        .collect()
 }
 
 /// Where the discs of a [`Journey`] go through its transition.
@@ -1065,11 +1080,11 @@ fn plan(
         let transition = journey.transition;
         // The discs on their way to the transition, each with its leg in.
         let mut pool: Vec<(Inbound, Option<Vec<Vec2>>)> = Vec::new();
-        for &(place, side) in &journey.inbound {
+        for (place, side, nth) in by_edge(&journey.inbound) {
             if hidden(place) {
                 // No disc rests in a hidden place: one starts at its box's
                 // edge, unless the edge is inside one box.
-                if let Some(inward) = leg_in(layout, transition, place, side, None) {
+                if let Some(inward) = leg_in(layout, transition, (place, side, nth), None) {
                     pool.push((Inbound::FromBox, Some(inward)));
                 }
                 continue;
@@ -1092,7 +1107,7 @@ fn plan(
             let Some(at) = slot_at(place, slot) else {
                 continue;
             };
-            let Some(inward) = leg_in(layout, transition, place, side, Some(at)) else {
+            let Some(inward) = leg_in(layout, transition, (place, side, nth), Some(at)) else {
                 continue;
             };
             taken[k] = true;
@@ -1132,9 +1147,9 @@ fn plan(
         // Where the journey sends its discs, in its order: the slots it
         // fills, and the edges of the boxes hiding the places it puts to.
         let mut targets: Vec<Target> = Vec::new();
-        for &(place, side) in &journey.outbound {
+        for (place, side, nth) in by_edge(&journey.outbound) {
             if hidden(place) {
-                let outward = leg_out(layout, transition, place, side, None);
+                let outward = leg_out(layout, transition, (place, side, nth), None);
                 if let Some(to) = outward.as_ref().and_then(|path| path.last().copied()) {
                     targets.push(Target {
                         rest: Rest::Gone,
@@ -1154,7 +1169,7 @@ fn plan(
                 targets.push(Target {
                     rest: Rest::Place(place, *slot),
                     to: at,
-                    outward: leg_out(layout, transition, place, side, Some(at)),
+                    outward: leg_out(layout, transition, (place, side, nth), Some(at)),
                 });
             }
             *slot += 1;
@@ -2487,6 +2502,66 @@ mod tests {
         (layout, all)
     }
 
+    /// A step of the history over a firing that took two radicals from one
+    /// place through two take edges moves each disc along its own edge's
+    /// arrow, the first leg by the first edge and the second by the
+    /// second, as the live tokens go.
+    #[test]
+    fn the_history_moves_each_disc_a_firing_took_from_a_shared_place_along_its_own_edge() {
+        let mut b = NetBuilder::new();
+        let radicals = b.place::<String>("Radicals");
+        let molecules = b.place::<String>("Molecules");
+        let bond = b
+            .transition(
+                "Bond",
+                (TakeEdge(radicals), TakeEdge(radicals)),
+                (molecules,),
+                |a: String, b: String| (format!("{a}{b}"),),
+            )
+            .id();
+        let net = b.build().expect("the net builds");
+        let mut layout = Layout::default();
+        layout.compute(&net);
+        let mut index = ViewIndex::default();
+        for (place, _) in net.places() {
+            index.places.insert(place, Entity::PLACEHOLDER);
+        }
+        index.transitions.insert(bond, Entity::PLACEHOLDER);
+        let (radicals, molecules) = (radicals.id(), molecules.id());
+        let t = TokenId::new;
+        let fired = Entry::Fired {
+            transition: bond,
+            consumed: vec![(radicals, t(1)), (radicals, t(2))],
+            produced: vec![(molecules, t(3))],
+        };
+        let mut fold = Activity::from_net(&net, ActivitySettings::default());
+        fold.set_count(radicals, 0);
+        fold.set_count(molecules, 1);
+        let mut all = resting(radicals, 2);
+        plan(
+            &mut all,
+            Journey::of(&fired, true, |_| false).as_ref(),
+            &fold,
+            (&layout, &index),
+            (Duration::ZERO, STEP_MOTION),
+        );
+        let slot = |k| layout.position_of_token(radicals, k).unwrap().to_bevy();
+        let leg = |nth, k| {
+            let mut path =
+                route::route_out(&layout, bond, radicals, GhostSide::Input, nth).unwrap();
+            path.push(slot(k));
+            reversed(path)
+        };
+        // The discs go in from the highest slots first: the first leg, the
+        // disc in slot 1, by the first edge; the second, slot 0's, by the
+        // second.
+        let ins: Vec<Vec<Vec2>> = all.iter().filter_map(|disc| legs(disc).0).collect();
+        assert_eq!(ins.len(), 2, "{all:?}");
+        assert!(ins.contains(&leg(0, 1)), "the first edge's arrow");
+        assert!(ins.contains(&leg(1, 0)), "the second edge's arrow");
+        assert_ne!(leg(0, 1)[1..], leg(1, 1)[1..], "two arrows");
+    }
+
     #[test]
     fn a_disc_goes_into_a_closed_box_and_vanishes_at_its_edge_and_comes_out_of_it_the_way_a_live_token_does()
      {
@@ -2619,7 +2694,7 @@ mod tests {
         let slot = layout.position_of_token(INBOX, 0).unwrap().to_bevy();
         let centre = layout.position_of_transition(RECALL).unwrap().to_bevy();
         let live_in = route::merged_route_in(&layout, None, PACKED, RECALL).unwrap();
-        let mut live_out = route::route_out(&layout, RECALL, INBOX, GhostSide::Output).unwrap();
+        let mut live_out = route::route_out(&layout, RECALL, INBOX, GhostSide::Output, 0).unwrap();
         live_out.push(slot);
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(all[0].rest, Rest::Place(INBOX, 0));

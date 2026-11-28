@@ -22,7 +22,7 @@ use common::*;
 use petritype::KeyValue;
 use petritype_bevy::{
     Activities, CanvasClick, Entering, InnerWindows, LayoutNode, LayoutRes, NetRes,
-    OpenSubnetWindow, Pane, PlaceKind, PlaceView, PortRing, RunMode, SidePanel, Stepper,
+    OpenSubnetWindow, Pane, PlaceKind, PlaceLine, PlaceView, RunMode, SidePanel, Stepper,
     SubnetFlash, ThumbnailPlugin, ToBevy, TokenFilter, Tween, ViewFilter,
 };
 
@@ -263,10 +263,15 @@ fn a_subnet_place_is_a_box_with_a_circle_for_each_port_and_its_tokens_are_drawn_
             .collect::<HashSet<_>>(),
         HashSet::from([w.lobby_1, w.exit_1])
     );
-    // From outside, a port has no second ring: that is its look from
-    // inside.
-    let mut rings = app.world_mut().query::<(&PlaceView, &PortRing)>();
-    assert_eq!(rings.iter(app.world()).count(), 0);
+    // From outside, a port's circle on the box is solid, as is every
+    // place of the world, which is closed and marks no port: dotted is a
+    // port's look from inside its own net.
+    let mut lines = app.world_mut().query::<(&PlaceView, &PlaceLine)>();
+    assert!(
+        lines
+            .iter(app.world())
+            .all(|(_, line)| *line == PlaceLine::Solid)
+    );
 
     // A hero walks in through the lobby: the circle counts it, no disc is
     // drawn in it, and the subnet's ids, which equal the world's, are never
@@ -394,7 +399,7 @@ fn a_firing_inside_flashes_the_box_and_lights_the_port_it_took_from() {
 }
 
 #[test]
-fn a_double_click_on_a_box_opens_its_subnet_with_its_ports_ringed_and_follows_it_to_the_end() {
+fn a_double_click_on_a_box_opens_its_subnet_with_its_ports_dotted_and_follows_it_to_the_end() {
     let (net, w) = world(2);
     let mut app = in_process(net);
     tick(&mut app);
@@ -402,17 +407,27 @@ fn a_double_click_on_a_box_opens_its_subnet_with_its_ports_ringed_and_follows_it
     double_click(&mut app, w.level_1);
     tick(&mut app);
     // The canvas shows the level: its own places, its ports among them,
-    // each drawn with a second ring.
+    // each drawn dotted, and its arena solid.
     let names: Vec<String> = read(&mut app, |view| {
         view.places().into_iter().map(|place| place.name).collect()
     });
     assert_eq!(names, ["Lobby", "Arena", "Exit Hall"]);
-    let mut rings = app
+    let mut lines = app
         .world_mut()
-        .query_filtered::<&PlaceView, (With<PortRing>, Without<InPane>)>();
-    let mut ringed: Vec<PlaceId> = rings.iter(app.world()).map(|view| view.id).collect();
-    ringed.sort();
-    assert_eq!(ringed, [PlaceId::new(0), PlaceId::new(2)]);
+        .query_filtered::<(&PlaceView, &PlaceLine), Without<InPane>>();
+    let mut drawn: Vec<(PlaceId, PlaceLine)> = lines
+        .iter(app.world())
+        .map(|(view, line)| (view.id, *line))
+        .collect();
+    drawn.sort_by_key(|(place, _)| place.index());
+    assert_eq!(
+        drawn,
+        [
+            (PlaceId::new(0), PlaceLine::Dotted),
+            (PlaceId::new(1), PlaceLine::Solid),
+            (PlaceId::new(2), PlaceLine::Dotted),
+        ]
+    );
     assert_eq!(canvas_tokens(&mut app), subnet_marking(&app, w.level_1));
 
     // It plays to the end on the canvas, as the world fires around it.
@@ -603,22 +618,26 @@ fn the_token_filter_counts_a_ports_tokens_as_a_places() {
     let (net, w) = world(4);
     let mut app = in_process(net);
     tick(&mut app);
-    // Four heroes in the level 1 lobby: two odd, two even.
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
+    // Four heroes in the level 1 lobby, two odd and two even: the closed
+    // world's `Enter` carries each in from its door, and they stay, the
+    // level's `Fight` switched off by the program, whose knobs they are.
     {
         let mut res = app.world_mut().resource_mut::<NetRes>();
         res.0
             .subnet_scope(w.level_1, |level| {
                 let fight = level.transition_named("Fight").expect("Fight");
                 level.disable(fight).expect("Fight is there");
-                let lobby = level.place_ref::<u32>("Lobby").expect("the lobby");
-                for n in [10, 11, 12, 13] {
-                    level.put(lobby, n);
-                }
             })
             .expect("a subnet place");
     }
-    tick(&mut app);
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+    for _ in 0..50 {
+        tick(&mut app);
+        if *app.world().resource::<RunMode>() == RunMode::Idle {
+            break;
+        }
+    }
+    assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
     assert_eq!(the_net(&app).count(w.lobby_1), 4);
     let mut filter = TokenFilter::default();
     filter.filter.clauses.push(petritype::Clause::In {

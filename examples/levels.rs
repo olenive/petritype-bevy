@@ -26,7 +26,7 @@
 //!   stepping rule, its ports and the count inside; a click on a port's
 //!   circle selects the port, and the inspector lists its heroes.
 //! - With a level selected, `Enter`, a double-click or **Descend** shows the
-//!   level's own net on the canvas, its ports drawn with a second ring, and
+//!   level's own net on the canvas, its ports drawn dotted, and
 //!   `Backspace` goes back up; **Window** opens it in a window of its own,
 //!   and **Panel** (or `P`) shows it in the side panel beside the world. A
 //!   hero the world puts into a lobby shows in the opened level at once.

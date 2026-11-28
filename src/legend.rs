@@ -2003,32 +2003,30 @@ mod tests {
             .id();
         b.control(Control::fire("serve", "Serve", serve));
         b.control(Control::enable("lamp", "Lamp on", change));
-        b.control(Control::slider(
-            "speed",
-            "Speed",
-            0.0,
-            10.0,
-            1.0,
-            3.0,
-            move |net, value| {
+        b.control(
+            Control::slider("speed", "Speed", 0.0, 10.0, 1.0, 3.0, move |net, value| {
                 if let Value::Number(n) = value {
                     net.put(log, format!("speed {n}"));
                 }
                 Ok(petritype::control::Pressed::Applied)
-            },
-        ));
-        b.control(Control::select(
-            "mode",
-            "Mode",
-            ["calm", "busy"],
-            "calm",
-            move |net, value| {
-                if let Value::Text(mode) = value {
-                    net.put(log, format!("mode {mode}"));
-                }
-                Ok(petritype::control::Pressed::Applied)
-            },
-        ));
+            })
+            .expect("a slider of finite numbers in order"),
+        );
+        b.control(
+            Control::select(
+                "mode",
+                "Mode",
+                ["calm", "busy"],
+                "calm",
+                move |net, value| {
+                    if let Value::Text(mode) = value {
+                        net.put(log, format!("mode {mode}"));
+                    }
+                    Ok(petritype::control::Pressed::Applied)
+                },
+            )
+            .expect("a select whose initial option is among its options"),
+        );
         b.control(
             Control::inject("car", "+ Car", queue, |value, _| match value {
                 Value::Text(name) => name,
@@ -2036,7 +2034,8 @@ mod tests {
             })
             .with_kind(ControlKind::Text {
                 placeholder: Some("name".into()),
-            }),
+            })
+            .expect("a text control takes no initial value to check"),
         );
         b.build().expect("the lamp builds")
     }

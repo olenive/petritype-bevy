@@ -43,7 +43,7 @@ use crate::convert::ToBevy;
 use crate::filter::{TokenFilter, filter_text};
 use crate::groups::{group_count, group_members};
 use crate::histories::{Histories, NetHistory};
-use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked};
+use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked, Shield};
 use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{Pane, fired_text};
@@ -437,7 +437,7 @@ fn refresh_panel(
     // The net the canvas shows from the history, as a whole or by a part
     // the history's own rows do not cover: nothing of it is live.
     if inner.is_none() && inner_views.is_some_and(Inners::canvas_is_kept) {
-        let content = kept_rows(&net, &selection);
+        let content = kept_rows(&net, &selection, canvas_shield(inner_views));
         write_rows(
             &mut commands,
             root,
@@ -493,7 +493,7 @@ pub(crate) const FULL_VALUE_LIVE: &str =
 /// first row saying `history`, and a last saying that nothing in it is
 /// live, which is why its counts, its firings and its tokens' values are
 /// not shown here.
-fn kept_rows(net: &NetView, selection: &Selection) -> Vec<Row> {
+fn kept_rows(net: &NetView, selection: &Selection, shield: Shield) -> Vec<Row> {
     let body = |text: String| Row::new(RowKind::Body, text);
     let mut rows = vec![Row::new(RowKind::Live, "history")];
     match selection {
@@ -523,6 +523,7 @@ fn kept_rows(net: &NetView, selection: &Selection) -> Vec<Row> {
             rows.push(body(format!("transitions: {}", net.transitions().len())));
             rows.push(body(format!("edges: {}", net.edges().len())));
             rows.push(body(closed_row(net).to_string()));
+            rows.extend(shield_row(shield).map(body));
         }
     }
     rows.push(body(crate::local_views::FROM_HISTORY.to_string()));
@@ -1228,6 +1229,7 @@ fn panel_rows(
             rows.push(body(format!("transitions: {}", transitions.len())));
             rows.push(body(closed_row(net).to_string()));
             if let (Some(views), Some(view)) = (views, inner) {
+                rows.extend(shield_row(views.shield_of(view)).map(body));
                 rows.extend(inner_rows(views, view).into_iter().map(body));
             }
             rows.push(Row::new(
@@ -1241,6 +1243,7 @@ fn panel_rows(
             rows.push(body(format!("transitions: {}", transitions.len())));
             rows.push(body(format!("edges: {}", net.edges().len())));
             rows.push(body(closed_row(net).to_string()));
+            rows.extend(shield_row(canvas_shield(views)).map(body));
             rows.push(body(format!("fired: {}", net.fired_count())));
             // What only a net in process can say.
             let local = net.local();
@@ -1451,8 +1454,15 @@ fn panel_rows(
             if let Some(state) = view_state {
                 rows.push(body(format!("state: {}", state_label(state))));
             }
-            if let Some(priority) = net.priority_of(transition) {
-                rows.push(body(format!("priority: {priority}")));
+            match net.priority_of(transition) {
+                // No choice ranks a `NaN`, so a step by priority fails.
+                Some(priority) if priority.is_nan() => rows.push(body(
+                    "priority: NaN, which ranks nowhere: a step by priority fails while it is \
+                     fireable"
+                        .to_string(),
+                )),
+                Some(priority) => rows.push(body(format!("priority: {priority}"))),
+                None => {}
             }
             rows.push(body(format!("enabled: {}", yes_no(info.enabled))));
             rows.push(body(format!("in flight: {}", yes_no(info.in_flight))));
@@ -1611,13 +1621,22 @@ fn panel_rows(
                     ));
                 }
             }
+            // A token of a serializable place in process: its JSON, or why
+            // it has none, a `NaN` it holds or a `Serialize` that refused.
             #[cfg(feature = "serde")]
-            if let Some(json) = net.local().and_then(|local| local.json(place, token)) {
-                rows.push(Row::new(RowKind::Heading, "JSON"));
-                rows.push(Row::new(
-                    RowKind::Block,
-                    truncate(&format!("{json:#}"), BLOCK_CHARS),
-                ));
+            match net.local().and_then(|local| local.json(place, token)) {
+                Some(Ok(json)) => {
+                    rows.push(Row::new(RowKind::Heading, "JSON"));
+                    rows.push(Row::new(
+                        RowKind::Block,
+                        truncate(&format!("{json:#}"), BLOCK_CHARS),
+                    ));
+                }
+                Some(Err(none)) => {
+                    rows.push(Row::new(RowKind::Heading, "JSON"));
+                    rows.push(body(none.to_string()));
+                }
+                None => {}
             }
             // A remote token's full value, fetched with `get_token` when it
             // was selected.
@@ -1754,7 +1773,14 @@ fn peek_rows(
             format!("fireable: {}", peek.fireable.join(", "))
         },
     ));
-    rows.push(Row::new(RowKind::Body, closed_text(peek.closed, peek.open)));
+    rows.push(Row::new(
+        RowKind::Body,
+        closed_text(peek.closed, peek.marks_port),
+    ));
+    // The peeked net is held by the net the canvas shows.
+    if let Some(shield) = shield_row(views.shield_within(views.canvas_view())) {
+        rows.push(Row::new(RowKind::Body, shield));
+    }
     rows
 }
 
@@ -1764,21 +1790,50 @@ fn peek_rows(
 const PORT_ROW: &str = "port: yes, reached from outside this net";
 
 /// Whether tokens from outside a net land only at its ports, in plain
-/// words (DESIGN §3.17): the row of a peek, where `closed` and `open` are
-/// what [`NetView::is_closed`] and [`NetView::is_open`] say. A net that
-/// marks no port is neither, and open.
-fn closed_text(closed: bool, open: bool) -> &'static str {
-    match (closed, open) {
-        (true, _) => "closed: writes from outside land only at its ports",
-        (false, true) => "open: declared open, writes from outside land at any place",
-        (false, false) => "open: it marks no port",
+/// words (DESIGN §3.17): the row of a peek, where `closed` is what
+/// [`NetView::is_closed`] says and `marks_port` whether the net marks one
+/// of its own places a port. A net is closed unless it declares itself
+/// open, and a closed net that marks no port takes nothing from outside.
+fn closed_text(closed: bool, marks_port: bool) -> &'static str {
+    match (closed, marks_port) {
+        (true, true) => "closed: writes from outside land only at its ports",
+        (true, false) => "closed: it marks no port, so nothing from outside can be put into it",
+        (false, _) => "open: declared open, writes from outside land at any place",
     }
+}
+
+/// The row after a net's own rule when a closed net around it shields it
+/// (DESIGN §3.17): the program, its drivers and the runner write nothing
+/// into it, at a port or not, as the library refuses them
+/// (`ClosedRefusal::Around`), naming the nearest closed net around as the
+/// breadcrumb does. `None` when every net around is declared open, or
+/// none is around.
+fn shield_row(shield: Shield) -> Option<String> {
+    match shield {
+        Shield::None => None,
+        Shield::By(net) => Some(format!(
+            "shielded by {net}, closed: the program and the runner write nothing into it"
+        )),
+        Shield::Unknown => Some(SHIELD_UNKNOWN.to_string()),
+    }
+}
+
+/// The shield row's words when a net around the one shown is one the views
+/// have not read, or cannot place.
+const SHIELD_UNKNOWN: &str = "shield: not known, a net around it is not read";
+
+/// What shields the net the canvas shows: the nets around the view it
+/// shows, or nothing for the loaded net or the net in process.
+fn canvas_shield(views: Option<Inners>) -> Shield {
+    views
+        .and_then(|views| views.canvas_view().map(|view| views.shield_of(view)))
+        .unwrap_or(Shield::None)
 }
 
 /// [`closed_text`] for a net shown: the row of the overview, of the side
 /// panel's net and of the net the canvas shows from the history.
 fn closed_row(net: &NetView) -> &'static str {
-    closed_text(net.is_closed(), net.is_open())
+    closed_text(net.is_closed(), net.places().iter().any(|place| place.port))
 }
 
 /// The overview's rows for an inner view's net: where it is and what has
@@ -2226,26 +2281,31 @@ mod tests {
         let view = NetView::of_local(&net);
         let from_history = crate::local_views::FROM_HISTORY;
         assert_eq!(
-            texts(&kept_rows(&view, &Selection::None)),
+            texts(&kept_rows(&view, &Selection::None, Shield::None)),
             [
                 "history",
                 "Inner net",
                 "places: 2",
                 "transitions: 1",
                 "edges: 2",
-                "open: it marks no port",
+                "closed: it marks no port, so nothing from outside can be put into it",
                 from_history
             ]
         );
         assert_eq!(
             texts(&kept_rows(
                 &view,
-                &Selection::Transition(TransitionId::new(0))
+                &Selection::Transition(TransitionId::new(0)),
+                Shield::None
             )),
             ["history", "Transition: Sit", from_history]
         );
         assert_eq!(
-            texts(&kept_rows(&view, &Selection::Group("Hall".into()))),
+            texts(&kept_rows(
+                &view,
+                &Selection::Group("Hall".into()),
+                Shield::None
+            )),
             [
                 "history",
                 "Group: Hall",
@@ -2255,7 +2315,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            texts(&kept_rows(&view, &Selection::Place(door.id()))),
+            texts(&kept_rows(
+                &view,
+                &Selection::Place(door.id()),
+                Shield::None
+            )),
             ["history", "Place: Door", from_history]
         );
     }
@@ -3117,8 +3181,10 @@ mod tests {
     /// The row that says whether a net is closed (DESIGN §3.17), right
     /// after the counts in the overview: for a net in process from the
     /// core's answers, for a remote one from its topology, `port` and
-    /// `open`. A post that marks its inbox a port is closed, the same
-    /// declared open is open, and a net that marks no port is open too.
+    /// `open`. A net is closed unless it declares itself open: a post that
+    /// marks its inbox a port is closed, the same declared open is open,
+    /// and a net that marks no port is closed, nothing from outside put
+    /// into it.
     #[test]
     fn the_overview_says_whether_the_net_is_closed_or_open() {
         use crate::remote::testing::{city, live_on};
@@ -3126,7 +3192,8 @@ mod tests {
 
         const CLOSED: &str = "closed: writes from outside land only at its ports";
         const OPEN: &str = "open: declared open, writes from outside land at any place";
-        const NO_PORT: &str = "open: it marks no port";
+        const NO_PORT: &str =
+            "closed: it marks no port, so nothing from outside can be put into it";
         let after_edges = |rows: &[String]| -> String {
             let at = rows
                 .iter()
@@ -3176,18 +3243,23 @@ mod tests {
 
         // The net the canvas shows from the history says it too, from the
         // kept shape.
-        let kept = texts(&kept_rows(&NetView::of_remote(&closed), &Selection::None))
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
+        let kept = texts(&kept_rows(
+            &NetView::of_remote(&closed),
+            &Selection::None,
+            Shield::None,
+        ))
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
         assert_eq!(after_edges(&kept), CLOSED);
     }
 
     /// The side panel's net and a peek into a token's net say whether that
     /// net is closed, each from the net's own topology over a connection
     /// and from the core in process: the bus's cabin, its door a port, is
-    /// closed; a yard's two posts, one closed and one declared open, peeked
-    /// into in process.
+    /// closed, and without the port closed with nothing from outside put
+    /// into it; a yard's three posts, one closed, one declared open and one
+    /// that marks no port, peeked into in process.
     #[test]
     fn the_side_panels_net_and_a_peek_say_whether_the_net_inside_is_closed() {
         use crate::local_views::LocalViews;
@@ -3196,6 +3268,8 @@ mod tests {
 
         const CLOSED: &str = "closed: writes from outside land only at its ports";
         const OPEN: &str = "open: declared open, writes from outside land at any place";
+        const NO_PORT: &str =
+            "closed: it marks no port, so nothing from outside can be put into it";
         let closed_cabin = || {
             let mut cabin = cabin(2);
             cabin["topology"]["places"][0]["port"] = serde_json::json!(true);
@@ -3230,42 +3304,47 @@ mod tests {
             "{shown:?}"
         );
 
-        // A peek into the bus's cabin, last after what can fire.
-        let (mut remote, handle) = live_city(2);
-        remote.peek(CABIN);
-        answer(&handle, closed_cabin());
-        remote.pump();
-        let rows = panel_rows(
-            &NetView::of_remote(&remote),
-            Selection::Token {
-                place: PlaceId::new(0),
-                token: TokenId::new(1),
-            },
-            &FiringStats::default(),
-            None,
-            RunMode::Idle,
-            Executor::Threads,
-            &TokenFilter::default(),
-            None,
-            Some(Inners::Remote(&remote)),
-            0,
-        );
-        let shown = texts(&rows);
-        let at = shown
-            .iter()
-            .position(|t| *t == "Inside cabin")
-            .unwrap_or_else(|| panic!("no peek: {shown:?}"));
-        assert_eq!(
-            shown[at + 1..at + 5],
-            ["Door: 2", "Seats: 0", "fireable: none", CLOSED]
-        );
+        // A peek into the bus's cabin, last after what can fire: with its
+        // door a port, and as it comes, marking none.
+        for (state, row) in [(closed_cabin(), CLOSED), (cabin(2), NO_PORT)] {
+            let (mut remote, handle) = live_city(2);
+            remote.peek(CABIN);
+            answer(&handle, state);
+            remote.pump();
+            let rows = panel_rows(
+                &NetView::of_remote(&remote),
+                Selection::Token {
+                    place: PlaceId::new(0),
+                    token: TokenId::new(1),
+                },
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                Some(Inners::Remote(&remote)),
+                0,
+            );
+            let shown = texts(&rows);
+            let at = shown
+                .iter()
+                .position(|t| *t == "Inside cabin")
+                .unwrap_or_else(|| panic!("no peek: {shown:?}"));
+            assert_eq!(
+                shown[at + 1..at + 5],
+                ["Door: 2", "Seats: 0", "fireable: none", row]
+            );
+        }
 
-        // In process: a yard of two posts, each peeked on the spot.
-        let post = |open: bool| {
+        // In process: a yard of three posts, each peeked on the spot.
+        let post = |port: bool, open: bool| {
             let mut b = NetBuilder::new();
             let inbox = b.place::<String>("Inbox");
             b.place::<String>("Ledger");
-            b.port(inbox);
+            if port {
+                b.port(inbox);
+            }
             if open {
                 b.open();
             }
@@ -3273,11 +3352,15 @@ mod tests {
         };
         let mut b = NetBuilder::new();
         let yard = b.place_nested::<Net>("Yard");
-        b.seed(yard, [post(false), post(true)]);
+        b.seed(
+            yard,
+            [post(true, false), post(true, true), post(false, false)],
+        );
         let net = b.build().expect("the net builds");
         let views = LocalViews::default();
         let tokens: Vec<TokenId> = net.tokens(yard.id()).map(|(token, _)| token).collect();
-        for (token, row) in tokens.into_iter().zip([CLOSED, OPEN]) {
+        assert_eq!(tokens.len(), 3);
+        for (token, row) in tokens.into_iter().zip([CLOSED, OPEN, NO_PORT]) {
             let rows = panel_rows(
                 &NetView::of_local(&net),
                 Selection::Token {
@@ -3307,6 +3390,518 @@ mod tests {
             );
             assert_eq!(shown[at + 4], row, "{token:?}");
         }
+    }
+
+    /// The row right after a net's own rule in `rows`, which say it once.
+    fn after_own_rule(rows: &[Row]) -> Option<String> {
+        let texts = texts(rows);
+        let at = texts
+            .iter()
+            .position(|row| row.starts_with("closed: ") || row.starts_with("open: "))
+            .unwrap_or_else(|| panic!("no rule row: {texts:?}"));
+        texts.get(at + 1).map(|row| row.to_string())
+    }
+
+    /// The shield row naming `net`.
+    fn shield_by(net: &str) -> String {
+        format!("shielded by {net}, closed: the program and the runner write nothing into it")
+    }
+
+    /// How an inner net of the nested test worlds is declared.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        /// Closed, its `Inbox` a port.
+        Port,
+        /// Closed, marking no port.
+        NoPort,
+        /// Declared open.
+        Open,
+    }
+
+    /// A world of three levels in process: the net in process, open or
+    /// not, holds in `Yard` a net, open or not, that holds in `Bay` a post
+    /// of `kind`, with an `Inbox` and a `Ledger`.
+    fn three_levels(outer_open: bool, middle_open: bool, kind: Kind) -> petritype::Net {
+        use petritype::{Net, NetBuilder};
+        let mut post = NetBuilder::new();
+        let inbox = post.place::<String>("Inbox");
+        let ledger = post.place::<String>("Ledger");
+        post.serializable(inbox);
+        post.serializable(ledger);
+        if kind == Kind::Port {
+            post.port(inbox);
+        }
+        if kind == Kind::Open {
+            post.open();
+        }
+        let post = post.build().expect("the post builds");
+        let mut middle = NetBuilder::new();
+        let bay = middle.place_nested::<Net>("Bay");
+        middle.seed(bay, [post]);
+        if middle_open {
+            middle.open();
+        }
+        let middle = middle.build().expect("the middle builds");
+        let mut b = NetBuilder::new();
+        let yard = b.place_nested::<Net>("Yard");
+        b.seed(yard, [middle]);
+        if outer_open {
+            b.open();
+        }
+        b.build().expect("the world builds")
+    }
+
+    /// The shield row of a net in process, after its own rule, wherever
+    /// the inspector shows that rule: the canvas descended into the middle
+    /// net, the side panel on the post inside it, and a peek into the post
+    /// from the canvas; and none for the net in process. Each is the
+    /// nearest closed net around, as the library refuses the program: where
+    /// the row names a net, a write into the post through `nested_scope` is
+    /// `ClosedRefusal::Around` naming the same net, and where there is no
+    /// row the write lands (at its port, or anywhere for an open post), a
+    /// closed post that marks no port refusing it by its own rule.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn the_shield_row_names_the_nearest_closed_net_around_as_the_library_refuses_the_program() {
+        use crate::local_views::LocalViews;
+        use petritype::{ClosedRefusal, NetError};
+
+        let (yard, bay) = (PlaceId::new(0), PlaceId::new(0));
+        fn rows(
+            net: &NetView,
+            selection: Selection,
+            inner: Option<InnerViewId>,
+            views: Inners,
+        ) -> Vec<Row> {
+            panel_rows(
+                net,
+                selection,
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                inner,
+                Some(views),
+                0,
+            )
+        }
+        for outer_open in [false, true] {
+            for middle_open in [false, true] {
+                for kind in [Kind::Port, Kind::NoPort, Kind::Open] {
+                    let case =
+                        format!("outer open {outer_open}, middle open {middle_open}, {kind:?}");
+                    let mut net = three_levels(outer_open, middle_open, kind);
+                    let middle_token = net.tokens(yard).next().expect("the middle").0;
+                    let (middle_id, post_token) = {
+                        let middle = &net.nested(yard, middle_token).expect("nets")[0].1;
+                        (middle.id(), middle.tokens(bay).next().expect("the post").0)
+                    };
+                    let mut views = LocalViews::default();
+                    views.follow(&net);
+                    // The net in process never has one.
+                    let loaded = after_own_rule(&rows(
+                        &NetView::of_local(&net),
+                        Selection::None,
+                        None,
+                        Inners::Local {
+                            views: &views,
+                            net: &net,
+                        },
+                    ));
+                    assert_eq!(loaded.as_deref(), Some("fired: 0"), "{case}");
+                    assert!(views.descend(&net, yard, middle_token, 0), "{case}");
+                    let middle_view = views.canvas_view().expect("descended");
+                    let post_view = views
+                        .open(&net, Some(middle_view), bay, post_token, 0)
+                        .expect("the post opens");
+                    let inners = Inners::Local {
+                        views: &views,
+                        net: &net,
+                    };
+                    let middle_name = views.breadcrumb(&net, middle_view).expect("a name");
+                    // The canvas on the middle net: shielded by a closed net
+                    // in process.
+                    let canvas = inners.canvas();
+                    let expected = (!outer_open).then(|| shield_by("the net in process"));
+                    assert_eq!(
+                        after_own_rule(&rows(&canvas, Selection::None, None, inners)),
+                        Some(expected.clone().unwrap_or_else(|| "fired: 0".to_string())),
+                        "the canvas, {case}"
+                    );
+                    // The post: shielded by the middle net if it is closed,
+                    // else by the net in process if that is.
+                    let around = if !middle_open {
+                        Some((middle_name.clone(), format!("{middle_id:?}")))
+                    } else if !outer_open {
+                        Some(("the net in process".to_string(), format!("{:?}", net.id())))
+                    } else {
+                        None
+                    };
+                    let post = inners.net_view(post_view).expect("the post's view");
+                    let panel =
+                        after_own_rule(&rows(&post, Selection::None, Some(post_view), inners));
+                    assert_eq!(
+                        panel.as_deref().filter(|row| row.starts_with("shielded")),
+                        around.as_ref().map(|(name, _)| shield_by(name)).as_deref(),
+                        "the side panel, {case}"
+                    );
+                    let peek = after_own_rule(&rows(
+                        &canvas,
+                        Selection::Token {
+                            place: bay,
+                            token: post_token,
+                        },
+                        None,
+                        inners,
+                    ));
+                    assert_eq!(
+                        peek.as_deref().filter(|row| row.starts_with("shielded")),
+                        around.as_ref().map(|(name, _)| shield_by(name)).as_deref(),
+                        "the peek, {case}"
+                    );
+
+                    drop(views);
+                    // The library agrees. The program's put into the post,
+                    // at its port, or at a place of an open one: refused
+                    // with `Around` naming the net the row names, or taken.
+                    // A closed post that marks no port refuses every put by
+                    // its own rule first, so its import, which writes every
+                    // place, is what the shield refuses there.
+                    let target = if kind == Kind::Open {
+                        "Ledger"
+                    } else {
+                        "Inbox"
+                    };
+                    let (put, import) = net
+                        .nested_scope(yard, middle_token, |middles| {
+                            middles[0].1.nested_scope(bay, post_token, |posts| {
+                                let post = &mut posts[0].1;
+                                let place = post.place_ref::<String>(target).expect("a place");
+                                let put = post.try_put(place, "note".to_string());
+                                let marking = post.export_marking().expect("a marking");
+                                (put, post.import_marking(&marking))
+                            })
+                        })
+                        .flatten()
+                        .expect("both scopes reach the post");
+                    let around_of = |error: &NetError| match error {
+                        NetError::ClosedNet {
+                            why: ClosedRefusal::Around { net },
+                            ..
+                        } => Some(net.clone()),
+                        _ => None,
+                    };
+                    let imported = import.as_ref().err().map(|error| match error {
+                        petritype::CommandError::Net(error) => around_of(error),
+                        other => panic!("{case}: {other}"),
+                    });
+                    match &around {
+                        Some((_, library)) => {
+                            assert_eq!(imported, Some(Some(library.clone())), "the import, {case}");
+                            match (&put, kind) {
+                                (
+                                    Err(NetError::ClosedNet {
+                                        why: ClosedRefusal::NotAPort,
+                                        ..
+                                    }),
+                                    Kind::NoPort,
+                                ) => {}
+                                (Err(error), _) => {
+                                    assert_eq!(around_of(error).as_ref(), Some(library), "{case}")
+                                }
+                                (Ok(_), _) => panic!("{case}: the put landed"),
+                            }
+                        }
+                        None => {
+                            assert_eq!(imported, None, "the import lands, {case}");
+                            match (&put, kind) {
+                                (
+                                    Err(NetError::ClosedNet {
+                                        why: ClosedRefusal::NotAPort,
+                                        ..
+                                    }),
+                                    Kind::NoPort,
+                                ) => {}
+                                (Ok(_), Kind::Port | Kind::Open) => {}
+                                (got, _) => panic!("{case}: {got:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The top of a three-level world over a connection: `transit`,
+    /// declared open or not, holding in `Depot` the bus (token 1) that
+    /// carries `cabin` (nested id 7), which holds in `Racks` a bag (token
+    /// 3) that carries `luggage` (nested id 9).
+    fn remote_levels(outer_open: bool) -> serde_json::Value {
+        let mut state = crate::remote::testing::city(1);
+        if outer_open {
+            state["topology"]["open"] = serde_json::json!(true);
+        }
+        state
+    }
+
+    /// The cabin of [`remote_levels`], declared open or not, its bag in
+    /// `Racks` carrying the luggage.
+    fn remote_cabin(open: bool) -> serde_json::Value {
+        use serde_json::json;
+        let mut cabin = json!({
+            "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+            "marking_version": 5, "running": false,
+            "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
+            "nested_id": "7", "template": "Cabin",
+            "topology": {
+                "places": [{"name": "Racks", "nested": true, "stepping": "inner_first"}],
+                "transitions": [],
+                "edges": [],
+            },
+            "marking": {"places": {"Racks": {"count": 1, "tokens": [{"id": "3", "label": "Bag",
+                "nets": [{"name": "luggage", "nested_id": "9",
+                          "path": [{"place": "Depot", "token": "1", "net": "cabin"},
+                                   {"place": "Racks", "token": "3", "net": "luggage"}],
+                          "count": 0}]}]}}},
+        });
+        if open {
+            cabin["topology"]["open"] = json!(true);
+        }
+        cabin
+    }
+
+    /// The luggage of [`remote_levels`], of `kind`.
+    fn remote_luggage(kind: Kind) -> serde_json::Value {
+        use serde_json::json;
+        let mut luggage = json!({
+            "protocol_version": 2, "runtime": "rust", "net": "luggage", "generation": 1,
+            "marking_version": 2, "running": false,
+            "path": [{"place": "Depot", "token": "1", "net": "cabin"},
+                     {"place": "Racks", "token": "3", "net": "luggage"}],
+            "nested_id": "9",
+            "topology": {"places": [{"name": "Inbox", "port": kind == Kind::Port},
+                                    {"name": "Ledger"}],
+                         "transitions": [], "edges": []},
+            "marking": {"places": {}},
+        });
+        if kind == Kind::Open {
+            luggage["topology"]["open"] = json!(true);
+        }
+        luggage
+    }
+
+    /// The shield row over a connection, from each net's own topology: the
+    /// canvas descended into the cabin, shielded by `transit` when that is
+    /// closed; the luggage in the side panel and peeked into from the
+    /// cabin, after its own row, shielded by the cabin when it is closed,
+    /// by `transit` two levels up when only the cabin is open, and not at
+    /// all when both are open; and `transit` itself never.
+    #[test]
+    fn over_a_connection_the_shield_row_names_the_nearest_closed_net_around() {
+        use crate::remote::testing::{answer, live_on};
+        let (racks, bag) = (PlaceId::new(0), TokenId::new(3));
+        let rows = |net: &NetView, selection, inner, remote: &RemoteNet| {
+            panel_rows(
+                net,
+                selection,
+                &FiringStats::default(),
+                None,
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                inner,
+                Some(Inners::Remote(remote)),
+                0,
+            )
+        };
+        for outer_open in [false, true] {
+            for middle_open in [false, true] {
+                for kind in [Kind::Port, Kind::NoPort, Kind::Open] {
+                    let case =
+                        format!("outer open {outer_open}, middle open {middle_open}, {kind:?}");
+                    let (mut remote, handle) = live_on(remote_levels(outer_open));
+                    let loaded = after_own_rule(&rows(
+                        &NetView::of_remote(&remote),
+                        Selection::None,
+                        None,
+                        &remote,
+                    ));
+                    assert_eq!(loaded.as_deref(), Some("fired: 0"), "transit, {case}");
+
+                    assert!(remote.descend(PlaceId::new(0), TokenId::new(1)), "{case}");
+                    answer(&handle, remote_cabin(middle_open));
+                    remote.pump();
+                    let cabin_view = remote.canvas_net().expect("descended");
+                    let canvas = after_own_rule(&rows(
+                        &NetView::of_remote(&remote),
+                        Selection::None,
+                        None,
+                        &remote,
+                    ));
+                    let expected = (!outer_open).then(|| shield_by("transit"));
+                    assert_eq!(
+                        canvas,
+                        Some(expected.unwrap_or_else(|| "fired: 0".to_string())),
+                        "the canvas, {case}"
+                    );
+
+                    let around = if !middle_open {
+                        Some(shield_by("Depot/#1/cabin"))
+                    } else if !outer_open {
+                        Some(shield_by("transit"))
+                    } else {
+                        None
+                    };
+                    let luggage = remote
+                        .open_inner_net(Some(cabin_view), racks, bag, 0)
+                        .expect("the luggage opens");
+                    answer(&handle, remote_luggage(kind));
+                    remote.pump();
+                    let net = remote.inner_net_view(luggage).expect("live");
+                    let panel =
+                        after_own_rule(&rows(&net, Selection::None, Some(luggage), &remote));
+                    assert_eq!(
+                        panel.filter(|row| row.starts_with("shielded")),
+                        around.clone(),
+                        "the side panel, {case}"
+                    );
+
+                    remote.peek("9");
+                    answer(&handle, remote_luggage(kind));
+                    remote.pump();
+                    let peek = after_own_rule(&rows(
+                        &NetView::of_remote(&remote),
+                        Selection::Token {
+                            place: racks,
+                            token: bag,
+                        },
+                        None,
+                        &remote,
+                    ));
+                    assert_eq!(
+                        peek.filter(|row| row.starts_with("shielded")),
+                        around,
+                        "the peek, {case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A view opened by its nested id alone, as one shown from the history
+    /// comes back live: one level down its holder is the loaded net, and
+    /// the row names it; two levels down the views have not read the net
+    /// around it, and the row says that it is not known.
+    #[test]
+    fn a_view_reached_by_its_nested_id_below_the_first_level_has_a_shield_not_known() {
+        use crate::remote::testing::{answer, cabin, live_city};
+        let (mut remote, handle) = live_city(1);
+        let cabin_view = remote.open_by_id("7", "cabin");
+        answer(&handle, cabin(1));
+        remote.pump();
+        let luggage = remote.open_by_id("9", "luggage");
+        answer(&handle, remote_luggage(Kind::Port));
+        remote.pump();
+        let inners = Inners::Remote(&remote);
+        assert_eq!(
+            inners.shield_of(cabin_view),
+            Shield::By("transit".to_string())
+        );
+        assert_eq!(inners.shield_of(luggage), Shield::Unknown);
+        let net = remote.inner_net_view(luggage).expect("live");
+        let rows = panel_rows(
+            &net,
+            Selection::None,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            Some(luggage),
+            Some(inners),
+            0,
+        );
+        assert_eq!(after_own_rule(&rows).as_deref(), Some(SHIELD_UNKNOWN));
+    }
+
+    /// The rows of `selection` on a net in process, as text.
+    fn local_rows(net: &petritype::Net, selection: Selection) -> Vec<String> {
+        let rows = panel_rows(
+            &NetView::of_local(net),
+            selection,
+            &FiringStats::default(),
+            None,
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        texts(&rows).into_iter().map(str::to_string).collect()
+    }
+
+    /// A transition's priority as the net in process gives it: a number as
+    /// it is, an infinity too, and a `NaN`, which no choice can rank, with
+    /// what it does to a step.
+    #[test]
+    fn a_nan_priority_says_that_a_step_by_priority_fails() {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        for (name, priority) in [("Two", 2.0), ("Top", f64::INFINITY), ("Odd", f64::NAN)] {
+            b.transition(name, (TakeEdge(inbox),), (out,), |n: u32| (n,))
+                .priority(move |_| priority);
+        }
+        let net = b.build().expect("the net builds");
+        let priority = |k: u32| {
+            local_rows(&net, Selection::Transition(TransitionId::new(k)))
+                .into_iter()
+                .find(|row| row.starts_with("priority: "))
+        };
+        assert_eq!(priority(0).as_deref(), Some("priority: 2"));
+        assert_eq!(priority(1).as_deref(), Some("priority: inf"));
+        assert_eq!(
+            priority(2).as_deref(),
+            Some(
+                "priority: NaN, which ranks nowhere: a step by priority fails while it is fireable"
+            )
+        );
+    }
+
+    /// A token of a serializable place in process shows its JSON, or, for
+    /// one that has none (a reading that holds a `NaN`, which JSON has no
+    /// number for), why, in the core's words.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_token_with_no_json_form_says_why() {
+        use petritype::NetBuilder;
+        let mut b = NetBuilder::new();
+        let readings = b.place::<f64>("Readings");
+        b.serializable(readings);
+        b.seed(readings, [1.5, f64::NAN]);
+        let net = b.build().expect("the net builds");
+        let tokens: Vec<TokenId> = net.tokens(readings.id()).map(|(token, _)| token).collect();
+        let json = |token| {
+            let rows = local_rows(
+                &net,
+                Selection::Token {
+                    place: readings.id(),
+                    token,
+                },
+            );
+            let at = rows
+                .iter()
+                .position(|row| row == "JSON")
+                .unwrap_or_else(|| panic!("no JSON heading: {rows:?}"));
+            rows[at + 1].clone()
+        };
+        assert_eq!(json(tokens[0]), "1.5");
+        let why = json(tokens[1]);
+        assert!(why.starts_with("the token has no JSON form: "), "{why}");
+        assert!(why.contains("NaN"), "{why}");
     }
 
     #[test]

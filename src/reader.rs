@@ -16,7 +16,7 @@ use petritype::control::{Action, ControlKind, Node, Pressed, Value};
 use petritype::style::{PlaceStyle, Rgb};
 use petritype::{
     EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, PressError,
-    Stepping, TokenId, TransitionId, TransitionInfo,
+    SelectionFailed, SelectionFault, Stepping, TokenId, TransitionId, TransitionInfo,
 };
 use petritype_layout::{LayoutPlace, LayoutTransition, PlaceKind};
 use serde_json::json;
@@ -92,7 +92,7 @@ pub struct PlaceSummary {
     pub kind: PlaceKind,
     /// Whether this net's definition marks the place a port, for a net
     /// around it to reach it through a subnet place: the port seen from
-    /// inside, which is drawn with a second ring.
+    /// inside, which is drawn dotted ([`PlaceLine`](crate::PlaceLine)).
     pub port: bool,
     /// The name of the group the net's definition puts it in, or `None` for
     /// a place in no group (DESIGN §3.13). The place a net has for a port
@@ -189,12 +189,12 @@ impl ControlInfo {
     /// A control of a net in process, as the net declares it.
     fn of(control: &petritype::control::Control) -> Self {
         Self {
-            name: control.name.clone(),
-            label: control.label.clone(),
-            kind: control.kind.clone(),
-            node: control.node,
-            action: control.action,
-            initial: control.initial.clone(),
+            name: control.name().to_string(),
+            label: control.label().to_string(),
+            kind: control.kind().clone(),
+            node: control.node(),
+            action: control.action(),
+            initial: control.initial().cloned(),
         }
     }
 
@@ -849,13 +849,17 @@ impl<'a> NetView<'a> {
     }
 
     /// The transition's priority right now, or `None` if the source does
-    /// not know it or the net has no such transition.
+    /// not know it or the net has no such transition. A net in process
+    /// gives a `NaN` as it is ([`local_priority`]); a runner leaves a `NaN`
+    /// and an infinity out of its state (protocol §5.2), so a remote net's
+    /// is `None` for both.
     pub fn priority_of(&self, transition: TransitionId) -> Option<f64> {
         match self.source {
             Source::Local(net) => net
                 .transitions()
                 .any(|(t, _)| t == transition)
-                .then(|| net.priority_of(transition)),
+                .then(|| local_priority(net, transition))
+                .flatten(),
             Source::Mirror { net, .. } => {
                 net.mirror.transition(transition).and_then(|t| t.priority)
             }
@@ -872,13 +876,14 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// Whether the net is **closed**: it marks a port and does not declare
-    /// itself open, so that from outside it (the program, a runner's
-    /// requests, a body of a net around it) tokens are put, taken, removed
-    /// or replaced only at its ports (petritype DESIGN §6.9, protocol §5.1,
-    /// since 2026-11-23; DESIGN §3.17 here). A net in process answers with
-    /// [`Net::is_closed`]; a remote net, a token's net and a subnet as
-    /// their own topology says, a `port` and no `open`.
+    /// Whether the net is **closed**, as every net is unless it declares
+    /// itself open: from outside it (the program, a runner's requests, a
+    /// body of a net around it) tokens are put, taken, removed or replaced
+    /// only at its ports, and a net that marks none takes nothing from
+    /// outside (petritype DESIGN §6.9, protocol §5.1 and §12.7; DESIGN
+    /// §3.17 here). A net in process answers with [`Net::is_closed`]; a
+    /// remote net, a token's net and a subnet as their own topology says,
+    /// closed without `open`.
     pub fn is_closed(&self) -> bool {
         match self.source {
             Source::Local(net) => net.is_closed(),
@@ -888,9 +893,8 @@ impl<'a> NetView<'a> {
 
     /// Whether the net's definition declares it open, so that anyone
     /// outside it may write to any of its places: [`Net::is_open`] in
-    /// process, the topology's `open` over a connection. The declaration,
-    /// where [`is_closed`](NetView::is_closed) is the rule's answer: a net
-    /// that marks no port is neither closed nor declared open.
+    /// process, the topology's `open` over a connection. The opposite of
+    /// [`is_closed`](NetView::is_closed).
     pub fn is_open(&self) -> bool {
         match self.source {
             Source::Local(net) => net.is_open(),
@@ -1021,6 +1025,24 @@ pub(crate) fn tokens_in(net: &Net) -> usize {
         .filter(|(_, info)| info.port_of.is_none())
         .map(|(_, info)| info.count)
         .sum()
+}
+
+/// The priority of a transition of a net in process. A priority closure
+/// that returns `NaN` is an error to the core, since no choice can rank it,
+/// and a step that meets it fails; the viewer shows that priority as the
+/// `NaN` it is, for the inspector to say so.
+pub(crate) fn local_priority(net: &Net, transition: TransitionId) -> Option<f64> {
+    match net.priority_of(transition) {
+        Ok(priority) => Some(priority),
+        Err(SelectionFailed {
+            why: SelectionFault::NanPriority { .. },
+            ..
+        }) => Some(f64::NAN),
+        Err(failed) => {
+            warn!("the priority of a transition could not be read: {failed}");
+            None
+        }
+    }
 }
 
 /// The template that built a net in process, which the core keeps only
@@ -1280,9 +1302,8 @@ mod tests {
     /// A net in process says whether it is closed and whether it declares
     /// itself open through the core's own answers (DESIGN §3.17), and so
     /// does the mirror of a net in process an inner view draws from: a post
-    /// that marks its inbox a port is closed, the same post declared open
-    /// is open, and a net that marks no port is neither closed nor
-    /// declared open.
+    /// is closed unless it is declared open, whether it marks its inbox a
+    /// port or not.
     #[test]
     fn a_net_in_process_says_whether_it_is_closed_or_declared_open() {
         use petritype::NetBuilder;
@@ -1302,7 +1323,7 @@ mod tests {
         for (port, open, closed) in [
             (true, false, true),
             (true, true, false),
-            (false, false, false),
+            (false, false, true),
             (false, true, false),
         ] {
             let net = post(port, open);

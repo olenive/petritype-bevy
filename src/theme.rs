@@ -93,7 +93,7 @@ pub struct Palette {
     pub tooltip: Color,
     /// The ring around the node or token the inspector is showing.
     pub selection: Color,
-    /// The dashed outline of a group's frame: faint, so it gathers the
+    /// The dotted outline of a group's frame: faint, so it gathers the
     /// group's nodes without competing with them.
     pub group_frame: Color,
     /// A group's title.

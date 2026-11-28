@@ -77,7 +77,7 @@
 //! `trays` (protocol §11, §5.1): its two mutate edges, which name the port
 //! of the unit's net each reaches, read and drawn with them as the net in
 //! process has them; the unit's net, on the canvas and in the side panel,
-//! with its two ports rung; and an order handed over, shot inside the unit
+//! with its two ports dotted; and an order handed over, shot inside the unit
 //! and collected over the pipe.
 //! One more runs under both runners on the conformance net `post-office`
 //! (protocol §11, §5.1, §6.4): a closed post and an open one, each shown
@@ -580,14 +580,14 @@ fn rust_reads_the_roll_calls_read_edges() {
 /// Rust only, on `trays`, the conformance net of a token's net with ports
 /// and of an edge that names the ports it reaches (protocol §11, §5.1):
 /// its edges read and drawn with their reaches as the net in process has
-/// them, the unit's ports rung, and an order handed over, shot and
+/// them, the unit's ports dotted, and an order handed over, shot and
 /// collected over the pipe.
 #[test]
-fn rust_reads_the_trays_reaches_and_rings_the_units_ports() {
+fn rust_reads_the_trays_reaches_and_dots_the_units_ports() {
     run(
         rust_runner(),
-        "reads_the_trays_reaches_and_rings_the_units_ports",
-        reads_the_trays_reaches_and_rings_the_units_ports,
+        "reads_the_trays_reaches_and_dots_the_units_ports",
+        reads_the_trays_reaches_and_dots_the_units_ports,
     );
 }
 
@@ -1270,7 +1270,7 @@ fn nested_id_of(app: &mut App, place: &'static str) -> String {
 
 /// Every token a standing counts.
 fn total(standing: &Standing) -> usize {
-    standing.counts.iter().map(|(_, count)| count).sum()
+    standing.counts().iter().map(|(_, count)| count).sum()
 }
 
 /// Transcript 05's opening over `transit` with the thumbnail's histories,
@@ -2744,6 +2744,7 @@ fn reads_the_couriers_keyed_edges(runner: &Runner) {
             input: InputKey {
                 place: place(source),
                 key: source_key.into(),
+                net: None,
             },
         }],
         ..Filter::new()
@@ -2814,6 +2815,7 @@ fn reads_the_roll_calls_read_edges(runner: &Runner) {
             input: InputKey {
                 place: place("Inspections"),
                 key: "leader".into(),
+                net: None,
             },
         }],
         ..Filter::new()
@@ -2897,18 +2899,20 @@ fn reads_the_roll_calls_read_edges(runner: &Runner) {
 /// declaration order, which is the order of their ids.
 const TRAYS_PLACES: [&str; 3] = ["Orders", "Field", "Reports"];
 
-/// The places that wear a port's second ring in the canvas's drawing, for
-/// `pane` `None`, or in that pane's.
-fn rung(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
-    use petritype_bevy::{PlaceView, PortRing};
+/// The places drawn dotted, a port's outline, in the canvas's drawing,
+/// for `pane` `None`, or in that pane's.
+fn dotted(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
+    use petritype_bevy::{PlaceLine, PlaceView};
 
     let mut query = app
         .world_mut()
-        .query_filtered::<(&PlaceView, Option<&InPane>), With<PortRing>>();
+        .query::<(&PlaceView, &PlaceLine, Option<&InPane>)>();
     query
         .iter(app.world())
-        .filter(|(_, in_pane)| in_pane.map(|in_pane| in_pane.0) == pane)
-        .map(|(view, _)| view.id)
+        .filter(|(_, line, in_pane)| {
+            **line == PlaceLine::Dotted && in_pane.map(|in_pane| in_pane.0) == pane
+        })
+        .map(|(view, ..)| view.id)
         .collect()
 }
 
@@ -2917,13 +2921,14 @@ fn rung(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
 /// `Orders In`, and `Collect` takes the unit's shots from `Shots Out` into
 /// `Reports`, each a mutate edge on `Field` that names the port it
 /// reaches. Every edge reads as the net in process has it, the two reaches
-/// among them, and each is drawn with them. The unit's net, read by its
-/// nested id on the canvas and in the side panel, has its two ports rung.
-/// Then an order, `"Hold the bridge"`, injected and three steps, the
+/// among them, and each is drawn with them. `Orders`, where the order is
+/// injected, is the trays' one port. The unit's net, read by its nested id
+/// on the canvas and in the side panel, has its two ports dotted. Then an
+/// order, `"Hold the bridge"`, injected and three steps, the
 /// panel showing the unit: `Hand Over` puts it in the unit's `Orders In`,
 /// the unit's `Fire` shoots it into `Shots Out`, inner first, and
 /// `Collect` writes the shot to `Reports`.
-fn reads_the_trays_reaches_and_rings_the_units_ports(runner: &Runner) {
+fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
     use petritype::{EdgeInfo, EdgeKind};
     use petritype_bevy::{EdgeReach, EdgeView};
 
@@ -2978,12 +2983,14 @@ fn reads_the_trays_reaches_and_rings_the_units_ports(runner: &Runner) {
         reaches == drawn
     });
     let outer = read(&mut app, |view| view.places());
-    assert!(
-        outer.iter().all(|place| !place.port),
-        "the trays' own places are no ports: {outer:?}"
-    );
+    let ports: Vec<&str> = outer
+        .iter()
+        .filter(|place| place.port)
+        .map(|place| place.name.as_str())
+        .collect();
+    assert_eq!(ports, ["Orders"], "the trays' one port: {outer:?}");
 
-    // The unit's net on the canvas, its two ports rung, and back up.
+    // The unit's net on the canvas, its two ports dotted, and back up.
     let unit = listed(&mut app, field)[0];
     assert!(
         app.world_mut()
@@ -3012,7 +3019,7 @@ fn reads_the_trays_reaches_and_rings_the_units_ports(runner: &Runner) {
         place_named(&mut app, "Orders In"),
         place_named(&mut app, "Shots Out"),
     ]);
-    assert_eq!(rung(&mut app, None), ports, "rung on the canvas");
+    assert_eq!(dotted(&mut app, None), ports, "dotted on the canvas");
     assert!(app.world_mut().resource_mut::<RemoteNet>().ascend());
     wait_for(&mut app, "the trays", |app| {
         phase(app) == Phase::Live
@@ -3021,7 +3028,7 @@ fn reads_the_trays_reaches_and_rings_the_units_ports(runner: &Runner) {
                 .any(|place| place.name == "Field")
     });
 
-    // The side panel on the unit, its two ports rung there too.
+    // The side panel on the unit, its two ports dotted there too.
     let (view, pane) = panel_on(
         &mut app,
         Selection::Token {
@@ -3038,11 +3045,19 @@ fn reads_the_trays_reaches_and_rings_the_units_ports(runner: &Runner) {
         .map(|place| place.id)
         .collect();
     assert_eq!(ports.len(), 2, "the unit's two trays");
-    wait_for(&mut app, "the unit's ports rung in the panel", move |app| {
-        app.world().get::<Pane>(pane).and_then(Pane::built) == Some(view)
-            && rung(app, Some(pane)) == ports
-    });
-    assert!(rung(&mut app, None).is_empty(), "the trays have no port");
+    wait_for(
+        &mut app,
+        "the unit's ports dotted in the panel",
+        move |app| {
+            app.world().get::<Pane>(pane).and_then(Pane::built) == Some(view)
+                && dotted(app, Some(pane)) == ports
+        },
+    );
+    assert_eq!(
+        dotted(&mut app, None),
+        HashSet::from([orders]),
+        "the trays' one port"
+    );
 
     // An order handed over, shot inside the unit, and collected.
     let mut inject = inject_over_the_pipe(&TRAYS_PLACES);
@@ -3089,9 +3104,10 @@ fn inject_by_path(app: &mut App, path: &Value, place: &str, value: &str) {
 }
 
 /// The conformance net `post-office` against the real process (protocol
-/// §11, §5.1, §6.4, since 2026-11-23): `Posts` holds a `Post`, which marks
-/// its `Inbox` a port and so is closed, and an `Open Post`, the same
-/// declared open; the office itself marks no port and is open. Each post's
+/// §11, §5.1, §6.4, §12.7): `Posts` holds a `Post`, which marks its `Inbox`
+/// a port and so is closed, and an `Open Post`, the same declared open; the
+/// office itself marks no port and declares itself open, so that a host's
+/// `inject` reaches the posts inside it. Each post's
 /// net, read by its nested id as the viewer reads every token's net, says
 /// so on the canvas, in a peek and, for the closed one, in the side panel,
 /// as the net in process has them. Then `Deliver` puts the letter into the
@@ -3113,10 +3129,11 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
         .map(|(_, post)| (post.is_closed(), post.is_open()))
         .collect();
     assert_eq!(here, [CLOSED, OPEN], "the posts in process");
-    assert_eq!((net.is_closed(), net.is_open()), (false, false));
+    assert_eq!((net.is_closed(), net.is_open()), OPEN);
 
-    // Over the pipe, the office first: open, marking no port of its own.
-    assert_eq!(closed_and_open(&mut app), (false, false), "the office");
+    // Over the pipe, the office first: declared open, marking no port of
+    // its own.
+    assert_eq!(closed_and_open(&mut app), OPEN, "the office");
     let letters = place_named(&mut app, "Letters");
     let forgeries = place_named(&mut app, "Forgeries");
     let posts = place_named(&mut app, "Posts");

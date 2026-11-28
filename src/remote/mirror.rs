@@ -419,7 +419,7 @@ pub(crate) struct Mirror {
     /// `open`, or [`Net::is_open`] for a net in process (DESIGN §3.17).
     pub(crate) open: bool,
     /// Whether the net is closed, so that from outside it tokens land only
-    /// at its ports: a topology with a `port` and no `open`
+    /// at its ports: a topology with no `open`
     /// ([`wire::Topology::is_closed`]), or [`Net::is_closed`] for a net in
     /// process (DESIGN §3.17).
     pub(crate) closed: bool,
@@ -819,7 +819,7 @@ impl Mirror {
                 name: info.name.to_string(),
                 enabled: info.enabled,
                 in_flight: info.in_flight,
-                priority: Some(net.priority_of(id)),
+                priority: crate::reader::local_priority(net, id),
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
             });
@@ -1010,6 +1010,7 @@ impl Mirror {
                 input: InputKey {
                     place,
                     key: input.key.clone(),
+                    net: None,
                 },
             }),
             Err(_) => {
@@ -2590,6 +2591,7 @@ mod tests {
                     input: InputKey {
                         place: inspections,
                         key: "leader".into(),
+                        net: None,
                     },
                 },
                 Clause::In {
@@ -2753,6 +2755,7 @@ mod tests {
             input: InputKey {
                 place,
                 key: input_key.into(),
+                net: None,
             },
         };
         let filter_of = |place| {
@@ -3232,18 +3235,19 @@ mod tests {
         assert!(lobby.port && lobby.kind == PlaceKind::Ordinary);
     }
 
-    /// Whether a net is closed (DESIGN §3.17, protocol §5.1, since
-    /// 2026-11-23). A mirror of a net in process takes the core's answers,
-    /// `Net::is_closed` and `Net::is_open`: a level, which marks its lobby
-    /// a port, is closed, and the world around it, which marks none of its
-    /// own, is open. A mirror of a state takes the topology's: a `port` and
-    /// no `open` is closed, `open: true` open, and the net around a subnet
-    /// place, whose ports are the subnet's, open. A kept shape keeps both.
+    /// Whether a net is closed (DESIGN §3.17, protocol §5.1): every net is,
+    /// unless it declares itself open. A mirror of a net in process takes
+    /// the core's answers, `Net::is_closed` and `Net::is_open`: a level,
+    /// which marks its lobby a port, is closed, and so is the world around
+    /// it, which marks none of its own. A mirror of a state takes the
+    /// topology's: no `open` is closed, `open: true` open, and the net
+    /// around a subnet place, whose ports are the subnet's, closed. A kept
+    /// shape keeps both.
     #[test]
     fn a_mirror_says_whether_its_net_is_closed_or_declared_open() {
         let net = world();
         let around = Mirror::from_local(&net, "world");
-        assert_eq!((around.closed, around.open), (false, false));
+        assert_eq!((around.closed, around.open), (true, false));
         let level = net.subnet(PlaceId::new(1)).expect("a subnet");
         assert!(level.is_closed(), "the core's answer");
         let inside = Mirror::from_local(level, "Level 1");
@@ -3286,6 +3290,6 @@ mod tests {
             }),
             json!({}),
         );
-        assert_eq!((levels.closed, levels.open), (false, false));
+        assert_eq!((levels.closed, levels.open), (true, false));
     }
 }

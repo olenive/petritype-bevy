@@ -563,7 +563,8 @@ pub struct Parcel {
     deferrals: u32,
 }
 
-/// The conformance net of protocol §11, as the runner's example builds it.
+/// The conformance net of protocol §11, as the runner's example builds it:
+/// `Receiving` its port, where a parcel comes in from outside.
 pub fn parcel_distribution(_: &Params) -> Result<Net, LoadError> {
     let mut b = NetBuilder::new();
     let receiving = b.place::<Parcel>("Receiving");
@@ -573,6 +574,7 @@ pub fn parcel_distribution(_: &Params) -> Result<Net, LoadError> {
     for place in [receiving, sorting, staging, dispatched] {
         b.serializable(place);
     }
+    b.port(receiving);
     b.seed(receiving, (1..=8).map(|id| Parcel { id, deferrals: 0 }));
     b.transition("Sort", (TakeEdge(receiving),), (sorting,), |p: Parcel| (p,));
     b.transition("Stage", (TakeEdge(sorting),), (staging,), |p: Parcel| (p,));

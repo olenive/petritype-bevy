@@ -160,7 +160,9 @@ Returns one line of JSON:
 ```
 
 `status` is the status text; `marking_version` and `generation` are those of
-the net shown, as the protocol names them; `running` whether it runs;
+the net shown, as the protocol names them; `running` whether it runs, as
+the latest word from the server says (an answer that comes after the event
+stream said the net stopped, and is older, does not make it run again);
 `places` how many places are drawn; `frames` how many frames the app has
 drawn since it started; `theme` and `read_only` as set. While no app runs
 the numbers are 0.
@@ -173,7 +175,7 @@ start:
 | Status | When |
 |---|---|
 | `no app` | No viewer runs: before the first start, after `shutdown()` has resolved. |
-| `syncing` | The viewer asks the server for the net's state: after a start, and again after a gap in the event stream or when the page is shown again. The canvas keeps what it drew. |
+| `syncing` | The viewer asks the server for the net's state: after a start, once its event stream is open, and again after a gap in the event stream or when the page is shown again. The canvas keeps what it drew. |
 | `live` | The viewer shows the net and follows its events. |
 | `closed: ` and a reason | The connection has ended and nothing more is asked of the server. The reasons a page meets: `the page stopped the viewer` after `stop()`; `the session has ended: 401 Unauthorized: ...` when the sign-in has lapsed; `the event stream was refused: 429 ...` when the account holds its limit of event streams; `get_state failed: ...` with the server's refusal, for a net the server does not hold for this user, among others. |
 | `failed: ` and a sentence | The viewer cannot run on this page, or stopped on an error: `failed: this browser offers no WebGL2, which the viewer draws with`, or `failed: the viewer stopped on an error: ` and the error's message. |
@@ -181,7 +183,12 @@ start:
 While the last answer from the server said the net is busy running a
 transition, `syncing` and `live` are followed by `, the net is busy`:
 `live, the net is busy`, `syncing, the net is busy`. The words go with the
-next answer or event of the net. A busy net is no failure: the viewer keeps
+next answer or event of the net, a `heartbeat` aside, which only says that
+the body still runs. An answer of the net is a success or a refusal whose
+body names a `reason`. A refusal with no `reason`, such as the `409` the
+server gives a step while another step of the net is still in progress,
+is the server's own word, and leaves the words and every wait as they
+were. A busy net is no failure: the viewer keeps
 what it drew and asks for the state again no sooner than five seconds
 later. Meanwhile it begins no read of its own accord beyond those the busy
 net refused, each asked again no sooner than five seconds after its
@@ -257,8 +264,9 @@ signs the person in again and calls `start` again.
 While the page is hidden (`document.hidden`), the viewer closes its event
 stream and asks for nothing, and the server sees the stream close at once.
 When the page is shown again it opens the stream from that moment, fetches
-the net's state once (`syncing`, then `live`), and draws the net as it then
-stands. Events from the hidden time are not replayed.
+the net's state once the server's stream has reached the net's worker
+(`syncing`, then `live`), and draws the net as it then stands. Events from
+the hidden time are not replayed.
 
 ## When the canvas leaves the document
 
@@ -312,7 +320,7 @@ What holds meanwhile:
   focus. Once the canvas is back, a page that wants the keys to work at once
   calls `canvas.focus()` again.
 
-The proof page's tests do each of these in Chromium, WebKit and Firefox,
+The test page's tests do each of these in Chromium, WebKit and Firefox,
 with the canvas out for three seconds, and find the console clean and a
 step drawn on the canvas afterwards.
 

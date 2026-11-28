@@ -172,6 +172,9 @@ pub trait Transport: Send + Sync + 'static {
     fn addresses_inner_nets(&self) -> bool { true }
     /// The far end takes `set_filter` (§3.6); likewise.
     fn sets_filters(&self) -> bool { true }
+    /// The lines come in the order the net process wrote them, answers
+    /// and notifications alike (§4.1); false for the two relay carriers.
+    fn keeps_order(&self) -> bool { true }
 }
 ```
 
@@ -193,6 +196,8 @@ pub trait Transport: Send + Sync + 'static {
   just started and returns the error. As built (slice 4).
 - **`ScriptedTransport`** records what was sent and hands back whatever a
   test pushed. Public, because it is how a user tests their own app too.
+  It plays a pipe; `ScriptedTransport::out_of_order` plays a relay, whose
+  lines need not come in the order they were written (§4.1).
 - **`HttpTransport`**, with the cargo feature `http`: a net already loaded
   on a petritype-server worker, requests as the server's HTTP routes and
   notifications as server-sent events. As built (slice 5), §3.4; inner nets
@@ -289,8 +294,8 @@ What the net process last said, kept equal to it by applying notifications:
   `read`, `read_where` or `read_all` the core's `Read`, `ReadWhere` or
   `ReadAll`, §3.15; an input edge carries its `reaches`, the ports it
   names in its tokens' nets, §3.16);
-- whether the net declares itself `open`, and whether it is closed, a
-  `port` among its places and no `open` (§3.17);
+- whether the net declares itself `open`, and whether it is closed, which
+  it is without `open` (§3.17);
 - `generation`, `marking_version`, `running`, `progress` (its
   `step_count` and `fired_counts` counted on from each `fired` and
   `distributed`, since no notification carries them), `runtime`, the loaded
@@ -379,7 +384,9 @@ filter gate, the naps between reconnects and the reading of bytes.
   `worker_unreachable`, `not_loaded`, `not_assigned`, `net_not_found`,
   `timeout`, `net_busy`) is an error with that code and the `detail` as
   its message; any other error status is `http_<status>` with the status
-  line and up to 300 characters of the body; a request that got no answer
+  line and up to 300 characters of the body, marked `by_status` in its
+  response line (since 2026-11-26, for the busy time, below), a mark a
+  pipe never writes; a request that got no answer
   (refused, timed out, TLS) is `unreachable`. A 401 is no response line
   (below). `describe`, `load`, `set_param` and anything else without
   a route answer `unsupported`, and a name a path needs and the params lack
@@ -387,7 +394,8 @@ filter gate, the naps between reconnects and the reading of bytes.
 - **No handshake.** The net is loaded on the server's page and the server
   has no `describe` or `load`. `HttpTransport::skips_handshake` is true, so
   `RemoteNet` starts at `Syncing` and the first frame sends `get_state`
-  (§3.2). `runtime()` comes from the state; `runtime_version()` stays
+  (§3.2), which the transport makes once the stream has reached the worker
+  (below). `runtime()` comes from the state; `runtime_version()` stays
   `None`.
 - **The stream.** One thread reads `GET /api/nets/{net}` for the net's
   `worker_id`, then the worker's stream, `GET
@@ -426,6 +434,36 @@ filter gate, the naps between reconnects and the reading of bytes.
   seconds, until an event arrives again, and the reopen's gap names it
   (`worker unavailable: ConnectError`). Each gap reaches `RemoteNet` as a
   `stream_gap` notification (§4.2).
+- **No state read ahead of the stream** (decided 2026-11-25, both
+  carriers, in `relay`). A connection that skips the replay hears every
+  event after the worker's marker and none before it, so a state read
+  before the marker can miss what came between: on the server, on 25
+  November 2026, a reset made in the first moments after going live, its
+  `reloaded` lost, left the desktop viewer on the old generation for 90
+  seconds (a Python net keeps its version across a reset, so nothing
+  showed the gap). So every `get_state` sent before the stream's first
+  marker, or its first event, waits in the relay's inbox (`Inbox::ahead`)
+  and goes when it comes, the stream's side sending it; the start is the
+  row's and the stream's round trips later, some tens of milliseconds.
+  Nothing waits after that: a request a person makes once the viewer is
+  live goes at once. A gap that a later connection skipping the replay
+  opens with (a page shown again, a reconnect before any marker) is said
+  when its marker comes, not when the server takes the connection, so that
+  the state it asks for is read after the marker too. A reconnect that
+  resumes from a cursor says its gap at once, as before: the worker replays
+  what followed the cursor, and a replayed event the state already holds
+  is stale by the version rule (§4.1). A read that waits is never left
+  waiting: when the net's row or the stream is refused, or the row cannot
+  be read, the stream's side makes the waiting reads itself and queues
+  their answers before it ends the transport, so that a net the server
+  does not hold still closes with `get_state failed: net_not_found: ...`
+  and a lapsed session with `the session has ended`; when a connection
+  fails, or ends before the worker said anything to it (a worker the server
+  cannot reach among them), the reads go without the stream and its next
+  marker is a gap (`the state was read before the stream opened`); and an
+  ended transport sends none. (Until then the first `get_state` went at
+  once, and the gap of a page shown again was said when the server took
+  the connection.)
 - **The hold rule.** A pipe writes a request's notifications before its
   response (protocol §3), and the mirror and the stepper (§5) depend on
   that order; over the relay the HTTP answer can overtake the stream. So
@@ -463,7 +501,10 @@ filter gate, the naps between reconnects and the reading of bytes.
   its answer is handed over at once.
 - **The stale rule.** Over a relay a `get_state` answer can overtake the
   notifications it already reflects, so a state notification at or below
-  the mirror's version applies nothing and is not a gap (§4.1).
+  the mirror's version applies nothing and is not a gap (§4.1). The stream
+  can as well overtake the answer with an event the state does not
+  reflect: since 2026-11-25 it is kept until the state is in, and applied
+  then (§4.1).
 - **The filter gate** (slice 12). On a pipe every request after
   `set_filter` is read through the new filter, and the viewer sends a
   whole `get_state` right after it (§3.6). Over HTTP each request runs on
@@ -501,11 +542,32 @@ filter gate, the naps between reconnects and the reading of bytes.
   `RemoteNet`'s, the same over every transport. Neither is a failure of the
   net or the worker. The connection keeps the state it has, and its status
   (`RemoteNet::status`, which the status line, the inspector's
-  `connection:` row and the proof page's `viewer_status()` show) says `the
+  `connection:` row and the test page's `viewer_status()` show) says `the
   net is busy` after the phase from that answer until the next answer of
   the net or its next event; a relay's `projection` or a `stream_gap` is
   not one, nor is the answer to a `set_filter`, which a relay keeps and
-  answers itself. A `get_state` refused so, of the loaded net or of an
+  answers itself. **Decided 2026-11-26:** an answer of the net, for the
+  busy time, is a success or a refusal with a code of its own: a `reason`
+  the body carried, the net's or the control plane's (`worker_unreachable`,
+  `not_loaded` and the like), or the relay's `unreachable` for a request
+  that got no answer. A refusal the relay could name only by its status, its
+  body carrying no `reason` (`http_<status>`, marked `by_status`), is the
+  word of the control plane or of something in front of it, given without
+  asking the net, over both carriers: the busy time, every read owed and
+  its five seconds stay as they were, and none begins. On the server, on
+  25 November 2026, a step pressed while the test's own step ran was
+  refused `409` (`A step is already in progress for this net`) with no
+  `reason`; read as the net's answer, it ended the busy time, and the
+  selected token's owed read went again 1.5 s after its refusal. (Until
+  then every answer but `timeout`, `net_busy` and a `set_filter`'s ended
+  the busy time.)
+  **Decided 2026-11-25:** nor is a `heartbeat`, whatever it
+  names, over every transport, the pipe included: it is the word of the
+  worker or of the net that a body still runs, and is kept as the last
+  heartbeat as before. (Until then a heartbeat ended the busy time: on the
+  server a Python net's worker sent one 19 to 35 seconds into a body of
+  40, which ended the words while the body ran on, and would have sent
+  every owed read at once to a Rust net still busy.) A `get_state` refused so, of the loaded net or of an
   inner view, is not answered by closing: the net stays syncing, its
   mirror as it was and no notification applied to it. Every read a busy net
   refused (a state, a `get_token`, a peek, `distinct`, a recorded inner
@@ -528,8 +590,8 @@ filter gate, the naps between reconnects and the reading of bytes.
   read owed or waiting is asked in that frame, whatever is left of its
   five seconds. The other reads the viewer makes of its own accord (a page
   of a place, a count under a projection, a probe, a token's nets, a
-  recorded net's first state) come while it handles an event of the net,
-  which has ended the busy time already. `src/remote/busy.rs` has the rule
+  recorded net's first state) come while it handles an event that moves
+  the net, which has ended the busy time already. `src/remote/busy.rs` has the rule
   and its tests. (Until then a gap while the net was busy asked every inner
   view's and every recorded net's state at once, again at every gap, a
   refused peek was asked again every frame, a refused record was dropped,
@@ -537,11 +599,13 @@ filter gate, the naps between reconnects and the reading of bytes.
   `set_filter` ended it, and an event of the net ended the words but not
   the wait.) A `step` answered either way lets the stepper go
   (`Outcome::StepBusy`, back to `Ready`, Repeat Step to idle) and is not
-  sent again; a `start` answered `timeout` leaves the mode at Activate, and
+  sent again, and so is one refused by its status alone, as a failed step
+  (`Outcome::StepError`); a `start` answered `timeout` leaves the mode at Activate, and
   one answered `net_busy` puts it back to idle so that it may be pressed
   again; a `stop` or a `press` is only logged and noted as before.
-  `worker_unreachable` (502) is treated as before: a refused `get_state`
-  closes the connection.
+  `worker_unreachable` (502) is treated as before: it carries a `reason`
+  and so ends the busy time, and a refused `get_state` closes the
+  connection.
 - **Not yet.** A transient worker outage is met only by the stream's
   reconnect: a `get_state` refused `worker_unreachable` meanwhile closes
   the connection, as any refused `get_state` but a busy net's does (§9,
@@ -573,13 +637,15 @@ filter gate, the naps between reconnects and the reading of bytes.
     stream's fetch is aborted and nothing reopens it, and
     `Stream::paused` forgets the cursor. When the page is shown again the
     stream opens with the skip-replay cursor, as a first connection does,
-    and its opening is a `stream_gap` (`the page was hidden`), so
-    `RemoteNet` fetches the state again. A browser stops a hidden tab's
+    and it is a `stream_gap` (`the page was hidden`), said when the
+    worker's marker comes (since 2026-11-25; until then when the server
+    took the connection), so `RemoteNet` fetches the state again after
+    the marker. A browser stops a hidden tab's
     frames while a stream would keep arriving, so without this the events
     of hours would land in one burst on return, and the account's limited
     event streams would be held while nobody looks. A page already hidden
-    when the transport starts opens no stream until it is shown, and that
-    first opening is a gap too, since a state read meanwhile may be old.
+    when the transport starts opens no stream until it is shown, its first
+    state read waiting meanwhile, and that first connection is a gap too.
   - *Dropping it stops everything at once.* The stream's fetch and every
     request in the air are aborted, every timer is cleared and its wait
     ended, and the listener is removed, so nothing goes on or keeps memory
@@ -651,7 +717,7 @@ filter gate, the naps between reconnects and the reading of bytes.
   built on, whatever a later start's selector finds (`web/EMBEDDING.md`,
   "When the canvas leaves the document", which `13-canvas-leaves.spec.js`
   checks in the three engines). The
-  bundle no longer reads the page's address: the proof page's own script,
+  bundle no longer reads the page's address: the test page's own script,
   `start.js`, reads `api`, `net`, `theme`, `read_only` and `stream_hidden`
   and passes them as options, and follows the status by the event. The
   viewer's plugins read a source every frame, and
@@ -694,11 +760,11 @@ filter gate, the naps between reconnects and the reading of bytes.
   flash it starts begins at its start rather than part way or done. The
   activity's models and their recorders add the time taken off
   (`DrawOnChange::eased`), so that they fade and record by the whole time.
-  Measured on the proof page in the three engines: an idle `post-office`
+  Measured on the test page in the three engines: an idle `post-office`
   draws one frame a second where it drew sixty, its frames taking 5 to 7 ms
   of each second where they took 195, and a step made on the server is
   drawn about as soon after as before, 5 to 14 ms.
-  `proof_server`, grew from the fake control plane, whose request reader
+  `test_server`, grew from the fake control plane, whose request reader
   and envelope shapes it shares (`tests/control_plane/wire.rs`). It listens
   on two loopback origins. The page's sends the policy header with a nonce
   fresh on every answer and neither cross-origin isolation header. The
@@ -721,13 +787,27 @@ filter gate, the naps between reconnects and the reading of bytes.
   `answer=timeout`) makes the next `N` routes it would pass to the runner,
   the filter route aside, answer as a busy net, `503 net_busy` and not
   sent, or `504 timeout` at once and sent to the runner a second later, its
-  answer discarded. `GET /busy` says how many are left. Since 2026-11-25,
+  answer discarded. `GET /busy` says how many are left. Since 2026-11-26 a
+  step while a step of the net is in progress, from the moment the
+  stand-in takes it until its runner has answered it (a second and more
+  for one the hook answered `timeout`), is refused first, as the control
+  plane refuses it: `409` with `{"detail": "A step is already in progress
+  for this net"}` and no `reason`, counted by no hook and sent to no runner
+  (`10-busy.spec.js`). A second hook,
+  since 2026-11-25: `POST /hold-streams?on=1` holds every event stream
+  opened from then on after its headers and its announcement, before the
+  worker's marker, until `on=0`, so that a test can change the net while a
+  stream waits for its worker (`16-stream-first.spec.js`); and a third:
+  `POST /slow-states?ms=N&count=K` answers the next `K` whole state reads
+  of a viewer `N` ms after the runner answered them, so that what the net
+  does meanwhile reaches the viewer's stream ahead of the answer
+  (`17-overtaken-state.spec.js`). Since 2026-11-25,
   for a first run against petritype-server itself, `--outside-api ORIGIN`
   with `--net-id ID` serves the page's origin alone (`PageAlone`), its
   policy naming that origin where the stand-in's API origin stands, and
   starts neither the API nor the runner; the address it prints carries
   `outside=1`, on which the page offers no Sign in, Sign out or rounds.
-  `tests/proof_server.rs` drives it with `HttpTransport` and over plain
+  `tests/test_server.rs` drives it with `HttpTransport` and over plain
   sockets.
 
 ### 3.5 Nested nets: the ring and the badge, and inner nets four ways
@@ -1399,27 +1479,37 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
 
 ### 3.8 Moves along the arrows
 
-As built (slice 10, 2026-10-13), for either source and every drawing:
-every token move follows the arrow the canvas draws for its edge, so that
-the two cannot disagree. Until then a token flew straight between its slot
-and the transition's centre while the arrow between them bowed, and a token
-on a back-edge cut across empty canvas.
+For either source and every drawing, every token move follows the arrow
+the canvas draws for its edge, so that the two cannot disagree.
 
 - **One geometry** (`src/route.rs`). `route::arrow` takes the two nodes'
   positions, their outlines (a place's or a ghost's circle, a
-  transition's box) and whether the layout set the edge aside, and returns
-  the points the arrow runs through, from its start on one outline to its
-  tip on the other: two for a forward edge; for a back-edge
-  `CURVE_SEGMENTS` (20) samples of the quadratic through the bow's control
-  point (`Layout::bow`, `bow_side`), then the tip. The last segment is the
-  arrowhead's. The renderer draws every edge, the canvas's and the
+  transition's box), whether the layout set the edge aside, and its `Fan`,
+  and returns the points the arrow runs through, from its start on one
+  outline to its tip on the other: two for a lone forward edge;
+  `CURVE_SEGMENTS` (20) samples of a quadratic and then the tip for a
+  back-edge, through the bow's control point (`Layout::bow`, `bow_side`),
+  and for each of several edges joining two nodes in one direction,
+  through the control point `Layout::fan` gives it (the middle one of an
+  odd count is the straight chord). The last segment is the arrowhead's,
+  along the curve's tangent at the tip. The renderer draws every edge, the canvas's and the
   panes', through those points, computed from the nodes' own translations
   (`render::drawn_arrow`), which are their layout positions; the mirror
-  asks for the same edge from the layout (`route::edge_arrow`: through the
-  place's ghost beside the transition when it has one, curved when the
-  layout set the edge aside, exactly as `spawn_view` decides it). The
-  inputs are the same numbers, so the points are; a test checks every
-  edge of a drawn net, the back-edge and a ghost's among them, to the bit.
+  asks for the same edge from the layout (`route::edge_arrow`, by its
+  place, transition, side and place among the edges between them: through
+  the place's ghost beside the transition when it has one, curved when the
+  layout set the edge aside or fans it, exactly as `spawn_view` decides
+  it). The inputs are the same numbers, so the points are; a test checks
+  every edge of a drawn net to the bit.
+- **Several edges between two nodes** (two take edges on one place). Each
+  has its `Fan`, its place in declaration order among
+  `Layout::edges_between` (over a connection, the order of `edges[]`). The
+  libraries name a firing's tokens in the order of its input edges
+  (protocol §13), so the `k`th token from a shared place went by the `k`th
+  edge (`mirror::by_edge`, and the history's legs). Ghosts and ports'
+  circles fan as any node; several back-edges share their one bow, the
+  layout giving no fan of one. A closed group's arrow is `Fan::LONE` and
+  takes all its edges' kinds, so a keyed and a plain take draw it plainly.
 - **The route.** A consumed token goes from where it is (its slot, or the
   ghost it leaves from) to the arrow's start on its place's outline, along
   the arrow to its tip on the transition's box, and on to the
@@ -1429,14 +1519,13 @@ on a back-edge cut across empty canvas.
   and into its slot (`route::route_out`). The slot is known only to the
   layout pass, so the mirror leaves the route on the new entity
   (`Inbound`) and `place_tokens` adds the slot. Through a ghost the token
-  goes to the ghost's centre and snaps into its slot from there, as
-  before. A restoring failure's tokens go back along their input arrow,
-  turned round. An edge the layout has no arrow for is crossed straight.
+  goes to the ghost's centre and snaps into its slot from there. A
+  restoring failure's tokens go back along their input arrows, turned
+  round. An edge the layout has no arrow for is crossed straight.
 - **`Tween` is a path**: `from`, up to 30 corners, `to`
   (`Tween::MAX_POINTS`, 32 in all, held inline so that it stays `Copy`; a
   longer path keeps evenly chosen points). `Tween::new(from, to, duration)`
-  is the two-point case and moves exactly as before; `Tween::along(points,
-  duration)` makes a path. **Even pacing**: the entity is at the point
+  is the two-point case; `Tween::along(points, duration)` makes a path. **Even pacing**: the entity is at the point
   `progress x length` along the path, so equal times cover equal lengths
   whatever the segments, and the smoothstep ease is over the whole move,
   not each segment. **Fixed time**: the duration is still
@@ -1444,18 +1533,16 @@ on a back-edge cut across empty canvas.
   covered faster than a short arrow.
 - **Retargeting.** A token on its route whose slot moves (another token left
   the place) keeps its route and its time, and only the route's end moves;
-  a straight move is made again from where the token is, as before. A
-  token consumed mid-route goes from where it is to its new arrow's start.
+  a straight move is made again from where the token is. A token
+  consumed mid-route goes from where it is to its new arrow's start.
 - **Panes.** The panes' tokens are moved by the same `Apply` and
   `place_tokens`, with the pane's own layout, in the pane's coordinates
   (their entities are children of the pane's root), and the pane renderer
   draws from its nodes' local translations shifted by the pane's origin,
   as a token's own position is. A test checks the side panel's tokens on
   the arrows of its own drawing, not the canvas's.
-- **Defaults doubled**: 1400 ms a move under Repeat Step and while idle,
-  400 ms under Activate (`Pace::DEFAULT_STEP_TWEEN`,
-  `DEFAULT_ACTIVATE_TWEEN`). Halved on 2026-10-16: 700 ms and 200 ms, the
-  ratio kept (§10).
+- **Defaults**: 700 ms a move under Repeat Step and while idle, 200 ms
+  under Activate (`Pace::DEFAULT_STEP_TWEEN`, `DEFAULT_ACTIVATE_TWEEN`).
 
 ### 3.9 The speed control and the key tooltips
 
@@ -1781,9 +1868,7 @@ around it reaches only through the subnet's port places (protocol §12.7).
   subnet with the Descend, Window and Panel buttons a token's net has, then
   `Enter: descend` or why not; a port as a place (`Port: Lobby`, `of: Level
   1`), its tokens listed under the subnet's ids; a port seen from inside
-  says so (`port: yes, reached from outside this net`, worded on
-  2026-11-23 to hold for the loaded net too, §3.16, and to keep the word
-  open for an open net, §3.17).
+  says so (`port: yes, reached from outside this net`, §3.16).
 - **Opened.** `Enter`, a double-click on the box, Descend, Panel and Window
   act on a selected subnet place as on a selected token that holds nets.
   Each entry point that took a place and a token has a form that takes a
@@ -1795,10 +1880,10 @@ around it reaches only through the subnet's port places (protocol §12.7).
   the windows. A net in process's view of a subnet reads `Net::subnet`
   (`LocalViews::open_subnet`): it is found by its place, never moves, and
   closes only when a reset builds a new net, so a subnet's view lives as
-  long as its net. Inside, a port is drawn as a place with a second ring
-  (`PortRing`), the border of the subnet. A subnet place inside the
-  subnet, or inside a token's net, opens the same way, at any depth, and
-  the breadcrumb names a subnet's level by its place, `Level 1 > Floor`.
+  long as its net. Inside, a port is drawn dotted (§3.17). A subnet place
+  inside the subnet, or inside a token's net, opens the same way, at any
+  depth, and the breadcrumb names a subnet's level by its place,
+  `Level 1 > Floor`.
 - **One place, two views** (protocol §12.7). A change of a port is told
   once, by the net whose transition made it. One the subnet tells reaches
   the net around it as `Event::Subnet`, whose reads see the port. One the
@@ -1933,9 +2018,8 @@ every group starts closed.
   the pane's root, as the rest of the drawing is. Its title is its name,
   whole, in `Palette::group_title` (`Paint::GroupTitle`). `draw_net` draws
   its frame, the layout's `group_bounds` with corners rounded to 14, with
-  `dashed_rounded_rect`, in dashes of 14 world units in
-  `Palette::group_frame`: dashed, so that it does not read as a subnet
-  place's box, whose outline is solid. Every node is drawn under its whole
+  `dotted_rounded_rect` in `Palette::group_frame`, dotted as the libraries
+  draw a group (§3.17). Every node is drawn under its whole
   name. An edge whose ends are in different parts of the layout, two
   frames or a frame and the nodes in no group, is `EdgeView::cross_group`
   and drawn at under half its opacity. The camera frames the frames and
@@ -1974,7 +2058,7 @@ every group starts closed.
 - **Drawn closed.** A closed group's `GroupView` (`closed: true`) sits at
   its box's centre, with a fill as a place's and its name and count as
   children, where the layout left room for them; `draw_net` draws the box's
-  outline with `dashed_rounded_rect` in `Palette::place_outline`, over the
+  outline with `dotted_rounded_rect` in `Palette::place_outline`, over the
   fill. The count is `NetView::group_count`: every token in the group's
   places, a subnet place's being those its ports hold, the token filter not
   applied; while the canvas follows the history, the fold's count of the
@@ -2328,32 +2412,24 @@ the edges that leave their token in its place; the documents here said
 
 ### 3.16 Ports on every net, and the ports an edge reaches
 
-As built on 2026-11-23, on step 3 of the edges spec, parts 3a and 3b
-(petritype-rs DESIGN §8.5, protocol §5.1 and §11). An input edge on a
+(petritype-rs DESIGN §8.5, protocol §5.1 and §11.) An input edge on a
 place of net-carrying tokens may name the ports of those tokens' nets its
 body reaches, petritype's `MutateEdge(field).reaching(["Orders In"])` on
-any edge kind: a declaration, like a group, which changes nothing about
-firing, so that a reader of the outer drawing sees where the edge ends
-inside. The ports it names are what every net now shows.
+any edge kind: the only ports of a closed net the body may write, so that
+a reader of the outer drawing sees where the edge ends inside. The ports
+it names are what every net shows.
 
 - **Ports on every net (3a).** A place its own net's definition marks a
-  port wears the second ring (`PortRing`, §3.12) wherever that net is
-  drawn, the canvas, the side panel or an inner window: the loaded net
-  and a token's net as well as a subnet. In process the core's
-  `PlaceInfo::port` says so for any net. Over a connection the topology of
-  every net now shows `port: true` on its port places, where until this
-  step only a subnet's own did. The viewer reads `port` from every place
-  of every topology (`wire::Place::port`, `mirror::remote_place`), keeps
-  it on `RemotePlace::port`, gives it out as `PlaceSummary::port`, and
-  `mirror::spawn_view` puts `PortRing` on the place's entity from that,
-  for the canvas and a pane alike: the viewer needed no change for it,
-  and a runner from before marks no port outside a subnet and draws as it
-  did. A port listed in a subnet place's `ports` is seen from out here,
-  and its `port` stays off. The inspector's row, `port: yes, reached from
-  outside this net` (until step 3c `port: yes, open to a net around this
-  one`, reworded when an open net came to mean another thing, §3.17),
-  holds for the loaded net too, which has no net around it but the
-  program and the runner outside it. `tests/nested.rs` proves it over a scripted wire (the loaded net's
+  port is drawn dotted (§3.17) wherever that net is drawn, the canvas, the
+  side panel or an inner window: the loaded net and a token's net as well
+  as a subnet. In process the core's `PlaceInfo::port` says so for any
+  net; over a connection every topology shows `port: true` on its port
+  places (`wire::Place::port`, `mirror::remote_place`,
+  `RemotePlace::port`), given out as `PlaceSummary::port`. A port listed
+  in a subnet place's `ports` is seen from out here, and its `port` stays
+  off. The inspector's row, `port: yes, reached from
+  outside this net`, holds for the loaded net too, which has no net around
+  it but the program and the runner outside it. `tests/nested.rs` proves it over a scripted wire (the loaded net's
   port on the canvas, a token's net's after a descent and in the side
   panel), and `tests/remote_process.rs` under the Rust runner on `trays`.
 - **What the wire carries (3b).** `edges[].reaches`, the ports an input
@@ -2386,8 +2462,8 @@ inside. The ports it names are what every net now shows.
   In)` among a transition's inputs, `Hand Over (Mutate, reaches Orders
   In)` among a place's readers, and `Field (MutateWhere busy in {false},
   reaches Shots Out, Orders In)` for a keyed one.
-- **A declaration.** The viewer shows the names as the net declares them
-  and checks none against a token's net.
+- **The library holds a body to them.** The viewer shows the names as the
+  net declares them and checks none against a token's net.
 - **The conformance net** `trays` (protocol §11): `Field` holds one unit,
   a net from the template `Unit` with two ports, `Orders In` and `Shots
   Out`, and a transition `Fire` between them. `Hand Over` takes an order
@@ -2397,7 +2473,7 @@ inside. The ports it names are what every net now shows.
   runner against the same net built in process, the two reaches among
   them, sees each drawn with its reach, opens the unit's net on the canvas
   and in the side panel, by its nested id as the viewer reads every
-  token's net, with both ports rung, and takes an order, `Hold the
+  token's net, with both ports dotted, and takes an order, `Hold the
   bridge`, through three steps to `Reports`: handed over, shot inside the
   unit, inner first, and collected. It runs under the Rust runner alone
   for now, the Python runner's twin of the net being built beside this
@@ -2405,53 +2481,58 @@ inside. The ports it names are what every net now shows.
 
 ### 3.17 Closed nets
 
-As built on 2026-11-23, on step 3c of the edges spec, stage one
-(petritype-rs DESIGN §6.9, protocol §5.1, §6.4 and §12.7). A net that
-marks any place as a port is **closed**: from outside it (the program and
-its drivers, a runner's requests, a body of a net around it) tokens are
-put, taken, removed or replaced only at its ports. A net that marks no port
-stays open, and a net may declare itself open in its definition
-(petritype's `NetBuilder::open`), which lets anyone outside write to any of
-its places. Stage two, announced and not built, will close every net that
-does not declare itself open.
+Every net is **closed** unless its definition declares it open
+(petritype's `NetBuilder::open`; petritype-rs DESIGN §6.9, protocol §5.1,
+§6.4 and §12.7): from outside it (the program and its drivers, a runner's
+requests, a body of a net around it) tokens are put, taken, removed or
+replaced only at its ports, so a net that marks none takes nothing from
+outside. A closed net also keeps the program and the runner out of every
+net inside it. A net declared open lets anyone outside write to any of its
+places.
 
-- **What the viewer reads.** In process, the core's answers:
-  `Net::is_closed`, the rule's, and `Net::is_open`, the declaration. Over
-  a connection, the topology's new optional `open` (`wire::Topology::open`),
-  read leniently (§10): `true` declares the net open; absent, `null` or
-  `false` does not; any other value declares nothing, with a warning, and
-  the topology reads as ever. A net is closed when its topology shows a
-  `port` among its own places and no `open` (`wire::Topology::is_closed`);
-  a port listed in a subnet place's `ports` is the subnet's, and closes
-  only the subnet, in the subnet's own topology. The mirror keeps both
-  (`Mirror::open`, `Mirror::closed`), from the topology or, for a mirror of
-  a net in process, from the core, and a kept shape for the history keeps
-  them. `NetView::is_closed` and `NetView::is_open` give them out for every
-  source. Each net says its own: a token's net and a subnet by their own
-  topology, read by nested id when they are opened or peeked, since the
-  topology of the net around them says nothing of them. When stage two
-  comes, `wire::Topology::is_closed` is the one line to change, to `!open`;
-  a net in process follows the core by itself.
+- **What the viewer reads.** In process, `Net::is_closed` and
+  `Net::is_open`. Over a connection, the topology's optional `open`, read
+  leniently (§10): `true` declares the net open; absent, `null` or
+  `false` does not; any other value declares nothing, with a warning. A
+  net is closed unless it shows `open` (`wire::Topology::is_closed`). The
+  mirror and a kept shape keep both, and `NetView::is_closed` and
+  `NetView::is_open` give them out. Each net says its own, a token's net
+  and a subnet by their own topology.
+- **How it is drawn** (the owner's decision, 2026-11-28), in the line
+  vocabulary of the libraries' Graphviz drawings (README, Lines): one
+  meaning per pattern, nothing that looks nested but a nested net, and a
+  quiet default. `mirror::spawn_view` gives each place entity its
+  `PlaceLine` from its `PlaceSummary` and the shown net's
+  `NetView::is_open`, for the canvas and every pane, the history's drawing
+  included; `draw_net` breaks an outline with the edges' dash and dot,
+  fitted to a whole number of periods round it (`broken_round`).
 - **Where it is shown.** The inspector's overview, right after the counts,
   in one of three rows: `closed: writes from outside land only at its
-  ports`, `open: declared open, writes from outside land at any place`,
-  or `open: it marks no port`. The same row stands in the overview of the
-  side panel's net, in that of a net the canvas shows from the history
-  (from its kept shape), and last in a peek into a token's net
-  (`Peek::closed`, `Peek::open`), so a token's net is told closed or open
-  before it is opened. A subnet place's rows leave it out, since the net
-  around a subnet does not say whether the subnet declares itself open: it
-  is shown once the subnet is opened. The status line carries what moves
-  as the net runs (its firings, its state, the mode) and leaves it out. A
-  port's row reads `port: yes, reached from outside this net`.
+  ports`, `closed: it marks no port, so nothing from outside can be put
+  into it`, or `open: declared open, writes from outside land at any
+  place`. Whether a net marks a port is read from its own places
+  (`PlaceSummary::port`, and for a peek `wire::Topology::marks_port` or
+  the core's `PlaceInfo::port`); a port listed in a subnet place's `ports`
+  is the subnet's. The same row stands in the overview of the side panel's
+  net, in that of a net the canvas shows from the history (from its kept
+  shape), and last in a peek into a token's net, so a token's net is told
+  closed or open before it is opened. A subnet place's rows leave it out,
+  since the net around a subnet does not say whether the subnet declares
+  itself open, and so does the status line.
+- **The shield row** (the owner's decision, 2026-11-28), after the own row
+  of a net inside a closed one: `shielded by {net}, closed: the program and
+  the runner write nothing into it`, the nearest closed net around, as
+  `ClosedRefusal::Around` names it. With no public call for it in the
+  library, `Inners::shield_of` walks the views' holders outward by its
+  rule; where they cannot say, the row is `shield: not known, a net around
+  it is not read`.
 - **`inject`.** The viewer sends none of its own: its controls send
   `step`, `start`, `stop`, `reset` and `press`, its systems only reads and
   `set_filter`, and the inspector writes nothing (§6). A host program may
   send one through `RemoteNet::request`, which forwards any method; the
   answer, as any the viewer does not read for itself, is logged, an error
   at warning level, `` `inject` failed: closed_net: `` and the runner's
-  message, which names the net, the place and the three ways to make the
-  write land. A refused `inject` tells nothing, so the mirror stays as it
+  message. A refused `inject` tells nothing, so the mirror stays as it
   was. A control's `press` is the net's own, and what it writes lands at
   any place of its net.
 - **In process.** The viewer writes no token into a net in process: it
@@ -2459,18 +2540,13 @@ does not declare itself open.
   net's controls, whose handlers are inside it, and rebuilds the net on
   Reset, a whole-state act. It calls none of `put`, `extend`, `set_tokens`
   and the rest, so no refused write can reach it.
-- **What broke.** Nothing: no test here writes outside the ports of a
-  closed net, and none builds a `protocol::Topology` by struct literal.
 - **The conformance net** `post-office` (protocol §11): `Posts` holds a
   `Post`, which marks its `Inbox` a port and so is closed, and an `Open
-  Post`, the same declared open; the office marks no port of its own.
-  `tests/remote_process.rs`, under both runners, compares each post with
-  the net built in process, opens each on the canvas and peeks into each,
-  shows the closed one in the side panel, has `Deliver` put the letter
-  into its `Inbox`, sends a host's `inject` by path into that `Inbox`,
-  which lands, into its `Ledger`, refused with nothing told, and into the
-  open post's `Ledger`, which lands, and steps `Forge`, which fails and,
-  restoring nothing, loses the closed post.
+  Post`, the same declared open; the office marks no port of its own and
+  declares itself open, so that a host's `inject` reaches the posts.
+  `tests/remote_process.rs` drives it under both runners: each post shown
+  and peeked into, a host's `inject` landing at the closed post's `Inbox`
+  and refused at its `Ledger`, and `Forge` failing.
 
 ## 4. Applying the protocol
 
@@ -2485,12 +2561,53 @@ request's response (protocol §3), from one thread. Two rules follow:
   a gap. On a pipe it cannot arrive; over a relay a `get_state` answer can
   overtake the notifications it reflects (§3.4). The stale rule landed in
   slice 5, 2026-10-05.
-- While a `get_state` is outstanding, state notifications are **not**
-  applied: every line read before the response is already reflected in it,
-  and every line after it carries a higher version. The response installs
-  its version and normal application resumes. Non-state notifications
-  (`reloaded`, `fireable`, `execution_stopped`, `idle`, `heartbeat`,
-  `load_progress`) are handled whenever they arrive.
+- While a `get_state` of a net is outstanding, its state notifications are
+  **not** applied to it: they are kept, and once the response is installed
+  they are applied in the order they came, by the version rule (decided
+  2026-11-25, on Oleg's word, for every transport). On a pipe every line
+  read before the response is already reflected in it, so each kept one is
+  at or below the state's version and applies nothing, as before. Over a
+  relay the stream can bring an event the worker made after it read the
+  state ahead of the read's answer; until then such an event was dropped,
+  and the mirror stayed behind until the net next moved. A jump past the
+  next version among them is a gap, read again. Told changes of a net's
+  ports are kept the same way, by the version given for the net, and a
+  `fireable` is kept and set only if its version is above the state's. A
+  fresh read drops what was kept (it reflects all of it), so does a
+  refusal, and past 10,000 kept for one net they are dropped and the state
+  is read afresh, as after a gap. An inner view's read keeps what comes for
+  its net in the same way, by that net's versions. The loaded net's kept
+  notifications go on the history's sequence as they are applied, once
+  each. The other notifications (`reloaded`, `execution_stopped`, `idle`,
+  `heartbeat`, `load_progress`, and a `nested`'s count of its holder) are
+  handled whenever they arrive, as before: a `reloaded` asks for a fresh
+  state at once, which supersedes the read on its way. `src/remote/held.rs`
+  has the rule, kind by kind, and its tests.
+- **Whether the net runs** (decided 2026-11-25, on Oleg's word). Every
+  notification carries `running`, and so do the answers to `start`, `stop`
+  and `step`, and a whole state. On a transport that keeps the order the
+  net process wrote its lines in (`Transport::keeps_order`: a pipe, a
+  socket) each is believed as it comes, as before. Over a relay, where the
+  answers and the stream travel apart, a notification's `running` is
+  always believed, the stream's order being the worker's, and is the
+  latest word; an answer's or a state's counts only when it is at least as
+  new as the word held. A higher marking version is newer, a lower one
+  older; at the same version, a word held from before the request was sent
+  is older, a word the stream said since is not older when it says
+  stopped (so the answer counts only if it says stopped too), and the
+  answer to a request sent later is newer. An answer to a request sent
+  before a `reloaded` the stream has since brought does not count (an
+  answer names no generation, and a Python net keeps its version across a
+  reset), and a stream gap forgets the word held. A stop heard while a
+  state was read is therefore applied after it. At a tie believing
+  "stopped" is the safe side: if the net runs, its next line says so (both
+  runners write a `launched`, an `idle` or an `execution_stopped` after
+  every start, and a worker sends heartbeats), while a wrong "running"
+  could stand for ever. Until then a `start` answered after its run had
+  ended said running for as long as nothing more came (outside test 4).
+  Only the loaded net's `running` is shown and said by answers; an inner
+  net's comes with its versioned events and states alone.
+  `src/remote/running.rs` has the rule and its tests.
 
 ### 4.2 Resync
 
@@ -2499,7 +2616,10 @@ each send a fresh `get_state`, and the phase goes back to `Syncing` until it
 is answered; only the response to the most recent one counts, earlier ones
 are discarded. (An earlier draft also refetched when a response's
 `generation` differed from the mirror's; on a pipe that cannot happen
-without a `reloaded` following, which refetches anyway, so it is not done.)
+without a `reloaded` following, which refetches anyway, so it is not done.
+Over a relay the same holds once no state is read ahead of the stream,
+§3.4, since 2026-11-25: a `reloaded` the stream did not carry happened
+before the marker, and the state read after the marker holds it.)
 A state, a version or a name the mirror cannot read applies nothing and is
 a gap too. As built (slice 5): `stream_gap {reason}` is a notification that
 moves no version and says nothing of `running`, its reason `unknown` when
@@ -2578,7 +2698,7 @@ counterparts only when `RemoteNet` does.
 |---|---|---|
 | Step | one deep step, `Net::step_deep_staged`: a firing inside is made inline; the net's own turn, its selector's choice, is `launch`ed, its body on a thread, then `distribute`d | one `step` request; animate from what it causes |
 | Repeat Step | as Step, waiting for each animation | `step`, wait for its response and the animation, then the next `step` |
-| Activate | one deep step's turns a frame: a firing inside, inline, or the net's own turn, which launches everything fireable | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
+| Activate | one deep step's turns a frame: a firing inside, inline, or the net's own turn, a sweep of launches of the net's choice | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
 | Reset | rebuild from `NetFactory` | one `reset` request; `reloaded` then `get_state` rebuild the view (§4.2) |
 | Executor, Generation | as today | not used: bodies run in the net process; `generation` comes from the protocol |
 
@@ -2586,10 +2706,10 @@ How long a step's animation plays, which Repeat Step waits for, is the
 speed control's to set, for either source (§3.9): every token move takes
 `Pace`'s time, whatever its length.
 
-**Inner nets, in process** (slice 9, 2026-10-12; revised in slice 15,
-2026-11-21). A net whose places hold nets (its tokens' nets, or the subnet
-of a subnet place) moves inside too, as the core's drivers move it: every
-Step, and every step of Repeat Step, is one deep step of the net,
+**Inner nets, in process.** A net whose places hold nets (its tokens'
+nets, or the subnet of a subnet place) moves inside too, as the core's
+sequential driver moves it: every Step, and every step of Repeat Step, is
+one deep step of the net,
 `Net::step_deep_staged`, in the order each place's stepping rule gives
 (protocol §12.3): the nets of the inner-first places first, the default,
 then the net and the nets of its take-turns places in turn, then the nets
@@ -2597,19 +2717,18 @@ of its outer-first places; a passive place's nets are never entered. A
 firing inside is inline and in one piece, its events lifted into the outer
 log; Repeat Step then rests a step's tween before the next, since a firing
 inside may have nothing on the canvas to wait for. The net's own turn hands
-back its selector's choice, which the stepper launches and animates as
-before. Repeat Step goes idle when the deep step finds nothing to fire.
-Activate takes one deep step's turns a frame: a firing inside is that
-frame's; the net's own turn launches everything fireable, in declaration
-order, as the core's concurrent driver does, whatever the selector chose;
-and it goes idle when nothing is fireable anywhere the deep step looks and
-nothing is in flight. The choice of a turn is the selector's (`choose`),
-so a round robin moves on as `Net::step` moves it. A remote net already
-moved inside: the runners' `step` and running net do this in the process
-(protocol §12.3). Until slice 9 the local modes never stepped inside, and
-from slice 9 to slice 15 they fired the net's own choice first and called
-`Net::step_inside` only when it had none, which was the old outer-first
-order written again in the viewer.
+back its selector's choice, which the stepper launches and animates.
+Repeat Step goes idle when the deep step finds nothing to fire. Activate
+takes one deep step's turns a frame: a firing inside is that frame's,
+inline, where the core's concurrent driver launches the inner nets'
+firings beside the net's own (still to decide); the net's own turn is
+that driver's launch sweep (the owner's decision, 2026-11-28), the deep
+step's choice and then `Net::choose` after each launch until it chooses
+nothing; and it goes idle when nothing is chosen and nothing is in
+flight. A choice that cannot be made (a `NaN` priority, a selector's
+answer it was not offered) fires nothing, and either mode goes idle on it
+with a warning, as a runner answers such a `step` with an error and stops
+a running net. A remote net moves inside in the process (protocol §12.3).
 
 **Step and Repeat Step.** `StepPhase` gains a variant, `Requested`: a
 `step` has been sent and the net process has not yet said which transition
@@ -2648,9 +2767,8 @@ used to drive the view, at thirty seconds it is too coarse.
 this against the real Python runner.
 
 **Activate.** Both runners fire one transition at a time under `start`, so
-Activate on a remote net is sequential where the local Activate launches
-everything fireable every frame; what it looks like is the net process's
-pace. A `"24/7"` net emits `idle` and keeps running until the user leaves
+Activate on a remote net is sequential where the local Activate launches a
+sweep every frame; what it looks like is the net process's pace. A `"24/7"` net emits `idle` and keeps running until the user leaves
 the mode, which sends `stop`. Leaving a mode while a body is airborne lets
 it land and be shown, as locally. When the mode drops to idle because the
 process stopped on its own (`execution_stopped`) or refused to start, no
@@ -2679,8 +2797,7 @@ line shows `mode: read-only`.
 ## 6. Inspector, status line, tooltip
 
 - **Overview.** Counts of places, transitions and edges, then whether the
-  net is closed or open (`closed: writes from outside land only at its
-  ports`, since 2026-11-23, §3.17), `fired`, the mode, for both sources.
+  net is closed or open (§3.17), `fired`, the mode, for both sources.
   Local only: tie-break, resettable, executor. Remote
   only: `source: remote`, the runtime and its version, the net's name,
   generation, version, the connection phase (with `, the net is busy`
@@ -2767,7 +2884,7 @@ line shows `mode: read-only`.
   row per place with its count (`Door: 3`, `Seats: 0`, ..., every place,
   in topology order), then `fireable: Sit, Stand` or `fireable: none`,
   then whether that net is closed or open, in the overview's words
-  (since 2026-11-23, §3.17); `peeking inside...` until the answer comes, and `inner net gone` if it
+  (§3.17); `peeking inside...` until the answer comes, and `inner net gone` if it
   was answered `unknown_net`. The rows refresh on `RemoteNet::revision`,
   which a peek's answer moves.
 - **The side panel's selection** (§3.5). After a click in the side panel
@@ -2848,7 +2965,7 @@ an inner net's path as a list of steps and a place's `stepping` in place of
 | a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
 | an edge that accepts an empty place (hollow arrowhead) and its kind (inspector) | `kind: "drain"` / `"survey"` (§3.10) / `"read_all"` (§3.15) |
 | a read edge (dotted; a read-where a dash and a dot by turns) and its kind and filter (inspector) | `kind: "read"` / `"read_where"` with `filter` / `"read_all"` (§3.15) |
-| a port's second ring, on any net drawn: the loaded net, a token's net, a subnet | `topology.places[].port` (§3.12, §3.16) |
+| a port dotted and the other places of a net declared open dashed, on any net drawn | `topology.places[].port` and `topology.open`, in each net's own topology (§3.16, §3.17) |
 | the ports an edge reaches, written beside it and listed by the inspector | `edges[].reaches` (§3.16) |
 | whether a net is closed or open (overview, the side panel's net, a peek) | `topology.open` and `topology.places[].port`, in each net's own topology (§3.17) |
 | a projection: only the matching tokens told of, and every count true | `set_filter {filter}` and `set_filter` without one, each followed by `get_state`; `matching` on a place's marking and a page; `hidden {kind, place}`; `get_state {token_limit: 0}` when an `added`, a `removed` or a firing's lists leave the counts in doubt (§3.6) |
@@ -3491,7 +3608,7 @@ Slices, each with tests, each approved before it starts:
    filter tests in `tests/keys.rs`, `tests/inspect.rs` (and the camera
    framing the groups and the nodes in none), `tests/subnets.rs` and the
    legend's; `tests/thumbnail.rs` (the grid packing the nodes in no group
-   first and each group apart, all open); unit tests of the dashed frame
+   first and each group apart, all open); unit tests of the frame's line
    and of whole names and titles (`render.rs`) and of the filter
    (`view.rs`).
 19. **Closing and opening groups** (§3.13), the second and last of the
@@ -3500,7 +3617,7 @@ Slices, each with tests, each approved before it starts:
    view, the canvas, the side panel and every inner window, keeps its own
    `ClosedGroups`, every group closed at the start unless `GroupsAtStart::Open`
    asks for all open (the `remote` example's `--open-groups`); a change lays
-   that view out again in place. A closed group is a dashed box with its
+   that view out again in place. A closed group is a box with its
    name and the count of the tokens in its places, its arrows standing for
    its members' edges, tokens vanishing at it and starting from it, and a
    flash when one of its transitions fires. `Selection::Group`, a click on a

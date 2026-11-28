@@ -15,16 +15,18 @@
 //!   waits for the produced tokens to land, and only then chooses again.
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
 //!   takes one deep step's turns, and when the turn falls to the net itself
-//!   it launches everything fireable, as the concurrent driver does, and
-//!   distributes completions as they arrive. Animation is cosmetic and
-//!   nothing waits for it.
+//!   it launches what the net chooses, choosing again after each launch,
+//!   as the core's concurrent driver does, and distributes completions as
+//!   they arrive. Animation is cosmetic and nothing waits for it.
 //!
 //! The deep step is the core's, so a net whose places hold nets (the nets
 //! its tokens carry, the subnet of a subnet place) fires them by each
 //! place's stepping rule, inner first unless the place says otherwise, as
-//! the core's drivers and the protocol runner do; the viewer has no order
-//! of its own. A firing inside is made inline, in one piece, its events
-//! lifted into the outer log (DESIGN §5).
+//! the core's sequential driver and the protocol runner do; the viewer has
+//! no order of its own. A firing inside is made inline, in one piece, one a
+//! frame, its events lifted into the outer log, under Activate too, where
+//! the core's concurrent driver launches the inner nets' firings beside the
+//! net's own (DESIGN §5).
 //!
 //! The systems here drive a net in process. A remote net is driven by
 //! their counterparts in `remote::drive`, which ask the net process to do
@@ -36,7 +38,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{Completed, Firing, StagedStep, TransitionId};
+use petritype::{Completed, Firing, StagedStep, StepError, TransitionId};
 
 use crate::mirror::NetRes;
 use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, Tween};
@@ -431,16 +433,17 @@ pub(crate) fn collect_completions(
 }
 
 /// Activate: one deep step's turns a frame; when the turn falls to the net
-/// itself, launch everything fireable and start every body; go idle at
-/// quiescence.
+/// itself, a launch sweep, as the core's concurrent driver makes one; go
+/// idle at quiescence.
 ///
 /// The turns are the core's (`Net::step_deep_staged`): the nets of the
 /// places whose rule puts them ahead of the net fire first, one firing a
-/// frame, inline; then the net's own turn, which launches every fireable
-/// transition in declaration order, as the core's concurrent driver does,
-/// whatever the selector chose (there is no choice to make when everything
-/// is launched); then, when the net has nothing to launch, the nets whose
-/// turn comes after it.
+/// frame, inline; then the net's own turn; then, when the net has nothing
+/// to launch, the nets whose turn comes after it. The net's own turn is a
+/// sweep of launches, each the net's own choice: the deep step's choice
+/// first, then `Net::choose` again after each launch, among what is
+/// fireable now (a transition in flight is not), until it chooses nothing.
+/// A choice that cannot be made stops the mode.
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     executor: Res<Executor>,
@@ -451,34 +454,54 @@ pub(crate) fn activate(
     if *mode != RunMode::Activate {
         return;
     }
-    match net.0.step_deep_staged() {
-        // The net's own turn: everything fireable launches, below.
-        Ok(Some(StagedStep::Chosen(_))) => {}
+    let mut chosen = match net.0.step_deep_staged() {
+        // The net's own turn: its choice, counted, launched below.
+        Ok(Some(StagedStep::Chosen(transition))) => transition,
         // A firing inside, inline: this frame's.
         Ok(Some(_)) => return,
-        Err(failed) => {
+        // A failure is already in the event log, where the mirror shows it.
+        Err(StepError::FiringFailed(failed)) => {
             debug!("{failed}");
             return;
         }
-        // Nothing to fire anywhere the deep step looks, unless the net's
-        // selector declined what is fireable, which a launch of everything
-        // does not ask it.
-        Ok(None) => {}
-    }
-    let fireable = net.0.fireable();
-    if fireable.is_empty() {
-        // The mode goes idle only when nothing is in the air either.
-        if net.0.in_flight().is_empty() {
+        // A choice the net cannot make (a `NaN` priority, a selector's
+        // answer it was not offered) fires nothing, and would fire nothing
+        // again next frame: the run stops, as the core's drivers and a
+        // runner's running net stop on it.
+        Err(error) => {
+            warn!("Activate stopped: {error}");
             *mode = RunMode::Idle;
+            return;
         }
-        return;
-    }
-    for transition in fireable {
-        // An earlier launch in this sweep may have taken the tokens this one
-        // wanted: that is the conflict being resolved, not an error.
-        if let Ok(firing) = net.0.launch(transition) {
-            start(*executor, &completions, generation.current, firing);
+        // Nothing to choose anywhere the deep step looks, or the selector
+        // declined: the mode goes idle once nothing is in the air either.
+        Ok(None) => {
+            if net.0.in_flight().is_empty() {
+                *mode = RunMode::Idle;
+            }
+            return;
         }
+    };
+    loop {
+        match net.0.launch(chosen) {
+            Ok(firing) => start(*executor, &completions, generation.current, firing),
+            // Fireable when chosen and not when launched: a guard that
+            // answers otherwise when asked again. The sweep ends here,
+            // since the net may choose it again; the next frame's goes on.
+            Err(error) => {
+                debug!("{error}");
+                return;
+            }
+        }
+        chosen = match net.0.choose() {
+            Ok(Some(transition)) => transition,
+            Ok(None) => return,
+            Err(error) => {
+                warn!("Activate stopped: {error}");
+                *mode = RunMode::Idle;
+                return;
+            }
+        };
     }
 }
 
@@ -525,9 +548,19 @@ pub(crate) fn step(
                     stepper.rest = pace.step_tween;
                     return;
                 }
-                Err(failed) => {
+                // A failure is already in the event log, where the mirror
+                // shows it.
+                Err(StepError::FiringFailed(failed)) => {
                     debug!("{failed}");
                     stepper.rest = pace.step_tween;
+                    return;
+                }
+                // A choice the net cannot make fires nothing, now or at the
+                // next step: Repeat Step stops, as a runner's `step`
+                // answered with an error stops it.
+                Err(error) => {
+                    warn!("Step fired nothing: {error}");
+                    *mode = RunMode::Idle;
                     return;
                 }
                 Ok(None) => {

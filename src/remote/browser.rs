@@ -4,7 +4,8 @@
 //! This is the second carrier of `relay`'s rules, beside `http`'s, on the
 //! browser's own `fetch` and timers. `relay` decides, as it does for the
 //! desktop: what a request line becomes, what an answer or an event means,
-//! the hold rule, the filter gate and the stream's cursor. Here they are
+//! the hold rule, the filter gate, the wait of a state read for the
+//! stream's marker, and the stream's cursor. Here they are
 //! carried out on the page's one thread: each request and each connection
 //! of the event stream is a `fetch` started with `spawn_local`, a wait is a
 //! browser timer, and the time the hold rule reads is `performance.now()`.
@@ -79,14 +80,19 @@ const GONE: &str = "the transport has been dropped";
 /// - **The filter gate** keeps a request sent after a `set_filter` in a
 ///   queue until the filter has been answered, where the desktop makes its
 ///   thread wait.
+/// - **No state ahead of the stream**, as on the desktop: a `get_state`
+///   sent before the stream's first marker waits for it, kept in the
+///   inbox, and goes then.
 /// - **A hidden page holds no stream.** When the page is hidden the stream
 ///   is ended on purpose and not reopened. When it is shown again the stream
 ///   opens from now, skipping the replay as a first connection does, and
-///   that is a gap, so [`RemoteNet`](crate::RemoteNet) fetches the state
-///   again. Without this the events of the hours a tab was hidden would land
+///   that is a gap, said when the worker's marker comes, so
+///   [`RemoteNet`](crate::RemoteNet) fetches the state again after it.
+///   Without this the events of the hours a tab was hidden would land
 ///   in one burst on return, and the account's stream would be held while
 ///   nobody looks. A page hidden when the transport starts opens no stream
-///   until it is shown, and its first is a gap too.
+///   until it is shown, its first state read waiting meanwhile, and its
+///   first connection is a gap too.
 ///   [`streaming_while_hidden`](BrowserTransport::streaming_while_hidden)
 ///   switches the rule off, to measure the burst it avoids.
 /// - **Dropping it ends everything at once**: the stream and every request
@@ -294,7 +300,7 @@ impl Transport for BrowserTransport {
         let sets_filter = request.call.sets_filter;
         let going = self.shared.state().queue.send(sets_filter, request);
         if let Some((turn, request)) = going {
-            launch(&self.shared, self.key, turn, request);
+            go(&self.shared, self.key, turn, request);
         }
         Ok(())
     }
@@ -319,6 +325,11 @@ impl Transport for BrowserTransport {
 
     // `addresses_inner_nets` and `sets_filters` keep their defaults, true,
     // as the desktop's HTTP transport's do (DESIGN §3.5, §3.6).
+
+    /// As over the desktop's HTTP: the answers and the stream travel apart.
+    fn keeps_order(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for BrowserTransport {
@@ -648,13 +659,23 @@ async fn text(response: &Response) -> Result<String, String> {
 
 // ----- requests -------------------------------------------------------------------
 
-/// Performs `request`, whose turn at the gate is `turn`, for the transport
-/// `key`, and queues its response line, unless the transport has been
-/// dropped meanwhile.
-fn launch(shared: &Arc<Shared>, key: u64, turn: Turn, request: Request) {
+/// Starts `request`, whose turn at the gate is `turn`, for the transport
+/// `key`, unless it reads a state before the stream has reached the worker:
+/// then the inbox keeps it, and the stream sends it once it has.
+fn go(shared: &Arc<Shared>, key: u64, turn: Turn, request: Request) {
+    let kept = shared.state().inbox.ahead(request);
+    if let Some(request) = kept {
+        launch(shared, key, turn.ticket(), request);
+    }
+}
+
+/// Performs `request` for the transport `key`, and queues its response
+/// line, unless the transport has been dropped meanwhile; a `set_filter`
+/// passes the gate with its `ticket` once it is done.
+fn launch(shared: &Arc<Shared>, key: u64, ticket: Option<u64>, request: Request) {
     let shared = Arc::clone(shared);
     spawn_local(async move {
-        let _passing = turn.ticket().map(|ticket| Passing {
+        let _passing = ticket.map(|ticket| Passing {
             shared: Arc::clone(&shared),
             key,
             ticket,
@@ -663,17 +684,21 @@ fn launch(shared: &Arc<Shared>, key: u64, turn: Turn, request: Request) {
         if shared.stopped() {
             return;
         }
-        match answered {
-            Ok(incoming) => shared.state().inbox.push(incoming),
-            Err(reason) => {
-                // A lapsed session: the end, in its own words. An ended
-                // transport holds no stream: the server sees it close now,
-                // and nothing more piles up unread.
-                shared.state().inbox.die(reason);
-                end_stream(key);
-            }
-        }
+        keep_answer(&shared, key, answered);
     });
+}
+
+/// Queues the answer to a request, or, for a lapsed session, ends the
+/// transport in its own words. An ended transport holds no stream: the
+/// server sees it close now, and nothing more piles up unread.
+fn keep_answer(shared: &Shared, key: u64, answered: Result<Incoming, String>) {
+    match answered {
+        Ok(incoming) => shared.state().inbox.push(incoming),
+        Err(reason) => {
+            shared.state().inbox.die(reason);
+            end_stream(key);
+        }
+    }
 }
 
 /// Passes the gate for one `set_filter` when dropped, once its answer is
@@ -692,7 +717,7 @@ impl Drop for Passing {
             return;
         }
         for (turn, request) in going {
-            launch(&self.shared, self.key, turn, request);
+            go(&self.shared, self.key, turn, request);
         }
     }
 }
@@ -743,7 +768,7 @@ async fn follow(shared: Arc<Shared>, relay: Relay, key: u64, following: u64) {
             }
             Err(reason) => {
                 if shared.following(following) {
-                    shared.state().inbox.die(reason);
+                    refused(&shared, key, reason).await;
                 }
                 return;
             }
@@ -752,18 +777,52 @@ async fn follow(shared: Arc<Shared>, relay: Relay, key: u64, following: u64) {
     while shared.following(following) {
         if let Err(reason) = connect(&shared, &relay, key, &worker, following).await {
             if shared.following(following) {
-                shared.state().inbox.die(reason);
+                refused(&shared, key, reason).await;
             }
             return;
         }
         if !shared.following(following) {
             return;
         }
+        // A connection that ended before the worker said anything to it:
+        // the state reads kept for the stream go without it.
+        let kept = {
+            let mut state = shared.state();
+            let State { stream, inbox, .. } = &mut *state;
+            stream.unreached(inbox)
+        };
+        for request in kept {
+            launch(&shared, key, None, request);
+        }
         let wait = shared.state().stream.next_wait();
         if !sleep(key, Part::Stream, wait).await {
             return;
         }
     }
+}
+
+/// The server refused the net's row or its stream, or could not be reached
+/// for the row: the transport ends for `reason`. The state reads kept for
+/// the stream are made first, their answers queued before the end, so that
+/// a read the server refuses too names the refusal in its own words, as it
+/// did when it went at once.
+async fn refused(shared: &Arc<Shared>, key: u64, reason: String) {
+    let kept = {
+        let mut state = shared.state();
+        let State { stream, inbox, .. } = &mut *state;
+        stream.unreached(inbox)
+    };
+    for request in kept {
+        if shared.stopped() || shared.state().inbox.dead().is_some() {
+            break;
+        }
+        let answered = perform(key, &request).await;
+        if shared.stopped() {
+            return;
+        }
+        keep_answer(shared, key, answered);
+    }
+    shared.state().inbox.die(reason);
 }
 
 /// The `worker_id` of the net's row, or why there is none.
@@ -793,7 +852,7 @@ async fn look_up(relay: &Relay, key: u64) -> Result<String, String> {
 /// is unavailable, or the run is no longer current. `Err` is a refusal,
 /// which ends the transport; anything else is reconnected.
 async fn connect(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     relay: &Relay,
     key: u64,
     worker: &str,
@@ -850,12 +909,22 @@ async fn connect(
             continue;
         };
         let events = chunks.chunk(&bytes.to_vec());
-        let mut state = shared.state();
-        let State { stream, inbox, .. } = &mut *state;
-        for event in &events {
-            if stream.dispatch(event, inbox) == Flow::Close {
-                return Ok(());
-            }
+        // The marker lets go the state reads kept for the stream.
+        let (flow, released) = {
+            let mut state = shared.state();
+            let State { stream, inbox, .. } = &mut *state;
+            let flow = events
+                .iter()
+                .map(|event| stream.dispatch(event, inbox))
+                .find(|flow| *flow == Flow::Close)
+                .unwrap_or(Flow::Go);
+            (flow, inbox.released())
+        };
+        for request in released {
+            launch(shared, key, None, request);
+        }
+        if flow == Flow::Close {
+            return Ok(());
         }
     }
 }

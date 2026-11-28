@@ -36,6 +36,20 @@
 //!   it says which events are the net's, which stretch of the stream was
 //!   lost (a `stream_gap` notification), and how long to wait before the
 //!   next connection.
+//! - **No state read ahead of the stream.** A connection that skips the
+//!   replay hears every event after the worker's marker and none before
+//!   it, so a state read before the marker could miss what came between.
+//!   [`Inbox::ahead`] keeps every `get_state` sent before the stream's
+//!   first marker until it comes ([`Inbox::released`] hands them back to
+//!   send then); and a gap that a later such connection opens with, a page
+//!   shown again among them, is said when its marker comes, not when the
+//!   server takes the connection, so that the state it asks for is read
+//!   after the marker too. A reconnect that resumes from a cursor is
+//!   replayed what it missed and says its gap at once. If the stream cannot
+//!   reach the worker first (the row or the stream refused, a connection
+//!   that ends or fails before the marker), [`Stream::unreached`] lets the
+//!   kept reads go, so that none waits for ever, and makes the next marker
+//!   a gap.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Write as _};
@@ -97,6 +111,11 @@ const UNREAD_STDERR: usize = 1000;
 /// purpose, as a page does while it is hidden.
 #[cfg(any(test, all(feature = "browser", target_arch = "wasm32")))]
 const PAUSED: &str = "the page was hidden";
+/// Why a connection is a gap when the one before it ended.
+const RECONNECTED: &str = "reconnected";
+/// Why the stream's next marker is a gap after the state reads went
+/// without it ([`Stream::unreached`]).
+const UNREACHED: &str = "the state was read before the stream opened";
 
 /// One net on one server, as this connection names it: the server's base
 /// URL, the net's id and the client id the connection minted, under which
@@ -239,6 +258,7 @@ impl Relay {
             skipped: false,
             opened: false,
             gap: None,
+            owed: None,
             delay: FIRST_RETRY,
         }
     }
@@ -284,6 +304,14 @@ pub(crate) struct Inbox {
     wake: Option<Wake>,
     /// Whether the wake has been called for the lines not yet read.
     rung: bool,
+    /// Whether the stream has reached the worker: a connection has brought
+    /// the worker's marker or an event of its own, or the stream gave up
+    /// waiting for one ([`Stream::unreached`]), or the transport has ended.
+    /// Until then a state read waits ([`Inbox::ahead`]).
+    reached: bool,
+    /// The state reads kept until the stream reaches the worker, oldest
+    /// first; once it has, those the carrier has not yet taken to send.
+    ahead: Vec<Request>,
 }
 
 /// One line for `receive`, from a request or the stream.
@@ -442,12 +470,50 @@ impl Inbox {
         self.push(Incoming::Event(gap_line(reason)));
     }
 
-    /// Ends the transport, keeping the first reason given.
+    /// Ends the transport, keeping the first reason given. A state read
+    /// still kept for the stream is not sent: the end is its answer.
     pub(crate) fn die(&mut self, reason: String) {
         if self.dead.is_none() {
             warn!("the connection to the server ended: {reason}");
             self.dead = Some(reason);
+            self.reached = true;
+            self.ahead.clear();
             self.ring();
+        }
+    }
+
+    /// `request`, its turn at the filter gate come: handed back to go now,
+    /// or, if it reads a state (`get_state`, of any net) and the stream has
+    /// not yet reached the worker, kept until it has, so that no event falls
+    /// between the state and the stream. Nothing is kept once the stream has
+    /// reached the worker, or given up, or the transport has ended. Only
+    /// reads are kept, never a `set_filter`, whose ticket every later
+    /// request waits for.
+    pub(crate) fn ahead(&mut self, request: Request) -> Option<Request> {
+        if request.call.waits_for_stream && !self.reached {
+            debug!(
+                "`{}` waits for the event stream's marker",
+                request.call.method
+            );
+            self.ahead.push(request);
+            None
+        } else {
+            Some(request)
+        }
+    }
+
+    /// The stream has reached the worker: every state read kept may go.
+    fn reach(&mut self) {
+        self.reached = true;
+    }
+
+    /// The state reads kept until the stream reached the worker, for the
+    /// carrier to send now, once it has: empty before then, and once taken.
+    pub(crate) fn released(&mut self) -> Vec<Request> {
+        if self.reached {
+            std::mem::take(&mut self.ahead)
+        } else {
+            Vec::new()
         }
     }
 
@@ -763,6 +829,9 @@ pub(crate) struct Call {
     /// Whether it is `set_filter`, which every request sent after it waits
     /// for (the filter gate).
     pub(crate) sets_filter: bool,
+    /// Whether it reads a state, which waits for the stream to reach the
+    /// worker before it goes ([`Inbox::ahead`]): `get_state`.
+    waits_for_stream: bool,
 }
 
 impl Request {
@@ -776,7 +845,10 @@ impl Request {
     /// not by its status: `closed_net` comes with 409, a code the control
     /// plane does not know with 500, and a busy net's `timeout` and
     /// `net_busy` with 504 and 503, each an error line with that code and
-    /// the body's `detail` as its message.
+    /// the body's `detail` as its message. A refusal whose body carries no
+    /// `reason` is `http_<status>`, marked `by_status`: the control plane's
+    /// `409` to a step while another step of the net is in progress, which
+    /// it gives without asking the net, among them.
     pub(crate) fn answer(
         &self,
         status: u16,
@@ -827,7 +899,7 @@ impl Request {
             // which use the same shape.
             (Some(reason), Some(detail)) => error_line(id, reason, detail),
             (Some(reason), None) => error_line(id, reason, &status_line(status, body)),
-            _ => error_line(id, &format!("http_{status}"), &status_line(status, body)),
+            _ => status_error_line(id, status, &status_line(status, body)),
         };
         Ok(Incoming::Line(line))
     }
@@ -924,6 +996,7 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
         changes_state,
         net: net.clone(),
         sets_filter: false,
+        waits_for_stream: false,
     };
     let get = |path: String| call(false, path, None, false);
     let post = |path: &str| call(true, path.to_string(), None, true);
@@ -964,10 +1037,13 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
         query
     };
     Ok(match method {
-        "get_state" => get(with_query(
-            "/execution/state",
-            &query(vec![("token_limit", number("token_limit"))], true),
-        )),
+        "get_state" => Call {
+            waits_for_stream: true,
+            ..get(with_query(
+                "/execution/state",
+                &query(vec![("token_limit", number("token_limit"))], true),
+            ))
+        },
         "get_log" => get(with_query(
             "/execution/history",
             &query(
@@ -1068,6 +1144,17 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
 /// `{"id", "error": {"code", "message"}}`.
 pub(crate) fn error_line(id: &str, code: &str, message: &str) -> String {
     json!({ "id": id, "error": { "code": code, "message": message } }).to_string()
+}
+
+/// The response line of a refusal whose body carried no `reason`, named by
+/// its `status` alone: `http_<status>`, marked `by_status` so that the
+/// connection knows it for the word of the server or of something in front
+/// of it, and not of the net, and leaves the busy time as it was (DESIGN
+/// §3.4).
+fn status_error_line(id: &str, status: u16, message: &str) -> String {
+    json!({ "id": id, "error": { "code": format!("http_{status}"), "message": message,
+                                  "by_status": true } })
+    .to_string()
 }
 
 /// Whether a status is a success, 2xx.
@@ -1217,6 +1304,10 @@ pub(crate) struct Stream {
     /// Why the next opening is a gap, when that is more than a reconnect.
     /// Set, it makes the next opening a gap even if none came before.
     gap: Option<String>,
+    /// The gap a connection that skips the replay opened with, said when
+    /// the worker's marker comes, so that the state it asks for is read
+    /// after every event the connection misses.
+    owed: Option<String>,
     /// The wait before the next connection.
     delay: Duration,
 }
@@ -1323,23 +1414,62 @@ impl Stream {
 
     /// The server took the connection (a 2xx): every connection after the
     /// first one taken is a gap, since what was missed while it was closed
-    /// is unknown, and so is one after [`paused`](Stream::paused).
+    /// is unknown, and so is one after [`paused`](Stream::paused) or
+    /// [`unreached`](Stream::unreached). One that resumes from a cursor says
+    /// so now: the worker replays what followed the cursor, so a state read
+    /// now misses nothing. One that skips the replay says so when the
+    /// worker's marker comes: the events before the marker never come, and
+    /// a state read before it could miss them.
     pub(crate) fn opened(&mut self, inbox: &mut Inbox) {
-        if self.opened || self.gap.is_some() {
-            let reason = self.gap.take().unwrap_or_else(|| "reconnected".into());
+        let reason = self
+            .gap
+            .take()
+            .or_else(|| self.owed.take())
+            .or_else(|| self.opened.then(|| RECONNECTED.to_string()));
+        self.opened = true;
+        match reason {
+            Some(reason) if self.skipped => self.owed = Some(reason),
+            Some(reason) => inbox.gap(&reason),
+            None => {}
+        }
+    }
+
+    /// The worker has said something to this connection, a marker or an
+    /// event: the stream has reached it, a gap the opening owes is said,
+    /// and the state reads kept for the stream may go.
+    fn attached(&mut self, inbox: &mut Inbox) {
+        if let Some(reason) = self.owed.take() {
             inbox.gap(&reason);
         }
-        self.opened = true;
-        self.gap = None;
+        inbox.reach();
+    }
+
+    /// The stream did not reach the worker: the net's row was refused or
+    /// could not be read, or a connection was refused, could not be made,
+    /// or ended before the worker said anything to it. Unless the stream has
+    /// reached the worker already, the state reads kept for it are handed
+    /// back to be sent now without it, so that none waits for ever (a
+    /// carrier that ends the transport sends them first, so that a read the
+    /// server refuses too names the refusal in its own words); nothing is
+    /// kept from now on; and the next connection is a gap, said at its
+    /// marker, since a state read may now be ahead of the stream.
+    pub(crate) fn unreached(&mut self, inbox: &mut Inbox) -> Vec<Request> {
+        if inbox.reached {
+            return Vec::new();
+        }
+        debug!("the event stream has not reached the worker: the state is read without it");
+        inbox.reached = true;
+        self.gap.get_or_insert_with(|| UNREACHED.to_string());
+        std::mem::take(&mut inbox.ahead)
     }
 
     /// The carrier has closed the stream on purpose, or kept it shut, as a
     /// page does while it is hidden, and will open it again later from now.
     /// The cursor is forgotten, so that the next connection skips the
     /// replay as a first one does, rather than bring the events of the
-    /// whole time at once; and its opening is a gap, whether or not a
-    /// connection was taken before, since what came meanwhile was never
-    /// read and a state read before it may be old.
+    /// whole time at once; and it is a gap, said at its marker, whether or
+    /// not a connection was taken before, since what came meanwhile was
+    /// never read and a state read before it may be old.
     #[cfg(any(test, all(feature = "browser", target_arch = "wasm32")))]
     pub(crate) fn paused(&mut self) {
         self.cursor = None;
@@ -1405,15 +1535,19 @@ impl Stream {
             let current = payload["current_seq"].as_u64();
             if self.skipped {
                 // The expected answer to a connection that asked for no
-                // replay: it only says where the sequence is.
+                // replay: it only says where the sequence is, and that every
+                // event from now on comes.
                 self.cursor = current.or(self.cursor);
             } else {
                 let restarted = reason == "restarted";
                 self.cursor = current.or(if restarted { Some(0) } else { self.cursor });
                 inbox.gap(&reason);
             }
+            self.attached(inbox);
             return Flow::Go;
         }
+        // An event before any marker reaches the stream as one does.
+        self.attached(inbox);
         let last = self.cursor.unwrap_or(0);
         if seq > 0 && seq <= last {
             // The sequence started over: the worker restarted between two
@@ -2198,6 +2332,51 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_whose_body_carries_no_reason_is_marked_as_named_by_its_status_alone() {
+        // The control plane's refusal of a step while another step of the
+        // net is in progress: its words alone, no reason.
+        let body = json!({"detail": "A step is already in progress for this net"});
+        let error = error_of("step", 409, &body);
+        assert_eq!(
+            error,
+            json!({"code": "http_409", "message": format!("409 Conflict: {body}"), "by_status": true})
+        );
+        // The connection reads the mark.
+        let line = json!({"id": "1", "error": error}).to_string();
+        match super::super::wire::parse_line(&line) {
+            Some(super::super::wire::Line::Response {
+                outcome: Err(error),
+                ..
+            }) => assert!(error.by_status, "{error}"),
+            other => panic!("not a refusal: {other:?}"),
+        }
+        // A refusal with a reason, the net's or the control plane's, is
+        // not marked, and nor is a request that got no answer.
+        for (status, reason) in [
+            (404, "unknown_control"),
+            (409, "closed_net"),
+            (502, "worker_unreachable"),
+            (504, "timeout"),
+        ] {
+            let error = error_of(
+                "step",
+                status,
+                &json!({"detail": "words", "reason": reason}),
+            );
+            assert_eq!(error.get("by_status"), None, "{error}");
+        }
+        let relay = Relay::new("http://server", "n-1", CLIENT.into());
+        let unanswered = relay
+            .request(r#"{"id": "2", "method": "step"}"#)
+            .expect("a request")
+            .unreachable(&"connection refused");
+        match unanswered {
+            Incoming::Line(line) => assert!(!line.contains("by_status"), "{line}"),
+            other => panic!("not a line: {other:?}"),
+        }
+    }
+
+    #[test]
     fn the_queue_lets_each_request_go_once_the_filters_before_it_have_passed() {
         let mut queue = Queue::default();
         let (turn, read) = queue
@@ -2290,53 +2469,236 @@ mod tests {
         assert!(chunks.tail.is_empty());
     }
 
+    /// The worker's marker to a connection that skipped the replay, its
+    /// sequence at `current`.
+    fn marker(current: u64) -> String {
+        format!(
+            "data: {{\"seq\": 0, \"kind\": \"stream_gap\", \"data\": {{\"reason\": \"restarted\", \"current_seq\": {current}}}}}\n\n"
+        )
+    }
+
+    /// An event of the net `n-1` numbered `seq`.
+    fn fired(seq: u64) -> String {
+        format!(
+            "data: {{\"seq\": {seq}, \"scope\": \"net\", \"net_id\": \"n-1\", \"kind\": \"fired\", \"data\": {{}}}}\n\n"
+        )
+    }
+
     #[test]
-    fn a_paused_stream_opens_from_now_and_says_a_gap() {
+    fn a_paused_stream_opens_from_now_and_says_a_gap_at_its_marker() {
         let relay = Relay::new("http://server", "n-1", CLIENT.into());
         let mut stream = relay.stream();
         let mut inbox = Inbox::default();
         assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
         stream.opened(&mut inbox);
-        let events = concat!(
-            "data: {\"seq\": 0, \"kind\": \"stream_gap\", \"data\": {\"reason\": \"skipped\", \"current_seq\": 40}}\n",
-            "\n",
-            "data: {\"seq\": 41, \"scope\": \"net\", \"net_id\": \"n-1\", \"kind\": \"fired\", \"data\": {}}\n",
-            "\n",
-        );
-        assert_eq!(read(&mut stream, &mut inbox, events), Flow::Go);
+        let events = format!("{}{}", marker(40), fired(41));
+        assert_eq!(read(&mut stream, &mut inbox, &events), Flow::Go);
         assert_eq!(methods(&mut inbox), ["fired"]);
         // Hidden: the cursor is forgotten, so the next connection skips the
-        // replay as the first did, and its opening is a gap of its own
-        // name.
+        // replay as the first did, and it is a gap of its own name.
         stream.paused();
         assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
         // A connection that is not taken says nothing; the gap waits.
         assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
         stream.opened(&mut inbox);
-        assert_eq!(methods(&mut inbox), ["stream_gap the page was hidden"]);
-        // Its marker only says where the sequence is now.
-        let marker = concat!(
-            "data: {\"seq\": 0, \"kind\": \"stream_gap\", \"data\": {\"reason\": \"skipped\", \"current_seq\": 90}}\n",
-            "\n",
-        );
-        assert_eq!(read(&mut stream, &mut inbox, marker), Flow::Go);
+        // Taken, it says nothing yet: what comes before the worker's marker
+        // never comes, and a state read now could miss it.
         assert!(methods(&mut inbox).is_empty());
-        // After it, the stream resumes as before.
+        // The marker says where the sequence is now, and the gap is said
+        // with it, so that the state is read after it.
+        assert_eq!(read(&mut stream, &mut inbox, &marker(90)), Flow::Go);
+        assert_eq!(methods(&mut inbox), ["stream_gap the page was hidden"]);
+        // After it, a reconnect resumes from the cursor and says its gap at
+        // once: the worker replays what followed the cursor, so a state
+        // read at once misses nothing.
         assert_eq!(stream.opening(), 90);
         stream.opened(&mut inbox);
         assert_eq!(methods(&mut inbox), ["stream_gap reconnected"]);
 
+        // Hidden again, and a connection taken that ends before its marker:
+        // the gap waits, under its own name, for the next one's marker.
+        stream.paused();
+        stream.opening();
+        stream.opened(&mut inbox);
+        assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
+        stream.opened(&mut inbox);
+        assert!(methods(&mut inbox).is_empty());
+        // The worker's first word an event and not a marker: the gap goes
+        // before it.
+        assert_eq!(read(&mut stream, &mut inbox, &fired(95)), Flow::Go);
+        assert_eq!(
+            methods(&mut inbox),
+            ["stream_gap the page was hidden", "fired"]
+        );
+
         // A page hidden before any connection was taken: the first one,
-        // once shown, is a gap too, since a state read meanwhile may be old.
+        // once shown, is a gap too, at its marker.
         let mut stream = relay.stream();
         stream.paused();
         assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
         stream.opened(&mut inbox);
+        assert!(methods(&mut inbox).is_empty());
+        read(&mut stream, &mut inbox, &marker(90));
         assert_eq!(methods(&mut inbox), ["stream_gap the page was hidden"]);
         // A first connection without a pause is not.
         let mut stream = relay.stream();
         stream.opening();
         stream.opened(&mut inbox);
+        read(&mut stream, &mut inbox, &marker(90));
         assert!(methods(&mut inbox).is_empty());
+    }
+
+    /// A request line of `method` with `params`, as a carrier's `send`
+    /// reads it.
+    fn request(relay: &Relay, id: &str, method: &str, params: &Value) -> Request {
+        let line = json!({"id": id, "method": method, "params": params}).to_string();
+        relay.request(&line).expect("a request")
+    }
+
+    /// The ids of `requests`, in order.
+    fn ids_of(requests: &[Request]) -> Vec<&str> {
+        requests.iter().map(|request| request.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_state_read_waits_for_the_streams_first_marker_and_nothing_after_it_waits() {
+        let relay = Relay::new("http://server", "n-1", CLIENT.into());
+        let mut stream = relay.stream();
+        let mut inbox = Inbox::default();
+        let state = |id: &str, params: Value| request(&relay, id, "get_state", &params);
+        // Before the stream reaches the worker every state read is kept,
+        // whichever net it names; any other request goes.
+        assert!(inbox.ahead(state("1", json!({}))).is_none());
+        assert!(
+            inbox
+                .ahead(state("2", json!({"nested_id": "c-17"})))
+                .is_none()
+        );
+        for (method, params) in [
+            ("get_token", json!({"id": "9"})),
+            ("set_filter", json!({})),
+            ("step", json!({})),
+        ] {
+            let other = request(&relay, "3", method, &params);
+            assert!(inbox.ahead(other).is_some(), "{method}");
+        }
+        assert!(inbox.released().is_empty());
+        // The stream opens, skipping the replay. The server's own word to
+        // the connection, its announcement of the filters, is not the
+        // worker's: the reads still wait.
+        assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
+        stream.opened(&mut inbox);
+        let announcement = "data: {\"seq\": 0, \"scope\": \"net\", \"net_id\": \"n-1\", \
+                            \"kind\": \"projection\", \"data\": {\"filters\": []}}\n\n";
+        read(&mut stream, &mut inbox, announcement);
+        assert!(inbox.released().is_empty());
+        // The worker's marker: the reads kept go, oldest first, once; the
+        // marker is no gap.
+        read(&mut stream, &mut inbox, &marker(40));
+        assert_eq!(ids_of(&inbox.released()), ["1", "2"]);
+        assert!(inbox.released().is_empty(), "taken once");
+        assert_eq!(methods(&mut inbox), ["projection"]);
+        // From now on a state read goes at once: a person's, after a gap,
+        // or while the stream is between connections.
+        assert!(
+            inbox
+                .ahead(state("4", json!({"nested_id": "c-17"})))
+                .is_some()
+        );
+        assert_eq!(stream.opening(), 40);
+        assert!(inbox.ahead(state("5", json!({}))).is_some());
+        assert!(stream.unreached(&mut inbox).is_empty(), "nothing to let go");
+        stream.opened(&mut inbox);
+        assert_eq!(methods(&mut inbox), ["stream_gap reconnected"]);
+    }
+
+    #[test]
+    fn a_kept_state_read_goes_when_the_stream_cannot_reach_the_worker_and_the_next_marker_is_a_gap()
+    {
+        let relay = Relay::new("http://server", "n-1", CLIENT.into());
+        let state = |id: &str| request(&relay, id, "get_state", &json!({}));
+        // The net's row or the stream refused: the kept read is handed back,
+        // for the carrier to make before it ends the transport, and nothing
+        // is kept from then on.
+        let mut stream = relay.stream();
+        let mut inbox = Inbox::default();
+        assert!(inbox.ahead(state("1")).is_none());
+        assert_eq!(ids_of(&stream.unreached(&mut inbox)), ["1"]);
+        assert!(inbox.released().is_empty());
+        assert!(inbox.ahead(state("2")).is_some());
+        assert!(stream.unreached(&mut inbox).is_empty(), "once");
+
+        // A connection that could not be made: the read goes without the
+        // stream, so the next connection's marker is a gap.
+        let mut stream = relay.stream();
+        let mut inbox = Inbox::default();
+        assert!(inbox.ahead(state("1")).is_none());
+        assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
+        assert_eq!(ids_of(&stream.unreached(&mut inbox)), ["1"]);
+        assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
+        stream.opened(&mut inbox);
+        assert!(methods(&mut inbox).is_empty());
+        read(&mut stream, &mut inbox, &marker(40));
+        assert_eq!(
+            methods(&mut inbox),
+            ["stream_gap the state was read before the stream opened"]
+        );
+
+        // A connection taken that ends before its marker: the same.
+        let mut stream = relay.stream();
+        let mut inbox = Inbox::default();
+        assert!(inbox.ahead(state("1")).is_none());
+        stream.opening();
+        stream.opened(&mut inbox);
+        assert_eq!(ids_of(&stream.unreached(&mut inbox)), ["1"]);
+        assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
+        stream.opened(&mut inbox);
+        read(&mut stream, &mut inbox, &marker(40));
+        assert_eq!(
+            methods(&mut inbox),
+            ["stream_gap the state was read before the stream opened"]
+        );
+        // One the server closes because it cannot reach the worker: the
+        // gap names that.
+        let mut stream = relay.stream();
+        let mut inbox = Inbox::default();
+        assert!(inbox.ahead(state("1")).is_none());
+        stream.opening();
+        stream.opened(&mut inbox);
+        let unavailable = "event: worker_unavailable\ndata: {\"reason\": \"ConnectError\"}\n\n";
+        assert_eq!(read(&mut stream, &mut inbox, unavailable), Flow::Close);
+        assert_eq!(ids_of(&stream.unreached(&mut inbox)), ["1"]);
+        assert_eq!(stream.opening(), SKIP_REPLAY_AFTER);
+        stream.opened(&mut inbox);
+        read(&mut stream, &mut inbox, &marker(40));
+        assert_eq!(
+            methods(&mut inbox),
+            ["stream_gap worker unavailable: ConnectError"]
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_transport_lets_a_kept_state_read_go_unsent() {
+        let relay = Relay::new("http://server", "n-1", CLIENT.into()).signed_in_by(SignIn::Session);
+        let mut stream = relay.stream();
+        let mut inbox = Inbox::default();
+        let mut hold = Hold::default();
+        assert!(
+            inbox
+                .ahead(request(&relay, "1", "get_state", &json!({})))
+                .is_none()
+        );
+        inbox.die("the session has ended: 401 Unauthorized".into());
+        // Not sent: the end is its answer, and nothing waits for a marker
+        // that will not come.
+        assert!(inbox.released().is_empty());
+        assert!(stream.unreached(&mut inbox).is_empty());
+        assert!(
+            inbox
+                .ahead(request(&relay, "2", "get_state", &json!({})))
+                .is_some()
+        );
+        let error = hold.receive(&mut inbox, Duration::ZERO).expect_err("ended");
+        assert_eq!(error.0, "the session has ended: 401 Unauthorized");
     }
 }

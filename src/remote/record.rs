@@ -323,22 +323,19 @@ fn translate_told(mirror: &Mirror, changes: &[PortChange]) -> (Vec<Event>, Vec<W
 /// The counts and flights a mirror holds.
 fn standing_of(mirror: &Mirror) -> Standing {
     let ids = |index: usize| u32::try_from(index).ok();
-    Standing {
-        counts: mirror
+    Standing::new(
+        mirror
             .places
             .iter()
             .enumerate()
-            .filter(|(_, place)| place.count > 0)
-            .filter_map(|(index, place)| Some((PlaceId::new(ids(index)?), place.count)))
-            .collect(),
-        in_flight: mirror
+            .filter_map(|(index, place)| Some((PlaceId::new(ids(index)?), place.count))),
+        mirror
             .transitions
             .iter()
             .enumerate()
             .filter(|(_, transition)| transition.in_flight)
-            .filter_map(|(index, _)| Some(petritype::TransitionId::new(ids(index)?)))
-            .collect(),
-    }
+            .filter_map(|(index, _)| Some(petritype::TransitionId::new(ids(index)?))),
+    )
 }
 
 /// The tokens a mirror lists in each place, oldest first, with their looks,

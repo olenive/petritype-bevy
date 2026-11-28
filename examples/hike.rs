@@ -14,10 +14,10 @@
 //! net's definition that only drawings read, and `Energy` is in none.
 //!
 //! `cargo run --example hike`. It starts idle, four legs on the trail and
-//! two meals in the pack, and each group closed: a box with a dashed
+//! two meals in the pack, and each group closed: a box with a dotted
 //! outline, the group's name and the count of the tokens in its places
 //! (`Walk` 4, `Eat` 2), with `Energy` beside both and an arrow from it into
-//! each box. Opened, each group is drawn in a frame with a dashed outline
+//! each box. Opened, each group is drawn in a frame with a dotted outline
 //! and the group's name as its title; `Energy` sits outside both, and the
 //! arrows from it into each frame are drawn fainter, since they cross a
 //! frame.

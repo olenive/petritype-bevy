@@ -10,14 +10,14 @@
 //! nowhere else to keep it: whether an app runs, the orders waiting for its
 //! next frame, its status and facts, and what wakes it.
 //!
-//! The proof page, `web/proof`, loads it; its tests are in
-//! `web/proof-tests`. Each start is marked `viewer:start`, and the frame in
+//! The test page, `web/test-page`, loads it; its tests are in
+//! `web/test-page-tests`. Each start is marked `viewer:start`, and the frame in
 //! which the first net since a start is drawn `viewer:first-net`, in the
 //! page's performance timeline.
 //!
 //! ```text
 //! just build-browser
-//! just proof-server
+//! just page-server
 //! ```
 
 /// On the desktop there is nothing to run.
@@ -25,7 +25,7 @@
 fn main() {
     eprintln!(
         "The browser example is built for wasm32-unknown-unknown with the browser feature: \
-         `just build-browser`, then `just proof-server`, and open the address it prints."
+         `just build-browser`, then `just page-server`, and open the address it prints."
     );
 }
 

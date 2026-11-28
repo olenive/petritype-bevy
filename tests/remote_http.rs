@@ -167,6 +167,10 @@ impl<T: Transport> Transport for Recording<T> {
     fn sets_filters(&self) -> bool {
         self.inner.sets_filters()
     }
+
+    fn keeps_order(&self) -> bool {
+        self.inner.keeps_order()
+    }
 }
 
 // ----- the app ---------------------------------------------------------------------
@@ -282,6 +286,18 @@ fn assert_uuid(id: &str) {
     assert_eq!(id.as_bytes()[14], b'4', "{id}");
 }
 
+/// Updates the app until its first event stream is open, and answers it
+/// as the worker answers a connection that skips the replay: with the
+/// marker saying where its sequence is, [`START_SEQ`]. Until the marker
+/// the viewer reads no state.
+#[track_caller]
+fn first_stream(cp: &ControlPlane, app: &mut App) -> EventStream {
+    wait_for(app, "the event stream to open", |_| cp.streams_opened() > 0);
+    let stream = cp.wait_stream(0);
+    stream.send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
+    stream
+}
+
 /// A fake serving `state` and an app gone live on it, its event stream
 /// open and its cursor seeded at [`START_SEQ`] by the worker's marker.
 struct Rig {
@@ -304,17 +320,16 @@ impl Rig {
         serve_net(&cp);
         cp.on("GET", &net_path("/execution/state"), Answer::ok(state));
         let (mut app, lines) = app_on(&cp);
+        // The first connection asks to skip the replay, and the worker's
+        // answer is a marker saying where its sequence is.
+        let stream = first_stream(&cp, &mut app);
         wait_for(&mut app, "the connection to go live", |app| {
             phase(app) == Phase::Live
         });
-        let stream = cp.wait_stream(0);
         let client = cp
             .wait_request("the event stream", |r| r.path() == events_path())
             .param("client")
             .expect("a client id");
-        // The first connection asks to skip the replay, and the worker's
-        // answer is a marker saying where its sequence is.
-        stream.send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
         Rig {
             cp,
             app,
@@ -392,6 +407,16 @@ fn going_live_reads_the_net_row_opens_the_stream_and_fetches_the_state() {
     );
     let (mut app, lines) = app_on(&cp);
     assert_eq!(phase(&app), Phase::Syncing, "no handshake to wait for");
+    // The state is read once the stream's marker has come, and not before:
+    // an event between the two would be lost.
+    wait_for(&mut app, "the event stream to open", |_| {
+        cp.streams_opened() > 0
+    });
+    idle(&mut app, 10);
+    assert_eq!(cp.count("GET", &net_path("/execution/state")), 0);
+    assert_eq!(phase(&app), Phase::Syncing);
+    cp.wait_stream(0)
+        .send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
     wait_for(&mut app, "the connection to go live", |app| {
         phase(app) == Phase::Live
     });
@@ -455,6 +480,57 @@ fn going_live_reads_the_net_row_opens_the_stream_and_fetches_the_state() {
     assert_mirror_exact(&mut app);
 }
 
+/// A reset made on the server in the moments between the viewer's start
+/// and its stream reaching the worker, as seen once on the server on 25
+/// November 2026: the stream skips the replay, so the `reloaded` that went
+/// out before the worker's marker never comes on it, and a state read
+/// before the marker would hold the old generation for good. The state is
+/// read after the marker, and is the new one.
+#[test]
+fn a_reset_before_the_stream_reaches_the_worker_is_in_the_state_read_after_it() {
+    let cp = ControlPlane::start();
+    serve_net(&cp);
+    let state = net_path("/execution/state");
+    // The generation the net is in when the viewer starts.
+    cp.on("GET", &state, Answer::ok(python_state_with(1, 4, 1..=8, 8)));
+    let (mut app, _lines) = app_on(&cp);
+    // The stream opens, and the worker has not yet answered it: time for a
+    // state read, were one sent, to go and come back.
+    wait_for(&mut app, "the event stream to open", |_| {
+        cp.streams_opened() > 0
+    });
+    let stream = cp.wait_stream(0);
+    idle(&mut app, 20);
+    // The net is reset on the server by another hand: a new generation, the
+    // version where it was, as a Python net keeps it. Its `reloaded` goes
+    // out to the streams the worker holds, and this one is not yet among
+    // them.
+    cp.on("GET", &state, Answer::ok(python_state_with(2, 4, 1..=6, 6)));
+    // The worker reaches the stream: its marker, after the reset.
+    stream.send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
+    wait_for(&mut app, "the connection to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    idle(&mut app, 10);
+    assert_eq!(
+        epoch(&app),
+        Some(Epoch::Remote {
+            generation: 2,
+            sync: 1
+        })
+    );
+    assert_eq!(
+        tokens_of(&mut app, RECEIVING),
+        (1..=6).map(token).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        cp.count("GET", &state),
+        1,
+        "one state, read after the marker"
+    );
+    assert_mirror_exact(&mut app);
+}
+
 #[test]
 fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
     // No `describe` over HTTP: the state says the version, and a worker
@@ -466,6 +542,7 @@ fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
     state["protocol_version"] = json!(1);
     cp.on("GET", &net_path("/execution/state"), Answer::ok(state));
     let (mut app, _lines) = app_on(&cp);
+    first_stream(&cp, &mut app);
     let started = Instant::now();
     while !matches!(phase(&app), Phase::Closed(_)) {
         assert!(
@@ -1059,7 +1136,15 @@ fn a_busy_net_is_asked_for_its_first_state_again_no_sooner_than_five_seconds_aft
     cp.once("GET", &state, timed_out());
     cp.on("GET", &state, Answer::ok(python_state(1)));
     let (mut app, lines) = app_on(&cp);
-    let (refused, asked) = state_asks_until_live(&mut app, &lines);
+    // The worker's marker, from a thread of its own, so that the first ask
+    // is counted from the first frame.
+    let (refused, asked) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            cp.wait_stream(0)
+                .send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
+        });
+        state_asks_until_live(&mut app, &lines)
+    });
     assert_eq!(
         (refused.len(), asked.len()),
         (2, 3),
@@ -1102,7 +1187,7 @@ fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_and_the_
     // The drawing stays as it was.
     assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
     assert_eq!(read(&mut rig.app, |view| view.places().len()), places);
-    // An event of the net ends the busy time: the words go, the state it
+    // An event of the net, a launch, ends the busy time: the words go, the state it
     // owes is asked in that frame, well before five seconds after the
     // refusal, and the event is not applied to a state that may have
     // missed others.
@@ -1192,6 +1277,50 @@ fn a_start_a_busy_net_did_not_answer_goes_on_and_one_not_sent_leaves_the_mode() 
     assert_eq!(rig.cp.count("POST", &start), 2);
 }
 
+/// Outside test 4's case: Activate sends `start`, the run ends within a
+/// frame or two, its end comes on the stream, and then the answer to
+/// `start`, running at the version it started at. Older news may not say
+/// the net runs after the stream said it stopped: the viewer shows stopped,
+/// and the next press of Activate sends `start`. Until 2026-11-25 the answer
+/// said running, for as long as nothing more came.
+#[test]
+fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_starts_again() {
+    let mut rig = Rig::live(python_state(1));
+    let start = net_path("/execution/start");
+    rig.cp.on(
+        "POST",
+        &start,
+        Answer::ok(json!({"status": "started", "marking_version": 0, "running": true}))
+            .after(Duration::from_millis(300)),
+    );
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+    rig.wait_request("the start", |r| r.is("POST", &start));
+    // The run, and its end, while the answer is on its way.
+    rig.event(
+        "launched",
+        json!({"transition": "Sort", "consumed": [["Receiving", "1"]],
+               "marking_version": 1, "running": true}),
+    );
+    rig.event(
+        "execution_stopped",
+        json!({"reason": "no_fireable_transitions", "marking_version": 1, "running": false}),
+    );
+    let lines = rig.lines.clone();
+    let id = lines.id_of("start");
+    rig.wait("the start's answer", |_| lines.answer_at(&id).is_some());
+    idle(&mut rig.app, 10);
+    assert!(!remote(&rig.app).running(), "the run has ended");
+    assert_eq!(mode(&rig.app), RunMode::Idle);
+    assert_eq!(version(&mut rig.app), 1);
+    // Activate again: a `start`.
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+    let cp = &rig.cp;
+    wait_for(&mut rig.app, "the second start", |_| {
+        cp.count("POST", &start) == 2
+    });
+    assert_eq!(rig.cp.count("POST", &net_path("/execution/stop")), 0);
+}
+
 #[test]
 fn an_inner_view_a_busy_net_refused_stays_and_is_read_again_later() {
     let mut rig = Rig::city();
@@ -1277,6 +1406,43 @@ fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
         tokens_of(&mut rig.app, RECEIVING),
         (2..=8).map(token).collect::<Vec<_>>()
     );
+}
+
+/// Over a relay the stream can bring an event the worker made after it read
+/// a state ahead of that read's answer. It is kept, and applied once the
+/// state is in; one the state reflects applies nothing. Until 2026-11-25 it
+/// was dropped, and the viewer stayed behind until the net next moved.
+#[test]
+fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_once_it_is_in() {
+    let mut rig = Rig::live(python_state(1));
+    let state = net_path("/execution/state");
+    // The read after the reconnect is answered at version 1, slowly.
+    rig.cp.on(
+        "GET",
+        &state,
+        Answer::ok(python_state_with(1, 1, 2..=8, 7)).after(Duration::from_millis(400)),
+    );
+    rig.stream.close();
+    rig.stream = rig.cp.wait_stream(1);
+    let cp = &rig.cp;
+    wait_for(&mut rig.app, "the read after the gap", |_| {
+        cp.count("GET", &state) == 2
+    });
+    // The launch the state reflects, then one made after the read, both on
+    // the stream before the answer.
+    rig.event("launched", launched(1, 1));
+    rig.event("launched", launched(2, 2));
+    rig.wait("the state and the newer launch", |app| {
+        phase(app) == Phase::Live && sync(app) == 2 && version(app) == 2
+    });
+    idle(&mut rig.app, 20);
+    assert_eq!(version(&mut rig.app), 2);
+    assert_eq!(
+        tokens_of(&mut rig.app, RECEIVING),
+        (3..=8).map(token).collect::<Vec<_>>()
+    );
+    assert_eq!(rig.cp.count("GET", &state), 2, "nothing read again");
+    assert_mirror_exact(&mut rig.app);
 }
 
 // ----- route shapes ---------------------------------------------------------------------

@@ -27,6 +27,9 @@ use petritype_bevy::{
     Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView, TransitionState,
     TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
+use serde_json::json;
+
+mod common;
 
 /// How much time one `app.update()` takes, as far as the app is concerned.
 const FRAME: Duration = Duration::from_millis(16);
@@ -43,11 +46,13 @@ struct Chain {
 
 /// `A -> Move -> B -> Pass -> C`, seeded into `A`.
 fn chain(seed: impl IntoIterator<Item = u32>) -> Chain {
-    chain_with(seed, false)
+    chain_with(seed, false, false)
 }
 
-/// The same chain, declared resettable if asked.
-fn chain_with(seed: impl IntoIterator<Item = u32>, resettable: bool) -> Chain {
+/// The same chain, declared resettable if asked, and with `C` a port if
+/// asked: the one place of the closed chain where a token from outside
+/// comes in or leaves.
+fn chain_with(seed: impl IntoIterator<Item = u32>, resettable: bool, c_is_port: bool) -> Chain {
     let mut builder = NetBuilder::new();
     if resettable {
         builder.resettable();
@@ -55,6 +60,9 @@ fn chain_with(seed: impl IntoIterator<Item = u32>, resettable: bool) -> Chain {
     let a = builder.place::<u32>("A");
     let b = builder.place::<u32>("B");
     let c = builder.place::<u32>("C");
+    if c_is_port {
+        builder.port(c);
+    }
     builder.seed(a, seed);
     let t1 = builder
         .transition("Move", (TakeEdge(a),), (b,), |n: u32| (n,))
@@ -363,7 +371,7 @@ fn idle_never_fires() {
 
 #[test]
 fn external_input_and_removal_reach_the_view() {
-    let chain = chain([]);
+    let chain = chain_with([], false, true);
     let mut app = headless(chain.net);
 
     update(&mut app);
@@ -912,6 +920,145 @@ fn activate_on_real_threads_reaches_quiescence() {
     assert_eq!(net(&app).count(chain.c.id()), 4);
 }
 
+/// Two transitions competing for one key: `First` and `Second` each take
+/// it from `Key`, write their name to `Log` and put the key back, so only
+/// one of them can be launched at a time. `Second` has the priority given,
+/// and ties are broken by `tie_break`.
+fn contest(second_priority: f64, tie_break: petritype::TieBreak) -> Net {
+    let mut b = NetBuilder::new();
+    let key = b.place::<u32>("Key");
+    let log = b.place::<String>("Log");
+    b.seed(key, [1]);
+    b.tie_break(tie_break);
+    b.transition("First", (TakeEdge(key),), (key, log), |k: u32| {
+        (k, "First".to_string())
+    });
+    b.transition("Second", (TakeEdge(key),), (key, log), |k: u32| {
+        (k, "Second".to_string())
+    })
+    .priority(move |_| second_priority);
+    b.build().expect("the contest builds")
+}
+
+/// What `Log` holds, oldest first.
+fn logged(net: &Net) -> Vec<String> {
+    let log = net.place_named("Log").expect("the log");
+    net.tokens(log)
+        .map(|(token, _)| net.token::<String>(log, token).expect("a name").clone())
+        .collect()
+}
+
+/// Activate on `net` until `firings` have landed, then stopped.
+fn activated(built: Net, firings: u64) -> Net {
+    let mut app = headless(built);
+    update(&mut app);
+    set_mode(&mut app, RunMode::Activate);
+    run_until(&mut app, 200, None, |app| net(app).fired_count() >= firings);
+    set_mode(&mut app, RunMode::Idle);
+    run_until(&mut app, 50, None, |app| net(app).in_flight().is_empty());
+    app.world_mut()
+        .remove_resource::<NetRes>()
+        .expect("the net")
+        .0
+}
+
+/// The same net run by the core's concurrent driver for `firings`.
+fn driven(mut net: Net, firings: u64) -> Net {
+    use petritype::drivers::{Limits, Mode, OnFailure, run};
+    run(
+        &mut net,
+        Mode::Concurrent,
+        Limits {
+            stop_after_n_firings: Some(firings),
+            ..Limits::default()
+        },
+        OnFailure::Stop,
+    )
+    .expect("the driver runs");
+    net
+}
+
+/// Activate launches what the net chooses, as the core's concurrent
+/// driver does: of two transitions competing for one key, `Second`,
+/// declared later with the higher priority; with a custom selector that
+/// picks the later one, `Second` again; under the round robin, `First` and
+/// `Second` by turns across sweeps; and in each case the same firings, in
+/// the same order, as the driver makes.
+#[test]
+fn activate_launches_the_nets_choice_as_the_concurrent_driver_does() {
+    use petritype::TieBreak;
+    let by_priority = || contest(1.0, TieBreak::FirstDeclared);
+    let by_selector = || {
+        let mut net = contest(0.0, TieBreak::FirstDeclared);
+        net.set_selector(|_net, fireable| fireable.last().copied());
+        net
+    };
+    let by_turns = || contest(0.0, TieBreak::RoundRobin);
+    let second = ["Second"; 4].map(String::from).to_vec();
+    let turns = ["First", "Second", "First", "Second"]
+        .map(String::from)
+        .to_vec();
+    for (case, build, expected) in [
+        ("priority", &by_priority as &dyn Fn() -> Net, &second),
+        ("selector", &by_selector, &second),
+        ("round robin", &by_turns, &turns),
+    ] {
+        let viewer = logged(&activated(build(), 4));
+        assert_eq!(viewer[..4], expected[..], "{case}");
+        assert_eq!(
+            viewer[..4],
+            logged(&driven(build(), 4))[..4],
+            "{case}: the driver's"
+        );
+    }
+}
+
+/// Everything fireable that competes for nothing is launched in one sweep,
+/// in the first frame of Activate.
+#[test]
+fn activate_launches_everything_that_does_not_compete_in_one_sweep() {
+    let mut b = NetBuilder::new();
+    let (a, c) = (b.place::<u32>("A"), b.place::<u32>("C"));
+    let (out_a, out_c) = (b.place::<u32>("Out A"), b.place::<u32>("Out C"));
+    b.seed(a, [1]);
+    b.seed(c, [2]);
+    b.transition("Take A", (TakeEdge(a),), (out_a,), |n: u32| (n,));
+    b.transition("Take C", (TakeEdge(c),), (out_c,), |n: u32| (n,));
+    let mut app = headless(b.build().expect("the net builds"));
+    update(&mut app);
+    set_mode(&mut app, RunMode::Activate);
+    update(&mut app);
+    let net = net(&app);
+    assert_eq!(
+        net.fired_count() + net.in_flight().len() as u64,
+        2,
+        "both launched in the first sweep"
+    );
+}
+
+/// A fireable transition whose priority is `NaN` ranks nowhere, so the net
+/// cannot choose and nothing fires: Repeat Step and Activate each go idle
+/// at once, as a runner's `step` and running net stop, rather than asking
+/// again every frame.
+#[test]
+fn a_choice_the_net_cannot_make_stops_the_run_modes_and_fires_nothing() {
+    for run in [RunMode::RepeatStep, RunMode::Activate] {
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        b.seed(inbox, [1, 2]);
+        b.transition("Sort", (TakeEdge(inbox),), (out,), |n: u32| (n,))
+            .priority(|_| f64::NAN);
+        let mut app = headless(b.build().expect("the net builds"));
+        update(&mut app);
+        set_mode(&mut app, run);
+        run_until(&mut app, 5, None, |app| mode(app) == RunMode::Idle);
+        assert_eq!(net(&app).fired_count(), 0, "{run:?}");
+        assert!(net(&app).in_flight().is_empty(), "{run:?}");
+        assert_eq!(phase(&app), StepPhase::Ready, "{run:?}");
+    }
+}
+
 #[test]
 fn a_token_consumed_mid_move_turns_from_where_it_is() {
     let chain = chain([1]);
@@ -1196,7 +1343,7 @@ fn reset(app: &mut App) {
 
 #[test]
 fn reset_from_quiescence_restores_the_seeded_marking() {
-    let build = || Ok(chain_with([1, 2, 3], true).net);
+    let build = || Ok(chain_with([1, 2, 3], true, false).net);
     let a = chain([]).a.id();
     let mut app = headless(build().unwrap());
     app.insert_resource(NetFactory::new(build));
@@ -1221,7 +1368,7 @@ fn reset_from_quiescence_restores_the_seeded_marking() {
 
 #[test]
 fn reset_mid_animation_leaves_nothing_moving() {
-    let build = || Ok(chain_with([1, 2, 3], true).net);
+    let build = || Ok(chain_with([1, 2, 3], true, false).net);
     let mut app = headless(build().unwrap());
     app.insert_resource(NetFactory::new(build))
         .insert_resource(Pace {
@@ -1332,7 +1479,7 @@ fn reset_without_a_factory_does_nothing() {
 
 #[test]
 fn a_failing_factory_keeps_the_old_net() {
-    let chain = chain_with([1], true);
+    let chain = chain_with([1], true, false);
     let mut app = headless(chain.net);
     app.insert_resource(NetFactory::new(|| {
         let mut b = NetBuilder::new();
@@ -1372,7 +1519,7 @@ fn a_factory_without_the_resettable_flag_does_not_reset() {
 
 #[test]
 fn a_resettable_net_with_a_factory_resets() {
-    let build = || Ok(chain_with([1], true).net);
+    let build = || Ok(chain_with([1], true, false).net);
     let mut app = headless(build().unwrap());
     app.insert_resource(NetFactory::new(build));
     update(&mut app);
@@ -1808,27 +1955,46 @@ fn a_set_with_no_match_shows_everything_and_one_with_some_shows_those() {
 #[test]
 fn the_empty_name_is_a_group_like_any_other_and_never_the_nodes_in_none() {
     // `In -> Go -> Out` in the group called `""`, and `Lone -> Go Lone ->
-    // Lone Out` in no group.
-    let mut b = NetBuilder::new();
-    let unnamed = b.group("");
-    let place_in = b.place::<u32>("In");
-    let out = b.place::<u32>("Out");
-    let lone = b.place::<u32>("Lone");
-    let lone_out = b.place::<u32>("Lone Out");
-    b.in_group(unnamed, place_in);
-    b.in_group(unnamed, out);
-    b.transition("Go", (TakeEdge(place_in),), (out,), |n: u32| (n,))
-        .group(unnamed);
-    let lonely = b
-        .transition("Go Lone", (TakeEdge(lone),), (lone_out,), |n: u32| (n,))
-        .id();
-    let mut app = headless(b.build().expect("the net builds"));
-    update(&mut app);
+    // Lone Out` in no group. Both libraries refuse the empty name at build,
+    // so the net comes over a connection, as a runner from before they did
+    // could send it.
+    let (mut app, handle) = common::scripted(None);
+    let edge = |place: &str, transition: &str, direction: &str| match direction {
+        "in" => {
+            json!({"place": place, "transition": transition, "direction": "in", "kind": "take"})
+        }
+        _ => json!({"place": place, "transition": transition, "direction": "out"}),
+    };
+    let state = json!({
+        "protocol_version": 2, "runtime": "python", "net": "unnamed", "generation": 1,
+        "marking_version": 0, "running": false,
+        "topology": {
+            "groups": [""],
+            "places": [
+                {"name": "In", "group": ""}, {"name": "Out", "group": ""},
+                {"name": "Lone"}, {"name": "Lone Out"},
+            ],
+            "transitions": [{"name": "Go", "group": ""}, {"name": "Go Lone"}],
+            "edges": [
+                edge("In", "Go", "in"), edge("Out", "Go", "out"),
+                edge("Lone", "Go Lone", "in"), edge("Lone Out", "Go Lone", "out"),
+            ],
+        },
+        "marking": {"places": {}},
+    });
+    common::connect(
+        &mut app,
+        &handle,
+        common::python_describe(),
+        common::python_load(1),
+        state,
+    );
+    let lonely = TransitionId::new(1);
     assert_eq!(frames(&app), [""], "a frame, titled with the empty name");
 
     // The filter on `""` shows that group, not the nodes in no group.
     set_filter(&mut app, ViewFilter::group(""));
-    update(&mut app);
+    app.update();
     let index = app.world().resource::<ViewIndex>();
     assert_eq!(index.transitions.len(), 1);
     assert!(!index.transitions.contains_key(&lonely));

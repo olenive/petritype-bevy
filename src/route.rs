@@ -2,8 +2,10 @@
 //!
 //! [`arrow`] is the one place the shape of an edge is worked out: straight
 //! between the two nodes' outlines for a forward edge, a quadratic curve
-//! bowing out to the side for a back-edge the layout set aside, and from a
-//! ghost to its transition for a ghosted place. The renderer draws every
+//! bowing out to the side for a back-edge the layout set aside, a quadratic
+//! curve through the layout's control point for each of several edges
+//! joining the same two nodes in one direction ([`Fan`]), and from a ghost
+//! to its transition for a ghosted place. The renderer draws every
 //! edge, the canvas's and the panes', through the points it returns, and
 //! the mirror moves every token through the same points, so that a token
 //! can never leave the arrow it travels (DESIGN §3.8).
@@ -30,12 +32,12 @@ use petritype::{PlaceId, TransitionId};
 use petritype_layout::{ArrowEnd, GhostSide, Layout, LayoutNode, MergedArrow};
 
 use crate::convert::ToBevy;
-use crate::view::Tween;
+use crate::view::{Fan, Tween};
 
-/// How many straight segments a curved back-edge is drawn with.
+/// How many straight segments a curved edge is drawn with.
 pub(crate) const CURVE_SEGMENTS: usize = 20;
 
-// A route along a back-edge is its arrow and the two ends beyond it.
+// A route along a curved edge is its arrow and the two ends beyond it.
 const _: () = assert!(CURVE_SEGMENTS + 3 <= Tween::MAX_POINTS);
 
 /// The outline of a node, as far as an arrow is concerned.
@@ -100,26 +102,34 @@ pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2
 /// `to` is drawn through, from its start on `from`'s outline to its tip on
 /// `to`'s; the last segment is the one the arrowhead is drawn on.
 ///
-/// A forward edge is two points. A back-edge bows out to the side the ranks
-/// do not grow toward, as a quadratic curve through a control point off to
-/// that side: [`CURVE_SEGMENTS`] samples of it and then its end, so
-/// `CURVE_SEGMENTS + 1` points.
+/// A lone forward edge is two points. A back-edge bows out to the side the
+/// ranks do not grow toward, as a quadratic curve through a control point
+/// off to that side; each of several forward edges from one node to the
+/// other is a quadratic curve through its own control point,
+/// [`Layout::fan`]'s, to one side of the chord or the other, the middle one
+/// of an odd count straight. A curve is [`CURVE_SEGMENTS`] samples of it and
+/// then its end, so `CURVE_SEGMENTS + 1` points, its last segment along its
+/// tangent at the tip, where the arrowhead goes. Several back-edges between
+/// two nodes share the one bow, which the layout gives no fan of.
 pub(crate) fn arrow(
     layout: &Layout,
-    from: Vec2,
-    from_shape: Shape,
-    to: Vec2,
-    to_shape: Shape,
+    (from, from_shape): (Vec2, Shape),
+    (to, to_shape): (Vec2, Shape),
     back: bool,
+    fan: Fan,
 ) -> Vec<Vec2> {
-    if !back {
+    let (a, b) = (from.to_array().into(), to.to_array().into());
+    let control = if back {
+        (from + to) / 2.0 + layout.bow_side().to_bevy() * layout.bow(a, b)
+    } else {
+        layout.fan(a, b, fan.nth, fan.count).to_bevy()
+    };
+    if !back && control.distance((from + to) / 2.0) < 1e-3 {
         return vec![
             boundary(layout, from, from_shape, to),
             boundary(layout, to, to_shape, from),
         ];
     }
-    let bow = layout.bow(from.to_array().into(), to.to_array().into());
-    let control = (from + to) / 2.0 + layout.bow_side().to_bevy() * bow;
     let start = boundary(layout, from, from_shape, control);
     let end = boundary(layout, to, to_shape, control);
     let at = |t: f32| {
@@ -133,17 +143,19 @@ pub(crate) fn arrow(
     points
 }
 
-/// The arrow of the edge joining `place` and `transition` on `side`, as the
-/// renderer draws it: from the place to the transition for an input edge,
-/// the other way for an output one; through the place's ghost beside the
-/// transition when it has one there; curved when the layout set the edge
-/// aside. `None` when the layout has placed neither the place nor a ghost
-/// of it, or not the transition.
+/// The arrow of the `nth` edge joining `place` and `transition` on `side`,
+/// in declaration order, as the renderer draws it: from the place to the
+/// transition for an input edge, the other way for an output one; through
+/// the place's ghost beside the transition when it has one there; curved
+/// when the layout set the edge aside, or when several join the two
+/// ([`Fan`]). `None` when the layout has placed neither the place nor a
+/// ghost of it, or not the transition.
 pub(crate) fn edge_arrow(
     layout: &Layout,
     place: PlaceId,
     transition: TransitionId,
     side: GhostSide,
+    nth: usize,
 ) -> Option<Vec<Vec2>> {
     let (end, shape) = match layout.ghost_position(place, transition, side) {
         Some(ghost) => (ghost.to_bevy(), Shape::Circle(layout.ghost_radius)),
@@ -157,46 +169,45 @@ pub(crate) fn edge_arrow(
     Some(match side {
         GhostSide::Input => arrow(
             layout,
-            end,
-            shape,
-            centre,
-            Shape::Box,
+            (end, shape),
+            (centre, Shape::Box),
             layout.is_back_edge(place, transition),
+            Fan::of(layout, (place, transition), nth),
         ),
         GhostSide::Output => arrow(
             layout,
-            centre,
-            Shape::Box,
-            end,
-            shape,
+            (centre, Shape::Box),
+            (end, shape),
             layout.is_back_edge(transition, place),
+            Fan::of(layout, (transition, place), nth),
         ),
     })
 }
 
 /// The route a token consumed from `place` takes into `transition`: from
 /// `at`, where it is (its slot, or the ghost it leaves from), along the
-/// input edge's arrow to the transition's centre. Straight from `at` to the
-/// centre when the layout has no arrow for the edge, and `None` when it has
-/// not placed the transition.
+/// arrow of the `nth` input edge between them to the transition's centre.
+/// Straight from `at` to the centre when the layout has no arrow for the
+/// edge, and `None` when it has not placed the transition.
 pub(crate) fn route_in(
     layout: &Layout,
     at: Vec2,
     place: PlaceId,
     transition: TransitionId,
+    nth: usize,
 ) -> Option<Vec<Vec2>> {
     let centre = layout.position_of_transition(transition)?.to_bevy();
     let mut route = vec![at];
-    route.extend(edge_arrow(layout, place, transition, GhostSide::Input).unwrap_or_default());
+    route.extend(edge_arrow(layout, place, transition, GhostSide::Input, nth).unwrap_or_default());
     route.push(centre);
     Some(route)
 }
 
 /// The route a token takes out of `transition` toward `place`, up to the
-/// place: from the transition's centre along the arrow between them (the
-/// output edge's for a token the transition produced, `side` being
-/// [`GhostSide::Output`]; the input edge's backwards for one a failed
-/// firing gave back, [`GhostSide::Input`]) to where it meets the place's
+/// place: from the transition's centre along the arrow of the `nth` edge
+/// between them on `side` (the output edge's for a token the transition
+/// produced, `side` being [`GhostSide::Output`]; an input edge's backwards
+/// for one a failed firing gave back, [`GhostSide::Input`]) to where it meets the place's
 /// outline, or on to the centre of the place's ghost when the token comes
 /// through one. The slot it then goes to is the caller's to add. `None`
 /// when the layout has not placed the transition.
@@ -205,9 +216,10 @@ pub(crate) fn route_out(
     transition: TransitionId,
     place: PlaceId,
     side: GhostSide,
+    nth: usize,
 ) -> Option<Vec<Vec2>> {
     let centre = layout.position_of_transition(transition)?.to_bevy();
-    let mut arrow = edge_arrow(layout, place, transition, side).unwrap_or_default();
+    let mut arrow = edge_arrow(layout, place, transition, side, nth).unwrap_or_default();
     if side == GhostSide::Input {
         arrow.reverse();
     }
@@ -262,9 +274,9 @@ fn arrow_end(
 /// curved when the layout set it aside to break a cycle, the bow taken
 /// from the box's centre. `None` when the layout did not place an end.
 pub(crate) fn merged_arrow(layout: &Layout, merged: &MergedArrow) -> Option<Vec<Vec2>> {
-    let (from, from_shape) = arrow_end(layout, &merged.from, &merged.to, GhostSide::Input)?;
-    let (to, to_shape) = arrow_end(layout, &merged.to, &merged.from, GhostSide::Output)?;
-    Some(arrow(layout, from, from_shape, to, to_shape, merged.back))
+    let from = arrow_end(layout, &merged.from, &merged.to, GhostSide::Input)?;
+    let to = arrow_end(layout, &merged.to, &merged.from, GhostSide::Output)?;
+    Some(arrow(layout, from, to, merged.back, Fan::LONE))
 }
 
 /// The route a token consumed from `place` takes into `transition` when
@@ -431,7 +443,7 @@ mod tests {
             layout.position_of_place(a).unwrap().to_bevy(),
             layout.position_of_transition(t).unwrap().to_bevy(),
         );
-        let points = edge_arrow(&layout, a, t, GhostSide::Input).unwrap();
+        let points = edge_arrow(&layout, a, t, GhostSide::Input, 0).unwrap();
         assert_eq!(
             points,
             [
@@ -446,7 +458,7 @@ mod tests {
     fn a_back_edge_bows_off_its_chord_by_the_bow() {
         let (layout, a, _, _, t) = laid_out(false);
         assert!(layout.is_back_edge(LayoutNode::Transition(t), LayoutNode::Place(a)));
-        let points = edge_arrow(&layout, a, t, GhostSide::Output).unwrap();
+        let points = edge_arrow(&layout, a, t, GhostSide::Output, 0).unwrap();
         assert_eq!(points.len(), CURVE_SEGMENTS + 1);
         let (start, end) = (points[0], points[CURVE_SEGMENTS]);
         let (from, to) = (
@@ -469,8 +481,8 @@ mod tests {
     fn a_consumed_tokens_route_runs_from_its_slot_along_the_arrow_to_the_centre() {
         let (layout, a, _, _, t) = laid_out(false);
         let slot = layout.position_of_token(a, 3).unwrap().to_bevy();
-        let arrow = edge_arrow(&layout, a, t, GhostSide::Input).unwrap();
-        let route = route_in(&layout, slot, a, t).unwrap();
+        let arrow = edge_arrow(&layout, a, t, GhostSide::Input, 0).unwrap();
+        let route = route_in(&layout, slot, a, t, 0).unwrap();
         assert_eq!(route.first(), Some(&slot));
         assert_eq!(
             route[1..route.len() - 1],
@@ -491,8 +503,8 @@ mod tests {
         let (layout, a, b, _, t) = laid_out(false);
         let centre = layout.position_of_transition(t).unwrap().to_bevy();
         // Forward, `T -> B`.
-        let arrow = edge_arrow(&layout, b, t, GhostSide::Output).unwrap();
-        let route = route_out(&layout, t, b, GhostSide::Output).unwrap();
+        let arrow = edge_arrow(&layout, b, t, GhostSide::Output, 0).unwrap();
+        let route = route_out(&layout, t, b, GhostSide::Output, 0).unwrap();
         assert_eq!(route[0], centre);
         assert_eq!(route[1..], arrow[..]);
         let place = layout.position_of_place(b).unwrap().to_bevy();
@@ -503,18 +515,18 @@ mod tests {
         // A token a failed firing gives back goes back along its input edge:
         // the consumed route turned round, slot aside.
         let slot = layout.position_of_token(a, 0).unwrap().to_bevy();
-        let mut back = route_in(&layout, slot, a, t).unwrap();
+        let mut back = route_in(&layout, slot, a, t, 0).unwrap();
         back.reverse();
         assert_eq!(
-            route_out(&layout, t, a, GhostSide::Input).unwrap()[..],
+            route_out(&layout, t, a, GhostSide::Input, 0).unwrap()[..],
             back[..back.len() - 1]
         );
         // And along the back-edge, `T -> A`, the curve.
-        let curved = route_out(&layout, t, a, GhostSide::Output).unwrap();
+        let curved = route_out(&layout, t, a, GhostSide::Output, 0).unwrap();
         assert_eq!(curved.len(), CURVE_SEGMENTS + 2);
         assert_eq!(
             curved[1..],
-            edge_arrow(&layout, a, t, GhostSide::Output).unwrap()[..]
+            edge_arrow(&layout, a, t, GhostSide::Output, 0).unwrap()[..]
         );
     }
 
@@ -526,7 +538,7 @@ mod tests {
             .unwrap()
             .to_bevy();
         let centre = layout.position_of_transition(t).unwrap().to_bevy();
-        let arrow = edge_arrow(&layout, hub, t, GhostSide::Input).unwrap();
+        let arrow = edge_arrow(&layout, hub, t, GhostSide::Input, 0).unwrap();
         assert_eq!(
             arrow,
             [
@@ -534,7 +546,7 @@ mod tests {
                 boundary(&layout, centre, Shape::Box, ghost),
             ]
         );
-        let route = route_in(&layout, ghost, hub, t).unwrap();
+        let route = route_in(&layout, ghost, hub, t, 0).unwrap();
         assert_eq!(route, [ghost, arrow[0], arrow[1], centre]);
     }
 
@@ -620,7 +632,7 @@ mod tests {
                         let drawn = drawn_arrow(&layout, edge, &nodes).expect("drawn");
                         assert_eq!(
                             drawn,
-                            edge_arrow(&layout, place, transition, side).unwrap(),
+                            edge_arrow(&layout, place, transition, side, 0).unwrap(),
                             "{edge:?}: the same points, to the bit"
                         );
                         back += usize::from(edge.back);
@@ -653,7 +665,7 @@ mod tests {
         let (_, tween) = departing.single(app.world()).expect("one token departs");
         let slot = layout.position_of_token(b, 0).unwrap().to_bevy();
         let points: Vec<Vec2> = tween.points().collect();
-        assert_eq!(points, route_in(&layout, slot, b, back).unwrap());
+        assert_eq!(points, route_in(&layout, slot, b, back, 0).unwrap());
         assert_eq!(points.len(), 4, "slot, the arrow's two ends, the centre");
         assert_eq!(tween.duration, Pace::default().step_tween);
 
@@ -677,7 +689,7 @@ mod tests {
         let entity = app.world().resource::<ViewIndex>().tokens[&token];
         assert_eq!(app.world().get::<TokenView>(entity).unwrap().place, a);
         let tween = app.world().get::<Tween>(entity).expect("on its way");
-        let mut expected = route_out(&layout, back, a, GhostSide::Output).unwrap();
+        let mut expected = route_out(&layout, back, a, GhostSide::Output, 0).unwrap();
         expected.push(layout.position_of_token(a, 0).unwrap().to_bevy());
         assert_eq!(tween.points().collect::<Vec<_>>(), expected);
         assert_eq!(tween.corners().len(), CURVE_SEGMENTS + 1, "the whole curve");
@@ -690,14 +702,14 @@ mod tests {
         let stranger = PlaceId::new(9);
         let centre = layout.position_of_transition(t).unwrap().to_bevy();
         assert_eq!(
-            route_in(&layout, Vec2::ONE, stranger, t).unwrap(),
+            route_in(&layout, Vec2::ONE, stranger, t, 0).unwrap(),
             [Vec2::ONE, centre]
         );
         assert_eq!(
-            route_out(&layout, t, stranger, GhostSide::Output).unwrap(),
+            route_out(&layout, t, stranger, GhostSide::Output, 0).unwrap(),
             [centre]
         );
-        assert!(route_in(&layout, Vec2::ONE, stranger, TransitionId::new(9)).is_none());
+        assert!(route_in(&layout, Vec2::ONE, stranger, TransitionId::new(9), 0).is_none());
     }
 
     #[test]
@@ -729,13 +741,13 @@ mod tests {
             Shape::place(&layout, door.id()),
             Shape::Circle(layout.place_radius)
         );
-        let arrow = edge_arrow(&layout, lobby.id(), enter, GhostSide::Output).expect("an arrow");
+        let arrow = edge_arrow(&layout, lobby.id(), enter, GhostSide::Output, 0).expect("an arrow");
         let tip = *arrow.last().expect("a tip");
         assert!(
             (tip.distance(circle) - (layout.port_radius + 2.0)).abs() < 1e-3,
             "the tip is on the port's circle, not a place's"
         );
-        let route = route_out(&layout, enter, lobby.id(), GhostSide::Output).expect("a route");
+        let route = route_out(&layout, enter, lobby.id(), GhostSide::Output, 0).expect("a route");
         assert_eq!(route.last().copied(), Some(tip));
         // A subnet place's own shape is its box.
         let drawn = layout.subnet_box(level_1.id()).expect("a box");
@@ -781,11 +793,10 @@ mod tests {
             points,
             arrow(
                 &layout,
-                at(home),
-                Shape::place(&layout, home),
-                centre,
-                Shape::Rect(half),
-                false
+                (at(home), Shape::place(&layout, home)),
+                (centre, Shape::Rect(half)),
+                false,
+                Fan::LONE
             )
         );
         assert_eq!(
@@ -828,5 +839,436 @@ mod tests {
         let mut open = Layout::default();
         open.compute(&net);
         assert!(merged_route_in(&open, Some(slot), home, leave).is_none());
+    }
+
+    // ----- several edges between two nodes --------------------------------------
+
+    /// Oxygen radicals, as the owner's example has them: `Bond` takes two
+    /// at once from `Radicals`, each through a take edge of its own, and
+    /// makes a molecule in `Molecules`; `Ozone` takes three. Four radicals
+    /// to start with.
+    fn oxygen() -> petritype::Net {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let radicals = b.place::<String>("Radicals");
+        let molecules = b.place::<String>("Molecules");
+        b.seed(radicals, ["O1", "O2", "O3", "O4"].map(String::from));
+        b.transition(
+            "Bond",
+            (TakeEdge(radicals), TakeEdge(radicals)),
+            (molecules,),
+            |a: String, b: String| (format!("{a}{b}"),),
+        );
+        b.transition(
+            "Ozone",
+            (TakeEdge(radicals), TakeEdge(radicals), TakeEdge(radicals)),
+            (molecules,),
+            |a: String, b: String, c: String| (format!("{a}{b}{c}"),),
+        );
+        b.build().expect("the net builds")
+    }
+
+    const RADICALS: PlaceId = PlaceId::new(0);
+    const MOLECULES: PlaceId = PlaceId::new(1);
+    const BOND: TransitionId = TransitionId::new(0);
+
+    /// A ballroom: `Pair` takes a lady through a keyed take edge and anyone
+    /// through a plain one from `Dancers`, which keys each dancer by
+    /// `role`, and puts the couple in `Couples`. With `grouped`, `Pair` and
+    /// `Couples` are the group `Floor`.
+    fn ballroom(grouped: bool) -> petritype::Net {
+        use petritype::{Filter, KeyValue, NetBuilder, TakeEdge, TakeWhereEdge};
+        let mut b = NetBuilder::new();
+        let dancers = b.place::<(String, String)>("Dancers");
+        let couples = b.place::<String>("Couples");
+        b.keys(dancers, ["role"], |(_, role): &(String, String)| {
+            [KeyValue::from(role.as_str())]
+        });
+        b.seed(
+            dancers,
+            [("Ann", "lady"), ("Bob", "gentleman")].map(|(n, r)| (n.to_string(), r.to_string())),
+        );
+        let floor = grouped.then(|| b.group("Floor"));
+        if let Some(floor) = floor {
+            b.in_group(floor, couples);
+        }
+        let mut pair = b.transition(
+            "Pair",
+            (
+                TakeWhereEdge(dancers, Filter::new().key_in("role", ["lady"])),
+                TakeEdge(dancers),
+            ),
+            (couples,),
+            |(lady, _): (String, String), (other, _): (String, String)| {
+                (format!("{lady} and {other}"),)
+            },
+        );
+        if let Some(floor) = floor {
+            pair.group(floor);
+        }
+        b.build().expect("the ballroom builds")
+    }
+
+    /// `point` reflected in the line through `a` and `b`.
+    fn reflected(point: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+        let along = (b - a).normalize();
+        let v = point - a;
+        a + 2.0 * v.dot(along) * along - v
+    }
+
+    /// `oxygen` with only the transition `kept`, so that it sits right
+    /// under the radicals and the chord between them is upright.
+    fn oxygen_with(kept: &str) -> petritype::Net {
+        use petritype::{NetBuilder, TakeEdge};
+        let mut b = NetBuilder::new();
+        let radicals = b.place::<String>("Radicals");
+        let molecules = b.place::<String>("Molecules");
+        if kept == "Bond" {
+            b.transition(
+                "Bond",
+                (TakeEdge(radicals), TakeEdge(radicals)),
+                (molecules,),
+                |a: String, b: String| (format!("{a}{b}"),),
+            );
+        } else {
+            b.transition(
+                "Ozone",
+                (TakeEdge(radicals), TakeEdge(radicals), TakeEdge(radicals)),
+                (molecules,),
+                |a: String, b: String, c: String| (format!("{a}{b}{c}"),),
+            );
+        }
+        b.build().expect("the net builds")
+    }
+
+    /// Two take edges of one transition on one place are two arrows: each
+    /// a curve through its own control point, distinct, the mirror images
+    /// of each other in the chord between the two nodes; of three, the
+    /// middle one is the chord itself, straight, and the other two mirror
+    /// each other. The output edge, alone, stays the straight line it was.
+    /// The chord here is upright, so the transition's box is as symmetric
+    /// about it as the place's circle, and the arrows' ends mirror too.
+    #[test]
+    fn several_take_edges_on_one_place_are_arrows_of_their_own_fanned_about_the_chord() {
+        let t = TransitionId::new(0);
+        let laid_out = |kept| {
+            let mut layout = Layout::default();
+            layout.compute(&oxygen_with(kept));
+            layout
+        };
+        let chord = |layout: &Layout| {
+            let (a, b) = (
+                layout.position_of_place(RADICALS).unwrap().to_bevy(),
+                layout.position_of_transition(t).unwrap().to_bevy(),
+            );
+            assert!((a.x - b.x).abs() < 1e-3, "upright: {a} {b}");
+            (a, b)
+        };
+        let arrows = |layout: &Layout, count| -> Vec<Vec<Vec2>> {
+            (0..count)
+                .map(|nth| edge_arrow(layout, RADICALS, t, GhostSide::Input, nth).unwrap())
+                .collect()
+        };
+        let (radicals, transition) = (LayoutNode::Place(RADICALS), LayoutNode::Transition(t));
+
+        let layout = laid_out("Bond");
+        assert_eq!(layout.edges_between(radicals, transition), 2);
+        let bond = arrows(&layout, 2);
+        let (a, b) = chord(&layout);
+        for arrow in &bond {
+            assert_eq!(arrow.len(), CURVE_SEGMENTS + 1, "a curve");
+            assert!(
+                off_segment(arrow[CURVE_SEGMENTS / 2], a, b) > 5.0,
+                "off the chord"
+            );
+        }
+        assert_ne!(bond[0], bond[1]);
+        for (p, q) in bond[0].iter().zip(&bond[1]) {
+            assert!(reflected(*p, a, b).distance(*q) < 1e-2, "{p} mirrors {q}");
+        }
+        // The lone output edge is straight, and an `nth` past the edges
+        // there are is the last of them.
+        assert_eq!(
+            layout.edges_between(transition, LayoutNode::Place(MOLECULES)),
+            1
+        );
+        let out = edge_arrow(&layout, MOLECULES, t, GhostSide::Output, 0).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            edge_arrow(&layout, RADICALS, t, GhostSide::Input, 5).unwrap(),
+            bond[1]
+        );
+
+        let layout = laid_out("Ozone");
+        assert_eq!(layout.edges_between(radicals, transition), 3);
+        let ozone = arrows(&layout, 3);
+        let (a, b) = chord(&layout);
+        assert_eq!(
+            ozone[1],
+            [
+                boundary(&layout, a, Shape::Circle(layout.place_radius), b),
+                boundary(&layout, b, Shape::Box, a),
+            ],
+            "the middle one of three is the chord"
+        );
+        for (p, q) in ozone[0].iter().zip(&ozone[2]) {
+            assert!(reflected(*p, a, b).distance(*q) < 1e-2, "{p} mirrors {q}");
+        }
+    }
+
+    /// The mirror and its index on `net`, headless, the default pace.
+    fn app_on(net: petritype::Net) -> App {
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::Executor;
+        use bevy::time::TimeUpdateStrategy;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ))
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Inline);
+        app.update();
+        app
+    }
+
+    /// Every edge the view spawned, as `(kind, fan, points drawn)`, and
+    /// whether each is drawn through the points its tokens travel, the
+    /// arrow of the edge it is among those joining its two nodes.
+    fn drawn_edges(app: &mut App) -> Vec<(crate::EdgeViewKind, Fan, Vec<Vec2>)> {
+        use crate::render::{ArrowNodes, drawn_arrow};
+        use crate::view::{EdgeView, EdgeViewKind, PlaceView, TransitionView};
+        use bevy::ecs::system::RunSystemOnce;
+        app.world_mut()
+            .run_system_once(
+                |layout: Res<LayoutRes>,
+                 edges: Query<&EdgeView>,
+                 nodes: ArrowNodes,
+                 places: Query<&PlaceView>,
+                 transitions: Query<&TransitionView>| {
+                    let mut drawn = Vec::new();
+                    for edge in &edges {
+                        let points = drawn_arrow(&layout, edge, &nodes).expect("drawn");
+                        let ends = match edge.kind {
+                            EdgeViewKind::Input(_) => places
+                                .get(edge.from)
+                                .ok()
+                                .zip(transitions.get(edge.to).ok())
+                                .map(|(p, t)| (p.id, t.id, GhostSide::Input)),
+                            EdgeViewKind::Output { .. } => places
+                                .get(edge.to)
+                                .ok()
+                                .zip(transitions.get(edge.from).ok())
+                                .map(|(p, t)| (p.id, t.id, GhostSide::Output)),
+                            EdgeViewKind::Merged => None,
+                        };
+                        if let Some((place, transition, side)) = ends {
+                            assert_eq!(
+                                points,
+                                edge_arrow(&layout, place, transition, side, edge.fan.nth).unwrap(),
+                                "{edge:?}: drawn as its tokens travel"
+                            );
+                        }
+                        drawn.push((edge.kind, edge.fan, points));
+                    }
+                    drawn
+                },
+            )
+            .unwrap()
+    }
+
+    /// The canvas spawns one edge for each of the take edges on one place,
+    /// each knowing which of them it is, drawn through its own arrow's
+    /// points, the points its tokens travel; a keyed take and a plain one
+    /// keep their own kinds.
+    #[test]
+    fn each_of_the_edges_on_one_place_is_spawned_and_drawn_as_its_own_arrow() {
+        use crate::view::EdgeViewKind;
+        use petritype::EdgeKind;
+        let mut app = app_on(oxygen());
+        let mut fans: Vec<Fan> = drawn_edges(&mut app)
+            .into_iter()
+            .filter(|(kind, ..)| matches!(kind, EdgeViewKind::Input(_)))
+            .map(|(_, fan, _)| fan)
+            .collect();
+        fans.sort_by_key(|fan| (fan.count, fan.nth));
+        let fan = |nth, count| Fan { nth, count };
+        assert_eq!(
+            fans,
+            [fan(0, 2), fan(1, 2), fan(0, 3), fan(1, 3), fan(2, 3)]
+        );
+
+        let mut app = app_on(ballroom(false));
+        let mut inputs: Vec<(usize, EdgeViewKind)> = drawn_edges(&mut app)
+            .into_iter()
+            .filter(|(kind, ..)| matches!(kind, EdgeViewKind::Input(_)))
+            .map(|(kind, fan, _)| (fan.nth, kind))
+            .collect();
+        inputs.sort_by_key(|(nth, _)| *nth);
+        assert_eq!(
+            inputs,
+            [
+                (0, EdgeViewKind::Input(EdgeKind::TakeWhere)),
+                (1, EdgeViewKind::Input(EdgeKind::Take)),
+            ],
+            "the lady's edge dashed, the other plain"
+        );
+    }
+
+    /// A closed group's arrow stands for every edge it hides, one arrow
+    /// whatever their number: over a keyed take and a plain one on one
+    /// place it is drawn plainly, as for edges of more than one kind.
+    #[test]
+    fn a_closed_groups_arrow_over_two_kinds_of_take_on_one_place_is_drawn_plainly() {
+        use crate::view::EdgeViewKind;
+        let mut app = app_on(ballroom(true));
+        let edges = drawn_edges(&mut app);
+        assert_eq!(edges.len(), 1, "one arrow into the closed floor: {edges:?}");
+        assert_eq!(edges[0].0, EdgeViewKind::Merged);
+        assert_eq!(edges[0].1, Fan::LONE);
+    }
+
+    /// Each token a firing takes from a shared place travels its own edge's
+    /// arrow, the `k`th token the firing names from the place by the `k`th
+    /// edge: the front radical by `Bond`'s first edge, the next by its
+    /// second, as the core hands them out.
+    #[test]
+    fn each_token_taken_from_a_shared_place_travels_its_own_edges_arrow() {
+        use crate::mirror::NetRes;
+        use crate::view::{Departing, TokenView, ViewIndex};
+        let mut app = app_on(oxygen());
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let front: Vec<petritype::TokenId> = {
+            let net = &app.world().resource::<NetRes>().0;
+            net.tokens(RADICALS)
+                .map(|(token, _)| token)
+                .take(2)
+                .collect()
+        };
+        let slots: Vec<Vec2> = front
+            .iter()
+            .map(|token| {
+                let entity = app.world().resource::<ViewIndex>().tokens[token];
+                let view = app.world().get::<TokenView>(entity).unwrap();
+                assert_eq!(view.place, RADICALS);
+                app.world()
+                    .get::<Transform>(entity)
+                    .unwrap()
+                    .translation
+                    .truncate()
+            })
+            .collect();
+        let _firing = app
+            .world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .launch(BOND)
+            .expect("Bond can fire");
+        app.update();
+        let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+        let routes: Vec<(petritype::TokenId, Vec<Vec2>)> = departing
+            .iter(app.world())
+            .map(|(departing, tween)| (departing.token, tween.points().collect()))
+            .collect();
+        assert_eq!(routes.len(), 2);
+        for (nth, (token, slot)) in front.iter().zip(&slots).enumerate() {
+            let (_, route) = routes
+                .iter()
+                .find(|(departed, _)| departed == token)
+                .expect("the token departs");
+            assert_eq!(
+                *route,
+                route_in(&layout, *slot, RADICALS, BOND, nth).unwrap(),
+                "token {nth} along edge {nth}"
+            );
+        }
+        assert_ne!(routes[0].1[1..], routes[1].1[1..], "two ways in");
+    }
+
+    /// Over a connection, a topology with two entries that share their
+    /// endpoints, as a runner writes two take edges on one place, is two
+    /// arrows; and a `launched` naming two tokens of that place sends the
+    /// first along the first edge and the second along the second, the
+    /// order in which the protocol names a firing's tokens.
+    #[test]
+    fn over_a_connection_two_entries_on_one_place_are_two_arrows_and_each_token_takes_its_own() {
+        use crate::mirror::MirrorPlugin;
+        use crate::remote::testing::live_on;
+        use crate::view::{Departing, ViewIndex};
+        use petritype::TokenId;
+        use serde_json::json;
+
+        let take = json!({"place": "Radicals", "transition": "Bond", "direction": "in",
+                          "kind": "take"});
+        let (remote, handle) = live_on(json!({
+            "protocol_version": 2, "runtime": "python", "net": "oxygen", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [{"name": "Radicals", "type_name": "str"},
+                           {"name": "Molecules", "type_name": "str"}],
+                "transitions": [{"name": "Bond"}],
+                "edges": [take.clone(), take,
+                          {"place": "Molecules", "transition": "Bond", "direction": "out"}],
+            },
+            "marking": {"places": {
+                "Radicals": {"count": 2, "tokens": [{"id": "1", "label": "'O1'"},
+                                                    {"id": "2", "label": "'O2'"}]},
+            }},
+        }));
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote);
+        app.update();
+        app.update();
+        let mut fans: Vec<Fan> = drawn_edges(&mut app)
+            .into_iter()
+            .map(|(_, fan, _)| fan)
+            .collect();
+        fans.sort_by_key(|fan| (fan.count, fan.nth));
+        assert_eq!(
+            fans,
+            [
+                Fan::LONE,
+                Fan { nth: 0, count: 2 },
+                Fan { nth: 1, count: 2 }
+            ]
+        );
+
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let slot = |app: &App, id: u64| {
+            let entity = app.world().resource::<ViewIndex>().tokens[&TokenId::new(id)];
+            app.world()
+                .get::<Transform>(entity)
+                .unwrap()
+                .translation
+                .truncate()
+        };
+        let slots = [slot(&app, 1), slot(&app, 2)];
+        handle.push(
+            json!({"method": "launched", "params": {
+                "transition": "Bond", "consumed": [["Radicals", "1"], ["Radicals", "2"]],
+                "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+        let routes: Vec<(TokenId, Vec<Vec2>)> = departing
+            .iter(app.world())
+            .map(|(departing, tween)| (departing.token, tween.points().collect()))
+            .collect();
+        assert_eq!(routes.len(), 2);
+        for (nth, id) in [1, 2].into_iter().enumerate() {
+            let (_, route) = routes
+                .iter()
+                .find(|(token, _)| *token == TokenId::new(id))
+                .expect("it departs");
+            assert_eq!(
+                *route,
+                route_in(&layout, slots[nth], RADICALS, BOND, nth).unwrap(),
+                "token {id} along edge {nth}"
+            );
+        }
     }
 }

@@ -32,10 +32,12 @@ struct Built {
 }
 
 /// The shop, as the runners carry it ([`SHOP_PLACES`]). Every place holds
-/// strings and starts empty, every one serializable so that the wire's
-/// `inject` reaches it. `Price Order` takes the front order and surveys
-/// `Promotions`, writing the order to `Priced` and one discount per
-/// promotion to `Discounts Applied`.
+/// strings and starts empty, every one serializable, and `Orders` and
+/// `Promotions`, where orders and promotions come in, are its ports, the
+/// only places of the closed shop that a `put` or the wire's `inject`
+/// reaches. `Price Order` takes the front order and surveys `Promotions`,
+/// writing the order to `Priced` and one discount per promotion to
+/// `Discounts Applied`.
 fn build_shop() -> Built {
     let mut b = NetBuilder::new();
     let places = SHOP_PLACES.map(|name| b.place::<String>(name));
@@ -43,6 +45,8 @@ fn build_shop() -> Built {
         b.serializable(place);
     }
     let [orders, promotions, priced, discounts_applied] = places;
+    b.port(orders);
+    b.port(promotions);
     b.transition(
         "Price Order",
         (TakeEdge(orders), SurveyEdge(promotions)),
@@ -63,7 +67,8 @@ fn build_shop() -> Built {
 
 /// The traffic light, as the runners carry it ([`TRAFFIC_LIGHT_PLACES`]),
 /// as petritype-rs `petritype/examples/traffic_light/net.rs` builds it.
-/// Every place holds strings, every one serializable. The light is one
+/// Every place holds strings, every one serializable, and `Waiting`, where
+/// cars come in, is its port. The light is one
 /// place, `Light`, holding one token whose value is the colour; it starts
 /// `"red"`. `Go`, guarded on green and someone waiting, drains `Waiting`
 /// and reads `Light` through a snapshot, writing the cars to `Passed`;
@@ -84,6 +89,7 @@ fn build_light(go_waits_for_a_car: bool) -> Built {
         b.serializable(place);
     }
     let [light, waiting, passed] = places;
+    b.port(waiting);
     b.seed(light, ["red".to_owned()]);
     b.transition(
         "Go",

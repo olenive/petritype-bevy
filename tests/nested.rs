@@ -22,7 +22,7 @@ use common::*;
 use petritype::Stepping;
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
-    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, PathStep, PlaceView, PortRing,
+    OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, PathStep, PlaceLine, PlaceView,
     SidePanel, ToBevy, TokenFilter, Transport, Tween,
 };
 
@@ -464,17 +464,23 @@ fn descend_reads_the_inner_net_by_its_nested_id_and_rebuilds_the_view() {
     assert_eq!(params, json!({"id": "1", "nested_id": CABIN}));
 }
 
-/// The places that wear a port's second ring ([`PortRing`]): the canvas's
-/// for `pane` `None`, or those of that pane's drawing.
-fn rung(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
+/// The places outlined with `line` ([`PlaceLine`]): the canvas's for
+/// `pane` `None`, or those of that pane's drawing.
+fn drawn_with(app: &mut App, pane: Option<Entity>, line: PlaceLine) -> HashSet<PlaceId> {
     let mut query = app
         .world_mut()
-        .query_filtered::<(&PlaceView, Option<&InPane>), With<PortRing>>();
+        .query::<(&PlaceView, &PlaceLine, Option<&InPane>)>();
     query
         .iter(app.world())
-        .filter(|(_, in_pane)| in_pane.map(|in_pane| in_pane.0) == pane)
-        .map(|(view, _)| view.id)
+        .filter(|(_, drawn, in_pane)| **drawn == line && in_pane.map(|in_pane| in_pane.0) == pane)
+        .map(|(view, ..)| view.id)
         .collect()
+}
+
+/// The places drawn dotted, a port's outline: the canvas's for `pane`
+/// `None`, or those of that pane's drawing.
+fn dotted(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
+    drawn_with(app, pane, PlaceLine::Dotted)
 }
 
 /// The city with `Platform@Depot` marked a port, as a runner shows the
@@ -495,14 +501,14 @@ fn cabin_with_ports(door: u64) -> Value {
     cabin
 }
 
-/// Every net shows its own ports on the wire since 2026-11-23 (protocol
-/// §5.1), the loaded net and a net a token carries as a subnet always has,
-/// and the viewer rings them over a connection as it does in process: the
+/// Every net shows its own ports on the wire (protocol §5.1), and the
+/// viewer draws them dotted over a connection as it does in process: the
 /// city's platform on the canvas, the cabin's door and seats once the
 /// canvas descends into the bus, the platform again back up, and the
-/// cabin's two in the side panel opened on the bus.
+/// cabin's two in the side panel opened on the bus. Neither net declares
+/// itself open, so every other place is solid.
 #[test]
-fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_rung_over_a_connection() {
+fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_dotted_over_a_connection() {
     let (mut app, handle) = scripted(Some("transit"));
     connect(
         &mut app,
@@ -511,7 +517,12 @@ fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_rung_over_a_connection() 
         python_load(1),
         city_with_a_port(3),
     );
-    assert_eq!(rung(&mut app, None), HashSet::from([PLATFORM]));
+    assert_eq!(dotted(&mut app, None), HashSet::from([PLATFORM]));
+    assert_eq!(
+        drawn_with(&mut app, None, PlaceLine::Solid),
+        HashSet::from([DEPOT, IN_TRANSIT])
+    );
+    assert!(drawn_with(&mut app, None, PlaceLine::Dashed).is_empty());
 
     take_requests(&handle);
     assert!(remote_mut(&mut app).descend(DEPOT, token(BUS)));
@@ -520,12 +531,12 @@ fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_rung_over_a_connection() 
     respond(&handle, &id, cabin_with_ports(3));
     update(&mut app);
     assert_eq!(remote(&app).net_name(), Some("cabin"));
-    assert_eq!(rung(&mut app, None), HashSet::from([DOOR, SEATS]));
+    assert_eq!(dotted(&mut app, None), HashSet::from([DOOR, SEATS]));
 
     assert!(remote_mut(&mut app).ascend());
     update(&mut app);
     assert_eq!(remote(&app).net_name(), Some("transit"));
-    assert_eq!(rung(&mut app, None), HashSet::from([PLATFORM]));
+    assert_eq!(dotted(&mut app, None), HashSet::from([PLATFORM]));
 
     // The side panel on the bus, in an app of its own, so that its view is
     // the panel's alone.
@@ -546,11 +557,78 @@ fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_rung_over_a_connection() 
     update(&mut app);
     update(&mut app);
     let pane = panel(&app).pane().expect("the panel's pane");
-    assert_eq!(rung(&mut app, Some(pane)), HashSet::from([DOOR, SEATS]));
+    assert_eq!(dotted(&mut app, Some(pane)), HashSet::from([DOOR, SEATS]));
     assert_eq!(
-        rung(&mut app, None),
+        dotted(&mut app, None),
         HashSet::from([PLATFORM]),
         "the canvas keeps the city's"
+    );
+}
+
+/// `net` declared open, as its topology says it with `open: true`
+/// (protocol §5.1).
+fn declared_open(mut net: Value) -> Value {
+    net["topology"]["open"] = json!(true);
+    net
+}
+
+/// A remote net declared open has its places but its ports drawn dashed,
+/// and a port dotted, the port's pattern winning: the city on the canvas,
+/// and the cabin, declared open too, once the canvas descends into the bus
+/// and in the side panel opened on it. Each net's own topology says it,
+/// so the open city around a closed cabin draws the cabin's places solid.
+#[test]
+fn a_remote_net_declared_open_is_dashed_on_the_canvas_and_in_the_side_panel() {
+    let (mut app, handle) = scripted(Some("transit"));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        declared_open(city_with_a_port(3)),
+    );
+    assert_eq!(
+        drawn_with(&mut app, None, PlaceLine::Dashed),
+        HashSet::from([DEPOT, IN_TRANSIT])
+    );
+    assert_eq!(dotted(&mut app, None), HashSet::from([PLATFORM]));
+
+    // Into the bus, whose cabin marks its door a port and declares
+    // nothing: closed, whatever the city around it declares.
+    take_requests(&handle);
+    assert!(remote_mut(&mut app).descend(DEPOT, token(BUS)));
+    let (id, _) = one_request(&handle, "get_state");
+    let mut cabin = cabin(3);
+    cabin["topology"]["places"][DOOR.index() as usize]["port"] = json!(true);
+    respond(&handle, &id, cabin.clone());
+    update(&mut app);
+    assert_eq!(remote(&app).net_name(), Some("cabin"));
+    assert!(drawn_with(&mut app, None, PlaceLine::Dashed).is_empty());
+    assert_eq!(dotted(&mut app, None), HashSet::from([DOOR]));
+
+    // The cabin declared open, in the side panel of an app of its own.
+    let (mut app, handle) = scripted(Some("transit"));
+    connect(
+        &mut app,
+        &handle,
+        rust_describe(),
+        python_load(1),
+        city_with_a_port(3),
+    );
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    select(&mut app, bus_selected());
+    update(&mut app);
+    let (id, _) = one_view_read(&handle);
+    respond(&handle, &id, declared_open(cabin));
+    update(&mut app);
+    update(&mut app);
+    let pane = panel(&app).pane().expect("the panel's pane");
+    let others = HashSet::from([SEATS, PlaceId::new(2), PlaceId::new(3)]);
+    assert_eq!(drawn_with(&mut app, Some(pane), PlaceLine::Dashed), others);
+    assert_eq!(dotted(&mut app, Some(pane)), HashSet::from([DOOR]));
+    assert!(
+        drawn_with(&mut app, None, PlaceLine::Dashed).is_empty(),
+        "the closed city on the canvas stays solid"
     );
 }
 
@@ -2098,13 +2176,17 @@ fn the_rust_runners_lines_count_and_descend_into_the_bus() {
 
 // ----- a net in process ----------------------------------------------------------
 
-/// A yard of bare nets: each token of `Yard` is a net with a `Cargo` place.
+/// A yard of bare nets: each token of `Yard` is a net whose `Cargo` is
+/// its port. The yard declares itself open, so that the program reaches
+/// the nets inside it, at their ports.
 fn yard() -> (Net, petritype::PlaceRef<Net>, petritype::PlaceRef<u32>) {
     let mut inner = NetBuilder::new();
     let cargo = inner.place::<u32>("Cargo");
+    inner.port(cargo);
     inner.seed(cargo, [1, 2, 3]);
     let inner = inner.build().expect("the inner net builds");
     let mut b = NetBuilder::new();
+    b.open();
     let yard = b.place_nested::<Net>("Yard");
     let gate = b.place::<u32>("Gate");
     b.seed(yard, [inner]);

@@ -15,8 +15,10 @@
 //! empty place, a drain, a survey or a read-all ([`Arrowhead`]). An edge
 //! that names the ports it reaches in its tokens' nets has them written
 //! beside it, halfway along, `reaches Orders In` ([`EdgeReach`],
-//! [`reach_text`]), and a place its net marks a port has a second ring
-//! ([`PortRing`]). Every colour comes from the [`Theme`]'s palette.
+//! [`reach_text`]). A place's outline is solid, dotted for a port of its
+//! own net, dashed for another place of a net declared open ([`PlaceLine`]);
+//! a group's frame is dotted. Every colour comes from the [`Theme`]'s
+//! palette.
 //!
 //! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
@@ -63,7 +65,7 @@ use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
     CountShown, Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView,
-    GroupFlash, GroupView, InPane, PlaceState, PlaceView, PortRing, SubnetFlash, TokenColour,
+    GroupFlash, GroupView, InPane, PlaceLine, PlaceState, PlaceView, SubnetFlash, TokenColour,
     TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
 };
 
@@ -73,20 +75,21 @@ const TIP_LENGTH: f32 = 10.0;
 const GHOST_FILL: f32 = 0.45;
 /// How much of an edge's alpha an edge that crosses a group's frame keeps.
 const CROSS_GROUP_ALPHA: f32 = 0.45;
-/// How many dashes a ghost's outline is drawn with.
-const GHOST_DASHES: usize = 10;
-/// How long one dash of a keyed edge is, and the gap after it, in world
-/// units.
+/// How wide a ghost's outline is, in pixels: half a place outline's, the
+/// gizmos' default two, so that a ghost stays quiet beside the place it
+/// stands for.
+const GHOST_LINE_WIDTH: f32 = 1.0;
+/// How many straight segments a circle's outline is drawn with.
+const OUTLINE_SEGMENTS: u32 = 64;
+/// How long one dash is, and the gap after it, in world units: a keyed
+/// edge's, and the outline of a place of a net declared open.
 const DASH: f32 = 7.0;
-/// How long one dot of a read edge is, in world units: short enough beside
-/// a [`DASH`] to read as a dot.
+/// How long one dot is, in world units: short enough beside a [`DASH`] to
+/// read as a dot. A read edge's, a port's outline and a group's frame.
 const DOT: f32 = 2.0;
-/// The gap after a read edge's dot, and after a read-where's dash, in world
-/// units.
+/// The gap after a dot, and after a read-where's dash, in world units:
+/// twice the dot, so that the gaps show as clearly as the dots.
 const DOT_GAP: f32 = 4.0;
-/// How long one dash of a group's frame is, and the gap after it, in world
-/// units: longer than a keyed edge's, since a frame is much larger.
-const FRAME_DASH: f32 = 14.0;
 /// The radius of the rounded corners of a group's frame.
 const FRAME_CORNER: f32 = 14.0;
 /// How wide the ring round a token that holds nets is, in world units: at
@@ -354,7 +357,8 @@ impl Plugin for RenderPlugin {
             DividerPlugin,
             LegendPlugin,
         ));
-        app.init_gizmo_group::<EdgeGizmos>();
+        app.init_gizmo_group::<EdgeGizmos>()
+            .init_gizmo_group::<GhostGizmos>();
         app.add_systems(
             Update,
             ring_history_discs
@@ -427,6 +431,8 @@ fn setup_render(
 ) {
     let (edge_gizmos, _) = gizmo_store.config_mut::<EdgeGizmos>();
     edge_gizmos.render_layers = RenderLayers::layer(EDGE_LAYER);
+    let (ghost_gizmos, _) = gizmo_store.config_mut::<GhostGizmos>();
+    ghost_gizmos.line.width = GHOST_LINE_WIDTH;
     let palette = theme.palette();
     commands.insert_resource(ViewAssets::new(
         &mut meshes,
@@ -605,11 +611,11 @@ pub(crate) fn rounded_outline(size: Vec2, corner: f32) -> Vec<Vec2> {
 }
 
 /// Draws the outline of a box of `size` centred on `centre`, its corners
-/// rounded to `corner`, dashed: [`FRAME_DASH`] on, [`FRAME_DASH`] off, all
-/// the way round. A group's frame, or a closed group's box (DESIGN §3.13),
-/// dashed so that it does not read as a subnet place's box, whose outline
-/// is solid.
-pub(crate) fn dashed_rounded_rect<G: GizmoConfigGroup>(
+/// rounded to `corner`, dotted all the way round ([`Line::Dotted`]): a
+/// group's frame, or a closed group's box (DESIGN §3.13), as the
+/// libraries' Graphviz drawings draw a group, and never solid like a
+/// subnet place's box.
+pub(crate) fn dotted_rounded_rect<G: GizmoConfigGroup>(
     gizmos: &mut GizmoBuffer<G, ()>,
     centre: Vec2,
     size: Vec2,
@@ -623,7 +629,7 @@ pub(crate) fn dashed_rounded_rect<G: GizmoConfigGroup>(
     if let Some(&first) = points.first() {
         points.push(first);
     }
-    dashes(gizmos, &points, FRAME_DASH, colour);
+    broken_round(gizmos, &points, DOTTED, colour);
 }
 
 /// A place's circle, its name and its count text, on `entity`: for a
@@ -873,7 +879,7 @@ fn attach_group_visuals(
 pub(crate) struct GroupCountText;
 
 /// A closed group's box on `entity`, which sits at its centre: a fill with
-/// rounded corners, under the dashed outline `draw_net` draws, the group's
+/// rounded corners, under the dotted outline `draw_net` draws, the group's
 /// name as its title and the count under it, where the layout left room
 /// for them.
 fn group_box_visuals(
@@ -1924,32 +1930,43 @@ pub(crate) fn history_count(
 fn draw_edges(
     mut gizmos: Gizmos,
     mut edge_gizmos: Gizmos<EdgeGizmos>,
+    mut ghost_gizmos: Gizmos<GhostGizmos>,
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
     edges: Query<&EdgeView, Without<InPane>>,
     nodes: ArrowNodes,
-    places: Query<(&GlobalTransform, &PlaceView, Has<PortRing>), Without<InPane>>,
+    places: Query<(&GlobalTransform, &PlaceView, Option<&PlaceLine>), Without<InPane>>,
     ghosts: Query<&GlobalTransform, (With<GhostView>, Without<InPane>)>,
 ) {
+    let palette = theme.palette();
     draw_net(
         &mut gizmos,
         &mut edge_gizmos,
         &layout,
-        &theme.palette(),
+        &palette,
         edges.iter(),
         &nodes,
-        places
-            .iter()
-            .map(|(at, view, ring)| (view.id, at.translation().truncate(), ring)),
-        ghosts.iter().map(|at| at.translation().truncate()),
+        places.iter().map(|(at, view, line)| {
+            (
+                view.id,
+                at.translation().truncate(),
+                line.copied().unwrap_or_default(),
+            )
+        }),
         Vec2::ZERO,
+    );
+    draw_ghosts(
+        &mut ghost_gizmos,
+        &layout,
+        &palette,
+        ghosts.iter().map(|at| at.translation().truncate()),
     );
 }
 
-/// Draws one drawing's group frames and closed groups' boxes, dashed,
-/// place and ghost outlines (with `outlines`) and edges (with
-/// `edges_with`), its layout's positions shifted by `origin`: the canvas's
-/// at the world's origin, a pane's at its own.
+/// Draws one drawing's group frames and closed groups' boxes, dotted, and
+/// its places' outlines, each by its [`PlaceLine`] (with `outlines`), and
+/// edges (with `edges_with`), its layout's positions shifted by `origin`:
+/// the canvas's at the world's origin, a pane's at its own.
 ///
 /// Each edge is drawn through the points [`route::arrow`] gives for its
 /// two nodes, read from their own translations, which are their layout
@@ -1958,23 +1975,21 @@ fn draw_edges(
 /// same way, from or to its box.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
-    outlines: &mut Gizmos<A>,
-    edges_with: &mut Gizmos<B>,
+    outlines: &mut GizmoBuffer<A, ()>,
+    edges_with: &mut GizmoBuffer<B, ()>,
     layout: &Layout,
     palette: &Palette,
     edges: impl Iterator<Item = &'a EdgeView>,
     nodes: &ArrowNodes,
-    places: impl Iterator<Item = (PlaceId, Vec2, bool)>,
-    ghosts: impl Iterator<Item = Vec2>,
+    places: impl Iterator<Item = (PlaceId, Vec2, PlaceLine)>,
     origin: Vec2,
 ) {
-    // An open group's frame, dashed so that it does not read as a subnet
-    // place's box, under the nodes; a closed group's box, dashed too, over
-    // its fill, in the places' outline colour, since it stands for nodes
-    // (DESIGN §3.13).
+    // An open group's frame, dotted, under the nodes; a closed group's box,
+    // dotted too, over its fill, in the places' outline colour, since it
+    // stands for nodes (DESIGN §3.13).
     for name in layout.group_names() {
         if let Some(bounds) = layout.group_bounds(name).map(ToBevy::to_bevy) {
-            dashed_rounded_rect(
+            dotted_rounded_rect(
                 edges_with,
                 origin + bounds.center(),
                 bounds.size(),
@@ -1982,7 +1997,7 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
                 palette.group_frame,
             );
         } else if let Some(drawn) = layout.group_box(name) {
-            dashed_rounded_rect(
+            dotted_rounded_rect(
                 outlines,
                 origin + drawn.centre.to_bevy(),
                 drawn.size.to_bevy(),
@@ -1991,31 +2006,16 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
             );
         }
     }
-    for (place, centre, ring) in places {
-        place_outline(outlines, layout, place, centre, 0.0, palette.place_outline);
-        // A port seen from inside its subnet: a second ring, the border.
-        if ring {
-            place_outline(
-                outlines,
-                layout,
-                place,
-                centre,
-                PORT_RING_GAP,
-                palette.place_outline,
-            );
-        }
-    }
-    // A ghost's outline is dashed, and thinner than a place's.
-    let outline = palette.place_outline.with_alpha(0.7);
-    for centre in ghosts {
-        let step = std::f32::consts::TAU / GHOST_DASHES as f32;
-        for k in 0..GHOST_DASHES {
-            let from = k as f32 * step;
-            let points = (0..=3).map(|i| {
-                let angle = from + step * 0.6 * i as f32 / 3.0;
-                centre + Vec2::from_angle(angle) * layout.ghost_radius
-            });
-            outlines.linestrip_2d(points, outline);
+    for (place, centre, line) in places {
+        let colour = palette.place_outline;
+        match line {
+            PlaceLine::Solid => place_outline(outlines, layout, place, centre, 0.0, colour),
+            PlaceLine::Dashed => {
+                broken_place_outline(outlines, layout, place, centre, DASHED, colour)
+            }
+            PlaceLine::Dotted => {
+                broken_place_outline(outlines, layout, place, centre, DOTTED, colour)
+            }
         }
     }
     for edge in edges {
@@ -2027,17 +2027,67 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     }
 }
 
-/// How far outside a port's own outline its second ring is drawn, inside
-/// its subnet (DESIGN §3.12).
-const PORT_RING_GAP: f32 = 5.0;
+/// The gizmos a ghost's outline is drawn with, thin ([`GHOST_LINE_WIDTH`]),
+/// on the places' render layer.
+#[derive(Debug, Default, Reflect, GizmoConfigGroup)]
+pub(crate) struct GhostGizmos;
 
-/// The outline of `place` at `centre`, grown by `grow` all round: a circle
-/// of the place's own radius (a port's circle's is smaller than a place's),
-/// or a subnet place's box with its rounded corners (DESIGN §3.12). What
-/// every ring around a place is drawn with: its outline, the selection, a
-/// lit node, an outer touch.
+/// Draws each ghost (DESIGN §3.13) at its centre in `ghosts`: one thin,
+/// faint, solid circle of the ghost's radius, solid since a dashed one
+/// would read as a place of a net declared open.
+pub(crate) fn draw_ghosts<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    layout: &Layout,
+    palette: &Palette,
+    ghosts: impl Iterator<Item = Vec2>,
+) {
+    let outline = palette.place_outline.with_alpha(0.7);
+    for centre in ghosts {
+        gizmos
+            .circle_2d(centre, layout.ghost_radius, outline)
+            .resolution(OUTLINE_SEGMENTS);
+    }
+}
+
+/// Draws the outline of `place` at `centre` broken by `pattern`, at the
+/// place's own size, one outline and nothing beside it, the pattern fitted
+/// to close round it without a seam ([`broken_round`]).
+fn broken_place_outline<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    layout: &Layout,
+    place: PlaceId,
+    centre: Vec2,
+    pattern: &[[f32; 2]],
+    colour: Color,
+) {
+    let mut points: Vec<Vec2> = match layout.subnet_box(place) {
+        Some(drawn) => rounded_outline(drawn.size.to_bevy(), drawn.corner_radius)
+            .into_iter()
+            .map(|point| centre + point)
+            .collect(),
+        None => {
+            let radius = layout.radius_of_place(place).unwrap_or(layout.place_radius);
+            (0..OUTLINE_SEGMENTS)
+                .map(|k| {
+                    let angle = std::f32::consts::TAU * k as f32 / OUTLINE_SEGMENTS as f32;
+                    centre + Vec2::from_angle(angle) * radius
+                })
+                .collect()
+        }
+    };
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    broken_round(gizmos, &points, pattern, colour);
+}
+
+/// The outline of `place` at `centre`, grown by `grow` all round, solid: a
+/// circle of the place's own radius (a port's circle's is smaller than a
+/// place's), or a subnet place's box with its rounded corners (DESIGN
+/// §3.12). What every ring around a place is drawn with: its outline, the
+/// selection, a lit node, an outer touch.
 pub(crate) fn place_outline<G: GizmoConfigGroup>(
-    gizmos: &mut Gizmos<G>,
+    gizmos: &mut GizmoBuffer<G, ()>,
     layout: &Layout,
     place: PlaceId,
     centre: Vec2,
@@ -2058,7 +2108,7 @@ pub(crate) fn place_outline<G: GizmoConfigGroup>(
             let radius = layout.radius_of_place(place).unwrap_or(layout.place_radius);
             gizmos
                 .circle_2d(centre, radius + grow, colour)
-                .resolution(64);
+                .resolution(OUTLINE_SEGMENTS);
         }
     }
 }
@@ -2139,13 +2189,12 @@ pub(crate) enum Line {
     /// survey, every output edge, and a closed group's arrow of edges of
     /// more than one kind.
     Solid,
-    /// Dashes, [`DASH`] on and [`DASH`] off: a keyed edge that takes or
-    /// mutates the oldest token its filter accepts (`TakeWhere`,
-    /// `MutateWhere`).
+    /// Dashes, [`DASHED`]: a keyed edge that takes or mutates the oldest
+    /// token its filter accepts (`TakeWhere`, `MutateWhere`).
     Dashed,
-    /// Dots, [`DOT`] on and [`DOT_GAP`] off: a read edge that is not keyed
-    /// (`Read`, `ReadAll`), which lends its tokens to look at. Its colour
-    /// is a snapshot's and a mutation's, and the dots tell it from both.
+    /// Dots, [`DOTTED`]: a read edge that is not keyed (`Read`,
+    /// `ReadAll`), which lends its tokens to look at. Its colour is a
+    /// snapshot's and a mutation's, and the dots tell it from both.
     Dotted,
     /// A dash and a dot by turns, each followed by [`DOT_GAP`]: a
     /// read-where, a read edge that is keyed.
@@ -2173,8 +2222,8 @@ impl Line {
     fn pattern(self) -> Option<&'static [[f32; 2]]> {
         match self {
             Line::Solid => None,
-            Line::Dashed => Some(&[[DASH, DASH]]),
-            Line::Dotted => Some(&[[DOT, DOT_GAP]]),
+            Line::Dashed => Some(DASHED),
+            Line::Dotted => Some(DOTTED),
             Line::DashDotted => Some(&[[DASH, DOT_GAP], [DOT, DOT_GAP]]),
         }
     }
@@ -2243,6 +2292,7 @@ pub(crate) type ArrowNodes<'w, 's> = Query<
 
 /// The points an edge is drawn through, in its drawing's own coordinates
 /// (a pane's relative to its root): [`route::arrow`] between its two nodes,
+/// fanned out from the others joining them by its [`Fan`](crate::Fan),
 /// from their own translations, which are their layout positions, a closed
 /// group's box at its centre (DESIGN §3.13). `None` for an edge whose nodes
 /// are gone.
@@ -2268,11 +2318,16 @@ pub(crate) fn drawn_arrow(
     let (to, to_place, to_ghost, to_group) = nodes.get(edge.to).ok()?;
     Some(route::arrow(
         layout,
-        from.translation.truncate(),
-        shape_of(from_place, from_ghost, from_group),
-        to.translation.truncate(),
-        shape_of(to_place, to_ghost, to_group),
+        (
+            from.translation.truncate(),
+            shape_of(from_place, from_ghost, from_group),
+        ),
+        (
+            to.translation.truncate(),
+            shape_of(to_place, to_ghost, to_group),
+        ),
         edge.back,
+        edge.fan,
     ))
 }
 
@@ -2334,15 +2389,38 @@ pub(crate) fn outer_ring<G: GizmoConfigGroup>(
     }
 }
 
-/// Draws the polyline through `points` dashed: `dash` on, `dash` off,
-/// carried across its corners.
-fn dashes<G: GizmoConfigGroup>(
+/// Dashes, [`DASH`] on and [`DASH`] off: a keyed edge's line and the
+/// outline of a place of a net declared open, the libraries' Graphviz
+/// `dashed`.
+const DASHED: &[[f32; 2]] = &[[DASH, DASH]];
+/// Dots, [`DOT`] on and [`DOT_GAP`] off: a read edge's line, a port's
+/// outline and a group's frame, the libraries' Graphviz `dotted`.
+const DOTTED: &[[f32; 2]] = &[[DOT, DOT_GAP]];
+
+/// Draws the closed polyline through `points`, its first point again last,
+/// broken by `pattern` with every length stretched or shrunk alike so that
+/// a whole number of its periods, at least one, goes round it: the pattern
+/// closes where it starts, without a seam.
+fn broken_round<G: GizmoConfigGroup>(
     gizmos: &mut GizmoBuffer<G, ()>,
     points: &[Vec2],
-    dash: f32,
+    pattern: &[[f32; 2]],
     colour: Color,
 ) {
-    broken(gizmos, points, &[[dash, dash]], colour);
+    let perimeter: f32 = points
+        .windows(2)
+        .map(|pair| pair[0].distance(pair[1]))
+        .sum();
+    let period: f32 = pattern.iter().flatten().sum();
+    if perimeter <= 0.0 || period <= 0.0 {
+        return;
+    }
+    let scale = perimeter / ((perimeter / period).round().max(1.0) * period);
+    let fitted: Vec<[f32; 2]> = pattern
+        .iter()
+        .map(|[stroke, gap]| [stroke * scale, gap * scale])
+        .collect();
+    broken(gizmos, points, &fitted, colour);
 }
 
 /// Draws the polyline through `points` broken by `pattern`: each pair a
@@ -2367,7 +2445,8 @@ fn broken<G: GizmoConfigGroup>(
         while left > 0.0 {
             let step = (length(at) - into).min(left);
             let next = from + direction * step;
-            if at % 2 == 0 {
+            // A stroke rounding leaves at a closed outline's end is no stroke.
+            if at % 2 == 0 && step > 1e-3 {
                 gizmos.line_2d(from, next, colour);
             }
             into += step;
@@ -3185,44 +3264,94 @@ mod tests {
             .fold(f32::MAX, f32::min)
     }
 
-    #[test]
-    fn a_groups_frame_is_dashed_all_the_way_round_its_rounded_outline() {
-        let (centre, size) = (Vec2::new(50.0, -20.0), Vec2::new(300.0, 120.0));
-        let mut gizmos = GizmoBuffer::<EdgeGizmos, ()>::new();
-        dashed_rounded_rect(&mut gizmos, centre, size, FRAME_CORNER, Color::WHITE);
-        let lines: Vec<[Vec2; 2]> = gizmos
+    /// Each run of `lines` drawn end to end, in order, as one stroke: where
+    /// it starts and ends, and how long it is along the lines. A stroke
+    /// that turns a corner of its polyline is two lines meeting there.
+    fn strokes(lines: &[[Vec2; 2]]) -> Vec<(Vec2, Vec2, f32)> {
+        let mut runs: Vec<(Vec2, Vec2, f32)> = Vec::new();
+        for &[a, b] in lines {
+            match runs.last_mut() {
+                Some((_, end, length)) if end.distance(a) < 1e-3 => {
+                    *end = b;
+                    *length += a.distance(b);
+                }
+                _ => runs.push((a, b, a.distance(b))),
+            }
+        }
+        runs
+    }
+
+    /// Asserts that `lines` are the closed outline through `outline` (its
+    /// first point again last) broken by `[stroke, gap]` fitted to close
+    /// round it: every line on the outline, as many strokes as whole
+    /// periods go round, at least one, each as long as the fitted stroke,
+    /// so that none is cut short at a seam.
+    #[track_caller]
+    fn assert_broken_round(lines: &[[Vec2; 2]], outline: &[Vec2], [stroke, gap]: [f32; 2]) {
+        for [a, b] in lines {
+            assert!(
+                off(outline, *a) < 1e-3 && off(outline, *b) < 1e-3,
+                "{a} {b}"
+            );
+            assert!(off(outline, a.lerp(*b, 0.5)) < 0.5, "{a} {b}");
+        }
+        let perimeter: f32 = outline
+            .windows(2)
+            .map(|pair| pair[0].distance(pair[1]))
+            .sum();
+        let periods = (perimeter / (stroke + gap)).round().max(1.0);
+        let fitted = stroke * perimeter / (periods * (stroke + gap));
+        let runs = strokes(lines);
+        assert_eq!(runs.len() as f32, periods, "{perimeter} round");
+        for (from, to, length) in &runs {
+            assert!(
+                (length - fitted).abs() < 1e-2,
+                "{from} to {to}: {length}, not {fitted}"
+            );
+        }
+    }
+
+    /// The strips `gizmos` holds, each as its points: Bevy parts one strip
+    /// from the next with a point of NaN.
+    fn strips_of<G: GizmoConfigGroup>(gizmos: &GizmoBuffer<G, ()>) -> Vec<Vec<Vec2>> {
+        gizmos
+            .strip_positions
+            .split(|point| point.is_nan())
+            .filter(|strip| !strip.is_empty())
+            .map(|strip| strip.iter().map(|point| point.truncate()).collect())
+            .collect()
+    }
+
+    /// The lines `gizmos` holds, each as its two ends.
+    fn lines_of<G: GizmoConfigGroup>(gizmos: &GizmoBuffer<G, ()>) -> Vec<[Vec2; 2]> {
+        gizmos
             .list_positions
             .chunks(2)
             .map(|ends| [ends[0].truncate(), ends[1].truncate()])
-            .collect();
-        assert!(gizmos.strip_positions.is_empty(), "dashes, no strip");
+            .collect()
+    }
+
+    #[test]
+    fn a_groups_frame_is_dotted_all_the_way_round_its_rounded_outline() {
+        let (centre, size) = (Vec2::new(50.0, -20.0), Vec2::new(300.0, 120.0));
+        let mut gizmos = GizmoBuffer::<EdgeGizmos, ()>::new();
+        dotted_rounded_rect(&mut gizmos, centre, size, FRAME_CORNER, Color::WHITE);
+        let lines = lines_of(&gizmos);
+        assert!(gizmos.strip_positions.is_empty(), "dots, no strip");
         let mut outline: Vec<Vec2> = rounded_outline(size, FRAME_CORNER)
             .into_iter()
             .map(|point| centre + point)
             .collect();
         outline.push(outline[0]);
-        // Every dash lies on the rounded outline, which keeps clear of the
-        // square corners.
-        for [a, b] in &lines {
-            assert!(off(&outline, *a) < 1e-3 && off(&outline, *b) < 1e-3);
-            assert!(off(&outline, a.lerp(*b, 0.5)) < 0.5, "{a} {b}");
-        }
+        // Every dot lies on the rounded outline, which keeps clear of the
+        // square corners, and the dots close round it with no seam.
         let corner = centre + size / 2.0;
         assert!(
             lines
                 .iter()
                 .all(|[a, b]| a.distance(corner) > 3.0 && b.distance(corner) > 3.0)
         );
-        // As much drawn as left out, all the way round.
-        let perimeter: f32 = outline
-            .windows(2)
-            .map(|pair| pair[0].distance(pair[1]))
-            .sum();
-        let drawn: f32 = lines.iter().map(|[a, b]| a.distance(*b)).sum();
-        assert!(
-            (drawn / perimeter - 0.5).abs() < 0.05,
-            "{drawn} of {perimeter}"
-        );
+        assert_broken_round(&lines, &outline, [DOT, DOT_GAP]);
         for side in [
             centre + Vec2::new(0.0, size.y / 2.0),
             centre + Vec2::new(size.x / 2.0, 0.0),
@@ -3232,40 +3361,154 @@ mod tests {
             assert!(
                 lines
                     .iter()
-                    .any(|[a, b]| a.distance(side) < 2.0 * FRAME_DASH
-                        || b.distance(side) < 2.0 * FRAME_DASH),
-                "a dash near {side}"
+                    .any(|[a, b]| a.distance(side) < DOT + DOT_GAP
+                        || b.distance(side) < DOT + DOT_GAP),
+                "a dot near {side}"
             );
         }
-        // Many dashes, each no longer than one dash.
-        let gaps = lines
-            .windows(2)
-            .filter(|pair| pair[0][1] != pair[1][0])
-            .count();
-        assert!(
-            gaps as f32 > perimeter / (2.0 * FRAME_DASH) - 2.0,
-            "{gaps} gaps"
+    }
+
+    /// What `draw_net` draws with its outline gizmos for `places` in a
+    /// default layout, with no edges and no groups: its lines and strips.
+    fn outlines_drawn(places: Vec<(PlaceId, Vec2, PlaceLine)>) -> GizmoBuffer<EdgeGizmos, ()> {
+        let mut world = World::new();
+        world
+            .run_system_once(move |nodes: ArrowNodes| {
+                let (mut outlines, mut edges) = (GizmoBuffer::new(), GizmoBuffer::new());
+                draw_net::<EdgeGizmos, EdgeGizmos>(
+                    &mut outlines,
+                    &mut edges,
+                    &Layout::default(),
+                    &Theme::default().palette(),
+                    std::iter::empty(),
+                    &nodes,
+                    places.clone().into_iter(),
+                    Vec2::ZERO,
+                );
+                assert!(edges.list_positions.is_empty() && edges.strip_positions.is_empty());
+                outlines
+            })
+            .unwrap()
+    }
+
+    /// A place's outline by its line, at its own radius and nothing beside
+    /// it: one solid circle for a place of a closed net that is no port,
+    /// dotted for a port, dashed for a place of a net declared open, each
+    /// pattern closing round the circle with no seam.
+    #[test]
+    fn a_places_outline_is_solid_dotted_for_a_port_and_dashed_in_a_net_declared_open() {
+        let layout = Layout::default();
+        let r = layout.place_radius;
+        let [solid, port, open] = [0.0, 200.0, 400.0].map(|x| Vec2::new(x, 30.0));
+        let drawn = outlines_drawn(vec![
+            (PlaceId::new(0), solid, PlaceLine::Solid),
+            (PlaceId::new(1), port, PlaceLine::Dotted),
+            (PlaceId::new(2), open, PlaceLine::Dashed),
+        ]);
+        let (lines, strips) = (lines_of(&drawn), strips_of(&drawn));
+        // The solid one: one strip round its own radius, no stroke.
+        assert_eq!(
+            strips.len(),
+            1,
+            "one solid outline, the closed net's place's"
         );
+        assert!(
+            strips[0]
+                .iter()
+                .all(|p| (p.distance(solid) - r).abs() < 1e-3)
+        );
+        let near = |centre: Vec2| -> Vec<[Vec2; 2]> {
+            lines
+                .iter()
+                .filter(|[a, _]| a.distance(centre) < 2.0 * r)
+                .copied()
+                .collect()
+        };
+        assert!(near(solid).is_empty());
+        let circle = |centre: Vec2| -> Vec<Vec2> {
+            (0..=OUTLINE_SEGMENTS)
+                .map(|k| {
+                    let angle = std::f32::consts::TAU * k as f32 / OUTLINE_SEGMENTS as f32;
+                    centre + Vec2::from_angle(angle) * r
+                })
+                .collect()
+        };
+        // The port dotted, the open net's place dashed, each at the place's
+        // own radius only.
+        for (centre, pattern) in [(port, [DOT, DOT_GAP]), (open, [DASH, DASH])] {
+            let broken = near(centre);
+            assert!(
+                broken
+                    .iter()
+                    .flatten()
+                    .all(|p| (p.distance(centre) - r).abs() < 0.1),
+                "one outline, no second ring"
+            );
+            assert_broken_round(&broken, &circle(centre), pattern);
+        }
+    }
+
+    /// A ghost's outline: one solid circle of its radius, no dash, drawn
+    /// with the thin ghost gizmos.
+    #[test]
+    fn a_ghost_is_one_thin_solid_circle() {
+        use bevy::gizmos::config::GizmoLineConfig;
+
+        let layout = Layout::default();
+        let centre = Vec2::new(10.0, -5.0);
+        let mut gizmos = GizmoBuffer::<GhostGizmos, ()>::new();
+        draw_ghosts(
+            &mut gizmos,
+            &layout,
+            &Theme::default().palette(),
+            std::iter::once(centre),
+        );
+        assert!(gizmos.list_positions.is_empty(), "no dash");
+        let strips = strips_of(&gizmos);
+        assert_eq!(strips.len(), 1);
+        assert!(
+            strips[0]
+                .iter()
+                .all(|p| (p.distance(centre) - layout.ghost_radius).abs() < 1e-3)
+        );
+        assert!(GHOST_LINE_WIDTH < GizmoLineConfig::default().width);
     }
 
     #[test]
     fn a_groups_title_and_its_nodes_names_are_drawn_whole() {
-        use petritype::{NetBuilder, TakeEdge};
+        use serde_json::json;
 
+        use crate::remote::testing::live_on;
         use crate::view::ViewIndex;
 
         // No character in a name means anything: the slashes stay, and the
-        // empty name is a group's like any other.
-        let mut b = NetBuilder::new();
-        let walk = b.group("Walk/Eat");
-        let unnamed = b.group("");
-        let trail = b.place::<u32>("Walk/Trail");
-        let paid = b.place::<u32>("Walk Paid");
-        b.in_group(walk, trail);
-        b.in_group(unnamed, paid);
-        b.transition("Walk/Leg", (TakeEdge(trail),), (paid,), |n: u32| (n,))
-            .group(walk);
-        let mut app = drawn_app(b.build().expect("the net builds"));
+        // empty name is a group's like any other. Both libraries refuse the
+        // empty name at build, so the net comes over a connection, as a
+        // runner from before they did could send it.
+        let (remote, _handle) = live_on(json!({
+            "protocol_version": 2, "runtime": "python", "net": "walk", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "groups": ["Walk/Eat", ""],
+                "places": [
+                    {"name": "Walk/Trail", "group": "Walk/Eat"},
+                    {"name": "Walk Paid", "group": ""},
+                ],
+                "transitions": [{"name": "Walk/Leg", "group": "Walk/Eat"}],
+                "edges": [
+                    {"place": "Walk/Trail", "transition": "Walk/Leg", "direction": "in",
+                     "kind": "take"},
+                    {"place": "Walk Paid", "transition": "Walk/Leg", "direction": "out"},
+                ],
+            },
+            "marking": {"places": {}},
+        }));
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            Theme::default(),
+        );
         // The open drawing: every group in its frame.
         app.world_mut()
             .resource_mut::<crate::ClosedGroups>()
@@ -3525,6 +3768,7 @@ mod tests {
             kind: EdgeViewKind::Input(kind),
             back: false,
             cross_group: false,
+            fan: crate::Fan::LONE,
         };
         let points = [Vec2::new(0.0, 100.0), Vec2::ZERO];
         for theme in [Theme::Light, Theme::Dark] {
@@ -3927,9 +4171,20 @@ mod tests {
     /// [`drawn_app`] under `theme`, its materials in that theme's colours,
     /// and an `Assets<Image>` for the thumbnail's texture.
     fn drawn_app_in(net: petritype::Net, theme: Theme) -> App {
+        drawn_app_of(
+            move |app| {
+                app.insert_resource(crate::mirror::NetRes(net));
+            },
+            theme,
+        )
+    }
+
+    /// [`drawn_app_in`] on the source `source` inserts, a net in process
+    /// or a remote one.
+    fn drawn_app_of(source: impl FnOnce(&mut App), theme: Theme) -> App {
         use bevy::time::TimeUpdateStrategy;
 
-        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::mirror::MirrorPlugin;
         use crate::run::{Executor, Pace};
         use crate::thumbnail::ThumbnailPlugin;
 
@@ -3939,9 +4194,9 @@ mod tests {
                 16,
             )))
             .init_resource::<Assets<Image>>()
-            .add_plugins((MirrorPlugin, ThumbnailPlugin))
-            .insert_resource(NetRes(net))
-            .insert_resource(Executor::Inline)
+            .add_plugins((MirrorPlugin, ThumbnailPlugin));
+        source(&mut app);
+        app.insert_resource(Executor::Inline)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,

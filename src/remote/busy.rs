@@ -8,7 +8,8 @@
 //! the body as a request of its own, and once enough wait the server
 //! refuses every request to the net, the owner's step among them. So from
 //! such an answer until the busy time is over (the next answer of the net,
-//! or an event of it on the stream):
+//! or an event of it on the stream other than a `heartbeat`, which only
+//! says that the body still runs, whatever it names):
 //!
 //! - a read the connection made of its own accord and a busy net refused is
 //!   owed, and asked again no sooner than [`BUSY_RETRY`] after that refusal
@@ -30,7 +31,15 @@
 //! Every other read the connection makes of its own accord (a page of a
 //! place, a count under a projection, a probe of an inner net, a token's
 //! nets, a recorded inner net's first state) is made while it handles an
-//! event of the net, which has ended the busy time already.
+//! event that moves the net, which has ended the busy time already.
+//!
+//! An answer of the net is a success or a refusal with a code of its own.
+//! A refusal a relay could name only by its HTTP status, its body carrying
+//! no `reason`, is the word of the control plane or of something in front
+//! of it, given without asking the net, the control plane's `409` to a step
+//! while another step of the net is in progress among them: it leaves the
+//! busy time, every read owed and its five seconds as they were, and begins
+//! no busy time.
 
 use std::time::Duration;
 
@@ -77,8 +86,9 @@ impl RemoteNet {
         Owed::At(self.now + BUSY_RETRY)
     }
 
-    /// Reads one answer for the busy time: an answer that the net is busy
-    /// begins it, and any other answer of the net ends it.
+    /// Reads one answer of the net for the busy time: an answer that the
+    /// net is busy begins it, and any other ends it. A refusal a relay named
+    /// by its status alone is no answer of the net, and never comes here.
     pub(crate) fn note_busy(&mut self, busy: bool) {
         if busy && !self.busy {
             self.busy = true;
@@ -195,6 +205,7 @@ impl RemoteNet {
             // An answer to a read made before is let go: the one asked
             // later is after the gap.
             net.awaiting_state = None;
+            net.held.clear();
             net.owed.get_or_insert(Owed::Free);
         }
     }
@@ -353,6 +364,17 @@ mod tests {
 
         fn refuse(&self, id: &str, code: &str) {
             let error = json!({"code": code, "message": "the net runs a transition body"});
+            self.handle
+                .push(json!({ "id": id, "error": error }).to_string());
+        }
+
+        /// Refuses `id` as a relay words a refusal whose body carried no
+        /// `reason`: by its status alone, as the control plane refuses a
+        /// step while another step of the net is in progress.
+        fn refuse_by_status(&self, id: &str) {
+            let error = json!({"code": "http_409",
+                               "message": "409 Conflict: {\"detail\": \"A step is already in progress for this net\"}",
+                               "by_status": true});
             self.handle
                 .push(json!({ "id": id, "error": error }).to_string());
         }
@@ -576,6 +598,164 @@ mod tests {
         wanted.insert(state(None));
         wanted.insert(state(Some(cabin_id(late))));
         assert_eq!(went, wanted);
+    }
+
+    /// A heartbeat of the loaded net, as the worker sends one while a body
+    /// runs: naming the transition whose body it is, or none.
+    fn heartbeat(transition: Option<&str>) -> String {
+        json!({"method": "heartbeat",
+               "params": {"step_started_at": "2026-11-25T10:00:00Z",
+                          "executing_transition": transition,
+                          "marking_version": 3, "running": false}})
+        .to_string()
+    }
+
+    #[test]
+    fn a_heartbeat_leaves_the_busy_time_as_it_was_and_the_next_event_ends_it() {
+        let mut rig = recording();
+        begin_busy(&mut rig);
+        // A gap: the loaded net's state goes, and is refused, and is owed;
+        // the view of the first cabin and the cabins' records wait.
+        rig.push(json!({"method": "stream_gap", "params": {"reason": "reconnected"}}).to_string());
+        rig.frame(Duration::from_millis(16));
+        let asked = rig.sent();
+        assert_eq!(asked.len(), 1);
+        rig.refuse(&asked[0].id, "net_busy");
+        rig.frame(Duration::from_millis(16));
+        assert_eq!(rig.remote.status(), "syncing, the net is busy");
+        // Heartbeats, naming no transition and then the one whose body
+        // runs: each is kept as the last heartbeat, the words stay, and
+        // nothing owed or waiting is let go.
+        for transition in [None, Some("Leave")] {
+            let went = frame_after(&mut rig, |rig| rig.push(heartbeat(transition)));
+            assert!(went.is_empty(), "let go by a heartbeat: {went:?}");
+            assert_eq!(rig.remote.busy(), Some("the net is busy"));
+            assert_eq!(rig.remote.status(), "syncing, the net is busy");
+            assert_eq!(
+                rig.remote.heartbeat(),
+                Some((Some("2026-11-25T10:00:00Z"), transition))
+            );
+        }
+        // So is one wrapped in a `nested`, which no net process sends.
+        let nested = |event: &str| match crate::remote::wire::parse_line(event) {
+            Some(crate::remote::wire::Line::Notification(notification)) => {
+                crate::remote::ends_busy(&notification)
+            }
+            _ => panic!("not a notification: {event}"),
+        };
+        let wrapped = |event: Value| {
+            json!({"method": "nested", "params": {"path": cabin_path(1), "nested_id": cabin_id(1),
+                                                  "event": event, "marking_version": 3,
+                                                  "running": false}})
+            .to_string()
+        };
+        let beat: Value = serde_json::from_str(&heartbeat(Some("Sit"))).expect("JSON");
+        assert!(!nested(&wrapped(beat)));
+        let added: Value = serde_json::from_str(&cabin_event(1, 7)).expect("JSON");
+        assert!(nested(&wrapped(added["params"]["event"].clone())));
+        // An event of the net ends it: everything owed or waiting goes in
+        // that frame.
+        let went = frame_after(&mut rig, |rig| {
+            rig.push(json!({"method": "fireable",
+                            "params": {"transitions": ["Leave"], "marking_version": 3, "running": false}})
+            .to_string());
+        });
+        assert_eq!(rig.remote.busy(), None);
+        assert!(
+            went.contains(&format!("get_state {}", json!({}))),
+            "{went:?}"
+        );
+        assert_eq!(went.len(), BUSES + 1, "{went:?}");
+    }
+
+    /// A rig busy since its step was refused `timeout`, with the value of
+    /// the token a person selected refused `net_busy` and owed: the time of
+    /// that refusal.
+    fn owing_a_value(rig: &mut Rig) -> Duration {
+        begin_busy(rig);
+        rig.remote.fetch_token(TokenId::new(3));
+        let asked = rig.sent();
+        assert_eq!(asked.len(), 1, "the person's read goes at once");
+        rig.refuse(&asked[0].id, "net_busy");
+        rig.frame(Duration::from_millis(16));
+        rig.remote.now
+    }
+
+    /// The test's own step by hand, as a person presses Step again: its
+    /// request's id.
+    fn step_again(rig: &mut Rig) -> String {
+        rig.remote.request("step", json!({})).expect("sent");
+        let asked = rig.sent();
+        assert_eq!(asked.len(), 1);
+        asked[0].id.clone()
+    }
+
+    #[test]
+    fn a_refusal_named_only_by_its_status_leaves_the_busy_time_and_the_owed_reads_as_they_were() {
+        let mut rig = Rig::new();
+        let refused = owing_a_value(&mut rig);
+        let value = format!("get_token {}", json!({"id": "3"}));
+        // A second and a half on, at sixty frames a second, the inspector
+        // asking for the value every frame: nothing goes.
+        for _ in 0..90 {
+            rig.frame(Duration::from_micros(16_667));
+            rig.remote.fetch_token(TokenId::new(3));
+            assert!(rig.sent().is_empty());
+        }
+        // Step pressed again, and refused at once by the control plane, by
+        // its status alone: no word of the net.
+        let step = step_again(&mut rig);
+        rig.refuse_by_status(&step);
+        rig.frame(Duration::from_micros(16_667));
+        assert_eq!(rig.remote.busy(), Some("the net is busy"));
+        assert_eq!(rig.remote.status(), "live, the net is busy");
+        // The owed value waits out its five seconds, and goes in the first
+        // frame after them.
+        let mut went = None;
+        while went.is_none() {
+            rig.frame(Duration::from_micros(16_667));
+            rig.remote.fetch_token(TokenId::new(3));
+            let asked: Vec<String> = rig.sent().into_iter().map(|sent| sent.read).collect();
+            if !asked.is_empty() {
+                assert_eq!(asked, [value.as_str()]);
+                went = Some(rig.remote.now);
+            }
+            assert_eq!(rig.remote.status(), "live, the net is busy");
+            assert!(
+                rig.remote.now - refused < Duration::from_secs(6),
+                "never asked again"
+            );
+        }
+        let waited = went.expect("asked again") - refused;
+        assert!(
+            waited >= Duration::from_secs(5),
+            "asked again {waited:?} after its refusal"
+        );
+        assert!(
+            waited < Duration::from_secs(5) + Duration::from_millis(20),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_with_a_reason_of_the_nets_ends_the_busy_time() {
+        let mut rig = Rig::new();
+        owing_a_value(&mut rig);
+        // A press of a control the net does not know: refused by the net,
+        // in its own words.
+        rig.remote
+            .request("press", json!({"control": "Bell"}))
+            .expect("sent");
+        let asked = rig.sent();
+        assert_eq!(asked.len(), 1);
+        rig.refuse(&asked[0].id, "unknown_control");
+        rig.frame(Duration::from_micros(16_667));
+        assert_eq!(rig.remote.busy(), None);
+        assert_eq!(rig.remote.status(), "live");
+        // The value goes again at once, its five seconds not out.
+        rig.remote.fetch_token(TokenId::new(3));
+        let went: Vec<String> = rig.sent().into_iter().map(|sent| sent.read).collect();
+        assert_eq!(went, [format!("get_token {}", json!({"id": "3"}))]);
     }
 
     #[test]

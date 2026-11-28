@@ -10,15 +10,17 @@
 //! reads them as it reads a pipe.
 //!
 //! What a request line becomes, what an answer or an event means, and the
-//! three things a pipe gives and a relay does not are decided in `relay`,
-//! which performs nothing. Here they are carried out: a request's
-//! notifications come before its response (the hold rule, applied in
-//! `receive` with the time since the transport was made), a request sent
-//! after `set_filter` is read through the new filter (the filter gate, at
-//! which a request's thread waits on a `Condvar` until its turn may go), and
-//! a stretch of the stream that was lost is said out loud, as a `stream_gap`
-//! notification (the stream thread opens, reads and naps as `relay`'s
-//! stream rules say).
+//! things a pipe gives and a relay does not are decided in `relay`, which
+//! performs nothing. Here they are carried out: a request's notifications
+//! come before its response (the hold rule, applied in `receive` with the
+//! time since the transport was made), a request sent after `set_filter` is
+//! read through the new filter (the filter gate, at which a request's
+//! thread waits on a `Condvar` until its turn may go), no state is read
+//! ahead of the stream (a `get_state` before the stream's first marker is
+//! kept in the inbox, and the stream thread sends it once the marker comes),
+//! and a stretch of the stream that was lost is said out loud, as a
+//! `stream_gap` notification (the stream thread opens, reads and naps as
+//! `relay`'s stream rules say).
 
 use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -62,7 +64,8 @@ const ENDED: &str = "the transport has ended";
 /// `step` does not hold up a `get_token` sent after it. Its answer becomes
 /// the response line: `{id, result}` for a 2xx, `{id, error: {code,
 /// message}}` otherwise, with the protocol's code from the body's `reason`
-/// when it carries one, `http_<status>` when it does not, `unreachable`
+/// when it carries one, `http_<status>` marked `by_status` when it does
+/// not, `unreachable`
 /// when the request did not get an answer at all, and `unsupported` for
 /// `describe`, `load`, `set_param` and anything else the server has no
 /// route for (no request is made for those). Notifications arrive on the
@@ -120,13 +123,26 @@ const ENDED: &str = "the transport has ended";
 /// the server has answered the filter, so that the state read that follows
 /// it is read through it, as on a pipe.
 ///
+/// **The first state.** The first connection asks the worker to skip its
+/// replay, and hears nothing from before the worker's marker, so a
+/// `get_state` sent before the marker waits for it and goes then: the
+/// state is read after every event the stream will miss, and the start is
+/// the net row's and the stream's round trips later. Nothing waits once the
+/// marker has come. If the net's row or the stream is refused, the
+/// waiting read is made first and its answer handed over before the end,
+/// so a net the server does not hold closes the connection with
+/// `get_state failed: net_not_found: ...`; if a connection fails or ends
+/// before the marker, the read goes without it, and the next marker is a
+/// gap.
+///
 /// **Gaps.** The stream is reopened when it ends, after a second, or after
 /// a wait that doubles up to thirty seconds while the server reports the
 /// worker unavailable, and resumes from the last event seen. Every reopen,
 /// a marker from the worker saying its replay is incomplete, and a sequence
 /// that started over (a worker restart) is handed over as a `stream_gap`
 /// notification, which [`RemoteNet`](crate::RemoteNet) answers with a
-/// fresh `get_state`.
+/// fresh `get_state`. A reopen that still skips the replay, since no
+/// marker came before, says its gap when its marker comes.
 ///
 /// **Refusals.** A token the server refuses, a net that is not on a worker,
 /// or an event stream the server refuses with an error status ends the
@@ -431,6 +447,8 @@ impl HttpTransport {
         let reader = Reader {
             shared: Arc::clone(&self.shared),
             agent: self.stream_agent.clone(),
+            requests: self.agent.clone(),
+            origin: self.origin,
             relay: self.relay.clone(),
             authorization: self.authorization.clone(),
             stream: self.relay.stream(),
@@ -476,12 +494,12 @@ impl Transport for HttpTransport {
                     ticket,
                 });
                 shared.wait(turn);
-                match perform(&agent, &authorization, &request, origin) {
-                    Ok(incoming) => shared.inbox().push(incoming),
-                    // A refused token: the end, in its own words, and the
-                    // stream closes now.
-                    Err(reason) => shared.end(reason),
-                }
+                // A state read before the stream has reached the worker is
+                // kept in the inbox, and the stream thread sends it then.
+                let Some(request) = shared.inbox().ahead(request) else {
+                    return;
+                };
+                carry(&shared, &agent, &authorization, &request, origin);
             });
         match started {
             Ok(_) => self.shared.gate().sent(turn),
@@ -518,6 +536,12 @@ impl Transport for HttpTransport {
     // `addresses_inner_nets` and `sets_filters` keep their defaults, true:
     // the server relays inner nets' addresses and keeps a filter per client
     // (DESIGN §3.5, §3.6).
+
+    /// The answers come on their own connections and the notifications on
+    /// the stream, so either can overtake the other.
+    fn keeps_order(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for HttpTransport {
@@ -527,6 +551,42 @@ impl Drop for HttpTransport {
 }
 
 // ----- requests --------------------------------------------------------------
+
+/// Performs one request and queues its response line; a refused token ends
+/// the transport instead, in its own words, and the stream closes now.
+fn carry(shared: &Shared, agent: &Agent, authorization: &str, request: &Request, origin: Instant) {
+    match perform(agent, authorization, request, origin) {
+        Ok(incoming) => shared.inbox().push(incoming),
+        Err(reason) => shared.end(reason),
+    }
+}
+
+/// Performs each request on a thread of its own, as `send` does once a
+/// request's turn has come: the state reads the stream kept until it
+/// reached the worker.
+fn carry_each(
+    shared: &Arc<Shared>,
+    agent: &Agent,
+    authorization: &str,
+    origin: Instant,
+    requests: Vec<Request>,
+) {
+    for request in requests {
+        let id = request.id.clone();
+        let method = request.call.method.clone();
+        let (shared_here, agent, authorization) =
+            (Arc::clone(shared), agent.clone(), authorization.to_string());
+        let started = thread::Builder::new()
+            .name(format!("petritype http {method}"))
+            .spawn(move || carry(&shared_here, &agent, &authorization, &request, origin));
+        if let Err(error) = started {
+            let message = format!("could not start a thread for `{method}`: {error}");
+            shared
+                .inbox()
+                .push(Incoming::Line(error_line(&id, "unreachable", &message)));
+        }
+    }
+}
 
 /// Performs one request and reads its answer as a response line, or the
 /// reason the transport ends if the server refused the token.
@@ -589,6 +649,11 @@ fn read_text(response: &mut Response<Body>) -> Result<String, ureq::Error> {
 struct Reader {
     shared: Arc<Shared>,
     agent: Agent,
+    /// What the requests are made with, for the state reads kept until the
+    /// stream reached the worker, and the moment the hold rule reads the
+    /// time from.
+    requests: Agent,
+    origin: Instant,
     relay: Relay,
     authorization: String,
     stream: Stream,
@@ -600,16 +665,58 @@ impl Reader {
     fn run(mut self) {
         let worker = match self.worker() {
             Ok(worker) => worker,
-            Err(reason) => return self.shared.end(reason),
+            Err(reason) => return self.refused(reason),
         };
         while !self.shared.stopped() {
             if let Err(reason) = self.connect(&worker) {
-                return self.shared.end(reason);
+                return self.refused(reason);
             }
+            if self.shared.stopped() {
+                return;
+            }
+            // A connection that ended before the worker said anything to
+            // it: the state reads kept for the stream go without it.
+            let kept = self.stream.unreached(&mut self.shared.inbox());
+            self.launch(kept);
             let wait = self.stream.next_wait();
             if !self.nap(wait) {
                 return;
             }
+        }
+    }
+
+    /// The server refused the net's row or its stream, or could not be
+    /// reached for the row: the transport ends for `reason`. The state reads
+    /// kept for the stream are made first, here, their answers queued
+    /// before the end, so that a read the server refuses too names the
+    /// refusal in its own words, as it did when it went at once.
+    fn refused(&mut self, reason: String) {
+        let kept = self.stream.unreached(&mut self.shared.inbox());
+        for request in kept {
+            if self.shared.stopped() {
+                break;
+            }
+            carry(
+                &self.shared,
+                &self.requests,
+                &self.authorization,
+                &request,
+                self.origin,
+            );
+        }
+        self.shared.end(reason);
+    }
+
+    /// Sends the state reads the stream kept, each on a thread of its own.
+    fn launch(&self, requests: Vec<Request>) {
+        if !requests.is_empty() {
+            carry_each(
+                &self.shared,
+                &self.requests,
+                &self.authorization,
+                self.origin,
+                requests,
+            );
         }
     }
 
@@ -675,9 +782,18 @@ impl Reader {
             if self.shared.stopped() {
                 return;
             }
-            if let Some(event) = events.line(&buffer)
-                && self.stream.dispatch(&event, &mut self.shared.inbox()) == Flow::Close
-            {
+            let Some(event) = events.line(&buffer) else {
+                continue;
+            };
+            // The marker lets go the state reads kept for the stream, under
+            // the same lock as a request kept, so that none is missed.
+            let (flow, released) = {
+                let mut inbox = self.shared.inbox();
+                let flow = self.stream.dispatch(&event, &mut inbox);
+                (flow, inbox.released())
+            };
+            self.launch(released);
+            if flow == Flow::Close {
                 return;
             }
         }

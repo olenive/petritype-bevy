@@ -186,17 +186,17 @@ pub struct Histories {
     logs: u64,
     /// In process: what each inner net not yet read did, in order, while a
     /// body held its token.
-    waiting: HashMap<u32, Vec<(u64, Entry)>>,
+    waiting: HashMap<u64, Vec<(u64, Entry)>>,
     /// Remotely: the positions of the arrivals that moved each inner net
     /// before its state came.
     early: HashMap<String, Vec<u64>>,
     /// In process: the place each net has for a port of one of its subnet
     /// places, by the net's id, with the subnet's id and its own place for
     /// the port, once read.
-    ports: HashMap<u32, HashMap<PlaceId, (u32, PlaceId)>>,
+    ports: HashMap<u64, HashMap<PlaceId, (u64, PlaceId)>>,
     /// In process: where each inner net was last seen, by its id: the net
     /// above it and how that one holds it.
-    seen: HashMap<u32, Seen>,
+    seen: HashMap<u64, Seen>,
     /// The inner nets whose histories the budget took, for a remote
     /// connection to forget its record of them, so that each begins afresh
     /// at its next event.
@@ -208,7 +208,7 @@ pub struct Histories {
     shapes: HashMap<String, Shape>,
     /// In process: each inner net's name within its token, or its subnet
     /// place's name, as its wrapper last said.
-    names: HashMap<u32, String>,
+    names: HashMap<u64, String>,
 }
 
 /// What the history keeps of an inner net's shape, to draw it from when it
@@ -250,7 +250,7 @@ impl Shape {
 /// token or as its subnet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
-    above: Option<u32>,
+    above: Option<u64>,
     place: PlaceId,
     token: Option<TokenId>,
 }
@@ -294,7 +294,7 @@ impl Histories {
 
     /// Keeps the shape of the net in process `net` of id `id` and of each
     /// of its subnets, at any depth, unless one is kept already.
-    fn keep_local_shape(&mut self, net: &Net, id: u32, name: &str) {
+    fn keep_local_shape(&mut self, net: &Net, id: u64, name: &str) {
         self.shapes
             .entry(id.to_string())
             .or_insert_with(|| Shape::of_local(net, name));
@@ -328,7 +328,7 @@ impl Histories {
                 if let Some(shape) = self.shapes.remove(&id) {
                     total = total.saturating_sub(shape.bytes());
                 }
-                if let Ok(net) = id.parse::<u32>() {
+                if let Ok(net) = id.parse::<u64>() {
                     self.ports.remove(&net);
                 }
                 self.taken.push(id);
@@ -357,7 +357,7 @@ impl Histories {
         for logged in log.iter().take_while(|logged| logged.seq <= moment) {
             standing.advance(&logged.entry);
         }
-        Some(standing.counts.iter().map(|(_, count)| count).sum())
+        Some(standing.counts().iter().map(|(_, count)| count).sum())
     }
 
     /// Takes the next position.
@@ -410,9 +410,9 @@ impl Histories {
         }
         let flights: HashSet<TransitionId> = history
             .standing
-            .in_flight
+            .in_flight()
             .iter()
-            .chain(&standing.in_flight)
+            .chain(standing.in_flight())
             .copied()
             .collect();
         let mut flights: Vec<TransitionId> = flights.into_iter().collect();
@@ -434,38 +434,23 @@ impl Histories {
 
 /// The counts and flights of a net in process.
 fn standing_of_net(net: &Net) -> Standing {
-    Standing {
-        counts: net
-            .places()
-            .filter(|(_, info)| info.count > 0)
-            .map(|(place, info)| (place, info.count))
-            .collect(),
-        in_flight: {
-            let mut flying = net.in_flight();
-            flying.sort();
-            flying
-        },
-    }
+    Standing::new(
+        net.places().map(|(place, info)| (place, info.count)),
+        net.in_flight(),
+    )
 }
 
 /// The counts and flights a view holds, and every place it has.
 fn standing_of_view(view: &NetView) -> (Standing, Vec<PlaceId>) {
     let places = view.places();
-    let mut counts: Vec<(PlaceId, usize)> = places
-        .iter()
-        .filter(|place| place.count > 0)
-        .map(|place| (place.id, place.count))
-        .collect();
-    counts.sort();
-    let mut in_flight: Vec<TransitionId> = view
-        .transitions()
+    let transitions = view.transitions();
+    let counts = places.iter().map(|place| (place.id, place.count));
+    let in_flight = transitions
         .iter()
         .filter(|transition| transition.in_flight)
-        .map(|transition| transition.id)
-        .collect();
-    in_flight.sort();
+        .map(|transition| transition.id);
     (
-        Standing { counts, in_flight },
+        Standing::new(counts, in_flight),
         places.iter().map(|place| place.id).collect(),
     )
 }
@@ -517,7 +502,7 @@ fn nets_of(net: &Net, place: PlaceId, token: TokenId) -> Vec<String> {
 
 /// The net with id `id` anywhere inside `net`, at any depth: in a subnet
 /// or in a token of a nested place.
-fn find_deep(net: &Net, id: u32) -> Option<&Net> {
+fn find_deep(net: &Net, id: u64) -> Option<&Net> {
     if net.id().get() == id {
         return Some(net);
     }
@@ -553,12 +538,12 @@ fn put_by(entry: &Entry) -> Vec<(PlaceId, TokenId)> {
 impl Histories {
     /// Where the inner net `id` is now, in the net in process `outer`: by
     /// where it was last seen, level by level, or searched for.
-    fn resolve<'n>(&self, outer: &'n Net, id: u32) -> Option<&'n Net> {
+    fn resolve<'n>(&self, outer: &'n Net, id: u64) -> Option<&'n Net> {
         self.resolve_seen(outer, id, 0)
             .or_else(|| find_deep(outer, id))
     }
 
-    fn resolve_seen<'n>(&self, outer: &'n Net, id: u32, depth: usize) -> Option<&'n Net> {
+    fn resolve_seen<'n>(&self, outer: &'n Net, id: u64, depth: usize) -> Option<&'n Net> {
         if depth > 64 {
             return None;
         }
@@ -580,7 +565,7 @@ impl Histories {
     }
 
     /// The net `level` names in process: the net in process for `None`.
-    fn level<'n>(&self, outer: &'n Net, level: Option<u32>) -> Option<&'n Net> {
+    fn level<'n>(&self, outer: &'n Net, level: Option<u64>) -> Option<&'n Net> {
         match level {
             None => Some(outer),
             Some(id) => self.resolve(outer, id),
@@ -592,9 +577,9 @@ impl Histories {
     fn port_of(
         &mut self,
         outer: &Net,
-        level: Option<u32>,
+        level: Option<u64>,
         window: PlaceId,
-    ) -> Option<(u32, PlaceId)> {
+    ) -> Option<(u64, PlaceId)> {
         let id = level.unwrap_or_else(|| outer.id().get());
         if !self.ports.contains_key(&id) {
             let net = self.level(outer, level)?;
@@ -621,11 +606,11 @@ impl Histories {
     fn walk_local(
         &mut self,
         outer: &Net,
-        level: Option<u32>,
+        level: Option<u64>,
         event: &Event,
         seq: u64,
-        items: &mut Vec<(Option<u32>, u64, Entry)>,
-        held: &mut Vec<(Option<u32>, TokenId, String)>,
+        items: &mut Vec<(Option<u64>, u64, Entry)>,
+        held: &mut Vec<(Option<u64>, TokenId, String)>,
     ) {
         match event {
             Event::Nested {
@@ -704,13 +689,13 @@ impl Histories {
         now: Duration,
         settings: &RecordSettings,
     ) {
-        let mut items: Vec<(Option<u32>, u64, Entry)> = Vec::new();
-        let mut held: Vec<(Option<u32>, TokenId, String)> = Vec::new();
+        let mut items: Vec<(Option<u64>, u64, Entry)> = Vec::new();
+        let mut held: Vec<(Option<u64>, TokenId, String)> = Vec::new();
         for event in tape {
             let seq = self.stamp();
             self.walk_local(outer, None, event, seq, &mut items, &mut held);
         }
-        let mut by_net: BTreeMap<Option<u32>, Vec<(u64, Entry)>> = BTreeMap::new();
+        let mut by_net: BTreeMap<Option<u64>, Vec<(u64, Entry)>> = BTreeMap::new();
         by_net.entry(None).or_default();
         for (net, seq, entry) in items {
             by_net.entry(net).or_default().push((seq, entry));
@@ -964,10 +949,10 @@ impl Histories {
                         .map(|history| {
                             history
                                 .standing
-                                .counts
+                                .counts()
                                 .iter()
                                 .map(|(place, _)| *place)
-                                .chain(standing.counts.iter().map(|(place, _)| *place))
+                                .chain(standing.counts().iter().map(|(place, _)| *place))
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -1244,7 +1229,7 @@ pub(crate) fn whereabouts(inner: Inners, nested_id: &str) -> Whereabouts {
         return Whereabouts::Here;
     }
     match inner {
-        Inners::Local { net, .. } => match nested_id.parse::<u32>() {
+        Inners::Local { net, .. } => match nested_id.parse::<u64>() {
             Ok(id) if find_deep(net, id).is_some() => Whereabouts::Elsewhere,
             _ => Whereabouts::Gone,
         },

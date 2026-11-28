@@ -24,10 +24,12 @@ const DOOR: PlaceId = PlaceId::new(0);
 const SEATS: PlaceId = PlaceId::new(1);
 
 /// A cabin: `aboard` passengers at its `Door`, whom `Sit` seats one a step.
+/// The door is its port, where a passenger comes in from outside.
 fn cabin(aboard: u32) -> Net {
     let mut b = NetBuilder::new();
     let door = b.place::<String>("Door");
     let seats = b.place::<String>("Seats");
+    b.port(door);
     b.seed(door, (1..=aboard).map(|n| format!("passenger {n}")));
     b.transition("Sit", (TakeEdge(door),), (seats,), |p: String| {
         (format!("{p}, seated"),)
@@ -37,10 +39,13 @@ fn cabin(aboard: u32) -> Net {
 
 /// A city, resettable: two buses at `Depot`, the first with two passengers
 /// at its door, the second with none, and `Depart`, which takes a bus to
-/// `Road` once the cabins are at rest (inner first, the default).
+/// `Road` once the cabins are at rest (inner first, the default). It
+/// declares itself open, so that the program takes a bus away and puts a
+/// passenger on a cabin's door from outside.
 fn city() -> Result<Net, BuildError> {
     let mut b = NetBuilder::new();
     b.resettable();
+    b.open();
     let depot = b.place_nested::<Net>("Depot");
     let road = b.place_nested::<Net>("Road");
     b.seed(depot, [cabin(2), cabin(0)]);
@@ -586,6 +591,15 @@ fn a_double_click_on_a_disc_opens_its_net_at_the_moment_across_a_drain_and_refil
     history(&mut app).step_back();
     app.update();
     assert!(app.world().resource::<History>().at_base());
+    // The city, declared open, has both its places dashed in the history's
+    // drawing as live.
+    assert_eq!(
+        canvas_lines(&mut app),
+        [
+            (DEPOT, crate::PlaceLine::Dashed),
+            (ROAD, crate::PlaceLine::Dashed)
+        ]
+    );
     let depot = discs_in(&mut app, DEPOT);
     let bus = depot[0].as_ref().expect("the bus is named");
     assert_eq!(bus.token, at_depot);
@@ -701,6 +715,19 @@ fn where_line_of(app: &mut App, named: &crate::HistoryToken) -> Option<&'static 
 /// The key of the net the canvas shows in the histories.
 fn canvas(app: &App) -> Option<NetName> {
     app.world().resource::<crate::Activities>().canvas_name()
+}
+
+/// How the canvas outlines each place it draws, by id.
+fn canvas_lines(app: &mut App) -> Vec<(PlaceId, crate::PlaceLine)> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&crate::PlaceView, &crate::PlaceLine), Without<crate::InPane>>();
+    let mut lines: Vec<(PlaceId, crate::PlaceLine)> = query
+        .iter(app.world())
+        .map(|(view, line)| (view.id, *line))
+        .collect();
+    lines.sort_by_key(|(place, _)| place.index());
+    lines
 }
 
 /// Whether the canvas shows its net from the history.
@@ -945,10 +972,11 @@ fn by_time_a_net_shown_from_the_history_is_shown_by_its_log_and_steps_along_it()
     assert_eq!(shown.moment(), Some(cabin_seqs[0]));
 }
 
-/// A garage: a `Bay` of nets, with no transition of its own.
+/// A garage: a `Bay` of nets, its port, with no transition of its own.
 fn garage() -> Net {
     let mut b = NetBuilder::new();
-    b.place_nested::<Net>("Bay");
+    let bay = b.place_nested::<Net>("Bay");
+    b.port(bay);
     b.build().expect("the garage builds")
 }
 
@@ -963,7 +991,10 @@ fn parking() -> Result<Net, BuildError> {
     b.seed(garages, [garage()]);
     b.transition(
         "Park",
-        (TakeEdge(depot), petritype::MutateEdge(garages)),
+        (
+            TakeEdge(depot),
+            petritype::MutateEdge(garages).reaching(["Bay"]),
+        ),
         (),
         |bus: Net, garage: &mut Net| {
             let bay = garage.place_ref::<Net>("Bay").expect("the bay");
@@ -1003,6 +1034,15 @@ fn a_net_that_moved_into_another_opens_as_it_stood_and_shows_live_where_it_is_wh
     double_click(&mut app, at);
     assert_eq!(canvas(&app), Some(Some(cabin.clone())));
     assert!(canvas_is_kept(&mut app));
+    // Drawn from its kept shape as any view of it is: its door, a port,
+    // dotted, and its seats solid, the cabin declaring nothing.
+    assert_eq!(
+        canvas_lines(&mut app),
+        [
+            (DOOR, crate::PlaceLine::Dotted),
+            (SEATS, crate::PlaceLine::Solid)
+        ]
+    );
     assert_eq!(folded(&mut app, SEATS), 2);
     assert_eq!(edge(&mut app, &cabin), None, "it lives on");
     // A step back inside, and Up at that moment.
@@ -1354,9 +1394,11 @@ fn two_levels_deep_a_subnet_inside_a_subnet_is_recorded_unseen_and_opens_at_the_
 
 /// A depot of three buses, the first with two at its door and the others
 /// with one each, whose cabins seat them inner first, the first's before
-/// the others'.
+/// the others'. It declares itself open, so that the program puts a
+/// passenger on a cabin's door from outside.
 fn depot() -> Result<Net, BuildError> {
     let mut b = NetBuilder::new();
+    b.open();
     let depot = b.place_nested::<Net>("Depot");
     b.seed(depot, [cabin(2), cabin(1), cabin(1)]);
     b.build()
@@ -1510,7 +1552,10 @@ fn boarding() -> Net {
     b.seed(bus, [cabin(0)]);
     b.transition(
         "Board",
-        (TakeEdge(stop), petritype::MutateEdge(bus)),
+        (
+            TakeEdge(stop),
+            petritype::MutateEdge(bus).reaching(["Door"]),
+        ),
         (),
         |passenger: String, bus: &mut Net| {
             let door = bus.place_ref::<String>("Door").expect("the door");
