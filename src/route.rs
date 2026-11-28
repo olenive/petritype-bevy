@@ -1131,7 +1131,7 @@ mod tests {
 
     /// Each token a firing takes from a shared place travels its own edge's
     /// arrow, the `k`th token the firing names from the place by the `k`th
-    /// edge: the front radical by `Bond`'s first edge, the next by its
+    /// consuming edge: the front radical by `Bond`'s first, the next by its
     /// second, as the core hands them out.
     #[test]
     fn each_token_taken_from_a_shared_place_travels_its_own_edges_arrow() {
@@ -1189,8 +1189,8 @@ mod tests {
     /// Over a connection, a topology with two entries that share their
     /// endpoints, as a runner writes two take edges on one place, is two
     /// arrows; and a `launched` naming two tokens of that place sends the
-    /// first along the first edge and the second along the second, the
-    /// order in which the protocol names a firing's tokens.
+    /// first along the first edge and the second along the second, as
+    /// protocol §5.1 promises.
     #[test]
     fn over_a_connection_two_entries_on_one_place_are_two_arrows_and_each_token_takes_its_own() {
         use crate::mirror::MirrorPlugin;
@@ -1268,6 +1268,120 @@ mod tests {
                 *route,
                 route_in(&layout, slots[nth], RADICALS, BOND, nth).unwrap(),
                 "token {id} along edge {nth}"
+            );
+        }
+    }
+
+    /// Over a connection, a topology whose entries between one place and
+    /// one transition are a snapshot first and then two takes is three
+    /// arrows; a `launched` naming two tokens of that place sends them by
+    /// the takes' arrows, the second and the third, not by the snapshot's,
+    /// since a firing names its tokens in the order of its consuming
+    /// entries (protocol §5.1); and a `failed` that puts them back brings
+    /// them back the same way.
+    #[test]
+    fn a_consumed_token_goes_by_its_consuming_entry_wherever_the_others_stand() {
+        use crate::mirror::MirrorPlugin;
+        use crate::remote::testing::live_on;
+        use crate::view::{Departing, ViewIndex};
+        use petritype::TokenId;
+        use serde_json::json;
+
+        let entry = |kind: &str| json!({"place": "Radicals", "transition": "Bond", "direction": "in", "kind": kind});
+        let (remote, handle) = live_on(json!({
+            "protocol_version": 2, "runtime": "python", "net": "oxygen", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [{"name": "Radicals", "type_name": "str"},
+                           {"name": "Molecules", "type_name": "str"}],
+                "transitions": [{"name": "Bond"}],
+                "edges": [entry("snapshot"), entry("take"), entry("take"),
+                          {"place": "Molecules", "transition": "Bond", "direction": "out"}],
+            },
+            "marking": {"places": {
+                "Radicals": {"count": 3, "tokens": [{"id": "1", "label": "'O1'"},
+                                                    {"id": "2", "label": "'O2'"},
+                                                    {"id": "3", "label": "'O3'"}]},
+            }},
+        }));
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote);
+        app.update();
+        app.update();
+        let mut inputs: Vec<(usize, crate::EdgeViewKind)> = drawn_edges(&mut app)
+            .into_iter()
+            .filter(|(kind, ..)| matches!(kind, crate::EdgeViewKind::Input(_)))
+            .map(|(kind, fan, _)| (fan.nth, kind))
+            .collect();
+        inputs.sort_by_key(|(nth, _)| *nth);
+        assert_eq!(
+            inputs,
+            [
+                (0, crate::EdgeViewKind::Input(EdgeKind::Snapshot)),
+                (1, crate::EdgeViewKind::Input(EdgeKind::Take)),
+                (2, crate::EdgeViewKind::Input(EdgeKind::Take)),
+            ],
+            "every entry its own arrow"
+        );
+
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let slot = |app: &App, id: u64| {
+            let entity = app.world().resource::<ViewIndex>().tokens[&TokenId::new(id)];
+            app.world()
+                .get::<Transform>(entity)
+                .unwrap()
+                .translation
+                .truncate()
+        };
+        let slots = [slot(&app, 1), slot(&app, 2)];
+        handle.push(
+            json!({"method": "launched", "params": {
+                "transition": "Bond", "consumed": [["Radicals", "1"], ["Radicals", "2"]],
+                "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+        let routes: Vec<(TokenId, Vec<Vec2>)> = departing
+            .iter(app.world())
+            .map(|(departing, tween)| (departing.token, tween.points().collect()))
+            .collect();
+        assert_eq!(routes.len(), 2);
+        for (k, id) in [1, 2].into_iter().enumerate() {
+            let (_, route) = routes
+                .iter()
+                .find(|(token, _)| *token == TokenId::new(id))
+                .expect("it departs");
+            assert_eq!(
+                *route,
+                route_in(&layout, slots[k], RADICALS, BOND, k + 1).unwrap(),
+                "token {id} along edge {}, the {}th take",
+                k + 1,
+                k + 1
+            );
+        }
+
+        handle.push(
+            json!({"method": "failed", "params": {
+                "transition": "Bond", "error": "boom", "restored": true,
+                "consumed": [["Radicals", "1"], ["Radicals", "2"]],
+                "marking_version": 5, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        app.update();
+        for (k, id) in [1, 2].into_iter().enumerate() {
+            let entity = app.world().resource::<ViewIndex>().tokens[&TokenId::new(id)];
+            let tween = app.world().get::<Tween>(entity).expect("on its way back");
+            let points: Vec<Vec2> = tween.points().collect();
+            let back = route_out(&layout, BOND, RADICALS, GhostSide::Input, k + 1).unwrap();
+            assert_eq!(
+                points[..back.len()],
+                back[..],
+                "token {id} back along edge {}",
+                k + 1
             );
         }
     }

@@ -650,6 +650,18 @@ pub(crate) fn spawn_view(
         // Which of the edges joining the two it is, in declaration order.
         let fan = Fan::of(layout, (from, to), ends.len());
         ends.push(kind);
+        if let (
+            LayoutNode::Place(place),
+            LayoutNode::Transition(transition),
+            EdgeViewKind::Input(kind),
+        ) = (from, to, kind)
+        {
+            index
+                .inputs
+                .entry((place, transition))
+                .or_default()
+                .push(kind);
+        }
         // An edge with an end hidden in a closed group's box is drawn as
         // one of its arrows, below, and one inside a box not at all.
         if layout.hidden_in(from).is_some() || layout.hidden_in(to).is_some() {
@@ -910,24 +922,22 @@ pub(crate) struct Apply<'a, 'w, 's> {
 /// from 0, in declaration order ([`Fan`]).
 type Edge = (TransitionId, GhostSide, usize);
 
-/// Each token of a firing's `consumed` or `produced` with the edge it
-/// travels, by its place: the `k`th token of a place goes by the `k`th of
-/// the edges between that place and the transition. The libraries name
-/// the tokens a firing takes in the order of its input edges, each edge's
-/// own (petritype's `Event::Launched`, protocol §13), and two edges share a
-/// place only when each takes one token, so the order says which edge took
-/// which token. A place of one edge, such as a take-all's or an output's,
-/// clamps every token to that edge ([`Fan::of`]).
-fn by_edge(tokens: &[(PlaceId, TokenId)]) -> Vec<(PlaceId, TokenId, usize)> {
-    let mut seen: HashMap<PlaceId, usize> = HashMap::new();
+/// Each token of a firing of `transition` on `side`, `consumed` (or given
+/// back) on the input side, `produced` on the output side, with the edge it
+/// travels ([`ViewIndex::edges_travelled`]): a consumed token by the
+/// consuming edge that took it, among the consuming edges between its
+/// place and the transition (protocol §5.1).
+fn by_edge(
+    index: &ViewIndex,
+    transition: TransitionId,
+    side: GhostSide,
+    tokens: &[(PlaceId, TokenId)],
+) -> Vec<(PlaceId, TokenId, usize)> {
+    let nths = index.edges_travelled(transition, tokens.iter().map(|&(place, _)| (place, side)));
     tokens
         .iter()
-        .map(|&(place, token)| {
-            let nth = seen.entry(place).or_default();
-            let edge = (place, token, *nth);
-            *nth += 1;
-            edge
-        })
+        .zip(nths)
+        .map(|(&(place, token), nth)| (place, token, nth))
         .collect()
 }
 
@@ -1301,14 +1311,14 @@ impl Apply<'_, '_, '_> {
     }
 
     fn consumed(&mut self, transition: TransitionId, consumed: &[(PlaceId, TokenId)]) {
-        for (place, token, nth) in by_edge(consumed) {
+        for (place, token, nth) in by_edge(self.index, transition, GhostSide::Input, consumed) {
             self.depart(place, token, transition, nth);
             self.highlight(place, PlaceState::InputSelected);
         }
     }
 
     fn produced(&mut self, transition: TransitionId, produced: &[(PlaceId, TokenId)]) {
-        for (place, token, nth) in by_edge(produced) {
+        for (place, token, nth) in by_edge(self.index, transition, GhostSide::Output, produced) {
             self.arrive(place, token, Some((transition, GhostSide::Output, nth)));
             self.highlight(place, PlaceState::OutputSelected);
         }
@@ -1445,7 +1455,9 @@ impl Apply<'_, '_, '_> {
                 restored,
                 ..
             } => {
-                for (place, token, nth) in by_edge(consumed) {
+                for (place, token, nth) in
+                    by_edge(self.index, *transition, GhostSide::Input, consumed)
+                {
                     if *restored {
                         // Back at the front of their places with the ids
                         // they had: travel back from the transition along

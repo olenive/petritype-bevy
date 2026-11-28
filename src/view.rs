@@ -579,9 +579,10 @@ pub struct EdgeView {
 
 /// Where an edge stands among the edges that join its two nodes in one
 /// direction: the `nth` of `count`, from 0, in the order the net declares
-/// them. Two take edges of one transition on one place, each taking a
-/// token of its own, are two; each is drawn as an arrow of its own, a
-/// quadratic curve through the layout's control point for it
+/// them, over a connection the order of `edges[]` (protocol §5.1). Two
+/// take edges of one transition on one place, each taking a token of its
+/// own, are two; each is drawn as an arrow of its own, a quadratic curve
+/// through the layout's control point for it
 /// ([`Layout::fan`](crate::Layout::fan)), and a lone edge straight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fan {
@@ -809,6 +810,10 @@ pub struct ViewIndex {
     pub(crate) filter: ViewFilter,
     /// The groups this view was built with closed (DESIGN §3.13).
     pub(crate) closed: BTreeSet<String>,
+    /// The kinds of the input edges between each place and transition, in
+    /// the source's order, the `nth` being the edge whose [`Fan`] is the
+    /// `nth`: what [`ViewIndex::edges_travelled`] reads.
+    pub(crate) inputs: HashMap<(PlaceId, TransitionId), Vec<EdgeKind>>,
 }
 
 impl ViewIndex {
@@ -817,6 +822,57 @@ impl ViewIndex {
     pub fn epoch(&self) -> Option<Epoch> {
         self.epoch
     }
+
+    /// For each token of a firing of `transition`, in the order the firing
+    /// names them, by its place and its side, which of the edges between
+    /// the two on that side it travels, as the `nth` ([`Fan`]). A token put
+    /// out goes by the `k`th output edge to its place. A token taken, or
+    /// given back, goes by the consuming edge that took it (protocol §5.1):
+    /// the consuming edges between the place and the transition take in
+    /// their order, a take or a take-where one token, a take-all or a drain
+    /// every token left, wherever the other input edges stand among them.
+    /// Between two the view has no input edge for, the `k`th token goes by
+    /// the `k`th edge.
+    pub(crate) fn edges_travelled(
+        &self,
+        transition: TransitionId,
+        legs: impl IntoIterator<Item = (PlaceId, GhostSide)>,
+    ) -> Vec<usize> {
+        let mut seen: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
+        legs.into_iter()
+            .map(|(place, side)| {
+                let k = seen.entry((place, side)).or_default();
+                let nth = match (side, self.inputs.get(&(place, transition))) {
+                    (GhostSide::Input, Some(kinds)) => taken_by(kinds, *k),
+                    _ => *k,
+                };
+                *k += 1;
+                nth
+            })
+            .collect()
+    }
+}
+
+/// Which of `kinds`, the input edges between a place and a transition in
+/// their order, took the `k`th token a firing consumed from the place: the
+/// consuming ones take in turn, one token for a take or a take-where and
+/// every token left for a take-all or a drain, and the others none. Past
+/// the last, the last consuming edge; with none, the `k`th edge.
+fn taken_by(kinds: &[EdgeKind], k: usize) -> usize {
+    let mut before = k;
+    let mut last = None;
+    for (nth, kind) in kinds.iter().enumerate() {
+        if !kind.consumes() {
+            continue;
+        }
+        last = Some(nth);
+        let takes_one = matches!(kind, EdgeKind::Take | EdgeKind::TakeWhere);
+        if before == 0 || !takes_one {
+            return nth;
+        }
+        before -= 1;
+    }
+    last.unwrap_or(k)
 }
 
 #[cfg(test)]
@@ -1035,5 +1091,52 @@ mod tests {
         let tween = Tween::new(Vec2::ZERO, Vec2::X, Duration::from_secs(1));
         assert!(!tween.is_waiting());
         assert_eq!(tween.position(), Vec2::ZERO);
+    }
+
+    /// A consumed token goes by the consuming edge that took it, among the
+    /// edges between its place and its transition: the takes one token
+    /// each in turn, a take-all or a drain every token left, the others
+    /// none, wherever they stand (protocol §5.1). A token put out goes by
+    /// the `k`th output edge, and with no input edge known, the `k`th edge.
+    #[test]
+    fn a_consumed_token_goes_by_the_consuming_edge_that_took_it() {
+        use EdgeKind::{Drain, Mutate, Read, Snapshot, Take, TakeAll, TakeWhere};
+        let (place, other) = (PlaceId::new(0), PlaceId::new(1));
+        let t = TransitionId::new(0);
+        let travelled = |kinds: &[EdgeKind], legs: &[(PlaceId, GhostSide)]| {
+            let mut index = ViewIndex::default();
+            index.inputs.insert((place, t), kinds.to_vec());
+            index.edges_travelled(t, legs.iter().copied())
+        };
+        let taken = |n| vec![(place, GhostSide::Input); n];
+        assert_eq!(travelled(&[Snapshot, Take, TakeWhere], &taken(2)), [1, 2]);
+        assert_eq!(travelled(&[Take, Mutate, Take, Read], &taken(2)), [0, 2]);
+        assert_eq!(
+            travelled(&[Snapshot, Take, Drain], &taken(4)),
+            [1, 2, 2, 2],
+            "the take's one, then the drain's every one left"
+        );
+        assert_eq!(travelled(&[Mutate, TakeAll], &taken(3)), [1, 1, 1]);
+        assert_eq!(
+            travelled(&[Take, Take], &taken(3)),
+            [0, 1, 1],
+            "past the last"
+        );
+        assert_eq!(
+            travelled(&[Snapshot], &taken(2)),
+            [0, 1],
+            "no consuming edge"
+        );
+        let mixed = [
+            (other, GhostSide::Input),
+            (place, GhostSide::Input),
+            (place, GhostSide::Output),
+            (place, GhostSide::Input),
+        ];
+        assert_eq!(
+            travelled(&[Snapshot, Take, Take], &mixed),
+            [0, 1, 0, 2],
+            "each place and side counted apart, an output by position"
+        );
     }
 }

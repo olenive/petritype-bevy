@@ -87,6 +87,11 @@
 //! open post; and a forgery that fails. Under the Python runner its command
 //! line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
 //! `tests.protocol_nets.post_office`.
+//! One more runs under both runners on the conformance net `ballroom`
+//! (protocol §11, §5.1): `Dance`'s two keyed edges on one place become two
+//! arrows in their order, and each dancer a dance takes flies along the
+//! arrow of the edge that took them. Under the Python runner the module is
+//! `tests.protocol_nets.ballroom`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -131,6 +136,8 @@ const GROUPS_MODULE: &str = "tests.protocol_nets.groups";
 const HARBOUR_MODULE: &str = "tests.protocol_nets.harbour";
 /// The Python module carrying the conformance net `post-office` alone.
 const POST_OFFICE_MODULE: &str = "tests.protocol_nets.post_office";
+/// The Python module carrying the conformance net `ballroom` alone.
+const BALLROOM_MODULE: &str = "tests.protocol_nets.ballroom";
 
 /// The Rust runner's example nets, the conformance net `groups` among them,
 /// included by path to build the net in process and lay it out, as the
@@ -611,6 +618,29 @@ fn python_shows_the_closed_post_and_the_open_one() {
         python_runner_for(POST_OFFICE_MODULE),
         "shows_the_closed_post_and_the_open_one",
         shows_the_closed_post_and_the_open_one,
+    );
+}
+
+/// On `ballroom`, the conformance net of the order of a topology's edges
+/// (protocol §11, §5.1): `Dance`'s two keyed edges on `Floor` become two
+/// arrows in their order, and each dancer flies along the arrow of the
+/// edge that took them.
+#[test]
+fn rust_flies_each_dancer_along_the_arrow_of_the_edge_that_took_them() {
+    run(
+        rust_runner(),
+        "flies_each_dancer_along_the_arrow_of_the_edge_that_took_them",
+        flies_each_dancer_along_the_arrow_of_the_edge_that_took_them,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.ballroom`.
+#[test]
+fn python_flies_each_dancer_along_the_arrow_of_the_edge_that_took_them() {
+    run(
+        python_runner_for(BALLROOM_MODULE),
+        "flies_each_dancer_along_the_arrow_of_the_edge_that_took_them",
+        flies_each_dancer_along_the_arrow_of_the_edge_that_took_them,
     );
 }
 
@@ -3250,6 +3280,151 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
         count_in(app, forgeries) == 0 && listed(app, posts) == [open_post]
     });
     assert_eq!(inner_count(&mut app, posts, open_post), Some(1));
+}
+
+/// The tokens `transition` is taking now on the canvas, each with the path
+/// it travels.
+fn departing(app: &mut App, transition: TransitionId) -> Vec<(TokenId, Vec<Vec2>)> {
+    use petritype_bevy::Tween;
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&Departing, &Tween), Without<InPane>>();
+    query
+        .iter(app.world())
+        .filter(|(departing, _)| departing.transition == transition)
+        .map(|(departing, tween)| (departing.token, tween.points().collect()))
+        .collect()
+}
+
+/// The conformance net `ballroom` against the real process (protocol §11,
+/// §5.1): `Dance` takes a lady and then a gentleman from `Floor` through
+/// two keyed edges, read in that order as the net in process has them and
+/// drawn as two arrows bowing to either side. In each of two dances a
+/// gentleman stands before the lady, and the lady flies along the first
+/// arrow and the gentleman along the second, which a pairing by age would
+/// swap.
+fn flies_each_dancer_along_the_arrow_of_the_edge_that_took_them(runner: &Runner) {
+    use petritype::{EdgeInfo, EdgeKind, Filter};
+    use petritype_bevy::{EdgeView, EdgeViewKind, Fan};
+
+    let mut app = spawn_net(runner, "ballroom", json!({}));
+    // Moves long enough that the dancers are seen on their way.
+    app.insert_resource(Pace {
+        step_tween: Duration::from_secs(1),
+        activate_tween: Duration::from_secs(1),
+    });
+    if !live_or_skip(&mut app, "ballroom") {
+        return;
+    }
+    let floor = place_named(&mut app, "Floor");
+    let dance = read(&mut app, |view| view.transitions())
+        .into_iter()
+        .find(|transition| transition.name == "Dance")
+        .expect("Dance")
+        .id;
+
+    // `Dance`'s two entries in their order, the lady's first, as the net
+    // in process declares them, and two arrows from `Floor`.
+    let filters = |edges: Vec<EdgeInfo>| -> Vec<(EdgeKind, Option<Filter>)> {
+        edges
+            .into_iter()
+            .filter_map(|edge| match edge {
+                EdgeInfo::Input {
+                    place,
+                    transition,
+                    kind,
+                    filter,
+                    ..
+                } if place == floor && transition == dance => Some((kind, filter)),
+                _ => None,
+            })
+            .collect()
+    };
+    let here = filters(
+        nets::ballroom::ballroom(&Params::new())
+            .expect("the net builds")
+            .edges()
+            .collect(),
+    );
+    let role = |name: &str| Some(Filter::new().key_in("role", [name]));
+    assert_eq!(
+        here,
+        [
+            (EdgeKind::TakeWhere, role("lady")),
+            (EdgeKind::TakeWhere, role("gentleman"))
+        ]
+    );
+    assert_eq!(filters(read(&mut app, |view| view.edges())), here);
+    let mut arrows = app
+        .world_mut()
+        .query_filtered::<&EdgeView, Without<InPane>>();
+    let mut fans: Vec<Fan> = arrows
+        .iter(app.world())
+        .filter(|edge| edge.kind == EdgeViewKind::Input(EdgeKind::TakeWhere))
+        .map(|edge| edge.fan)
+        .collect();
+    fans.sort_by_key(|fan| fan.nth);
+    assert_eq!(fans, [Fan { nth: 0, count: 2 }, Fan { nth: 1, count: 2 }]);
+
+    // Which side of the chord from `Floor` to `Dance` a path bows to, and
+    // the side of the arrow of the `nth` edge, through its control point.
+    let layout = &app.world().resource::<LayoutRes>().0;
+    let (a, b) = (
+        layout.position_of_place(floor).expect("Floor is laid out"),
+        layout
+            .position_of_transition(dance)
+            .expect("Dance is laid out"),
+    );
+    let (from, to) = (a.to_bevy(), b.to_bevy());
+    let left = (to - from).perp();
+    let side = move |point: Vec2| (point - (from + to) / 2.0).dot(left);
+    let arrow_side = [0, 1].map(|nth| side(layout.fan(a, b, nth, 2).to_bevy()).signum());
+    assert_ne!(arrow_side[0], arrow_side[1], "the two arrows bow apart");
+    let bows = move |points: &[Vec2]| {
+        points[1..points.len() - 1]
+            .iter()
+            .map(|point| side(*point))
+            .sum::<f32>()
+            .signum()
+    };
+
+    let named = |app: &mut App, name: &'static str| -> TokenId {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| {
+                let view = net.view();
+                view.tokens(floor).into_iter().find(|token| {
+                    view.label(floor, *token)
+                        .is_some_and(|label| label.contains(&format!("\"{name}\"")))
+                })
+            })
+            .expect("the reader runs")
+            .unwrap_or_else(|| panic!("{name} is not on the floor"))
+    };
+    for (fired, lady, gentleman) in [(1, "Ada", "Ben"), (2, "Cleo", "Dan")] {
+        let dancers = [
+            (named(&mut app, lady), lady),
+            (named(&mut app, gentleman), gentleman),
+        ];
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        wait_for(&mut app, "the dancers on their way", move |app| {
+            departing(app, dance).len() == 2
+        });
+        let routes = departing(&mut app, dance);
+        for (nth, (token, name)) in dancers.into_iter().enumerate() {
+            let (_, path) = routes
+                .iter()
+                .find(|(departed, _)| *departed == token)
+                .unwrap_or_else(|| panic!("{name} is not on the way: {routes:?}"));
+            assert_eq!(
+                bows(path),
+                arrow_side[nth],
+                "{name} along edge {nth}'s arrow"
+            );
+        }
+        wait_for(&mut app, "the couple", move |app| {
+            step_phase(app) == StepPhase::Ready && read(app, |view| view.fired_count()) == fired
+        });
+    }
 }
 
 /// The conformance net `groups` against the real process, every group

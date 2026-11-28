@@ -777,19 +777,18 @@ fn leg_in(
     Some(path)
 }
 
-/// Each leg of a journey with which of the edges between its place and the
-/// transition on its side it travels, as a live token does: the `k`th leg
-/// of a place goes by the `k`th edge, in declaration order, the order the
-/// entry names its tokens in.
-fn by_edge(legs: &[(PlaceId, GhostSide)]) -> Vec<(PlaceId, GhostSide, usize)> {
-    let mut seen: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
+/// Each leg of a journey through `transition` with which of the edges
+/// between its place and the transition on its side it travels, as a live
+/// token does ([`ViewIndex::edges_travelled`]): a token taken by the
+/// consuming edge that took it (protocol §5.1).
+fn by_edge(
+    index: &ViewIndex,
+    transition: TransitionId,
+    legs: &[(PlaceId, GhostSide)],
+) -> Vec<(PlaceId, GhostSide, usize)> {
     legs.iter()
-        .map(|&(place, side)| {
-            let nth = seen.entry((place, side)).or_default();
-            let leg = (place, side, *nth);
-            *nth += 1;
-            leg
-        })
+        .zip(index.edges_travelled(transition, legs.iter().copied()))
+        .map(|(&(place, side), nth)| (place, side, nth))
         .collect()
 }
 
@@ -1080,7 +1079,7 @@ fn plan(
         let transition = journey.transition;
         // The discs on their way to the transition, each with its leg in.
         let mut pool: Vec<(Inbound, Option<Vec<Vec2>>)> = Vec::new();
-        for (place, side, nth) in by_edge(&journey.inbound) {
+        for (place, side, nth) in by_edge(index, transition, &journey.inbound) {
             if hidden(place) {
                 // No disc rests in a hidden place: one starts at its box's
                 // edge, unless the edge is inside one box.
@@ -1147,7 +1146,7 @@ fn plan(
         // Where the journey sends its discs, in its order: the slots it
         // fills, and the edges of the boxes hiding the places it puts to.
         let mut targets: Vec<Target> = Vec::new();
-        for (place, side, nth) in by_edge(&journey.outbound) {
+        for (place, side, nth) in by_edge(index, transition, &journey.outbound) {
             if hidden(place) {
                 let outward = leg_out(layout, transition, (place, side, nth), None);
                 if let Some(to) = outward.as_ref().and_then(|path| path.last().copied()) {
@@ -2500,6 +2499,84 @@ mod tests {
             (Duration::ZERO, STEP_MOTION),
         );
         (layout, all)
+    }
+
+    /// A step of the history over a firing that took two radicals through
+    /// two take edges on a place its transition also reads through a
+    /// snapshot declared first moves each disc along its own take's arrow,
+    /// the first leg by the second edge and the second by the third, never
+    /// by the snapshot's, as the live tokens go (protocol §5.1). The core
+    /// refuses that mix on one place, so the net is laid out from its
+    /// edges, as a connection gives them.
+    #[test]
+    fn the_history_moves_each_disc_by_its_consuming_edge_wherever_the_others_stand() {
+        use petritype::{EdgeInfo, EdgeKind};
+        let (radicals, molecules) = (PlaceId::new(0), PlaceId::new(1));
+        let bond = TransitionId::new(0);
+        let input = |kind| EdgeInfo::Input {
+            place: radicals,
+            transition: bond,
+            kind,
+            filter: None,
+            reaches: Vec::new(),
+        };
+        let kinds = [EdgeKind::Snapshot, EdgeKind::Take, EdgeKind::Take];
+        let places = [
+            (radicals, "Radicals".to_owned()),
+            (molecules, "Molecules".to_owned()),
+        ];
+        let mut layout = Layout::default();
+        layout.compute_named(
+            places.clone(),
+            [(bond, "Bond".to_owned())],
+            kinds.into_iter().map(input).chain([EdgeInfo::Output {
+                transition: bond,
+                place: molecules,
+                slot: 0,
+            }]),
+            &[],
+        );
+        let mut index = ViewIndex::default();
+        index.places.insert(radicals, Entity::PLACEHOLDER);
+        index.places.insert(molecules, Entity::PLACEHOLDER);
+        index.transitions.insert(bond, Entity::PLACEHOLDER);
+        index.inputs.insert((radicals, bond), kinds.to_vec());
+        let t = TokenId::new;
+        let fired = Entry::Fired {
+            transition: bond,
+            consumed: vec![(radicals, t(1)), (radicals, t(2))],
+            produced: vec![(molecules, t(3))],
+        };
+        let mut fold = Activity::named(
+            places,
+            [(bond, "Bond".to_owned())],
+            ActivitySettings::default(),
+        );
+        fold.set_count(radicals, 0);
+        fold.set_count(molecules, 1);
+        let mut all = resting(radicals, 2);
+        plan(
+            &mut all,
+            Journey::of(&fired, true, |_| false).as_ref(),
+            &fold,
+            (&layout, &index),
+            (Duration::ZERO, STEP_MOTION),
+        );
+        let slot = |k| layout.position_of_token(radicals, k).unwrap().to_bevy();
+        let leg = |nth, k| {
+            let mut path =
+                route::route_out(&layout, bond, radicals, GhostSide::Input, nth).unwrap();
+            path.push(slot(k));
+            reversed(path)
+        };
+        // The discs go in from the highest slots first: the first leg, the
+        // disc in slot 1, by the first take; the second, slot 0's, by the
+        // second.
+        let ins: Vec<Vec<Vec2>> = all.iter().filter_map(|disc| legs(disc).0).collect();
+        assert_eq!(ins.len(), 2, "{all:?}");
+        assert!(ins.contains(&leg(1, 1)), "the first take's arrow: {ins:?}");
+        assert!(ins.contains(&leg(2, 0)), "the second take's arrow: {ins:?}");
+        assert!(!ins.contains(&leg(0, 1)), "not the snapshot's arrow");
     }
 
     /// A step of the history over a firing that took two radicals from one

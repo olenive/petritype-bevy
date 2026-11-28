@@ -1503,10 +1503,10 @@ the canvas draws for its edge, so that the two cannot disagree.
   every edge of a drawn net to the bit.
 - **Several edges between two nodes** (two take edges on one place). Each
   has its `Fan`, its place in declaration order among
-  `Layout::edges_between` (over a connection, the order of `edges[]`). The
-  libraries name a firing's tokens in the order of its input edges
-  (protocol §13), so the `k`th token from a shared place went by the `k`th
-  edge (`mirror::by_edge`, and the history's legs). Ghosts and ports'
+  `Layout::edges_between` (over a connection, the order of `edges[]`). A
+  firing names its tokens in the order of its consuming edges (protocol
+  §5.1), so the `k`th token from a place went by the `k`th consuming edge
+  (`ViewIndex::edges_travelled`, live and in the history). Ghosts and ports'
   circles fan as any node; several back-edges share their one bow, the
   layout giving no fan of one. A closed group's arrow is `Fan::LONE` and
   takes all its edges' kinds, so a keyed and a plain take draw it plainly.
