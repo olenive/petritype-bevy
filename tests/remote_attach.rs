@@ -399,7 +399,12 @@ fn a_host_of_another_protocol_version_is_refused() {
 
 #[test]
 fn attaching_where_nothing_listens_fails_at_once() {
-    let address = program().local_addr();
-    // The program above is gone by now, and its port with it.
+    // A port the system just gave out and took back. A dropped `HostServer`
+    // would not do: its listener thread closes the port a moment after the
+    // drop returns, and a connection made in between is let in.
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .expect("its address");
     assert!(RemoteNet::attach(address).is_err());
 }
