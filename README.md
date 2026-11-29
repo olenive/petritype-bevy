@@ -20,6 +20,24 @@ App::new()
     .run();
 ```
 
+## Building
+
+The viewer reads the petritype-rs crates by path until they are on crates.io,
+so it builds only with that repository checked out beside this one:
+
+```
+git clone https://github.com/olenive/petritype-rs
+git clone https://github.com/olenive/petritype-bevy
+cd petritype-bevy
+cargo run --example parcel
+```
+
+On Linux, Bevy needs `libasound2-dev`, `libudev-dev`, `libwayland-dev`,
+`libxkbcommon-dev` and `pkg-config`. The tests (`just check`) also spawn both
+runners: the Rust one, built in `../petritype-rs`, and the Python one, run
+through [uv](https://docs.astral.sh/uv/) in a checkout of
+[petritype](https://github.com/olenive/petritype) at `../petritype`.
+
 ## The demo
 
 ```
@@ -1668,10 +1686,8 @@ press among it), and against a real server when `PETRITYPE_SERVER_URL`,
 `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set: a step and a reset, and a
 press of the net's first button when it declares one.
 
-The same gate runs on GitHub Actions on every push and pull request: the
-workflow checks out petritype-rs and petritype beside this repository, builds
-the Rust runner, syncs the Python one and runs `just check`. A weekly advisory
-audit and Dependabot cover the dependencies.
+The same gate runs on GitHub Actions on every push to `main` and every pull
+request. A weekly advisory audit and Dependabot cover the dependencies.
 
 ## Housekeeping
 
