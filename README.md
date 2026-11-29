@@ -927,10 +927,13 @@ state machine in process too.
 
 ### A net on petritype-server
 
-With the `http` feature, the viewer shows a net already loaded on a
-petritype-server worker instead of spawning one: requests go to the
-server's HTTP routes and notifications arrive as server-sent events. The
-default build has no HTTP client.
+petritype-server is a separate product that hosts nets for remote viewers.
+It is not part of this repository and the viewer does not need it: its
+client here is behind the `http` feature, and `browser` for a page
+([below](#the-viewer-in-a-browser)), both off by default. With `http`, the
+viewer shows a net already loaded on a petritype-server worker instead of
+spawning one: requests go to the server's HTTP routes and notifications
+arrive as server-sent events.
 
 ```
 PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --server https://petritype.example --net NET_ID
