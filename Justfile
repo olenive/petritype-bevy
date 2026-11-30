@@ -34,7 +34,7 @@ lint:
     cargo clippy --lib --examples -- -D warnings
     cargo fmt --check
 
-# Not part of check, since CI has no wasm32 target yet; it needs `rustup target add wasm32-unknown-unknown` once.
+# Not part of check: it needs `rustup target add wasm32-unknown-unknown` once. CI runs it after check.
 # The library and the browser example for a browser, wasm32-unknown-unknown with the browser feature, with and without serde: the check, then clippy with warnings denied
 check-browser:
     cargo check --lib --target wasm32-unknown-unknown --features browser
@@ -83,7 +83,7 @@ _manifest:
 page-server *args:
     cargo run --example test_server -- --page web/test-page --bundle {{bundle_dir}} {{args}}
 
-# Not part of check, since CI has neither the wasm32 target nor the browsers.
+# Not part of check, since CI has no browsers.
 # The test page's Playwright tests, headless, each against a stand-in of its own on free loopback ports; arguments go to Playwright, for example a file under web/test-page-tests/tests. Needs the bundle and `npm ci` once in web/test-page-tests
 page-test *args: _page-ready
     cd web/test-page-tests && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npx playwright test {{args}}
@@ -128,7 +128,7 @@ _bundle-fresh need='':
 _committed:
     @test -z "$(git status --porcelain)" || { echo "just handover is for a commit, and these files are uncommitted or untracked:" >&2; git status --short >&2; exit 1; }
 
-# A change handed over, run after its commit: the gates, the browser checks, the bundle built at that commit, and the page's tests against it. Not part of check, since CI has neither the wasm32 target nor the browsers
+# A change handed over, run after its commit: the gates, the browser checks, the bundle built at that commit, and the page's tests against it. Not part of check, since CI has no browsers
 handover: _committed check check-browser build-browser (_bundle-fresh 'committed') page-test
 
 # Format this crate in place, leaving its path dependencies in ../petritype-rs alone

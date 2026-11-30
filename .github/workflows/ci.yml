@@ -1,4 +1,5 @@
-# The gate, as `just check` runs it locally. The viewer builds against
+# The gate, as `just check` runs it locally, then `just check-browser`, the
+# viewer compiled for a browser. The viewer builds against
 # petritype-rs by path and its tests spawn two runners, the Rust one built
 # from petritype-rs and the Python one run through uv in petritype, so all
 # three repositories are checked out side by side, as they sit on a
@@ -34,6 +35,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -52,4 +54,6 @@ jobs:
       - name: The Python runner's environment
         run: uv sync --directory petritype
       - run: just check
+        working-directory: petritype-bevy
+      - run: just check-browser
         working-directory: petritype-bevy

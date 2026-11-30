@@ -5,7 +5,7 @@
 
 # Code
 - The petritype-rs crates are read by path, so `../petritype-rs` must be checked out; the tests also run the Python runner from `../petritype`.
-- Gates before hand-over: `just check` (the suite under both runners, clippy with no warnings, `cargo fmt --check`); `just` lists the recipes. CI runs the same on every push to `main` and every pull request.
+- Gates before hand-over: `just check` (the suite under both runners, clippy with no warnings, `cargo fmt --check`); `just` lists the recipes. CI runs the same, then `just check-browser`, on every push to `main` and every pull request.
 - A change is handed over with a browser bundle built at its commit: commit, then `just handover`, which adds the browser checks, the bundle and the page's tests to the gates. The page recipes refuse a bundle built at another commit or older than the code.
 
 # Writing

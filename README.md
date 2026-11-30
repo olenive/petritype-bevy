@@ -1208,7 +1208,7 @@ a browser does for a background tab. `just page-measure` takes the numbers
 of the measurements report (time to the first net, memory, processor use,
 the time from a step to the frame that shows it, a long hidden spell) into
 `web/test-page-tests/measurements`. Neither is part
-of `just check`, since CI has neither the wasm32 target nor the browsers.
+of `just check`, since CI has no browsers.
 
 #### Against petritype-server itself
 
