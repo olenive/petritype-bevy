@@ -1077,7 +1077,10 @@ build-browser` into `target/browser-bundle`: `browser.js`, `browser_bg.wasm`
 and `manifest.json`, which gives the contract's version, the viewer's
 commit, the protocol version and each file's size and SHA-256. The build
 writes the bundle's paths without the build machine's folders and fails if
-the home folder's path is left in it. Its functions are a contract with the
+the home folder's path is left in it. A bundle belongs to one commit: the
+page recipes refuse one built at another commit or older than the code, and
+`just handover`, run after a commit, runs the gates, builds the bundle and
+tests the page against it. Its functions are a contract with the
 hosting page, `web/EMBEDDING.md`, which is all a page's author needs:
 `contract_version`, `start` with an object of options (the canvas, the API
 origin, the net, the theme, read-only), `stop`, `shutdown`, `set_theme`,
@@ -1105,13 +1108,7 @@ just page-server
 just page-server --net traffic-light
 ```
 
-`just build-browser` builds the example for `wasm32-unknown-unknown` in the
-`browser` profile, the release profile made as small as it goes, with
-rustc's `--remap-path-prefix` for the home folder, cargo's folder, this
-checkout and `../petritype-rs`, applied to that build alone, runs
-`wasm-bindgen --target web` into `target/browser-bundle`, checks that the
-home folder's path is not in either file, and writes `manifest.json`. `just
-page-server` prints the address to open; `&theme=light`, `&read_only=1`
+`just page-server` prints the address to open; `&theme=light`, `&read_only=1`
 and `&stream_hidden=1` on it pass those options. There **Sign in** sets the
 stand-in's cookie and comes back to the page, which connects again with it.
 The page's buttons stop the viewer and start it again on the same page,

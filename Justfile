@@ -102,11 +102,34 @@ page-outside *args: _page-ready
 desktop-outside *args:
     cargo test --features serde,http --test outside_server -- --test-threads=1 --nocapture {{args}}
 
-# What page-test, page-measure and page-outside need: the bundle, Playwright in web/test-page-tests, and the stand-in built
-_page-ready:
-    @test -f {{bundle_dir}}/browser.js -a -f {{bundle_dir}}/browser_bg.wasm || { echo "No bundle at {{bundle_dir}}: run just build-browser first." >&2; exit 1; }
+# What page-test, page-measure and page-outside need: a bundle that is the code's, Playwright in web/test-page-tests, and the stand-in built
+_page-ready: _bundle-fresh
     @test -d web/test-page-tests/node_modules/@playwright/test || { echo "No Playwright in web/test-page-tests: run npm ci there once, and npx playwright install webkit firefox for those two engines; Chromium is the installed Google Chrome." >&2; exit 1; }
     cargo build --example test_server
+
+# The bundle is the code's: built at the viewer's commit, with no file it is built from, here or in ../petritype-rs, changed since. With `committed`, also built from a tree with nothing uncommitted or untracked, as the tree still is
+_bundle-fresh need='':
+    #!/bin/sh
+    set -eu
+    manifest='{{bundle_dir}}/manifest.json'
+    for file in browser.js browser_bg.wasm manifest.json; do
+      test -f "{{bundle_dir}}/$file" || { echo "No bundle at {{bundle_dir}} ($file is missing): run just build-browser." >&2; exit 1; }
+    done
+    built=$(sed -n 's/^  "viewer_commit": "\([0-9a-f]*\)",$/\1/p' "$manifest")
+    head=$(git rev-parse HEAD)
+    test "$built" = "$head" || { echo "The bundle at {{bundle_dir}} was built at viewer commit ${built:-(none recorded)}, and the viewer is at $head: run just build-browser." >&2; exit 1; }
+    changed=$({ find src examples Cargo.toml Cargo.lock -type f -newer "$manifest"; find '{{rs_dir}}' -name target -prune -o -type f \( -name '*.rs' -o -name Cargo.toml \) -newer "$manifest" -print; } | head -5)
+    test -z "$changed" || { printf 'The bundle at {{bundle_dir}} is older than files it is built from, the first of them below: run just build-browser.\n%s\n' "$changed" >&2; exit 1; }
+    test '{{need}}' = committed || exit 0
+    grep -q '^  "viewer_tree_dirty": false,$' "$manifest" || { echo "The bundle at {{bundle_dir}} was built from a tree with uncommitted changes: commit them, then run just build-browser." >&2; exit 1; }
+    test -z "$(git status --porcelain)" || { echo "The tree has uncommitted or untracked files, so the bundle is not this commit's alone: commit or remove them." >&2; exit 1; }
+
+# Nothing uncommitted or untracked, so that what is tested and bundled is the commit
+_committed:
+    @test -z "$(git status --porcelain)" || { echo "just handover is for a commit, and these files are uncommitted or untracked:" >&2; git status --short >&2; exit 1; }
+
+# A change handed over, run after its commit: the gates, the browser checks, the bundle built at that commit, and the page's tests against it. Not part of check, since CI has neither the wasm32 target nor the browsers
+handover: _committed check check-browser build-browser (_bundle-fresh 'committed') page-test
 
 # Format this crate in place, leaving its path dependencies in ../petritype-rs alone
 fmt:
