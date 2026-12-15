@@ -141,6 +141,16 @@ required-features = ["serde"]
 name = "browser"
 required-features = ["browser"]
 
+# Small debug information, so the build folder stays small: line numbers in
+# backtraces for this repository's own code and none for dependencies. A
+# failed assertion names its file and line either way. Full information for
+# one run: CARGO_PROFILE_DEV_DEBUG=true cargo test ...
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The browser build, `just build-browser`: the release profile made as small
 # as it will go, since a page downloads every byte. Optimised for size
 # ("z"), whole-program link-time optimisation, one codegen unit so that it
