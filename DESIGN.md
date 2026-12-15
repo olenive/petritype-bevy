@@ -3039,7 +3039,7 @@ every frame as a Fire does, and after a firing of the net's own launches a
 maximal step of the net's own transitions, `Net::step`; a firing inside is
 that frame's, where the core's concurrent driver launches the inner nets'
 firings beside the net's own (still to decide). Both are held to the
-capacity in threads, the machine's by default. It goes idle when nothing
+capacity in threads, 16 by default. It goes idle when nothing
 fires and nothing is in flight. Either mode goes idle on a failed firing,
 whichever call of the net ended it, which the net would choose again, and
 with a warning on a choice that cannot be made (a priority that is not a
