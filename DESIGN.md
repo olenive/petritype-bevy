@@ -16,10 +16,10 @@ side panel, in windows of their own and as a peek, with the outer firings
 that touch them shown from inside) on 2026-10-10. Slice 9, six follow-ups
 (§9), on 2026-10-12: the projection (§3.6), inner views of a net in
 process, deeper than one level and of a token's other nets (§3.5), panning
-and zooming the panes, and token colours. Slice 10 (§9), on 2026-10-13:
-tokens moving along the drawn edges (§3.8), and a speed control and key
-tooltips (§3.9). Slice 11 (§9), on 2026-10-14: the input edges that accept
-an empty place, drawn with a hollow arrowhead (§3.10). Slice 12 (§9), the
+and zooming the panes, and token fills. Slice 10 (§9), on 2026-10-13:
+tokens moving along the drawn arcs (§3.8), and a speed control and key
+tooltips (§3.9). Slice 11 (§9), on 2026-10-14: the input arcs that accept
+an empty place (§3.10). Slice 12 (§9), the
 same day: inner views and the projection over HTTP, petritype-server
 relaying both (§3.4 to §3.6). Slice 13 (§9), on 2026-10-16: the shop's
 survey and the traffic light's drain. Slice 14 (§9), the same day: the
@@ -73,7 +73,7 @@ what they send, not against the specification alone.
 
 Today the visualiser owns its net: `NetRes(Net)` is a Bevy resource, the
 mirror drains `net.drain_events()` every frame, and `run.rs` drives the net
-itself through `select`, `launch`, `Firing::run` and `distribute`. That
+itself through `fire`, `step` and `catch_up`. That
 covers a Rust net compiled into the app and nothing else.
 
 **Decided 2026-10-03.** The mirror gains a **source**: either the net in
@@ -103,24 +103,24 @@ files: `mirror.rs`, `run.rs`, `render.rs`, `inspector.rs`, `selection.rs`,
 |---|---|---|
 | `epoch()`: which net these ids belong to | `(Net::id, topology_counter)` | `(generation, sync)`, where `sync` counts whole-state fetches within the generation, from 1 (§4.2) |
 | `version()` | `state_counter` | `marking_version` |
-| `places()`, `transitions()`, `edges()`, `count`, `tokens`, `label` | the read API | the mirror |
-| `is_enabled`, `is_in_flight`, `fireable()`, `priority_of` | the read API | `transitions[name]` and the `fireable` notification |
-| `fired_count()`, `in_flight_count()` | `Net::fired_count`, `in_flight().len()` | `progress.step_count`, the `in_flight` flags |
+| `places()`, `transitions()`, `arcs()`, `count`, `tokens`, `label` | the read API | the mirror |
+| `is_switched_on`, `is_in_flight`, `enabled()`, `firable()`, `priority_of` | the read API, `Net::standing` for `firable()` | `transitions[name]` and the `enabled` notification |
+| `counts()`, `transition_counts`, `in_flight_count()` | `Net::counts`, `Net::transition_counts`, `in_flight().len()` | `progress.counts`, `transitions[name].counts`, the `in_flight` flags |
 | `is_resettable()` | the builder's flag | always true: the net process rebuilds from its own factory |
 | `keys`, `distinct`, `matches` (§3.6) | `Net::keys`, `Net::distinct_values` | the keys the mirror keeps, and the `distinct` answers |
-| `controls()`, `place_style()`, `colour()` (§3.7, §3.11) | `Net::controls`, `PlaceInfo::style`, `Net::style` | `topology.controls`, `places[].style`, the tokens' `color` |
+| `controls()`, `place_style()`, `fill()` (§3.7, §3.11) | `Net::controls`, `PlaceInfo::style`, `Net::style` | `topology.controls`, `places[].style`, the tokens' `fill` |
 | `local()` | `Some(&Net)` | `None` |
 
 `places()` and `transitions()` return crate-owned summaries (`PlaceSummary`,
 `TransitionSummary`) rather than the core's `PlaceInfo` and
 `TransitionInfo`: those are `#[non_exhaustive]` structs, cannot be built
 outside the core, and the mirror has to build them. `TransitionSummary`
-carries `detachable` and `params` as options (a Rust net has them, a Python
-net does not) and `detail` as free key and value rows (a remote net has
-them, a local one does not).
+carries `params` as an option (a net in process has them; a remote one
+says them only in `detail`) and `detail` as free key and value rows (a
+remote net has them, a local one does not).
 
 `local()` is the escape hatch: anything only an in-process net can answer
-(`token::<T>`, `json`, `tie_break`) goes through it and is shown only when
+(`token::<T>`, `json`) goes through it and is shown only when
 it answers. A richer local token view, deferred until a use case needs it
 (`../petritype-rs/DESIGN.md` §19), would be added behind it without
 touching the remote path.
@@ -136,12 +136,12 @@ decimal integer is a gap (§4.3). The constructors landed in the core on
 2026-10-03, so the remote source does not need the `serde` feature after all
 (the earlier plan went through the ids' serde form).
 
-**What the core lets us build.** `petritype::Event` and `EdgeInfo` are
+**What the core lets us build.** `petritype::Event` and `ArcInfo` are
 `#[non_exhaustive]` enums whose variants are constructible, so the mirror
 builds real events from notifications and the view's event path is shared
 with the local source. `petritype::Topology` is a `#[non_exhaustive]` struct
 and is not constructible, so `Layout::compute(&Net)` becomes a thin wrapper
-over `Layout::compute_from(places, transitions, edges)`, which both sources
+over `Layout::compute_from(places, transitions, arcs)`, which both sources
 feed. `Event::ParamChanged` names a `&'static str` type, which a wire
 `param` name cannot become, so a remote `param_changed` is not re-emitted as
 a `PetritypeEvent` (the mirror ignores the variant anyway).
@@ -227,7 +227,7 @@ lists; `params` is its JSON object. Nothing blocks: the resource is
 inserted and the connection proceeds frame by frame through a `Phase`:
 
 ```
-Describing  --describe answered, version 2-->  Loading
+Describing  --describe answered, version 3-->  Loading
 Loading     --load answered-->                Syncing   (get_state sent)
 Syncing     --get_state answered-->           Live
 Live        --reloaded, or a gap-->           Syncing   (get_state sent)
@@ -242,15 +242,16 @@ A transport whose far end already holds a loaded net
 (`Transport::skips_handshake`, §3.4) starts at `Syncing`: the first frame
 sends `get_state`, and `net` and `params` are ignored.
 
-`describe` is checked for `protocol_version == 2` and for the named net,
+`describe` is checked for `protocol_version == 3` and for the named net,
 and so is the state of the loaded net, each time a whole one arrives, so
 that a transport without a handshake (HTTP, a host attached over TCP)
 refuses a runtime of another version too. A runtime that reports another
 version, or none, closes the connection with a reason that says which it
 speaks and which this viewer needs: `closed: the runtime speaks protocol
-version 1, and this viewer needs version 2` on the status line. A reader
-of version 2 does not read version 1 (protocol §10), and this viewer reads
-version 2 only, since 2026-11-21 (slice 15).
+version 2, and this viewer needs version 3` on the status line. A reader
+of version 3 does not read version 2 (protocol §10), and this viewer reads
+version 3 only, since 2026-12-01 (the literature's names; version 2 from
+2026-11-21, slice 15).
 `load` and `describe` errors close the connection with the error's message.
 The status line and the inspector's overview show the phase, so a net that
 takes a while to load is seen loading rather than missing. A transport
@@ -260,7 +261,7 @@ Requests carry decimal ids from a counter. Each one is remembered until its
 response arrives, with what was asked (`GetState`, `Step`, `GetToken(id)`,
 `Load`, ...), so the response is read with the right shape; an error
 response is logged with its code and the request's kind. An error answering
-`step` or `start` also drops the mode to idle; `reset` already did, and an
+`fire`, `step` or `start` also drops the mode to idle; `reset` already did, and an
 error answering `stop` leaves it idle.
 
 ### 3.3 The mirror
@@ -272,45 +273,60 @@ What the net process last said, kept equal to it by applying notifications:
 - per place: `type_name`, `serializable`, `nested`, `stepping` (the
   core's rule, read from its protocol name, one this version does not know
   dropped with a warning),
-  `key_names`, the true `count`, under a projection its `matching` (§3.6),
-  and the known tokens oldest first (a prefix, §4.3); its kind, and for a
+  its keys with their kinds, the true `count`, under a projection its
+  `matching` (§3.6),
+  and the known tokens in the place's order, oldest first, not their
+  ids' (a prefix, §4.3); its kind, and for a
   subnet place its subnet's `{nested_id, path, template?, count}`, each of
   its ports a place of its own numbered right after it and named by its
   pair (§3.12);
-- per token: its place, `label`, `color?` (drawn, §3.7), its `keys` as the last entry
-  that listed it gave them (§3.6), and the `nets` its last full listing
-  gave, their counts kept since (§3.5); and which known token holds each
-  inner net, by nested id;
-- per transition: `enabled`, `in_flight`, `priority?`, `detail` rows; and
-  the fireable set, with a counter moved by each `fireable` notification,
-  because that notification leaves `marking_version` alone and the view's
-  fireable cache would otherwise not notice it;
-- the tokens a `launched` took, by transition, so that a `failed
-  {restored: true}` can put them back at the front with their labels;
-- `edges` as `EdgeInfo` (an input `kind` this version does not know draws
-  as `Take`, the plain edge the protocol asks for; a `take_where`,
-  `mutate_where` or `read_where` carries its `filter`, places by id, §3.6;
-  a `drain` or `survey` is the core's `Drain` or `Survey`, §3.10; a
-  `read`, `read_where` or `read_all` the core's `Read`, `ReadWhere` or
-  `ReadAll`, §3.15; an input edge carries its `reaches`, the ports it
-  names in its tokens' nets, §3.16);
-- whether the net declares itself `open`, and whether it is closed, which
-  it is without `open` (§3.17);
-- `generation`, `marking_version`, `running`, `progress` (its
-  `step_count` and `fired_counts` counted on from each `fired` and
-  `distributed`, since no notification carries them), `runtime`, the loaded
-  net's name, the last `heartbeat` (`runtime_version` comes from `describe`
-  and is kept beside the mirror);
+- per token: its place, `label`, `fill?` (drawn, §3.7), its `keys` as the
+  last entry that listed it gave them (§3.6), and the `nets` its last full
+  listing gave, their counts kept since (§3.5); and which known token holds
+  each inner net, by nested id;
+- per net: its `tie_break` and `selector?` (§3.18);
+- per transition: `switched_on`, `in_flight`, `counts`, `priority?` (its
+  binding's), the declared `priority`, `auto_concurrency`, `per_thread`,
+  `enabling_degree`, `waiting_for_free_token`, `firable`, `detail` rows;
+  and the enabled set. All start from the state, and each `enabled` sets
+  the degree, waiting and firable of the transitions it names, the only
+  ones that changed, enabled while either of the first two is said; it
+  moves a counter, since it leaves `marking_version` alone and the view's
+  firable cache would otherwise not notice it;
+- the tokens each firing took (not those it reads), by the firing's id,
+  each keeping its slot in its place's order until the `landed` or
+  `failed` with that id, so that a `failed` puts them back with their
+  labels where they stood, and one passed on back to its place stands
+  there again; a transition is in flight while any of its firings is;
+- `arcs` as `ArcSummary`, by name: an input arc's `does`, `count` and
+  `at_least`, its `filter`, places by id (§3.6), and its `reaches`
+  (§3.16), drawn from those as in process (§3.10); an output arc's number
+  and `passes_on` (§3.21). A `does` this version
+  does not know, or none, is kept as `InputDoes::Unknown`, with a warning,
+  and drawn as unknown, never as a take; a missing `count` reads as 1 and a
+  missing `at_least` as 0;
+- whether the net declares itself `exposed`, and whether it is encapsulated,
+  which it is without `exposed` (§3.17);
+- `generation`, `marking_version`, `running`, `progress` (its `counts`,
+  and each transition's, counted on from each `launched`, `landed` and
+  `failed`, which carry none, and `last_landed`, moved by `landed`
+  alone), `runtime`, the loaded net's name, the last `heartbeat`
+  (`runtime_version` comes from `describe` and is kept beside the mirror);
+- every firing in flight (the state's `in_flight`, then each `launched`)
+  with its launch time and the tokens it took, and each token's holders
+  (`held_by`, then the notifications, a port's other side's included),
+  and, for a net a token carries, who holds the net (`held_by`, then its
+  `held` lines, §3.5). A token taken before the state was read keeps a
+  slot at the front of its place, after earlier firings' tokens: the state
+  does not say where it stood;
 - the queue of `petritype::Event` values the view has not drained yet,
   which is what `NetReader` hands `mirror_events` in place of
   `net.drain_events()`; and, for the frame, what the subnets of its subnet
   places did (`SubnetActivity`, §3.12);
-- the `get_token` cache, by id, emptied when a state of a new generation
-  arrives: an id is never reused within a generation (protocol §2, §4), so
-  nothing else invalidates it. An answer to a `get_token` asked in an
-  earlier generation is dropped, and an id whose `get_token` failed is not
-  asked again in the generation, since the selection would otherwise ask
-  every frame;
+- the `get_token` cache by id, emptied by a state of a new generation,
+  since an id is never reused within one (protocol §2, §4); an answer
+  asked in an earlier generation is dropped, and an id whose `get_token`
+  failed is not asked again in it, or the selection would ask every frame;
 - the `distinct` answers by key and the last `query` answer, of this
   generation and the net shown (§3.6).
 
@@ -337,9 +353,10 @@ filter gate, the naps between reconnects and the reading of bytes.
   `get_state` is `GET /execution/state?token_limit=`, `get_log` `GET
   /execution/history?after=&limit=`, `get_token` `GET /tokens/{id}` (an
   id, not a name), `get_place_tokens` `GET
-  /place-tokens?place=&offset=&limit=`, `step`, `start`, `stop` and `reset`
-  `POST /execution/...`, `inject` `POST /inject` with `{place, token}`,
-  `enable` and `disable` `POST /enable` or `POST /disable` with
+  /place-tokens?place=&offset=&limit=`, `fire`, `step`, `start`, `stop` and
+  `reset` `POST /execution/...` (`fire` and `step` with a body only when
+  they carry `transition` or `wait`), `inject` `POST /inject` with `{place, token}`,
+  `switch_on` and `switch_off` `POST /enable` or `POST /disable` with
   `{transition}`; since slice 12, `query` `POST /query` with `{filter?,
   token_limit?}`, `distinct` `POST /distinct` with `{key, places?}`, and
   `set_filter` `POST /filter` with `{filter?}`; since 2026-10-19, `press`
@@ -361,9 +378,9 @@ filter gate, the naps between reconnects and the reading of bytes.
   /place-tokens?place=&port=&offset=&limit=`, and `inject` with `port` in
   its body beside `place` (since slice 17). A path
   that is not a list, or a nested id that is not a string, is
-  `invalid_params` without a request. `step`, `start`, `stop`, `reset`,
-  `enable`, `disable` and `press` act on the outer net only, and one that
-  names a net, by a nested id or by a path, the empty one included, is
+  `invalid_params` without a request. `fire`, `step`, `start`, `stop`, `reset`,
+  `switch_on`, `switch_off` and `press` act on the outer net only, and one
+  that names a net, by a nested id or by a path, the empty one included, is
   answered `invalid_params` without a request, as a net process answers
   it, where the server would drop the address and drive the outer net.
   The client id (§3.6) rides last, as `client=`, on the reads the server
@@ -379,8 +396,8 @@ filter gate, the naps between reconnects and the reading of bytes.
   `get_token` sent after it, and `send` never blocks. A 2xx body is the
   `result`. A refusal is read by its body's `reason`, not its status: an
   error status whose body carries a string `reason` (a protocol error, at
-  any status, `closed_net` with 409 and a code the control plane does not
-  know with 500 among them, or one of the control plane's own refusals:
+  any status, `encapsulated_net` with 409 and a code the control plane does
+  not know with 500 among them, or one of the control plane's own refusals:
   `worker_unreachable`, `not_loaded`, `not_assigned`, `net_not_found`,
   `timeout`, `net_busy`) is an error with that code and the `detail` as
   its message; any other error status is `http_<status>` with the status
@@ -467,8 +484,8 @@ filter gate, the naps between reconnects and the reading of bytes.
 - **The hold rule.** A pipe writes a request's notifications before its
   response (protocol §3), and the mirror and the stepper (§5) depend on
   that order; over the relay the HTTP answer can overtake the stream. So
-  `receive` holds the answer to a state-changing request (`step`, `start`,
-  `stop`, `reset`, `inject`, `enable`, `disable`) when its
+  `receive` holds the answer to a state-changing request (`fire`, `step`,
+  `start`, `stop`, `reset`, `inject`, `switch_on`, `switch_off`) when its
   `result.marking_version` is above two baselines: `stream_version`, and
   `answered_version`, the version of the latest answer handed over that
   carried one (reads included, `get_state` among them; a held answer counts
@@ -476,15 +493,15 @@ filter gate, the naps between reconnects and the reading of bytes.
   lines, once the stream reaches its version. Since the version and its
   line move under one lock, every notification that reaches the version is
   handed over first. The second baseline keeps an answer that changed
-  nothing (a `stop`, an `enable`, a `step` that fired nothing) from waiting
-  on a quiet stream that has not yet carried an event of the net: the
-  `get_state` answer already said where the net is. **Decided 2026-10-05:**
-  both baselines are the latest, not the highest, so that they follow a net
-  whose versions start over, after a reload on the server's page or a
-  worker restart; a highest never comes back down, and every hold after the
-  restart would release at once until the stream passed the old mark. An
-  answer is held for two seconds at most, so that a stream that has died
-  cannot wedge the controls. Notifications that come after a released
+  nothing (a `stop`, a `switch_on`, a `fire` that launched nothing) from
+  waiting on a quiet stream that has not yet carried an event of the net:
+  the `get_state` answer already said where the net is. **Decided
+  2026-10-05:** both baselines are the latest, not the highest, so that they
+  follow a net whose versions start over, after a reload on the server's
+  page or a worker restart; a highest never comes back down, and every hold
+  after the restart would release at once until the stream passed the old
+  mark. An answer is held for two seconds at most, so that a stream that has
+  died cannot wedge the controls. Notifications that come after a released
   answer are applied when they come, the stepper having moved on; if they
   never come, the stream's reopen or the next notification's version is a
   gap, and the whole state is fetched again. Reads, errors and answers
@@ -532,80 +549,46 @@ filter gate, the naps between reconnects and the reading of bytes.
   a blocking read cannot be ended from another thread and a quiet stream
   carries nothing for up to thirty seconds. A 403 on a route that changes
   the net (a `read` token driving it) is only that request's error.
-- **A busy net** (since 2026-11-24). A Rust net answers nothing while a
-  transition body runs inline, and the control plane then answers a
-  relayed route with `timeout` (504: the worker took the request, and the
-  net did not answer within the bound; a step, press, start or stop goes on,
-  and its effect arrives on the stream) or `net_busy` (503: sixteen
-  requests already wait behind the body, and this one was not sent). The
-  relay reads them as any refusal, by their `reason`; what they mean is
-  `RemoteNet`'s, the same over every transport. Neither is a failure of the
-  net or the worker. The connection keeps the state it has, and its status
-  (`RemoteNet::status`, which the status line, the inspector's
-  `connection:` row and the test page's `viewer_status()` show) says `the
-  net is busy` after the phase from that answer until the next answer of
-  the net or its next event; a relay's `projection` or a `stream_gap` is
-  not one, nor is the answer to a `set_filter`, which a relay keeps and
-  answers itself. **Decided 2026-11-26:** an answer of the net, for the
-  busy time, is a success or a refusal with a code of its own: a `reason`
-  the body carried, the net's or the control plane's (`worker_unreachable`,
-  `not_loaded` and the like), or the relay's `unreachable` for a request
-  that got no answer. A refusal the relay could name only by its status, its
-  body carrying no `reason` (`http_<status>`, marked `by_status`), is the
-  word of the control plane or of something in front of it, given without
-  asking the net, over both carriers: the busy time, every read owed and
-  its five seconds stay as they were, and none begins. On the server, on
-  25 November 2026, a step pressed while the test's own step ran was
-  refused `409` (`A step is already in progress for this net`) with no
-  `reason`; read as the net's answer, it ended the busy time, and the
-  selected token's owed read went again 1.5 s after its refusal. (Until
-  then every answer but `timeout`, `net_busy` and a `set_filter`'s ended
-  the busy time.)
-  **Decided 2026-11-25:** nor is a `heartbeat`, whatever it
-  names, over every transport, the pipe included: it is the word of the
-  worker or of the net that a body still runs, and is kept as the last
-  heartbeat as before. (Until then a heartbeat ended the busy time: on the
-  server a Python net's worker sent one 19 to 35 seconds into a body of
-  40, which ended the words while the body ran on, and would have sent
-  every owed read at once to a Rust net still busy.) A `get_state` refused so, of the loaded net or of an
-  inner view, is not answered by closing: the net stays syncing, its
-  mirror as it was and no notification applied to it. Every read a busy net
-  refused (a state, a `get_token`, a peek, `distinct`, a recorded inner
-  net's state) is owed, kept as it was (a `get_token` is not marked
-  unfetchable, a record keeps what came for it), and asked again at the
-  first frame five seconds after its refusal by the app's real clock
-  (`Time<Real>`), never sooner while the net is still busy, whatever else
-  asks for it meanwhile (`busy::Owed`). **Decided 2026-11-25**, on the
-  server's word that each different read waits behind the body as a
-  request of its own, and that at sixteen such the worker refuses every
-  request to the net, the owner's step among them: while the net is busy
-  the viewer begins no read of its own accord that it does not owe. After
-  a gap in the stream the loaded net's state is asked at once, one read
-  whose params never change, since the gap may have taken the event that
-  said the body ended; each inner view's state and each recorded inner
-  net's (§3.14) wait, and so does `distinct` for a net shown anew under the
-  open filter bar. A read asked for a person goes at once: by hand, and the
-  first ask of the selected token's value and of a peek into its net,
-  which the inspector repeats every frame. When the busy time ends, every
-  read owed or waiting is asked in that frame, whatever is left of its
-  five seconds. The other reads the viewer makes of its own accord (a page
-  of a place, a count under a projection, a probe, a token's nets, a
-  recorded net's first state) come while it handles an event that moves
-  the net, which has ended the busy time already. `src/remote/busy.rs` has the rule
-  and its tests. (Until then a gap while the net was busy asked every inner
-  view's and every recorded net's state at once, again at every gap, a
-  refused peek was asked again every frame, a refused record was dropped,
-  a selected token's value waited for the busy time to end, an answer to
-  `set_filter` ended it, and an event of the net ended the words but not
-  the wait.) A `step` answered either way lets the stepper go
-  (`Outcome::StepBusy`, back to `Ready`, Repeat Step to idle) and is not
-  sent again, and so is one refused by its status alone, as a failed step
-  (`Outcome::StepError`); a `start` answered `timeout` leaves the mode at Activate, and
-  one answered `net_busy` puts it back to idle so that it may be pressed
-  again; a `stop` or a `press` is only logged and noted as before.
-  `worker_unreachable` (502) is treated as before: it carries a `reason`
-  and so ends the busy time, and a refused `get_state` closes the
-  connection.
+- **A busy net.** The control plane may answer a relayed route `timeout`
+  (504: the worker took the request and the net did not answer within the
+  bound; a `fire`, `step`, press, start or stop goes on, and its effect
+  arrives on the stream) or `net_busy` (503: sixteen requests already wait
+  on the net, and this one was not sent). The relay reads them by their
+  `reason`, as any refusal; what they mean is `RemoteNet`'s, the same over
+  every transport. Neither is a failure. The connection keeps its state, and
+  its status (`RemoteNet::status`: the status line, the inspector's
+  `connection:` row, the test page's `viewer_status()`) says `the net is
+  busy` from that answer until the next answer or event of the net. An
+  answer of the net is a success or a refusal with a code of its own (the
+  net's, the control plane's such as `worker_unreachable`, or the relay's
+  `unreachable`). A refusal the relay can name only by its HTTP status
+  (`http_<status>`, `by_status`) is given without asking the net, such as
+  the control plane's `409` to a `fire` or `step` while another of the net
+  is in progress, and leaves the busy time as it was (decided 2026-11-26:
+  read as the net's answer, it ended the busy time on the server). Nor do a
+  `projection`, a `stream_gap`, the answer to a `set_filter` or a
+  `heartbeat` end it: a heartbeat counts what is reserved and in flight
+  (protocol §7.2), says nothing of an answer owed, and is kept as the last
+  heartbeat (decided 2026-11-25: a Python worker's heartbeat ended the
+  words while the body ran on). A `get_state` refused busy, of the loaded
+  net or an inner view, leaves it syncing, its mirror as it was. Every read
+  the busy net refused is owed (`busy::Owed`), kept as it was, and asked
+  again no sooner than five seconds after its refusal by the real clock
+  (`Time<Real>`); meanwhile the viewer begins no read of its own accord that
+  it does not owe, since each waits on the server as a request of its own
+  and at sixteen the worker refuses every request. After a gap the loaded
+  net's state is asked at once, since the gap may have taken the event that
+  ended the busy time; the inner views' and recorded nets' states and
+  `distinct` wait. A read asked for a person goes at once: by hand, and the
+  first ask of the selected token's value and of a peek. When the busy time
+  ends, every read owed or waiting goes in that frame. `src/remote/busy.rs`
+  has the rule and its tests. A `fire` or `step` answered busy lets the
+  stepper go (`Outcome::LaunchBusy`) and is not sent again, as is one
+  refused by its status alone (`Outcome::LaunchRefused`); a `start`
+  answered `timeout` leaves the mode at Activate, and one answered
+  `net_busy` puts it back to idle; a `stop` or a `press` is only logged and
+  noted. `worker_unreachable` (502) ends the busy time, and a refused
+  `get_state` closes the connection.
 - **Not yet.** A transient worker outage is met only by the stream's
   reconnect: a `get_state` refused `worker_unreachable` meanwhile closes
   the connection, as any refused `get_state` but a busy net's does (§9,
@@ -841,7 +824,11 @@ the cabin meant losing it.
   whole line, quietly). It is not a state notification of the outer net:
   it moves no outer version and is never a gap (protocol §7.2, §12.3). The
   `produced` entries of a firing, `added` and `mutated` carry no `nets`
-  (§12.2).
+  (§12.2), so a token put into a nested place is read for them; one a
+  firing passes on under the id it was taken with keeps the nets it had,
+  the counts of its firing's writes inside them added (they arrive
+  between `launched` and `landed`), and a
+  view open on them takes their new path, nothing read.
 - **The ring and the badge** (the ring since 2026-11-23, slice 21).
   `NetView::inner_count(place, token)` is the number of tokens in all the
   nets a token holds, `None` for a token that holds none;
@@ -881,10 +868,10 @@ the cabin meant losing it.
   place counts; a change inside comes out of its log as `Event::Nested`,
   which marks the token stale. A remote token keeps the `nets` its last
   full listing gave, and a `nested` for an id a known token holds moves
-  that token's count: `added` +1, `removed` −1, `fired` +produced
-  −consumed, `launched` −consumed, `distributed` +produced, a `failed`
-  that restored +consumed; `mutated`, `toggled`, `param_changed` and
-  `fireable` nothing; an inner `reloaded` (the net replaced wholesale)
+  that token's count: `added` +1, `removed` −1, `launched` − the tokens
+  it takes (not those it reads), `landed` +produced, `failed` +put back;
+  `mutated`, `switched`, `param_changed` and
+  `enabled` nothing; an inner `reloaded` (the net replaced wholesale)
   reads the token again. A
   `nested` for an id no known token holds is ignored, as is any while a
   whole state is on its way, which will say it. The remote mirror tells the
@@ -896,8 +883,9 @@ the cabin meant losing it.
   it simply replaces the count. While a body holds a token (from
   `launched` to the landing) the mirror does not have it, and the token's
   inner events are not counted:
-  the read on landing covers them. A token a restoring `failed` puts back is
-  read again, since what the body did inside stands (core DESIGN §6.6). A
+  the read on landing covers them. A token a `failed` puts back is not
+  read again: what a body writes into its nets lands with its firing, so
+  a failure leaves them as they were. A
   `nested` that touches a token also drops its fetched value, so that a
   selected token shows its inner marking as it is. The count is a hint, as
   the protocol says (§12.3): not versioned, and over HTTP, where answers and
@@ -929,24 +917,42 @@ the cabin meant losing it.
   and if a view of that net is open, its event is unwrapped and applied to
   that view's mirror as a top-level notification would be, its `path`
   becoming the view's address (the breadcrumb follows the bus from `Depot`
-  to `In Transit`). A `nested` for a net no view has open only moves
+  to `In Transit`), and the start of the address of every view below it,
+  which hears nothing of the move (a hold with a reservation standing goes
+  to sea with its ship). A `nested` for a net no view has open only moves
   counts, as before. Every read made of a view names it by `nested_id`,
   never `path`: `get_state`, `get_place_tokens` and `get_token`. A view's
   events are read by whatever draws it in the frame they were applied,
   without draining them, since the canvas and several panes may draw one
-  net; the canvas still drains the events of the net it shows.
+  net; the canvas still drains the events of the net it shows. The one
+  read by `path` is of a net around a view opened with no view above it
+  (below).
 - **Lifetimes.** A view closes when its net is gone, whoever holds it: an
   answer `unknown_net` to a read of it, an outer `reloaded` (a reset or a
   load: every view, `inner net gone: reset`), a `removed` of the token
   holding it (`inner net gone: its token was removed`), or, since slice 9,
-  its parent view's going (below). A token an
-  outer firing takes is followed up at the landing: if the mirror does not
-  see it back holding the net (a restoring `failed` puts it back; a token
-  put into a nested place is known only once its `get_token` answers), the
-  net is asked after with `get_state {nested_id, token_limit: 0}`, whose
-  `unknown_net` closes the view and whose answer otherwise gives the net's
-  path now. A closed view's status is `Gone(reason)` until its holders let
-  go; the presentations showing it say so and fall back (below). Any other
+  its parent view's going (below). A net whose token a firing takes or
+  reads is held: its own `held` lines say by whom and the room the holder
+  reserved there (`coming`, protocol §12.3), and the view says it (`held
+  by firing 7 of Sort in the outer net`) until that firing ends or its
+  abandoned function returns; a view of a net deeper inside, whose own
+  lines name no holder, says those of the views above it, nearest the
+  loaded net first. One opened by its nested id with no view above it,
+  below the first level (`open_by_id`: a history pane brought back
+  live), reads each net along its path above it once its own state is
+  in (`get_state {path, token_limit: 0}`) and keeps who holds each from
+  their `held` lines, the newest by version winning. At the landing of a firing that took the token, a net
+  whose token the mirror does not see back (a token put into a nested
+  place is known only once its `get_token` answers) is asked after
+  (`get_state {nested_id, token_limit: 0}`), since the wire does not say a
+  token was consumed: `unknown_net` closes the view, an answer gives its
+  path now. In process a held net is read where the net keeps the token
+  and said held as `Net::net_held_by` says, and read again whenever its
+  holders change or a holder fails with its function abandoned, giving
+  its room back, since its own counter moves at neither; a view whose net
+  is not found is gone. A closed view's status is `Gone(reason)` until its
+  holders let go; the presentations showing it say so and fall back
+  (below). Any other
   error answering a view's `get_state` closes it too (`could not read the
   inner net: ...`).
 - **The four presentations.**
@@ -977,18 +983,20 @@ the cabin meant losing it.
      its net, which the view follows as the token moves. With no such token
      selected its status line says `Select a token that holds nets to see
      inside it.`; a refusal says why (over HTTP), and a view gone says that.
-     Its drawing sits on `Palette::panel()`, the page a quarter darker,
-     under a status line on the bar's colour: the panel wore the bar's
-     colour throughout at first, which in the dark theme is the idle
-     transition's fill, and the first look on screen (2026-10-13) found
-     every box that could not fire gone into it.
+     Its drawing sits on the page's colour, as the canvas's does (its
+     camera clears to it), under a status line on the bar's colour; the
+     backdrop behind it, `Palette::panel()`, shows only where the drawing
+     does not cover it. The panel wore the bar's colour throughout at
+     first, which in the dark theme is the idle transition's fill, and
+     every box that could not fire was lost in it.
      Since slice 9 the token may be one of an inner net the canvas shows,
      and the panel shows the net of it the inspector chose. It has its
      own `Pane`: its own index and layout (the defaults, with the inner
      net's own groups framed, no ghosts) and its own fit; the view filter
      and the token filter apply to the canvas only. Firings inside animate
-     there as on the canvas (the outputs of a firing in one piece wait for
-     its inputs). A click in
+     there as on the canvas (the outputs of a firing whose landing comes
+     in the same frame as its launch, paired by its id, wait for its
+     inputs). A click in
      it (`PaneClick`) selects within the inner net, `SidePanel::selection`,
      and the inspector shows that selection, asking `get_token {nested_id}`
      for a token, until the next click on the canvas.
@@ -1006,7 +1014,7 @@ the cabin meant losing it.
      the same net at the same time.
   4. *A peek*: for a token that holds nets selected on the canvas, the
      inspector lists its first net's places with their counts and its
-     fireable transitions, from one `get_state {nested_id, token_limit: 0}`
+     enabled transitions, from one `get_state {nested_id, token_limit: 0}`
      (`RemoteNet::peek`), asked again only when a `nested` of that net has
      moved its version past the answer's, one request in the air per net at
      most. The hover tooltip of a token that holds nets gives the counts
@@ -1021,26 +1029,26 @@ the cabin meant losing it.
   (`spawn_view`, `Apply`, `place_tokens`, `transition_state`). Each pane
   sits far from the canvas and from the others (`PANE_SPACING`), its
   drawing on `PANE_LAYER` (by propagation from the root, labels, rings and
-  badges included) and its edges on `PANE_EDGE_LAYER`, which only the panes'
+  badges included) and its arcs on `PANE_ARC_LAYER`, which only the panes'
   cameras see; the panel's camera renders after the canvas's into its
   viewport, and the canvas's camera is the default UI camera.
 - **Outer firings seen from inside.** The runner writes what an outer
-  firing does inside the tokens it holds next to that firing: between its
-  `launched` and its landing (protocol §12.4), or, as the Rust runner's
-  example binary reports a step's firing in one piece, before its `fired`.
-  An inner `added`, `removed`, `mutated` or `param_changed` that is not one
-  of the inner net's own firings is that outer firing touching the inner
-  net: put down to the firing under way, or claimed by the next `launched`
-  or `fired` that comes before any answer (one that comes first was a
-  change from outside any firing, an `inject`). Each view keeps the last
+  firing does inside the tokens it holds between its `launched` and its
+  landing (protocol §12.4).
+  An inner `added`, `removed` or `mutated` that is not one of the inner
+  net's own firings is put down to the firing of the net above that its
+  `firing` names, by the transition the mirror above keeps for it; one
+  without, and a `param_changed`, which names no firing and which no body
+  makes in Rust, is a change from outside any firing (an `inject`), kept as
+  one touch until an answer or a firing's touch. Each view keeps the last
   touch (`OuterTouch`: the transition, the inner places touched, a stamp)
   and the outer firings that touched it since it opened. Wherever the view
   is shown, the status line names the firing for `OUTER_NOTE_DURATION`
   (three seconds, `outer: Alight Central`, `OuterNotes`), and the touched
   inner places carry an `OuterFlash` for `OUTER_FLASH_DURATION`, drawn as a
   ring in the theme's firing colour (`Palette::firing`, the colour of the
-  transition a step chose). The fired count of an inner view reads `fired:
-  3 inner | 5 outer`: its own firings, and the outer ones that touched it.
+  transition a step chose). An inner view's count reads `fired: 3 inner |
+  5 outer`: its own firings landed, and the outer ones that touched it.
 - **Over HTTP** (slice 12, 2026-10-14; until then refused with `descend
   needs a direct runner`). petritype-server relays an inner net's address
   since 12 October 2026, so every inner view works over `HttpTransport` as
@@ -1090,8 +1098,7 @@ the cabin meant losing it.
   display text the viewer builds from the steps (`PathStep`'s `Display`)
   and nothing reads it back; until 2026-11-21 it was the text path cut
   after its first segment into place, token and net. A touch is put down to the firing of the net
-  just above (the loaded net's, or the parent view's, each remembered from
-  its `launched` to its landing). The panel, a window and the peek work on
+  just above that it names (the loaded net's, or the parent view's). The panel, a window and the peek work on
   a token of whatever net the canvas shows, over a pipe or HTTP alike.
 - **A token's other nets** (slice 9). `descend_net`, `descend_net_blocker`
   and `open_inner_net` take the net's number in the token's own order;
@@ -1126,21 +1133,23 @@ the cabin meant losing it.
   topology counter. A view whose net is not found while nothing is in
   flight above it is gone (`inner net gone`), and a reset (a new `NetId`)
   takes every view (`inner net gone: reset`). A change inside that is not
-  one of the inner net's own firings is a touch, as remotely. The peek
+  one of the inner net's own firings is a touch, as remotely; what a body
+  wrote into a token it put down the core logs just before the firing's
+  `Landed`, as the wire tells it, and that firing's it is. The peek
   reads the net on the spot, so it is always current. The Panel, Descend
   and Window buttons are there for a net in process that has a nested place.
   Local tokens have no keys of the remote kind beyond `Net::keys`, and no
   colour.
 - **Stepping inside, in process** (slice 9, revised in slice 15 on
-  2026-11-21). The local run modes step by the core's deep step,
-  `Net::step_deep_staged`, as the core's drivers and the protocol runner do
+  2026-11-21). The local run modes step by the net's choice,
+  `Net::fire(None)`, as the core's drivers and the protocol runner do
   (§5), so each place that holds nets fires its nets by its own stepping
   rule, inner first unless the net's definition says otherwise, at every
   level, and the viewer has no order of its own; an inner firing is one
   piece, inline, and its events are lifted into the outer log, which the
   counts, the views and the panes follow. (From slice 9 until then they
   called `Net::step_inside` when the net's own selector picked nothing, or
-  nothing was fireable out here: the old order, outer first, written again
+  nothing was enabled out here: the old order, outer first, written again
   in the viewer.)
 - **Panning and zooming a pane** (slice 9). The side panel and each inner
   window pan and zoom as the canvas does: the wheel (and over the panel the
@@ -1161,7 +1170,7 @@ the cabin meant losing it.
   while each is on screen: a node 8 px wide over the edge (`Divider`),
   above the panels (`GlobalZIndex` 8, under the history's frame, the
   speed control, the key sheet and the tooltip), with `Interaction` and
-  `FocusPolicy::Block`. Over it, or held, the edge is lit in the theme's
+  `FocusPolicy::Block`. Over it, or held, the arc is lit in the theme's
   active colour, drawn rightwards from the edge since the side panel's
   drawing is rendered over the UI left of the inspector, and the pointer
   takes `SystemCursorIcon::ColResize` on the primary window. A press on a
@@ -1226,23 +1235,23 @@ thumbnail row (a level it went down from has none), its selection, the
 inspector's rows for a pick in it, `F`, `O`, `[` and `]` follow the level
 shown. With the history off, a panel showing a net from the history shows
 it live where it lives now, as its new root.
-### 3.7 Token colours
+### 3.7 Token fills
 
-As built 2026-10-12 (slice 9). A token entry's `color` (`"#rrggbb"`,
+As built 2026-10-12 (slice 9). A token entry's `fill` (`"#rrggbb"`,
 protocol §5.3), a produced entry's fourth element and an `added`'s are kept
 by the mirror (§3.3), and so is a `mutated`'s should a runtime send one (the
-protocol's has none; the reading is lenient). `NetView::colour` reads it as
+protocol's has none; the reading is lenient). `NetView::fill` reads it as
 a colour when it is six hex digits after `#`, and as nothing otherwise, so an
-unreadable colour is ignored. A net in process gave none until 2026-10-16
-(slice 14, §3.11); since then `NetView::colour` reads its token's style,
+unreadable fill is ignored. A net in process gave none until 2026-10-16
+(slice 14, §3.11); since then `NetView::fill` reads its token's style,
 `Net::style(place, token)`, whose `Rgb` becomes `Color::srgb_u8`, for a
 place declared with one (`NetBuilder::style` or `styled`), and an inner
-view of a net in process carries the same colours. The mirror puts a
-`TokenColour` on the token's entity as it spawns it and again whenever it
-reads its label (`StaleLabel`), and takes it off when the colour goes.
-`RenderPlugin` fills such a token with its colour (one material per colour,
+view of a net in process carries the same fills. The mirror puts a
+`TokenFill` on the token's entity as it spawns it and again whenever it
+reads its label (`StaleLabel`), and takes it off when the fill goes.
+`RenderPlugin` fills such a token with its fill (one material per colour,
 shared, never repainted by the theme) and draws behind it a ring a little
-larger in the theme's token colour, so that a dark colour reads on the dark
+larger in the theme's token colour, so that a dark fill reads on the dark
 theme and a pale one on the light; a token without one keeps the theme's
 colour.
 
@@ -1253,48 +1262,47 @@ As built 2026-10-09: phase 4 of token keys
 and the decisions of its §7), on protocol §13 as `petritype-runner` sends
 it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
 
-- **What the wire carries.** `topology.places[].key_names`; `keys` on a
-  token entry (a state, a page, a `get_token` answer, a query match), on
-  `added` and `mutated` (as they stand after the change) and as the fifth
-  element of a `produced` entry, whose fourth is then `null` when the token
-  has no colour; `take_where`, `mutate_where` and, since 2026-11-23,
-  `read_where` edges with their `filter` (`{clauses, places?, prefix?}`,
-  places by name); and `hidden {kind,
-  place}`, which a connection under a projection receives in place of an
-  `added`, `removed` or `mutated` about a token its filter hides. The
-  reading is lenient as everywhere (§10): a key value that is not a string,
-  an integer or a boolean is dropped with its key, `keys` that is not an
-  object is none, a filter clause with neither `values` nor `param` accepts
-  nothing, and a filter's place that the net does not have is dropped with
-  a warning. `hidden` is a state notification: it moves the version by one
-  and adjusts the place's count for `added` and `removed`, and nothing else,
-  since the token is not described; no event reaches the view. `query`,
-  `distinct` and `set_filter` are requests, their answers read as
-  `{marking_version, count, matches: [{place, token, json?}]}`,
-  `{marking_version, key, values}` and `{marking_version}`.
+- **What the wire carries.** `topology.places[].keys`, each `{name, kind,
+  optional?}`; `keys` on a token entry (a state, a page, a `get_token`
+  answer, a query match), on `added` and `mutated` and as the fifth element
+  of a `produced` entry, a key the token lacks left off; an input arc's
+  `filter`, `{"function", ...}` (protocol §13.2); and `hidden {kind,
+  place}`, which a projected connection receives in place of an `added`,
+  `removed` or `mutated` about a token its filter hides. The reading is
+  lenient as everywhere (§10), but as in both runners a key's `kind` that is
+  not one of the four words, an `optional` that is not true or false, and a
+  filter with no `function` or with members that do not fit it refuse the
+  topology. A key value that is not a string, an integer, a boolean or a
+  number with a fraction is dropped with its key, and `keys` that is not an
+  object is none. `hidden` moves the version by one and the place's count
+  for `added` and `removed`, and nothing else; no event reaches the view.
 - **Where keys live.** A net in process derives them when asked
   (`Net::keys`). The remote mirror keeps each known token's keys from the
-  last entry that listed it, as the core's `Keys`: in the order the place
-  declares its key names, then any other the entry carried, by name.
-  `Keys` holds `&'static str` names, and the wire's are strings, so each
-  distinct name is interned, leaked once and kept for the life of the
-  process; a net declares a handful and every token repeats them, so the
-  set is as small as the nets watched. `NetView::keys(place, token)`
-  answers from either source, and `PlaceSummary::key_names` lists a
-  place's.
+  last entry that listed it, as the core's `Keys`, in the place's declared
+  order; each distinct name is interned, leaked once (§10).
+  `NetView::keys(place, token)` answers from either source, and
+  `PlaceSummary::keys` lists a place's as `KeySummary`s, each with its kind
+  and whether a token may lack it.
+- **An arc's filter** is a `FilterSummary` on `ArcSummary::Input`, from
+  either source: the core's filter, or the wire's, with a designer's filter
+  and a filter over all kept by their names, which is all the wire says of
+  them. The inspector writes it as the two drawings do (§6).
 - **`TokenFilter`, beside `ViewFilter`.** `ViewFilter` (§10, §3.13) says
   which places and transitions are laid out, by group; `TokenFilter` says
   which tokens of the shown places are drawn, by their keys. It holds a core
-  `Filter` (clauses by key and values; `places` and `prefix` unused by the
-  bar, honoured for code that sets them), `tabs`, the key whose values are
-  tabs, and `tab`, the chosen value (`None` is "all"). The effective filter
-  is the clauses and, in tabs mode with a tab chosen, `tabs in {tab}`. A
-  token is drawn iff its place is shown and it matches: `NetView::matches`
-  asks `Filter::matches` of the token's keys, after the filter's `places`
-  and `prefix`, so a token of a place without keys matches only a filter
-  without clauses, and a `{key, param}` clause matches nothing, from either
-  source: the viewer has no parameter values over the wire, and the same
-  rule on both sources keeps a local and a remote view of one net alike.
+  `Query` (the bar's `one_of`s, one a key, joined by `all_of`; `places` and
+  `prefix`, which the bar leaves unset, honoured for code that sets them),
+  `tabs`, the key whose values are tabs, and `tab`, the chosen value (`None`
+  is "all"). The effective query joins `one_of(tabs, [tab])` to the filter
+  in tabs mode with a tab chosen. A token is drawn iff its place is shown
+  and the query keeps it: `NetView::matches` judges the token's keys alone,
+  as protocol §13.2 says (a missing key is equal to nothing and has no
+  order), a place that does not declare a key the filter names keeping
+  nothing. A comparison with a net parameter and a designer's filter keep
+  nothing, from either source (§10). A key that is a
+  number with a fraction is compared by order only, so the bar offers it no
+  toggles or tabs and says so under it (`NetView::is_fraction_key`), by
+  the kind a place declares, before any token has a value.
 - **Hidden is not absent.** A token the filter hides keeps its entity,
   marked `FilteredOut`: not drawn (nor its ring or badge), not picked by
   a click or the tooltip, and given no slot, so the drawn tokens pack from
@@ -1304,10 +1312,10 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   hidden tokens of every shown place. A place's count reads `matching /
   count` (`1 / 2 tokens`) while a filter is active and `2 tokens`
   otherwise; its tooltip adds `n hidden by the token filter`; the status
-  line notes `filter: class in {Bird, Mammal}`; and a banner, a button
+  line notes `filter: class in {"Bird", "Mammal"}`; and a banner, a button
   before the status line in the theme's `banner()` colour, there only while
   a filter is active, reads `5 tokens hidden by filter | clear` and one
-  click clears the clauses, tabs mode and the tab. Why: a filter that hid
+  click clears the filter, tabs mode and the tab. Why: a filter that hid
   tokens silently would make a busy place look empty, and the spec's
   decision (§7) is that a hidden token must never be taken for an absent
   one. The inspector's place panel lists only the matching tokens and says
@@ -1317,7 +1325,7 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   inspector and the remote `get_token` never touch one.
 - **When tokens are judged.** Every token is judged when the filter
   changes or the view is rebuilt; otherwise only the tokens that arrived
-  in the frame and the ones a mutation touched (`StaleLabel`, which a
+  in the frame and the ones a replace touched (`StaleLabel`, which a
   `mutated` and a page that changed a token's keys set), so a frame costs
   what changed. A place whose marks changed is laid out again; a token
   shown again snaps into its slot, and after a change of the filter the
@@ -1326,12 +1334,13 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   view changes or the filter does.
 - **Tabs.** The filter bar (`K`, or the Filter button) is a column on the
   left, `FILTER_BAR_WIDTH` wide, which the camera's fit keeps clear while it
-  is open. It lists the key names of the shown places, in order of first
-  appearance, and under each its values as toggles: a value on is in the
-  key's clause, and a key with no value on has no clause, so "all birds" is
-  one click and "birds and mammals" two. Each key has a `tabs` switch:
-  turned on, the key's clause goes and its toggles give way to `all` and
-  one tab per value, one of them chosen; one key at a time. The values are
+  is open. It lists the keys of the shown places, in order of first
+  appearance, one a token may lack as `courier (may be absent)`, and under
+  each its values as toggles: a value on is in the key's `one_of`, and a
+  key with no value on has none, so "all birds" is one click and "birds and
+  mammals" two. Each key has a `tabs` switch: turned on, the key's `one_of`
+  goes and its toggles give way to `all` and one tab per value, one of them
+  chosen; one key at a time. A token that lacks a key offers no value. The values are
   `NetView::distinct(key)`. The bar is rebuilt when what it lists changes
   (the net, the shown part, a new value, a key in or out of tabs mode), and
   its buttons are lit from the filter every frame.
@@ -1348,9 +1357,10 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   count of such a place is a lower bound (`1+ / 300 tokens`), and the
   banner's count likewise (`5+ tokens`): nothing is known of the keys of
   the unlisted tokens, which are not drawn either.
-- **`query`.** `RemoteNet::query(filter, token_limit)` sends the filter in
-  the protocol's shape (places by name) and keeps the answer, in the ids of
-  the net shown, as `RemoteNet::query_answer`. The viewer does not use it
+- **`query`.** `RemoteNet::query(query, token_limit)` sends the query in
+  the protocol's shape, `{filter?, places?, prefix?}`, places by name, and
+  keeps the answer, in the ids of the net shown, as
+  `RemoteNet::query_answer`. The viewer does not use it
   itself; it is there for an app that wants the matching tokens' data. Both
   requests name the inner net shown by its nested id (§3.5). Over HTTP
   they are the server's `POST /query` and `POST /distinct` (§3.4) since
@@ -1362,8 +1372,8 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   project the net the canvas shows through the effective filter
   (`RemoteNet::project`, called every frame by a mirror system, sending only
   when what is wanted changes). On, or on a change of the filter, the viewer
-  sends `set_filter {filter}`, places by name and an inner net by its
-  nested id, then a whole `get_state`, whose answer lists only the matching
+  sends `set_filter {filter?, places?, prefix?}`, places by name and an
+  inner net by its nested id, then a whole `get_state`, whose answer lists only the matching
   tokens with each place's true `count` and its `matching`: the mirror is
   replaced and the view rebuilt, so a hidden token has no entity at all.
   Off, or with nothing left to project through (the filter cleared, which
@@ -1393,7 +1403,7 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   construction, a UUID, and sends it as `client=` on the event stream, on
   the reads the server projects (`get_state`, `get_place_tokens`,
   `get_token`, `query`) and on `POST /filter`, which `set_filter` becomes,
-  `{filter?, path?, nested_id?}` in its body (§3.4). It sends it on every
+  `{filter?, places?, prefix?, path?, nested_id?}` in its body (§3.4). It sends it on every
   such read whether or not a filter is set, which the server answers as
   it would without (one id per connection, so two viewers of one net, or
   one viewer's two connections, are projected apart). The viewer's traffic
@@ -1403,7 +1413,7 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   `count` true and `matching` exact (the server pages the rest of a large
   place to count it), and the stream brings `hidden` in place of what the
   filter hides, so the counting rules below hold unchanged. What the
-  server refuses: a filter with a `{key, param}` clause, `422
+  server refuses: a filter that names a net parameter, `422
   invalid_params` (`a client's filter is applied by the relay, which
   projects by values only; ...`), since only the net process knows a
   parameter's value; a place the net does not have, `404 unknown_place`;
@@ -1412,9 +1422,10 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   drops one an hour after its last use, a stream open with the client
   counting as a use. A stream opened with the client id therefore begins
   with exactly one `projection` line per net of the user on that worker,
-  `{net_id, filters}`, listing every filter the server holds for the
-  client on that net (`{filter}` for the net itself, first, and `{nested_id,
-  filter}` for an inner net; `[]` when it holds none), seq 0, which the
+  `{net_id, filters}`, listing every projection the server holds for the
+  client on that net (`{filter?, places?, prefix?}` for the net itself,
+  first, and with `nested_id` beside them for an inner net; `[]` when it
+  holds none), seq 0, which the
   transport hands over as a notification of the net. `RemoteNet` reads the
   line for its net against the projection it holds. A filter at an address
   it does not project, which a restart or a lapse left there, or a clear
@@ -1430,8 +1441,8 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   asked for. The clears go first, so that the reads after them, which the
   filter gate holds, see the right filters.
 - **A refused projection** (slice 12). A `set_filter` the far end refuses
-  (over HTTP, a `{key, param}` clause; on either, a filter the far end
-  cannot read, or an inner net gone meanwhile) ends the projection on the
+  (over HTTP, a filter that names a net parameter; on either, a filter the
+  far end cannot read, or an inner net gone meanwhile) ends the projection on the
   viewer's side: the net is not projected, so its counts are the view
   filter's again and the whole state read after it, which comes back
   unfiltered, is installed as such; the status line's notice and the log
@@ -1447,10 +1458,10 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   token is not among the tokens a `launched` took) is a token crossing the
   filter, the process saying `added` for one that came to match and
   `removed` for one that stopped, although it did not move: its place's
-  count is now one off. A firing whose lists are shorter than its edges
-  (fewer `consumed` than its consuming input edges take, any count for a
-  `take_all` or a `drain`, §3.10, fewer `produced` than its output edges,
-  or a restoring `failed` short likewise) took or placed hidden tokens the
+  count is now one off. A firing whose lists are shorter than its arcs
+  (fewer tokens taken than its consuming input arcs take, any count for one
+  that takes every token, §3.10, fewer `produced` than its output arcs,
+  or a `failed` short likewise) took or placed hidden tokens the
   lists leave out.
   Either leaves the counts in doubt, and the viewer reads them again with
   `get_state {token_limit: 0}` (of the inner net by its nested id): one
@@ -1474,42 +1485,42 @@ it (`../petritype-rs/DESIGN.md` §8.3, transcript `06_keys_query_filter.json`).
   that takes set_filter`, `set a token filter to project the net through
   it`); a dim one does nothing. The banner reads `5 tokens
   hidden by filter, projected | clear`, the status line `filter: class in
-  {Mammal}, projected`, and the inspector's place panel `count: 1 of 2
+  {"Mammal"}, projected`, and the inspector's place panel `count: 1 of 2
   match, projected` and `Tokens (1 hidden)`.
 
 ### 3.8 Moves along the arrows
 
 For either source and every drawing, every token move follows the arrow
-the canvas draws for its edge, so that the two cannot disagree.
+the canvas draws for its arc, so that the two cannot disagree.
 
 - **One geometry** (`src/route.rs`). `route::arrow` takes the two nodes'
   positions, their outlines (a place's or a ghost's circle, a
-  transition's box), whether the layout set the edge aside, and its `Fan`,
+  transition's box), whether the layout set the arc aside, and its `Fan`,
   and returns the points the arrow runs through, from its start on one
-  outline to its tip on the other: two for a lone forward edge;
+  outline to its tip on the other: two for a lone forward arc;
   `CURVE_SEGMENTS` (20) samples of a quadratic and then the tip for a
-  back-edge, through the bow's control point (`Layout::bow`, `bow_side`),
-  and for each of several edges joining two nodes in one direction,
+  back-arc, through the bow's control point (`Layout::bow`, `bow_side`),
+  and for each of several arcs joining two nodes in one direction,
   through the control point `Layout::fan` gives it (the middle one of an
   odd count is the straight chord). The last segment is the arrowhead's,
-  along the curve's tangent at the tip. The renderer draws every edge, the canvas's and the
-  panes', through those points, computed from the nodes' own translations
-  (`render::drawn_arrow`), which are their layout positions; the mirror
-  asks for the same edge from the layout (`route::edge_arrow`, by its
-  place, transition, side and place among the edges between them: through
-  the place's ghost beside the transition when it has one, curved when the
-  layout set the edge aside or fans it, exactly as `spawn_view` decides
-  it). The inputs are the same numbers, so the points are; a test checks
-  every edge of a drawn net to the bit.
-- **Several edges between two nodes** (two take edges on one place). Each
+  along the curve's tangent at the tip. The renderer draws every arc, the
+  canvas's and the panes', through those points, computed from the nodes'
+  own translations (`render::drawn_arrow`), which are their layout
+  positions; the mirror asks for the same arc from the layout
+  (`route::arc_arrow`, by its place, transition, side and place among the
+  arcs between them: through the place's ghost beside the transition when it
+  has one, curved when the layout set the arc aside or fans it, exactly as
+  `spawn_view` decides it). The inputs are the same numbers, so the points
+  are.
+- **Several arcs between two nodes** (two take arcs on one place). Each
   has its `Fan`, its place in declaration order among
-  `Layout::edges_between` (over a connection, the order of `edges[]`). A
-  firing names its tokens in the order of its consuming edges (protocol
-  §5.1), so the `k`th token from a place went by the `k`th consuming edge
-  (`ViewIndex::edges_travelled`, live and in the history). Ghosts and ports'
-  circles fan as any node; several back-edges share their one bow, the
+  `Layout::arcs_between` (over a connection, the order of `arcs[]`). A
+  firing names its tokens in the order of its consuming arcs (protocol
+  §5.1), so the `k`th token from a place went by the `k`th consuming arc
+  (`ViewIndex::arcs_travelled`, live and in the history). Ghosts and ports'
+  circles fan as any node; several back-arcs share their one bow, the
   layout giving no fan of one. A closed group's arrow is `Fan::LONE` and
-  takes all its edges' kinds, so a keyed and a plain take draw it plainly.
+  takes all its arcs' kinds, so a keyed and a plain take draw it plainly.
 - **The route.** A consumed token goes from where it is (its slot, or the
   ghost it leaves from) to the arrow's start on its place's outline, along
   the arrow to its tip on the transition's box, and on to the
@@ -1520,12 +1531,17 @@ the canvas draws for its edge, so that the two cannot disagree.
   layout pass, so the mirror leaves the route on the new entity
   (`Inbound`) and `place_tokens` adds the slot. Through a ghost the token
   goes to the ghost's centre and snaps into its slot from there. A
-  restoring failure's tokens go back along their input arrows, turned
-  round. An edge the layout has no arrow for is crossed straight.
-- **`Tween` is a path**: `from`, up to 30 corners, `to`
-  (`Tween::MAX_POINTS`, 32 in all, held inline so that it stays `Copy`; a
-  longer path keeps evenly chosen points). `Tween::new(from, to, duration)`
-  is the two-point case; `Tween::along(points, duration)` makes a path. **Even pacing**: the entity is at the point
+  failure's tokens go back along their input arrows, turned round, to the
+  slots they stood in, once their discs are in (§4.4). A token passed on
+  whose disc is still on its way in goes on as that disc (`Apply::go_on`),
+  the rest of the way in then out, in a move's time plus the wait the
+  transition's other outputs have (`Onward`); one whose disc reached the
+  transition comes out anew. An arc the layout has no arrow for is
+  crossed straight.
+- **`Tween` is a path**: `from`, up to 62 corners, `to`
+  (`Tween::MAX_POINTS`, 64 in all, enough for two curved arrows, in and
+  out; held inline so that it stays `Copy`; a longer path keeps evenly
+  chosen points). **Even pacing**: the entity is at the point
   `progress x length` along the path, so equal times cover equal lengths
   whatever the segments, and the smoothstep ease is over the whole move,
   not each segment. **Fixed time**: the duration is still
@@ -1534,14 +1550,13 @@ the canvas draws for its edge, so that the two cannot disagree.
 - **Retargeting.** A token on its route whose slot moves (another token left
   the place) keeps its route and its time, and only the route's end moves;
   a straight move is made again from where the token is. A token
-  consumed mid-route goes from where it is to its new arrow's start.
+  consumed mid-route goes the rest of its arrow first.
 - **Panes.** The panes' tokens are moved by the same `Apply` and
   `place_tokens`, with the pane's own layout, in the pane's coordinates
   (their entities are children of the pane's root), and the pane renderer
   draws from its nodes' local translations shifted by the pane's origin,
-  as a token's own position is. A test checks the side panel's tokens on
-  the arrows of its own drawing, not the canvas's.
-- **Defaults**: 700 ms a move under Repeat Step and while idle, 200 ms
+  as a token's own position is.
+- **Defaults**: 700 ms a move under Fire, Step, Repeat Fire and while idle, 200 ms
   under Activate (`Pace::DEFAULT_STEP_TWEEN`, `DEFAULT_ACTIVATE_TWEEN`).
 
 ### 3.9 The speed control and the key tooltips
@@ -1652,116 +1667,139 @@ As built (slice 10, 2026-10-13).
   what the sheet says.
 - **Key tooltips.** With the pointer resting on a button that has a key
   for 400 ms (`KEY_TIP_DELAY`), the tooltip box names the key on its
-  first line: Step `Right`, Repeat Step `Space`, Reset `R`, Light/Dark
-  `T`, Fit `F`, Inspector `I`, Filter `K`, Descend `Enter`, Panel `P`, Up
-  `Backspace`, and in the panel `slower` and `faster`, each with what it
-  does (`-`, `100 ms more per move`); Speed names both, `- / +`. A dim Reset says
-  why under its key. The time, which has no key, says after the same rest
+  first line: Reset `R`, Light/Dark `T`, Fit `F`, Inspector `I`, Filter
+  `K`, Descend `Enter`, Panel `P`, Up `Backspace`, and in the panel
+  `slower` and `faster`, each with what it does (`-`, `100 ms more per
+  move`); Speed names both, `- / +`. Fire, Step and Repeat Fire say what
+  they do for a reader who does not know the literature, the key in
+  brackets: `Fire: one transition fires, the one the net chooses (Right)`,
+  `Step: every transition that can fire now fires, at once (S)`. A dim
+  Reset says why under its key. The time, which has no key, says after the same rest
   how to type in it: `type ms per move: Enter sets it, Escape cancels`.
   Moving off the button hides the tooltip at once.
   Activate and Window have no key and show nothing; the dim Project shows
   its reason at once, as before; a node's tooltip on the canvas comes at
   once, as before.
 
-### 3.10 Edges on empty places
+### 3.10 How an arc is drawn
 
-As built (slice 11, 2026-10-14), on petritype-rs slice 22
-(`../petritype-rs/dev-docs/EDGES_ON_EMPTY_PLACES.md`, R7 and D5): the two
-input edge kinds that read every token of their place, zero or more, and so
-never hold their transition back. `Drain` takes them all, `Survey` reads
-them all and leaves them where they are. Since 2026-11-23 a third,
-`ReadAll`, lends them all to look at (§3.15).
+Decided with the owner on 2026-12-02 (the module documentation of
+petritype-rs's `petritype-dot`, "How an arc and a guard are drawn"), for
+the viewer and the Python drawing alike; built in stage 2 step 3a. The
+viewer draws from what an arc declares, `InputArc` (`does`, `count` with
+its least, whether it has a filter), the same for a net in process and
+over a connection. `Count::One` is a take or read arc that declares no
+`list_of`; `Count::Number(n)` one that declares a list of `n`, a 1
+included, or an inhibitor arc's count. An arc that reaches is drawn as
+any arc; its reach is drawn at its place's cells in the same parts
+(§3.16).
+No words are written on an arc and at most one number; each part says one
+thing (`arcs.rs`).
 
-Each has a conformance net of its own since 2026-10-16 (protocol §11,
-slice 13 below): the `shop`'s `Price Order` surveys the promotions
-running, and the `traffic-light`'s `Go` drains the cars waiting and,
-beside the drain, reads the light through a plain snapshot. The light is
-one place, `Light`, whose one token is its colour, and `Change`,
-unguarded, moves it on. `Go` is guarded on green and someone waiting,
-which the wire does not carry: a drain never holds its transition back,
-so without the second half `Go`, declared first, would fire at every
-green taking nothing. Until then the shop did both, its `Close Day`
-draining the promotions.
-
-- **What the wire carries.** `edges[].kind` `"drain"` and `"survey"`
-  (protocol §5.1; transcripts `07_empty_place_edges.json`, the shop's
-  survey, and `08_traffic_light.json`, the traffic light's drain); nothing else
-  changed. The mirror reads them as `EdgeKind::Drain` and
-  `EdgeKind::Survey`, with no filter, as every kind that is not keyed; a
-  kind this version does not know is still a plain `Take`, which is how a
-  viewer from before draws these two. A net in process gives the kinds
-  itself. Nothing in the viewer reasons about presence: what can fire is
-  the source's to say (`Net::fireable`, the `fireable` notification), so a
-  transition whose drained or surveyed place is empty is lit as fireable
-  when the source says it is.
-- **Drawing.** Colour and dashes keep their rules: a non-consuming edge,
-  an input edge that leaves its tokens in their place, is drawn in the
-  palette's fainter `edge_read`, so a survey reads as a snapshot does and a
-  drain as a take, and a keyed edge is dashed. New: an
-  input edge that accepts an empty place, `!kind.requires_presence()`, has
-  a hollow arrowhead (`render::Arrowhead`). It is the open head's two
-  strokes, `TIP_LENGTH` back from the tip at 45 degrees either side, closed
-  by a third across their ends; the line stops at that third stroke, and
-  nothing is drawn inside. Gizmos fill nothing, so the inside of the head is
-  whatever the edge is drawn on, the page, the side panel's backdrop or an
-  inner window's, in either theme, without the renderer knowing which.
-  That is D5's outline in the edge's colour filled with its backdrop, and
-  it tells a drain from a `TakeAll` and a survey from a `Snapshot` at a
-  glance. The head and the dashes are decided apart (`render::draw_edge`):
-  a kind both keyed and accepting an empty place would be dashed with a
-  hollow head, though none is (the proposal's D4). A dashed line still
-  ends in a solid stretch into its head, as a curve's last segment does.
-- **The projection.** A firing whose `consumed` is shorter than its edges
-  take leaves the counts in doubt (§3.6). A drain takes any number, so,
-  like a `take_all`, a firing with one always does: under a projection it
-  may have taken hidden tokens its list leaves out: `Go` naming every car
-  the projection shows still leaves the counts in doubt, its snapshot of
-  the light taking nothing, where `Change`, whose one take is listed, does
-  not.
-- **The inspector** names the kind where it names the others, `Waiting
-  (Drain)` among a transition's inputs and `Price Order (Survey)` among a
-  place's readers, with no filter beside it.
+- **The head**, at the transition, says what the arc does: a filled
+  arrowhead (10 world units long, 8 wide) for an arc that takes or reads,
+  and for every output arc and a closed group's arrow; the literature's
+  hollow circle (radius 4.5) touching the transition for an inhibitor arc;
+  a `?` (font 14) for a `does` this version does not know. The hollow
+  arrowhead is retired.
+- **The line** says whether tokens stay and whether there is a filter:
+  solid in `Palette::arc` for an arc that takes, dotted (`DOT` 2 on,
+  `DOT_GAP` 4 off) in the fainter `arc_read` for a read, survey or
+  inhibitor arc, dashed (`DASH` 7 on, 7 off) for a filter, a dash and a dot
+  by turns for both. An arc this version does not know is solid and grey,
+  `Palette::arc_unknown`, a neutral grey as light as the two arc colours
+  together. A broken line is laid from the head back, so that the head
+  always meets a stroke.
+- **The tail**, at the place, says how many: nothing for one token; a bare
+  number (font 11) for a list a take or read arc declares, a 1 included,
+  so that a number into a transition says its body gets a list, and for
+  an inhibitor arc's count above 1; for every token a square (11 a side, corners rounded 2), hollow
+  for a least of 0 and filled for 1; a least above 1 the number (font 10)
+  inside the filled square in the page's colour, the square growing into
+  a box as wide as the number needs (one digit stays square). It sits 3
+  units off the place, centred on the line, and the line starts at its far
+  side, after another 3 for a bare number. A number, and a box that holds
+  one, is in the full colour, `Palette::arc` (fainter across a group's
+  frame, as the whole arc is), also on a fainter line, so that it can be
+  read; a square that holds none is in its line's colour. The tail is
+  drawn for an arc that takes, reads or inhibits; an arc this version
+  does not know has none, since what its count means is what it does.
+- **An arc that cancels what is reserved** (`cancels_reserved`,
+  2026-12-13) has no mark yet: it is read from either source, and the
+  inspector says it, `takes one, cancels reserved` (§8).
+- **A word this version does not know**, an older runner's `"mutate"`
+  (gone in round 6b) and `"snapshot"` (gone in round 6c) among them, is an
+  unknown arc: the `?`, solid and grey, no tail, and no token travels it.
+- **Gizmos and entities.** Gizmos draw lines in pixel widths: the lines
+  are gizmos, drawn every frame on the arc layer. Every other mark is a
+  child of the arc's entity made when it is spawned (`arcs::mark_visuals`,
+  for the canvas and for each pane), under the nodes and over the lines:
+  the filled arrowhead, square and box and the hollow circle and
+  square are meshes, the numbers and `?` text. A hollow mark's outline is a band 1.5 world units
+  wide inside its edge, so that it thins with the mark as the view zooms
+  out and the inside stays open, where a 2-pixel gizmo closed it up. One
+  `ArcShape`, from the points of the arrow, places both, so they cannot
+  disagree. A mark takes a material per colour; a theme change repaints
+  every mark (`arcs::repaint_arc_marks`).
+- **A closed group's arrow** is drawn as the arcs it stands for when they
+  declare the same, tail included, and plainly when they differ in
+  anything: solid, in the arc colour, a filled arrowhead, nothing at its
+  tail.
+- **Tokens** travel the arc that took them: the arcs that take, in their
+  order, each its count, a reset arc every token left. A token taken by an
+  arc this version does not know travels nothing: it vanishes where it is,
+  and in the history its disc fades in its place.
+- **An arc to a ghost** has room for the widest tail of two digits, its
+  head and a whole period of the dash and dot: the canvas's default layout
+  and each pane's take the layout's `ghost_gap` from `arcs::ghost_gap`
+  (51).
 
 ### 3.11 Controls a net declares, and its styles
 
-As built (slice 14, 2026-10-16), on the protocol's controls and styles
-(protocol §5.1, §6.6; petritype and petritype-rs branches
-`net-controls`). A net declares, as data, the buttons it wants and how its
-tokens and places look; the viewer draws that with widgets it already has
-and never names a net. A press names the control and carries the value its
-widget gave, and the runtime that owns the net runs it, with code written
-beside the net: the viewer never executes a control.
+As built (slice 14, 2026-10-16; protocol §5.1, §6.6). A net declares, as
+data, the buttons it wants and how its tokens and places look; the viewer
+draws that with widgets it already has and never names a net. A press
+names the control and carries the value its widget gave, and the runtime
+that owns the net runs it, with code written beside the net: the viewer
+never executes a control.
 
-- **Reading.** `NetView::controls()` lists the controls, in declaration
-  order, as `ControlInfo` (name, label, kind, node, action, initial), with
-  the core's own `ControlKind`, `Action`, `Value` and `Node` for both
-  sources. A net in process hands over `Net::controls`. A remote net's
-  `topology.controls` is read one control at a time and its strings are
-  mapped to the core's kinds: a control that does not read, or of a kind or
-  an action this viewer does not know, is dropped with a warning, never a
-  failed load, and a node the net does not have is no node (a name both a
-  place and a transition have is read by the action: a transition for
-  `fire` and `enable`). A slider without bounds runs from 0 to 100, and
-  without a step takes a hundredth of its length. `NetView::place_style`
+- **Reading.** `NetView::controls()` lists the controls in declaration
+  order as `ControlInfo` (name, label, kind, node, action, initial), in the
+  core's own types for both sources. A net in process hands over
+  `Net::controls`. A remote net's `topology.controls` is read one control
+  at a time: one that does not read, or of a kind or an action this viewer
+  does not know, is dropped with a warning, never a failed load; a node the
+  net does not have is no node, and a name both a place and a transition
+  have is the transition for an action on one (`fire`, `switch`, `launch`,
+  `cancel`), else the place. A control with code of its own names a node
+  and no action. A slider without bounds runs from 0 to 100, and without a
+  step takes a hundredth of its length. `NetView::place_style`
   reads `places[].style` (`{"fill": "token"}`, any other fill no style)
-  or `PlaceInfo::style`. Colours, §3.7.
+  or `PlaceInfo::style`. Fills, §3.7.
 - **Pressing.** `NetEvents::press(name, value)`. In process it is
   `Net::press`, answered at once; whatever the control did is in the log,
   which the mirror drains as it drains a step's, so a press that fires
   plays as a firing does. Remote, it sends `press {control, value?}` (no
   `value` for a button; a slider's whole number as an integer; over HTTP
-  `POST /press`, since 2026-10-19, refused as `unsupported` until then), whose
-  answer, `Pending::Press`, becomes `Outcome::Press { control, status,
-  reason }` (an error's code the status, its message the reason), handed
-  over by `NetEvents::press_answers`. A press in process that the net
-  refuses takes the protocol's codes (`unknown_control`, `invalid_params`,
-  `internal`), so a `PressAnswer` reads alike from either source. Controls
-  are the outer net's: `NetReader::outer` reads them whatever the canvas
-  shows, and a press is never addressed to an inner net.
+  `POST /press`), whose answer, `Pending::Press`, becomes `Outcome::Press
+  { control, status, reason }` (an error's code the status, its message the
+  reason), handed over by `NetEvents::press_answers`; the firings it names,
+  a cancel's failed `cancelled`, are left to the events. A press in process
+  that the net refuses takes the protocol's codes: `unknown_control`,
+  `invalid_params` for the value, the command its function gave refused by
+  the refusal's own code as the runner gives it (`place_full`,
+  `below_minimum`, `unknown_token`, `tokens_being_read`,
+  `unknown_transition`, `not_enabled`, `not_reserved` and the like, a
+  parameter `invalid_params`), and `internal` for the function's own
+  words, so a `PressAnswer` reads alike from either source. A function
+  that gives no command is answered `nothing`, `<name> has nothing to
+  do`. Controls are the outer net's: `NetReader::outer` reads them
+  whatever the canvas shows, and a press is never addressed to an inner
+  net.
 - **The place tint.** A place styled `fill: token` gets its own material,
   one per colour and shared as the tokens' are (`token_fills`), at the
   theme's place-fill opacity, while it holds exactly one token that has a
-  colour, read from the source (`NetView::count`, `tokens`, `colour`); a
+  fill, read from the source (`NetView::count`, `tokens`, `fill`); a
   firing's input or output highlight wins while it lasts; otherwise the
   theme's fill. The styled places are found once per epoch and looked at
   every frame; the others only when their highlight changes. The outline
@@ -1786,21 +1824,31 @@ beside the net: the viewer never executes a control.
   digits included (the speed box's rule): `Enter` sends (a text box keeps
   its text), `Escape` goes back to the last value sent, and a click
   elsewhere stops typing, a text box keeping what was typed for `send`, a
-  slider's box dropping it. A `fire` row is lit while its transition is
-  fireable and dim otherwise, and a press while dim is still sent; an
-  `enable` row's toggle shows the transition's switch, read from the net,
-  not the last value sent; every other row is lit; in a read-only view
-  every row is dim and nothing is sent or typed. Resting on a row sets
-  `Hovered` to its node and the canvas rings it (`legend::draw_lit_node`,
-  in the theme's active colour); resting on a node lights the rows that act
-  on it. Both only while the canvas shows the outer net, whose ids they
-  are; descended, the legend stays and its presses still go to the outer
-  net, as the bar's do.
+  slider's box dropping it. Lit by protocol §5.1: a `fire` row while its
+  transition is firable (one a transition of higher priority holds back is
+  dim), a `launch` row while it has a firing reserved and is switched on, a
+  `cancel` row while it has a firing reserved; a `switch` row's toggle
+  shows the transition's switch, read from the net; every other row is
+  lit. A press while dim is still sent and the net's refusal noted, except
+  while a function the engine abandoned runs: then a `fire` or `launch`
+  row is dim, sends nothing and says why on hover, as a dim Step does
+  (§5), and a `cancel` row is as ever. A `fire` or `launch` row of a
+  transition switched off says so on hover, `Load is switched off`. In a
+  read-only view every row is dim and nothing is sent or typed. Resting on
+  a row sets `Hovered` to its node and the canvas rings it
+  (`legend::draw_lit_node`, in the theme's active colour); resting on a
+  node lights the rows that act on it. Both only while the canvas shows
+  the outer net, whose ids they are; descended, the legend stays and its
+  presses still go to the outer net, as the bar's do.
 - **The note.** An answer of `nothing`, and an error, is put on the status
-  line for `OUTER_NOTE_DURATION`, with the control's label, `Change: Change
-  is not fireable` (`OuterNotes::press_note`), after the breadcrumb and
-  the notice, before the counts. A `pressed` says nothing: the net's events
-  show what it did.
+  line for `OUTER_NOTE_DURATION`, with the control's label, `Change:
+  transition "Change" is not enabled: no binding`
+  (`OuterNotes::press_note`), after the breadcrumb and the notice, before
+  the counts. A press of a control that fires, launches or cancels and
+  cannot is such an error, with the reason's code (`not_enabled`,
+  `outranked`, `not_reserved`, ...), in the library's words in process,
+  each node named by its name alone, and the runner's on a runner; never
+  `nothing`. A `pressed` says nothing: the net's events show what it did.
 
 ### 3.12 Subnet places
 
@@ -1888,7 +1936,7 @@ around it reaches only through the subnet's port places (protocol §12.7).
   once, by the net whose transition made it. One the subnet tells reaches
   the net around it as `Event::Subnet`, whose reads see the port. One the
   net around tells, naming the port by the place it has for it (a firing's
-  consumed and produced entries, a restoring failure, an `Added`,
+  consumed and produced entries, a failure, an `Added`,
   `Removed` or `Mutated`), the subnet's log never says: the local views
   hand each to the subnet's view, if one is open, as an `Added`, `Removed`
   or `Mutated` of the port in the subnet's own ids, a touch by the outer
@@ -1906,10 +1954,11 @@ around it reaches only through the subnet's port places (protocol §12.7).
     its pair. A subnet's own topology marks its ports `port: true`, and
     since 2026-11-23 so does every net's, the loaded net's and a token's
     net's (§3.16). An
-    edge, an `added`, `removed`, `mutated` or `hidden`, a page and a
-    query's match name a port with `port` beside `place`; a positional
-    entry (`consumed`, `produced`) names it by the object `{place, port}`
-    (`wire::PlaceName`), and so does a filter's `places`, both ways. A
+    arc, an `added`, `removed`, `mutated` or `hidden`, a page and a
+    query's match and a firing's token (in `tokens`, `produced` and
+    `put_back`) name a port with `port` beside `place`, read into a
+    `wire::PlaceName`; a filter's `places` names it by the object
+    `{place, port}`, both ways. A
     subnet place's entry in the marking is `{subnet, ports}`: its
     `subnet`, the fields of a token's net, becomes `RemotePlace::subnet`
     (named by the subnet place), and each port's count and tokens fill the
@@ -1932,13 +1981,19 @@ around it reaches only through the subnet's port places (protocol §12.7).
     change of its port (`tell_subnets`), as its own `Removed`, `Added` or
     `Mutated` of the port's place by its name, at the version given for
     it (`Mirror::apply_told`), a touch by the firing under way above it;
-    a token a failure put back comes with the label the net around keeps.
+    a token a failure put back, or a firing passed back to the port it
+    took it from, comes with the label the net around keeps and goes after
+    the token that mirror has before it, or the place is paged.
     One the subnet tells, in a `nested` wrapper, carries
     `outer_marking_version`: the net around it, found as the net whose
     mirror holds the subnet place with that nested id, the loaded net or a
     view's, takes the change of the place it has for the port, at that
-    version (`tell_outer`). One notification may carry both, and each net
-    moves once. Each is applied by the version rule of §4.1, net by net:
+    version (`tell_outer`), a token put back or passed back going after the
+    token the subnet's view has before it. One notification may carry both, and each net
+    moves once. A firing that only reads at a port, and the return of an
+    abandoned function that kept a token there, move both nets so too,
+    with nothing to take. Each is applied by the version rule of §4.1, net
+    by net:
     stale applies nothing, beyond the next is a gap that reads that net
     alone again, and a net whose whole state is on its way takes nothing,
     since the state will hold it, which is how a view opened late reads
@@ -1981,8 +2036,8 @@ around it reaches only through the subnet's port places (protocol §12.7).
   changes in how a net without subnet places is drawn.
 - **Not yet.** Unfolding the box inside the outer drawing. A token's net
   inside a port, followed in a view below the subnet's, when the net
-  around takes the token: it is asked after when that firing lands, as
-  at any level, but its view stays below the subnet's.
+  around takes the token: it is read at once and asked after when that
+  firing lands, as at any level, but its view stays below the subnet's.
 
 ### 3.13 Groups
 
@@ -2020,8 +2075,8 @@ every group starts closed.
   its frame, the layout's `group_bounds` with corners rounded to 14, with
   `dotted_rounded_rect` in `Palette::group_frame`, dotted as the libraries
   draw a group (§3.17). Every node is drawn under its whole
-  name. An edge whose ends are in different parts of the layout, two
-  frames or a frame and the nodes in no group, is `EdgeView::cross_group`
+  name. An arc whose ends are in different parts of the layout, two
+  frames or a frame and the nodes in no group, is `ArcView::cross_group`
   and drawn at under half its opacity. The camera frames the frames and
   the nodes in no group with room for their labels (`framed_bounds`).
 - **The view filter** names groups (`ViewFilter::Group`, `Groups`,
@@ -2064,14 +2119,14 @@ every group starts closed.
   applied; while the canvas follows the history, the fold's count of the
   same places. Its members have no entity: no place, port, transition,
   token or ghost of their own, the transitions skipped where they once
-  landed at the origin. Each merged arrow of the layout is one `EdgeView`
+  landed at the origin. Each merged arrow of the layout is one `ArcView`
   between the box's entity and the node's, the ghost beside the box of a
   ghosted place (`GhostView::beside` is `GhostBeside::Group`, in
-  `ViewIndex::group_ghosts`), or the other box; it is drawn as the edges it
-  stands for when they are all of one kind, and as `EdgeViewKind::Merged`,
+  `ViewIndex::group_ghosts`), or the other box; it is drawn as the arcs it
+  stands for when they are all of one kind, and as `ArcViewKind::Merged`,
   plainly, when not. `drawn_arrow` takes a box's shape from its size, and
   `route::merged_arrow` gives the same points from the layout.
-- **Tokens and flashes.** A token crossing an edge with an end in a box
+- **Tokens and flashes.** A token crossing an arc with an end in a box
   travels the box's arrow (`route::merged_route_in`, `merged_route_out`):
   one taken from a drawn place by a hidden transition goes from where it is
   to the box's edge and vanishes there, a `Departing` token the step waits
@@ -2080,7 +2135,7 @@ every group starts closed.
   the box's edge and goes on to its slot, through the place's ghost beside
   the box when it is ghosted; one put into a hidden place, or a port,
   travels to the box's edge or the port's circle as an `Entering` token. An
-  edge wholly inside a box moves nothing. A `Launched`, `Fired` or `Failed`
+  arc wholly inside a box moves nothing. A `Launched` or `Failed`
   of a hidden transition puts a `GroupFlash` on its box, ringed in the
   firing colour for `FLASH_DURATION`, and so does a firing inside a subnet
   place hidden in a box, which has no box of its own to flash
@@ -2118,7 +2173,7 @@ every group starts closed.
 - **The history** (slice 20). A step of the history by event moves its
   discs as the live drawing moves the tokens of the same event with the
   same groups closed, through the same functions: `route::through_box`
-  says whether an edge is a box's arrow, `route::ghost_beside` which ghost
+  says whether an arc is a box's arrow, `route::ghost_beside` which ghost
   a token comes through, and `history_view::leg_out` takes
   `route::merged_route_out` or `route::route_out` as they say, its way in
   the same way back. A disc a hidden transition takes from a drawn place
@@ -2128,13 +2183,12 @@ every group starts closed.
   begins and goes on to its slot, through the ghost when the place has
   one; one a drawn transition takes from a hidden place starts at the
   edge, and one it puts into a hidden place goes to the edge and is gone;
-  between two boxes a disc goes from edge to edge; an edge inside one box
+  between two boxes a disc goes from edge to edge; an arc inside one box
   moves nothing, and the box's count shows the change. `plan` goes through
   a `Through`: a drawn transition's centre (`through_centre`, the pairing
   of before) or a box (`through_box`), where no disc pauses or rests, so a
-  launch through a box leaves no `InFlightDisc` and its distribution brings
-  new discs out of the box, and a lost token stepped back comes out of the
-  box. `Replay::in_flight` counts every transition, the hidden ones too,
+  launch through a box leaves no `InFlightDisc` and its landing brings
+  new discs out of the box. `Replay::in_flight` counts every transition, the hidden ones too,
   for a failure stepped over. Opening or closing a group while a step is
   shown lays the canvas out again, which ends every motion and draws the
   fold as it stands, with no disc on a transition; turning the history off
@@ -2167,20 +2221,22 @@ with it while its token moves: its nested id, or in process its own
 no model, no log, no layout. Every inner net's events already reach the
 viewer whole in every mode, so nothing changes on the wire. In process the
 recorder reads the frame's whole drain (`LocalViews::tape`), walks each
-`Nested` and `Subnet` wrapper into the net it names, and gives a change of
-a subnet's port that the net around it told to the subnet as its own
-`Added`, `Removed` or `Mutated`, as a view of the subnet takes it; it reads
-a net by its id, where it was last seen or by a search (`find_deep`).
-Remotely the connection keeps a record of each inner net it hears of
+`Nested` and `Subnet` wrapper into the net it names, and reads a net by its
+id, where it was last seen or by a search (`find_deep`). Remotely the
+connection keeps a record of each inner net it hears of
 (`remote/record.rs`): at its first `nested` it asks once for its state with
 `get_state {nested_id}` (or takes the mirror of a view already open on it,
 which is that read), keeps what comes meanwhile, and from the state's
 topology reads every later notification of that net into the core's events
-in its ids, the per-net version settling the race with lines in flight; a
-port change told by the net around is read for the subnet too. What each
-notification meant for each net goes on a tape (`Taped`) the recorder reads
-once a frame. A connection records only while the thumbnail's recording is
-on (`RemoteNet::set_recording`, steered by `steer_recording`).
+in its ids, the per-net version settling the race with lines in flight.
+Either way a port is a place of two nets whose change is told once, by the
+net it was made through, so it is an entry of both at one position: the
+other net's as its own `Added`, `Removed` or `Mutated`, as a view of that
+net takes it. Otherwise the other net's count would wait for a correction,
+at a later position or never. What each notification meant for each net
+goes on a tape (`Taped`) the recorder reads once a frame. A connection
+records only while the thumbnail's recording is on
+(`RemoteNet::set_recording`, steered by `steer_recording`).
 
 **The log's start.** An inner net is first read after its first events
 came: in process at the end of the frame (or at the landing, when a body
@@ -2214,7 +2270,7 @@ frame, or from the line that told it. A log's base carries a `Roster` of
 the tokens named in each place with their looks, and `EventPlayer::tokens_at`
 folds it to any entry. A token's full value is never kept. While the
 drawing follows the history, a disc whose token the history names stands
-for it (`HistoryToken`): drawn in the colour it had (`TokenColour`), ringed
+for it (`HistoryToken`): drawn in the fill it had (`TokenFill`), ringed
 when it held nets then, its label in the tooltip with its nets' count at
 the moment where the histories tell it, picked by a click as a live token
 is. A token past the first page of a place read by pages, or after a
@@ -2244,7 +2300,7 @@ canvas, the inspector and the controls for the same thing, and a live view
 of a net at another moment draws nothing live anyway.
 
 - *The shape.* `Histories` keeps each inner net's shape (`Shape`, a
-  `Mirror` cut to its places, transitions, edges, groups, subnets and
+  `Mirror` cut to its places, transitions, arcs, groups, subnets and
   counts by `Mirror::kept_shape`, with no token, control, event or
   flight) from its first event: in process read off the net when its
   history begins, its subnets' with it at any depth so that a gone net's
@@ -2358,66 +2414,46 @@ around it (read in the code, not run). So the viewer records the
 net of a hidden token like any other; the hidden token itself has no disc
 the history can name, the outer mirror never having listed it.
 
-### 3.15 Read edges
+### 3.15 Read arcs
 
-As built on 2026-11-23, on step 2 of the edges spec (petritype-rs DESIGN
-§8.4 and §19.3.21, protocol §5.1 and §11). Three input edges lend the body
-tokens to look at, without taking or copying them: `Read` the front token,
-`ReadWhere` the oldest token its filter accepts, and `ReadAll` every
-token, zero or more. "Read edge" means these three. With the snapshot, the
-survey, the mutate and the mutate-where they are the non-consuming edges,
-the edges that leave their token in its place; the documents here said
-"read" for that whole group until this step.
+As built on 2026-11-23, on step 2 of the arcs spec (petritype-rs DESIGN
+§8.4 and §19.3.21, protocol §5.1 and §11). A read arc (`ReadArc`) lends
+the body a number of tokens to look at, without taking or copying them,
+and a survey arc (`SurveyArc`) every token, with a least.
 
-- **What the wire carries.** `edges[].kind` `"read"`, `"read_where"` (with
-  its `filter`, as any keyed edge has it, a clause that chooses by another
-  input among its clauses, §3.6) and `"read_all"`. The mirror reads them
-  as `EdgeKind::Read`, `EdgeKind::ReadWhere` and `EdgeKind::ReadAll`; a
-  filter sent on a read or a read-all is dropped, as on every kind that is
-  not keyed. A kind name this version does not know reads as any other
-  string, and the edge is drawn as a plain `Take` (protocol §5.1), the
-  rest of the topology read as ever. A net in process gives the kinds
-  itself.
-- **Nothing moves.** A firing through a read edge names in `consumed` only
-  what its other edges took, and no `mutated` comes for a token read, so
-  the token keeps its place and its id in the view. A read edge does not
-  consume, so under a projection it never leaves a firing's counts in
-  doubt (§3.6). The Rust runner reports a firing with a read edge in one
-  piece, `fired`, its body running inline; the viewer takes either shape
-  (§4.4).
-- **Drawing.** A read edge is a non-consuming edge, so it takes the
-  palette's fainter `edge_read`, as a snapshot and a mutation do, and its
-  own line tells it from both: dotted, `DOT` (2 world units) on and
-  `DOT_GAP` (4) off, where theirs are solid. petritype-dot draws it dotted
-  too, where a snapshot is dashed; the viewer keeps its dashes for keyed
-  edges, so the dots are the read edge's own mark. The line and the head
-  are decided apart (`render::Line`, `render::Arrowhead`) and combine: a
-  read-all is dotted with the hollow head of an edge that accepts an empty
-  place (§3.10), and a read-where, both keyed and a read edge, is drawn
-  with a dash and a dot by turns, each followed by `DOT_GAP`. A broken line
-  still ends in a solid stretch into its head, as a dashed one does.
-- **The inspector** names the kind where it names the others, `Barracks
-  (ReadAll)` and `Barracks (Read)` among a transition's inputs, and a
-  read-where with its filter, `Barracks (ReadWhere leader =
-  Inspections.leader)`, as a keyed edge's.
+- **What the wire carries.** `"does": "read"`, with a `list_of` where it
+  declares one (`"all"` with an `at_least`), and a `filter` when it has
+  one.
+- **Nothing moves.** A launch lists the token a read arc reads with
+  `does: read`, and the view moves only the tokens it takes, so the token
+  keeps its place and its id, and never leaves a firing's counts in doubt
+  under a projection (§3.6). A reading firing is launched and landed like
+  any other, and its body runs while the token it reads stays in its
+  place, shared with other readers and passed over by takers. The
+  inspector and the tooltip say who holds a token (`held by firing 7 of
+  Sort`, ` in the subnet Kiln` for a port's other side), as
+  `Net::token_held_by` or the wire's `held_by` says; the canvas has no look
+  for a token in use yet.
+- **Drawing and the inspector** as for any arc (§3.10, §6): dotted in the
+  fainter colour, a dash and a dot by turns with a filter; `squad from
+  Barracks: reads one where leader = Inspections.leader`.
 - **The conformance net** `roll-call` (protocol §11): `Barracks` holds two
   squads, each a net, keyed by `leader`; `Call the Roll` reads every squad,
   `Check the Front` the front one, and `Inspect` the one led by the leader
-  the inspection it takes names. `tests/remote_process.rs` reads its edges
+  the inspection it takes names. `tests/remote_process.rs` reads its arcs
   from the Rust runner against the same net built in process, sees each
-  read edge drawn with its kind, and calls the roll once over the pipe:
+  read arc drawn with its kind, and calls the roll once over the pipe:
   the call alone taken, the squads where they were, ids and all, and no
   event naming one. The test runs under the Rust runner alone for now,
   the Python runner's twin of the net being built beside this step.
 
-### 3.16 Ports on every net, and the ports an edge reaches
+### 3.16 Ports on every net, and the ports an arc reaches
 
-(petritype-rs DESIGN §8.5, protocol §5.1 and §11.) An input edge on a
-place of net-carrying tokens may name the ports of those tokens' nets its
-body reaches, petritype's `MutateEdge(field).reaching(["Orders In"])` on
-any edge kind: the only ports of a closed net the body may write, so that
-a reader of the outer drawing sees where the edge ends inside. The ports
-it names are what every net shows.
+(petritype-rs `rules/nets-inside-nets.md` 11 to 19, protocol §5.1 and
+§11.) An input arc on a place of net-carrying tokens names the places of
+those tokens' nets its body changes, its reach, each entry with what the
+body puts and removes there: petritype's
+`TakeArc::new(field).reaching([Reach::new("Shots Out").removes_at_least(1)])`.
 
 - **Ports on every net (3a).** A place its own net's definition marks a
   port is drawn dotted (§3.17) wherever that net is drawn, the canvas, the
@@ -2431,126 +2467,390 @@ it names are what every net shows.
   outside this net`, holds for the loaded net too, which has no net around
   it but the program and the runner outside it. `tests/nested.rs` proves it over a scripted wire (the loaded net's
   port on the canvas, a token's net's after a descent and in the side
-  panel), and `tests/remote_process.rs` under the Rust runner on `trays`.
-- **What the wire carries (3b).** `edges[].reaches`, the ports an input
-  edge names, written only when there are some. The mirror carries them
-  on `EdgeInfo::Input`'s `reaches`, in the order written. The reading is
-  lenient (§10): absent or `null` is none; a value that is not a list (a
-  lone name, an object, a number) is none, with a warning; an entry that
-  is not a string is dropped with a warning; and the edge, its kind and
-  filter, and the rest of the topology read either way. An output edge
-  has no reaches in the core, so any sent on one is dropped. A net in
-  process gives them itself.
-- **Drawing.** An input edge that names some has `EdgeReach` on its
-  entity, and the drawing writes `reaches Orders In` beside it, `reaches
-  Shots Out, Orders In` for two in their declared order, as petritype-dot
-  writes its label's last line (`render::reach_text`). It is halfway along
-  the arrow drawn for the edge, by length, so a back-edge's curve too;
-  `REACH_GAP` (4 world units) to the right where the arrow runs more up
-  and down than across, the text's left end there, and above it, centred,
-  where it runs across (`render::reach_label_at`); in the label colour at
-  `REACH_FONT` (11), level with the names beside the nodes. The text is a
-  child of the edge's entity, so it goes with the edge when a view is
-  built again. The canvas writes it (`render::attach_edge_reaches`) and a
-  pane its own (`pane_render::attach_pane_visuals`), both through
-  `render::reach_visuals`. The viewer writes no filter on the canvas, so
-  the reach stands alone there. A closed group's arrow, which may stand
-  for several edges, has no reach written; the inspector lists each
-  edge's.
-- **The inspector** writes the reach last, after the kind and a keyed
-  edge's filter, as the canvas spells it: `Field (Mutate, reaches Orders
-  In)` among a transition's inputs, `Hand Over (Mutate, reaches Orders
-  In)` among a place's readers, and `Field (MutateWhere busy in {false},
-  reaches Shots Out, Orders In)` for a keyed one.
+  panel), and `tests/remote_process.rs` under both runners on `trays`.
+- **What the wire carries (3b).** `arcs[].reaches`, written only when
+  there are some: each entry an object, its `place` with what the body
+  puts there, `passes_on`, and what it removes, `removes` or
+  `removes_at_least` and `removes_at_most` (§3.21). The mirror carries
+  them on `ArcSummary::Input`'s `reaches` as `ReachSummary`, in the order
+  written; a net in process gives the core's `Reach`, resolved. As in both
+  runners, an entry that is no object with a `place`, a bare name
+  included, or that puts a most of 0, refuses the topology. An output arc
+  has no reaches in the core, so any sent on one is dropped.
+- **Cells and arrows.** The arc that takes is drawn as any arc (§3.10).
+  The place that holds the nets has a cell for each place a reach of an
+  arc that takes from it names, where petritype-layout puts it
+  (`Layout::reach_cell`): a `ReachCellView`, drawn as a port in a box is,
+  with no count, since it stands for a place in every net held. A cell
+  named from one side of its place goes on that side, and one named from
+  both sides beside the circle, so that no arrow to it crosses the place.
+  Each is named beside it as a ghost is, 10-point, centred in the room the
+  layout leaves (`ReachCell::label`), which Fit frames, on a plate in the
+  page's colour 1.5 past that room, which breaks an arc passing under the
+  name and stays under every token (the owner, 2026-12-15). A port's cells
+  go in its subnet place's box, which has no room for names, as its ports
+  have none. The tooltip names every cell; a click on a cell, not on its
+  name, selects the place that holds it, as for a ghost. Each entry is a
+  `ReachArrow` drawn as an arc: into the cell as an output arc where the
+  body may put, out of it as an arc that takes as many where it removes,
+  its number at the cell as an input arc's tail.
+  The arrows between one transition and one cell are fanned apart
+  (`Layout::fan`). Not drawn, as no arc has a mark for it yet: a put's
+  number, passing on, and a removal's most, drawn as no number. A wire's
+  reach on an arc that does not take gives no cell or arrow. A ghosted
+  place keeps its cells at home and its arrows go there, though its arcs
+  go to its ghosts: the arrows stay true, and cells beside the ghosts
+  would need the layout to place them. A transition or place hidden in a
+  closed group's box has no arrows, and such a place no cells.
+- **The inspector** writes the places after the rest, in their declared
+  order, each with what the body removes there where its entry states it,
+  `unit from Field: takes one, reaches Shots Out (removes 1 or more)`,
+  and only `, cancels reserved` after them (§3.10).
 - **The library holds a body to them.** The viewer shows the names as the
   net declares them and checks none against a token's net.
-- **The conformance net** `trays` (protocol §11): `Field` holds one unit,
-  a net from the template `Unit` with two ports, `Orders In` and `Shots
-  Out`, and a transition `Fire` between them. `Hand Over` takes an order
-  and mutates the unit, reaching `Orders In`; `Collect`, guarded on a shot
-  waiting, mutates it reaching `Shots Out` and writes the shots to
-  `Reports`. `tests/remote_process.rs` reads its edges from the Rust
-  runner against the same net built in process, the two reaches among
-  them, sees each drawn with its reach, opens the unit's net on the canvas
-  and in the side panel, by its nested id as the viewer reads every
-  token's net, with both ports dotted, and takes an order, `Hold the
-  bridge`, through three steps to `Reports`: handed over, shot inside the
-  unit, inner first, and collected. It runs under the Rust runner alone
-  for now, the Python runner's twin of the net being built beside this
-  step.
+- **The conformance net** `trays` (protocol §11): `Field` holds one unit
+  with two ports, `Orders In` (capacity 1) and `Shots Out`. `Hand Over`
+  passes an order into `Orders In`; `Collect` removes at least one shot
+  from `Shots Out` into `Reports`; `Change Order` removes the order in
+  `Orders In` as it passes a change in. Each passes the unit back to
+  `Field`. `tests/remote_process.rs`, under both runners, reads its arcs
+  as the Rust net in process has them, reaches and removals included,
+  sees `Field`'s cells, `Orders In` beside it and `Shots Out` under it,
+  and four arrows, opens the unit's net with both ports dotted, and takes
+  an order through to `Reports`.
 
-### 3.17 Closed nets
+### 3.17 Encapsulated nets
 
-Every net is **closed** unless its definition declares it open
-(petritype's `NetBuilder::open`; petritype-rs DESIGN §6.9, protocol §5.1,
+Every net is **encapsulated** unless its definition declares it exposed
+(petritype's `NetBuilder::exposed`; petritype-rs DESIGN §6.9, protocol §5.1,
 §6.4 and §12.7): from outside it (the program and its drivers, a runner's
 requests, a body of a net around it) tokens are put, taken, removed or
 replaced only at its ports, so a net that marks none takes nothing from
-outside. A closed net also keeps the program and the runner out of every
-net inside it. A net declared open lets anyone outside write to any of its
-places.
+outside. An encapsulated net also keeps the program and the runner out of
+every net inside it. A net declared exposed lets anyone outside write to any
+of its places.
 
-- **What the viewer reads.** In process, `Net::is_closed` and
-  `Net::is_open`. Over a connection, the topology's optional `open`, read
-  leniently (§10): `true` declares the net open; absent, `null` or
+- **What the viewer reads.** In process, `Net::is_encapsulated` and
+  `Net::is_exposed`. Over a connection, the topology's optional `exposed`,
+  read leniently (§10): `true` declares the net exposed; absent, `null` or
   `false` does not; any other value declares nothing, with a warning. A
-  net is closed unless it shows `open` (`wire::Topology::is_closed`). The
-  mirror and a kept shape keep both, and `NetView::is_closed` and
-  `NetView::is_open` give them out. Each net says its own, a token's net
-  and a subnet by their own topology.
+  net is encapsulated unless it shows `exposed`
+  (`wire::Topology::is_encapsulated`). The mirror and a kept shape keep
+  both, and `NetView::is_encapsulated` and `NetView::is_exposed` give them
+  out. Each net says its own, a token's net and a subnet by their own
+  topology.
 - **How it is drawn** (the owner's decision, 2026-11-28), in the line
   vocabulary of the libraries' Graphviz drawings (README, Lines): one
   meaning per pattern, nothing that looks nested but a nested net, and a
   quiet default. `mirror::spawn_view` gives each place entity its
   `PlaceLine` from its `PlaceSummary` and the shown net's
-  `NetView::is_open`, for the canvas and every pane, the history's drawing
-  included; `draw_net` breaks an outline with the edges' dash and dot,
-  fitted to a whole number of periods round it (`broken_round`).
+  `NetView::is_exposed`, for the canvas and every pane, the history's
+  drawing included; `draw_net` breaks an outline with the arcs' dash and
+  dot, fitted to a whole number of periods round it (`broken_round`).
 - **Where it is shown.** The inspector's overview, right after the counts,
-  in one of three rows: `closed: writes from outside land only at its
-  ports`, `closed: it marks no port, so nothing from outside can be put
-  into it`, or `open: declared open, writes from outside land at any
-  place`. Whether a net marks a port is read from its own places
+  in one of three rows: `encapsulated: writes from outside land only at its
+  ports`, `encapsulated: it marks no port, so nothing from outside can be
+  put into it`, or `exposed: declared exposed, writes from outside land at
+  any place`. Whether a net marks a port is read from its own places
   (`PlaceSummary::port`, and for a peek `wire::Topology::marks_port` or
   the core's `PlaceInfo::port`); a port listed in a subnet place's `ports`
   is the subnet's. The same row stands in the overview of the side panel's
   net, in that of a net the canvas shows from the history (from its kept
   shape), and last in a peek into a token's net, so a token's net is told
-  closed or open before it is opened. A subnet place's rows leave it out,
-  since the net around a subnet does not say whether the subnet declares
-  itself open, and so does the status line.
+  encapsulated or exposed before it is opened. A subnet place's rows leave
+  it out, since the net around a subnet does not say whether the subnet
+  declares itself exposed, and so does the status line.
 - **The shield row** (the owner's decision, 2026-11-28), after the own row
-  of a net inside a closed one: `shielded by {net}, closed: the program and
-  the runner write nothing into it`, the nearest closed net around, as
-  `ClosedRefusal::Around` names it. With no public call for it in the
-  library, `Inners::shield_of` walks the views' holders outward by its
-  rule; where they cannot say, the row is `shield: not known, a net around
-  it is not read`.
+  of a net inside an encapsulated one: `shielded by {net}, encapsulated: the
+  program and the runner write nothing into it`, the nearest encapsulated
+  net around, as `EncapsulatedRefusal::Around` names it. With no public call
+  for it in the library, `Inners::shield_of` walks the views' holders
+  outward by its rule; where they cannot say, the row is `shield: not known,
+  a net around it is not read`.
 - **`inject`.** The viewer sends none of its own: its controls send
   `step`, `start`, `stop`, `reset` and `press`, its systems only reads and
   `set_filter`, and the inspector writes nothing (§6). A host program may
   send one through `RemoteNet::request`, which forwards any method; the
   answer, as any the viewer does not read for itself, is logged, an error
-  at warning level, `` `inject` failed: closed_net: `` and the runner's
-  message. A refused `inject` tells nothing, so the mirror stays as it
-  was. A control's `press` is the net's own, and what it writes lands at
+  at warning level, `` `inject` failed: encapsulated_net: `` and the
+  runner's message. A refused `inject` tells nothing, so the mirror stays as
+  it was. A control's `press` is the net's own, and what it writes lands at
   any place of its net.
 - **In process.** The viewer writes no token into a net in process: it
-  fires (`step_deep_staged`, `launch`, `distribute`), presses the loaded
+  fires (`fire`, `step`, `catch_up`), presses the loaded
   net's controls, whose handlers are inside it, and rebuilds the net on
   Reset, a whole-state act. It calls none of `put`, `extend`, `set_tokens`
   and the rest, so no refused write can reach it.
 - **The conformance net** `post-office` (protocol §11): `Posts` holds a
-  `Post`, which marks its `Inbox` a port and so is closed, and an `Open
-  Post`, the same declared open; the office marks no port of its own and
-  declares itself open, so that a host's `inject` reaches the posts.
+  `Post`, which marks its `Inbox` a port and so is encapsulated, and an
+  `Exposed Post`, the same declared exposed; the office marks no port of its
+  own and declares itself exposed, so that a host's `inject` reaches the
+  posts.
   `tests/remote_process.rs` drives it under both runners: each post shown
-  and peeked into, a host's `inject` landing at the closed post's `Inbox`
-  and refused at its `Ledger`, and `Forge` failing.
+  and peeked into, a host's `inject` landing at the encapsulated post's
+  `Inbox` and refused at its `Ledger`, and `Forge` failing.
+
+### 3.18 A transition's box, its look, and the net's caption
+
+Stage 2 step 4 and stage 3 steps 5 and 6 (petritype-dot's
+`transition_rows` and caption; protocol §5.1, §13.5). A transition's guard is a `GuardSummary`, from the
+core's `GuardInfo` or the topology's `guard`, a designer's by its name; the
+reader refuses one that does not fit its function, as the runners do.
+
+- **Drawn** as rows centred on the box together, never cut short
+  (`render::transition_rows`): the name (14); its auto-concurrency above 1,
+  `x3`, as 1 draws nothing; its batch firing, written by the library's
+  `Batch`, `batch`, `batch 5..any`, `batch 1..10`; how many of its bodies
+  share a thread, other than 1, `10 per thread`; its declared priority other than 0, `priority
+  5`, or `priority urgency` for a function, a `PrioritySummary`; its guard
+  in the two drawings' words
+  (`filter::guard_line`), `[parcel.zone = van.zone and fits]`; `reads
+  external state`, with `: the clock` and `, rechecked every 1s` where
+  declared; its timing and `lands by` its net-time deadline, each written
+  by the library's `Timing` (§3.20); above 1 try, `tries 2,` and the wait
+  in the library's `Timing::wait_words`, `waits 1s doubling`, `at once`, a
+  designer's by its name; `switched off when failed` where declared;
+  `waits for launch` for a transition whose firings wait for their launch.
+  The inspector repeats the batch, timing, deadline, tries and switch-off
+  rows. Rows under the name are 12, and scale with the view. The tooltip adds a line per row
+  under the name and state, in petritype-dot's words (§6).
+- The drawings write `×3`; the bundled font has no `×`, so the viewer
+  writes `x3`, as it replaces `›`, `·` and `−`, and adds no font (Oleg,
+  2026-12-07).
+- **The box makes room for them**: every box of a net is the configured
+  transition size widened for the widest row under a name, at the bundled
+  monospace font's advance and 8 a side, and heightened for the most rows
+  (`render::transition_size`). The
+  layout is given that size, so arcs, picking, outlines and spacing follow
+  it. The canvas starts every net from its configured size
+  (`mirror::BoxSizes`), a pane from the layout's default.
+- **Left for stage 7** (Oleg, 2026-12-04), where drawings are settled for
+  both libraries: a box of its own width, which needs a width per
+  transition in petritype-layout. Until then every box of a net has one
+  width, since the layout spaces every transition by one size.
+- **Lit, waiting, idle** (stage 3 step 6, Oleg 2026-12-07). A firable
+  transition with a token free for it is lit, its legend `fire` row too.
+  One that is enabled and not launching, whatever the reason, is
+  *waiting* (`waiting.rs`): its box filled idle and outlined just inside
+  its edge in the enabled colour, opaque, three lines a unit apart, on the
+  canvas and in a pane, but not while the drawing takes its fills from a
+  model. The hover and the inspector say why in place of the state:
+  `waits for the clock, due 06:30` for a timed one not yet due, told before
+  what outranks it (§3.20); `outranked by Dismiss (priority 1)`, naming the transition the library
+  names in its refusal, `waiting for a free token`, or `waiting for a
+  thread` (firable, its tokens free, its body not fitting the capacity in
+  threads: `Net::is_waiting_for_thread`, or the wire's
+  `waiting_for_thread`). The inspector's overview shows the capacity, the
+  cap and what is in use. Not taken: a look per reason, which would need a
+  legend.
+- **Who outranks** is the library's answer (`Net::outranked_by`, or the
+  wire's `outranked_by`): the first firable transition at the highest
+  priority, or with none firable the earliest firing in flight there,
+  `outranked by firing 7 of Dismiss (priority 1)`. A transition whose
+  priority function failed (`priority_failed`), or whose timing did
+  (`timing_failed`), holds nothing back and stays idle, and the hover and
+  the inspector say `its priority function failed` or `its timing failed`.
+- **The caption** (petritype-dot's): one line under the drawing, in the
+  frame's margin, where the net departs from the default, `ties: last
+  declared`, `ties: round robin`, or `selector: prefer_urgent` alone,
+  since the tie-break is then unused; a tie-break word this version does
+  not know is written as it came. The same for a net in a pane. No hover.
+
+### 3.19 A firing reserved, and the tokens a firing holds
+
+Stage 3 step 9 (the libraries' `waits_for_launch`; protocol §5.2, §6.3,
+§7.1). The viewer draws what the library or the wire tells and works
+nothing out, but where a reserved token stood.
+
+- **Reserved** is a state of its own (`TransitionState::Reserved`): a
+  firing reserved and none in flight. Below a failure flash, a Fire's or
+  Step's firing and a firing in flight; above the switch. Filled violet,
+  apart from a running transition's gold, and outlined in violet dashes
+  just inside its edge, on the canvas and in a pane.
+- **A reserved token stays drawn where it stood** until the launch, which
+  sends it in as a launch's tokens go; a cancel leaves it where it is,
+  free, with no flash. Drawn from the reservation
+  (`NetView::drawn_tokens`): in process among the place's tokens by id,
+  since the library does not say where it stood; remote in the slot the
+  mirror kept, or at the front for one a state listed. Its launch tells no
+  tokens, so the view keeps each reservation's (`ViewIndex::reserved`),
+  from the event or from the net when the view was built.
+- **The count beside a place counts what is drawn there and says how many
+  are held**, `2 tokens (1 held)`, a port's `2 (1 held)`: a reserved token,
+  which the library and the wire do not count, and one a running firing
+  reads alike, so that the number and the discs agree (`HeldInPlace`); with
+  none held it reads as before. On the canvas and in a pane; a net in
+  process's is worked out again only when the net changes (`HeldTally`).
+- **One mark for a held token** (`HeldMark`): a reserved token, or one a
+  read arc holds while its firing runs, is ringed just outside its room,
+  in dashes of the reservation's violet, or solid in a deeper running
+  gold when a firing in flight holds it; the number of holders beside it
+  when more than one; and hovering it outlines the transitions of this net
+  that hold it (`HoldersLit`). The same in a pane, by its own layout
+  (`mark_pane_held_tokens`, `PaneHoldersLit`). A port's token held from the
+  other side is marked too, in process as the net around names its holders
+  and remote as either side's notifications tell them. Each holder says
+  whether its firing is reserved (`Holder.reserved`, the wire's `reserved`
+  in `held_by`), a firing of another net's too; a mirror marks a holder a
+  `reserved` notification names as reserved until its `launched`. Not
+  taken: a line to the holder, which crowds a busy net; a corner dot, which
+  does not say who. The colours wait for Oleg's word.
+- **Launching**: a launch control's press sends its kind's value, and a
+  cancel control's cancels the oldest reservation (lighting, §3.11). The
+  inspector of a transition with a reservation offers Launch, for its
+  oldest, with no value, in the loaded net and in a view of a net inside
+  (in process through the library's scopes, on the wire `launch` with the
+  view's `nested_id`). A Fire or Step that only reserved follows nothing.
+- **Remote**: a state's `reserved` lists and the `reserved` notifications
+  keep the mirror's reservations apart from its firings in flight; a
+  heartbeat whose `reserved` differs from the mirror's has the state read
+  again.
+- **Between tries** (the libraries' `tries`; protocol §5.2, §6.3, §7.1). A
+  firing whose try failed with tries left holds its tokens as a
+  reservation does, and is drawn as one: its transition `Reserved`, its
+  tokens back where they stood and ringed, counted as held. A failed try
+  flashes as a failure does, its tokens travelling back out; the next try
+  sends them in as a launch does. Told apart in words alone: the state
+  line `a firing between tries, waiting for its next try`, the inspector's
+  `between tries: firing 7, try 1 of 2 failed, next due 08:00:01` and an
+  in-flight firing's `try 2 of 2`, the status line's `between tries: 1`,
+  the heartbeat's own count. A failure that switches its transition off
+  stops no mode, as it ends no run. In process the viewer's frame calls
+  `Net::catch_up_deep`, which launches the tries due in every net inside,
+  as a runner's wake does.
+- **A batch firing's times** (the libraries' `batch`; protocol §5.2, §7.1),
+  fixed at its first moment, are told in words wherever the inspector
+  names a firing reserved, in flight or between tries, `firing 7, 3 times`,
+  and in the history's caption of its reservation or launch, `launched
+  Throw, 3 times: Clay -6`. Its arcs draw their numbers for one time, and
+  its tokens move as any firing's.
+- **A landing's note**, the text a body hands back saying what its firing
+  meant (`Event::Landed.note`, the wire's `landed` `note`), is shown as text
+  wherever the viewer tells of a landing: the inspector's `last landing:
+  firing 7` and `note: held for the parade` for a transition (`FiringStats`,
+  the canvas's net only, from the landings seen), the history's caption
+  (`landed Hold: Holds +1, note: held for the parade`), and the status line
+  beside the count of landings, `fired: 3   note: held for the parade`,
+  until a landing with none.
+- **Not yet: the history.** The history draws a reserved token as the
+  activity record moves it, out of its place at the reservation; a firing
+  between tries stays out of its place too, its transition taken out of
+  flight by a correction of the record (`in flight Polish off`), since
+  `petritype-activity` records no try. Drawing it
+  in its place until the launch needs `petritype-activity` to tell, at a
+  moment, what each standing reservation took and where each token stood
+  (its `Roster` keeps both and shows neither), with its count, and to take
+  the reservations standing when a record begins (`Roster` and `Standing`
+  take none).
+
+### 3.20 Timed transitions and the net's clock
+
+The libraries' clock is `petritype-rs/dev-docs/clockrules.md`; the wire's
+is protocol §5, §6.3 and §7.
+
+- **Read whole.** The state's `clock`, always sent and so required; a
+  transition's `timing` and `net_time_deadline`, read into the library's
+  own `Timing` (a designer's as a function of its name that is never
+  asked), refused as the runners refuse one of no shape; `enabled_since`,
+  `due`, `timing_failed` in a state and an `enabled`; `due_at` and
+  `deadline_at` of firings; `next_due`; the `clock` notification;
+  `deadline_passed`; the codes `not_due`, `due_first`,
+  `clock_not_simulated`. A net in process is read through the library
+  (`Net::due` and the rest, `Net::now`, `clock_rate`, `next_due`).
+- **One writer of the words.** The box's timing row is `Timing`'s
+  `Display`, in process and over the wire alike; a length the net declares
+  or tells is written by the library's `Timing::length_words`.
+- **The clock held** (`clock::NetClock`): the reading told, the viewer's
+  own time then, the rate. Over the wire the reading is carried forward at
+  that rate between a state and a `clock`; every view of a connection goes
+  by its tree's, and every view of a net inside a net in process by that
+  net's, read as it is asked. Every time counted since an instant of the
+  net is counted on it; tweens, flashes and the activity's glow stay on the
+  viewer's time.
+- **Coming due with no event.** Over the wire a transition enabled, its
+  `due` passed by the reading, and neither outranked nor failed is shown
+  firable (`NetView::firable_at`); in process the library reads its clock
+  itself. The caches of what is firable are keyed by how many dues the
+  reading has passed, and the frame loop waits no longer than until the
+  next due instant (`redraw.rs`), drawing nothing meanwhile for it.
+- **Looks** (proposals to judge live): a waiting timed transition is drawn
+  as every waiting one, `due 06:30` under its box in the label colour
+  (`render::due_colour`); the status line's `clock 06:10 stands still`,
+  `clock 06:10 x60` and `next due 06:30` (`controls::clock_words`); an
+  instant as `clock::instant_words`; the inspector's `enabled since 06:00,
+  due 06:10` and a firing's `, due 06:30, late by 15s, lands by 06:35`.
+- **Controls** (`clock_rate.rs`, `run::ClockRequest`): Advance (`A`) and
+  Clock, a panel in the speed control's pattern stepping through
+  `run::CLOCK_RATES`, only for a simulated clock, an interactive view and
+  a connection that moves a clock (`Transport::moves_clock`, false over a
+  relay, whose routes and the page's contract are unchanged). A read-only
+  view never sends `advance` or `set_clock_rate`. Every refusal of a
+  launch or a move of the clock is a status-line note in the net's words.
+- **Activate** on a net in process waiting for a clock that moves sleeps
+  until the next due instant (`run::ClockSleep`), not idle; on a clock that
+  stands still it goes idle, the status line saying `waiting: waits for
+  the clock` and `next due`. A remote run that stopped `waiting_for_clock`
+  says the same.
+- **Open.** A running count, `in flight: firing 7, 3.2 s`, keeps the
+  viewer's own words: the library's, `3200ms`, flickers as a count. A
+  firing in process reserved and then launched tells no instant it was
+  chosen at, so it says no `late by`. The panes draw no `due` line.
+
+### 3.21 Place limits
+
+(protocol §5.1 to §5.3, §7.) Read from both sources and carried to the
+reader's types; of them only a reach's removal is drawn, where an input
+arc has a mark for its number (§3.16).
+
+- A place's capacity and minimum, and for a place with a capacity its
+  holding, `out` and `coming`: `PlaceSummary`'s `capacity`, `minimum` and
+  `holding`; in process `PlaceInfo` and `Net::holding`.
+- An output arc's `count`, or `at_least` and `at_most`, and `passes_on`:
+  `ArcSummary::Output`'s `count`, the core's `OutputCount`, and
+  `passes_on`. A reach entry's the same, with what it removes, the core's
+  `Removal`, in `ReachSummary`.
+- A firing's `room_reserved` and `left_behind`: `NetView::firing_limits`;
+  in process the firing listings. The core's `RoomReserved` and
+  `LeftBehind` cannot be made outside it, so a mirror's `Event::Reserved`
+  and `Event::Launched` carry neither; the mirror's flight keeps them.
+- Why a limit alone holds a transition back, `held_back`:
+  `TransitionSummary::held_back`; in process the limit reasons of
+  `Net::why_held_back`.
+- A place a limit names is a `LimitPlace`: one of the net's own by id, a
+  port by the place the net has for it, or one of a net a token carries by
+  that net's nested id and its name there. A `limit` this version does not
+  know is kept (`LimitSummary::Other`).
+- The wire is refused where both runners refuse it: an output arc whose
+  number is in no form of its own; a reach entry that is no object with a
+  `place`, or whose number or removal is in no form of its own, a most of
+  0 for what it puts included; a capacity of 0.
+- A mirror keeps a holding from the last state, moved since by its own
+  net's firings, from `reserved` or `launched` to `landed` or `failed`,
+  and, in a carried net, by its `held` lines (§3.5).
+- **Open.** A change of a port's holding by the firings of the net on its
+  other side is not followed. The drawing round settles it.
 
 ## 4. Applying the protocol
 
 ### 4.1 Order and the version rule
+
+A message that lacks a field the protocol always sends is refused,
+naming the field, as both runners refuse it (Oleg, 2026-12-07): a state
+or a result is not read, a notification is skipped with a warning, a
+response without `result` is an error. That includes a field sent
+exactly where the message says (a place's `serializable` but on a subnet
+place, `stepping` on a place that holds nets, an input arc's `does`, an
+inhibitor arc's `count`, `at_least` with `"list_of": "all"`, a marking
+entry's `count` and `tokens`, a firing's `produced`, or `kind` and
+`error`, by its `status` in an answer to `fire`, `step` or `press`, a
+press's `reason` for `nothing`, a token's `value` or `text` by its
+`kind`; `wire.rs`), and a field sent where the protocol refuses it (a
+`count` on an arc that takes or reads, a `list_of` on any other). Not
+checked, as they need more than the message: a token's `keys` and `nets`,
+`port`, `path` and `nested_id`, `subnet_marking_versions` and
+`outer_marking_version`. A value out of range is not a missing field: an
+`auto_concurrency` or `per_thread` of 0 is read as not given, with a
+warning.
 
 A net process writes every notification a request causes before that
 request's response (protocol §3), from one thread. Two rules follow:
@@ -2571,8 +2871,8 @@ request's response (protocol §3), from one thread. Two rules follow:
   state ahead of the read's answer; until then such an event was dropped,
   and the mirror stayed behind until the net next moved. A jump past the
   next version among them is a gap, read again. Told changes of a net's
-  ports are kept the same way, by the version given for the net, and a
-  `fireable` is kept and set only if its version is above the state's. A
+  ports are kept the same way, by the version given for the net, and an
+  `enabled` is kept and applied only if its version is above the state's. A
   fresh read drops what was kept (it reflects all of it), so does a
   refusal, and past 10,000 kept for one net they are dropped and the state
   is read afresh, as after a gap. An inner view's read keeps what comes for
@@ -2636,56 +2936,66 @@ what happened.
 ### 4.3 Gaps within a place: ids the mirror does not know
 
 `marking.places[name].tokens` is capped (200 by default, protocol §5.3), so
-a place holding more knows only its oldest tokens. Firings take from the
-front, where the mirror knows the ids, and produce at the back, where it
-learns them; the unknown ids are in between and surface the first time a
-notification names one in `consumed`, `removed` or `mutated`. The mirror
-then sends `get_place_tokens` for that place and, on the response, replaces
-the place's token list with the page, emitting `Removed` and `Added` for
-the difference so the view adjusts without a rebuild. The response's
-`marking_version` is at least the version at the time of the request and
-every line read before it is reflected in it, by the same argument as
-§4.1, so the page is simply installed (a label that moved also emits
-`Mutated`). Until the response, notifications naming that place are applied
-to what the mirror knows, the count moving with each one, and the count is
-then taken from the page. One page is asked per place at a time, and a page
-that arrives while a `get_state` is outstanding is dropped, since the state
-will cover it.
+of a place holding more the mirror knows the oldest tokens and those that
+came since; the unknown ones stand between and surface when a notification
+names one in a launch's `tokens`, `removed` or `mutated`. The mirror then asks
+`get_place_tokens` for the place and installs the page in place of its
+list, queueing `Removed`, `Added` and `Mutated` for the difference, so the
+view adjusts without a rebuild; the page's version covers every line read
+before it (§4.1). Until then notifications are applied to what is known,
+the count moving with each, and the count is then the page's. One page is
+asked per place at a time, and one that arrives while a `get_state` is
+outstanding is dropped. Open, for the protocol: the view draws a token that
+came since right after the oldest, though the unknown stand between; and a
+page does not say where a token a launch holds stood, so the mirror keeps
+its slot after the last token before it that the page lists.
 
-### 4.4 Both firing shapes
+### 4.4 A firing's two moments
 
-Both runners report a firing as `launched` then `distributed` (the Python
-one since 2026-10-04); one `fired` is a one-piece runtime's shape, legal in
-protocol version 1 and sent by neither runner, and still decoded
-(protocol §6.3). The mirror translates each
-to the `petritype::Event` of the same name and the view's existing match
-does the rest: `fired` goes through `Apply::consumed` then
-`Apply::produced`, exactly like a local inline firing. `failed` becomes
-`Event::Failed` with `restored` and `consumed`, which the view already
-animates. The protocol's `duration_ms` is kept for the inspector only.
+Every firing is told as `launched` and then `landed` or `failed`, each
+carrying the firing's id. The mirror translates each to the
+`petritype::Event` of the same name, a token's arc name turned into the
+arc's index by the topology, and the view pairs a landing or failure with
+its launch by the id, as the library's own log does. A failure of every kind (`body`, `result`,
+`timed_out`, `cancelled`) is drawn alike, but a cancelled one is no failure
+of the net's own: it neither flashes nor stops Repeat Fire. The protocol's
+`duration_ms` is kept for the inspector only.
 
-Under Repeat Step the two shapes look different without help: a local or
-Rust firing shows the consumed tokens travelling in, then the body running,
-then the produced tokens travelling out, while a one-piece `fired` arrives
-after the fact with both halves at once. **Decided:** a `fired` applied
-while a step is under way (§5) delays the produced tokens' tween by the
-consumed tokens' travel time, so the playback reads as in, then out. The
-mechanism is a `delay` on `Tween`, counted within `elapsed`; zero
-everywhere else, so nothing changes for the local source or under Activate.
-**Settled in slice 3:** the delay applies to every token a remote firing
-sends out of its transition while the stepper is `Requested` or
-`Absorbing` (§5), not to a `fired` alone. A Rust body that returns at once
-has its `launched` and `distributed` (or `failed`) read in the same frame,
-the step's answer follows them on the same pipe, and without the delay its
-outputs would leave while its inputs were still arriving. **Settled after
-the first run on screen (slice 4a):** a token is not drawn while its tween
-waits. Drawn, it sat on the transition's label with its inputs still on
-the way in, which read as the output appearing before the input.
-**Settled when a viewer first attached to a program that fires its own net
-(2026-11-18):** outside Activate, the delay also applies to a remote `fired`
-that no step here asked for. Such a net tells every firing in one piece,
-and with no step under way both halves moved at once, which read as one
-token drawn twice. Under Activate nothing waits, as before.
+**The real-time limit** (stage 3, step 4). A topology's transition says
+`inline` and its `real_time_limit`, and a state lists `abandoned`, the
+firings whose abandoned functions still run; the reader gives them,
+`None` where not said. Each entry says why (`kind`, `timed_out` or
+`cancelled`) and when its firing launched. A `failed` with `abandoned:
+true` adds the entry at once, with the launch its `launched` or the state
+gave, and no state is read. `function_returned` is a state notification:
+it moves the version, and at a port the other net's (§3.12), and drops
+the firing from `abandoned`. A `fire`, a `step` or a press refused
+`function_still_running` or `thread_unavailable` is shown as any refused
+one; §5 says what is shown while an abandoned function runs.
+
+**Decided: in, then out.** A token is not drawn out of its transition
+while the tokens its firing took may still be on their way in. The
+mechanism is a `delay` on `Tween`, counted within `elapsed`; a token is
+not drawn while it waits, or it would sit on the transition before its
+inputs arrived. A landing's outputs wait a whole move while the stepper is
+`Requested` or `Absorbing` (§5), since a fast body's `launched` and
+`landed` are read in one frame, a net in process's too; and, outside
+Activate, those of a remote firing nobody here asked for, and of any
+firing in a pane, whose landing comes in the same pass as its launch
+(both moments moving at once read as one token drawn twice).
+
+**Decided: in, then back** (the owner, 2026-12-08). A failed or cancelled
+firing is drawn in, then back, in every mode and for either source: its
+discs on their way in go on to the transition, and the tokens put back
+wait there, unseen, for exactly the time those discs have left
+(`Apply::inputs_left`). The failure is marked at that moment too: the
+flash (`FlashAfter`), the inspector's last failure (`FiringStats`), and
+Repeat Fire stopping and a press's note (`run::HeldFailures`), each once
+no disc of the firing is on its way in (`run::absorbing`). Read tokens
+never leave their places and hold nothing back; Activate still stops at
+once, as it launches meanwhile. Reason: a landing already waits for its
+inputs, and every step is shown; the cost is a failure drawn up to one
+move late.
 
 ## 5. Driving the net process
 
@@ -2696,73 +3006,119 @@ counterparts only when `RemoteNet` does.
 
 | control | local (today) | remote |
 |---|---|---|
-| Step | one deep step, `Net::step_deep_staged`: a firing inside is made inline; the net's own turn, its selector's choice, is `launch`ed, its body on a thread, then `distribute`d | one `step` request; animate from what it causes |
-| Repeat Step | as Step, waiting for each animation | `step`, wait for its response and the animation, then the next `step` |
-| Activate | one deep step's turns a frame: a firing inside, inline, or the net's own turn, a sweep of launches of the net's choice | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
+| Fire | `Net::fire_with(None, ..)`: the net's choice, a firing inside launched and landed in the call; one of the net's own returns at launch and lands when its body has returned | one `fire` request, answered at launch; animate the firings it names |
+| Step | `Net::step_with(..)`: a maximal step of the net's own transitions | one `step` request, answered at launch; animate the firings it names |
+| Repeat Fire | as Fire, waiting for each animation | `fire`, its answer and the animation, then the next `fire` |
+| Activate | every frame `Net::fire(None)`, and after a firing of the net's own `Net::step`, a maximal step of its own transitions | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
 | Reset | rebuild from `NetFactory` | one `reset` request; `reloaded` then `get_state` rebuild the view (§4.2) |
-| Executor, Generation | as today | not used: bodies run in the net process; `generation` comes from the protocol |
+| Executor, Generation | `Blocking` waits for the bodies within the frame (`Launch::WAIT`) | not used: bodies run in the net process; `generation` comes from the protocol |
 
-How long a step's animation plays, which Repeat Step waits for, is the
-speed control's to set, for either source (§3.9): every token move takes
-`Pace`'s time, whatever its length.
+**Fire, Step and Repeat Fire** (Oleg, 2026-12-07). Fire is one
+transition, the one the net chooses; Step is every firing that can start
+now; Repeat Fire repeats Fire. Each button's tooltip says so for a reader
+who does not know the literature. Reason: once `step` means a maximal
+step, a Step button that fired one transition would mislead. How long the
+animation plays, which Repeat Fire waits for, is the speed control's to
+set, for either source (§3.9).
 
 **Inner nets, in process.** A net whose places hold nets (its tokens'
-nets, or the subnet of a subnet place) moves inside too, as the core's
-sequential driver moves it: every Step, and every step of Repeat Step, is
-one deep step of the net,
-`Net::step_deep_staged`, in the order each place's stepping rule gives
-(protocol §12.3): the nets of the inner-first places first, the default,
-then the net and the nets of its take-turns places in turn, then the nets
-of its outer-first places; a passive place's nets are never entered. A
-firing inside is inline and in one piece, its events lifted into the outer
-log; Repeat Step then rests a step's tween before the next, since a firing
-inside may have nothing on the canvas to wait for. The net's own turn hands
-back its selector's choice, which the stepper launches and animates.
-Repeat Step goes idle when the deep step finds nothing to fire. Activate
-takes one deep step's turns a frame: a firing inside is that frame's,
-inline, where the core's concurrent driver launches the inner nets'
-firings beside the net's own (still to decide); the net's own turn is
-that driver's launch sweep (the owner's decision, 2026-11-28), the deep
-step's choice and then `Net::choose` after each launch until it chooses
-nothing; and it goes idle when nothing is chosen and nothing is in
-flight. A choice that cannot be made (a `NaN` priority, a selector's
-answer it was not offered) fires nothing, and either mode goes idle on it
-with a warning, as a runner answers such a `step` with an error and stops
-a running net. A remote net moves inside in the process (protocol §12.3).
+nets, or the subnet of a subnet place) moves inside too: every Fire, under
+Repeat Fire too, is the net's choice, `Net::fire(None)`, which
+takes turns in the order each place's stepping rule gives (protocol
+§12.3): the nets of the inner-first places first, the default, then the
+net and the nets of its take-turns places in turn, then the nets of its
+outer-first places; a passive place's nets are never entered. A firing
+inside is launched and landed in that call, its events lifted into the
+outer log; Repeat Fire then rests a step's tween before the next, since it
+may have nothing on the canvas to wait for. The stepper follows each
+firing of the net's own that a Fire or a Step launched by its id: it waits
+for the tokens those firings took and for every landing, whatever other
+firings of their transitions Activate has in flight beside them. Repeat
+Fire goes idle when nothing can launch. Activate fires the net's choice
+every frame as a Fire does, and after a firing of the net's own launches a
+maximal step of the net's own transitions, `Net::step`; a firing inside is
+that frame's, where the core's concurrent driver launches the inner nets'
+firings beside the net's own (still to decide). Both are held to the
+capacity in threads, the machine's by default. It goes idle when nothing
+fires and nothing is in flight. Either mode goes idle on a failed firing,
+whichever call of the net ended it, which the net would choose again, and
+with a warning on a choice that cannot be made (a priority that is not a
+finite number, a selector that declines or answers what it was not
+offered), as a runner stops a running net on both. A remote net moves
+inside in the process (protocol §12.3).
 
-**Step and Repeat Step.** `StepPhase` gains a variant, `Requested`: a
-`step` has been sent and the net process has not yet said which transition
-it chose. From there a `launched` (either runner) or a one-piece `fired` names the
-transition and moves to `Absorbing(t)`; a `distributed`, or the delayed
-half of a `fired`, moves to `Settling(t)`; `failed` moves to `Settling(t)`
-with the failure flash; a response saying `fired: false` goes back to
-`Ready` and, under Repeat Step, to idle, as a deep step that finds
-nothing to fire does locally. `derive_transition_states` already lights `Absorbing` and
-`Settling` as `Selected`, so the chosen transition is shown as it is today.
+**The real-time limit, in process** (stage 3, step 4; the owner's
+decision of 2026-12-06). A body starts at its launch, on a thread of its
+own unless its transition is inline, so the limit, which counts from the
+launch until the body returns, is not spent on the animation. The library
+lands a firing: every frame the viewer calls
+`Net::catch_up_deep`, which lands what has returned, fails what is out of
+time, launches the tries due and logs an abandoned function that has
+returned, in the net and every net inside it, and the mirror draws the
+events. A failure stops a mode as any failure does; the viewer keeps
+the firings it launched to see one that a launching call ended, which
+`catch_up_deep` does not hand back. While an abandoned function runs, and when
+no thread can be had, every launch is refused: the status line says so in
+the library's words and a mode goes idle. A reset carries the old net's
+firing ids to the new net, and every function still running, an abandoned
+one or the body of a firing in flight, which keeps the new net from
+launching until it returns, as at a runner's reset
+(`continue_firing_ids`, `continue_abandoned`); the firings in flight go
+with the old net, counted by `Generation`. A runner tells them `failed`,
+kind `cancelled`, first; in process the old net's events go with it.
+`Executor::Blocking`, which the tests use, waits for each body within the
+frame (`Launch::WAIT`), a press's included.
 
-As built (slice 3): the stepper learns the transition from the
-`PetritypeEvent` messages the mirror emits, read by the remote step system
-in the frame after they were applied, never from the `step` answer, which
-only says whether anything fired. The messages read in the frame after the
-request went out were emitted before the process could have answered it and
-are ignored. A one-piece `fired`, or a `distributed` or `failed` read while
-the inputs are still travelling, marks the step landed, and `Absorbing`
-then goes straight to `Settling` without `Running`; otherwise `Running(t)`
-ends on the `distributed` or `failed`, or on the mirror's in-flight flag
-clearing, so a missed message cannot wedge it. An answer saying a
-transition fired whose events never arrive (a resync rebuilt the view and
-dropped them) goes back to `Ready`, but only once the frame after the
-answer has been read: a runner writes a firing's notifications and the
-answer together, and the events they became are read one frame later, so
-giving up in the answer's own frame would abandon every step whose body
-took longer than a frame. A connection that closes while a step is asked
-goes back to `Ready` too. A `step` before the connection is live sends nothing and
-drops the mode to idle.
+**An abandoned function, shown** (the owner's decision, 2026-12-07).
+While one runs, in either source, the viewer says so until it returns
+(`abandoned.rs`): its transition outlined in the failure colour with
+`still running` under the box (whose rows are sized once per net), a
+standing first note on the status line naming the first and counting the
+rest, the controls that would launch dim, saying why and sending nothing
+(the legend's `fire` rows too), and the tooltip and the inspector saying
+so; a net drawn in a pane is marked as the canvas is. It says why, as the
+net does: `ran out of time (limit 0.05 s)`, `ran past its net-time
+deadline` or `was cancelled`, and its time so far, counted on the net's
+clock from its firing's launch (§3.20), also for one first learned of from
+a state. A reset carries it over. In process the net names the first (`Net::function_still_running`)
+and the viewer walks the nets inside for the rest; remotely only the
+loaded net and the open inner views are read.
+
+**Short of quiescence, in process** (round 7a of stage 2). A step offers
+only what can launch, so it may do nothing while a transition is
+enabled whose every binding takes a token a firing in flight reads, or a
+token whose net has a firing in flight. With nothing of the net's own in
+flight, the status line says what it waits for, `waiting: ` and
+`Net::waiting`'s words, and the run modes go idle there as the core's
+drivers stop short of quiescence. In process only.
+
+**Fire, Step and Repeat Fire, remotely.** `FiringPhase` has `Requested`:
+`fire` or `step` has been sent. Both are answered at launch, naming the
+firings launched (protocol §6.3); the stepper follows those of the loaded
+net's own, by id, through `Absorbing`, `Running` and `Settling`, as
+locally, a firing ending at its `landed` or `failed` or when the mirror no
+longer has it in flight, so a missed message cannot wedge it. On a pipe a
+firing's `launched` comes before the answer; over a relay the answer may
+overtake it (the relay holds an answer for the stream only so long), so
+the stepper leaves `Requested` once the `launched` of each firing it
+follows has been read, or once the frame after the answer has been read
+without them (a resync dropped them, or the stream is behind); a firing
+the mirror does not have in flight then ends at once, so nothing wedges
+the controls. An answer naming no firing is quiescence: Repeat Fire goes idle. A
+refusal sends the mode idle; one that refuses every launch
+(`function_still_running`, `thread_unavailable`) is said on the status
+line, as in process. A failure of a firing followed stops Repeat Fire; a
+firing a `reset` or `load` cancelled (`failed`, kind `cancelled`) does not,
+and its tokens go back without a failure's flash. While the canvas shows
+an inner net nothing is followed. A request before the connection is live
+sends nothing and drops the mode to idle.
 Both runners show the transition while its body runs, as the local source
 does: each sends `launched` as the body starts (the Python one since
 2026-10-04; before that a Python firing was one notification afterwards).
-The heartbeat's `executing_transition` is shown in the inspector and not
-used to drive the view, at thirty seconds it is too coarse.
+The heartbeat is shown in the inspector and does not drive the view, at
+thirty seconds it is too coarse; for a net with no net inside it, whose
+state is all the heartbeat counts, one that disagrees with the mirror at
+its version has the state read again.
 `python_slow_body_is_in_flight_at_once` in `tests/remote_process.rs` pins
 this against the real Python runner.
 
@@ -2786,59 +3142,85 @@ has already stopped the old net; it is harmless and not worth ordering.
 **Read-only** (2026-10-07). With `ViewMode::ReadOnly` none of the above is
 driven: the four systems per source (`activate` and `step`, and the two
 `reset`s) have a run condition that is off, so a remote net is never sent
-`step`, `start`, `stop` or `reset`, whatever sets `RunMode` or calls
-`request_step`. A small system drops a pending single step each frame, so
-a request made read-only is ignored rather than fired later. Completions of
-firings already launched are still distributed (a local net) and every
-notification is still mirrored. The bar does not spawn Step, Repeat Step,
-Activate or Reset, `Space`, `Right` and `R` are not read, and the status
-line shows `mode: read-only`.
+`fire`, `step`, `start`, `stop` or `reset`, whatever sets `RunMode` or
+calls `request_fire` or `request_step`. A small system drops a pending
+Fire or Step each frame, so a request made read-only is ignored rather
+than launched later. Firings already launched still land (a local net)
+and every notification is still mirrored. The bar does not spawn Fire,
+Step, Repeat Fire, Activate or Reset, `Right`, `S`, `Space` and `R` are
+not read, and the status line shows `mode: read-only`.
 
 ## 6. Inspector, status line, tooltip
 
-- **Overview.** Counts of places, transitions and edges, then whether the
-  net is closed or open (§3.17), `fired`, the mode, for both sources.
-  Local only: tie-break, resettable, executor. Remote
+- **Overview.** Counts of places, transitions and arcs, then whether the
+  net is encapsulated or exposed (§3.17), `fired` (its firings landed),
+  the mode, for both sources. In process only: the tie-break (the wire
+  tells it too, and the caption draws it for both, §3.18), resettable, and
+  the executor, whether a frame waits for the bodies it launches. Remote
   only: `source: remote`, the runtime and its version, the net's name,
   generation, version, the connection phase (with `, the net is busy`
   after it while a busy net's answer stands, §3.4), the last heartbeat's
-  `executing_transition` and when its body started. The panel refreshes
+  counts and its longest firing (`in flight: 3, abandoned: 1`, `longest:
+  firing 7 of Sort in Depot/#17/cabin, 12 s`), and for an inner net a
+  firing holds, who holds it. The panel refreshes
   on `RemoteNet::revision`, which moves with what the version does not
   say: the phase, a busy net's words, a heartbeat, `running`, a token's
   value.
-- **Place.** Name, type name, count, its key names, the tokens oldest
-  first (up to 50, of the mirror's known prefix), readers and fillers from
-  `edges()`, a keyed edge with its filter (`Migrate Forest Wetland
-  (TakeWhere class in {Bird})`). Same for both. While the token filter is
+- **Place.** Name, type name, count, its keys (`keys: weight, zone,
+  courier (may be absent)`), the tokens oldest first (up to 50, of the
+  mirror's known prefix), its arcs to transitions and its fillers from
+  `arcs()`, each input arc in words from what it declares, its name first
+  (`species to Migrate: takes one where class = "Bird"`, `pot to Pack:
+  takes a list of 1`, `urgent to Serve Routine: inhibits at 2 where
+  priority = "urgent"`), each output arc by
+  its name (`light from Change`). A filter is written
+  as petritype-dot and the Python drawing write it (`filter::filter_label`,
+  pinned by their examples): `weight > 20.5`, a parameter `$limit`, a value
+  as JSON writes it, `zone in {7, 9}`, `courier absent`, a designer's
+  filter by its name, `two_heaviest over all`, `all_of` joined by `and`
+  with an inner one in brackets. Same for both. While the token filter is
   active the count says how many are hidden (`count: 2 (1 hidden by the
   token filter)`), and the tokens listed are the matching ones under
   `Tokens (1 hidden)` (§3.6). Under a projection the count is the
   process's, `count: 1 of 2 match, projected`.
-- **Transition.** State, enabled, in flight, times fired (`FiringStats`,
-  built from `PetritypeEvent`, which both sources emit), last failure,
-  inputs (a keyed one with its filter, `Forest (TakeWhere class in
-  {Bird})`; one that accepts an empty place by its kind alone,
-  `Promotions (Drain)`, §3.10), outputs; `priority` when known; `detachable` and `params` when
-  the source has them; the `detail` rows (Python's `function_name`,
-  `signature`, `docstring`; Rust's `params`, `detachable`) as plain key
+- **Transition.** Its guard under the title in the drawing's words
+  without the brackets (`guard: order.courier = courier.name`, §3.18),
+  state, switched on, whether it waits for its launch, its reservations
+  each with its time so far (`reserved: firing 4, 12 s`) and a Launch
+  button under them, its firings in flight each with its time so far from
+  its launch (`in flight: firing 7, 3.2 s`), a batch firing with its times
+  (`firing 7, 3 times`, §3.19), its batch row, what it declares it reads that
+  the net does not hold (`reads external state: the clock, rechecked every
+  0.25 s`), its four counts (`firings: 3 reserved, 2 launched, 1 landed, 0
+  failed`), its last landing and its note (§3.19) and last failure
+  (`FiringStats`, built from `PetritypeEvent`, which both sources emit),
+  inputs, its inhibitor arcs last, in words from what each declares, its
+  name and place first (`eggs from Eggs: takes 3`, `crates from Crates:
+  takes all, at least 2`, `closed from Closed: inhibits at one`, `thing
+  from Scraps: does what this viewer does not know`; one token is `one`,
+  a least of 0 unsaid), outputs in declared order; `priority` when known;
+  `params` when the source has them; the `detail` rows (Python's
+  `function_name`, `signature`, `docstring`; Rust's `params`) as plain key
   and value rows, which the viewer shows and never depends on (protocol
   §5.1).
-- **Token.** Place, its keys (`species: Robin`, one row each, in
-  declaration order, above the label), its colour (`colour: #d94f4f`; for a
-  net in process, inner nets included, `colour: the theme's, a net in
-  process gives none` from slice 9 until 2026-10-16, when a net in process
-  gained token styles: a token with a colour from either source says it,
-  one without says nothing, slice 14) and label for both. A token the
-  token filter hides is never shown: the selection refuses it, and the
+- **Token.** Place, the firings that hold it (`held by firing 7 of
+  Sort`), its keys (`species: Robin`, one row each, in
+  declaration order, above the label, a number with a fraction with its
+  point as a filter writes it, `weight: 20.0`; a key the token lacks has
+  none), its fill if it has one (`fill: #d94f4f`) and its label. A token
+  the token filter hides is never shown: the selection refuses it, and the
   panel says `This token is hidden by the token filter.` in the frame
-  before it does. Then: locally, the JSON through
-  `local()` with the crate's `serde` feature, as today; remotely,
-  `get_token`, requested when the selection lands on a token not yet in the
-  cache and shown when its response arrives, `kind: "json"` pretty-printed
-  under `JSON` or `kind: "text"` as it is under `Value`; `fetching the full
-  value...` until then.
-- **Status line.** `fired`, `state` (the version), the mode, `in flight`
-  for both; a remote source that is not live shows its phase instead, then
+  before it does. Then: locally, the JSON through `local()` with the
+  crate's `serde` feature; remotely, `get_token`, requested when the
+  selection lands on a token not yet in the cache, `kind: "json"`
+  pretty-printed under `JSON` or `kind: "text"` as it is under `Value`;
+  `fetching the full value...` until it comes.
+- **Status line.** `fired` (the firings landed) and the note of the last
+  landing (§3.19), `state` (the version),
+  the mode, `reserved` while a firing is, `in flight` (the firings, not the
+  transitions) for both, and `waiting: waits for a launch` once a run
+  stops with only reservations left; a
+  remote source that is not live shows its phase instead, then
   the mode (`loading   mode: idle   F: fit`, `closed: load failed: ...`).
   The phase is named without the net, which the overview shows. While an
   inner net is shown (§3.5) the line begins with the breadcrumb,
@@ -2849,23 +3231,21 @@ line shows `mode: read-only`.
   `F: fit`. Since slice 9 the breadcrumb lists every level, `transit >
   Depot/#17/cabin > Door/#3/luggage`, and a net in process's starts at its
   first level, `Desk/#0/`. While the token filter is active the line says
-  `filter: class in {Mammal}` before those last hints, with `, projected`
+  `filter: class in {"Mammal"}` before those last hints, with `, projected`
   while the connection projects the net, and the banner stands just before
   it (§3.6). For three seconds after a press the net did nothing for or
   refused, the line says so after the notice, `Change: Change is not
-  fireable` (§3.11, slice 14).
+  enabled` (§3.11, slice 14).
 - **Nested nets** (§3.5). The overview of an inner net adds `inside:` the
   outer net, `address:` its path, its steps as the breadcrumb writes them
   (`address: Depot/#1/cabin`), `nested id:`, `template:` and
   `Backspace: up`; a net in process's, `source: in process` and `inside:`
   its levels. A place that holds nets says `holds nets: yes` and, under it,
   its stepping rule in plain words, for a remote net and one in process
-  alike (since slice 15; until then, for a passive place, that an outer
-  body steps its nets): `stepping: inner first: its nets fire until they
-  rest, then this net`, `stepping: take turns: its nets and this net fire
-  in turn`, `stepping: outer first: its nets fire when this net has nothing
-  to fire`, or `stepping: passive: only a body or the program steps its
-  nets`. A remote rule this viewer cannot read shows no rule. A token
+  alike: `stepping: inner first: its nets fire until they rest, then this
+  net`, `stepping: take turns: its nets and this net fire in turn`,
+  `stepping: outer first: its nets fire when this net has nothing to
+  fire`, or `stepping: passive: only the program steps its nets`. A remote rule this viewer cannot read shows no rule. A token
   that holds nets says how many tokens they hold under its place, `inside:
   3 tokens`, the number its badge shows (since slice 21), and lists them
   under `Inner nets`, one row each, `cabin: 3 tokens, template Cabin` (`(the panel's)`
@@ -2882,21 +3262,24 @@ line shows `mode: read-only`.
   by default) found, under `Inside cabin`; a net in process is read on the
   spot: one
   row per place with its count (`Door: 3`, `Seats: 0`, ..., every place,
-  in topology order), then `fireable: Sit, Stand` or `fireable: none`,
-  then whether that net is closed or open, in the overview's words
+  in topology order), then `enabled: Sit, Stand` or `enabled: none`,
+  then whether that net is encapsulated or exposed, in the overview's words
   (§3.17); `peeking inside...` until the answer comes, and `inner net gone` if it
   was answered `unknown_net`. The rows refresh on `RemoteNet::revision`,
   which a peek's answer moves.
 - **The side panel's selection** (§3.5). After a click in the side panel
   the inspector describes the panel's inner net: its overview (`Inner
-  net`, places, transitions, whether it is closed or open, `inside:`, `address:`, `nested id:`, `fired: 3
-  inner | 5 outer`, `Click a place or transition in the panel.`), or the
-  place, transition or token selected in it, read from that view's mirror
-  (a token's value asked with `get_token {nested_id}`; a transition notes
-  that `times fired` counts the canvas's net). The canvas's token filter
-  does not apply there. The next click on the canvas gives the inspector
-  back to the canvas's selection.
-- **Tooltip.** Names, counts and states come from `NetReader`; a token that
+  net`, places, transitions, whether it is encapsulated or exposed,
+  `inside:`, `address:`, `nested id:`, `fired: 3 inner | 5 outer`, `Click a
+  place or transition in the panel.`), or the place, transition or token
+  selected in it, read from that view's mirror (a token's value asked with
+  `get_token {nested_id}`; a transition notes that its last landing and
+  failure are said for the canvas's net only). The canvas's token filter does not apply there. The next
+  click on the canvas gives the inspector back to the canvas's selection.
+- **Tooltip.** Names, counts and states come from `NetReader`, a
+  waiting transition's state as why it waits (§3.18); a
+  transition adds a line for each row of its box under the name, `x3:
+  auto-concurrency, up to 3 firings in flight at once` (§3.18); a token that
   holds nets adds the count its badge shows, `3 tokens inside` (since slice
   21), then `holds cabin (3 tokens)`, or while a current peek knows
   them the counts of the places with tokens, `holds cabin: Door 3 | Doors
@@ -2911,13 +3294,13 @@ line shows `mode: read-only`.
   active; a hidden token is never under the pointer.
 - **Overview.** While the token filter is active, `token filter: class in
   {Mammal}`.
-- The inspector stays read-only. Enable and disable, `inject` and
+- The inspector stays read-only. Switching on and off, `inject` and
   `set_param` are the same two requests or `Command`s on either source and
   are a separate change. Corrected 2026-10-16 (slice 14): a press of a
   control the net declares is the way a net is driven from the viewer
   beyond the bar (§3.11), the net's own code deciding what it does;
-  `inject`, `enable`, `disable` and `set_param` from the inspector stay
-  future.
+  `inject`, `switch_on`, `switch_off` and `set_param` from the inspector
+  stay future.
 
 ## 7. What stays
 
@@ -2936,41 +3319,45 @@ line shows `mode: read-only`.
 ## 8. What the remote state must carry, and does
 
 Bevy shows things the server's version 0 contract never sent. Version 1
-carried each of them, and version 2 (since 2026-11-21) carries them still,
+carried each of them, and versions 2 (since 2026-11-21) and 3 (since
+2026-12-01, the same with the literature's names) carry them still,
 an inner net's path as a list of steps and a place's `stepping` in place of
 `passive`; the last two rows are what it does not.
 
 | shown in Bevy | protocol field |
 |---|---|
-| disabled transition (grey, dashed) | `transitions[name].enabled`, `toggled` |
-| fireable transition | `transitions[name].fireable`, the `fireable` notification |
-| in-flight transition (gold) | `transitions[name].in_flight`, `launched` / `distributed` (both runners) |
+| switched-off transition (grey, dashed) | `transitions[name].switched_on`, `switched` |
+| enabled transition | `transitions[name].enabled`, the `enabled` notification |
+| in-flight transition (gold) | `transitions[name].in_flight`, `launched` / `landed` (both runners) |
 | current priority (inspector) | `transitions[name].priority?` |
-| failed firing (red flash, tokens travelling back) | `failed {restored, consumed}` |
+| failed firing (red flash, tokens travelling back) | `failed {firing, put_back}` |
 | token identity across frames | stable token ids within a generation |
-| token labels | `label` on `marking`, `fired`, `distributed`, `added`, `mutated` |
-| token colour (its fill, ringed in the theme's token colour, §3.7) | `color?` on token entries, the fourth element of `produced`, `added` (and a `mutated`'s, read if sent); nothing local has one |
+| token labels | `label` on `marking`, `landed`, `added`, `mutated` |
+| token fill (ringed in the theme's token colour, §3.7) | `fill?` on token entries, `produced`, `added` (and a `mutated`'s, read if sent); nothing local has one |
 | a token's count (its badge, tooltip and inspector): the tokens its nets hold | `nets[].count` on token entries (`get_state`, `get_place_tokens`, `get_token`), kept from `nested` (§3.5) |
 | a place whose tokens hold nets, and its stepping rule (inspector) | `topology.places[].nested`, `stepping` |
 | the inner net shown, and where it is now | `get_state {nested_id}`: its own state with `path`, `nested_id`, `template`; `nested.path` as it moves |
-| what fires inside the inner net shown | `nested` around `fired`, `launched`, `distributed`, `failed`, ..., with the inner `marking_version` |
+| what fires inside the inner net shown | `nested` around `launched`, `landed`, `failed`, ..., with the inner `marking_version` |
 | several inner nets followed at once (canvas, side panel, windows), each by its own version | one `get_state {nested_id}` per inner view; `nested` routed by `nested_id`, the inner `marking_version` per net |
 | inner nets at any depth, and the breadcrumb of every level | `get_state {nested_id}` of a net a token of an inner net holds; one `nested` wrapper whatever the depth, with the innermost `nested_id` and the full `path` |
 | a token's other nets (inspector rows, the panel's choice, the tooltip) | every entry of `nets` on a token entry |
-| an inner net gone, and the views on it closing | `unknown_net` answering a read of it; an outer `reloaded`; an outer `removed` of its token; `get_state {nested_id, token_limit: 0}` after a firing took its token |
-| a peek: an inner net's counts and fireable transitions | `get_state {nested_id, token_limit: 0}`: `marking.places[].count`, `transitions[].fireable`; asked again when a `nested` moves its version |
-| the outer firing that touched an inner net, and where | an inner `added`, `removed`, `mutated` or `param_changed` between an outer `launched` and its landing, or before an outer `fired` in one piece; the inner place it names |
-| a token's keys (inspector), the token filter, the filter bar's keys and values | `topology.places[].key_names`, `keys` on token entries, `added`, `mutated` and the fifth element of `produced` (§3.6) |
+| an inner net gone, and the views on it closing | `unknown_net` answering a read of it; an outer `reloaded`; an outer `removed` of its token; `get_state {nested_id, token_limit: 0}` at the landing of a firing that took its token |
+| who holds an inner net, at any depth, and the room reserved in it | its state's `held_by` and `coming`, then its `held` lines; a deeper net's from the nets along its path (§3.5) |
+| a peek: an inner net's counts and enabled transitions | `get_state {nested_id, token_limit: 0}`: `marking.places[].count`, `transitions[].enabled`; asked again when a `nested` moves its version |
+| the outer firing that touched an inner net, and where | an inner `added`, `removed`, `mutated` or `param_changed` between an outer `launched` and the landing with its `firing`; the inner place it names |
+| a token's keys (inspector), the token filter, the filter bar's keys and values | `topology.places[].keys` with their kinds, `keys` on token entries, `added`, `mutated` and `produced` (§3.6) |
 | a key's values over the whole net, when the mirror knows only some tokens | `distinct {key}` (§3.6) |
-| a keyed edge (dashed) and its filter (inspector) | `kind: "take_where"` / `"mutate_where"` with `filter` |
-| an edge that accepts an empty place (hollow arrowhead) and its kind (inspector) | `kind: "drain"` / `"survey"` (§3.10) / `"read_all"` (§3.15) |
-| a read edge (dotted; a read-where a dash and a dot by turns) and its kind and filter (inspector) | `kind: "read"` / `"read_where"` with `filter` / `"read_all"` (§3.15) |
-| a port dotted and the other places of a net declared open dashed, on any net drawn | `topology.places[].port` and `topology.open`, in each net's own topology (§3.16, §3.17) |
-| the ports an edge reaches, written beside it and listed by the inspector | `edges[].reaches` (§3.16) |
-| whether a net is closed or open (overview, the side panel's net, a peek) | `topology.open` and `topology.places[].port`, in each net's own topology (§3.17) |
+| an input arc's head, line and tail, and its words in the inspector | `does`, `count`, `at_least` and `filter` of `topology.arcs[]` (§3.3, §3.10) |
+| a port dotted and the other places of a net declared exposed dashed, on any net drawn | `topology.places[].port` and `topology.exposed`, in each net's own topology (§3.16, §3.17) |
+| a reach's cells and arrows, a removal's number where an input arc has a mark for it, and its places in the inspector with what the body removes there | `arcs[].reaches` (§3.16) |
+| a place's limits and holding, an output arc's number, an input arc that cancels what is reserved (in the inspector's words), a firing's room and what it left behind, why a limit holds a transition back: read, not drawn yet | `topology.places[].capacity`, `minimum`; a marking's `out`, `coming`; `arcs[]`'s `count`, `at_least`, `at_most`, `passes_on`, `cancels_reserved` and `reaches` entries; `room_reserved`, `left_behind`; `held_back` (§3.10, §3.21) |
+| whether a net is encapsulated or exposed (overview, the side panel's net, a peek) | `topology.exposed` and `topology.places[].port`, in each net's own topology (§3.17) |
 | a projection: only the matching tokens told of, and every count true | `set_filter {filter}` and `set_filter` without one, each followed by `get_state`; `matching` on a place's marking and a page; `hidden {kind, place}`; `get_state {token_limit: 0}` when an `added`, a `removed` or a firing's lists leave the counts in doubt (§3.6) |
 | over HTTP: inner nets, and this viewer's projection | `path` and `nested_id` on the server's routes; `client=` on the stream, the projected reads and `POST /filter`; the stream's `projection {net_id, filters}`, each `{nested_id?, filter}` (§3.4, §3.6) |
-| tie-break, resettable, executor (overview) | local only |
+| the caption's tie-break and selector | `topology.tie_break`, `topology.selector` (§3.18) |
+| resettable and executor (overview), and the overview's tie-break | in process only |
+| a landing's note (inspector, history, status line) | `landed`'s `note` (§3.19) |
+| whether a holder is reserved | `held_by[].reserved` (§3.19) |
 | the chosen transition before its body runs | local and Rust only (§5) |
 
 ## 9. Order of work
@@ -2984,12 +3371,12 @@ Slices, each with tests, each approved before it starts:
    come with slice 2, which is the first to use them. Done 2026-10-03.
 2. **The remote mirror.** `remote/wire.rs` (the client's lenient reading of
    the protocol: `detail` as a free value, `produced` entries of three or
-   four elements, optional `color` and `type_name`, unknown fields
+   four elements, optional `fill` and `type_name`, unknown fields
    ignored), `Transport`, `ScriptedTransport`, `RemoteNet` with the phases
    of §3.2 and the rules of §4, `NetReader` answering from it, the view
    built and kept from a remote net. Headless tests over the scripted
    transport and over the in-process `Owner`: connect, build, both firing
-   shapes, failed, added, removed, mutated, toggled, the version gap, the
+   shapes, failed, added, removed, mutated, switched, the version gap, the
    reload, the capped place, a wrong protocol version, a failed load.
    Done 2026-10-04. Settled on the way: the startup check is a `Startup`
    system, `check_source`, ahead of the first pump and `build_view`; the
@@ -3098,12 +3485,12 @@ Slices, each with tests, each approved before it starts:
    epoch's `sync` counting on across a change of net, since an inner net's
    generation is 1; a token arriving in a nested place read with `get_token`
    for its nets; a `nested` touching a token dropping its fetched value; a
-   restored token read again; the inner `fireable` applied only once the
+   token a failure put back read again; the inner `enabled` applied only once the
    inner state is in; and `>` in the breadcrumb.
 
 7. **Keys and the token filter** (§3.6), phase 4 of token keys. Done
    2026-10-09: the wire's `key_names`, `keys` (token entries, `added`,
-   `mutated`, five-element `produced`), keyed edges with their filters,
+   `mutated`, five-element `produced`), keyed arcs with their filters,
    `hidden`, and the `query` and `distinct` answers; `NetView::keys`,
    `distinct` and `matches`, `PlaceSummary::key_names`; `TokenFilter`,
    `FilteredOut`, `HiddenTokens`, `FilterBar` and `FILTER_BAR_WIDTH`;
@@ -3111,9 +3498,9 @@ Slices, each with tests, each approved before it starts:
    `query` and `query_answer` (`QueryAnswer`, `QueryMatch`); the filter bar,
    `K` and the Filter button, the banner, the `matching / count` labels, the
    status line's `filter:`, the tooltip's and the inspector's rows, the
-   dashed keyed edge, and the camera's fit beside the bar. Headless tests
-   in `tests/keys.rs` (keys from a state, a `fired`, an `added` and a
-   `mutated`; `hidden` moving the version and the count; keyed edges and
+   dashed keyed arc, and the camera's fit beside the bar. Headless tests
+   in `tests/keys.rs` (keys from a state, a `landed`, an `added` and a
+   `mutated`; `hidden` moving the version and the count; keyed arcs and
    their filters, drawn; the `Mammal` tab and its counts, toggles, `all`
    and clear; tokens judged as they arrive and change; the composition with
    a `ViewFilter`; the refused and the dropped selection; `distinct` from
@@ -3136,8 +3523,8 @@ Slices, each with tests, each approved before it starts:
    view of its net and the outer mirror live throughout; `descend` and
    `ascend` on top of them (ascend fetches nothing); `RemoteNet::peek`,
    `peek_answer`, `peek_is_current`, `peek_gone` and `Peek`; panes (`Pane`,
-   `InPane`, `PANE_SPACING`, `PaneCamera`, `PANE_LAYER`, `PANE_EDGE_LAYER`,
-   `PaneGizmos`, `PaneEdgeGizmos`), the side panel (`SidePanel`,
+   `InPane`, `PANE_SPACING`, `PaneCamera`, `PANE_LAYER`, `PANE_ARC_LAYER`,
+   `PaneGizmos`, `PaneArcGizmos`), the side panel (`SidePanel`,
    `SIDE_PANEL_WIDTH`, `P`, the Panel button, `PaneClick`), inner windows
    (`InnerWindows`, `InnerWindow`, `OpenInnerWindow`, the Window button),
    the double-click (`DOUBLE_CLICK`), the lit or dim Descend and Window
@@ -3151,7 +3538,7 @@ Slices, each with tests, each approved before it starts:
    selection, its pane drawing the view and a click in it; the
    double-click; the peek's single request and its refresh; the window
    registry; the outer firing named and flashing in the panes and on the
-   canvas, the split count, a firing in one piece and an inject; the
+   canvas, the split count, a firing told all at once and an inject; the
    refusals over a transport that cannot name an inner net), in-crate tests
    (the lit and dim buttons and `P`, the Window button's refusal, the
    status line, the inspector's peek and panel rows, the tooltip's counts,
@@ -3162,10 +3549,8 @@ Slices, each with tests, each approved before it starts:
    for the bus, a window on the ferry while the canvas shows the bus).
    Settled on the way: the outer mirror kept live (ascend fetches
    nothing); pane entities reuse the canvas's components, marked `InPane`;
-   panes far apart in the world and on layers of their own; a change of
-   the inner net before a one-piece `fired` claimed by it, since the Rust
-   runner's example binary reports a step that way; `param_changed` counts
-   as a touch; `P` for the panel.
+   panes far apart in the world and on layers of their own;
+   `param_changed` counts as a touch; `P` for the panel.
 
 9. **Six follow-ups**, 2026-10-12. The projection (§3.6:
    `TokenFilter::projected`, `TokenFilter::projection`, `RemoteNet::project`,
@@ -3182,8 +3567,8 @@ Slices, each with tests, each approved before it starts:
    A token's other nets (`descend_net`, `descend_net_blocker`,
    `SidePanel::choose` and `chosen`, the inspector's rows and buttons, the
    tooltip). Panning and zooming the panes (`PaneAim`, `PaneView`, the wheel,
-   the pinch, drags and `F` routed by the pointer). Token colours (§3.7:
-   `NetView::colour`, `TokenColour`, a `mutated`'s colour read). Headless
+   the pinch, drags and `F` routed by the pointer). Token fills (§3.7:
+   `NetView::fill`, `TokenFill`, a `mutated`'s fill read). Headless
    tests in `tests/keys.rs` (the `set_filter` traffic on toggle, change, off
    and clear; `hidden`, a crossing and a short firing under the projection,
    with the count reads; the projection on the Rust runner's own lines over
@@ -3211,8 +3596,8 @@ Slices, each with tests, each approved before it starts:
    at the end of a frame, so that a descend asked mid-frame is drawn in the
    same frame; Repeat Step rests a tween after a firing inside.
 
-10. **Tokens on the edges, a speed control, key tooltips** (§3.8, §3.9),
-   2026-10-13. `src/route.rs` (`arrow`, `edge_arrow`, `route_in`,
+10. **Tokens on the arcs, a speed control, key tooltips** (§3.8, §3.9),
+   2026-10-13. `src/route.rs` (`arrow`, `arc_arrow`, `route_in`,
    `route_out`; `boundary`, `Shape` and `CURVE_SEGMENTS` moved there from
    the renderer), `render::drawn_arrow`, the mirror's `Inbound`; `Tween`
    as a path (`Tween::along`, `corners`, `points`, `is_straight`, `length`,
@@ -3222,11 +3607,11 @@ Slices, each with tests, each approved before it starts:
    (`src/speed.rs`, `SpeedPanel`), `slower` and `faster`, the key table
    (`controls::KEYS`), one press path for a button and its key
    (`BarActions`), and the key tooltips (`KEY_TIP_DELAY`, `button_tip`).
-   Headless tests in `route.rs` (a forward edge straight between the two
-   outlines; a back-edge's midpoint off its chord by the bow; a consumed
+   Headless tests in `route.rs` (a forward arc straight between the two
+   outlines; a back-arc's midpoint off its chord by the bow; a consumed
    token's route from its slot through the arrow's start and tip to the
-   centre, a produced one's the reverse; a ghost's leg; an edge the layout
-   lacks; the renderer's points for every edge of a drawn net equal to the
+   centre, a produced one's the reverse; a ghost's leg; an arc the layout
+   lacks; the renderer's points for every arc of a drawn net equal to the
    mover's; a firing's tokens moving through them, the curve whole),
    `view.rs` (even pacing and the ease over the whole move, two points as
    before, a move's time whatever its length, a path over capacity),
@@ -3246,17 +3631,17 @@ Slices, each with tests, each approved before it starts:
    slider rounding to 100 ms; one press path; Speed's tooltip naming both
    keys; the dim Reset's reason waiting with its key (below).
 
-11. **Edges on empty places** (§3.10), on petritype-rs slice 22,
+11. **Arcs on empty places** (§3.10), on petritype-rs slice 22,
    2026-10-14. The mirror's `drain` and `survey`, a drain doubting the
    counts under a projection as a `take_all` does, the hollow arrowhead
-   (`render::Arrowhead`, `draw_edge` and `edge_colour`, drawing into a
+   (`render::Arrowhead`, `draw_arc` and `arc_colour`, drawing into a
    `GizmoBuffer` so that a test can read the lines back), and the
    inspector's kind names. In-crate tests: the mirror reading both kinds,
    dropping a filter sent with a drain and reading an unknown kind as a
-   plain edge; the head of a drain and of a survey closed with nothing
+   plain arc; the head of a drain and of a survey closed with nothing
    inside, straight and along a curve, and every other kind's open, a
-   take-all's and a snapshot's among them, the keyed edge still dashed; the
-   head in its edge's colour in both themes; the inspector's rows for a
+   take-all's and a snapshot's among them, the keyed arc still dashed; the
+   head in its arc's colour in both themes; the inspector's rows for a
    place and a transition, in process and remote. `tests/empty_places.rs`
    runs the proposal's shop through its §2 script, checking its §6 table
    after every step, on the Rust runner's state machine in process and as a
@@ -3334,61 +3719,19 @@ Slices, each with tests, each approved before it starts:
    in `tests/remote_http.rs`).
 
 13. **The shop reads, the traffic light drains** (§3.10), on the protocol's
-   split of the shop's example (protocol §11; petritype and petritype-rs
-   branches `traffic-light`), 2026-10-16. The viewer's code did not
-   change: it already read, drew and named `drain`, `survey` and
-   `snapshot`. Its tests follow the two conformance nets.
-   `the_shop_script` (`tests/common`) is transcript 07's on the reduced
-   shop: the survey read and drawn, an order priced with no promotion
-   running, nothing fireable without an order however many run, and the
-   survey leaving `Promotions` as it was, ids and all. The drain moved to
-   `the_traffic_light_script`, transcript 08's from the seed: the drain
-   and the snapshot read and drawn, both `Go`'s; `Change` alone fireable
-   round the colours with nobody waiting, and with two cars waiting at
-   amber and red; `Go` fireable beside it at green with cars waiting, and
-   firing first, draining both, oldest first, the light only read, id and
-   all; a car arriving at green going through alone; and the light still
-   fireable at the end, since the net never quiesces.
-   `tests/empty_places.rs` runs each script on the Rust runner's state
-   machine in process and as a net in process, both nets built with the
-   builder; `tests/remote_process.rs` runs each over the pipe under both
-   runners (until now the shop's ran
-   under the Rust runner alone), the Python one on
-   `tests.protocol_nets.shop` and `tests.protocol_nets.traffic_light`, and
-   skips with a message under a runner from before the split. A string's
-   label is read back from either runner (`unquote`: the Rust runner's
-   `"Car 1"`, the Python runner's `'Car 1'`). In-crate tests: the
-   inspector's rows (`Price Order (Survey)` on the shop; `Go (Drain)`,
-   `Waiting (Drain)` and `Go (Snapshot)` on the traffic light, in process
-   and remote), the mirror's reading of the kinds (the survey on the shop;
-   the drain with its filter dropped, the snapshot and an unknown kind on
-   the traffic light), and, new, the drain's doubt under a projection, on
-   the traffic light. Gone with `Close Day`: a close with nothing to drain
-   consuming its marker alone, which the light built with `Go` guarded on
-   green alone now covers in `tests/empty_places.rs`, its drain firing on
-   an empty `Waiting` and taking nothing, in process and on the Rust
-   runner's state machine.
-
-   **2026-10-16, later: the traffic light is one place** (protocol §11,
-   `08_traffic_light.json` recorded again). Its three places for the light,
-   `Red`, `Green` and `Amber`, became one place, `Light`, whose token is
-   its colour, and `Change` takes from and writes back to it. The viewer's
-   code did not change again: guards are not on the wire, the edge kinds
-   are the same, and the loop through `Light` is laid out as any cycle is,
-   a back-edge curved. The tests follow: `TRAFFIC_LIGHT_PLACES` is
-   `Light`, `Waiting` and `Passed`, and the script's table reads the colour
-   in `Light`. The script checks what is fireable after every step and
-   arrival, as the transcript does, and that the light's token is a new
-   one after every `Change` and the same one after `Go` reads it. The
-   light built in process in `tests/empty_places.rs` carries the guard,
-   reading the front token of `Light` as petritype-rs's example does. The
-   in-crate tests' hand-written topologies are the new shape.
-
-   **2026-10-16, later still: two transitions** (`08_traffic_light.json`
-   recorded again): the shape went three places → one place → two
-   transitions, `Go` (guarded on green and someone waiting, the drain
-   beside the snapshot) and `Change` (unguarded), and the viewer's code did
-   not change.
+   split of the shop's example (protocol §11), 2026-10-16. The viewer's
+   code did not change; its tests follow the two conformance nets.
+   `the_shop_script` and `the_traffic_light_script` (`tests/common`) are
+   transcripts 07's and 08's through the view, checking every place, and
+   what is enabled, after each step. `tests/empty_places.rs` runs each on
+   the Rust runner's state machine in process and as a net in process;
+   `tests/remote_process.rs` runs each over the pipe under both runners,
+   skipping with a message under a runner from before. A label is read
+   back from either runner (`unquote`: the Rust runner's `"Car 1"`, the
+   Python runner's `'Car 1'`). The light with `Go` guarded on green alone,
+   built in `tests/empty_places.rs`, fires its reset arc on an empty
+   `Waiting`, taking nothing. Since stage 2, round 6c, both nets are the
+   library's own, the shop the priced shop, and `Go` reads the light.
 
 14. **Controls a net declares, and its styles** (§3.11, §3.7), on the
    protocol's `topology.controls`, `places[].style` and `press` (protocol
@@ -3396,7 +3739,7 @@ Slices, each with tests, each approved before it starts:
    petritype-rs branches `net-controls`), 2026-10-16. The wire's
    `controls` and place `style`, read leniently; `Pending::Press` and
    `Outcome::Press`; `ControlInfo`, `NetView::controls`,
-   `NetView::place_style`, `NetView::colour` for a net in process,
+   `NetView::place_style`, `NetView::fill` for a net in process,
    `NetReader::outer`, `NetEvents::press` and `press_answers`,
    `PressAnswer`; the place tint (`restyle_places`, `place_fills`); the
    legend (`src/legend.rs`, `Legend`, `ControlButton::Legend` and `L` in
@@ -3410,15 +3753,15 @@ Slices, each with tests, each approved before it starts:
    the place style read from `get_state` in order, an unknown kind and an
    unknown action dropped; every kind's `press` line by its widget and its
    key, with and without a value; a `nothing` and an error in the note, and
-   gone after three seconds; a `fire` row lit from `fireable`, an `enable`
-   toggle from `toggled`, read-only dimming every row and sending nothing;
+   gone after three seconds; a `fire` row lit from `enabled`, a `switch`
+   toggle from `switched`, read-only dimming every row and sending nothing;
    a row lighting its node and a node its rows; the legend staying while
    descended; no legend for a net without controls; `render.rs`: the tint
    following the light's one token and going with two or none, one
    material per colour, the highlight winning; `wire.rs`: controls read one
    by one), in process (`legend.rs`: a lamp declaring the five kinds
    pressed through the widgets and the digits, the view following, a
-   `nothing` noted, a local token's colour, `L` and the header folding, the
+   `nothing` noted, a local token's fill, `L` and the header folding, the
    filter bar's shift), and over the pipe under both runners
    (`tests/remote_process.rs`, `presses_the_traffic_light`). Decisions:
    - **The viewer never executes a control.** It names the control and
@@ -3432,10 +3775,10 @@ Slices, each with tests, each approved before it starts:
    - **The legend is the single source**; the mirrors of the next slice,
      buttons at the nodes they act on, will be shortcuts to its rows, not a
      second place a control lives.
-   - **Colour from a net in process.** `NetView::colour` reads the token's
-     style, so a net in process colours its tokens, and fills its places,
-     exactly as a remote one does; an inner view of a net in process
-     carries the colours too.
+   - **Fills from a net in process.** `NetView::fill` reads the token's
+     style, so a net in process fills its tokens, and its places, exactly
+     as a remote one does; an inner view of a net in process carries the
+     fills too.
    - **The status note.** An answer of `nothing` and an error go to the
      status line for three seconds with the control's label, through
      `OuterNotes`: the first general note from a request. The drive's step
@@ -3471,12 +3814,12 @@ Slices, each with tests, each approved before it starts:
    replaces `passive` (`PlaceSummary::stepping`, the core's `Stepping`,
    from the wire's names or `PlaceInfo::stepping`), and the inspector shows
    the rule in plain words. The local run modes step by
-   `Net::step_deep_staged`, so each place's rule orders the firings, and
+   the net's choice, `Net::fire(None)`, so each place's rule orders the firings, and
    the viewer's own outer-first order (its own selector's choice first,
    then `Net::step_inside`) is gone. Progress is per net (protocol §5.4):
-   the loaded net's `step_count` counts its own firings, which is what the
-   viewer counted on between reads already; nothing in the viewer read the
-   inner firings out of it. The core's new variants for subnets are handled
+   the loaded net's counts are its own firings, which is what the viewer
+   counted on between reads already; nothing in the viewer read the inner
+   firings out of them. The core's new variants for subnets are handled
    in the least way that does not fail, each a seam for the step that draws
    subnet places: `Event::Subnet` is applied to nothing, on the canvas or in
    an inner view of a net in process; `DeepStep::Subnet` is a firing inside,
@@ -3520,14 +3863,12 @@ Slices, each with tests, each approved before it starts:
    history, the token filter and the view filter treat a port as a place
    and a box as one node. The interim test of slice 15 that ran a world of
    levels without drawing them is replaced by the new suite. The `levels`
-   example shows the net. Choices: the library's `levels` net is built
-   again in the example, since it lives in private functions beside the
-   example's own `main`; a box's count reads `3 tokens`, as a place's does,
-   and a port's a bare number, which is what the room the layout leaves
-   beside a circle holds; a port draws no name; a token entering a port
-   goes out of sight at its circle; the box's hits in the thumbnail are the
-   live model's only; `tokens_in` leaves out the places for the ports of a
-   net's own subnet places. Tests: `tests/subnets.rs` (the box and its
+   example shows the library's net, included by path. Choices: a box's
+   count reads `3 tokens`, as a place's does, and a port's a bare number,
+   which is what the room the layout leaves beside a circle holds; a port
+   draws no name; a token entering a port goes out of sight at its circle;
+   the box's hits in the thumbnail are the live model's only; `tokens_in`
+   leaves out the places for the ports of a net's own subnet places. Tests: `tests/subnets.rs` (the box and its
    circles, a token in and out of a port, the flash, a double-click into
    a subnet followed to the end, the two views of a port frame by frame,
    opened at once and late, the panel and a window until a reset, a subnet
@@ -3562,10 +3903,9 @@ Slices, each with tests, each approved before it starts:
    level, a reload closing the views; and the Rust runner's state machine
    in process over `levels`, its registry included by path, through the
    whole story and on the canvas); `tests/remote_process.rs` (`levels`
-   through both levels under the Python runner, and under the Rust runner
-   ignored until its example binary carries the net);
-   `tests/remote_attach.rs` (a hosted net with a subnet place, fired by
-   deep steps); `tests/remote_http.rs` (a subnet place over the relay,
+   through both levels under both runners); `tests/remote_attach.rs`
+   (`levels` hosted, fired by deep steps); `tests/remote_http.rs` (a
+   subnet place over the relay,
    both views of a port, and the routes by the pair); unit tests of the
    wire's names (`remote/wire.rs`) and the mirror's numbering, the told
    changes and the counts inside (`remote/mirror.rs`). `tests/common`'s
@@ -3581,13 +3921,14 @@ Slices, each with tests, each approved before it starts:
    frame. Clusters by name prefix are gone, with their configuration
    (`Layout::clustering`), the shortening of names and the unnamed
    cluster; `ClusterView` is `GroupView`, `ViewIndex::clusters` is
-   `groups`, `EdgeView::cross_cluster` is `cross_group`, the palette's
+   `groups`, `ArcView::cross_cluster` is `cross_group`, the palette's
    `cluster_frame` and `cluster_title` are `group_frame` and
    `group_title`, `Paint::ClusterTitle` is `Paint::GroupTitle`, and the
    view filter names groups. The `hike` example draws the core's hike net,
-   two groups round the place they share; the `remote` example's help
+   its groups round the place they share (since round 6b the Rust
+   example's own file, included by path); the `remote` example's help
    names the conformance net `groups` under both runners. Choices: the
-   frame's dashes are twice a keyed edge's, since a frame is large; the
+   frame's dashes are twice a keyed arc's, since a frame is large; the
    camera frames the union of the frames and the nodes with room for their
    labels; the filter passes the names it holds to the layout as the
    part's focus, as before, so a set with one unmatched name keeps its
@@ -3595,7 +3936,7 @@ Slices, each with tests, each approved before it starts:
    open whatever the configuration says. Tests: `tests/groups.rs` (the
    conformance net `groups` built by the Rust runner's example nets: its
    frames on the canvas in declared order, the box inside its group's
-   frame, `Inbox` in none and the crossing edges; the box's own group in
+   frame, `Inbox` in none and the crossing arcs; the box's own group in
    the side panel, in a window and on the canvas inside the box; the
    filter; every group open; the same frames under the Rust runner's state
    machine in process, in the side panel and on the canvas inside the box;
@@ -3619,19 +3960,19 @@ Slices, each with tests, each approved before it starts:
    asks for all open (the `remote` example's `--open-groups`); a change lays
    that view out again in place. A closed group is a box with its
    name and the count of the tokens in its places, its arrows standing for
-   its members' edges, tokens vanishing at it and starting from it, and a
+   its members' arcs, tokens vanishing at it and starting from it, and a
    flash when one of its transitions fires. `Selection::Group`, a click on a
    box or a title, `O` and a double-click to toggle, `[` and `]` to close
    and open all; the inspector, the tooltip, the legend's lit node and the
    history's count. Changed: `GroupView` gains `closed`; `GhostView`'s
    `transition` is `beside`, a `GhostBeside`, since a ghost may sit beside
    a box, and it is no longer `Copy`, nor are `Selection` and `Hovered`;
-   `EdgeViewKind` gains `Merged`; `ViewIndex` gains `group_ghosts`;
+   `ArcViewKind` gains `Merged`; `ViewIndex` gains `group_ghosts`;
    `Entering` stands for a token going into a box too. Choices: the keys
    `O`, `[`, `]`; the configuration `GroupsAtStart` and the flag
    `--open-groups`; a box counts every token of its places and its subnet
    places' ports, the token filter not applied; a merged arrow is drawn as
-   its edges' one kind, or plainly; a refetch of the same net keeps the
+   its arcs' one kind, or plainly; a refetch of the same net keeps the
    state and a reset or reload does not; a selected node hidden in a box
    stays selected; the box is filled as a place is and outlined in the
    places' outline colour. Tests: `tests/groups.rs` (closed at the start
@@ -3669,7 +4010,7 @@ Slices, each with tests, each approved before it starts:
    gone as its leg in ends and one coming out appears as its leg out
    begins, nothing being drawn during the pause, since tokens are not drawn
    inside a box; a disc from a hidden place shows from its start at the
-   edge; a box's mark is the brightest glow and the freshest failure of
+   arc; a box's mark is the brightest glow and the freshest failure of
    the transitions it hides, and the running colour while one is in
    flight, mixed from a place's fill at rest so that a quiet box looks as
    before; the mark is the history's alone. Tests: `tests/groups.rs` (a
@@ -3701,37 +4042,37 @@ Slices, each with tests, each approved before it starts:
    `CountShown` while it is; `PaneHover` keeps the token under the pointer
    in a pane; `badge_tokens` is `ring_tokens` and `show_badges`; the
    badge's own ring is its outline (`badge_outline`, `badge_outline_mesh`),
-   and a coloured token's ring its outline mesh (`token_outline_mesh`), so
-   that "ring" names the new ring alone; the badge's size moved beside the
-   click (`badge_disc`, `BADGE_GROWTH`, `BADGE_OUTLINE` in `selection.rs`);
-   `Palette::nets_ring`; `ViewAssets::new` builds the shared meshes and
-   materials. Fixed on the way: a token without nets had an empty `holds `
-   line at the foot of its tooltip. Choices: the ring is an annulus 2
-   world units wide whose outer edge is half way to the nearest other slot
-   of a place (`token_room`, 6.5 with the default token radius of 6), so
-   it lies over the token's rim from 4.5 and reaches half a unit past it,
-   above the token and under its badge; it is the badge's colour, the
-   place outline's, opaque, which stands off the place's fill as the
-   place's own outline does, in either theme; the badge keeps its size and
-   place, at the token's top-right above its neighbours; a click on it is
-   its token's unless the click is also on another token's drawing whose
-   centre is nearer; an inner window takes no clicks, but its hover shows
-   a badge. Tests: unit tests of the ring and the badge on hover, on
-   selection, as the count moves, as the nets go and come back and as the
-   token goes; of five ringed tokens in a place, the meshes as built within
-   the room the layout gives a token and every two slots two rooms apart,
-   each token picked at its centre and at its ring's edge; on a running
-   yard of five ships, the badge for the hovered and the selected ship, a
-   click and a double-click on the badge, a badge refused with a filtered
-   selection and none on the history's discs; in the side panel, the ring,
-   the badge for the panel's selection and for the pane's hover, and a
-   click on it (`render.rs`); the pick on a badge and its outline and the
-   nearer centre where two drawings meet (`selection.rs`); the tooltip's
-   count for one net and two (`controls.rs`); and the inspector's count
-   (`inspector.rs`). The tests of the count kept on a token's entity read
-   it through `count_inside` where they said `badge` (`tests/nested.rs`,
-   `tests/remote_http.rs`), and say count where they said badge
-   (`tests/remote_process.rs`).
+   and the ring of a token with a fill its outline mesh
+   (`token_outline_mesh`), so that "ring" names the new ring alone; the
+   badge's size moved beside the click (`badge_disc`, `BADGE_GROWTH`,
+   `BADGE_OUTLINE` in `selection.rs`); `Palette::nets_ring`;
+   `ViewAssets::new` builds the shared meshes and materials. Fixed on the
+   way: a token without nets had an empty `holds ` line at the foot of its
+   tooltip. Choices: the ring is an annulus 2 world units wide whose outer
+   edge is half way to the nearest other slot of a place (`token_room`, 6.5
+   with the default token radius of 6), so it lies over the token's rim from
+   4.5 and reaches half a unit past it, above the token and under its badge;
+   it is the badge's colour, the place outline's, opaque, which stands off
+   the place's fill as the place's own outline does, in either theme; the
+   badge keeps its size and place, at the token's top-right above its
+   neighbours; a click on it is its token's unless the click is also on
+   another token's drawing whose centre is nearer; an inner window takes no
+   clicks, but its hover shows a badge. Tests: unit tests of the ring and
+   the badge on hover, on selection, as the count moves, as the nets go and
+   come back and as the token goes; of five ringed tokens in a place, the
+   meshes as built within the room the layout gives a token and every two
+   slots two rooms apart, each token picked at its centre and at its ring's
+   edge; on a running yard of five ships, the badge for the hovered and the
+   selected ship, a click and a double-click on the badge, a badge refused
+   with a filtered selection and none on the history's discs; in the side
+   panel, the ring, the badge for the panel's selection and for the pane's
+   hover, and a click on it (`render.rs`); the pick on a badge and its
+   outline and the nearer centre where two drawings meet (`selection.rs`);
+   the tooltip's count for one net and two (`controls.rs`); and the
+   inspector's count (`inspector.rs`). The tests of the count kept on a
+   token's entity read it through `count_inside` where they said `badge`
+   (`tests/nested.rs`, `tests/remote_http.rs`), and say count where they
+   said badge (`tests/remote_process.rs`).
 22. **The history player at the bottom left** (§10, "The history player
    at the bottom left"), on the same libraries. Done 2026-11-23. Oleg
    turned the history on with `H`, saw no player and took it for missing:
@@ -3917,7 +4258,7 @@ Slices, each with tests, each approved before it starts:
    marks the session's positions; the `History` holds a moment, lands at
    it when the canvas changes net, and stands at a log's base
    (`at_base`), and by time shows a net by its log (`by_log`);
-   `HistoryToken` on a disc, coloured, ringed (`ring_history_discs`),
+   `HistoryToken` on a disc, filled, ringed (`ring_history_discs`),
    picked, and described in the tooltip (`history_token_tip`) and the
    inspector (`history_rows`); `opening` and `live_holder` for a
    double-click, Descend and `Enter`; `RecordSettings::label_cap` and
@@ -3933,8 +4274,8 @@ Slices, each with tests, each approved before it starts:
    takes a port arrival its world told; a drain and refill keeps the net's
    history and the tokens' link to it; a reset drops every history; going
    in and out keeps the moment, a step inside moves it, the base before an
-   inner net's first event; a disc with the label and the colour its token
-   had; a label past the cap cut, and a mutation storing the new label
+   inner net's first event; a disc with the label and the fill its token
+   had; a label past the cap cut, and a replace storing the new label
    once; a double-click on a disc opening its net at the moment across a
    drain and refill, and Up at the moment; a disc whose net is gone saying
    so and not opening; a disc's tooltip with its net's count at the moment;
@@ -4026,8 +4367,9 @@ Slices, each with tests, each approved before it starts:
    `open_by_id`); the side panel picks a pane's discs. Replaced test: the
    pane's veil at half opacity, now no veil at all, the panes following.
    Tests (`histories/tests.rs`, in process): a live side panel on a cabin
-   boarded through a mutating edge shows it at each of the city's entries
-   from its own log, discs for its tokens with their labels then, its live
+   boarded by a take that reaches it and passes the bus on shows it at
+   each of the city's entries from its own log (the body's write logged
+   just after the firing's entry, as the core lifts it), discs for its tokens with their labels then, its live
    tokens hidden, the line on the history, and the live pane again with
    the history off; with the drawing set live a side panel and a window on
    one net stay live, and following again they fold that net once per
@@ -4241,9 +4583,8 @@ Slices, each with tests, each approved before it starts:
   and a scripted test drives the whole sequence.
 - **Resync is a rebuild** (§4.2); **a capped place is paged** (§4.3).
 - **Remote Reset needs no factory and no flag** (§5).
-- **A one-piece `fired` is played back in two halves** with a delayed
-  tween (§4.4). Neither runner sends one since 2026-10-04; it is still
-  decoded and played back so.
+- **A firing told all at once is played back in two halves** with a
+  delayed tween (§4.4): its landing paired with its launch by its id.
 - **A view filter can show a set of clusters** (2026-10-07). `ViewFilter::Clusters`
   holds the set; `ViewFilter::clusters(iter)` normalises (none is `All`, one is
   `Cluster`), so the canonical forms compare equal and the camera's
@@ -4306,9 +4647,9 @@ Slices, each with tests, each approved before it starts:
   the ones `Without<InPane>`.
 - **Panes far apart, on layers of their own** (2026-10-10). Each pane's
   drawing sits `PANE_SPACING` from the canvas and from the others, on
-  `PANE_LAYER` (edges on `PANE_EDGE_LAYER`), which only pane cameras see:
+  `PANE_LAYER` (arcs on `PANE_ARC_LAYER`), which only pane cameras see:
   gizmo groups cannot be made per pane, so two groups serve every pane, and
-  the distance keeps one pane's edges out of another's view.
+  the distance keeps one pane's arcs out of another's view.
 - **The side panel is folded at first** (2026-10-10): the canvas keeps the
   whole window until the user asks for the panel, a net without nested
   places has no use for it, and folded it opens no inner view, so a viewer
@@ -4323,30 +4664,24 @@ Slices, each with tests, each approved before it starts:
   is shown (2026-10-10, as on 2026-10-09 below): the protocol has no
   inner-only step, so a control that seemed to act on the inner net shown
   would act on the whole net all the same.
-- **An outer touch is put down to the firing beside it** (2026-10-10). The
-  protocol says the runner writes an outer firing's inner effects after its
-  `launched` and before its landing; the Rust runner's example binary at
-  `79a7778` reports a step's firing in one piece, its inner effects first
-  and the `fired` last. Both are read: a change while a firing is under way
-  is that firing's, and one that comes with none under way is claimed by
-  the next `launched` or `fired` before any answer, or else counts as from
-  outside (an `inject`). An inner `param_changed` counts as a touch, so that
-  `Depart`, which only tells the cabin it is moving, is named too; it flashes
-  no place.
+- **An outer touch is put down to the firing it names**, one that names
+  none, and an inner `param_changed`, to none: from outside (an `inject`).
+  A `param_changed` flashes no place.
 - **`P` for the side panel** (2026-10-10): free, and the panel's initial.
 - **The first inner net** (2026-10-09). `descend` takes `nets[0]`; every
   transit vehicle holds one net, and choosing among several is UI for a
   later version.
 - **Inner nets are named by nested id, never path** (2026-10-09), in every
-  read made while descended: the id survives the token's moves, which give
-  the token a new id and so a new path. The path is kept for display only,
+  read made while descended: the id survives the token's moves, which
+  give it a new path, and a new id when it is carried on or crosses a
+  port. The path is kept for display only,
   updated from the inner state and from each `nested` line.
 - **Driving stays outer-level while descended** (2026-10-09). The protocol
-  has `step`, `start`, `stop`, `reset`, `enable` and `disable` act on the
-  outer net alone (§12.3); hiding the controls while descended would leave
-  a viewer that cannot move the net it shows. A Step fires whatever the net
-  process picks, inside or out, and the inner view shows it when it is
-  inside.
+  has `step`, `start`, `stop`, `reset`, `switch_on` and `switch_off` act on
+  the outer net alone (§12.3); hiding the controls while descended would
+  leave a viewer that cannot move the net it shows. A Step fires whatever
+  the net process picks, inside or out, and the inner view shows it when it
+  is inside.
 - **The badge counts tokens in the token's nets**, as `nets[].count` does
   on the wire: the inner nets' places, not anything nested deeper. It is
   kept from the `nested` events between full listings rather than read
@@ -4372,14 +4707,16 @@ Slices, each with tests, each approved before it starts:
   hidden token consumed by a firing still departs, unseen, and one produced
   still arrives); a toggle marks and unmarks rather than rebuilding; and
   the hidden count is a count of marked entities.
-- **Matching asks the keys alone** (2026-10-09): `NetView::matches` runs
-  `Filter::matches` on the token's keys, after `places` and `prefix`, for
-  either source. A `{key, param}` clause matches nothing in the viewer,
-  which knows no parameter values over the wire; a net in process could
-  read them (`Net::matches`), and a filter that differed by source would
-  show one net two ways.
+- **Matching asks the keys alone** (2026-10-09; since 2026-12-02 by the
+  viewer's own `filter::accepts`, the core no longer judging bare keys):
+  `NetView::matches` judges a query by the token's keys, after `places` and
+  `prefix`, for either source. A comparison with a net parameter and a
+  designer's filter keep nothing in the viewer, which knows no
+  parameter's value over the wire and no function; a net in
+  process could answer them (`Net::matches`), and a filter that differed
+  by source would show one net two ways.
 - **Tabs mode replaces the key's toggles** (2026-10-09): turning tabs on
-  for a key drops that key's clause, so that the tab chosen is the whole
+  for a key drops that key's `one_of`, so that the tab chosen is the whole
   of what the filter says about it and no toggle hides behind the tabs.
 - **The banner is a button in the bar** (2026-10-09), before the status
   line, rather than a strip under the bar: the camera's fit already keeps
@@ -4396,16 +4733,16 @@ Slices, each with tests, each approved before it starts:
   for nothing.
 - **Key names are interned** (2026-10-09): the core's `Keys` holds
   `&'static str` names, so a remote token's keys, to be the same `Keys` a
-  net in process gives and to be asked with `Filter::matches`, need names
-  that live for ever. Each distinct name is leaked once; the alternative, a
+  net in process gives and judged alike, need names that live for ever. Each distinct name is leaked once; the alternative, a
   second keys type of the viewer's own, would have made `NetView::keys`
   answer two ways.
 - **The projection is deferred** (2026-10-09, §3.6): off by default as the
   brief asked, and not built, since it needs a refetch rule to keep counts
   true and is pipe-only. Built on 2026-10-12 with that rule (below).
-- **`PlaceSummary` gained `key_names`, `ControlButton` two buttons, the bar
-  a fourth always-there button (Filter)** (2026-10-09): `PlaceSummary` is
-  `#[non_exhaustive]`, so the field is additive; the bar's tests count one
+- **`PlaceSummary` gained `key_names` (since 2026-12-02 `keys`, each a
+  `KeySummary` with its kind and whether it may be absent), `ControlButton`
+  two buttons, the bar a fourth always-there button (Filter)** (2026-10-09):
+  `PlaceSummary` is `#[non_exhaustive]`, so the field is additive; the bar's tests count one
   more button. `TokenView` is unchanged: whether a token is hidden is a
   component of its own, `FilteredOut`, as `TokenOverflow` is.
 - **A crossing is followed by a count read** (2026-10-12, §3.6). Under a
@@ -4414,7 +4751,7 @@ Slices, each with tests, each approved before it starts:
   hidden tokens a firing takes or places out of its lists; nothing on the
   wire tells those from a token arriving or leaving, or says how many a
   list left out. Rather than guess, an `added` or `removed` no firing in
-  flight explains, or a firing whose lists are shorter than its edges, puts
+  flight explains, or a firing whose lists are shorter than its arcs, puts
   the counts in doubt, and one `get_state {token_limit: 0}` settles them:
   cheap (no tokens listed), exact on a pipe (it reflects every line before
   it and none after), one in the air per net. The alternative, keeping the
@@ -4441,12 +4778,12 @@ Slices, each with tests, each approved before it starts:
   have, and the panel shares the canvas's window; the pointer is where the
   user is looking. Each pane keeps its own fit, limits and auto-fit, as the
   canvas does, so a pane fits by itself until the user pans or zooms it.
-- **A coloured token keeps the theme's outline** (2026-10-12, §3.7): a
-  runtime chooses a colour without knowing the theme, and a dark red token
+- **A token with a fill keeps the theme's outline** (2026-10-12, §3.7): a
+  runtime chooses a fill without knowing the theme, and a dark red token
   on the dark theme's place fill, or a pale yellow one on the light theme's,
   would vanish. The ring in the theme's token colour, which is chosen to
   read on the theme's place fill, keeps every token visible whatever its
-  colour, and a token without a colour looks as before.
+  fill, and a token without a fill looks as before.
 - **Inner views of a net in process are mirrors** (2026-10-12, §3.5): the
   remote mirror's own type read whole from the inner net whenever its state
   counter moves, rather than a view reading the inner `Net` each frame. A
@@ -4467,9 +4804,9 @@ Slices, each with tests, each approved before it starts:
   one level at a time to a mirror kept live.
 - **A move takes a fixed time, whatever its length** (Oleg, 2026-10-13),
   as before the paths, not a constant speed. Repeat Step waits for each
-  move, so a fixed time keeps every step's rhythm the same whichever edge
+  move, so a fixed time keeps every step's rhythm the same whichever arc
   it takes, and one number says how long a step plays; at a constant speed
-  a long back-edge would crawl and a short arrow blink.
+  a long back-arc would crawl and a short arrow blink.
 - **The speed control shows milliseconds per move as a number, with a
   slider, `-` and `+` buttons, and keys that do the same** (Oleg,
   2026-10-13). The number says exactly what is set, the slider gets there
@@ -4491,7 +4828,7 @@ Slices, each with tests, each approved before it starts:
   every button would flicker as the pointer crosses the bar; a rest is a
   question. A node's tooltip on the canvas stays immediate: there the
   hover is the question.
-- **The edge geometry is one function in a module of its own**
+- **The arc geometry is one function in a module of its own**
   (2026-10-13), `route.rs`, rather than `layout.rs`: the layout places
   nodes, and the arrow between two of them is drawing geometry (outlines,
   a curve's samples, the arrowhead's segment) that the renderer and the
@@ -4502,7 +4839,7 @@ Slices, each with tests, each approved before it starts:
 - **`Tween` stays `Copy`** (2026-10-13): its corners are held inline, up to
   `Tween::MAX_POINTS` (32) points, rather than in a `Vec`, so that code
   that copies a `Tween` (this crate's tests do) still compiles; a route
-  along a back-edge needs 23. `Tween::new` and `delayed` stand, and its
+  along a back-arc needs 23. `Tween::new` and `delayed` stand, and its
   public fields keep their meaning (`from` and `to` are the path's ends).
   The new fields are private, so a struct literal no longer builds one; it
   could not have without naming them anyway.
@@ -4603,8 +4940,21 @@ Slices, each with tests, each approved before it starts:
   reopen's `stream_gap` before the stream's first line, so the read the
   gap asks for is sent before the clear and may come back through the
   stale filter.
+- **Filters as functions, keys that may be absent** (2026-12-02, stage 2
+  round 3b). An arc's filter is the viewer's `FilterSummary`, not the
+  core's `Filter`, since a remote designer's filter or filter over all is
+  a name the core cannot hold without a made-up function. The inspector,
+  the status line and the bar write a filter through one function,
+  `filter_label`, the viewer's copy of petritype-dot's private one, pinned
+  by the same examples. The reader refuses a filter that does not fit its
+  function, as the runners do. The bar's choices stay `one_of`s, even of
+  one value. A relay's `projection` entry is read as the members
+  `set_filter` gave it, `filter`, `places` and `prefix`, as the stand-in
+  and the tests' control plane write it; petritype-server's own shape for
+  them is still to be seen.
 - **A refused projection ends on the viewer's side** (2026-10-14, slice 12).
-  The relay refuses a `{key, param}` clause it cannot evaluate; left as it
+  The relay refuses a filter naming a net parameter, which it cannot
+  evaluate; left as it
   was, the mirror would call its net projected and read every count as
   matching, while the reads came back whole. The net goes back to the view
   filter, and the status line says why. The same `set_filter` is not sent
@@ -4662,7 +5012,7 @@ Slices, each with tests, each approved before it starts:
   legend as the speed control's test does. `M` and `G` join the bar's key
   table; neither has a bar button, the bar being full, and the settings
   window's is in the panel's title. Under Activate the decay replaces the
-  place highlights and the idle and fireable transition colours; the
+  place highlights and the idle and enabled transition colours; the
   running, failed, chosen and switched-off colours stay, and so does a
   place filled by its token, which the traffic light's lamp needs.
 - **The thumbnail panel, polished** (2026-10-20, after Oleg's first two
@@ -4718,7 +5068,7 @@ Slices, each with tests, each approved before it starts:
   whatever the run mode. Colours: the decay colours of the drawing palette,
   a transition in flight in the fold in the running colour, one whose
   failure is fresh in the failed colour, every other at its glow, so none
-  draws fireable, which the fold does not know; the live place highlights
+  draws enabled, which the fold does not know; the live place highlights
   (and the ghosts' copies of them), the step's chosen transition, the
   failure flashes and the outer flashes do not draw, and a place filled by
   its token takes its glow, the token being live. (Since slice 26, by
@@ -4731,7 +5081,7 @@ Slices, each with tests, each approved before it starts:
   at rest, capped by the place's slots, in the theme's plain token colour,
   with no label, badge, tween or tooltip, since the log holds ids and
   counts and no values; the count text reads the fold's count plainly.
-  Edges and names draw as ever and nothing moves along the edges: the pulse
+  Arcs and names draw as ever and nothing moves along the arcs: the pulse
   on the transition and the discs changing count show the order, and
   movement waits until it has been seen on the canvas. What stays live: the
   run controls, the speed, the filter and the record; the inspector, the one
@@ -4747,8 +5097,9 @@ Slices, each with tests, each approved before it starts:
   border in the theme's active colour, and a caption centred under the
   bar (the legend has the top-left and the inspector the right) with the
   history's time text and, by event, a line saying what the entry at the
-  position did, `fired dispatch: inbox -2, queue +1`, with the net's
-  names, cut as a tooltip is. One accessor
+  position did, `launched dispatch: inbox -2` or `landed dispatch: queue
+  +1, note: held for the parade`, with the net's names, cut as a tooltip
+  is. One accessor
   decides for the frame, `DrawingSource`: the fold while the drawing
   follows, the live model under Activate with the decay in the drawing,
   nothing otherwise; the colour systems, the discs, the counts, the veils,
@@ -4763,13 +5114,13 @@ Slices, each with tests, each approved before it starts:
   gives them the token disc. Tested headless: in `tests/drawing_history.rs`,
   each place's discs counting the fold at an entry with the live tokens
   hidden, and gone with the live tokens shown and the mirror exact when the
-  history turns off; a step over a `Fired` entry moving a disc from the
-  place taken from to the place put to; a live Repeat Step completing
+  history turns off; steps over a launch and its landing moving a disc
+  from the place taken from to the place put to; a live Repeat Step completing
   underneath while the discs hold until the history moves; a click
   selecting a transition and firing nothing, the history on or off; the
   setting off, the thumbnail the fold's and the drawing live. In the crate:
   the colours at the newest entry matching the live decayed drawing's
-  within one dwell, a `Fired` entry's transition at its brightest, one in
+  within one dwell, a landed entry's transition at its brightest, one in
   flight running and the counts reading the fold; the frame and its caption,
   one line by bin and two by event, absent with the history or the setting
   off, and the line for every kind of entry; a pane's veil at half alpha
@@ -4818,27 +5169,26 @@ Slices, each with tests, each approved before it starts:
   the setting off and on.
 - **Tokens move with the entry during replay** (2026-10-23, after the
   thumbnail row). The drawing round left one thing open on purpose: by
-  event, a step over a `Fired` entry showed the transition's pulse and the
+  event, a step over an entry showed the transition's pulse and the
   places' disc counts changing at once, the order without the motion. While
   `RecordSettings::motion` is on (the default; the settings window's
   *Replay moves tokens*, under *Drawing follows history*), a step of one
   entry by event, by a step or by play, moves the discs of the entry
   stepped over. `follow_tokens` keeps where the drawing stood last frame
-  (`Replay`: the mode, the position, whether it played, the transitions in
-  flight in the fold) and so tells a step of one entry from a jump; for a
+  (`Replay`: the mode, the position, whether it played) and so tells a
+  step of one entry from a jump; for a
   step it reads the entry with `EventPlayer::get` and plans a `Journey`:
   the discs that go in from their places, those already on the transition
-  that join them, those that appear on it, the places they go out to, and
-  what becomes of the rest, taken as the pause ends, held while in flight
-  or faded. A `Fired` entry's go in along the input edges and out along
-  the output edges; a `Launched` entry's go in and stay on the transition
-  as `InFlightDisc`s, and its `Distributed` entry takes them on; a
-  failure's go in, or start there when the transition was in flight, and
-  come back along the input edges when restored or fade there when lost.
-  Back is the same journey the other way, its sides exchanged. The discs
-  that go in are each place's in its highest slots, paired in order with
-  the slots they go to, each place's highest after the step, as many as it
-  has room for beside the discs that stay. Discs are not conserved: an
+  that join them, the places they go out to, and what becomes of the
+  rest, taken as the pause ends or held while in flight. A `Launched`
+  entry's go in along the input arcs of the tokens it took and stay on the
+  transition as `InFlightDisc`s, each marked with the firing's id, and the
+  `Landed` or `Failed` entry with that id takes those on, out along the
+  output arcs or back along the input arcs. Back is the same journey the
+  other way, its sides exchanged. The discs that go in are each place's in
+  its highest slots, paired in order with the slots they go to, each
+  place's highest after the step, as many as it has room for beside the
+  discs that stay. Discs are not conserved: an
   extra disc in is taken by the transition as the pause ends, and an extra
   slot gets a disc from the transition as the pause begins. Every slot
   gained or lost otherwise (an `Added`, a `Removed`, a `Count`, a place
@@ -4861,14 +5211,14 @@ Slices, each with tests, each approved before it starts:
   material of its own in `RenderPlugin`, the token colour at the motion's
   opacity, and the shared one again once whole; a disc not shown at all is
   hidden headless. The thumbnail does not animate. Tested headless in
-  `tests/drawing_history.rs`: a step over a `Fired` entry, its disc between
+  `tests/drawing_history.rs`: a step over an entry, its disc between
   its place and the transition halfway along its leg in (a fifth of
   `STEP_MOTION`, since at half the pause holds it on the transition), on
   the transition at half, and every disc at rest with the fold's counts at
   the end; a step back, the same journey the other way, on the output side
   heading back; a jump moving nothing; play's motions taking the dwell; a
   second step finishing the first; a launch leaving its disc on the
-  transition until its distribution takes it on; the setting off adding no
+  transition until its landing takes it on; the setting off adding no
   motion. In the crate: each kind of entry's journey both ways, a motion's
   legs and pause and when a disc shows, the fades in place, and a fading
   disc's material.
@@ -5013,10 +5363,11 @@ Slices, each with tests, each approved before it starts:
   event it applies: the places the entry took tokens from in the theme's
   input colour (`place_input`) and the places it put tokens into in the
   output colour (`place_output`). The live rule decides every case: the
-  live drawing lights the places an event took from and then the places it
-  put into, so a place both taken from and put into is in the output
-  colour; a `Launched` entry lights the places it took from and a
-  `Distributed` entry those it put into, a `Fired` entry both; a failure,
+  live drawing lights the places a launch took from (not those it only
+  reads) and the places a landing put into, so a place both taken from and
+  put into by a firing told all at once is in the output colour; a
+  `Launched` entry lights the places it took from and a `Landed` entry
+  those it put into; a failure,
   an `Added`, a `Removed` and a `Mutated` light nothing, as their events do
   not, nor does a correction, which has no event. Live, a firing's
   highlight wins over a place's token fill, so in the history a place
@@ -5033,7 +5384,27 @@ Slices, each with tests, each approved before it starts:
   just happened; under play they move on with each entry. By time a bin
   covers many firings, so the places keep the activity scale, and the
   thumbnail and the transitions are unchanged in both modes.
-- **Not in these slices:** enable and disable from the inspector;
+- **A token passed back to a port** (2026-12-05, stage 2 round 6a): the
+  view that did not see the firing puts it after the token the other view
+  has before it, as for a failure, when the other view has it anywhere but
+  at the back. Not taken: slots kept for the other net's firings, which
+  would need that net's transition on every change and outlive a token the
+  firing used up.
+- **No mutate arc** (2026-12-05, stage 2 round 6b): a body that works on a
+  token where it stands is a take and an output arc back to the place,
+  drawn as two arcs, the token keeping its id and its slot when passed on.
+  A reach is drawn only for an arc that takes; a wire's reach on any
+  other arc, and its `"mutate"`, are shown as sent and drawn as the rules
+  allow. A carrier passed on keeps its ring and count with no read; one
+  carried on as a new token shows none until its read answers.
+- **No copied read** (2026-12-05, stage 2 round 6c): a read and a survey
+  lend their tokens where they lie and are drawn as any read; a wire's
+  `"snapshot"` is shown as an unknown arc. The core logs a body's writes
+  into a carried net before its firing, as the wire does, so a history of
+  a net in process shows a carried net at the firing's own entry. Open: a
+  token a read holds stays drawn in its place, as nothing on the wire or
+  in the core's events says it is held.
+- **Not in these slices:** switching on and off from the inspector;
   `inject`; position hints (the layout stays ours, protocol §5.1); the
   richer local token view (`local()` is where it would go); the
   projection of a net a pane shows; keys of inner tokens by path

@@ -4,10 +4,11 @@
 //!
 //! - Activate sends `start` on entering the mode and `stop` on leaving it,
 //!   and the mode goes idle when the net process stops on its own.
-//! - Step and Repeat Step send `step` and move the same [`Stepper`] through
-//!   the same phases as the local machine, learning from the
-//!   [`PetritypeEvent`]s the mirror emitted which transition the net
-//!   process chose and when its firing landed, so the same animation plays.
+//! - Fire and Repeat Fire send `fire`, and Step sends `step`, and move the
+//!   same [`Stepper`] through the same phases as the local machine,
+//!   learning from the answer which firings the net process launched and
+//!   from the [`PetritypeEvent`]s the mirror emitted when each landed, so
+//!   the same animation plays.
 //! - Reset sends `reset`; the `reloaded` and the `get_state` that follow
 //!   rebuild the view.
 //! - A selected token's full value is fetched with `get_token`.
@@ -16,16 +17,17 @@
 //! only when a `NetRes` is.
 
 use bevy::prelude::*;
-use petritype::Event as NetEvent;
+use petritype::{Event as NetEvent, FailureKind, FiringId};
 use serde_json::json;
 
 use super::{Outcome, RemoteNet};
 use crate::mirror::PetritypeEvent;
+use crate::pane::OuterNotes;
 use crate::reader::NetView;
 use crate::reset::ResetNet;
-use crate::run::{self, RunMode, StepPhase, Stepper};
+use crate::run::{self, Action, FiringPhase, HeldFailures, RunMode, Stepper};
 use crate::selection::Selection;
-use crate::view::{Departing, InPane, PlaceView, Tween};
+use crate::view::{Departing, InPane, PlaceView, TakenBy, Tween};
 
 /// Activate: `start` on entering the mode, `stop` on leaving it, and back
 /// to idle when the net process stops on its own or refuses to start.
@@ -37,6 +39,7 @@ use crate::view::{Departing, InPane, PlaceView, Tween};
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     mut remote: ResMut<RemoteNet>,
+    mut notes: ResMut<OuterNotes>,
     mut was: Local<RunMode>,
 ) {
     // Answers to what was sent in earlier frames, read against the mode
@@ -52,7 +55,7 @@ pub(crate) fn activate(
     for outcome in outcomes {
         let stopped = match outcome {
             Outcome::StartError(error) => {
-                warn!("the net process would not start: {error}");
+                refused(&mut notes, &error.code, &error.message);
                 true
             }
             Outcome::ExecutionStopped { reason } => {
@@ -84,48 +87,60 @@ pub(crate) fn activate(
     *was = *mode;
 }
 
-/// What the remote step machine remembers between frames about the `step`
-/// in the air.
+/// What the remote machine remembers between frames about the `fire` or
+/// `step` in the air.
 #[derive(Debug, Default)]
-pub(crate) struct StepRequest {
-    /// The request went out this frame or last: the events read next were
-    /// emitted before the net process could have answered it.
-    fresh: bool,
-    /// Its answer said a transition fired, and how many frames ago. The
-    /// events the answer came with are read one frame after it (the mirror
-    /// emits them in the frame they arrive, this system reads them the
-    /// next), so the machine gives up only once that frame has been read.
-    answered: Option<u8>,
+pub(crate) struct Asked {
+    /// Whether its answer has come.
+    answered: bool,
+    /// How many frames have been read since the answer came: the events of
+    /// the lines written before it are read one frame after they are
+    /// applied (the mirror emits them in the frame they arrive, this system
+    /// reads them the next).
+    frames: u8,
+    /// The firings whose `launched` has been read since it was sent.
+    launched: Vec<FiringId>,
+    /// The firings whose `landed` or `failed` has been read since it was
+    /// sent. One that ended before the answer was written is named ended
+    /// in the answer too, with how, which is what stops Repeat Fire.
+    ended: Vec<FiringId>,
 }
 
-/// Repeat Step, and single steps, over the protocol: one phase of the
-/// state machine per frame at most, as `run::step` does for a net in
-/// process.
+/// Fire, Step and Repeat Fire over the protocol: one phase of the
+/// [`Stepper`] per frame at most, as `run::step` does for a net in process.
 ///
-/// `Ready` sends `step` once the animation is over and goes to
-/// `Requested`. What the step causes arrives as notifications, which the
-/// mirror turns into [`PetritypeEvent`]s in the frame they arrive; this
-/// system reads them the frame after. A `launched` (either runner) names the
-/// transition and goes to `Absorbing`, then `Running` once the inputs have
-/// arrived, then `Settling` on the `distributed`; a one-piece `fired`
-/// goes to `Absorbing` already landed, so straight on to `Settling` once
-/// the inputs have arrived; a `failed` goes to `Settling`. An answer
-/// saying nothing fired is quiescence, as a deep step that finds nothing
-/// to fire is locally: back to `Ready` and, under Repeat Step, to idle.
+/// `Ready` sends `fire` or `step` once the animation is over and goes to
+/// `Requested`. The answer comes at launch and names the firings launched
+/// (protocol §6.3); their `launched` and `enabled`, and the `landed` or
+/// `failed` of any that ended within the request, come before it on a pipe,
+/// and on their own stream over a relay. The mirror turns them into
+/// [`PetritypeEvent`]s in the frame they arrive, which this system reads
+/// the frame after. Once the answer has come and the `launched` of each
+/// firing of the net's own it names has been read, or the frame after the
+/// answer has been read without them (a resync dropped them, or the answer
+/// overtook its stream), it goes
+/// to `Absorbing`, then `Running` once the inputs have arrived, then
+/// `Settling` once each firing's `landed` or `failed` has been read. An
+/// answer naming no firing, launched or reserved, is quiescence, as a Fire
+/// that finds nothing to fire is locally: back to `Ready` and, under Repeat
+/// Fire, to idle. One that only reserved (`reserved`, protocol §6.3) is
+/// not: nothing of it is followed, since a reservation waits for its
+/// launch, and it goes back to `Ready`, Repeat Fire firing again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     mut commands: Commands,
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
     mut remote: ResMut<RemoteNet>,
+    (mut notes, mut held): (ResMut<OuterNotes>, ResMut<HeldFailures>),
     mut messages: MessageReader<PetritypeEvent>,
-    mut request: Local<StepRequest>,
+    mut asked: Local<Asked>,
     animating: Query<(), (With<Tween>, Without<InPane>)>,
-    departing: Query<&Departing, Without<InPane>>,
+    departing: Query<(&Departing, Option<&TakenBy>), Without<InPane>>,
     mut places: Query<(Entity, &mut PlaceView), Without<InPane>>,
 ) {
-    // Read every frame, so that nothing from before a step is mistaken for
-    // what it caused.
+    // Read every frame, so that nothing from before a request is mistaken
+    // for what it caused.
     let events: Vec<NetEvent> = messages
         .read()
         .map(|PetritypeEvent(event)| event.clone())
@@ -133,161 +148,241 @@ pub(crate) fn step(
     let outcomes = remote.take_outcomes(|outcome| {
         matches!(
             outcome,
-            Outcome::Step { .. } | Outcome::StepError(_) | Outcome::StepBusy(_)
+            Outcome::Launched { .. } | Outcome::LaunchRefused { .. } | Outcome::LaunchBusy(_)
         )
     });
+    // A firing followed that failed of its own stops Repeat Fire once it
+    // is drawn, its tokens in at its transition, as a failure stops a
+    // running net: its tokens are back where they were, and the net would
+    // choose it again. One a reset or a load cancelled is no failure of the
+    // net's own, and one that switched its transition off, which a running
+    // net carries on past, stops nothing.
+    for event in &events {
+        if let NetEvent::Failed {
+            firing,
+            transition,
+            kind,
+            ..
+        } = event
+            && *kind != FailureKind::Cancelled
+            && stepper.follows(*firing)
+            && !NetView::of_outer(&remote)
+                .transition(*transition)
+                .is_some_and(|summary| summary.switched_off_when_failed)
+        {
+            held.stop_repeat_fire(*firing, Some(*transition), "a firing failed".into());
+        }
+    }
 
     match stepper.phase() {
-        StepPhase::Ready => {
-            // The answer to a `step` someone sent by hand.
+        FiringPhase::Ready => {
+            // The answer to a `fire` or `step` someone sent by hand.
             for outcome in outcomes {
-                match outcome {
-                    Outcome::StepError(error) => warn!("`step` failed: {error}"),
-                    Outcome::StepBusy(error) => info!("`step` was answered busy: {error}"),
-                    _ => {}
-                }
+                say(&mut notes, outcome);
             }
-            if *mode != RunMode::RepeatStep && !stepper.wants_step() {
+            let Some(action) = run::next_action(*mode, &stepper) else {
                 return;
-            }
-            // One firing at a time: wait out the animation, and anything
-            // Activate left in the air.
+            };
+            // One Fire or Step at a time: wait out the animation, and
+            // anything Activate left in the air.
             if !animating.is_empty() || NetView::of_remote(&remote).in_flight_count() > 0 {
                 return;
             }
-            stepper.take_single();
-            if !remote.is_live() {
-                warn!("Step waits for the connection to the net process to be live");
-                *mode = RunMode::Idle;
-                return;
-            }
-            if remote.request("step", json!({})).is_err() {
-                *mode = RunMode::Idle;
-                return;
-            }
-            *request = StepRequest {
-                fresh: true,
-                answered: None,
+            stepper.take_asked();
+            let method = match action {
+                Action::Fire => "fire",
+                Action::Step => "step",
             };
-            stepper.set_phase(StepPhase::Requested);
+            if !remote.is_live() {
+                warn!("{method} waits for the connection to the net process to be live");
+                *mode = RunMode::Idle;
+                return;
+            }
+            if remote.request(method, json!({})).is_err() {
+                *mode = RunMode::Idle;
+                return;
+            }
+            *asked = Asked::default();
+            stepper.begin(action);
+            stepper.set_phase(FiringPhase::Requested);
         }
-        StepPhase::Requested => {
+        FiringPhase::Requested => {
+            for event in &events {
+                note_event(&mut asked, event);
+            }
             for outcome in outcomes {
                 match outcome {
-                    Outcome::Step { fired: false, .. } => {
-                        stepper.set_phase(StepPhase::Ready);
-                        if *mode == RunMode::RepeatStep {
-                            *mode = RunMode::Idle;
+                    Outcome::Launched {
+                        firings, reserved, ..
+                    } => {
+                        let quiescent = firings.is_empty() && reserved.is_empty();
+                        // The canvas draws an inner net: the loaded net's
+                        // firings are not on it, and nothing is followed.
+                        let drawn = remote.canvas_net().is_none();
+                        for answered in firings {
+                            let firing = FiringId::new(answered.firing);
+                            let failed = answered.status.as_deref() == Some("failed")
+                                && answered.kind.as_deref() != Some("cancelled");
+                            // A firing inside ended within the request, and
+                            // is drawn there, not here.
+                            let transition = (!answered.is_inside() && drawn)
+                                .then(|| remote.outer_transition(&answered.transition))
+                                .flatten();
+                            if failed {
+                                held.stop_repeat_fire(firing, transition, "a firing failed".into());
+                            }
+                            let Some(transition) = transition else {
+                                continue;
+                            };
+                            stepper.follow(firing, transition);
+                            if answered.status.is_some() {
+                                stepper.set_ended(firing);
+                            }
                         }
-                        return;
+                        asked.answered = true;
+                        if stepper.launched().is_empty() {
+                            // Nothing of the net's own launched: nothing to
+                            // draw here. Nothing at all is quiescence.
+                            stepper.set_phase(FiringPhase::Ready);
+                            if quiescent && *mode == RunMode::RepeatFire {
+                                *mode = RunMode::Idle;
+                            }
+                            return;
+                        }
                     }
-                    Outcome::StepError(error) => {
-                        warn!("`step` failed: {error}");
-                        stepper.set_phase(StepPhase::Ready);
+                    Outcome::LaunchRefused { code, message } => {
+                        refused(&mut notes, &code, &message);
+                        stepper.set_phase(FiringPhase::Ready);
                         *mode = RunMode::Idle;
                         return;
                     }
                     // A busy net: nothing waits for an answer that will not
-                    // come, and Repeat Step sends no other. A step the net
-                    // did not answer in time goes on, and what it does
+                    // come, and Repeat Fire sends no other. A request the
+                    // net did not answer in time goes on, and what it does
                     // arrives as from outside; one not sent may be asked
                     // again.
-                    Outcome::StepBusy(error) => {
-                        info!("`step` was answered busy: {error}");
-                        stepper.set_phase(StepPhase::Ready);
+                    Outcome::LaunchBusy(error) => {
+                        info!("the request was answered busy: {error}");
+                        stepper.set_phase(FiringPhase::Ready);
                         *mode = RunMode::Idle;
                         return;
                     }
-                    // The events say which transition and how it went.
-                    _ => request.answered = Some(0),
+                    _ => {}
                 }
-            }
-            if std::mem::take(&mut request.fresh) {
-                return;
-            }
-            for event in &events {
-                follow(&mut stepper, event);
-            }
-            if stepper.phase() != StepPhase::Requested {
-                return;
             }
             if remote.is_closed() {
                 // No answer is coming.
-                stepper.set_phase(StepPhase::Ready);
+                stepper.set_phase(FiringPhase::Ready);
                 *mode = RunMode::Idle;
-            } else if let Some(frames) = request.answered.as_mut() {
-                if *frames >= 1 {
-                    // Answered, and every event it caused has been read,
-                    // yet none named a transition: a resync rebuilt the
-                    // view and dropped them. There is nothing left to
-                    // animate.
-                    stepper.set_phase(StepPhase::Ready);
-                } else {
-                    // The answer came this frame; the events it was written
-                    // with are read next frame.
-                    *frames += 1;
-                }
-            }
-        }
-        StepPhase::Absorbing(transition) => {
-            for event in &events {
-                follow(&mut stepper, event);
-            }
-            if departing.iter().any(|d| d.transition == transition) {
                 return;
             }
-            let next = if stepper.landed() {
-                StepPhase::Settling(transition)
+            if !asked.answered {
+                return;
+            }
+            for &firing in &asked.ended {
+                stepper.set_ended(firing);
+            }
+            let all_read = stepper
+                .launched()
+                .iter()
+                .all(|(firing, _)| asked.launched.contains(firing));
+            // Every launch read, or the frame after the answer read and
+            // still some unread: a resync rebuilt the view and dropped
+            // them, or the answer overtook a stream that has not brought
+            // them. What was not read is not on the canvas to wait for, and
+            // `Running` lets go of a firing the mirror does not have in
+            // flight, so nothing can wedge the controls.
+            if all_read || asked.frames >= 1 {
+                stepper.set_phase(FiringPhase::Absorbing);
             } else {
-                StepPhase::Running(transition)
+                asked.frames += 1;
+            }
+        }
+        FiringPhase::Absorbing => {
+            for event in &events {
+                end(&mut stepper, event);
+            }
+            if run::absorbing(departing.iter(), stepper.launched()) {
+                return;
+            }
+            let next = if stepper.all_ended() {
+                FiringPhase::Settling
+            } else {
+                FiringPhase::Running
             };
             stepper.set_phase(next);
         }
-        StepPhase::Running(transition) => {
+        FiringPhase::Running => {
             for event in &events {
-                follow(&mut stepper, event);
+                end(&mut stepper, event);
             }
-            // The mirror's own flag too, so that a missed message cannot
-            // wedge the machine.
-            if stepper.phase() == StepPhase::Running(transition)
-                && !NetView::of_remote(&remote).is_in_flight(transition)
-            {
-                stepper.set_phase(StepPhase::Settling(transition));
+            // The mirror's own word too, so that a missed message cannot
+            // wedge the machine: a firing it no longer has in flight has
+            // ended.
+            let view = NetView::of_remote(&remote);
+            let in_flight = view.firings_in_flight();
+            let gone: Vec<FiringId> = stepper
+                .launched()
+                .iter()
+                .filter(|&&(firing, _)| !in_flight.iter().any(|(id, _, _)| *id == firing))
+                .map(|&(firing, _)| firing)
+                .collect();
+            for firing in gone {
+                stepper.set_ended(firing);
+            }
+            if stepper.all_ended() {
+                stepper.set_phase(FiringPhase::Settling);
             }
         }
-        StepPhase::Settling(_) => {
+        FiringPhase::Settling => {
             if !animating.is_empty() {
                 return;
             }
             run::clear_highlights(&mut commands, &mut places);
-            stepper.set_phase(StepPhase::Ready);
+            stepper.set_phase(FiringPhase::Ready);
         }
     }
 }
 
-/// What one event means for the step under way.
-fn follow(stepper: &mut Stepper, event: &NetEvent) {
-    match (stepper.phase(), event) {
-        (StepPhase::Requested, NetEvent::Launched { transition, .. }) => {
-            stepper.set_phase(StepPhase::Absorbing(*transition));
+/// What one event read while the request is in the air says: a firing
+/// launched, or ended.
+fn note_event(asked: &mut Asked, event: &NetEvent) {
+    match event {
+        NetEvent::Launched { firing, .. } => asked.launched.push(*firing),
+        NetEvent::Landed { firing, .. } | NetEvent::Failed { firing, .. } => {
+            asked.ended.push(*firing);
         }
-        (StepPhase::Requested, NetEvent::Fired { transition, .. }) => {
-            stepper.set_phase(StepPhase::Absorbing(*transition));
-            stepper.set_landed();
-        }
-        (StepPhase::Requested, NetEvent::Failed { transition, .. }) => {
-            stepper.set_phase(StepPhase::Settling(*transition));
-        }
-        // A body that landed while its inputs were still travelling: a fast
-        // Rust body reported in the same frame as its launch.
-        (
-            StepPhase::Absorbing(t),
-            NetEvent::Distributed { transition, .. } | NetEvent::Failed { transition, .. },
-        ) if t == *transition => stepper.set_landed(),
-        (
-            StepPhase::Running(t),
-            NetEvent::Distributed { transition, .. } | NetEvent::Failed { transition, .. },
-        ) if t == *transition => stepper.set_phase(StepPhase::Settling(t)),
+        _ => {}
+    }
+}
+
+/// What one event means for the firings followed: the landing or failure
+/// that names one ends it.
+fn end(stepper: &mut Stepper, event: &NetEvent) {
+    if let NetEvent::Landed { firing, .. } | NetEvent::Failed { firing, .. } = event {
+        stepper.set_ended(*firing);
+    }
+}
+
+/// A refusal of a `fire`, a `step`, a `start` or a move of the clock: said
+/// on the status line in the net's words, as a net in process says it,
+/// and logged, one that refuses every launch, while a function the engine
+/// abandoned still runs or no thread can be had, as news and any other as
+/// a warning.
+pub(crate) fn refused(notes: &mut OuterNotes, code: &str, message: &str) {
+    if matches!(code, "function_still_running" | "thread_unavailable") {
+        info!("{message}");
+    } else {
+        warn!("refused: {code}: {message}");
+    }
+    notes.note_launch(message.to_string());
+}
+
+/// Says what an answer no request of the machine waits for came to.
+fn say(notes: &mut OuterNotes, outcome: Outcome) {
+    match outcome {
+        Outcome::LaunchRefused { code, message } => refused(notes, &code, &message),
+        Outcome::LaunchBusy(error) => info!("the request was answered busy: {error}"),
         _ => {}
     }
 }
@@ -314,6 +409,42 @@ pub(crate) fn reset(
     stepper.reset();
     // A failure closes the connection, which says why.
     let _ = remote.request("reset", json!({}));
+}
+
+/// What the controls of a simulated clock ask of a remote net, while the
+/// connection is live and can move a clock ([`RemoteNet::moves_clock`]):
+/// `advance {}`, or `set_clock_rate {rate}` with the rate asked for, from
+/// the rate the clock has now ([`run::wanted_rate`]). The `clock` and
+/// `enabled` that follow redraw the net; a refusal, `due_first` or
+/// `clock_not_simulated` among them, is said on the status line in the
+/// net's words.
+pub(crate) fn move_clock(
+    mut requests: MessageReader<run::ClockRequest>,
+    mut remote: ResMut<RemoteNet>,
+    mut notes: ResMut<OuterNotes>,
+) {
+    for outcome in remote.take_outcomes(|outcome| matches!(outcome, Outcome::ClockRefused { .. })) {
+        if let Outcome::ClockRefused { code, message } = outcome {
+            refused(&mut notes, &code, &message);
+        }
+    }
+    for &request in requests.read() {
+        if !remote.is_live() || !remote.moves_clock() {
+            continue;
+        }
+        let (method, params) = match request {
+            run::ClockRequest::Advance => ("advance", json!({})),
+            other => {
+                let rate = remote.clock().and_then(|clock| clock.rate);
+                match run::wanted_rate(other, rate) {
+                    Some(rate) => ("set_clock_rate", json!({ "rate": rate })),
+                    None => continue,
+                }
+            }
+        };
+        // A failure closes the connection, which says why.
+        let _ = remote.request(method, params);
+    }
 }
 
 /// Fetches the selected token's full value with `get_token`, once per

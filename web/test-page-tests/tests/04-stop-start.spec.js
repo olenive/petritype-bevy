@@ -88,7 +88,7 @@ test.describe("on the traffic light, paced", () => {
     await viewer.live();
     const before = await standIn.streams();
 
-    // A step takes at least the stand-in's 200 ms pace: stop 50 ms into it.
+    // A Fire by the viewer's key, then a stop 50 ms into it.
     const mark = viewer.netMark();
     const stepAt = standIn.mark();
     await viewer.focusCanvas();
@@ -96,14 +96,14 @@ test.describe("on the traffic light, paced", () => {
     await wait(50);
     await viewer.call("stop");
     expect(await streamsReach(standIn, 0, 3000)).not.toBeNull();
-    const step = viewer.requested(mark, /^POST \S+\/execution\/step$/);
+    const step = viewer.requested(mark, /^POST \S+\/execution\/fire$/);
     expect(step.length, "one step was asked for").toBe(1);
     // The page let go of the step's answer: its fetch was aborted.
     await expect.poll(() => step[0].failure ?? step[0].status ?? null, { timeout: 5000 }).not.toBeNull();
     const stepEnd = step[0].failure ?? `answered ${step[0].status}`;
     // The runner still took the step.
     await expect
-      .poll(() => standIn.since(stepAt).filter((line) => /^api POST \S+\/execution\/step /.test(line)).length, {
+      .poll(() => standIn.since(stepAt).filter((line) => /^api POST \S+\/execution\/fire /.test(line)).length, {
         timeout: 5000,
       })
       .toBe(1);

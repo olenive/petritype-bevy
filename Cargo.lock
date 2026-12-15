@@ -3616,17 +3616,19 @@ dependencies = [
 
 [[package]]
 name = "petritype"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "log",
  "petritype-derive",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "web-time",
 ]
 
 [[package]]
 name = "petritype-activity"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "petritype",
  "petritype-layout",
@@ -3636,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "petritype-bevy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "js-sys",
@@ -3654,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "petritype-derive"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3663,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "petritype-layout"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "petritype",
  "serde",
@@ -3671,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "petritype-runner"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "petritype",
  "rustix 1.1.6",
@@ -4994,6 +4996,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
+ "serde",
  "wasm-bindgen",
 ]
 

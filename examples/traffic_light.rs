@@ -21,8 +21,8 @@
 //! - **Change** (`2`): fires `Change`, lit while it can fire, which it
 //!   always can.
 //!
-//! **Step** (or `Right`) fires what the net chooses, `Go` first at green
-//! with cars waiting, `Change` otherwise; **Repeat Step** keeps going, for
+//! **Fire** (or `Right`) fires what the net chooses, `Go` first at green
+//! with cars waiting, `Change` otherwise; **Repeat Fire** keeps going, for
 //! ever, since the light never stops. **Reset** (or `R`) builds the net
 //! again from the same function, back to red and empty: the net is
 //! declared resettable and a `NetFactory` is inserted. `L` folds the

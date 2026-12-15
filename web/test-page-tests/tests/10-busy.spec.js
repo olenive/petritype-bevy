@@ -16,7 +16,9 @@ const { keep, keepFile } = require("../lib/results.js");
 const { expect, test, until, wait } = require("../lib/fixtures.js");
 
 const stateFetch = /^GET \S+\/execution\/state$/;
-const stepAsk = /^POST \S+\/execution\/step$/;
+// Fire (`Right`) sends `fire`, which the server relays to `/execution/fire`
+// and counts as a step: what is in progress, refused `409` and timed out.
+const stepAsk = /^POST \S+\/execution\/fire$/;
 /** The status while the last answer said the net is busy. */
 const BUSY = /, the net is busy$/;
 /** The least wait between a refusal and the next ask of the state. */

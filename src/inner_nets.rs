@@ -99,18 +99,18 @@ pub(crate) enum Peeked {
     Asking,
     /// The net is gone.
     Gone,
-    /// Its places' counts and fireable transitions.
+    /// Its places' counts and enabled transitions.
     Found(Peek),
 }
 
-/// Whether a closed net around a net shields it, as the library's rule has
-/// it (DESIGN §3.17): from outside the nearest closed net around it, the
-/// program, its drivers and the runner write nothing into it.
+/// Whether an encapsulated net around a net shields it, as the library's rule
+/// has it (DESIGN §3.17): from outside the nearest encapsulated net around it,
+/// the program, its drivers and the runner write nothing into it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Shield {
-    /// Every net around it is declared open, or none is around it.
+    /// Every net around it is declared exposed, or none is around it.
     None,
-    /// The nearest closed net around it, by the name the viewer gives it.
+    /// The nearest encapsulated net around it, by the name the viewer gives it.
     By(String),
     /// A net around it is one the views have not read, or cannot place.
     Unknown,
@@ -267,8 +267,9 @@ impl<'a> Inners<'a> {
         }
     }
 
-    /// What shields the net of view `id` (DESIGN §3.17): the nearest closed
-    /// net among the nets around it, from the one holding it outward.
+    /// What shields the net of view `id` (DESIGN §3.17): the nearest
+    /// encapsulated net among the nets around it, from the one holding it
+    /// outward.
     pub(crate) fn shield_of(self, id: InnerViewId) -> Shield {
         match self.holder(id) {
             Some(holder) => self.shield_within(holder),
@@ -278,8 +279,8 @@ impl<'a> Inners<'a> {
 
     /// What shields a net that the net of `within` holds (the loaded net
     /// or the net in process for `None`), in a token or as a subnet: that
-    /// net if it is closed, else the nearest closed net around it, as the
-    /// library finds it when the program reaches in through
+    /// net if it is encapsulated, else the nearest encapsulated net around it,
+    /// as the library finds it when the program reaches in through
     /// `nested_scope` and `subnet_scope`.
     pub(crate) fn shield_within(self, within: Option<InnerViewId>) -> Shield {
         let mut at = within;
@@ -287,7 +288,7 @@ impl<'a> Inners<'a> {
         for _ in 0..256 {
             let Some(level) = at else {
                 return match self.view_net(None) {
-                    Some(net) if net.is_closed() => Shield::By(self.loaded_name()),
+                    Some(net) if net.is_encapsulated() => Shield::By(self.loaded_name()),
                     Some(_) => Shield::None,
                     None => Shield::Unknown,
                 };
@@ -295,7 +296,7 @@ impl<'a> Inners<'a> {
             let Some(net) = self.net_view(level) else {
                 return Shield::Unknown;
             };
-            if net.is_closed() {
+            if net.is_encapsulated() {
                 return Shield::By(
                     self.level_name(level)
                         .unwrap_or_else(|| "the net around it".to_string()),

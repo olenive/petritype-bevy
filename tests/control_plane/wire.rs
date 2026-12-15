@@ -195,15 +195,19 @@ pub fn nested_event(
 /// The control plane's `projection` announcement, which a stream opened
 /// with `?client=` begins with, one per net
 /// (`projected_stream.announcements`): seq 0, no versions, `filters` every
-/// filter the relay holds for the client on the net, `{filter}` for the
-/// net itself and `{nested_id, filter}` for an inner net, the net's own
+/// projection the relay holds for the client on the net, each the members
+/// `set_filter` gave it (`filter`, `places`, `prefix`, an object in
+/// `held`), with `nested_id` beside them for an inner net, the net's own
 /// first; empty when it holds none.
-pub fn projection_event(net_id: &str, filters: &[(Option<&str>, Value)]) -> Value {
-    let filters: Vec<Value> = filters
+pub fn projection_event(net_id: &str, held: &[(Option<&str>, Value)]) -> Value {
+    let filters: Vec<Value> = held
         .iter()
-        .map(|(nested_id, filter)| match nested_id {
-            Some(nested_id) => json!({"nested_id": nested_id, "filter": filter}),
-            None => json!({"filter": filter}),
+        .map(|(nested_id, members)| {
+            let mut entry = members.clone();
+            if let Some(nested_id) = nested_id {
+                entry["nested_id"] = json!(nested_id);
+            }
+            entry
         })
         .collect();
     json!({
@@ -215,9 +219,9 @@ pub fn projection_event(net_id: &str, filters: &[(Option<&str>, Value)]) -> Valu
 
 /// The filter route as the control plane answers it
 /// (`projected_reads.set_client_filter`, `proxy.filter_for_client`):
-/// without `?client=`, or with a filter that is not one or has a
-/// `{key, param}` clause, `422 invalid_params`, in the server's words;
-/// otherwise `{marking_version}` of the net, `version`.
+/// without `?client=`, or with a filter that names a net parameter, in
+/// `all_of` too, `422 invalid_params`, in the server's words; otherwise
+/// `{marking_version}` of the net, `version`.
 pub fn filter_route(request: &Recorded, version: u64) -> Answer {
     let refuse =
         |detail: String| Answer::status(422, json!({"detail": detail, "reason": "invalid_params"}));
@@ -232,23 +236,31 @@ pub fn filter_route(request: &Recorded, version: u64) -> Answer {
         );
     }
     let body = request.json();
-    let clauses = body["filter"]["clauses"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let named: Vec<String> = clauses
-        .iter()
-        .filter(|clause| clause.get("param").is_some_and(|param| !param.is_null()))
-        .filter_map(|clause| clause["key"].as_str().map(|key| format!("'{key}'")))
-        .collect();
+    let mut named: Vec<String> = Vec::new();
+    naming_a_parameter(&body["filter"], &mut named);
     if !named.is_empty() {
         return refuse(format!(
             "a client's filter is applied by the relay, which projects by values only; the \
-             clause on {} names a net parameter",
+             filter on {} names a net parameter",
             named.join(", ")
         ));
     }
     Answer::ok(json!({"marking_version": version}))
+}
+
+/// The keys, as `'key'`, of every comparison in `filter` that names a net
+/// parameter, `all_of` searched.
+fn naming_a_parameter(filter: &Value, named: &mut Vec<String>) {
+    if filter
+        .get("parameter")
+        .is_some_and(|parameter| !parameter.is_null())
+        && let Some(key) = filter["key"].as_str()
+    {
+        named.push(format!("'{key}'"));
+    }
+    for inner in filter["filters"].as_array().into_iter().flatten() {
+        naming_a_parameter(inner, named);
+    }
 }
 
 /// The worker's `stream_gap` marker (`event_buffer.gap_marker`).

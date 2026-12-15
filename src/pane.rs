@@ -21,25 +21,27 @@
 //! the inner places they touched carry an [`OuterFlash`] on the canvas, if
 //! it shows the view, and in every pane that does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{Event as NetEvent, PlaceId, TransitionId};
+use petritype::PlaceId;
 use petritype_layout::Layout;
 
+use crate::arcs::ghost_gap;
 use crate::groups::{ClosedGroups, GroupsAtStart, shown_net};
 use crate::inner_nets::{InnerNets, Inners};
 use crate::mirror::{
-    Apply, DirtyPlaces, SlottedTokens, StaleLabel, light_up, place_tokens, refresh_label,
-    spawn_view, transition_state,
+    Apply, DirtyPlaces, SlottedTokens, StaleLabel, TakenDiscs, ends_one_of, launched_in, light_up,
+    place_tokens, refresh_label, spawn_view, transition_state,
 };
 use crate::reader::Epoch;
 use crate::remote::{InnerStatus, InnerViewId};
 use crate::run::{Pace, RunMode};
 use crate::view::{
-    Flash, InPane, PlaceView, TokenView, TransitionView, Tween, ViewFilter, ViewIndex,
+    Flash, HeldMark, InPane, PlaceView, TokenView, TransitionView, Tween, ViewFilter, ViewIndex,
 };
+use crate::waiting::Ready;
 
 /// How far apart the panes' drawings sit in the world, and the canvas's
 /// from the first: far beyond any net's extent, so that each pane's camera
@@ -60,9 +62,10 @@ pub struct Pane {
     view: Option<InnerViewId>,
     /// Which entity stands for which part of the view's net.
     index: ViewIndex,
-    /// The pane's own layout of that net: the defaults, with the groups
-    /// the net declares, those of [`closed`](Pane::closed_groups) each a
-    /// box and the rest in their frames (DESIGN §3.13), and no filter.
+    /// The pane's own layout of that net: the defaults, with the ghost gap
+    /// an arc to a ghost needs ([`ghost_gap`]), the groups the net
+    /// declares, those of [`closed`](Pane::closed_groups) each a box and
+    /// the rest in their frames (DESIGN §3.13), and no filter.
     layout: Layout,
     /// The groups the pane draws closed, its own.
     closed: ClosedGroups,
@@ -77,10 +80,12 @@ pub struct Pane {
 impl Pane {
     /// A pane in world slot `slot`, drawing `view`.
     fn new(slot: u32, view: Option<InnerViewId>) -> Self {
+        let mut layout = Layout::default();
+        layout.ghost_gap = ghost_gap();
         Self {
             view,
             index: ViewIndex::default(),
-            layout: Layout::default(),
+            layout,
             closed: ClosedGroups::default(),
             dirty: DirtyPlaces::default(),
             built: None,
@@ -180,15 +185,20 @@ impl Default for OuterFlash {
 /// lines of whatever shows them: each view's last touch, named for
 /// [`OUTER_NOTE_DURATION`].
 ///
-/// It keeps one more note, of no inner view: the answer to the last press
-/// of a control the net did nothing for or refused, with the control's
-/// label (`Change: Change is not fireable`, DESIGN §3.11), on the canvas's
-/// status line for as long.
+/// It keeps two more notes, of no inner view, on the canvas's status line
+/// for as long: the answer to the last press of a control the net did
+/// nothing for or refused, or whose firing failed, with the control's label
+/// (`Change: transition "Change" is not enabled: no binding`, DESIGN
+/// §3.11), and the last launch a
+/// net in process refused under Fire, Step, Repeat Fire or Activate whatever it
+/// would launch, in the library's words (DESIGN §5).
 #[derive(Resource, Debug, Default)]
 pub struct OuterNotes {
     notes: HashMap<InnerViewId, OuterNote>,
     /// The last press's note, while it lasts.
     press: Option<(String, Timer)>,
+    /// The last refused launch's note, while it lasts.
+    launch: Option<(String, Timer)>,
 }
 
 /// One view's last outer touch, while it lasts.
@@ -205,9 +215,10 @@ struct OuterNote {
 impl OuterNotes {
     /// Whether a note still runs: one of them goes when its time is up.
     pub(crate) fn is_running(&self) -> bool {
-        self.press
-            .as_ref()
-            .is_some_and(|(_, left)| !left.is_finished())
+        [&self.press, &self.launch]
+            .into_iter()
+            .flatten()
+            .any(|(_, left)| !left.is_finished())
             || self.notes.values().any(|note| !note.left.is_finished())
     }
 
@@ -228,7 +239,7 @@ impl OuterNotes {
     /// What the status line says of the last press of a control the net
     /// did nothing for or refused, for [`OUTER_NOTE_DURATION`] after it
     /// was answered: the control's label and the reason, `Change: Change
-    /// is not fireable`.
+    /// is not enabled`.
     pub fn press_note(&self) -> Option<&str> {
         self.press
             .as_ref()
@@ -239,6 +250,21 @@ impl OuterNotes {
     /// Notes an answer to a press, replacing the last.
     pub(crate) fn note_press(&mut self, text: String) {
         self.press = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
+    }
+
+    /// What the status line says of the last launch a net in process
+    /// refused whatever it would launch, for [`OUTER_NOTE_DURATION`] after
+    /// it: the library's words (`... still runs ...`).
+    pub(crate) fn launch_note(&self) -> Option<&str> {
+        self.launch
+            .as_ref()
+            .filter(|(_, left)| !left.is_finished())
+            .map(|(text, _)| text.as_str())
+    }
+
+    /// Notes a refused launch, replacing the last.
+    pub(crate) fn note_launch(&mut self, text: String) {
+        self.launch = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
     }
 }
 
@@ -310,7 +336,7 @@ pub(crate) fn fired_text(inner: u64, outer: u64) -> String {
 /// the groups the pane closes, are not the ones it was built from: every
 /// child of its root despawned, the view's net laid out with the pane's own
 /// layout and closed groups, and an entity spawned per place, transition,
-/// edge, group and token drawn, as the canvas's `build_view` does. A view
+/// arc, group and token drawn, as the canvas's `build_view` does. A view
 /// the pane had not shown before starts with its groups as
 /// [`GroupsAtStart`] says. A pane whose view is not live draws nothing.
 pub(crate) fn build_panes(
@@ -346,6 +372,7 @@ pub(crate) fn build_panes(
                 &mut commands,
                 &net,
                 &mut pane.layout,
+                Layout::default().transition_size,
                 &ViewFilter::All,
                 pane.closed.closed(),
                 Some(root),
@@ -358,9 +385,11 @@ pub(crate) fn build_panes(
 
 /// Applies to every pane the events its view's net applied in this frame,
 /// as the canvas's `mirror_events` does: tokens travel in and out, places
-/// light up, a failure flashes. The outputs of a firing reported in one
-/// piece (how the Rust runner reports an inner firing) wait for its inputs
-/// to arrive, so that it plays as in, then out. Nothing is re-emitted as a
+/// light up, a failure flashes. The tokens a firing sends out, when its
+/// landing comes in the same frame as its launch (as an inner firing's
+/// does), wait for its inputs to arrive, so that it plays as in, then out;
+/// those a failure gives back always do, and it flashes when they are in.
+/// Nothing is re-emitted as a
 /// [`PetritypeEvent`](crate::PetritypeEvent): those are the canvas's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mirror_panes(
@@ -369,6 +398,7 @@ pub(crate) fn mirror_panes(
     mode: Res<RunMode>,
     pace: Res<Pace>,
     transforms: Query<(&'static Transform, Option<&'static Tween>)>,
+    taken_discs: TakenDiscs,
     mut places: Query<&mut PlaceView>,
     mut panes: Query<(Entity, &mut Pane)>,
 ) {
@@ -408,12 +438,16 @@ pub(crate) fn mirror_panes(
             transforms: &transforms,
             highlights: Vec::new(),
             spawned: HashMap::new(),
+            departed: HashMap::new(),
+            taken_discs: &taken_discs,
+            sent_in: Vec::new(),
             tween,
             hold: Duration::ZERO,
             root: Some(root),
         };
+        let launched = launched_in(events);
         for event in events {
-            apply.hold = if matches!(event, NetEvent::Fired { .. }) {
+            apply.hold = if ends_one_of(event, &launched) {
                 tween
             } else {
                 Duration::ZERO
@@ -489,8 +523,9 @@ pub(crate) fn layout_pane_tokens(
 }
 
 /// Works out how each pane transition is drawn, from its view's net: a
-/// failure flash, in flight, its switch, fireability. The step a pane's
-/// transition was chosen by is the canvas's to show.
+/// failure flash, in flight, its switch, whether it is enabled and not
+/// launching, whether it is firable. The step a
+/// pane's transition was chosen by is the canvas's to show.
 pub(crate) fn derive_pane_states(
     inner: InnerNets,
     panes: Query<&Pane>,
@@ -499,7 +534,7 @@ pub(crate) fn derive_pane_states(
     let Some(remote) = inner.get() else {
         return;
     };
-    let mut fireable: HashMap<Entity, HashSet<TransitionId>> = HashMap::new();
+    let mut ready: HashMap<Entity, Ready> = HashMap::new();
     for (mut view, failed, in_pane) in &mut transitions {
         let Some(net) = panes
             .get(in_pane.0)
@@ -509,13 +544,53 @@ pub(crate) fn derive_pane_states(
         else {
             continue;
         };
-        let set = fireable
-            .entry(in_pane.0)
-            .or_insert_with(|| net.fireable().into_iter().collect());
-        let state = transition_state(&net, view.id, failed, None, set);
+        let ready = ready.entry(in_pane.0).or_insert_with(|| Ready::of(&net));
+        let state = transition_state(&net, view.id, failed, &[], ready);
         if view.state != state {
             view.state = state;
         }
+    }
+}
+
+/// Marks each pane token a firing holds, and unmarks one no longer held
+/// ([`HeldMark`]), from its view's net, as the canvas's tokens are marked:
+/// a pane rings and counts its held tokens and lights their holders as the
+/// canvas does (DESIGN §3.19).
+pub(crate) fn mark_pane_held_tokens(
+    mut commands: Commands,
+    inner: InnerNets,
+    panes: Query<&Pane>,
+    tokens: Query<(Entity, &TokenView, &InPane, Option<&HeldMark>)>,
+) {
+    let Some(remote) = inner.get() else {
+        return;
+    };
+    // The transitions of each pane's net by name, which a holder names.
+    let mut names: HashMap<Entity, HashMap<String, petritype::TransitionId>> = HashMap::new();
+    for (entity, view, in_pane, marked) in &tokens {
+        let Some(net) = panes
+            .get(in_pane.0)
+            .ok()
+            .and_then(|pane| pane.built)
+            .and_then(|(id, _)| remote.net_view(id))
+        else {
+            continue;
+        };
+        let names = names.entry(in_pane.0).or_insert_with(|| {
+            net.transitions()
+                .into_iter()
+                .map(|summary| (summary.name, summary.id))
+                .collect()
+        });
+        let holders = net.token_holders(view.place, view.id);
+        let mark = HeldMark::of(&holders, |name| names.get(name).copied());
+        if mark.as_ref() == marked {
+            continue;
+        }
+        match mark {
+            Some(mark) => commands.entity(entity).insert(mark),
+            None => commands.entity(entity).remove::<HeldMark>(),
+        };
     }
 }
 
@@ -539,7 +614,11 @@ pub(crate) fn note_outer_touches(
             commands.entity(entity).remove::<OuterFlash>();
         }
     }
-    if let Some((_, left)) = notes.press.as_mut() {
+    let canvas = &mut *notes;
+    for (_, left) in [&mut canvas.press, &mut canvas.launch]
+        .into_iter()
+        .flatten()
+    {
         left.tick(time.delta());
     }
     let Some(remote) = inner.get() else {
@@ -583,5 +662,22 @@ pub(crate) fn note_outer_touches(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mirror::LayoutRes;
+
+    /// A pane and the canvas, unless its app gives it a layout of its own,
+    /// keep their ghosts as far from their transitions as an arc to one
+    /// needs, further than the layout's own default.
+    #[test]
+    fn a_pane_and_the_canvas_keep_their_ghosts_as_far_off_as_an_arc_needs() {
+        let gap = ghost_gap();
+        assert!(gap > Layout::default().ghost_gap, "{gap}");
+        assert_eq!(Pane::new(0, None).layout().ghost_gap, gap);
+        assert_eq!(LayoutRes::default().ghost_gap, gap);
     }
 }

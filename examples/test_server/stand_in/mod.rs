@@ -136,12 +136,16 @@ pub const NET_ID: &str = "0d1e2f3a-4b5c-4d6e-8f70-819203a4b5c6";
 /// Which net the runner holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
-    /// `post-office`, the conformance net of closed nets: a letter is
+    /// `post-office`, the conformance net of encapsulated nets: a letter is
     /// delivered and a forgery refused, and then it is dry until a reset.
     PostOffice,
     /// `traffic-light`, whose light changes for ever: a net that never runs
     /// dry, for long measurements.
     TrafficLight,
+    /// `bakery`, the conformance net of timed transitions, on a simulated
+    /// clock that stands still from 06:00: a net whose clock only an
+    /// `advance` moves, which a relay has no route for.
+    Bakery,
 }
 
 impl Held {
@@ -150,6 +154,20 @@ impl Held {
         match self {
             Held::PostOffice => "post-office",
             Held::TrafficLight => "traffic-light",
+            Held::Bakery => "bakery",
+        }
+    }
+
+    /// The clock the net is loaded on (protocol §6.2): `bakery`'s simulated
+    /// clock, standing still at 06:00 UTC on 2026-12-12, as its transcripts
+    /// load it; the real clock for the others.
+    pub fn clock(self) -> Option<serde_json::Value> {
+        match self {
+            Held::Bakery => Some(serde_json::json!({
+                "kind": "simulated",
+                "start": "2026-12-12T06:00:00.000Z"
+            })),
+            Held::PostOffice | Held::TrafficLight => None,
         }
     }
 
@@ -158,6 +176,7 @@ impl Held {
         match name {
             "post-office" => Some(Held::PostOffice),
             "traffic-light" => Some(Held::TrafficLight),
+            "bakery" => Some(Held::Bakery),
             _ => None,
         }
     }
@@ -166,6 +185,7 @@ impl Held {
         match self {
             Held::PostOffice => nets::post_office_registry(),
             Held::TrafficLight => nets::traffic_light_registry(),
+            Held::Bakery => nets::bakery_registry(),
         }
     }
 }
@@ -398,6 +418,7 @@ impl StandIn {
         let runner = Runner::start(
             config.net.entries(),
             config.net.name(),
+            config.net.clock(),
             &config.net_id,
             config.pace,
         )?;

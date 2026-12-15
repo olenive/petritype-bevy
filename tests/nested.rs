@@ -19,7 +19,7 @@
 mod common;
 
 use common::*;
-use petritype::Stepping;
+use petritype::{Does, FiringId, InputToken, Lent, PlacedToken, Stepping};
 use petritype_bevy::{
     CanvasClick, InnerNet, InnerStatus, InnerViewId, InnerWindow, InnerWindows, NetRes,
     OpenInnerWindow, OuterFlash, OuterNotes, Pane, PaneClick, PathStep, PlaceLine, PlaceView,
@@ -46,7 +46,7 @@ const OUTER: u64 = 10;
 const INNER: u64 = 4;
 
 fn rust_describe() -> Value {
-    json!({"protocol_version": 2, "runtime": "rust", "runtime_version": "0.1.0",
+    json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.1.0",
            "nets": [{"name": "transit", "description": "Vehicles board, carry and alight passengers",
                      "mode": "manual", "params": []}]})
 }
@@ -68,31 +68,47 @@ fn bus_label() -> String {
 
 /// The city: `Depot` (nested) holding the bus with `aboard` passengers in
 /// its cabin, `Platform@Depot` with `waiting` passengers (tokens 2, 3, ...),
-/// and `In Transit` (nested), empty; `Board Depot` and `Depart Depot`.
+/// and `In Transit` (nested), empty; `Board Depot` and `Depart Depot`,
+/// which reaches the cabin's `Announcements`.
 fn city(aboard: usize, waiting: usize) -> Value {
     let platform: Vec<Value> = (0..waiting)
         .map(|k| json!({"id": (k as u64 + 2).to_string(), "label": format!("\"P{k}\"")}))
         .collect();
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "transit", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": 1,
         "marking_version": OUTER, "running": false,
         "topology": {
             "places": [
-                {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true, "nested": true},
+                {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true,
+                 "nested": true, "stepping": "inner_first"},
                 {"name": "Platform@Depot", "type_name": "alloc::string::String", "serializable": true},
-                {"name": "In Transit", "type_name": "transit::Vehicle", "serializable": true, "nested": true},
+                {"name": "In Transit", "type_name": "transit::Vehicle", "serializable": true,
+                 "nested": true, "stepping": "inner_first"},
             ],
-            "transitions": [{"name": "Board Depot"}, {"name": "Depart Depot"}],
-            "edges": [
-                {"place": "Platform@Depot", "transition": "Board Depot", "direction": "in", "kind": "take"},
-                {"place": "Depot", "transition": "Board Depot", "direction": "in", "kind": "mutate"},
-                {"place": "Depot", "transition": "Depart Depot", "direction": "in", "kind": "take"},
-                {"place": "In Transit", "transition": "Depart Depot", "direction": "out"},
+            "transitions": [wire_transition("Board Depot"), wire_transition("Depart Depot")],
+            "arcs": [
+                {"name": "passenger", "place": "Platform@Depot", "transition": "Board Depot",
+                 "direction": "in", "does": "take"},
+                {"name": "vehicle", "place": "Depot", "transition": "Board Depot",
+                 "direction": "in", "does": "take", "reaches": [{"place": "Door"}]},
+                {"name": "vehicle", "place": "Depot", "transition": "Board Depot",
+                 "direction": "out", "count": 1},
+                {"name": "vehicle", "place": "Depot", "transition": "Depart Depot",
+                 "direction": "in", "does": "take", "reaches": [{"place": "Announcements"}]},
+                {"name": "in_transit", "place": "In Transit", "transition": "Depart Depot",
+                 "direction": "out", "count": 1},
             ],
+            "tie_break": "first_declared",
         },
         "transitions": {
-            "Board Depot": {"enabled": true, "fireable": waiting > 0, "in_flight": false},
-            "Depart Depot": {"enabled": false, "fireable": false, "in_flight": false},
+            "Board Depot": {"switched_on": true, "enabled": waiting > 0, "reserved": [], "in_flight": [], "between_tries": [],
+                            "enabling_degree": u32::from(waiting > 0),
+                            "waiting_for_free_token": false, "firable": waiting > 0, "waiting_for_thread": false,
+                            "counts": {"reserved": 3, "launched": 3, "landed": 3, "failed": 0}},
+            "Depart Depot": {"switched_on": false, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                             "enabling_degree": 0, "waiting_for_free_token": false,
+                             "firable": false, "waiting_for_thread": false,
+                             "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
         },
         "marking": {"places": {
             "Depot": {"count": 1, "tokens": [
@@ -100,7 +116,9 @@ fn city(aboard: usize, waiting: usize) -> Value {
             "Platform@Depot": {"count": waiting, "tokens": platform},
             "In Transit": {"count": 0, "tokens": []},
         }},
-        "progress": {"step_count": 3, "last_fired": "Board Depot", "fired_counts": {"Board Depot": 3}},
+        "progress": {"counts": {"reserved": 3, "launched": 3, "landed": 3, "failed": 0}, "last_landed": "Board Depot",
+                     "last_progress_at": "2026-12-07T10:00:00Z"},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -112,7 +130,7 @@ fn cabin(door: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
         .collect();
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
         "marking_version": INNER, "running": false,
         "path": path("Depot", BUS), "nested_id": CABIN, "template": "Cabin",
         "topology": {
@@ -122,20 +140,30 @@ fn cabin(door: u64) -> Value {
                 {"name": "Standing", "type_name": "alloc::string::String", "serializable": true},
                 {"name": "Announcements", "type_name": "alloc::string::String", "serializable": true},
             ],
-            "transitions": [{"name": "Sit"}, {"name": "Stand"}],
-            "edges": [
-                {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
-                {"place": "Seats", "transition": "Sit", "direction": "out"},
-                {"place": "Door", "transition": "Stand", "direction": "in", "kind": "take"},
-                {"place": "Standing", "transition": "Stand", "direction": "out"},
+            "transitions": [wire_transition("Sit"), wire_transition("Stand")],
+            "arcs": [
+                {"name": "passenger", "place": "Door", "transition": "Sit", "direction": "in",
+                 "does": "take"},
+                {"name": "seats", "place": "Seats", "transition": "Sit", "direction": "out", "count": 1},
+                {"name": "passenger", "place": "Door", "transition": "Stand", "direction": "in",
+                 "does": "take"},
+                {"name": "standing", "place": "Standing", "transition": "Stand",
+                 "direction": "out", "count": 1},
             ],
+            "tie_break": "first_declared",
         },
         "transitions": {
-            "Sit": {"enabled": true, "fireable": door > 0, "in_flight": false},
-            "Stand": {"enabled": true, "fireable": false, "in_flight": false},
+            "Sit": {"switched_on": true, "enabled": door > 0, "reserved": [], "in_flight": [], "between_tries": [],
+                    "enabling_degree": u32::from(door > 0), "waiting_for_free_token": false,
+                    "firable": door > 0, "waiting_for_thread": false, "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
+            "Stand": {"switched_on": true, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                      "enabling_degree": 0, "waiting_for_free_token": false, "firable": false, "waiting_for_thread": false,
+                      "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
         },
         "marking": {"places": {"Door": {"count": door, "tokens": tokens}}},
-        "progress": {"step_count": 0, "last_fired": null, "fired_counts": {}},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}, "last_landed": null,
+                     "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -166,6 +194,28 @@ fn nested(handle: &ScriptedHandle, nested_id: &str, path: &Value, method: &str, 
                "event": {"method": method, "params": params},
                "marking_version": OUTER, "running": false}),
     );
+}
+
+/// The cabin's `launched` of `Sit` as firing `firing`, taking `passenger`
+/// out of `Door`, at `version`: a method and its params, for [`nested`].
+fn sit_launched(firing: u64, passenger: &str, version: u64) -> (&'static str, Value) {
+    (
+        "launched",
+        json!({"firing": firing, "transition": "Sit",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": passenger, "does": "take"}],
+               "marking_version": version, "running": false}),
+    )
+}
+
+/// The cabin's `landed` of `Sit` for firing `firing`: `seated`, labelled
+/// `label`, in `Seats`, at `version`.
+fn sit_landed(firing: u64, seated: &str, label: &str, version: u64) -> (&'static str, Value) {
+    (
+        "landed",
+        json!({"firing": firing, "transition": "Sit",
+               "produced": [{"arc": "seats", "place": "Seats", "id": seated, "label": label}],
+               "duration_ms": 0.1, "marking_version": version, "running": false}),
+    )
 }
 
 fn inner_count(app: &mut App, place: PlaceId, token: TokenId) -> Option<usize> {
@@ -244,9 +294,19 @@ fn a_token_that_holds_nets_carries_the_count_of_the_tokens_inside() {
     assert!(!places[PLATFORM.index() as usize].nested);
     assert_eq!(
         places[DEPOT.index() as usize].stepping,
-        None,
-        "this city's runner gives no rule"
+        Some(Stepping::InnerFirst),
+        "the rule the city gives"
     );
+
+    // A city that leaves a nested place's rule out is refused, naming it.
+    let mut bare = city(3, 0);
+    bare["topology"]["places"][DEPOT.index() as usize]
+        .as_object_mut()
+        .expect("a place")
+        .remove("stepping");
+    let (mut app, handle) = scripted(Some("transit"));
+    let refused = connect_refused(&mut app, &handle, rust_describe(), python_load(1), bare);
+    assert!(refused.contains("`stepping`"), "{refused}");
 }
 
 #[test]
@@ -256,12 +316,15 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
     let inner = |version: u64| json!({"marking_version": version, "running": false});
     let p = path("Depot", BUS);
 
-    // `Board Depot` as the runner writes it: the passenger taken, the
-    // cabin's `added`, the bus mutated, the firing landed.
+    // `Board Depot` as the runner writes it: the passenger and the bus
+    // taken, the cabin's `added`, the firing landed with the bus passed on
+    // back to `Depot` under its id.
     notify(
         &handle,
         "launched",
-        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", "2"]],
+        json!({"firing": 1, "transition": "Board Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2", "does": "take"},
+                          {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
                "marking_version": OUTER + 1, "running": false}),
     );
     let mut added = inner(1);
@@ -271,61 +334,76 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
     nested(&handle, CABIN, &p, "added", added);
     notify(
         &handle,
-        "mutated",
-        json!({"place": "Depot", "id": "1", "label": bus_label(),
-               "marking_version": OUTER + 2, "running": false}),
-    );
-    notify(
-        &handle,
-        "distributed",
-        json!({"transition": "Board Depot", "produced": [], "duration_ms": 0.1,
-               "marking_version": OUTER + 3, "running": false}),
+        "landed",
+        json!({"firing": 1, "transition": "Board Depot",
+               "produced": [{"arc": "vehicle", "place": "Depot", "id": "1", "label": bus_label()}],
+               "duration_ms": 0.1, "marking_version": OUTER + 2, "running": false}),
     );
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(BUS)), Some(3));
-    assert_eq!(read(&mut app, |view| view.version()), OUTER + 3);
+    assert_eq!(read(&mut app, |view| view.version()), OUTER + 2);
 
     // Inside alone: the outer version stays, and nothing is a gap.
-    let mut fired = inner(2);
-    fired["transition"] = json!("Sit");
-    fired["consumed"] = json!([["Door", "1"]]);
-    fired["produced"] = json!([["Seats", "2", "\"P0\""]]);
-    nested(&handle, CABIN, &p, "fired", fired);
-    let mut taken = inner(3);
+    let mut sat = inner(2);
+    sat["firing"] = json!(1);
+    sat["transition"] = json!("Sit");
+    sat["launched_at"] = json!("2026-12-08T10:00:00.000Z");
+    sat["tokens"] = json!([{"arc": "passenger", "place": "Door", "id": "1", "does": "take"}]);
+    nested(&handle, CABIN, &p, "launched", sat);
+    let mut seated = inner(3);
+    seated["firing"] = json!(1);
+    seated["transition"] = json!("Sit");
+    seated["produced"] = json!([{"arc": "seats", "place": "Seats", "id": "2", "label": "\"P0\""}]);
+    seated["duration_ms"] = json!(0.1);
+    nested(&handle, CABIN, &p, "landed", seated);
+    let mut taken = inner(4);
+    taken["firing"] = json!(2);
     taken["transition"] = json!("Stand");
-    taken["consumed"] = json!([["Door", "3"], ["Door", "4"]]);
+    taken["launched_at"] = json!("2026-12-08T10:00:00.000Z");
+    taken["tokens"] = json!([
+        {"arc": "passenger", "place": "Door", "id": "3", "does": "take"},
+        {"arc": "passenger", "place": "Door", "id": "4", "does": "take"},
+    ]);
     nested(&handle, CABIN, &p, "launched", taken);
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(BUS)), Some(1), "two taken out");
-    let mut landed = inner(4);
+    let mut landed = inner(5);
+    landed["firing"] = json!(2);
     landed["transition"] = json!("Stand");
-    landed["produced"] = json!([["Standing", "5", "\"P1\""], ["Standing", "6", "\"P2\""]]);
-    nested(&handle, CABIN, &p, "distributed", landed);
-    let mut gone = inner(5);
+    landed["produced"] = json!([
+        {"arc": "standing", "place": "Standing", "id": "5", "label": "\"P1\""},
+        {"arc": "standing", "place": "Standing", "id": "6", "label": "\"P2\""},
+    ]);
+    landed["duration_ms"] = json!(0.1);
+    nested(&handle, CABIN, &p, "landed", landed);
+    let mut gone = inner(6);
     gone["place"] = json!("Seats");
     gone["id"] = json!("2");
     nested(&handle, CABIN, &p, "removed", gone);
     // Nothing that moves no token moves the count, and a net no token holds
     // is nobody's.
-    let mut toggled = inner(6);
-    toggled["transition"] = json!("Sit");
-    toggled["enabled"] = json!(false);
-    nested(&handle, CABIN, &p, "toggled", toggled);
+    let mut switched = inner(7);
+    switched["transition"] = json!("Sit");
+    switched["switched_on"] = json!(false);
+    nested(&handle, CABIN, &p, "switched", switched);
     nested(
         &handle,
         CABIN,
         &p,
-        "fireable",
-        json!({"transitions": [], "marking_version": 6, "running": false}),
+        "enabled",
+        json!({"transitions": {"Sit": {"enabling_degree": 0, "waiting_for_free_token": false,
+                                       "firable": false, "waiting_for_thread": false}},
+               "marking_version": 7, "running": false}),
     );
     let mut elsewhere = inner(1);
     elsewhere["place"] = json!("Door");
     elsewhere["id"] = json!("1");
+    elsewhere["label"] = json!("\"P0\"");
     nested(&handle, "c-99", &path("Depot", 5), "added", elsewhere);
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(BUS)), Some(2));
     assert_eq!(inner_count(&mut app, DEPOT, token(BUS)), Some(2));
-    assert_eq!(read(&mut app, |view| view.version()), OUTER + 3);
+    assert_eq!(read(&mut app, |view| view.version()), OUTER + 2);
     assert_eq!(epoch(&app), epoch_before, "no resync");
     assert!(take_requests(&handle).is_empty(), "no gap, no read");
 }
@@ -333,26 +411,30 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
 #[test]
 fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
     let (mut app, handle) = live_city(3, 0);
-    // `Depart Depot`: the bus taken, its cabin told it is moving while the
-    // body holds it, and the bus put into `In Transit` under a new id. The
-    // `produced` entry carries no nets.
+    // `Depart Depot`: the bus taken, a notice its body wrote into the
+    // cabin told before the landing it lands with, and the bus put into
+    // `In Transit` under a new id. The `produced` entry carries no nets.
     notify(
         &handle,
         "launched",
-        json!({"transition": "Depart Depot", "consumed": [["Depot", "1"]],
+        json!({"firing": 1, "transition": "Depart Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
                "marking_version": OUTER + 1, "running": false}),
     );
     nested(
         &handle,
         CABIN,
         &path("In Transit", 9),
-        "param_changed",
-        json!({"param": "stopped", "marking_version": INNER + 1, "running": false}),
+        "added",
+        json!({"place": "Announcements", "id": "7", "label": "\"Leaving Depot\"",
+               "marking_version": INNER + 1, "running": false}),
     );
     notify(
         &handle,
-        "distributed",
-        json!({"transition": "Depart Depot", "produced": [["In Transit", "9", bus_label()]],
+        "landed",
+        json!({"firing": 1, "transition": "Depart Depot",
+               "produced": [{"arc": "in_transit", "place": "In Transit", "id": "9",
+                             "label": bus_label()}],
                "duration_ms": 0.2, "marking_version": OUTER + 2, "running": false}),
     );
     update(&mut app);
@@ -401,6 +483,38 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
     assert!(take_requests(&handle).is_empty());
 }
 
+/// A token a failed firing puts back holds its nets as they were, since
+/// what a body writes into them lands with its firing: its count stands,
+/// and nothing is read.
+#[test]
+fn a_token_a_failed_firing_puts_back_is_not_read_again() {
+    let (mut app, handle) = live_city(3, 0);
+    let before = count_inside(&mut app, token(BUS));
+    assert!(before.is_some());
+    take_requests(&handle);
+    notify(
+        &handle,
+        "launched",
+        json!({"firing": 1, "transition": "Depart Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
+               "marking_version": OUTER + 1, "running": false}),
+    );
+    notify(
+        &handle,
+        "failed",
+        json!({"firing": 1, "transition": "Depart Depot", "kind": "body", "error": "no",
+               "put_back": [{"arc": "vehicle", "place": "Depot", "id": "1"}],
+               "marking_version": OUTER + 2, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(count_inside(&mut app, token(BUS)), before, "as it was");
+    let asked = take_requests(&handle);
+    assert!(
+        !asked.iter().any(|(_, method, _)| method == "get_token"),
+        "{asked:?}"
+    );
+}
+
 // ----- descending ----------------------------------------------------------------
 
 #[test]
@@ -422,9 +536,15 @@ fn descend_reads_the_inner_net_by_its_nested_id_and_rebuilds_the_view() {
     // net's events no longer apply.
     notify(
         &handle,
-        "fired",
-        json!({"transition": "Board Depot", "consumed": [],
-        "produced": [], "marking_version": OUTER + 1, "running": false}),
+        "launched",
+        json!({"firing": 1, "transition": "Board Depot", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [],
+               "marking_version": OUTER + 1, "running": false}),
+    );
+    notify(
+        &handle,
+        "landed",
+        json!({"firing": 1, "transition": "Board Depot", "produced": [],
+               "duration_ms": 0.1, "marking_version": OUTER + 2, "running": false}),
     );
     update(&mut app);
     assert_eq!(epoch(&app), outer_epoch);
@@ -506,7 +626,7 @@ fn cabin_with_ports(door: u64) -> Value {
 /// city's platform on the canvas, the cabin's door and seats once the
 /// canvas descends into the bus, the platform again back up, and the
 /// cabin's two in the side panel opened on the bus. Neither net declares
-/// itself open, so every other place is solid.
+/// itself exposed, so every other place is solid.
 #[test]
 fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_dotted_over_a_connection() {
     let (mut app, handle) = scripted(Some("transit"));
@@ -565,27 +685,28 @@ fn the_ports_of_the_loaded_net_and_of_a_tokens_net_are_dotted_over_a_connection(
     );
 }
 
-/// `net` declared open, as its topology says it with `open: true`
+/// `net` declared exposed, as its topology says it with `exposed: true`
 /// (protocol §5.1).
-fn declared_open(mut net: Value) -> Value {
-    net["topology"]["open"] = json!(true);
+fn declared_exposed(mut net: Value) -> Value {
+    net["topology"]["exposed"] = json!(true);
     net
 }
 
-/// A remote net declared open has its places but its ports drawn dashed,
+/// A remote net declared exposed has its places but its ports drawn dashed,
 /// and a port dotted, the port's pattern winning: the city on the canvas,
-/// and the cabin, declared open too, once the canvas descends into the bus
+/// and the cabin, declared exposed too, once the canvas descends into the bus
 /// and in the side panel opened on it. Each net's own topology says it,
-/// so the open city around a closed cabin draws the cabin's places solid.
+/// so the exposed city around an encapsulated cabin draws the cabin's places
+/// solid.
 #[test]
-fn a_remote_net_declared_open_is_dashed_on_the_canvas_and_in_the_side_panel() {
+fn a_remote_net_declared_exposed_is_dashed_on_the_canvas_and_in_the_side_panel() {
     let (mut app, handle) = scripted(Some("transit"));
     connect(
         &mut app,
         &handle,
         rust_describe(),
         python_load(1),
-        declared_open(city_with_a_port(3)),
+        declared_exposed(city_with_a_port(3)),
     );
     assert_eq!(
         drawn_with(&mut app, None, PlaceLine::Dashed),
@@ -594,7 +715,7 @@ fn a_remote_net_declared_open_is_dashed_on_the_canvas_and_in_the_side_panel() {
     assert_eq!(dotted(&mut app, None), HashSet::from([PLATFORM]));
 
     // Into the bus, whose cabin marks its door a port and declares
-    // nothing: closed, whatever the city around it declares.
+    // nothing: encapsulated, whatever the city around it declares.
     take_requests(&handle);
     assert!(remote_mut(&mut app).descend(DEPOT, token(BUS)));
     let (id, _) = one_request(&handle, "get_state");
@@ -606,7 +727,7 @@ fn a_remote_net_declared_open_is_dashed_on_the_canvas_and_in_the_side_panel() {
     assert!(drawn_with(&mut app, None, PlaceLine::Dashed).is_empty());
     assert_eq!(dotted(&mut app, None), HashSet::from([DOOR]));
 
-    // The cabin declared open, in the side panel of an app of its own.
+    // The cabin declared exposed, in the side panel of an app of its own.
     let (mut app, handle) = scripted(Some("transit"));
     connect(
         &mut app,
@@ -619,7 +740,7 @@ fn a_remote_net_declared_open_is_dashed_on_the_canvas_and_in_the_side_panel() {
     select(&mut app, bus_selected());
     update(&mut app);
     let (id, _) = one_view_read(&handle);
-    respond(&handle, &id, declared_open(cabin));
+    respond(&handle, &id, declared_exposed(cabin));
     update(&mut app);
     update(&mut app);
     let pane = panel(&app).pane().expect("the panel's pane");
@@ -628,7 +749,7 @@ fn a_remote_net_declared_open_is_dashed_on_the_canvas_and_in_the_side_panel() {
     assert_eq!(dotted(&mut app, Some(pane)), HashSet::from([DOOR]));
     assert!(
         drawn_with(&mut app, None, PlaceLine::Dashed).is_empty(),
-        "the closed city on the canvas stays solid"
+        "the encapsulated city on the canvas stays solid"
     );
 }
 
@@ -641,56 +762,82 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
     notify(
         &handle,
         "launched",
-        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", "2"]],
+        json!({"firing": 1, "transition": "Board Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
+                           "does": "take"}],
                "marking_version": OUTER + 1, "running": false}),
     );
     notify(
         &handle,
-        "fireable",
-        json!({"transitions": ["Board Depot"], "marking_version": OUTER + 1, "running": false}),
+        "enabled",
+        json!({"transitions": {"Board Depot": {"enabling_degree": 1,
+                                               "waiting_for_free_token": false, "firable": true, "waiting_for_thread": false}},
+               "marking_version": OUTER + 1, "running": false}),
     );
     // Another cabin's: ignored.
-    nested(
-        &handle,
-        "c-99",
-        &path("Depot", 5),
-        "fired",
-        json!({"transition": "Sit", "consumed": [["Door", "1"]], "produced": [["Seats", "9", "x"]],
-               "marking_version": INNER + 1, "running": false}),
-    );
-    // This cabin's: applied, at the cabin's own next version, the bus having
-    // moved meanwhile (the path follows it).
-    nested(
-        &handle,
-        CABIN,
-        &path("In Transit", 9),
-        "fired",
-        json!({"transition": "Sit", "consumed": [["Door", "1"]],
-               "produced": [["Seats", "4", "\"P1\""]],
-               "marking_version": INNER + 1, "running": false}),
-    );
+    for (method, params) in [
+        sit_launched(1, "1", INNER + 1),
+        sit_landed(1, "9", "x", INNER + 2),
+    ] {
+        nested(&handle, "c-99", &path("Depot", 5), method, params);
+    }
+    // This cabin's: applied, at the cabin's own next versions, the bus
+    // having moved meanwhile (the path follows it).
+    for (method, params) in [
+        sit_launched(1, "1", INNER + 1),
+        sit_landed(1, "4", "\"P1\"", INNER + 2),
+    ] {
+        nested(&handle, CABIN, &path("In Transit", 9), method, params);
+    }
     nested(
         &handle,
         CABIN,
         &path("In Transit", 9),
-        "fireable",
-        json!({"transitions": ["Sit"], "marking_version": INNER + 1, "running": false}),
+        "enabled",
+        json!({"transitions": {"Sit": {"enabling_degree": 1, "waiting_for_free_token": false,
+                                       "firable": true, "waiting_for_thread": false}},
+               "marking_version": INNER + 2, "running": false}),
     );
     update(&mut app);
     assert_eq!(tokens_of(&mut app, DOOR), [token(2), token(3)]);
     assert_eq!(tokens_of(&mut app, SEATS), [token(4)]);
-    assert_eq!(read(&mut app, |view| view.version()), INNER + 1);
-    assert_eq!(read(&mut app, |view| view.fired_count()), 1);
+    assert_eq!(read(&mut app, |view| view.version()), INNER + 2);
+    assert_eq!(read(&mut app, |view| view.counts().landed), 1);
     let seen = &app.world().resource::<Seen>().0;
     assert_eq!(
-        seen.last(),
-        Some(&Event::Fired {
-            transition: SIT,
-            consumed: vec![(DOOR, token(1))],
-            produced: vec![(SEATS, token(4))],
-        })
+        seen[seen.len() - 2..],
+        [
+            Event::Launched {
+                firing: FiringId::new(1),
+                transition: SIT,
+                launched_at: std::time::UNIX_EPOCH
+                    + std::time::Duration::from_millis(1_796_724_000_000),
+                due_at: None,
+                deadline_at: None,
+                tokens: Some(vec![InputToken {
+                    arc: 0,
+                    place: DOOR,
+                    id: token(1),
+                    does: Does::Take
+                }]),
+                launch_value: petritype::control::Value::None,
+                room_reserved: Vec::new(),
+                left_behind: Vec::new(),
+                times: None,
+            },
+            Event::Landed {
+                firing: FiringId::new(1),
+                transition: SIT,
+                produced: vec![PlacedToken {
+                    arc: 0,
+                    place: SEATS,
+                    id: token(4)
+                }],
+                note: None,
+            },
+        ]
     );
-    assert_eq!(transition_state(&mut app, SIT), TransitionState::Fireable);
+    assert_eq!(transition_state(&mut app, SIT), TransitionState::Enabled);
     assert_eq!(
         remote(&app).address().map(|a| &a.path[..]),
         Some(&[PathStep::token("In Transit", "9", "cabin")][..])
@@ -716,15 +863,8 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
 fn a_gap_in_the_inner_version_reads_the_inner_net_again() {
     let (mut app, handle) = live_city(3, 0);
     descend(&mut app, &handle, 3);
-    nested(
-        &handle,
-        CABIN,
-        &path("Depot", BUS),
-        "fired",
-        json!({"transition": "Sit", "consumed": [["Door", "1"]],
-               "produced": [["Seats", "4", "\"P1\""]],
-               "marking_version": INNER + 2, "running": false}),
-    );
+    let (method, params) = sit_launched(1, "1", INNER + 2);
+    nested(&handle, CABIN, &path("Depot", BUS), method, params);
     update(&mut app);
     assert_eq!(phase(&app), Phase::Syncing);
     let (id, params) = one_request(&handle, "get_state");
@@ -753,7 +893,8 @@ fn a_place_of_the_inner_net_is_paged_with_its_nested_id() {
         CABIN,
         &path("Depot", BUS),
         "launched",
-        json!({"transition": "Sit", "consumed": [["Door", "4"]],
+        json!({"firing": 1, "transition": "Sit",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "4", "does": "take"}],
                "marking_version": INNER + 1, "running": false}),
     );
     update(&mut app);
@@ -842,35 +983,40 @@ fn an_inner_net_that_is_gone_sends_the_view_back_up() {
     assert_eq!(remote(&app).generation(), 2);
 }
 
+/// Fire and Reset while the canvas shows a net inside go to the loaded net:
+/// a `fire` names no net, and the turn falls to the cabin, whose firing
+/// ends within the request, its `nested` lines before the answer, which
+/// names it, landed, where it is.
 #[test]
-fn step_and_reset_while_descended_still_go_to_the_outer_net() {
+fn fire_and_reset_while_descended_still_go_to_the_outer_net() {
     let (mut app, handle) = live_city(3, 0);
     descend(&mut app, &handle, 3);
     app.world_mut()
         .resource_mut::<petritype_bevy::Stepper>()
-        .request_step();
+        .request_fire();
     update(&mut app);
-    let (id, params) = one_request(&handle, "step");
+    let (id, params) = one_request(&handle, "fire");
     assert_eq!(
         params,
         json!({}),
-        "a step names no net: it steps the whole one"
+        "a fire names no net: the loaded net chooses, one deep step"
     );
-    // The runner fires inside the cabin, one piece, and says where.
-    nested(
-        &handle,
-        CABIN,
-        &path("Depot", BUS),
-        "fired",
-        json!({"transition": "Sit", "consumed": [["Door", "1"]],
-               "produced": [["Seats", "4", "\"P1\""]],
-               "marking_version": INNER + 1, "running": false}),
-    );
+    // The runner fires inside the cabin, launched and landed at once, and
+    // says where.
+    for (method, params) in [
+        sit_launched(1, "1", INNER + 1),
+        sit_landed(1, "4", "\"P1\"", INNER + 2),
+    ] {
+        nested(&handle, CABIN, &path("Depot", BUS), method, params);
+    }
     respond(
         &handle,
         &id,
-        json!({"fired": true, "transition": "Sit", "path": path("Depot", BUS),
-               "nested_id": CABIN, "marking_version": OUTER, "running": false}),
+        json!({"firings": [{"firing": 1, "transition": "Sit", "path": path("Depot", BUS),
+                            "nested_id": CABIN, "status": "landed",
+                            "produced": [{"arc": "seats", "place": "Seats", "id": "4",
+                                          "label": "\"P1\""}]}],
+               "marking_version": OUTER, "running": false}),
     );
     for _ in 0..4 {
         update(&mut app);
@@ -878,7 +1024,7 @@ fn step_and_reset_while_descended_still_go_to_the_outer_net() {
     assert_eq!(tokens_of(&mut app, SEATS), [token(4)]);
     assert_eq!(
         app.world().resource::<petritype_bevy::Stepper>().phase(),
-        petritype_bevy::StepPhase::Ready
+        petritype_bevy::FiringPhase::Ready
     );
     app.world_mut().write_message(petritype_bevy::ResetNet);
     update(&mut app);
@@ -910,7 +1056,7 @@ impl Transport for NoInnerNets {
 fn keyed_cabin(fares: Option<&[&str]>) -> Value {
     let mut state = cabin(2);
     for place in state["topology"]["places"].as_array_mut().expect("places") {
-        place["key_names"] = json!(["fare"]);
+        place["keys"] = json!([{"name": "fare", "kind": "string"}]);
     }
     let tokens = [
         json!({"id": "1", "label": "\"P1\"", "keys": {"fare": "adult"}}),
@@ -956,7 +1102,7 @@ fn a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it()
         [
             (
                 "set_filter",
-                &json!({"filter": {"clauses": [{"key": "fare", "values": ["child"]}]},
+                &json!({"filter": {"function": "one_of", "key": "fare", "values": ["child"]},
                         "nested_id": CABIN})
             ),
             ("get_state", &json!({"nested_id": CABIN})),
@@ -1071,7 +1217,7 @@ fn city_and_ferry(aboard: usize) -> Value {
         .expect("places")
         .push(
             json!({"name": "Harbour", "type_name": "transit::Vehicle", "serializable": true,
-               "nested": true}),
+               "nested": true, "stepping": "inner_first"}),
         );
     state["marking"]["places"]["Harbour"] = json!({"count": 1, "tokens": [
         {"id": FERRY.to_string(), "label": "Vehicle { name: \"Ferry 1\", kind: Ferry, .. }",
@@ -1087,23 +1233,35 @@ fn deck(door: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"F{id}\"")}))
         .collect();
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "deck", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "deck", "generation": 1,
         "marking_version": DECK_VERSION, "running": false,
         "path": deck_path(), "nested_id": DECK, "template": "Deck",
         "topology": {
-            "places": [{"name": "Door"}, {"name": "Lower Deck"}, {"name": "Doors Open"}],
-            "transitions": [{"name": "Go Below"}],
-            "edges": [
-                {"place": "Door", "transition": "Go Below", "direction": "in", "kind": "take"},
-                {"place": "Lower Deck", "transition": "Go Below", "direction": "out"},
+            "places": [
+                {"name": "Door", "type_name": null, "serializable": false},
+                {"name": "Lower Deck", "type_name": null, "serializable": false},
+                {"name": "Doors Open", "type_name": null, "serializable": false},
             ],
+            "transitions": [wire_transition("Go Below")],
+            "arcs": [
+                {"name": "passenger", "place": "Door", "transition": "Go Below", "direction": "in",
+                 "does": "take"},
+                {"name": "lower_deck", "place": "Lower Deck", "transition": "Go Below",
+                 "direction": "out", "count": 1},
+            ],
+            "tie_break": "first_declared",
         },
-        "transitions": {"Go Below": {"enabled": true, "fireable": door > 0, "in_flight": false}},
+        "transitions": {"Go Below": {"switched_on": true, "enabled": door > 0, "reserved": [], "in_flight": [], "between_tries": [],
+                                     "enabling_degree": u32::from(door > 0),
+                                     "waiting_for_free_token": false, "firable": door > 0, "waiting_for_thread": false,
+                                     "counts": {"reserved": 2, "launched": 2, "landed": 2, "failed": 0}}},
         "marking": {"places": {
             "Door": {"count": door, "tokens": tokens},
             "Doors Open": {"count": 1, "tokens": [{"id": "9", "label": "\"Bow\""}]},
         }},
-        "progress": {"step_count": 2, "last_fired": "Go Below", "fired_counts": {"Go Below": 2}},
+        "progress": {"counts": {"reserved": 2, "launched": 2, "landed": 2, "failed": 0}, "last_landed": "Go Below",
+                     "last_progress_at": "2026-12-07T10:00:00Z"},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -1220,35 +1378,55 @@ fn bus_selected() -> Selection {
     }
 }
 
-/// `Board Depot` as the runner writes it: the passenger taken, the cabin's
-/// `added` at `Door` (its next version, `inner`), the bus mutated, the
-/// firing landed; the outer net at `outer` and on.
-fn board(handle: &ScriptedHandle, outer: u64, inner: u64, passenger: u64) {
+/// `Board Depot` as the runner writes it, as the outer net's firing
+/// `firing`: the passenger and the bus taken, the cabin held by it (its
+/// next version, `inner`), the cabin's `added` at `Door`, the firing landed
+/// with the bus passed on back under its id, and the cabin let go, at
+/// `inner + 2`; the outer net at `outer` and two on.
+fn board(handle: &ScriptedHandle, firing: u64, outer: u64, inner: u64, passenger: u64) {
     notify(
         handle,
         "launched",
-        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", passenger.to_string()]],
+        json!({"firing": firing, "transition": "Board Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot",
+                           "id": passenger.to_string(), "does": "take"},
+                          {"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
+                           "does": "take"}],
                "marking_version": outer + 1, "running": false}),
     );
+    held(handle, "Depot", Some((firing, "Board Depot")), inner);
     nested(
         handle,
         CABIN,
         &path("Depot", BUS),
         "added",
-        json!({"place": "Door", "id": "50", "label": "\"Dan\"", "marking_version": inner,
-               "running": false}),
+        json!({"place": "Door", "id": "50", "label": "\"Dan\"", "firing": firing,
+               "marking_version": inner + 1, "running": false}),
     );
     notify(
         handle,
-        "mutated",
-        json!({"place": "Depot", "id": BUS.to_string(), "label": bus_label(),
-               "marking_version": outer + 2, "running": false}),
+        "landed",
+        json!({"firing": firing, "transition": "Board Depot",
+               "produced": [{"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
+                             "label": bus_label()}],
+               "duration_ms": 0.1, "marking_version": outer + 2, "running": false}),
     );
-    notify(
+    held(handle, "Depot", None, inner + 2);
+}
+
+/// The cabin's `held` (protocol §12.3), the bus at `place`: held by the
+/// outer net's firing `holder`, by its id and transition, or let go, at
+/// the cabin's `version`.
+fn held(handle: &ScriptedHandle, place: &str, holder: Option<(u64, &str)>, version: u64) {
+    let held_by = holder.map_or_else(Vec::new, |(firing, transition)| {
+        vec![json!({"firing": firing, "transition": transition})]
+    });
+    nested(
         handle,
-        "distributed",
-        json!({"transition": "Board Depot", "produced": [], "duration_ms": 0.1,
-               "marking_version": outer + 3, "running": false}),
+        CABIN,
+        &path(place, BUS),
+        "held",
+        json!({"held_by": held_by, "marking_version": version, "running": false}),
     );
 }
 
@@ -1268,20 +1446,30 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
 
     // One frame's lines: an outer firing, a firing inside the cabin and an
     // arrival on the deck, each to its own mirror.
-    board(&handle, OUTER, INNER + 1, 2);
+    board(&handle, 1, OUTER, INNER + 1, 2);
     nested(
         &handle,
         DECK,
         &deck_path(),
-        "fired",
-        json!({"transition": "Go Below", "consumed": [["Door", "1"]],
-               "produced": [["Lower Deck", "4", "\"F1\""]],
+        "launched",
+        json!({"firing": 1, "transition": "Go Below",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "1", "does": "take"}],
                "marking_version": DECK_VERSION + 1, "running": false}),
     );
+    nested(
+        &handle,
+        DECK,
+        &deck_path(),
+        "landed",
+        json!({"firing": 1, "transition": "Go Below",
+               "produced": [{"arc": "lower_deck", "place": "Lower Deck", "id": "4",
+                             "label": "\"F1\""}],
+               "duration_ms": 0.1, "marking_version": DECK_VERSION + 2, "running": false}),
+    );
     update(&mut app);
-    assert_eq!(read(&mut app, |view| view.version()), OUTER + 3);
-    assert_eq!(inner_version(&app, cabin_view), Some(INNER + 1));
-    assert_eq!(inner_version(&app, deck_view), Some(DECK_VERSION + 1));
+    assert_eq!(read(&mut app, |view| view.version()), OUTER + 2);
+    assert_eq!(inner_version(&app, cabin_view), Some(INNER + 3));
+    assert_eq!(inner_version(&app, deck_view), Some(DECK_VERSION + 2));
     assert!(view_tokens(&app, cabin_view).contains(&token(50)));
     assert!(view_tokens(&app, deck_view).contains(&token(4)));
     assert!(!view_tokens(&app, deck_view).contains(&token(1)));
@@ -1291,7 +1479,9 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         "the count moves too"
     );
     assert_eq!(remote(&app).inner_fired(deck_view), Some((3, 0)));
-    assert!(take_requests(&handle).is_empty(), "no gap anywhere");
+    // No gap anywhere, and nothing read: the cabin, which the outer firing
+    // held, is told so on its own stream.
+    nothing_read(&handle, "no gap anywhere");
 
     // A gap in the deck reads the deck again, and nothing else.
     nested(
@@ -1419,8 +1609,9 @@ fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back(
         "inner net gone: its token was removed"
     );
 
-    // Taken by a firing that does not put it back: asked after when the
-    // firing lands, and the answer says it is gone.
+    // Taken by a firing that does not put it back: held, as the cabin's
+    // own stream says, and asked after when the firing lands, which tells
+    // nothing of a net gone with its token, whose answer says it is gone.
     let (mut app, handle) = live_city(3, 1);
     let view = remote_mut(&mut app)
         .open_inner(DEPOT, token(BUS))
@@ -1431,15 +1622,18 @@ fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back(
     notify(
         &handle,
         "launched",
-        json!({"transition": "Depart Depot", "consumed": [["Depot", BUS.to_string()]],
+        json!({"firing": 1, "transition": "Depart Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
+                           "does": "take"}],
                "marking_version": OUTER + 1, "running": false}),
     );
+    held(&handle, "Depot", Some((1, "Depart Depot")), INNER + 1);
     update(&mut app);
-    assert!(take_requests(&handle).is_empty(), "not before it lands");
+    nothing_read(&handle, "taken");
     notify(
         &handle,
-        "distributed",
-        json!({"transition": "Depart Depot", "produced": [], "duration_ms": 0.2,
+        "landed",
+        json!({"firing": 1, "transition": "Depart Depot", "produced": [], "duration_ms": 0.2,
                "marking_version": OUTER + 2, "running": false}),
     );
     update(&mut app);
@@ -1462,13 +1656,17 @@ fn a_token_taken_and_put_back_keeps_its_view() {
     notify(
         &handle,
         "launched",
-        json!({"transition": "Depart Depot", "consumed": [["Depot", BUS.to_string()]],
+        json!({"firing": 1, "transition": "Depart Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
+                           "does": "take"}],
                "marking_version": OUTER + 1, "running": false}),
     );
     notify(
         &handle,
-        "distributed",
-        json!({"transition": "Depart Depot", "produced": [["In Transit", "9", bus_label()]],
+        "landed",
+        json!({"firing": 1, "transition": "Depart Depot",
+               "produced": [{"arc": "in_transit", "place": "In Transit", "id": "9",
+                             "label": bus_label()}],
                "duration_ms": 0.2, "marking_version": OUTER + 2, "running": false}),
     );
     update(&mut app);
@@ -1486,6 +1684,50 @@ fn a_token_taken_and_put_back_keeps_its_view() {
         remote(&app).inner_breadcrumb(view).as_deref(),
         Some("transit > In Transit/#9/cabin")
     );
+}
+
+/// A transition in a pane is drawn as on the canvas, by whether it is
+/// firable: the cabin's `Sit`, enabled and firable, is drawn enabled, and
+/// once an inner `enabled` says it is held back, still enabled, it is
+/// drawn waiting, enabled and not launching.
+#[test]
+fn a_transition_in_a_pane_is_drawn_enabled_while_it_is_firable() {
+    let (mut app, handle) = live_city(3, 1);
+    select(&mut app, bus_selected());
+    update(&mut app);
+    app.world_mut().resource_mut::<SidePanel>().open = true;
+    update(&mut app);
+    let (id, _) = one_view_read(&handle);
+    respond(&handle, &id, cabin(3));
+    update(&mut app);
+    update(&mut app);
+    let pane = panel(&app).pane().expect("its pane");
+    let sit = *app
+        .world()
+        .get::<Pane>(pane)
+        .expect("the pane")
+        .index()
+        .transitions
+        .get(&SIT)
+        .expect("Sit is drawn");
+    let drawn = |app: &App| {
+        app.world()
+            .get::<TransitionView>(sit)
+            .map(|view| view.state)
+    };
+    assert_eq!(drawn(&app), Some(TransitionState::Enabled));
+
+    nested(
+        &handle,
+        CABIN,
+        &path("Depot", BUS),
+        "enabled",
+        json!({"transitions": {"Sit": {"enabling_degree": 1, "waiting_for_free_token": false,
+                                       "firable": false, "waiting_for_thread": false}},
+               "marking_version": INNER, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(drawn(&app), Some(TransitionState::Waiting), "held back");
 }
 
 #[test]
@@ -1520,15 +1762,12 @@ fn the_side_panel_is_folded_at_first_and_follows_the_selection_when_unfolded() {
     );
 
     // Firings inside play in the pane as on the canvas.
-    nested(
-        &handle,
-        CABIN,
-        &path("Depot", BUS),
-        "fired",
-        json!({"transition": "Sit", "consumed": [["Door", "1"]],
-               "produced": [["Seats", "4", "\"P1\""]],
-               "marking_version": INNER + 1, "running": false}),
-    );
+    for (method, params) in [
+        sit_launched(1, "1", INNER + 1),
+        sit_landed(1, "4", "\"P1\"", INNER + 2),
+    ] {
+        nested(&handle, CABIN, &path("Depot", BUS), method, params);
+    }
     update(&mut app);
     assert_eq!(pane_tokens(&mut app, pane), view_tokens(&app, view));
     assert!(pane_tokens(&mut app, pane).contains(&token(4)));
@@ -1667,7 +1906,7 @@ fn a_peek_is_read_once_and_again_only_when_its_net_moves() {
             ("Announcements".to_string(), 0)
         ]
     );
-    assert_eq!(peek.fireable, ["Sit"]);
+    assert_eq!(peek.enabled, ["Sit"]);
     assert!(remote(&app).peek_is_current(CABIN));
     for _ in 0..3 {
         update(&mut app);
@@ -1804,7 +2043,7 @@ fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_sh
         .expect("a window")
         .pane;
 
-    board(&handle, OUTER, INNER + 1, 2);
+    board(&handle, 1, OUTER, INNER + 1, 2);
     update(&mut app);
     update(&mut app);
     let notes = app.world().resource::<OuterNotes>();
@@ -1815,7 +2054,7 @@ fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_sh
     assert_eq!(touch.places, [DOOR]);
     assert_eq!(
         panel(&app).status_line(Some(remote(&app)), notes),
-        "transit > Depot/#1/cabin   outer: Board Depot   fired: 0 inner | 1 outer   state: 5"
+        "transit > Depot/#1/cabin   outer: Board Depot   fired: 0 inner | 1 outer   state: 7"
     );
     for pane in [panel_pane, window_pane] {
         let door = pane_place(&app, pane, DOOR).expect("the door");
@@ -1828,20 +2067,17 @@ fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_sh
     }
 
     // A firing inside is the net's own: counted inner, named nothing new.
-    nested(
-        &handle,
-        CABIN,
-        &path("Depot", BUS),
-        "fired",
-        json!({"transition": "Sit", "consumed": [["Door", "50"]],
-               "produced": [["Seats", "51", "\"Dan\""]],
-               "marking_version": INNER + 2, "running": false}),
-    );
+    for (method, params) in [
+        sit_launched(1, "50", INNER + 4),
+        sit_landed(1, "51", "\"Dan\"", INNER + 5),
+    ] {
+        nested(&handle, CABIN, &path("Depot", BUS), method, params);
+    }
     update(&mut app);
     assert_eq!(remote(&app).inner_fired(view), Some((1, 1)));
 
     // A second outer firing counts; then the note runs out.
-    board(&handle, OUTER + 3, INNER + 3, 3);
+    board(&handle, 2, OUTER + 2, INNER + 6, 3);
     update(&mut app);
     assert_eq!(remote(&app).inner_fired(view), Some((1, 2)));
     let frames = (petritype_bevy::OUTER_NOTE_DURATION.as_millis() / FRAME.as_millis()) as usize + 2;
@@ -1857,7 +2093,7 @@ fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_sh
     let (mut app, handle) = live_city(3, 2);
     descend(&mut app, &handle, 2);
     let view = remote(&app).shown_inner().expect("descended");
-    board(&handle, OUTER, INNER + 1, 2);
+    board(&handle, 1, OUTER, INNER + 1, 2);
     update(&mut app);
     update(&mut app);
     let door = *app
@@ -1868,39 +2104,25 @@ fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_sh
         .expect("the canvas shows the door");
     assert!(app.world().get::<OuterFlash>(door).is_some());
     assert_eq!(remote(&app).inner_fired(view), Some((0, 1)));
-    assert_eq!(read(&mut app, |view| view.version()), INNER + 1);
+    assert_eq!(read(&mut app, |view| view.version()), INNER + 3);
 }
 
 #[test]
-fn a_firing_in_one_piece_claims_what_it_did_inside_and_an_inject_is_from_outside() {
-    // As the Rust runner's example binary writes a step: the cabin's
-    // `added` and the bus's `mutated` first, then the one-piece `fired`.
+fn a_firing_told_at_once_claims_what_it_did_inside_and_an_inject_is_from_outside() {
+    // As the Rust runner's example binary writes a Fire whose body ends
+    // within the request, all in one frame: the launch, the cabin's
+    // `added`, the landing with the bus passed on back, and the answer,
+    // which names the firing landed.
     let (mut app, handle) = live_city(3, 2);
     let view = open_view(&mut app, &handle, DEPOT, BUS, cabin(2));
-    nested(
-        &handle,
-        CABIN,
-        &path("Depot", BUS),
-        "added",
-        json!({"place": "Door", "id": "50", "label": "\"Dan\"", "marking_version": INNER + 1,
-               "running": false}),
-    );
-    notify(
-        &handle,
-        "mutated",
-        json!({"place": "Depot", "id": BUS.to_string(), "label": bus_label(),
-               "marking_version": OUTER + 1, "running": false}),
-    );
-    notify(
-        &handle,
-        "fired",
-        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", "2"]],
-               "produced": [], "marking_version": OUTER + 2, "running": false}),
-    );
+    board(&handle, 1, OUTER, INNER + 1, 2);
     respond(
         &handle,
         "999",
-        json!({"fired": true, "transition": "Board Depot", "marking_version": OUTER + 2}),
+        json!({"firings": [{"firing": 1, "transition": "Board Depot", "status": "landed",
+                            "produced": [{"arc": "vehicle", "place": "Depot",
+                                          "id": BUS.to_string(), "label": bus_label()}]}],
+               "marking_version": OUTER + 2, "running": false}),
     );
     update(&mut app);
     let touch = remote(&app).outer_touch(view).expect("touched").clone();
@@ -1919,13 +2141,13 @@ fn a_firing_in_one_piece_claims_what_it_did_inside_and_an_inject_is_from_outside
         CABIN,
         &path("Depot", BUS),
         "added",
-        json!({"place": "Door", "id": "51", "label": "\"Hal\"", "marking_version": INNER + 2,
+        json!({"place": "Door", "id": "51", "label": "\"Hal\"", "marking_version": INNER + 4,
                "running": false}),
     );
     respond(
         &handle,
         "998",
-        json!({"status": "injected", "id": "51", "marking_version": INNER + 2}),
+        json!({"status": "injected", "id": "51", "marking_version": INNER + 4}),
     );
     update(&mut app);
     let touch = remote(&app).outer_touch(view).expect("touched").clone();
@@ -2055,18 +2277,18 @@ fn listed(app: &mut App, place: PlaceId) -> Vec<TokenId> {
 fn step(app: &mut App) {
     app.world_mut()
         .resource_mut::<petritype_bevy::Stepper>()
-        .request_step();
+        .request_fire();
     for _ in 0..8 {
         update(app);
     }
     assert_eq!(
         app.world().resource::<petritype_bevy::Stepper>().phase(),
-        petritype_bevy::StepPhase::Ready
+        petritype_bevy::FiringPhase::Ready
     );
 }
 
 /// The Rust runner's own lines for transcript 05's opening, read by the
-/// viewer: the holds disabled (and the ferry's boarding, so that the city
+/// viewer: the holds switched off (and the ferry's boarding, so that the city
 /// has nothing left to fire after the bus's), three boardings counted on
 /// the bus's count over its one open door, a descent into its cabin, `Sit`
 /// fired inside, and back up.
@@ -2094,7 +2316,7 @@ fn the_rust_runners_lines_count_and_descend_into_the_bus() {
         "Board Harbour",
     ] {
         remote_mut(&mut app)
-            .request("disable", json!({ "transition": transition }))
+            .request("switch_off", json!({ "transition": transition }))
             .expect("sent");
     }
     update(&mut app);
@@ -2143,12 +2365,12 @@ fn the_rust_runners_lines_count_and_descend_into_the_bus() {
             .resource::<Seen>()
             .0
             .last()
-            .map(|event| matches!(event, Event::Fired { .. })),
+            .map(|event| matches!(event, Event::Landed { .. })),
         Some(true),
         "the inner firing was played"
     );
     assert_eq!(
-        read(&mut app, |view| view.fired_count()),
+        read(&mut app, |view| view.counts().landed),
         1,
         "the cabin counts its own"
     );
@@ -2165,19 +2387,19 @@ fn the_rust_runners_lines_count_and_descend_into_the_bus() {
     // Progress is per net (protocol §5.4): the city counts its three
     // boardings and none of the cabin's sits, whether counted on from the
     // events or read whole with the state.
-    assert_eq!(read(&mut app, |view| view.fired_count()), 3);
+    assert_eq!(read(&mut app, |view| view.counts().landed), 3);
     remote_mut(&mut app)
         .request("get_state", json!({}))
         .expect("sent");
     update(&mut app);
     assert_eq!(phase(&app), Phase::Live);
-    assert_eq!(read(&mut app, |view| view.fired_count()), 3);
+    assert_eq!(read(&mut app, |view| view.counts().landed), 3);
 }
 
 // ----- a net in process ----------------------------------------------------------
 
 /// A yard of bare nets: each token of `Yard` is a net whose `Cargo` is
-/// its port. The yard declares itself open, so that the program reaches
+/// its port. The yard declares itself exposed, so that the program reaches
 /// the nets inside it, at their ports.
 fn yard() -> (Net, petritype::PlaceRef<Net>, petritype::PlaceRef<u32>) {
     let mut inner = NetBuilder::new();
@@ -2186,7 +2408,7 @@ fn yard() -> (Net, petritype::PlaceRef<Net>, petritype::PlaceRef<u32>) {
     inner.seed(cargo, [1, 2, 3]);
     let inner = inner.build().expect("the inner net builds");
     let mut b = NetBuilder::new();
-    b.open();
+    b.exposed();
     let yard = b.place_nested::<Net>("Yard");
     let gate = b.place::<u32>("Gate");
     b.seed(yard, [inner]);
@@ -2242,7 +2464,12 @@ fn desks() -> Net {
     let todo = inner.place::<u32>("Todo");
     let done = inner.place::<u32>("Done");
     inner.seed(todo, [1, 2]);
-    inner.transition("Work", (TakeEdge(todo),), (done,), |n: u32| (n,));
+    inner.transition(
+        "Work",
+        (TakeArc::new(todo).named("job"),),
+        (done.named("done").passing_on("job"),),
+        |job: Lent<u32>| (job.pass_on(),),
+    );
     let inner = inner.build().expect("the inner net builds");
     let mut b = NetBuilder::new();
     let desk = b.place_nested::<Net>("Desk");
@@ -2250,14 +2477,15 @@ fn desks() -> Net {
     b.build().expect("the net builds")
 }
 
-/// An app on [`desks`] in process, bodies inline and moves instant.
+/// An app on [`desks`] in process, each frame waiting for its bodies and
+/// moves instant.
 fn local_desks() -> (App, PlaceId, TokenId) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .add_plugins(MirrorPlugin)
         .insert_resource(NetRes(desks()))
-        .insert_resource(petritype_bevy::Executor::Inline)
+        .insert_resource(petritype_bevy::Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -2329,7 +2557,7 @@ fn a_net_in_process_shows_its_inner_nets_and_steps_them_when_it_has_nothing_to_f
     // Repeat Step: the outer net picks nothing, so the net inside moves,
     // one firing a step, and the panes follow its lifted events.
     *app.world_mut().resource_mut::<petritype_bevy::RunMode>() =
-        petritype_bevy::RunMode::RepeatStep;
+        petritype_bevy::RunMode::RepeatFire;
     for _ in 0..6 {
         update(&mut app);
     }
@@ -2349,7 +2577,7 @@ fn a_net_in_process_shows_its_inner_nets_and_steps_them_when_it_has_nothing_to_f
         let net = &app.world().resource::<NetRes>().0;
         let inner = net.nested(desk, token).expect("nested")[0].1;
         assert_eq!(inner.count(done), 2);
-        assert_eq!(inner.fired_count(), 2);
+        assert_eq!(inner.counts().landed, 2);
     }
 
     // A double-click descends, as into a remote token: the canvas shows the
@@ -2405,7 +2633,7 @@ fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
     // One step: the desk's net moves inside, and the panel draws it.
     app.world_mut()
         .resource_mut::<petritype_bevy::Stepper>()
-        .request_step();
+        .request_fire();
     update(&mut app);
     let layout = app.world().get::<Pane>(pane).unwrap().layout().clone();
     let at = |place| layout.position_of_place(place).unwrap().to_bevy();
@@ -2413,11 +2641,23 @@ fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
     let half = layout.transition_size.to_bevy() / 2.0;
     let radius = Some(layout.place_radius);
 
-    let mut departing = app.world_mut().query::<(&Departing, &Tween, &InPane)>();
-    let (_, tween, _) = departing
+    // The job, passed on, is one disc of the pane: in along the arrow from
+    // its slot in `Todo` to the transition, then out along the arrow to its
+    // slot in `Done`, no disc left departing.
+    let mut departing = app.world_mut().query::<(&Departing, &InPane)>();
+    assert_eq!(
+        departing
+            .iter(app.world())
+            .filter(|(_, in_pane)| in_pane.0 == pane)
+            .count(),
+        0,
+        "no disc of the pane left departing"
+    );
+    let mut arriving = app.world_mut().query::<(&TokenView, &Tween, &InPane)>();
+    let (_, tween, _) = arriving
         .iter(app.world())
-        .find(|(_, _, in_pane)| in_pane.0 == pane)
-        .expect("a token of the pane departs");
+        .find(|(view, _, in_pane)| in_pane.0 == pane && view.place == done)
+        .expect("the job's disc goes on into Done");
     assert_eq!(
         tween.from,
         layout.position_of_token(todo, 0).unwrap().to_bevy()
@@ -2425,42 +2665,25 @@ fn a_panes_tokens_move_along_the_arrows_of_its_own_drawing() {
     let expected = [
         outline_toward(at(todo), centre, radius, half),
         outline_toward(centre, at(todo), None, half),
-    ];
-    assert_eq!(tween.corners().len(), 2);
-    for (corner, expected) in tween.corners().iter().zip(expected) {
-        assert!(
-            corner.distance(expected) < 1e-3,
-            "{corner} on the pane's arrow, not {expected}"
-        );
-    }
-    assert_eq!(tween.to, centre, "absorbed at the pane's transition");
-    assert_eq!(tween.duration, Pace::default().step_tween);
-
-    // Out into `Done`, waiting for the input to arrive first.
-    let mut arriving = app.world_mut().query::<(&TokenView, &Tween, &InPane)>();
-    let (_, tween, _) = arriving
-        .iter(app.world())
-        .find(|(view, _, in_pane)| in_pane.0 == pane && view.place == done)
-        .expect("a token of the pane arrives in Done");
-    assert_eq!(tween.from, centre);
-    let expected = [
+        centre,
         outline_toward(centre, at(done), None, half),
         outline_toward(at(done), centre, radius, half),
     ];
+    assert_eq!(tween.corners().len(), expected.len(), "{tween:?}");
     for (corner, expected) in tween.corners().iter().zip(expected) {
         assert!(
             corner.distance(expected) < 1e-3,
-            "{corner} on the pane's arrow, not {expected}"
+            "{corner} on the pane's arrows, not {expected}"
         );
     }
     assert_eq!(
         tween.to,
         layout.position_of_token(done, 0).unwrap().to_bevy()
     );
-    assert!(
-        !tween.delay.is_zero(),
-        "a firing in one piece plays as in, then out"
-    );
+    // A firing in one piece plays as in, then out: the way in takes the
+    // wait its outputs have, and the way out a move's own time.
+    assert_eq!(tween.duration, Pace::default().step_tween * 2);
+    assert!(tween.delay.is_zero());
 }
 
 /// Two levels of desks: the desk's net holds a drawer, a net of its own.
@@ -2571,7 +2794,10 @@ fn cabin_with_rack(door: u64, bags: usize) -> Value {
     state["topology"]["places"]
         .as_array_mut()
         .expect("places")
-        .push(json!({"name": "Racks", "type_name": "transit::Rack", "nested": true}));
+        .push(
+            json!({"name": "Racks", "type_name": "transit::Rack", "serializable": false,
+                   "nested": true, "stepping": "inner_first"}),
+        );
     state["marking"]["places"]["Racks"] = json!({"count": 1, "tokens": [
         {"id": RACK.to_string(), "label": "Rack",
          "nets": [{"name": "luggage", "nested_id": LUGGAGE, "path": luggage_path(),
@@ -2586,11 +2812,16 @@ fn luggage(bags: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"Bag {id}\"")}))
         .collect();
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "luggage", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "luggage", "generation": 1,
         "marking_version": 2, "running": false,
         "path": luggage_path(), "nested_id": LUGGAGE, "template": "Luggage",
-        "topology": {"places": [{"name": "Bags"}], "transitions": [], "edges": []},
+        "topology": {"places": [{"name": "Bags", "type_name": null, "serializable": false}],
+                     "transitions": [], "arcs": [], "tie_break": "first_declared"},
+        "transitions": {},
         "marking": {"places": {"Bags": {"count": bags, "tokens": tokens}}},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                     "last_landed": null, "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -2847,7 +3078,12 @@ fn worker() -> Net {
     let todo = b.place::<u32>("Todo");
     let done = b.place::<u32>("Done");
     b.seed(todo, [1]);
-    b.transition("Work", (TakeEdge(todo),), (done,), |n: u32| (n,));
+    b.transition(
+        "Work",
+        (TakeArc::new(todo).named("job"),),
+        (done.named("done").passing_on("job"),),
+        |job: Lent<u32>| (job.pass_on(),),
+    );
     b.build().expect("the worker builds")
 }
 
@@ -2864,19 +3100,25 @@ fn office(rule: Option<Stepping>) -> (Net, PlaceId, PlaceId, PlaceId) {
     if let Some(rule) = rule {
         b.stepping(desk, rule);
     }
-    b.transition("Forward", (TakeEdge(inbox),), (outbox,), |n: u32| (n,));
+    b.transition(
+        "Forward",
+        (TakeArc::new(inbox).named("job"),),
+        (outbox.named("outbox").passing_on("job"),),
+        |job: Lent<u32>| (job.pass_on(),),
+    );
     let net = b.build().expect("the office builds");
     (net, inbox.id(), outbox.id(), desk.id())
 }
 
-/// An app on `net` in process, bodies inline and moves instant.
+/// An app on `net` in process, each frame waiting for its bodies and moves
+/// instant.
 fn in_process(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .add_plugins(MirrorPlugin)
         .insert_resource(NetRes(net))
-        .insert_resource(petritype_bevy::Executor::Inline)
+        .insert_resource(petritype_bevy::Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -2935,7 +3177,7 @@ fn a_net_in_process_steps_by_each_places_stepping_rule() {
         );
 
         // Repeat Step to the end, then Activate on a fresh office.
-        run_to_rest(&mut app, RunMode::RepeatStep, assert_mirror_exact);
+        run_to_rest(&mut app, RunMode::RepeatFire, assert_mirror_exact);
         assert_eq!(count_in(&mut app, inbox), 0, "{rule:?}");
         assert_eq!(count_in(&mut app, outbox), 1, "{rule:?}");
         assert_eq!(jobs_done(&app, desk), usize::from(works), "{rule:?}");
@@ -2946,5 +3188,202 @@ fn a_net_in_process_steps_by_each_places_stepping_rule() {
         run_to_rest(&mut app, RunMode::Activate, assert_mirror_exact);
         assert_eq!(count_in(&mut app, outbox), 1, "{rule:?}");
         assert_eq!(jobs_done(&app, desk), usize::from(works), "{rule:?}");
+    }
+}
+
+// ----- a carrier passed on keeps its nets -------------------------------------------
+
+/// A cabin, a net with one port, `Door`, holding `aboard` passengers.
+fn cabin_net(aboard: usize) -> petritype::Net {
+    let mut b = petritype::NetBuilder::new();
+    let door = b.place::<String>("Door");
+    b.port(door);
+    b.seed(door, (0..aboard).map(|k| format!("P{k}")));
+    b.build().expect("the cabin builds")
+}
+
+/// A garage in process: `Stop` with one passenger, `Depot` holding the bus,
+/// a net with `aboard` at its door, and `Road`, empty. `Board` takes the
+/// passenger and the bus, moves the passenger in at the door and passes the
+/// bus on back to `Depot`; with `drive`, `Drive` instead takes the bus and
+/// passes it on to `Road`, moving the passenger in on the way.
+fn garage(aboard: usize, drive: bool) -> (petritype::Net, PlaceId, PlaceId) {
+    use petritype::{NetBuilder, NetError, PassOn, Reach, TakeArc};
+    let mut b = NetBuilder::new();
+    let stop = b.place::<String>("Stop");
+    let depot = b.place_nested::<petritype::Net>("Depot");
+    let road = b.place_nested::<petritype::Net>("Road");
+    b.seed(stop, ["Dan".to_string()]);
+    b.seed(depot, [cabin_net(aboard)]);
+    let to = if drive { road } else { depot };
+    b.transition(
+        if drive { "Drive" } else { "Board" },
+        (
+            TakeArc::new(stop).named("passenger"),
+            TakeArc::new(depot)
+                .reaching([Reach::new("Door").passing_on("passenger")])
+                .named("bus"),
+        ),
+        (to.named("bus").passing_on("bus"),),
+        |passenger: Lent<String>,
+         bus: Lent<petritype::Net>|
+         -> Result<(PassOn<petritype::Net>,), NetError> {
+            let door = bus.place_ref::<String>("Door").expect("the door");
+            bus.net().put_lent(door, passenger)?;
+            Ok((bus.pass_on(),))
+        },
+    );
+    let net = b.build().expect("the garage builds");
+    (net, depot.id(), road.id())
+}
+
+/// The count of every disc of `token` that says one, `None` for a disc that
+/// says it holds no nets; a disc on its way in says nothing, and keeps the
+/// ring it had.
+fn counts_shown(app: &mut App, token: TokenId) -> Vec<Option<usize>> {
+    let discs = discs_of(app, token);
+    discs
+        .into_iter()
+        .filter_map(|disc| {
+            app.world()
+                .get::<TokenView>(disc)
+                .map(|view| view.inner_count)
+        })
+        .collect()
+}
+
+/// In process, a carrier passed on, back to its place and to another,
+/// never says it holds no nets: its disc keeps its ring on its way in and
+/// comes out with the count its firing left, one more aboard.
+#[test]
+fn in_process_a_carrier_passed_on_keeps_its_nets_all_the_way() {
+    for drive in [false, true] {
+        let (net, depot, road) = garage(2, drive);
+        let bus = net.tokens(depot).next().expect("the bus").0;
+        let mut app = in_process(net);
+        app.insert_resource(Pace {
+            step_tween: FRAME * 4,
+            activate_tween: FRAME * 4,
+        });
+        app.update();
+        assert_eq!(counts_shown(&mut app, bus), [Some(2)]);
+        app.world_mut()
+            .resource_mut::<petritype_bevy::Stepper>()
+            .request_fire();
+        for _ in 0..16 {
+            app.update();
+            let shown = counts_shown(&mut app, bus);
+            assert!(!shown.contains(&None), "drive {drive}: {shown:?}");
+        }
+        let view = token_view(&mut app, bus).expect("the bus, passed on");
+        assert_eq!(
+            (view.place, view.inner_count),
+            (if drive { road } else { depot }, Some(3))
+        );
+    }
+}
+
+/// The requests sent since the last call: the one read of the cabin a
+/// firing holds, by its nested id, at once, which says who holds it
+/// (protocol §12.3).
+#[track_caller]
+fn nothing_read(handle: &ScriptedHandle, case: &str) {
+    let requests = take_requests(handle);
+    assert!(
+        requests.is_empty(),
+        "{case}: nothing read, the held cabin told on its own stream: {requests:?}"
+    );
+}
+
+/// The bus taken by the outer net's first firing, in the order the runner
+/// writes it: `Board Depot` (a passenger taken too) or `Depart Depot`.
+fn launch_bus(handle: &ScriptedHandle, depart: bool) {
+    let (transition, tokens) = if depart {
+        (
+            "Depart Depot",
+            json!([{"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}]),
+        )
+    } else {
+        (
+            "Board Depot",
+            json!([{"arc": "passenger", "place": "Platform@Depot", "id": "2", "does": "take"},
+                   {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}]),
+        )
+    };
+    notify(
+        handle,
+        "launched",
+        json!({"firing": 1, "transition": transition, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": tokens,
+               "marking_version": OUTER + 1, "running": false}),
+    );
+    held(handle, "Depot", Some((1, transition)), INNER + 1);
+}
+
+/// The rest of [`launch_bus`]'s firing: the body's write inside, one at the
+/// cabin's `Door` for `Board Depot` or at its `Announcements` for `Depart
+/// Depot`, then the landing, the bus passed on under its id back to
+/// `Depot` or on to `In Transit`, and the cabin let go there.
+fn land_bus(handle: &ScriptedHandle, depart: bool) {
+    let (transition, arc, to, inside) = if depart {
+        ("Depart Depot", "in_transit", "In Transit", "Announcements")
+    } else {
+        ("Board Depot", "vehicle", "Depot", "Door")
+    };
+    nested(
+        handle,
+        CABIN,
+        &path("Depot", BUS),
+        "added",
+        json!({"place": inside, "id": "50", "label": "\"Dan\"", "firing": 1,
+               "marking_version": INNER + 2, "running": false}),
+    );
+    notify(
+        handle,
+        "landed",
+        json!({"firing": 1, "transition": transition,
+               "produced": [{"arc": arc, "place": to, "id": "1", "label": bus_label()}],
+               "duration_ms": 0.1, "marking_version": OUTER + 2, "running": false}),
+    );
+    held(handle, to, None, INNER + 3);
+}
+
+/// Over the wire, a carrier passed on under its id, back to its place and
+/// to another, its firing told in one frame or launched in one and landed
+/// in a later one, keeps its nets: its disc never says it holds none, it
+/// lands with the count its firing's write inside left, and nothing is
+/// read again: the cabin a view is open on is told who holds it on its own
+/// stream, and its path follows the bus.
+#[test]
+fn over_the_wire_a_carrier_passed_on_keeps_its_nets_and_counts_its_firings_write() {
+    for (depart, at_once) in [(false, true), (true, true), (false, false), (true, false)] {
+        let case = format!("depart {depart}, at once {at_once}");
+        let (mut app, handle) = live_city(2, 1);
+        let view = open_view(&mut app, &handle, DEPOT, BUS, cabin(2));
+        take_requests(&handle);
+        assert_eq!(counts_shown(&mut app, token(BUS)), [Some(2)], "{case}");
+        launch_bus(&handle, depart);
+        if !at_once {
+            update(&mut app);
+            let shown = counts_shown(&mut app, token(BUS));
+            assert!(!shown.contains(&None), "{case}, in flight: {shown:?}");
+        }
+        land_bus(&handle, depart);
+        for _ in 0..6 {
+            update(&mut app);
+            let shown = counts_shown(&mut app, token(BUS));
+            assert!(!shown.contains(&None), "{case}: {shown:?}");
+        }
+        let bus = token_view(&mut app, token(BUS)).expect("the bus, passed on");
+        let to = if depart { IN_TRANSIT } else { DEPOT };
+        assert_eq!((bus.place, bus.inner_count), (to, Some(3)), "{case}");
+        assert_eq!(inner_count(&mut app, to, token(BUS)), Some(3), "{case}");
+        nothing_read(&handle, &case);
+        assert_eq!(remote(&app).inner_status(view), Some(InnerStatus::Live));
+        let place = if depart { "In Transit" } else { "Depot" };
+        assert_eq!(
+            remote(&app).inner_breadcrumb(view),
+            Some(format!("transit > {place}/#1/cabin")),
+            "{case}"
+        );
     }
 }

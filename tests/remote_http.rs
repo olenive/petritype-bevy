@@ -27,11 +27,11 @@ use control_plane::{
     Answer, ControlPlane, EventStream, Recorded, filter_route, gap_marker, nested_event, net_event,
     projection_event, worker_event,
 };
-use petritype::Filter;
-use petritype::control::{ControlKind, Value as ControlValue};
+use petritype::control::{Action, ControlKind, Value as ControlValue};
+use petritype::{Filter, Parameter, Query};
 use petritype_bevy::{
     HttpTransport, InnerStatus, InnerWindows, NetEvents, OpenInnerWindow, OuterNotes, PressAnswer,
-    PressStatus, ResetNet, RunMode, SidePanel, StepPhase, Stepper, TokenFilter,
+    PressStatus, ResetNet, RunMode, SidePanel, Stepper, TokenFilter,
 };
 
 const NET: &str = "6f1c2d4e-8a90-4b1c-9d2e-3f4a5b6c7d8e";
@@ -214,7 +214,7 @@ fn wait_for(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
                 "{} waiting for {what}: phase {:?}, stepper {:?}, log {:?}",
                 if closed { "closed" } else { "timed out" },
                 phase(app),
-                step_phase(app),
+                fire_phase(app),
                 remote(app).log().collect::<Vec<_>>(),
             );
         }
@@ -230,12 +230,12 @@ fn idle(app: &mut App, frames: usize) {
     }
 }
 
-fn step_phase(app: &App) -> StepPhase {
-    app.world().resource::<Stepper>().phase()
+fn fire_phase(app: &App) -> FirePhase {
+    FirePhase::of(app.world().resource::<Stepper>())
 }
 
-fn request_step(app: &mut App) {
-    app.world_mut().resource_mut::<Stepper>().request_step();
+fn request_fire(app: &mut App) {
+    app.world_mut().resource_mut::<Stepper>().request_fire();
 }
 
 fn mode(app: &App) -> RunMode {
@@ -384,14 +384,30 @@ impl Rig {
     }
 }
 
-fn launched(token: u64, version: u64) -> Value {
-    json!({"transition": "Sort", "consumed": [["Receiving", token.to_string()]],
+/// Sort's launch as firing `firing`, taking parcel `token`.
+fn launched(firing: u64, token: u64, version: u64) -> Value {
+    json!({"firing": firing, "transition": "Sort", "launched_at": "2026-12-08T10:00:00.000Z",
+           "tokens": [{"arc": "parcel", "place": "Receiving", "id": token.to_string(),
+                       "does": "take"}],
            "marking_version": version, "running": false})
 }
 
-fn distributed(made: u64, from: u64, version: u64) -> Value {
-    json!({"transition": "Sort", "produced": [["Sorting", made.to_string(), parcel(from)]],
+/// Sort's landing of firing `firing`: parcel `from` passed on as `made`.
+fn landed(firing: u64, made: u64, from: u64, version: u64) -> Value {
+    json!({"firing": firing, "transition": "Sort",
+           "produced": [{"arc": "parcel", "place": "Sorting", "id": made.to_string(),
+                         "label": parcel(from)}],
            "duration_ms": 0.5, "marking_version": version, "running": false})
+}
+
+/// The answer to a `fire`, written at launch (protocol §6.3): the firings
+/// of Sort it launched, none ended yet; none when nothing could launch.
+fn fire_answer(firings: &[u64], version: u64) -> Answer {
+    let firings: Vec<Value> = firings
+        .iter()
+        .map(|firing| json!({"firing": firing, "transition": "Sort"}))
+        .collect();
+    Answer::ok(json!({"firings": firings, "marking_version": version, "running": false}))
 }
 
 // ----- going live --------------------------------------------------------------------
@@ -474,9 +490,9 @@ fn going_live_reads_the_net_row_opens_the_stream_and_fetches_the_state() {
     );
     assert_eq!(
         tokens_of(&mut app, RECEIVING),
-        (1..=8).map(token).collect::<Vec<_>>()
+        (1..=7).map(token).collect::<Vec<_>>()
     );
-    assert_eq!(token_entities(&mut app).len(), 8);
+    assert_eq!(token_entities(&mut app).len(), 7);
     assert_mirror_exact(&mut app);
 }
 
@@ -491,8 +507,12 @@ fn a_reset_before_the_stream_reaches_the_worker_is_in_the_state_read_after_it() 
     let cp = ControlPlane::start();
     serve_net(&cp);
     let state = net_path("/execution/state");
-    // The generation the net is in when the viewer starts.
-    cp.on("GET", &state, Answer::ok(python_state_with(1, 4, 1..=8, 8)));
+    // The generation the net is in when the viewer starts: two parcels
+    // sorted.
+    let mut sorted = python_state_with(1, 4, 3..=7, 5);
+    sorted["marking"]["places"]["Sorting"] = json!({"count": 2, "tokens": [
+        {"id": "8", "label": parcel(1)}, {"id": "9", "label": parcel(2)}]});
+    cp.on("GET", &state, Answer::ok(sorted));
     let (mut app, _lines) = app_on(&cp);
     // The stream opens, and the worker has not yet answered it: time for a
     // state read, were one sent, to go and come back.
@@ -505,7 +525,7 @@ fn a_reset_before_the_stream_reaches_the_worker_is_in_the_state_read_after_it() 
     // version where it was, as a Python net keeps it. Its `reloaded` goes
     // out to the streams the worker holds, and this one is not yet among
     // them.
-    cp.on("GET", &state, Answer::ok(python_state_with(2, 4, 1..=6, 6)));
+    cp.on("GET", &state, Answer::ok(python_state_with(2, 4, 1..=7, 7)));
     // The worker reaches the stream: its marker, after the reset.
     stream.send(0, &gap_marker("restarted", SKIP_REPLAY, START_SEQ));
     wait_for(&mut app, "the connection to go live", |app| {
@@ -521,8 +541,9 @@ fn a_reset_before_the_stream_reaches_the_worker_is_in_the_state_read_after_it() 
     );
     assert_eq!(
         tokens_of(&mut app, RECEIVING),
-        (1..=6).map(token).collect::<Vec<_>>()
+        (1..=7).map(token).collect::<Vec<_>>()
     );
+    assert!(tokens_of(&mut app, SORTING).is_empty());
     assert_eq!(
         cp.count("GET", &state),
         1,
@@ -539,7 +560,7 @@ fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
     let cp = ControlPlane::start();
     serve_net(&cp);
     let mut state = python_state(1);
-    state["protocol_version"] = json!(1);
+    state["protocol_version"] = json!(2);
     cp.on("GET", &net_path("/execution/state"), Answer::ok(state));
     let (mut app, _lines) = app_on(&cp);
     first_stream(&cp, &mut app);
@@ -556,7 +577,7 @@ fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
     assert_eq!(
         phase(&app),
         Phase::Closed(
-            "the runtime speaks protocol version 1, and this viewer needs version 2".into()
+            "the runtime speaks protocol version 2, and this viewer needs version 3".into()
         )
     );
     assert!(
@@ -568,9 +589,9 @@ fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
 // ----- notifications -----------------------------------------------------------------
 
 #[test]
-fn a_launched_and_distributed_pair_over_the_stream_moves_tokens_and_the_version() {
+fn a_launched_and_landed_pair_over_the_stream_moves_tokens_and_the_version() {
     let mut rig = Rig::live(python_state(1));
-    rig.event("launched", launched(1, 1));
+    rig.event("launched", launched(1, 1, 1));
     rig.wait("the launch", |app| version(app) == 1);
     assert_eq!(
         transition_state(&mut rig.app, SORT),
@@ -578,14 +599,14 @@ fn a_launched_and_distributed_pair_over_the_stream_moves_tokens_and_the_version(
     );
     assert!(token_view(&mut rig.app, token(1)).is_none());
 
-    rig.event("distributed", distributed(9, 1, 2));
+    rig.event("landed", landed(1, 8, 1, 2));
     rig.wait("the landing", |app| version(app) == 2);
-    assert_eq!(tokens_of(&mut rig.app, SORTING), [token(9)]);
+    assert_eq!(tokens_of(&mut rig.app, SORTING), [token(8)]);
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),
-        (2..=8).map(token).collect::<Vec<_>>()
+        (2..=7).map(token).collect::<Vec<_>>()
     );
-    assert_eq!(read(&mut rig.app, |view| view.fired_count()), 1);
+    assert_eq!(read(&mut rig.app, |view| view.counts().landed), 1);
     assert_eq!(read(&mut rig.app, |view| view.in_flight_count()), 0);
     assert_eq!(sync(&rig.app), 1, "no resync");
     assert_eq!(rig.cp.count("GET", &net_path("/execution/state")), 1);
@@ -593,16 +614,16 @@ fn a_launched_and_distributed_pair_over_the_stream_moves_tokens_and_the_version(
 
 #[test]
 fn a_notification_the_state_already_reflects_is_ignored() {
-    let mut rig = Rig::live(python_state_with(1, 5, 1..=8, 8));
+    let mut rig = Rig::live(python_state_with(1, 5, 1..=7, 7));
     // A relay can deliver these after the state that reflects them.
-    rig.event("launched", launched(1, 5));
-    rig.event("launched", launched(2, 3));
+    rig.event("launched", launched(1, 1, 5));
+    rig.event("launched", launched(2, 2, 3));
     // And then the next one, which applies.
-    rig.event("launched", launched(3, 6));
+    rig.event("launched", launched(3, 3, 6));
     rig.wait("the next version", |app| version(app) == 6);
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),
-        [1, 2, 4, 5, 6, 7, 8].map(token)
+        [1, 2, 4, 5, 6, 7].map(token)
     );
     assert_eq!(sync(&rig.app), 1, "no resync");
     assert_eq!(rig.cp.count("GET", &net_path("/execution/state")), 1);
@@ -617,8 +638,8 @@ fn the_hosts_own_events_and_other_nets_are_kept_apart() {
     rig.event("log", json!({"text": "a host log line"}));
     rig.worker("log", json!({"text": "worker: a line of its own"}));
     rig.worker("memory_stats", json!({"rss_mb": 900}));
-    rig.event_of(OTHER_NET, "launched", launched(2, 1));
-    rig.event("launched", launched(1, 1));
+    rig.event_of(OTHER_NET, "launched", launched(1, 2, 1));
+    rig.event("launched", launched(1, 1, 1));
     rig.wait("the net's own launch", |app| version(app) == 1);
 
     assert_eq!(
@@ -627,7 +648,7 @@ fn the_hosts_own_events_and_other_nets_are_kept_apart() {
     );
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),
-        (2..=8).map(token).collect::<Vec<_>>(),
+        (2..=7).map(token).collect::<Vec<_>>(),
         "the other net's launch did not touch this one"
     );
     assert_eq!(rig.lines.methods_received(), ["launched"]);
@@ -636,69 +657,65 @@ fn the_hosts_own_events_and_other_nets_are_kept_apart() {
 
 // ----- the hold rule -------------------------------------------------------------------
 
+/// Over a relay a `fire`'s answer, written at launch, comes on its own
+/// connection and may overtake the stream: it is held until the stream has
+/// brought its launch, then handed over, and the landing that follows on
+/// the stream ends the Fire. The lines reach the viewer in the order a pipe
+/// gives them: the launch, the answer, then the landing of a body on a
+/// thread. A Fire names no transition, so its request has no body.
 #[test]
-fn a_step_answer_that_overtakes_its_notifications_waits_for_them() {
+fn a_fire_answer_that_overtakes_its_notifications_waits_for_them() {
     let mut rig = Rig::live(python_state(1));
-    let step = net_path("/execution/step");
-    rig.cp.on(
-        "POST",
-        &step,
-        Answer::ok(
-            json!({"fired": true, "transition": "Sort", "marking_version": 2, "running": false}),
-        ),
-    );
-    request_step(&mut rig.app);
+    let fire = net_path("/execution/fire");
+    rig.cp.on("POST", &fire, fire_answer(&[1], 1));
+    request_fire(&mut rig.app);
     update(&mut rig.app);
-    assert_eq!(step_phase(&rig.app), StepPhase::Requested);
-    rig.cp.wait_answered("POST", &step, 1);
-    let id = rig.lines.id_of("step");
+    assert_eq!(fire_phase(&rig.app), FirePhase::Requested);
+    let sent = rig.cp.wait_answered("POST", &fire, 1);
+    assert_eq!(sent.body, "", "no transition, no wait: no body");
+    let id = rig.lines.id_of("fire");
 
-    // The answer is in and its notifications are not: it waits.
+    // The answer is in and its launch is not: it waits.
     idle(&mut rig.app, 30);
-    assert_eq!(step_phase(&rig.app), StepPhase::Requested);
+    assert_eq!(fire_phase(&rig.app), FirePhase::Requested);
     assert_eq!(rig.lines.answer_at(&id), None, "the answer is held");
 
-    rig.event("launched", launched(1, 1));
-    rig.event("distributed", distributed(9, 1, 2));
-    let mut seen = vec![StepPhase::Requested];
-    rig.wait("the step to finish", |app| {
-        let now = step_phase(app);
+    rig.event("launched", launched(1, 1, 1));
+    let mut seen = vec![FirePhase::Requested];
+    let mut record = |app: &mut App| {
+        let now = fire_phase(app);
         if seen.last() != Some(&now) {
             seen.push(now);
         }
-        now == StepPhase::Ready
+        now
+    };
+    rig.wait("the firing drawn running", |app| {
+        record(app) == FirePhase::Running(SORT)
     });
-    assert!(seen.contains(&StepPhase::Absorbing(SORT)), "{seen:?}");
-    assert!(seen.contains(&StepPhase::Settling(SORT)), "{seen:?}");
-    assert_eq!(read(&mut rig.app, |view| view.fired_count()), 1);
+    rig.event("landed", landed(1, 8, 1, 2));
+    rig.wait("the Fire to finish", |app| record(app) == FirePhase::Ready);
+    assert!(seen.contains(&FirePhase::Absorbing(SORT)), "{seen:?}");
+    assert!(seen.contains(&FirePhase::Settling(SORT)), "{seen:?}");
+    assert_eq!(read(&mut rig.app, |view| view.counts().landed), 1);
     assert_eq!(sync(&rig.app), 1, "no resync");
     assert!(gaps_logged(&rig.app).is_empty());
-    // The order a pipe gives: the notifications, then the answer.
+    // The order a pipe gives: the launch, the answer, then the landing.
     let launch = rig.lines.notification_at("launched").expect("launched");
-    let landing = rig
-        .lines
-        .notification_at("distributed")
-        .expect("distributed");
     let answer = rig.lines.answer_at(&id).expect("the answer");
+    let landing = rig.lines.notification_at("landed").expect("landed");
     assert!(
-        launch < landing && landing < answer,
-        "{launch} {landing} {answer}"
+        launch < answer && answer < landing,
+        "{launch} {answer} {landing}"
     );
 
-    // An answer whose notifications never come is handed over at the
-    // limit, so a dead stream cannot wedge the controls.
-    rig.cp.on(
-        "POST",
-        &step,
-        Answer::ok(
-            json!({"fired": true, "transition": "Sort", "marking_version": 4, "running": false}),
-        ),
-    );
-    request_step(&mut rig.app);
+    // An answer whose launch never comes is handed over at the limit, so a
+    // dead stream cannot wedge the controls.
+    rig.cp.on("POST", &fire, fire_answer(&[2], 3));
+    request_fire(&mut rig.app);
     update(&mut rig.app);
-    rig.cp.wait_answered("POST", &step, 2);
+    rig.cp.wait_answered("POST", &fire, 2);
     let answered = Instant::now();
-    let id = rig.lines.id_of("step");
+    let id = rig.lines.id_of("fire");
     let lines = rig.lines.clone();
     rig.wait("the held answer", |_| lines.answer_at(&id).is_some());
     let held = answered.elapsed();
@@ -706,14 +723,14 @@ fn a_step_answer_that_overtakes_its_notifications_waits_for_them() {
         held >= Duration::from_millis(1500) && held < Duration::from_secs(3),
         "held for {held:?}"
     );
-    rig.wait("the stepper", |app| step_phase(app) == StepPhase::Ready);
+    rig.wait("the stepper", |app| fire_phase(app) == FirePhase::Ready);
 }
 
 #[test]
 fn an_answer_that_changed_nothing_is_not_held_on_a_quiet_stream() {
     // No event of the net comes on the stream: only the state's answer has
     // said where the net is.
-    let mut rig = Rig::live(python_state_with(1, 7, 1..=8, 8));
+    let mut rig = Rig::live(python_state_with(1, 7, 1..=7, 7));
     rig.cp.on(
         "POST",
         &net_path("/execution/stop"),
@@ -724,14 +741,11 @@ fn an_answer_that_changed_nothing_is_not_held_on_a_quiet_stream() {
         &net_path("/enable"),
         Answer::ok(json!({"marking_version": 7})),
     );
-    rig.cp.on(
-        "POST",
-        &net_path("/execution/step"),
-        Answer::ok(json!({"fired": false, "marking_version": 7, "running": false})),
-    );
+    rig.cp
+        .on("POST", &net_path("/execution/fire"), fire_answer(&[], 7));
     let asks = [
         ("stop", json!({}), "/execution/stop"),
-        ("enable", json!({"transition": "Sort"}), "/enable"),
+        ("switch_on", json!({"transition": "Sort"}), "/enable"),
     ];
     for (method, params, path) in asks {
         let id = remote_mut(&mut rig.app)
@@ -748,33 +762,35 @@ fn an_answer_that_changed_nothing_is_not_held_on_a_quiet_stream() {
         );
     }
 
-    // A step that fired nothing.
-    request_step(&mut rig.app);
+    // A Fire that launched nothing.
+    request_fire(&mut rig.app);
     update(&mut rig.app);
-    assert_eq!(step_phase(&rig.app), StepPhase::Requested);
+    assert_eq!(fire_phase(&rig.app), FirePhase::Requested);
     rig.cp
-        .wait_answered("POST", &net_path("/execution/step"), 1);
+        .wait_answered("POST", &net_path("/execution/fire"), 1);
     let answered = Instant::now();
-    rig.wait("the stepper", |app| step_phase(app) == StepPhase::Ready);
+    rig.wait("the stepper", |app| fire_phase(app) == FirePhase::Ready);
     let took = answered.elapsed();
-    assert!(took < Duration::from_millis(500), "`step` took {took:?}");
+    assert!(took < Duration::from_millis(500), "`fire` took {took:?}");
     assert!(rig.lines.methods_received().is_empty(), "no notifications");
 }
 
 #[test]
 fn the_hold_follows_versions_that_start_over() {
     // Live at a high version, which the stream says too.
-    let mut rig = Rig::live(python_state_with(1, 50, 1..=8, 8));
+    let mut rig = Rig::live(python_state_with(1, 50, 1..=7, 7));
     rig.event(
-        "fireable",
-        json!({"transitions": ["Sort"], "marking_version": 50, "running": false}),
+        "enabled",
+        json!({"transitions": {"Sort": {"enabling_degree": 1, "waiting_for_free_token": false,
+                                        "firable": true, "waiting_for_thread": false}},
+               "marking_version": 50, "running": false}),
     );
     // The net is loaded again on the server's page: a new process, whose
     // versions start over.
     rig.cp.on(
         "GET",
         &net_path("/execution/state"),
-        Answer::ok(python_state_with(2, 1, 1..=8, 8)),
+        Answer::ok(python_state_with(2, 1, 1..=7, 7)),
     );
     rig.event(
         "reloaded",
@@ -785,36 +801,31 @@ fn the_hold_follows_versions_that_start_over() {
     });
     assert_eq!(version(&mut rig.app), 1);
 
-    // A step answered at version 3 before its notifications waits for them,
-    // though the stream and the first answer once said 50.
-    let step = net_path("/execution/step");
-    rig.cp.on(
-        "POST",
-        &step,
-        Answer::ok(
-            json!({"fired": true, "transition": "Sort", "marking_version": 3, "running": false}),
-        ),
-    );
-    request_step(&mut rig.app);
+    // A Fire answered at its launch, version 2, before the launch is on the
+    // stream waits for it, though the stream and the first answer once
+    // said 50.
+    let fire = net_path("/execution/fire");
+    rig.cp.on("POST", &fire, fire_answer(&[1], 2));
+    request_fire(&mut rig.app);
     update(&mut rig.app);
-    rig.cp.wait_answered("POST", &step, 1);
-    let id = rig.lines.id_of("step");
+    rig.cp.wait_answered("POST", &fire, 1);
+    let id = rig.lines.id_of("fire");
     idle(&mut rig.app, 30);
-    assert_eq!(step_phase(&rig.app), StepPhase::Requested);
+    assert_eq!(fire_phase(&rig.app), FirePhase::Requested);
     assert_eq!(rig.lines.answer_at(&id), None, "the answer is held");
 
-    rig.event("launched", launched(1, 2));
-    rig.event("distributed", distributed(9, 1, 3));
-    let mut seen = vec![StepPhase::Requested];
-    rig.wait("the step to finish", |app| {
-        let now = step_phase(app);
+    rig.event("launched", launched(1, 1, 2));
+    rig.event("landed", landed(1, 8, 1, 3));
+    let mut seen = vec![FirePhase::Requested];
+    rig.wait("the Fire to finish", |app| {
+        let now = fire_phase(app);
         if seen.last() != Some(&now) {
             seen.push(now);
         }
-        now == StepPhase::Ready
+        now == FirePhase::Ready
     });
-    assert!(seen.contains(&StepPhase::Absorbing(SORT)), "{seen:?}");
-    assert!(seen.contains(&StepPhase::Settling(SORT)), "{seen:?}");
+    assert!(seen.contains(&FirePhase::Absorbing(SORT)), "{seen:?}");
+    assert!(seen.contains(&FirePhase::Settling(SORT)), "{seen:?}");
     assert_eq!(version(&mut rig.app), 3);
     assert_eq!(
         epoch(&rig.app),
@@ -825,12 +836,9 @@ fn the_hold_follows_versions_that_start_over() {
         "no resync"
     );
     assert!(gaps_logged(&rig.app).is_empty());
-    let landing = rig
-        .lines
-        .notification_at("distributed")
-        .expect("distributed");
+    let launch = rig.lines.notification_at("launched").expect("launched");
     let answer = rig.lines.answer_at(&id).expect("the answer");
-    assert!(landing < answer, "{landing} {answer}");
+    assert!(launch < answer, "{launch} {answer}");
 }
 
 // ----- errors --------------------------------------------------------------------------
@@ -873,20 +881,20 @@ fn error_answers_become_protocol_errors() {
     assert_eq!(remote(&rig.app).token_value(token(1)), None);
     assert_eq!(phase(&rig.app), Phase::Live);
 
-    // A step the control plane gave up waiting for.
+    // A Fire the control plane gave up waiting for.
     rig.cp.on(
         "POST",
-        &net_path("/execution/step"),
+        &net_path("/execution/fire"),
         Answer::status(
             504,
-            json!({"detail": "The step had not landed after 15s.", "reason": "timeout"}),
+            json!({"detail": "The net did not answer within 15 seconds.", "reason": "timeout"}),
         ),
     );
-    request_step(&mut rig.app);
+    request_fire(&mut rig.app);
     update(&mut rig.app);
-    let id = lines.id_of("step");
-    rig.wait("the step's error", |app| {
-        lines.error_for(&id).is_some() && step_phase(app) == StepPhase::Ready
+    let id = lines.id_of("fire");
+    rig.wait("the Fire's error", |app| {
+        lines.error_for(&id).is_some() && fire_phase(app) == FirePhase::Ready
     });
     assert_eq!(lines.error_for(&id).expect("an error")["code"], "timeout");
     assert_eq!(mode(&rig.app), RunMode::Idle);
@@ -989,10 +997,10 @@ fn a_token_refused_on_a_request_ends_the_connection_in_its_words_and_closes_the_
     let mut rig = Rig::live(python_state(1));
     rig.cp.on(
         "POST",
-        &net_path("/execution/step"),
+        &net_path("/execution/fire"),
         Answer::status(401, json!({"detail": "Invalid or expired token"})),
     );
-    request_step(&mut rig.app);
+    request_fire(&mut rig.app);
     let reason = until_closed(&mut rig.app);
     assert_eq!(
         reason,
@@ -1003,33 +1011,33 @@ fn a_token_refused_on_a_request_ends_the_connection_in_its_words_and_closes_the_
         rig.stream.closed_within(Duration::from_millis(500)),
         "the ended transport's stream is still open"
     );
-    // No response line for the refused step, nothing asked after, and no
+    // No response line for the refused Fire, nothing asked after, and no
     // stream opened again, past the first reconnect's wait.
     let asked = rig.cp.requests().len();
     std::thread::sleep(Duration::from_millis(1500));
     idle(&mut rig.app, 10);
     assert_eq!(rig.cp.requests().len(), asked);
     assert_eq!(rig.cp.streams_opened(), 1);
-    assert_eq!(rig.lines.answer_at(&rig.lines.id_of("step")), None);
-    assert_eq!(step_phase(&rig.app), StepPhase::Ready);
+    assert_eq!(rig.lines.answer_at(&rig.lines.id_of("fire")), None);
+    assert_eq!(fire_phase(&rig.app), FirePhase::Ready);
     assert_eq!(mode(&rig.app), RunMode::Idle);
 }
 
 #[test]
-fn a_write_a_closed_net_refuses_with_409_is_that_requests_error_and_changes_nothing() {
+fn a_write_an_encapsulated_net_refuses_with_409_is_that_requests_error_and_changes_nothing() {
     let mut rig = Rig::live(python_state(1));
-    let detail = "Receiving is not a port of the net parcels: a write from outside a closed \
-                  net lands only at its ports";
+    let detail = "Staging Area is not a port of the net parcels: a write from outside an \
+                  encapsulated net lands only at its ports";
     rig.cp.on(
         "POST",
         &net_path("/inject"),
-        Answer::status(409, json!({"detail": detail, "reason": "closed_net"})),
+        Answer::status(409, json!({"detail": detail, "reason": "encapsulated_net"})),
     );
-    let before = tokens_of(&mut rig.app, RECEIVING);
+    let before = [RECEIVING, STAGING].map(|place| tokens_of(&mut rig.app, place));
     let id = remote_mut(&mut rig.app)
         .request(
             "inject",
-            json!({"place": "Receiving", "token": {"id": 99, "deferrals": 0}}),
+            json!({"place": "Staging Area", "token": {"id": 99, "deferrals": 0}}),
         )
         .expect("sent");
     let lines = rig.lines.clone();
@@ -1038,12 +1046,15 @@ fn a_write_a_closed_net_refuses_with_409_is_that_requests_error_and_changes_noth
     // runner's words, which the viewer logs as it logs a pipe's.
     assert_eq!(
         lines.error_for(&id),
-        Some(json!({"code": "closed_net", "message": detail}))
+        Some(json!({"code": "encapsulated_net", "message": detail}))
     );
     idle(&mut rig.app, 10);
     assert_eq!(phase(&rig.app), Phase::Live);
     assert_eq!(version(&mut rig.app), 0);
-    assert_eq!(tokens_of(&mut rig.app, RECEIVING), before);
+    assert_eq!(
+        [RECEIVING, STAGING].map(|place| tokens_of(&mut rig.app, place)),
+        before
+    );
     assert_eq!(remote(&rig.app).busy(), None);
     assert_eq!(remote(&rig.app).status(), "live");
 }
@@ -1171,7 +1182,7 @@ fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_and_the_
     let state = net_path("/execution/state");
     rig.cp.once("GET", &state, timed_out());
     rig.cp
-        .on("GET", &state, Answer::ok(python_state_with(1, 1, 2..=8, 7)));
+        .on("GET", &state, Answer::ok(python_state_with(1, 1, 2..=7, 6)));
     let before = tokens_of(&mut rig.app, RECEIVING);
     let places = read(&mut rig.app, |view| view.places().len());
     // A dropped stream: the reopen is a gap, and the state read after it
@@ -1191,7 +1202,7 @@ fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_and_the_
     // owes is asked in that frame, well before five seconds after the
     // refusal, and the event is not applied to a state that may have
     // missed others.
-    rig.event("launched", launched(1, 1));
+    rig.event("launched", launched(1, 1, 1));
     rig.wait("the words to go", |app| remote(app).busy().is_none());
     assert_eq!(remote(&rig.app).status(), "syncing");
     assert_eq!(lines.ids_sent("get_state").len(), 3);
@@ -1201,51 +1212,62 @@ fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_and_the_
     rig.wait("live again", |app| phase(app) == Phase::Live);
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),
-        (2..=8).map(token).collect::<Vec<_>>()
+        (2..=7).map(token).collect::<Vec<_>>()
     );
     assert_eq!(rig.cp.count("GET", &state), 3);
 }
 
+/// A `fire` the control plane did not get answered in time, the net busy
+/// with an inline body, is let go: not sent again, and Repeat Fire over.
+/// It goes on, and its launch and landing arrive on the stream as from
+/// outside. One the control plane did not send may be asked again, and
+/// goes: answered at its launch, its launch and landing then on the stream.
 #[test]
-fn a_step_a_busy_net_did_not_answer_is_let_go_and_its_effect_arrives_on_the_stream() {
+fn a_fire_a_busy_net_did_not_answer_is_let_go_and_its_effect_arrives_on_the_stream() {
     let mut rig = Rig::live(python_state(1));
-    let step = net_path("/execution/step");
-    rig.cp.on("POST", &step, timed_out());
-    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
-    rig.wait("the step to be let go", |app| {
-        step_phase(app) == StepPhase::Ready && remote(app).busy().is_some()
+    let fire = net_path("/execution/fire");
+    rig.cp.on("POST", &fire, timed_out());
+    *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+    rig.wait("the Fire to be let go", |app| {
+        fire_phase(app) == FirePhase::Ready && remote(app).busy().is_some()
     });
-    // Not sent again, Repeat Step over, and the net still live.
+    // Not sent again, Repeat Fire over, and the net still live.
     assert_eq!(mode(&rig.app), RunMode::Idle);
     idle(&mut rig.app, 30);
-    assert_eq!(rig.cp.count("POST", &step), 1);
+    assert_eq!(rig.cp.count("POST", &fire), 1);
     assert_eq!(phase(&rig.app), Phase::Live);
     assert_eq!(remote(&rig.app).status(), "live, the net is busy");
-    // The step went on: what it did arrives on the stream, and ends the
+    // The Fire went on: what it did arrives on the stream, and ends the
     // words.
-    rig.event("launched", launched(1, 1));
-    rig.event("distributed", distributed(9, 1, 2));
+    rig.event("launched", launched(1, 1, 1));
+    rig.event("landed", landed(1, 8, 1, 2));
     rig.wait("the firing", |app| version(app) == 2);
     assert_eq!(remote(&rig.app).busy(), None);
-    assert_eq!(read(&mut rig.app, |view| view.fired_count()), 1);
-    assert_eq!(rig.cp.count("POST", &step), 1);
+    assert_eq!(read(&mut rig.app, |view| view.counts().landed), 1);
+    assert_eq!(fire_phase(&rig.app), FirePhase::Ready, "not followed");
+    assert_eq!(rig.cp.count("POST", &fire), 1);
 
-    // A step not sent may be asked again, and goes.
-    rig.cp.on("POST", &step, net_busy());
-    request_step(&mut rig.app);
+    // A Fire not sent may be asked again, and goes.
+    rig.cp.on("POST", &fire, net_busy());
+    request_fire(&mut rig.app);
     rig.wait("the refusal", |app| {
-        step_phase(app) == StepPhase::Ready && remote(app).busy().is_some()
+        fire_phase(app) == FirePhase::Ready && remote(app).busy().is_some()
     });
-    rig.cp.on(
-        "POST",
-        &step,
-        Answer::ok(json!({"fired": false, "marking_version": 2, "running": false})),
-    );
-    request_step(&mut rig.app);
-    rig.wait("the second step's answer", |app| {
-        step_phase(app) == StepPhase::Ready && remote(app).busy().is_none()
+    rig.cp.on("POST", &fire, fire_answer(&[2], 3));
+    request_fire(&mut rig.app);
+    update(&mut rig.app);
+    rig.cp.wait_answered("POST", &fire, 3);
+    rig.event("launched", launched(2, 2, 3));
+    rig.event("landed", landed(2, 9, 2, 4));
+    let mut followed = false;
+    rig.wait("the second Fire's landing", |app| {
+        followed |= fire_phase(app) == FirePhase::Settling(SORT);
+        fire_phase(app) == FirePhase::Ready && version(app) == 4
     });
-    assert_eq!(rig.cp.count("POST", &step), 3);
+    assert!(followed, "the second Fire followed its firing");
+    assert_eq!(remote(&rig.app).busy(), None);
+    assert_eq!(read(&mut rig.app, |view| view.counts().landed), 2);
+    assert_eq!(rig.cp.count("POST", &fire), 3);
 }
 
 #[test]
@@ -1298,12 +1320,13 @@ fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_
     // The run, and its end, while the answer is on its way.
     rig.event(
         "launched",
-        json!({"transition": "Sort", "consumed": [["Receiving", "1"]],
+        json!({"firing": 1, "transition": "Sort",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
                "marking_version": 1, "running": true}),
     );
     rig.event(
         "execution_stopped",
-        json!({"reason": "no_fireable_transitions", "marking_version": 1, "running": false}),
+        json!({"reason": "no_enabled_transitions", "marking_version": 1, "running": false}),
     );
     let lines = rig.lines.clone();
     let id = lines.id_of("start");
@@ -1352,12 +1375,12 @@ fn an_inner_view_a_busy_net_refused_stays_and_is_read_again_later() {
 #[test]
 fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
     let mut rig = Rig::live(python_state(1));
-    rig.event("launched", launched(1, 1));
+    rig.event("launched", launched(1, 1, 1));
     rig.wait("the launch", |app| version(app) == 1);
     rig.cp.on(
         "GET",
         &net_path("/execution/state"),
-        Answer::ok(python_state_with(1, 1, 2..=8, 7)),
+        Answer::ok(python_state_with(1, 1, 2..=7, 6)),
     );
 
     // A dropped connection reopens from the last event seen, and the reopen
@@ -1404,7 +1427,7 @@ fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
     ));
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),
-        (2..=8).map(token).collect::<Vec<_>>()
+        (2..=7).map(token).collect::<Vec<_>>()
     );
 }
 
@@ -1420,7 +1443,7 @@ fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_o
     rig.cp.on(
         "GET",
         &state,
-        Answer::ok(python_state_with(1, 1, 2..=8, 7)).after(Duration::from_millis(400)),
+        Answer::ok(python_state_with(1, 1, 2..=7, 6)).after(Duration::from_millis(400)),
     );
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(1);
@@ -1430,8 +1453,8 @@ fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_o
     });
     // The launch the state reflects, then one made after the read, both on
     // the stream before the answer.
-    rig.event("launched", launched(1, 1));
-    rig.event("launched", launched(2, 2));
+    rig.event("launched", launched(1, 1, 1));
+    rig.event("launched", launched(2, 2, 2));
     rig.wait("the state and the newer launch", |app| {
         phase(app) == Phase::Live && sync(app) == 2 && version(app) == 2
     });
@@ -1439,7 +1462,7 @@ fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_o
     assert_eq!(version(&mut rig.app), 2);
     assert_eq!(
         tokens_of(&mut rig.app, RECEIVING),
-        (3..=8).map(token).collect::<Vec<_>>()
+        (3..=7).map(token).collect::<Vec<_>>()
     );
     assert_eq!(rig.cp.count("GET", &state), 2, "nothing read again");
     assert_mirror_exact(&mut rig.app);
@@ -1449,8 +1472,10 @@ fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_o
 
 #[test]
 fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
+    // Not the seed: Receiving holds 300 parcels, more than a state lists, so
+    // that the place is capped at its first 200.
     let mut rig = Rig::live(python_state_with(1, 0, 1..=200, 300));
-    rig.event("launched", launched(250, 1));
+    rig.event("launched", launched(1, 250, 1));
     let page = rig.wait_request("the page", |r| r.path() == net_path("/place-tokens"));
     assert_eq!(page.method, "GET");
     assert_eq!(
@@ -1475,7 +1500,7 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
     // A name is a body's field or a query's value, never a segment of the
     // route; an id lands in the path percent-encoded.
     remote_mut(&mut rig.app)
-        .request("disable", json!({"transition": "Dispatch Truck"}))
+        .request("switch_off", json!({"transition": "Dispatch Truck"}))
         .expect("sent");
     remote_mut(&mut rig.app)
         .request(
@@ -1492,12 +1517,12 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
             json!({"place": "Staging Area", "token": {"id": 9, "deferrals": 0}}),
         )
         .expect("sent");
-    let disable = rig
+    let switch_off = rig
         .cp
         .wait_request("the switch", |r| r.is("POST", &net_path("/disable")));
-    assert_eq!(disable.target, net_path("/disable"));
-    assert_eq!(disable.json(), json!({"transition": "Dispatch Truck"}));
-    assert_eq!(disable.header("content-type"), Some("application/json"));
+    assert_eq!(switch_off.target, net_path("/disable"));
+    assert_eq!(switch_off.json(), json!({"transition": "Dispatch Truck"}));
+    assert_eq!(switch_off.header("content-type"), Some("application/json"));
     let distinct = rig
         .cp
         .wait_request("the values", |r| r.is("POST", &net_path("/distinct")));
@@ -1524,14 +1549,16 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
     assert_eq!(inject.header("authorization"), Some(bearer().as_str()));
 }
 
+/// Over a relay requests run side by side: a `fire` the net is slow to
+/// answer, busy with an inline body, does not hold up a token fetched after
+/// it.
 #[test]
-fn a_slow_step_does_not_hold_up_a_token_fetched_after_it() {
+fn a_slow_fire_does_not_hold_up_a_token_fetched_after_it() {
     let mut rig = Rig::live(python_state(1));
     rig.cp.on(
         "POST",
-        &net_path("/execution/step"),
-        Answer::ok(json!({"fired": false, "marking_version": 0, "running": false}))
-            .after(Duration::from_secs(1)),
+        &net_path("/execution/fire"),
+        fire_answer(&[], 0).after(Duration::from_secs(1)),
     );
     rig.cp.on(
         "GET",
@@ -1541,10 +1568,10 @@ fn a_slow_step_does_not_hold_up_a_token_fetched_after_it() {
                           "kind": "json", "value": {"id": 1, "deferrals": 0}}),
         ),
     );
-    request_step(&mut rig.app);
+    request_fire(&mut rig.app);
     update(&mut rig.app);
     rig.cp
-        .wait_request("the step", |r| r.is("POST", &net_path("/execution/step")));
+        .wait_request("the Fire", |r| r.is("POST", &net_path("/execution/fire")));
     select(
         &mut rig.app,
         Selection::Token {
@@ -1553,17 +1580,17 @@ fn a_slow_step_does_not_hold_up_a_token_fetched_after_it() {
         },
     );
     rig.wait("both answers", |app| {
-        remote(app).token_value(token(1)).is_some() && step_phase(app) == StepPhase::Ready
+        remote(app).token_value(token(1)).is_some() && fire_phase(app) == FirePhase::Ready
     });
-    let step = rig
+    let fire = rig
         .lines
-        .answer_at(&rig.lines.id_of("step"))
-        .expect("the step's answer");
+        .answer_at(&rig.lines.id_of("fire"))
+        .expect("the Fire's answer");
     let fetched = rig
         .lines
         .answer_at(&rig.lines.id_of("get_token"))
         .expect("the token's answer");
-    assert!(fetched < step, "the token at {fetched}, the step at {step}");
+    assert!(fetched < fire, "the token at {fetched}, the Fire at {fire}");
 }
 
 // ----- inner nets ------------------------------------------------------------------------
@@ -1589,27 +1616,38 @@ const INNER: u64 = 4;
 /// one waiting, token 2.
 fn city(aboard: usize) -> Value {
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "transit", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": 1,
         "marking_version": CITY, "running": false,
         "topology": {
             "places": [
-                {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true, "nested": true},
+                {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true,
+                 "nested": true, "stepping": "inner_first"},
                 {"name": "Platform@Depot", "type_name": "alloc::string::String", "serializable": true},
             ],
-            "transitions": [{"name": "Board Depot"}],
-            "edges": [
-                {"place": "Platform@Depot", "transition": "Board Depot", "direction": "in", "kind": "take"},
-                {"place": "Depot", "transition": "Board Depot", "direction": "in", "kind": "mutate"},
+            "transitions": [wire_transition("Board Depot")],
+            "arcs": [
+                {"name": "passenger", "place": "Platform@Depot", "transition": "Board Depot",
+                 "direction": "in", "does": "take"},
+                {"name": "vehicle", "place": "Depot", "transition": "Board Depot",
+                 "direction": "in", "does": "take", "reaches": [{"place": "Door"}]},
+                {"name": "vehicle", "place": "Depot", "transition": "Board Depot",
+                 "direction": "out", "count": 1},
             ],
+            "tie_break": "first_declared",
         },
-        "transitions": {"Board Depot": {"enabled": true, "fireable": true, "in_flight": false}},
+        "transitions": {"Board Depot": {"switched_on": true, "enabled": true, "reserved": [], "in_flight": [], "between_tries": [],
+                                        "enabling_degree": 1, "waiting_for_free_token": false,
+                                        "firable": true, "waiting_for_thread": false,
+                                        "counts": {"reserved": 3, "launched": 3, "landed": 3, "failed": 0}}},
         "marking": {"places": {
             "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1",
                 "nets": [{"name": "cabin", "nested_id": CABIN, "path": cabin_path(),
                           "template": "Cabin", "count": aboard}]}]},
             "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"P9\""}]},
         }},
-        "progress": {"step_count": 3, "last_fired": "Board Depot", "fired_counts": {"Board Depot": 3}},
+        "progress": {"counts": {"reserved": 3, "launched": 3, "landed": 3, "failed": 0}, "last_landed": "Board Depot",
+                     "last_progress_at": "2026-12-07T10:00:00Z"},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -1624,7 +1662,7 @@ fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
         json!({"count": ids.len(), "tokens": tokens})
     };
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
         "marking_version": version, "running": false,
         "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
         "topology": {
@@ -1632,15 +1670,22 @@ fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
                 {"name": "Door", "type_name": "alloc::string::String", "serializable": true},
                 {"name": "Seats", "type_name": "alloc::string::String", "serializable": true},
             ],
-            "transitions": [{"name": "Sit"}],
-            "edges": [
-                {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
-                {"place": "Seats", "transition": "Sit", "direction": "out"},
+            "transitions": [wire_transition("Sit")],
+            "arcs": [
+                {"name": "passenger", "place": "Door", "transition": "Sit", "direction": "in",
+                 "does": "take"},
+                {"name": "seats", "place": "Seats", "transition": "Sit", "direction": "out", "count": 1},
             ],
+            "tie_break": "first_declared",
         },
-        "transitions": {"Sit": {"enabled": true, "fireable": !door.is_empty(), "in_flight": false}},
+        "transitions": {"Sit": {"switched_on": true, "enabled": !door.is_empty(), "reserved": [], "in_flight": [], "between_tries": [],
+                                "enabling_degree": u32::from(!door.is_empty()),
+                                "waiting_for_free_token": false, "firable": !door.is_empty(), "waiting_for_thread": false,
+                                "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}}},
         "marking": {"places": {"Door": listed(door), "Seats": listed(seats)}},
-        "progress": {"step_count": 0, "last_fired": null, "fired_counts": {}},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}, "last_landed": null,
+                     "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -1731,12 +1776,14 @@ fn a_descent_reads_the_inner_net_by_its_nested_id_and_its_events_reach_the_view(
     // own versions, while the city's own events still reach the city.
     rig.nested(
         "launched",
-        json!({"transition": "Sit", "consumed": [["Door", "1"]],
+        json!({"firing": 1, "transition": "Sit",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "1", "does": "take"}],
                "marking_version": INNER + 1, "running": false}),
     );
     rig.nested(
-        "distributed",
-        json!({"transition": "Sit", "produced": [["Seats", "3", "\"P1\""]],
+        "landed",
+        json!({"firing": 1, "transition": "Sit",
+               "produced": [{"arc": "seats", "place": "Seats", "id": "3", "label": "\"P1\""}],
                "duration_ms": 0.2, "marking_version": INNER + 2, "running": false}),
     );
     rig.event(
@@ -1862,7 +1909,9 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
     // the next firing of the city does not claim it.
     rig.event(
         "launched",
-        json!({"transition": "Board Depot", "consumed": [["Platform@Depot", "2"]],
+        json!({"firing": 1, "transition": "Board Depot",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
+                           "does": "take"}],
                "marking_version": CITY + 1, "running": true}),
     );
     rig.wait("the city's firing", |app| version(app) == CITY + 1);
@@ -1873,9 +1922,10 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
 
 // ----- subnet places over the stream ---------------------------------------------
 
-/// A hero's label, as the Python runner writes it.
+/// A hero's label, as the Python runner writes it: a hero of no
+/// experience who has not fought yet.
 fn hero_label(name: &str) -> String {
-    format!("{{\"name\":\"{name}\",\"fought\":false}}")
+    format!("{{\"name\":\"{name}\",\"xp\":0,\"fought\":false}}")
 }
 
 /// A place of the conformance net `levels` (protocol §11) whose tokens are
@@ -1884,53 +1934,107 @@ fn hero_place(name: &str) -> Value {
     json!({"name": name, "type_name": "Hero", "serializable": true})
 }
 
-/// The world of `levels` as the relay serves it, Ada at the door, with one
-/// level, `Level 1`, a subnet place whose ports are `Lobby` and `Exit Hall`
-/// (protocol §12.7).
+/// An arc of `levels`: every one is named `hero`, and each input takes one.
+fn hero_arc(place: Value, transition: &str, direction: &str) -> Value {
+    let mut arc = json!({"name": "hero", "transition": transition, "direction": direction});
+    match place {
+        Value::String(place) => arc["place"] = json!(place),
+        pair => {
+            arc["place"] = pair["place"].clone();
+            arc["port"] = pair["port"].clone();
+        }
+    }
+    if direction == "in" {
+        arc["does"] = json!("take");
+    } else {
+        arc["count"] = json!(1);
+    }
+    arc
+}
+
+/// The world of `levels` as the relay serves it when loaded (protocol
+/// §12.7): Ada, Bram and Cato at the door, and two levels, subnet places
+/// whose ports are `Lobby` and `Exit Hall`, empty.
 fn levels_world() -> Value {
+    let level = |name: &str| {
+        json!({"name": name, "type_name": "Level", "subnet": true, "stepping": "inner_first",
+               "ports": [hero_place("Lobby"), hero_place("Exit Hall")]})
+    };
+    let port = |level: &str, port: &str| json!({"place": level, "port": port});
+    let empty = |nested_id: &str, name: &str| {
+        json!({"subnet": {"nested_id": nested_id, "path": [{"place": name}],
+                          "template": "Level", "count": 0},
+               "ports": {"Lobby": {"count": 0, "tokens": []},
+                         "Exit Hall": {"count": 0, "tokens": []}}})
+    };
+    let hero = |id: &str, name: &str| json!({"id": id, "label": hero_label(name)});
     json!({
-        "protocol_version": 2, "runtime": "python", "net": "levels", "generation": 1,
+        "protocol_version": 3, "runtime": "python", "net": "levels", "generation": 1,
         "marking_version": 0, "running": false,
         "topology": {
-            "places": [hero_place("Door"),
-                       {"name": "Level 1", "type_name": "Level", "subnet": true,
-                        "stepping": "inner_first",
-                        "ports": [hero_place("Lobby"), hero_place("Exit Hall")]}],
-            "transitions": [{"name": "Enter"}],
-            "edges": [
-                {"place": "Door", "transition": "Enter", "direction": "in", "kind": "take"},
-                {"place": "Level 1", "port": "Lobby", "transition": "Enter", "direction": "out"},
+            "places": [hero_place("Door"), level("Level 1"), level("Level 2"),
+                       hero_place("Outside")],
+            "transitions": [wire_transition("Enter"), wire_transition("Climb"),
+                            wire_transition("Leave")],
+            "arcs": [
+                hero_arc(json!("Door"), "Enter", "in"),
+                hero_arc(port("Level 1", "Lobby"), "Enter", "out"),
+                hero_arc(port("Level 1", "Exit Hall"), "Climb", "in"),
+                hero_arc(port("Level 2", "Lobby"), "Climb", "out"),
+                hero_arc(port("Level 2", "Exit Hall"), "Leave", "in"),
+                hero_arc(json!("Outside"), "Leave", "out"),
             ],
+            "tie_break": "first_declared",
         },
+        "transitions": {},
         "marking": {"places": {
-            "Door": {"count": 1, "tokens": [{"id": "1", "label": hero_label("Ada")}]},
-            "Level 1": {"subnet": {"nested_id": "1", "path": [{"place": "Level 1"}],
-                                   "template": "Level", "count": 0},
-                        "ports": {"Lobby": {"count": 0, "tokens": []},
-                                  "Exit Hall": {"count": 0, "tokens": []}}},
+            "Door": {"count": 3,
+                     "tokens": [hero("1", "Ada"), hero("2", "Bram"), hero("3", "Cato")]},
+            "Level 1": empty("1", "Level 1"),
+            "Level 2": empty("2", "Level 2"),
+            "Outside": {"count": 0, "tokens": []},
         }},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                     "last_landed": null, "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
-/// The level's own state, which the relay answers by its nested id.
+/// Level 1's own state, which the relay answers by its nested id: `Walk
+/// In`, `Fight` back into the arena for a hero who has not fought, and
+/// `Win` on to the exit hall for one who has.
 fn levels_level() -> Value {
     let port = |name: &str| {
         let mut place = hero_place(name);
         place["port"] = json!(true);
         place
     };
+    let filtered = |transition: &str, filter: &str| {
+        let mut arc = hero_arc(json!("Arena"), transition, "in");
+        arc["filter"] = json!({"function": filter});
+        arc
+    };
     json!({
-        "protocol_version": 2, "runtime": "python", "net": "Level 1", "generation": 1,
+        "protocol_version": 3, "runtime": "python", "net": "Level 1", "generation": 1,
         "marking_version": 0, "running": false,
         "path": [{"place": "Level 1"}], "nested_id": "1", "template": "Level",
         "topology": {"places": [port("Lobby"), hero_place("Arena"), port("Exit Hall")],
-                     "transitions": [{"name": "Walk In"}],
-                     "edges": [{"place": "Lobby", "transition": "Walk In", "direction": "in",
-                                "kind": "take"},
-                               {"place": "Arena", "transition": "Walk In", "direction": "out"}]},
+                     "transitions": [wire_transition("Walk In"), wire_transition("Fight"),
+                                     wire_transition("Win")],
+                     "arcs": [hero_arc(json!("Lobby"), "Walk In", "in"),
+                              hero_arc(json!("Arena"), "Walk In", "out"),
+                              filtered("Fight", "has_not_fought"),
+                              hero_arc(json!("Arena"), "Fight", "out"),
+                              filtered("Win", "has_fought"),
+                              hero_arc(json!("Exit Hall"), "Win", "out")],
+                     "tie_break": "first_declared"},
+        "transitions": {},
         "marking": {"places": {"Lobby": {"count": 0, "tokens": []},
                                "Arena": {"count": 0, "tokens": []},
                                "Exit Hall": {"count": 0, "tokens": []}}},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                     "last_landed": null, "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -1978,13 +2082,15 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
     // `Enter`, told by the world: both views at the values given.
     rig.event(
         "launched",
-        json!({"transition": "Enter", "consumed": [["Door", "1"]],
+        json!({"firing": 1, "transition": "Enter",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Door", "id": "1", "does": "take"}],
                "marking_version": 1, "running": false}),
     );
     rig.event(
-        "distributed",
-        json!({"transition": "Enter",
-               "produced": [[{"place": "Level 1", "port": "Lobby"}, "1", hero_label("Ada")]],
+        "landed",
+        json!({"firing": 1, "transition": "Enter",
+               "produced": [{"arc": "hero", "place": "Level 1", "port": "Lobby", "id": "1",
+                             "label": hero_label("Ada")}],
                "duration_ms": 0.4, "subnet_marking_versions": {"Level 1": 1},
                "marking_version": 2, "running": false}),
     );
@@ -2005,7 +2111,8 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
         (json!([{"place": "Level 1"}]), "1"),
         (
             "launched",
-            json!({"transition": "Walk In", "consumed": [["Lobby", "1"]],
+            json!({"firing": 1, "transition": "Walk In",
+                   "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Lobby", "id": "1", "does": "take"}],
                    "outer_marking_version": 3, "marking_version": 2, "running": false}),
         ),
         3,
@@ -2032,7 +2139,8 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
     remote_mut(&mut rig.app)
         .request(
             "inject",
-            json!({"place": "Level 1", "port": "Lobby", "token": {"name": "Bram", "fought": false}}),
+            json!({"place": "Level 1", "port": "Lobby",
+                   "token": {"name": "Dee", "xp": 0, "fought": false}}),
         )
         .expect("sent");
     let page = rig
@@ -2050,7 +2158,8 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
         .wait_request("the injection", |r| r.is("POST", &net_path("/inject")));
     assert_eq!(
         inject.json(),
-        json!({"place": "Level 1", "port": "Lobby", "token": {"name": "Bram", "fought": false}})
+        json!({"place": "Level 1", "port": "Lobby",
+                   "token": {"name": "Dee", "xp": 0, "fought": false}})
     );
 }
 
@@ -2088,7 +2197,7 @@ impl InnerRelay {
                 return Answer::ok(city(2));
             }
             let fares: Option<Vec<String>> = held.held(CABIN).map(|filter| {
-                filter["clauses"][0]["values"]
+                filter["values"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -2131,7 +2240,7 @@ impl InnerRelay {
 fn keyed_cabin(fares: Option<&[String]>) -> Value {
     let mut state = cabin(INNER, &[], &[]);
     for place in state["topology"]["places"].as_array_mut().expect("places") {
-        place["key_names"] = json!(["fare"]);
+        place["keys"] = json!([{"name": "fare", "kind": "string"}]);
     }
     let tokens = [
         json!({"id": "1", "label": "\"P1\"", "keys": {"fare": "adult"}}),
@@ -2166,7 +2275,7 @@ fn a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it()
         filter.toggle("fare", "child".into());
         filter.projected = true;
     }
-    let children = json!({"clauses": [{"key": "fare", "values": ["child"]}]});
+    let children = json!({"function": "one_of", "key": "fare", "values": ["child"]});
     let set = rig.wait_request("the cabin's filter", |r| r.is("POST", &route));
     assert_eq!(set.json(), json!({"filter": children, "nested_id": CABIN}));
     rig.wait("the cabin projected", |app| {
@@ -2218,7 +2327,7 @@ fn a_lost_inner_filter_beside_a_stale_outer_one_is_set_again_and_the_outer_one_c
         filter.toggle("fare", "child".into());
         filter.projected = true;
     }
-    let children = json!({"clauses": [{"key": "fare", "values": ["child"]}]});
+    let children = json!({"function": "one_of", "key": "fare", "values": ["child"]});
     rig.wait("the cabin projected", |app| {
         remote(app).is_projected() && tokens_of(app, DOOR) == [token(2)]
     });
@@ -2228,7 +2337,7 @@ fn a_lost_inner_filter_beside_a_stale_outer_one_is_set_again_and_the_outer_one_c
     // holds one on the city that this connection does not project (a
     // clear that never reached it). The reopened stream says so, in one
     // line for the net.
-    let stale = json!({"clauses": [{"key": "line", "values": ["9"]}]});
+    let stale = json!({"function": "equal", "key": "line", "value": "9"});
     relay.hold_only(&[(None, stale.clone())]);
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(1);
@@ -2236,7 +2345,7 @@ fn a_lost_inner_filter_beside_a_stale_outer_one_is_set_again_and_the_outer_one_c
         r.path() == events_path() && r.param("after") == Some(START_SEQ.to_string())
     });
     rig.stream
-        .send_unnumbered(&projection_event(NET, &[(None, stale)]));
+        .send_unnumbered(&projection_event(NET, &[(None, json!({"filter": stale}))]));
 
     // The cabin's filter set again by its nested id, the city's cleared,
     // in either order.
@@ -2336,25 +2445,35 @@ fn zoo(version: u64, classes: Option<&[String]>) -> Value {
         marking.insert(habitat.to_string(), place);
     }
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "wildlife", "generation": 1,
         "marking_version": version, "running": false,
         "topology": {
             "places": [
                 {"name": "Forest", "type_name": "wildlife::Species", "serializable": true,
-                 "key_names": ["species", "class"]},
+                 "keys": [{"name": "species", "kind": "string"},
+                          {"name": "class", "kind": "string"}]},
                 {"name": "Wetland", "type_name": "wildlife::Species", "serializable": true,
-                 "key_names": ["species", "class"]},
+                 "keys": [{"name": "species", "kind": "string"},
+                          {"name": "class", "kind": "string"}]},
             ],
-            "transitions": [{"name": "Migrate"}],
-            "edges": [
-                {"place": "Forest", "transition": "Migrate", "direction": "in",
-                 "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
-                {"place": "Wetland", "transition": "Migrate", "direction": "out"},
+            "transitions": [wire_transition("Migrate")],
+            "arcs": [
+                {"name": "species", "place": "Forest", "transition": "Migrate", "direction": "in",
+                 "does": "take",
+                 "filter": {"function": "equal", "key": "class", "value": "Bird"}},
+                {"name": "wetland", "place": "Wetland", "transition": "Migrate",
+                 "direction": "out", "count": 1},
             ],
+            "tie_break": "first_declared",
         },
-        "transitions": {"Migrate": {"enabled": true, "fireable": true, "in_flight": false}},
+        "transitions": {"Migrate": {"switched_on": true, "enabled": true, "reserved": [], "in_flight": [], "between_tries": [],
+                                    "enabling_degree": 1, "waiting_for_free_token": false,
+                                    "firable": true, "waiting_for_thread": false,
+                                    "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}}},
         "marking": {"places": marking},
-        "progress": {"step_count": 0, "fired_counts": {}},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                     "last_landed": null, "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -2394,7 +2513,7 @@ impl Relay {
     /// The classes the held filter lets through, if one is held.
     fn classes(&self) -> Option<Vec<String>> {
         let filter = self.filter.lock().expect("not poisoned").clone()?;
-        let values = filter["clauses"][0]["values"].as_array()?.clone();
+        let values = filter["values"].as_array()?.clone();
         Some(
             values
                 .iter()
@@ -2430,7 +2549,7 @@ fn counted(app: &mut App, place: PlaceId) -> (usize, Option<usize>) {
 }
 
 fn mammals() -> Value {
-    json!({"clauses": [{"key": "class", "values": ["Mammal"]}]})
+    json!({"function": "one_of", "key": "class", "values": ["Mammal"]})
 }
 
 /// The zoo live, projected through the Mammal toggle over the relay, its
@@ -2564,18 +2683,18 @@ fn a_projection_goes_through_the_filter_route_and_its_counts_are_kept_true() {
 }
 
 #[test]
-fn a_param_clause_is_refused_by_the_relay_and_said_on_the_status_line() {
+fn a_filter_naming_a_parameter_is_refused_by_the_relay_and_said_on_the_status_line() {
     let mut rig = Rig::live(zoo(0, None));
     Relay::serve(&rig.cp, 0, Duration::ZERO);
     {
         let mut filter = token_filter(&mut rig.app);
-        filter.filter = Filter::default().key_is_param("class", "season");
+        filter.query = Query::from(Filter::equal("class", Parameter::named("season")));
         filter.projected = true;
     }
     let filter = rig.wait_request("the filter", |r| r.is("POST", &net_path("/filter")));
     assert_eq!(
         filter.json(),
-        json!({"filter": {"clauses": [{"key": "class", "param": "season"}]}})
+        json!({"filter": {"function": "equal", "key": "class", "parameter": "season"}})
     );
     let id = rig.lines.id_of("set_filter");
     let lines = rig.lines.clone();
@@ -2617,8 +2736,10 @@ fn a_stream_that_says_the_filter_stands_is_believed_and_one_that_lost_it_gets_it
     assert_eq!(reopened.param("client"), Some(rig.client.clone()));
     rig.stream
         .send_unnumbered(&projection_event(OTHER_NET, &[]));
-    rig.stream
-        .send_unnumbered(&projection_event(NET, &[(None, mammals())]));
+    rig.stream.send_unnumbered(&projection_event(
+        NET,
+        &[(None, json!({"filter": mammals()}))],
+    ));
     rig.wait("the refetch after the reopen", |app| {
         sync(app) == 3 && phase(app) == Phase::Live
     });
@@ -2689,10 +2810,14 @@ fn a_filter_the_relay_holds_for_a_connection_that_projects_nothing_is_cleared() 
     relay.hold(mammals());
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(1);
-    rig.stream
-        .send_unnumbered(&projection_event(OTHER_NET, &[(None, mammals())]));
-    rig.stream
-        .send_unnumbered(&projection_event(NET, &[(None, mammals())]));
+    rig.stream.send_unnumbered(&projection_event(
+        OTHER_NET,
+        &[(None, json!({"filter": mammals()}))],
+    ));
+    rig.stream.send_unnumbered(&projection_event(
+        NET,
+        &[(None, json!({"filter": mammals()}))],
+    ));
     let cleared = rig.wait_request("the clear", |r| r.is("POST", &route));
     assert_eq!(cleared.json(), json!({}));
     assert_eq!(cleared.param("client"), Some(rig.client.clone()));
@@ -2778,14 +2903,14 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
         "POST",
         &route,
         Answer::ok(
-            json!({"status": "nothing", "reason": "Change is not fireable",
+            json!({"status": "nothing", "reason": "Change is not enabled",
                           "marking_version": 0}),
         ),
     );
     let answer = press(&mut rig.app, "change", ControlValue::None, PATIENCE);
     assert_eq!(
         (answer.status, answer.reason.as_deref()),
-        (PressStatus::Nothing, Some("Change is not fireable"))
+        (PressStatus::Nothing, Some("Change is not enabled"))
     );
     let sent = rig.cp.wait_answered("POST", &route, 1);
     assert_eq!(
@@ -2810,12 +2935,12 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
     assert_eq!(rig.lines.answer_at(&id), None, "the answer is held");
     rig.event(
         "added",
-        json!({"place": "Receiving", "id": "9", "label": "Taxi",
+        json!({"place": "Receiving", "id": "8", "label": "Taxi",
                "marking_version": 1, "running": false}),
     );
     let answer = press_answer(&mut rig.app, "car", PATIENCE);
     assert_eq!((answer.status, answer.reason), (PressStatus::Pressed, None));
-    assert_eq!(read(&mut rig.app, |view| view.count(RECEIVING)), 9);
+    assert_eq!(read(&mut rig.app, |view| view.count(RECEIVING)), 8);
 
     rig.cp.once(
         "POST",
@@ -2839,12 +2964,12 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
 
 // ----- a real server -----------------------------------------------------------------------
 
-/// Goes live on a real server's net, takes one step, resets it, and says
+/// Goes live on a real server's net, fires it once, resets it, and says
 /// what it saw. Skips unless `PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID`
 /// and `PETRITYPE_TOKEN` (of scope `operate`) are set and the net is
 /// loaded.
 #[test]
-fn a_real_server_goes_live_steps_and_resets() {
+fn a_real_server_goes_live_fires_and_resets() {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let (Some(server), Some(net), Some(token)) = (
         var("PETRITYPE_SERVER_URL"),
@@ -2871,7 +2996,7 @@ fn a_real_server_goes_live_steps_and_resets() {
                 !matches!(phase(app), Phase::Closed(_)) && started.elapsed() < 6 * PATIENCE,
                 "waiting for {what}: phase {:?}, stepper {:?}",
                 phase(app),
-                step_phase(app)
+                fire_phase(app)
             );
             std::thread::sleep(NAP);
         }
@@ -2887,14 +3012,14 @@ fn a_real_server_goes_live_steps_and_resets() {
         remote(&app).marking_version()
     );
 
-    request_step(&mut app);
+    request_fire(&mut app);
     update(&mut app);
-    patient(&mut app, "the step", |app| {
-        step_phase(app) == StepPhase::Ready
+    patient(&mut app, "the Fire", |app| {
+        fire_phase(app) == FirePhase::Ready
     });
     eprintln!(
-        "stepped: fired {}, version {}",
-        read(&mut app, |view| view.fired_count()),
+        "fired: landed {}, version {}",
+        read(&mut app, |view| view.counts().landed),
         remote(&app).marking_version()
     );
 
@@ -2923,8 +3048,10 @@ fn a_real_server_goes_live_steps_and_resets() {
 /// Presses a real server's net's controls and says what it answered: a
 /// control the net does not declare, which the runtime refuses with
 /// `unknown_control`, and the net's first button, if it has one, which the
-/// runtime runs or answers `nothing`. Skips as the test above does, and
-/// when the net declares no control (its runtime may predate them).
+/// runtime runs; or, for one that fires, refuses with why its transition
+/// cannot launch (protocol §6.6), and for any other may answer `nothing`.
+/// Skips as the test above does, and when the net declares no control (its
+/// runtime may predate them).
 #[test]
 fn a_real_server_presses_a_control() {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
@@ -2975,10 +3102,26 @@ fn a_real_server_presses_a_control() {
     {
         let version = remote(&app).marking_version();
         let answer = press(&mut app, &button.name, ControlValue::None, 6 * PATIENCE);
-        assert!(
-            matches!(answer.status, PressStatus::Pressed | PressStatus::Nothing),
-            "{answer:?}"
-        );
+        let fires = button.action == Some(Action::Fire);
+        let launch_refused = |code: &str| {
+            matches!(
+                code,
+                "function_still_running"
+                    | "net_held"
+                    | "not_enabled"
+                    | "outranked"
+                    | "tokens_being_read"
+                    | "carrier_busy"
+                    | "waiting_for_thread"
+                    | "thread_unavailable"
+            )
+        };
+        match &answer.status {
+            PressStatus::Pressed => {}
+            PressStatus::Nothing if !fires => {}
+            PressStatus::Error(code) if fires && launch_refused(code) => {}
+            _ => panic!("{answer:?}"),
+        }
         eprintln!(
             "pressed {}: {:?} {:?}, version {version} to {}",
             button.name,

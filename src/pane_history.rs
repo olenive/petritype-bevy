@@ -34,7 +34,7 @@ use crate::mirror::TOKEN_Z;
 use crate::pane::Pane;
 use crate::remote::InnerViewId;
 use crate::thumbnail::{Activities, History, HistoryMode, RecordSettings, entry_highlights};
-use crate::view::{Departing, InPane, PlaceState, TokenColour, TokenView};
+use crate::view::{Departing, InPane, PlaceState, TokenFill, TokenView};
 
 /// What a pane's status line says while the panes follow the history and
 /// its net has no history to draw it from: it never did anything that the
@@ -315,17 +315,18 @@ pub(crate) fn follow_pane_tokens(
         for &place in pane.index().places.keys() {
             let count = fold.activity.place(place).map_or(0, |p| p.count);
             let layout = pane.layout();
+            let named = fold.tokens.tokens(place);
             for slot in 0..crate::history_view::drawn(layout, place, count) {
                 let Some(at) = layout.position_of_token(place, slot) else {
                     continue;
                 };
                 let at = at.to_bevy().extend(TOKEN_Z);
-                let wanted = fold.tokens.tokens(place).get(slot).map(|&token| {
+                let wanted = named.get(slot).map(|&token| {
                     let look = fold.tokens.look(token);
                     HistoryToken {
                         token,
                         label: look.map(|look| look.label.clone()),
-                        colour: look.and_then(|look| look.colour).map(
+                        fill: look.and_then(|look| look.fill).map(
                             |petritype::style::Rgb(red, green, blue)| {
                                 Color::srgb_u8(red, green, blue)
                             },
@@ -338,12 +339,12 @@ pub(crate) fn follow_pane_tokens(
                     Some((entity, named, translation)) => {
                         let mut disc = commands.entity(entity);
                         if named != wanted.as_ref() {
-                            match wanted.as_ref().and_then(|token| token.colour) {
+                            match wanted.as_ref().and_then(|token| token.fill) {
                                 Some(colour) => {
-                                    disc.insert(TokenColour(colour));
+                                    disc.insert(TokenFill(colour));
                                 }
                                 None => {
-                                    disc.remove::<TokenColour>();
+                                    disc.remove::<TokenFill>();
                                 }
                             }
                             match wanted {
@@ -368,8 +369,8 @@ pub(crate) fn follow_pane_tokens(
                             ChildOf(root),
                             Name::new("pane history disc"),
                         ));
-                        if let Some(colour) = wanted.as_ref().and_then(|token| token.colour) {
-                            disc.insert(TokenColour(colour));
+                        if let Some(colour) = wanted.as_ref().and_then(|token| token.fill) {
+                            disc.insert(TokenFill(colour));
                         }
                         if let Some(token) = wanted {
                             disc.insert(token);

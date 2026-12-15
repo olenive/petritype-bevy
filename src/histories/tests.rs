@@ -6,17 +6,24 @@ use std::time::Duration;
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::time::TimeUpdateStrategy;
-use petritype::{BuildError, NetBuilder, TakeEdge};
+use petritype::{BuildError, Lent, NetBuilder, NetError, PassOn, Reach, TakeArc};
 
 use super::*;
 use crate::inner_nets::InnerNetsMut;
 use crate::mirror::{MirrorPlugin, NetRes};
 use crate::reset::{NetFactory, ResetNet};
-use crate::run::{Executor, Pace, StepPhase, Stepper};
+use crate::run::{Executor, FiringPhase, Pace, Stepper};
 use crate::thumbnail::{History, HistoryMode, ThumbnailPlugin};
 
 /// How much time one update takes, as far as the app is concerned.
 const FRAME: Duration = Duration::from_millis(16);
+
+/// The conformance net `transit` as petritype-rs defines it (protocol §11).
+#[cfg(feature = "serde")]
+#[path = "../../../petritype-rs/petritype/examples/transit/net.rs"]
+#[allow(dead_code, unreachable_pub)]
+#[rustfmt::skip]
+mod transit_net;
 
 const DEPOT: PlaceId = PlaceId::new(0);
 const ROAD: PlaceId = PlaceId::new(1);
@@ -31,61 +38,47 @@ fn cabin(aboard: u32) -> Net {
     let seats = b.place::<String>("Seats");
     b.port(door);
     b.seed(door, (1..=aboard).map(|n| format!("passenger {n}")));
-    b.transition("Sit", (TakeEdge(door),), (seats,), |p: String| {
-        (format!("{p}, seated"),)
-    });
+    b.transition(
+        "Sit",
+        (TakeArc::new(door).named("p"),),
+        (seats.named("seats"),),
+        |p: Lent<String>| (format!("{p}, seated"),),
+    );
     b.build().expect("the cabin builds")
 }
 
 /// A city, resettable: two buses at `Depot`, the first with two passengers
 /// at its door, the second with none, and `Depart`, which takes a bus to
 /// `Road` once the cabins are at rest (inner first, the default). It
-/// declares itself open, so that the program takes a bus away and puts a
+/// declares itself exposed, so that the program takes a bus away and puts a
 /// passenger on a cabin's door from outside.
 fn city() -> Result<Net, BuildError> {
     let mut b = NetBuilder::new();
     b.resettable();
-    b.open();
+    b.exposed();
     let depot = b.place_nested::<Net>("Depot");
     let road = b.place_nested::<Net>("Road");
     b.seed(depot, [cabin(2), cabin(0)]);
-    b.transition("Depart", (TakeEdge(depot),), (road,), |bus: Net| (bus,));
+    b.transition(
+        "Depart",
+        (TakeArc::new(depot).named("bus"),),
+        (road.named("road").passing_on("bus"),),
+        |bus: Lent<Net>| (bus.pass_on(),),
+    );
     b.build()
 }
 
-/// A level of a world: heroes come in by its `Lobby` port, `Fight` takes
-/// them to its `Arena` and `Win` to its `Exit Hall` port.
-fn level() -> Net {
-    let mut b = NetBuilder::new();
-    let lobby = b.place::<u32>("Lobby");
-    let arena = b.place::<u32>("Arena");
-    let exit = b.place::<u32>("Exit Hall");
-    b.port(lobby);
-    b.port(exit);
-    b.transition("Fight", (TakeEdge(lobby),), (arena,), |n: u32| (n,));
-    b.transition("Win", (TakeEdge(arena),), (exit,), |n: u32| (n,));
-    b.build().expect("the level builds")
+/// The conformance net `levels` as seeded: Ada, Bram and Cato at the
+/// `Door`, whom `Enter` takes into the lobby of `Level 1`.
+fn levels() -> Net {
+    crate::levels_net::build_levels().expect("the levels build")
 }
-
-/// A world of one level, two heroes at its `Door`, whom `Enter` takes into
-/// the level's lobby and `Leave` from its exit hall to `Outside`.
-fn world() -> Net {
-    let mut b = NetBuilder::new();
-    let door = b.place::<u32>("Door");
-    let outside = b.place::<u32>("Outside");
-    let level = b.subnet_place("Level", level());
-    let lobby = b.port_of::<u32>(level, "Lobby");
-    let exit = b.port_of::<u32>(level, "Exit Hall");
-    b.seed(door, 1..=2);
-    b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
-    b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
-    b.build().expect("the world builds")
-}
-const LEVEL: PlaceId = PlaceId::new(2);
+/// `Level 1` of `levels`, and its lobby in its own ids.
+const LEVEL: PlaceId = PlaceId::new(1);
 const LOBBY: PlaceId = PlaceId::new(0);
 
-/// The mirror and the thumbnail on `net` in process, bodies inline, moves
-/// instant, a step of the history changing the discs at once.
+/// The mirror and the thumbnail on `net` in process, each frame waiting
+/// for its bodies, moves instant, a step of the history changing the discs at once.
 fn app_on(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -93,7 +86,7 @@ fn app_on(net: Net) -> App {
         .add_plugins((MirrorPlugin, ThumbnailPlugin))
         .insert_resource(NetRes(net))
         .insert_resource(NetFactory::new(city))
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -105,13 +98,13 @@ fn app_on(net: Net) -> App {
 
 /// One step, played out: a firing of the net or of a net inside it.
 fn step(app: &mut App) {
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     for _ in 0..8 {
         app.update();
     }
     assert_eq!(
         app.world().resource::<Stepper>().phase(),
-        StepPhase::Ready,
+        FiringPhase::Ready,
         "the step is over"
     );
 }
@@ -185,11 +178,12 @@ fn a_net_never_shown_has_a_history_from_its_first_event_and_an_idle_one_none() {
     assert_eq!(histories(&app).len(), 1, "the city's alone, nothing fired");
     step(&mut app);
     // The first cabin sat a passenger, unseen: its history begins on the
-    // state before it, two at the door, and holds the firing.
+    // state before it, two at the door, and holds the firing's launch and
+    // landing.
     let log = histories(&app)
         .log(Some(&first))
         .expect("the first cabin's");
-    assert_eq!(log.len(), 1);
+    assert_eq!(log.len(), 2);
     assert_eq!(
         log.base().count(DOOR),
         2,
@@ -197,8 +191,11 @@ fn a_net_never_shown_has_a_history_from_its_first_event_and_an_idle_one_none() {
     );
     assert_eq!(log.base().count(SEATS), 0);
     assert!(matches!(
-        log.get(0).map(|l| &l.entry),
-        Some(Entry::Fired { .. })
+        (log.get(0).map(|l| &l.entry), log.get(1).map(|l| &l.entry)),
+        (
+            Some(Entry::Launched { firing: a, .. }),
+            Some(Entry::Landed { firing: b, .. })
+        ) if a == b
     ));
     assert!(
         histories(&app).get(Some(&idle)).is_none(),
@@ -227,7 +224,11 @@ fn every_entry_of_every_net_is_on_one_sequence_an_inner_one_at_its_wrappers_posi
     let cabin_log = histories(&app).log(Some(&first)).expect("the cabin's");
     let city_seqs: Vec<u64> = city_log.iter().map(|logged| logged.seq).collect();
     let cabin_seqs: Vec<u64> = cabin_log.iter().map(|logged| logged.seq).collect();
-    assert_eq!(cabin_seqs.len(), 2, "two passengers seated");
+    assert_eq!(
+        cabin_seqs.len(),
+        4,
+        "two passengers seated, each launched and landed"
+    );
     assert!(!city_seqs.is_empty(), "the bus departed");
     // The cabin's firings came before the city's own, on the one sequence,
     // and no position is used twice by the two.
@@ -241,13 +242,13 @@ fn every_entry_of_every_net_is_on_one_sequence_an_inner_one_at_its_wrappers_posi
 
 #[test]
 fn a_subnet_never_shown_takes_a_port_arrival_told_by_the_net_around_it() {
-    let mut app = app_on(world());
+    let mut app = app_on(levels());
     let level_id = {
         let net = &app.world().resource::<NetRes>().0;
         net.subnet(LEVEL).expect("the level").id().get().to_string()
     };
     step(&mut app);
-    // `Enter` put a hero into the lobby, which the world told: the level's
+    // `Enter` put Ada into the lobby, which the world told: the level's
     // history begins with it, in its own ids, on an empty lobby.
     let log = histories(&app)
         .log(Some(&level_id))
@@ -269,12 +270,27 @@ fn a_subnet_never_shown_takes_a_port_arrival_told_by_the_net_around_it() {
     let log = histories(&app).log(Some(&level_id)).expect("the level's");
     assert!(
         log.iter()
-            .any(|logged| matches!(logged.entry, Entry::Fired { .. }))
+            .any(|logged| matches!(logged.entry, Entry::Landed { .. }))
+    );
+    // Its launch took Ada from the lobby, a port and so the world's place
+    // too: the world's log has it at the same position.
+    let launched = log
+        .iter()
+        .find(|logged| matches!(logged.entry, Entry::Launched { .. }))
+        .map(|logged| logged.seq)
+        .expect("the level's launch");
+    let world = histories(&app).log(None).expect("the world's");
+    assert!(
+        world
+            .iter()
+            .any(|logged| logged.seq == launched && matches!(logged.entry, Entry::Removed { .. })),
+        "{:?}",
+        world.iter().collect::<Vec<_>>()
     );
 }
 
 #[test]
-fn a_drain_and_refill_keeps_the_nets_history_and_the_tokens_link_to_it() {
+fn a_bus_passed_on_keeps_its_id_its_link_and_its_nets_history() {
     let mut app = app_on(city().expect("the city builds"));
     let [(at_depot, first), _] = <[_; 2]>::try_from(buses(&app, DEPOT)).expect("two buses");
     assert_eq!(
@@ -287,27 +303,24 @@ fn a_drain_and_refill_keeps_the_nets_history_and_the_tokens_link_to_it() {
     for _ in 0..3 {
         step(&mut app);
     }
-    // The bus departed: a new token on the road, the same cabin.
+    // The bus departed, passed on: the same token on the road, the same
+    // cabin.
     let on_road = buses(&app, ROAD);
     assert_eq!(on_road.len(), 1);
     let (moved, cabin) = &on_road[0];
     assert_eq!(cabin, &first);
-    assert_ne!(*moved, at_depot);
+    assert_eq!(*moved, at_depot, "under the id it had at the depot");
     let city = histories(&app).get(None).expect("the city's");
-    assert_eq!(
-        city.carried(*moved),
-        std::slice::from_ref(&first),
-        "the new token's link"
-    );
     assert_eq!(
         city.carried(at_depot),
         std::slice::from_ref(&first),
-        "and the old one's"
+        "the token's link"
     );
-    // The cabin's history is the one it had, under its own id.
+    // The cabin's history is the one it had, under its own id: two
+    // firings, each launched and landed.
     assert_eq!(
         histories(&app).log(Some(&first)).map(EventLog::len),
-        Some(2)
+        Some(4)
     );
 }
 
@@ -367,17 +380,22 @@ fn going_into_a_net_with_the_history_on_shows_it_at_the_same_moment_and_up_comes
     assert_eq!(app.world().resource::<History>().moment(), Some(moment));
     assert_eq!(folded(&mut app, SEATS), 2);
     assert_eq!(folded(&mut app, DOOR), 0);
-    // A step back inside moves the moment to the cabin's own entry.
+    // A step back inside moves the moment to the cabin's own last entry
+    // before it, the second passenger's launch: one seated, one in flight.
     history(&mut app).step_back();
     app.update();
     assert_eq!(
         app.world().resource::<History>().moment(),
-        Some(cabin_seqs[0])
+        Some(cabin_seqs[2])
     );
     assert_eq!(folded(&mut app, SEATS), 1);
-    // And back again, to its base, before its first firing.
-    history(&mut app).step_back();
-    app.update();
+    assert_eq!(folded(&mut app, DOOR), 0);
+    // And back again, over the first passenger's landing and launch, to
+    // its base, before its first firing.
+    for _ in 0..3 {
+        history(&mut app).step_back();
+        app.update();
+    }
     assert!(app.world().resource::<History>().at_base());
     assert_eq!(folded(&mut app, DOOR), 2);
     assert_eq!(
@@ -409,19 +427,22 @@ fn seating() -> Net {
     let mut b = NetBuilder::new();
     let door = b.place::<String>("Door");
     let seats = b.place::<String>("Seats");
-    let colour = |name: &String| {
-        petritype::style::Style::default().with_colour(if name.ends_with("seated") {
+    let fill = |name: &String| {
+        petritype::style::Style::default().with_fill(if name.ends_with("seated") {
             GREEN
         } else {
             BLUE
         })
     };
-    b.style(door, colour);
-    b.style(seats, colour);
+    b.style(door, fill);
+    b.style(seats, fill);
     b.seed(door, ["ann".to_string(), "bob".to_string()]);
-    b.transition("Sit", (TakeEdge(door),), (seats,), |p: String| {
-        (format!("{p}, seated"),)
-    });
+    b.transition(
+        "Sit",
+        (TakeArc::new(door).named("p"),),
+        (seats.named("seats"),),
+        |p: Lent<String>| (format!("{p}, seated"),),
+    );
     b.build().expect("the queue builds")
 }
 
@@ -447,7 +468,7 @@ fn labels(discs: &[Option<crate::HistoryToken>]) -> Vec<Option<String>> {
 }
 
 #[test]
-fn a_disc_stands_for_its_token_with_the_label_and_the_colour_it_had() {
+fn a_disc_stands_for_its_token_with_the_label_and_the_fill_it_had() {
     let mut app = app_on(seating());
     step(&mut app);
     step(&mut app);
@@ -460,7 +481,7 @@ fn a_disc_stands_for_its_token_with_the_label_and_the_colour_it_had() {
             Some("\"bob, seated\"".to_string())
         ]
     );
-    // Back to the base: both waiting, with the labels and the colour they
+    // Back to the base: both waiting, with the labels and the fill they
     // had then, the seats empty.
     history(&mut app).jump_oldest();
     history(&mut app).step_back();
@@ -475,7 +496,7 @@ fn a_disc_stands_for_its_token_with_the_label_and_the_colour_it_had() {
     assert!(
         waiting
             .iter()
-            .all(|named| named.as_ref().and_then(|named| named.colour) == Some(blue)),
+            .all(|named| named.as_ref().and_then(|named| named.fill) == Some(blue)),
         "blue while waiting: {waiting:?}"
     );
     assert!(discs_in(&mut app, SEATS).is_empty());
@@ -489,44 +510,36 @@ fn a_disc_stands_for_its_token_with_the_label_and_the_colour_it_had() {
     let seated = discs_in(&mut app, SEATS);
     assert_eq!(labels(&seated), [Some("\"ann, seated\"".to_string())]);
     assert_eq!(
-        seated[0].as_ref().and_then(|named| named.colour),
+        seated[0].as_ref().and_then(|named| named.fill),
         Some(Color::srgb_u8(GREEN.0, GREEN.1, GREEN.2))
     );
     assert_eq!(
         labels(&discs_in(&mut app, DOOR)),
         [Some("\"bob\"".to_string())]
     );
-    // Each disc that names a token is drawn in its colour.
-    let mut coloured = app
+    // Each disc that names a token is drawn in its fill.
+    let mut filled = app
         .world_mut()
-        .query_filtered::<&crate::TokenColour, With<crate::HistoryDisc>>();
-    assert_eq!(coloured.iter(app.world()).count(), 2);
+        .query_filtered::<&crate::TokenFill, With<crate::HistoryDisc>>();
+    assert_eq!(filled.iter(app.world()).count(), 2);
 }
 
-/// A net of one long-named token in `Desk`, which `Rename` changes in
-/// place, with a mutating edge, to a short name.
+/// A net of one long-named token in `Desk`, which the program replaces
+/// with a short name.
 fn renaming() -> Net {
     let mut b = NetBuilder::new();
     // The net's own labels uncut to 1000 characters, so that the history's
     // cap is the one that cuts.
     b.label_limit(1000);
     let desk = b.place::<String>("Desk");
-    let flag = b.place::<u32>("Flag");
+    // A port, where the program may write.
+    b.port(desk);
     b.seed(desk, ["x".repeat(300)]);
-    b.seed(flag, [1]);
-    b.transition(
-        "Rename",
-        (TakeEdge(flag), petritype::MutateEdge(desk)),
-        (),
-        |_: u32, name: &mut String| {
-            *name = "short".to_string();
-        },
-    );
     b.build().expect("the desk builds")
 }
 
 #[test]
-fn a_label_longer_than_the_cap_is_cut_and_a_mutation_stores_the_new_label_once() {
+fn a_label_longer_than_the_cap_is_cut_and_a_replace_stores_the_new_label_once() {
     let mut app = app_on(renaming());
     let log = histories(&app).log(None).expect("the desk's");
     let desk = PlaceId::new(0);
@@ -534,7 +547,15 @@ fn a_label_longer_than_the_cap_is_cut_and_a_mutation_stores_the_new_label_once()
     let kept = &log.base_tokens().look(token).expect("its look").label;
     assert_eq!(kept.chars().count(), 203, "200 characters and the cut");
     assert!(kept.ends_with("..."));
-    step(&mut app);
+    {
+        let net = &mut app.world_mut().resource_mut::<NetRes>().0;
+        let place = net.place_ref::<String>("Desk").expect("the desk");
+        net.replace(place, token, "short".to_string())
+            .expect("the program replaces the name");
+    }
+    for _ in 0..4 {
+        app.update();
+    }
     let log = histories(&app).log(None).expect("the desk's");
     let changed: Vec<&petritype_activity::Logged> = log
         .iter()
@@ -591,7 +612,7 @@ fn a_double_click_on_a_disc_opens_its_net_at_the_moment_across_a_drain_and_refil
     history(&mut app).step_back();
     app.update();
     assert!(app.world().resource::<History>().at_base());
-    // The city, declared open, has both its places dashed in the history's
+    // The city, declared exposed, has both its places dashed in the history's
     // drawing as live.
     assert_eq!(
         canvas_lines(&mut app),
@@ -638,16 +659,19 @@ fn a_double_click_on_a_disc_opens_its_net_at_the_moment_across_a_drain_and_refil
     assert!(canvas_is_kept(&mut app));
     assert_eq!(app.world().resource::<History>().moment(), moment);
     assert_eq!(folded(&mut app, SEATS), 2);
-    // Back to its first firing inside, then before it, then Up: the city
-    // at that moment, the bus still at the depot.
+    // Back over its entries inside, the last first, to before its first
+    // firing, then Up: the city at that moment, the bus still at the
+    // depot.
     history(&mut app).step_back();
     app.update();
     assert_eq!(
         app.world().resource::<History>().moment(),
-        Some(cabin_seqs[0])
+        Some(cabin_seqs[2])
     );
-    history(&mut app).step_back();
-    app.update();
+    for _ in 0..3 {
+        history(&mut app).step_back();
+        app.update();
+    }
     let before = cabin_seqs[0].saturating_sub(1);
     assert_eq!(app.world().resource::<History>().moment(), Some(before));
     ascend(&mut app);
@@ -790,8 +814,18 @@ fn scrapyard() -> Result<Net, BuildError> {
     let depot = b.place_nested::<Net>("Depot");
     let road = b.place_nested::<Net>("Road");
     b.seed(depot, [cabin(2)]);
-    b.transition("Depart", (TakeEdge(depot),), (road,), |bus: Net| (bus,));
-    b.transition("Scrap", (TakeEdge(road),), (), |_: Net| {});
+    b.transition(
+        "Depart",
+        (TakeArc::new(depot).named("bus"),),
+        (road.named("road").passing_on("bus"),),
+        |bus: Lent<Net>| (bus.pass_on(),),
+    );
+    b.transition(
+        "Scrap",
+        (TakeArc::new(road).named("bus"),),
+        (),
+        |_: Lent<Net>| {},
+    );
     b.build()
 }
 
@@ -805,7 +839,11 @@ fn a_consumed_net_opens_from_the_history_as_it_stood_and_up_comes_back_at_its_en
     }
     assert!(buses(&app, DEPOT).is_empty() && buses(&app, ROAD).is_empty());
     let cabin_seqs = seqs(&app, &cabin);
-    assert_eq!(cabin_seqs.len(), 2, "two passengers seated");
+    assert_eq!(
+        cabin_seqs.len(),
+        4,
+        "two passengers seated, each launched and landed"
+    );
     assert!(histories(&app).shape(&cabin).is_some(), "its shape kept");
     let state = net_state(&app);
 
@@ -831,8 +869,8 @@ fn a_consumed_net_opens_from_the_history_as_it_stood_and_up_comes_back_at_its_en
     assert!(canvas_is_kept(&mut app), "drawn from what the history kept");
     assert_eq!(moment(&app), then, "at the same moment");
     // As it stood then: both seated, with the labels they had, the entry
-    // shown, the second sitting, lighting its places as a live firing does;
-    // its last event, after which the cabin ended.
+    // shown, the second sitting's landing, lighting the place it put into
+    // as a live landing does; its last event, after which the cabin ended.
     assert_eq!(folded(&mut app, SEATS), 2);
     assert_eq!(folded(&mut app, DOOR), 0);
     assert_eq!(
@@ -846,27 +884,28 @@ fn a_consumed_net_opens_from_the_history_as_it_stood_and_up_comes_back_at_its_en
         highlight(&mut app, SEATS),
         Some(crate::view::PlaceState::OutputSelected)
     );
-    assert_eq!(
-        highlight(&mut app, DOOR),
-        Some(crate::view::PlaceState::InputSelected)
-    );
+    assert_eq!(highlight(&mut app, DOOR), None, "taken from at the launch");
     assert_eq!(
         edge(&mut app, &cabin),
         Some(crate::history_view::KEPT_ENDED)
     );
 
-    // Back to its first sitting, then its base, before it.
-    history(&mut app).step_back();
-    app.update();
-    assert_eq!(moment(&app), Some(cabin_seqs[0]));
+    // Back to its first sitting's landing, then its base, before it.
+    for _ in 0..2 {
+        history(&mut app).step_back();
+        app.update();
+    }
+    assert_eq!(moment(&app), Some(cabin_seqs[1]));
     assert_eq!((folded(&mut app, DOOR), folded(&mut app, SEATS)), (1, 1));
     assert_eq!(
         labels(&discs_in(&mut app, DOOR)),
         [Some("\"passenger 2\"".to_string())]
     );
     assert_eq!(edge(&mut app, &cabin), None);
-    history(&mut app).step_back();
-    app.update();
+    for _ in 0..2 {
+        history(&mut app).step_back();
+        app.update();
+    }
     assert!(app.world().resource::<History>().at_base());
     assert_eq!(folded(&mut app, DOOR), 2);
     assert_eq!(
@@ -874,11 +913,11 @@ fn a_consumed_net_opens_from_the_history_as_it_stood_and_up_comes_back_at_its_en
         Some(crate::history_view::KEPT_BEFORE_FIRST)
     );
     // On to its end and past it: its last state, the moment held there.
-    for _ in 0..4 {
+    for _ in 0..6 {
         history(&mut app).step_forward();
         app.update();
     }
-    assert_eq!(moment(&app), Some(cabin_seqs[1]));
+    assert_eq!(moment(&app), Some(cabin_seqs[3]));
     assert_eq!(folded(&mut app, SEATS), 2);
     assert_eq!(
         edge(&mut app, &cabin),
@@ -918,7 +957,7 @@ fn a_consumed_net_opens_from_the_history_as_it_stood_and_up_comes_back_at_its_en
     app.update();
     assert_eq!(canvas(&app), Some(None));
     assert!(!canvas_is_kept(&mut app));
-    assert_eq!(moment(&app), Some(cabin_seqs[1]));
+    assert_eq!(moment(&app), Some(cabin_seqs[3]));
     assert!(app.world().resource::<History>().at_base());
     assert_eq!(folded(&mut app, DEPOT), 1);
 }
@@ -944,17 +983,20 @@ fn by_time_a_net_shown_from_the_history_is_shown_by_its_log_and_steps_along_it()
     app.update();
     let shown = app.world().resource::<History>();
     assert!(shown.by_log(), "{}", shown.time_text());
-    assert_eq!(shown.time_text(), "by its log, net event 1");
+    assert_eq!(shown.time_text(), "by its log, net event 3");
     assert_eq!(shown.moment(), then, "the moment held");
     assert_eq!(folded(&mut app, SEATS), 2);
-    // A step moves along its log, by its log still.
+    // A step moves along its log, by its log still: back over the second
+    // landing, one seated, then on to its base.
     history(&mut app).step_back();
     app.update();
-    assert_eq!(moment(&app), Some(cabin_seqs[0]));
+    assert_eq!(moment(&app), Some(cabin_seqs[2]));
     assert!(app.world().resource::<History>().by_log());
     assert_eq!(folded(&mut app, SEATS), 1);
-    history(&mut app).step_back();
-    app.update();
+    for _ in 0..3 {
+        history(&mut app).step_back();
+        app.update();
+    }
     assert_eq!(folded(&mut app, DOOR), 2, "its base");
     assert_eq!(
         edge(&mut app, &cabin),
@@ -982,7 +1024,8 @@ fn garage() -> Net {
 
 /// A yard of one bus, two passengers at its cabin's door, at `Depot`, and
 /// one garage at `Garages`: `Park` takes the bus, once its cabin is at rest,
-/// into the garage's `Bay`, where its cabin lives on in the garage's net.
+/// and the garage, reaching its `Bay`, moves the bus in there, where its
+/// cabin lives on in the garage's net, and passes the garage back.
 fn parking() -> Result<Net, BuildError> {
     let mut b = NetBuilder::new();
     let depot = b.place_nested::<Net>("Depot");
@@ -992,13 +1035,16 @@ fn parking() -> Result<Net, BuildError> {
     b.transition(
         "Park",
         (
-            TakeEdge(depot),
-            petritype::MutateEdge(garages).reaching(["Bay"]),
+            TakeArc::new(depot).named("bus"),
+            TakeArc::new(garages)
+                .reaching([Reach::new("Bay").passing_on("bus")])
+                .named("garage"),
         ),
-        (),
-        |bus: Net, garage: &mut Net| {
+        (garages.named("garage").passing_on("garage"),),
+        |bus: Lent<Net>, garage: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
             let bay = garage.place_ref::<Net>("Bay").expect("the bay");
-            garage.put(bay, bus);
+            garage.net().put_lent(bay, bus)?;
+            Ok((garage.pass_on(),))
         },
     );
     b.build()
@@ -1045,14 +1091,14 @@ fn a_net_that_moved_into_another_opens_as_it_stood_and_shows_live_where_it_is_wh
     );
     assert_eq!(folded(&mut app, SEATS), 2);
     assert_eq!(edge(&mut app, &cabin), None, "it lives on");
-    // A step back inside, and Up at that moment.
+    // A step back inside, over the second landing, and Up at that moment.
     history(&mut app).step_back();
     app.update();
-    assert_eq!(moment(&app), Some(cabin_seqs[0]));
+    assert_eq!(moment(&app), Some(cabin_seqs[2]));
     ascend(&mut app);
     app.update();
     assert_eq!(canvas(&app), Some(None));
-    assert_eq!(moment(&app), Some(cabin_seqs[0]));
+    assert_eq!(moment(&app), Some(cabin_seqs[2]));
     assert_eq!(folded(&mut app, DEPOT), 1);
 
     // In again, and the history off: the cabin shown live, in the garage's
@@ -1088,9 +1134,12 @@ fn hold() -> Net {
     let hatch = b.place::<String>("Hatch");
     let bay = b.place::<String>("Bay");
     b.port(hatch);
-    b.transition("Settle", (TakeEdge(hatch),), (bay,), |cargo: String| {
-        (cargo,)
-    });
+    b.transition(
+        "Settle",
+        (TakeArc::new(hatch).named("crate"),),
+        (bay.named("crate").passing_on("crate"),),
+        |cargo: Lent<String>| (cargo.pass_on(),),
+    );
     b.build().expect("the hold builds")
 }
 
@@ -1104,9 +1153,9 @@ fn ship() -> Net {
     b.seed(deck, ["crate".to_string()]);
     b.transition(
         "Stow",
-        (TakeEdge(deck),),
-        (hatch,),
-        |cargo: String| (cargo,),
+        (TakeArc::new(deck).named("crate"),),
+        (hatch.named("crate").passing_on("crate"),),
+        |cargo: Lent<String>| (cargo.pass_on(),),
     );
     b.build().expect("the ship builds")
 }
@@ -1119,8 +1168,18 @@ fn harbour() -> Result<Net, BuildError> {
     let quay = b.place_nested::<Net>("Quay");
     let sea = b.place_nested::<Net>("Sea");
     b.seed(quay, [ship()]);
-    b.transition("Sail", (TakeEdge(quay),), (sea,), |ship: Net| (ship,));
-    b.transition("Scrap", (TakeEdge(sea),), (), |_: Net| {});
+    b.transition(
+        "Sail",
+        (TakeArc::new(quay).named("ship"),),
+        (sea.named("ship").passing_on("ship"),),
+        |ship: Lent<Net>| (ship.pass_on(),),
+    );
+    b.transition(
+        "Scrap",
+        (TakeArc::new(sea).named("ship"),),
+        (),
+        |_: Lent<Net>| {},
+    );
     b.build()
 }
 
@@ -1148,8 +1207,8 @@ fn two_levels_down_a_gone_ships_hold_opens_at_the_moment_and_the_history_off_goe
     let hold_seqs = seqs(&app, &hold_id);
     assert_eq!(
         hold_seqs.len(),
-        2,
-        "the crate came through the hatch, then settled"
+        3,
+        "the crate came through the hatch, then settled, launched and landed"
     );
 
     // The harbour before the ship sailed; into the ship, then its hold.
@@ -1182,9 +1241,12 @@ fn two_levels_down_a_gone_ships_hold_opens_at_the_moment_and_the_history_off_goe
     assert!(canvas_is_kept(&mut app));
     assert_eq!(depth(&mut app), 2);
     assert_eq!((folded(&mut app, HATCH), folded(&mut app, BAY)), (0, 1));
-    // A step back inside: the crate at the hatch, as the ship stowed it.
-    history(&mut app).step_back();
-    app.update();
+    // Back inside over the settling's landing and launch: the crate at the
+    // hatch, as the ship stowed it.
+    for _ in 0..2 {
+        history(&mut app).step_back();
+        app.update();
+    }
     assert_eq!(moment(&app), Some(hold_seqs[0]));
     assert_eq!((folded(&mut app, HATCH), folded(&mut app, BAY)), (1, 0));
     // Up twice at that moment: the ship had just stowed it, and the
@@ -1219,6 +1281,75 @@ fn two_levels_down_a_gone_ships_hold_opens_at_the_moment_and_the_history_off_goe
     assert_eq!(canvas(&app), Some(None), "up to the harbour");
     assert_eq!(depth(&mut app), 0);
     assert_eq!(notice(&mut app).as_deref(), Some(UP_TO_LIVE));
+}
+
+/// The ship's place for its hold's `Hatch`.
+const SHIP_HATCH: PlaceId = PlaceId::new(2);
+
+/// A port is a place of both nets: the hold's own `Settle` taking the crate
+/// from its hatch is an entry of the ship's too, never shown, at the
+/// launch's position, so that the ship's count follows with nothing
+/// corrected; and the ship's `Stow` putting it there is the hold's.
+#[test]
+fn a_subnets_own_firing_at_its_port_is_the_net_arounds_entry_at_the_same_position() {
+    let mut app = app_on(harbour().expect("the harbour builds"));
+    let [(_, ship_id)] = <[_; 1]>::try_from(buses(&app, QUAY)).expect("one ship");
+    let hold_id = {
+        let net = &app.world().resource::<NetRes>().0;
+        let token = net.tokens(QUAY).next().expect("the ship").0;
+        let ship = net.nested(QUAY, token).expect("its net")[0].1;
+        ship.subnet(HOLD).expect("its hold").id().get().to_string()
+    };
+    // Stowed, then settled.
+    for _ in 0..2 {
+        step(&mut app);
+    }
+    let entries = |net: &str| -> Vec<(u64, Entry)> {
+        histories(&app)
+            .log(Some(net))
+            .expect("a log")
+            .iter()
+            .map(|logged| (logged.seq, logged.entry.clone()))
+            .collect()
+    };
+    let (ship, hold) = (entries(&ship_id), entries(&hold_id));
+    let stowed = ship
+        .iter()
+        .find(|(_, entry)| matches!(entry, Entry::Landed { .. }))
+        .map(|(seq, _)| *seq)
+        .expect("Stow landed");
+    let settled = hold
+        .iter()
+        .find(|(_, entry)| matches!(entry, Entry::Launched { .. }))
+        .map(|(seq, _)| *seq)
+        .expect("Settle launched");
+    assert!(
+        matches!(hold[0], (seq, Entry::Added { place: HATCH, .. }) if seq == stowed),
+        "{hold:?}"
+    );
+    assert!(
+        ship.iter().any(|(seq, entry)| *seq == settled
+            && matches!(
+                entry,
+                Entry::Removed {
+                    place: SHIP_HATCH,
+                    ..
+                }
+            )),
+        "{ship:?}"
+    );
+    assert!(
+        !ship
+            .iter()
+            .any(|(_, entry)| matches!(entry, Entry::Count { .. })),
+        "{ship:?}"
+    );
+    let counts = |seq: u64| histories(&app).count_at(&ship_id, seq);
+    assert_eq!(
+        (counts(stowed), counts(settled)),
+        (Some(1), Some(0)),
+        "the crate in the hatch, then out of it"
+    );
 }
 
 #[test]
@@ -1260,12 +1391,12 @@ fn a_discs_tooltip_gives_the_label_it_had_and_its_nets_count_at_the_moment() {
 
 #[test]
 fn a_double_click_on_a_subnets_box_opens_it_at_the_moment() {
-    let mut app = app_on(world());
+    let mut app = app_on(levels());
     let level_id = {
         let net = &app.world().resource::<NetRes>().0;
         net.subnet(LEVEL).expect("the level").id().get().to_string()
     };
-    // Enter, then Fight inside, then Enter again.
+    // Enter, then Walk In and Fight inside, inner first.
     for _ in 0..3 {
         step(&mut app);
     }
@@ -1326,14 +1457,24 @@ fn tower() -> Net {
     level.port(hall);
     let up = level.subnet_place("Floor", floor);
     let stairs = level.port_of::<u32>(up, "Stairs");
-    level.transition("Go Up", (TakeEdge(hall),), (stairs,), |n: u32| (n,));
+    level.transition(
+        "Go Up",
+        (TakeArc::new(hall).named("n"),),
+        (stairs.named("stairs").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     let level = level.build().expect("a level");
     let mut b = NetBuilder::new();
     let door = b.place::<u32>("Door");
     let level_1 = b.subnet_place("Level 1", level);
     let hall = b.port_of::<u32>(level_1, "Hall");
     b.seed(door, [7, 8]);
-    b.transition("Enter", (TakeEdge(door),), (hall,), |n: u32| (n,));
+    b.transition(
+        "Enter",
+        (TakeArc::new(door).named("n"),),
+        (hall.named("hall").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     b.build().expect("a tower")
 }
 
@@ -1394,11 +1535,11 @@ fn two_levels_deep_a_subnet_inside_a_subnet_is_recorded_unseen_and_opens_at_the_
 
 /// A depot of three buses, the first with two at its door and the others
 /// with one each, whose cabins seat them inner first, the first's before
-/// the others'. It declares itself open, so that the program puts a
+/// the others'. It declares itself exposed, so that the program puts a
 /// passenger on a cabin's door from outside.
 fn depot() -> Result<Net, BuildError> {
     let mut b = NetBuilder::new();
-    b.open();
+    b.exposed();
     let depot = b.place_nested::<Net>("Depot");
     b.seed(depot, [cabin(2), cabin(1), cabin(1)]);
     b.build()
@@ -1541,9 +1682,10 @@ fn by_time_a_net_never_shown_is_shown_by_its_log_at_the_moment() {
 // ----- step 3: the panes and the inner windows at the moment -----------------------
 
 /// A stop of two passengers and a bus whose cabin is empty: `Board` takes a
-/// passenger from the stop into the cabin's door through a mutating edge,
-/// a firing of the city, and the cabin seats each one as they come, inner
-/// first, so that the city's entries and the cabin's alternate.
+/// passenger from the stop and the bus, reaching its cabin's door, moves the
+/// passenger in and passes the bus on where it stands, a firing of the
+/// city, and the cabin seats each one as they come, inner first, so that
+/// the city's entries and the cabin's alternate.
 fn boarding() -> Net {
     let mut b = NetBuilder::new();
     let stop = b.place::<String>("Stop");
@@ -1553,13 +1695,16 @@ fn boarding() -> Net {
     b.transition(
         "Board",
         (
-            TakeEdge(stop),
-            petritype::MutateEdge(bus).reaching(["Door"]),
+            TakeArc::new(stop).named("passenger"),
+            TakeArc::new(bus)
+                .reaching([Reach::new("Door").passing_on("passenger")])
+                .named("bus"),
         ),
-        (),
-        |passenger: String, bus: &mut Net| {
+        (bus.named("bus").passing_on("bus"),),
+        |passenger: Lent<String>, bus: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
             let door = bus.place_ref::<String>("Door").expect("the door");
-            bus.put(door, passenger);
+            bus.net().put_lent(door, passenger)?;
+            Ok((bus.pass_on(),))
         },
     );
     b.build().expect("the stop builds")
@@ -1730,8 +1875,10 @@ fn a_pane_on_a_net_shows_it_at_the_moment_with_its_labels_and_a_step_moves_it_wi
         app.update();
         app.update();
     }
-    // At the newest, Bob boarding: Ann seated, Bob at the door, with the
-    // labels they had then, where live both are seated.
+    // At the newest, Bob boarding: Ann seated, with the label she had then,
+    // where live both are seated, and Bob at the door: the body's write into
+    // the cabin lands with the city's firing, logged just before the
+    // firing's entry, as the wire tells it.
     assert_eq!(
         pane_labels(&mut app, pane, SEATS),
         [Some("\"ann, seated\"".to_string())]
@@ -1748,6 +1895,83 @@ fn a_pane_on_a_net_shows_it_at_the_moment_with_its_labels_and_a_step_moves_it_wi
     assert!(pane_labels(&mut app, pane, SEATS).is_empty());
     assert!(pane_live_tokens(&mut app, pane) > 0);
     assert!(panel_line(&mut app).contains("fired:"), "live again");
+}
+
+/// Transit in process (protocol §11): at the city's entry of its first
+/// `Board`, the history shows the passenger at the `Door` of the cabin they
+/// boarded, since what the body wrote there is logged just before the
+/// firing's entry; at the firing's launch the door was as it had been.
+#[cfg(feature = "serde")]
+#[test]
+fn at_the_entry_of_transits_board_the_cabin_shows_the_passenger() {
+    let city = transit_net::build_city().expect("the city builds");
+    let boards = city.board;
+    let stations = city.stations;
+    let mut app = app_on(city.net);
+    let boarded = |app: &App| {
+        histories(app)
+            .log(None)
+            .expect("the city's log")
+            .iter()
+            .find_map(|logged| match logged.entry {
+                Entry::Landed { transition, .. } if boards.contains(&transition) => {
+                    Some((transition, logged.seq))
+                }
+                _ => None,
+            })
+    };
+    for _ in 0..12 {
+        if boarded(&app).is_some() {
+            break;
+        }
+        step(&mut app);
+    }
+    let (board, at) = boarded(&app).expect("a Board fired");
+    let launched = histories(&app)
+        .log(None)
+        .expect("the city's log")
+        .iter()
+        .rev()
+        .find(|logged| {
+            logged.seq < at
+                && matches!(logged.entry, Entry::Launched { transition, .. } if transition == board)
+        })
+        .map(|logged| logged.seq)
+        .expect("its launch");
+    let station = transit_net::Location::ALL[boards.iter().position(|&b| b == board).unwrap()];
+    let place = stations.at(station).id();
+    // The door of each vehicle at the station, at a position of the history.
+    let doors_at = |app: &App, seq: u64| -> Vec<usize> {
+        let net = &app.world().resource::<NetRes>().0;
+        buses(app, place)
+            .into_iter()
+            .map(|(token, cabin)| {
+                let inner = &net.nested(place, token).expect("a vehicle")[0].1;
+                let door = inner.place_named("Door").expect("its door");
+                let log = histories(app).log(Some(&cabin)).expect("the cabin's log");
+                let mut standing = log.base().clone();
+                for logged in log.iter().take_while(|logged| logged.seq <= seq) {
+                    standing.advance(&logged.entry);
+                }
+                standing.count(door)
+            })
+            .collect()
+    };
+    let (before, then) = (doors_at(&app, launched), doors_at(&app, at));
+    assert_eq!(
+        then.iter().sum::<usize>(),
+        before.iter().sum::<usize>() + 1,
+        "one passenger more at a door: {before:?} then {then:?}"
+    );
+    // The history at that entry is at that moment.
+    by_event(&mut app);
+    history(&mut app).jump_oldest();
+    app.update();
+    while moment(&app).is_some_and(|moment| moment < at) {
+        history(&mut app).step_forward();
+        app.update();
+    }
+    assert_eq!(moment(&app), Some(at), "the history at Board's entry");
 }
 
 #[test]
@@ -1944,7 +2168,7 @@ fn the_inspector_says_a_token_in_flight_is_in_flight_with_its_transition() {
     // seated token is someone the history names in the seats.
     let landed = log()
         .iter()
-        .find(|logged| matches!(logged.entry, Entry::Distributed { .. }))
+        .find(|logged| matches!(logged.entry, Entry::Landed { .. }))
         .map(|logged| logged.seq)
         .expect("Sit landed");
     assert_eq!(
@@ -1954,7 +2178,7 @@ fn the_inspector_says_a_token_in_flight_is_in_flight_with_its_transition() {
     let seated = log()
         .iter()
         .find_map(|logged| match &logged.entry {
-            Entry::Distributed { produced, .. } => produced.first().map(|(_, token)| *token),
+            Entry::Landed { produced, .. } => produced.first().map(|token| token.id),
             _ => None,
         })
         .expect("her seated token");

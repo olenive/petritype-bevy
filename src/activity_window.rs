@@ -255,11 +255,7 @@ const ROWS: [Row<ActivitySettings>; 19] = [
         |s| s.ember.half_life_firings,
         |s, v| s.ember.half_life_firings = v,
     ),
-    fraction(
-        "distribute hit",
-        |s| s.distribute_hit,
-        |s, v| s.distribute_hit = v,
-    ),
+    fraction("landing hit", |s| s.landing_hit, |s, v| s.landing_hit = v),
     Row::Flip(Flip {
         off: "Count curve: halving",
         on: "Count curve: log",
@@ -1195,7 +1191,7 @@ mod tests {
         assert_ne!(all.ember.clock, d.ember.clock);
         assert_ne!(all.ember.half_life_secs, d.ember.half_life_secs);
         assert_ne!(all.ember.half_life_firings, d.ember.half_life_firings);
-        assert_ne!(all.distribute_hit, d.distribute_hit);
+        assert_ne!(all.landing_hit, d.landing_hit);
         assert_ne!(all.stale_floor, d.stale_floor);
         assert_ne!(all.glow, d.glow);
         assert_ne!(all.count_curve, d.count_curve);

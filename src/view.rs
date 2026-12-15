@@ -1,7 +1,7 @@
 //! What the mirror spawns.
 //!
 //! The components here are the *view*: one entity per place, transition,
-//! edge and token, each carrying the net-side identifier it stands for, plus
+//! arc and token, each carrying the net-side identifier it stands for, plus
 //! the highlight state and the tweens that animate tokens between places.
 //! They hold no rendering of their own, so the whole mirror runs under
 //! `MinimalPlugins` and the tests need no window.
@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{EdgeKind, PlaceId, TokenId, TransitionId};
+use petritype::{ArcKind, Count, Does, FiringId, PlaceId, TokenId, TransitionId};
 use petritype_layout::{GhostSide, PlaceKind};
 
 use crate::reader::{Epoch, PlaceSummary};
@@ -34,8 +34,8 @@ pub struct PlaceView {
 /// How a place is highlighted.
 ///
 /// Set by the event mirror when a firing takes tokens out of the place or
-/// puts tokens into it. Under Repeat Step the highlight lasts until the
-/// step's animation is over; otherwise a [`PlaceFlash`] clears it.
+/// puts tokens into it. Under a Fire or a Step the highlight lasts until its
+/// animation is over; otherwise a [`PlaceFlash`] clears it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PlaceState {
     /// Nothing is happening here.
@@ -48,9 +48,8 @@ pub enum PlaceState {
 }
 
 /// A countdown on a highlighted place, after which it goes back to
-/// [`PlaceState::Idle`]. It does not tick while a Repeat Step firing is
-/// under way, because that firing clears its own highlights when its
-/// animation ends.
+/// [`PlaceState::Idle`]. It does not tick while a Fire or a Step is under
+/// way, because it clears its own highlights when its animation ends.
 #[derive(Component, Debug)]
 pub struct PlaceFlash(
     /// The countdown, ticked with `Time::delta`.
@@ -75,24 +74,82 @@ pub struct TransitionView {
 /// How a transition is drawn.
 ///
 /// Derived every frame from the net and the run state, in this order of
-/// precedence: a failure [`Flash`] wins, then being the one Repeat Step
-/// chose, then being in flight, then the switch, then fireability.
+/// precedence: a failure [`Flash`] wins, then being one the Fire or Step
+/// under way launched, then being in flight, then having a firing
+/// reserved, then the switch, then being enabled and not launching, then
+/// being firable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TransitionState {
-    /// Switched on, but cannot fire right now.
+    /// Switched on, but cannot fire right now: not enabled.
     #[default]
     Idle,
-    /// Could fire right now.
-    Fireable,
-    /// Chosen by Repeat Step: its inputs are travelling to it, or its
+    /// Could fire right now: firable, enabled and held back by no
+    /// transition of higher priority, and a token free for it.
+    Enabled,
+    /// Enabled and not launching, whatever the reason: held back by a
+    /// transition of higher priority, or firable and waiting for a free
+    /// token or for a thread (DESIGN §3.18). Drawn between idle and lit, the reason said on
+    /// hover and in the inspector.
+    Waiting,
+    /// Launched by the Fire or Step under way: its inputs are travelling to it, or its
     /// outputs are travelling away from it.
     Selected,
-    /// In flight: its body is running.
+    /// In flight: a firing of it is, however many are.
     Running,
+    /// A firing of it is reserved and waits for its launch, or is between
+    /// tries and waits for its next, and none is in flight: it is not
+    /// working.
+    Reserved,
     /// Its last firing failed, for the length of a [`Flash`].
     Failed,
-    /// Switched off with `Net::disable`.
-    Disabled,
+    /// Switched off with `Net::switch_off`.
+    SwitchedOff,
+}
+
+/// The mark of a token a firing holds (DESIGN §3.19): a token a firing
+/// reserved took, drawn in its place until the launch, or a token a read
+/// arc holds while its firing runs. One mark for both: a ring round it in
+/// the colour of its holders' state, a small number of them when more
+/// than one holds it, and its holders lit while it is hovered. Kept on the
+/// token entities of the canvas and of each pane by the mirror; a token
+/// free has none.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct HeldMark {
+    /// Whether every firing that holds it waits, reserved or between
+    /// tries; one in flight among them rings it as running.
+    pub reserved: bool,
+    /// How many firings hold it, in this net and in the net on the other
+    /// side of a port.
+    pub holders: usize,
+    /// The transitions of this net whose firings hold it, lit while it is
+    /// hovered.
+    pub transitions: Vec<TransitionId>,
+}
+
+impl HeldMark {
+    /// The mark of a token held by `holders`, the transitions of this net
+    /// found by name with `own`; `None` for a token free.
+    pub(crate) fn of(
+        holders: &[crate::reader::HolderSummary],
+        own: impl Fn(&str) -> Option<TransitionId>,
+    ) -> Option<Self> {
+        if holders.is_empty() {
+            return None;
+        }
+        let mut transitions: Vec<TransitionId> = holders
+            .iter()
+            .filter(|holder| holder.net.is_none())
+            .filter_map(|holder| own(&holder.transition))
+            .collect();
+        transitions.dedup();
+        Some(HeldMark {
+            reserved: holders
+                .iter()
+                .all(|holder| holder.reserved || holder.between_tries),
+            holders: holders.len(),
+            transitions,
+        })
+    }
 }
 
 /// A countdown on a transition whose firing failed, during which it is
@@ -106,6 +163,28 @@ pub struct Flash(
 impl Default for Flash {
     fn default() -> Self {
         Self(Timer::new(FLASH_DURATION, TimerMode::Once))
+    }
+}
+
+/// A failure's flash, held until the tokens its firing took are in at its
+/// transition (DESIGN §4.4): when the countdown runs out, a transition
+/// takes a [`Flash`], and the box of the closed group hiding one a
+/// [`GroupFlash`].
+#[derive(Component, Debug)]
+pub(crate) struct FlashAfter {
+    /// The countdown, ticked with `Time::delta`.
+    pub(crate) left: Timer,
+    /// Whether it is a closed group's box.
+    pub(crate) group: bool,
+}
+
+impl FlashAfter {
+    /// A flash `wait` from now, of a transition or of a group's box.
+    pub(crate) fn new(wait: Duration, group: bool) -> Self {
+        Self {
+            left: Timer::new(wait, TimerMode::Once),
+            group,
+        }
     }
 }
 
@@ -123,7 +202,8 @@ pub struct TokenView {
     pub id: TokenId,
     /// The place holding it.
     pub place: PlaceId,
-    /// The token rendered with `Net::label`, refreshed when it is mutated.
+    /// The token rendered with `Net::label`, refreshed by a `Mutated`, a
+    /// replace of the token.
     pub label: String,
     /// How many tokens the nets it holds hold between them, or `None` for
     /// a token that holds no nets: read with
@@ -134,7 +214,7 @@ pub struct TokenView {
     pub inner_count: Option<usize>,
 }
 
-/// The colour a token's runtime gave it (`color`, `#rrggbb`, protocol
+/// The fill a token's runtime gave it (`fill`, `#rrggbb`, protocol
 /// §5.3), which it is drawn with in place of the theme's token colour,
 /// ringed in the theme's so that it reads on either theme.
 ///
@@ -143,7 +223,7 @@ pub struct TokenView {
 /// token without one, with one that is not `#rrggbb`, or of a net in
 /// process has none, and is drawn in the theme's colour.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
-pub struct TokenColour(
+pub struct TokenFill(
     /// The colour, opaque.
     pub Color,
 );
@@ -158,6 +238,12 @@ pub struct Departing {
     /// The token it stood for, which is no longer in its place.
     pub token: TokenId,
 }
+
+/// The firing a [`Departing`] token's transition took it for: of several
+/// firings of one transition in flight at once, a step waits for its own
+/// firing's tokens alone.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TakenBy(pub(crate) FiringId);
 
 /// A token on its way into a place whose tokens the view does not draw: a
 /// port of a subnet place, whose circle holds no tokens of its own (DESIGN
@@ -209,31 +295,31 @@ impl Default for GroupFlash {
 /// that net.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlaceLine {
-    /// One solid outline: a place of a closed net that is no port, a
+    /// One solid outline: a place of an encapsulated net that is no port, a
     /// subnet place's box, and a port's circle on that box.
     #[default]
     Solid,
-    /// Dashed: a place of a net declared open that is neither a port nor
+    /// Dashed: a place of a net declared exposed that is neither a port nor
     /// a subnet place, which anyone outside may write.
     Dashed,
     /// Dotted: a port, a place its own net's definition marks, seen in
-    /// that net, open or closed.
+    /// that net, exposed or encapsulated.
     Dotted,
 }
 
 impl PlaceLine {
-    /// The line of `place` in a net that declares itself `open` or not.
-    pub(crate) fn of(place: &PlaceSummary, open: bool) -> PlaceLine {
+    /// The line of `place` in a net that declares itself `exposed` or not.
+    pub(crate) fn of(place: &PlaceSummary, exposed: bool) -> PlaceLine {
         match place.kind {
             PlaceKind::Ordinary if place.port => PlaceLine::Dotted,
-            PlaceKind::Ordinary if open => PlaceLine::Dashed,
+            PlaceKind::Ordinary if exposed => PlaceLine::Dashed,
             _ => PlaceLine::Solid,
         }
     }
 }
 
 /// An entity of a pane's drawing rather than the canvas's: a place,
-/// transition, edge or token of the inner net a pane shows (the side panel
+/// transition, arc or token of the inner net a pane shows (the side panel
 /// or an inner window, DESIGN §3.5), a child of the pane's root, which it
 /// names.
 ///
@@ -291,10 +377,12 @@ pub struct FilteredOut;
 /// ([`remaining`](Tween::remaining)).
 ///
 /// The wait, [`delay`](Tween::delay), is zero everywhere but one place: a
-/// remote firing reported in one piece under a step, whose produced tokens
-/// wait at the transition until its consumed tokens have arrived, so that
-/// the firing plays as in, then out (DESIGN §4.4). `elapsed` counts the
-/// wait too; the entity stays at `from` until it is over.
+/// firing whose tokens come out while those it took may still be on their
+/// way in (a remote step, a landing told with its launch, or a failure),
+/// whose produced tokens, or those it gives back, wait at the transition
+/// until its taken tokens have arrived, so that the firing plays as in,
+/// then out, or in, then back (DESIGN §4.4). `elapsed` counts the wait too;
+/// the entity stays at `from` until it is over.
 ///
 /// The corners are held inline, up to [`Tween::MAX_POINTS`] points in all,
 /// so that a `Tween` stays `Copy`.
@@ -333,8 +421,9 @@ impl std::fmt::Debug for Tween {
 
 impl Tween {
     /// The most points a path holds, its two ends included: more than a
-    /// token's longest route along a drawn arrow needs.
-    pub const MAX_POINTS: usize = 32;
+    /// token passed on needs, in along one drawn arrow and out along
+    /// another.
+    pub const MAX_POINTS: usize = 64;
 
     /// A straight move that has not started yet and starts without
     /// waiting: the path of two points.
@@ -482,10 +571,15 @@ impl Tween {
     pub fn is_finished(&self) -> bool {
         self.elapsed >= self.delay + self.duration
     }
+
+    /// How long until the move is over, the wait included.
+    pub(crate) fn time_left(&self) -> Duration {
+        (self.delay + self.duration).saturating_sub(self.elapsed)
+    }
 }
 
 /// The entity for one ghost of a ghosted place: a small copy of it beside one
-/// transition, which the edge between the two runs to instead of the place,
+/// transition, which the arc between the two runs to instead of the place,
 /// or beside a closed group's box, which the arrow between the place and
 /// the box runs from or to (DESIGN §3.13).
 ///
@@ -516,7 +610,7 @@ pub enum GhostBeside {
     Group(String),
 }
 
-/// A token on its way through a ghosted edge into its place: it travels to
+/// A token on its way through a ghosted arc into its place: it travels to
 /// the ghost at this position, and when it gets there it snaps to its slot in
 /// the place instead of crossing the drawing.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
@@ -549,61 +643,103 @@ pub struct GroupView {
     pub closed: bool,
 }
 
-/// The entity for one edge, between the two entities it joins, or for one
-/// arrow of a closed group's box, which stands for every edge in one
+/// The line under a net's drawing that says how the net settles a conflict
+/// among the transitions it could launch, where it departs from the
+/// default: `ties: last declared`, `ties: round robin`, or `selector:
+/// prefer_urgent` (DESIGN §3.18). On the canvas and in a pane alike.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetCaption(pub(crate) String);
+
+/// The entity for one cell of a place that holds nets (DESIGN §3.16): a
+/// place of the nets its tokens carry that a reach of an arc at it names,
+/// where the layout puts it ([`Layout::reach_cell`](crate::Layout::reach_cell)),
+/// drawn as a port in a subnet place's box is, a small circle with its name
+/// beside it where the layout leaves room, and in its tooltip. A port that
+/// holds nets holds its cells in its box, where they have no names drawn.
+#[derive(Component, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReachCellView {
+    /// The place that holds the nets: the arcs' place, a port included.
+    pub place: PlaceId,
+    /// The place reached, by its name in the nets.
+    pub name: String,
+}
+
+/// The entity for one arrow of a reach entry (DESIGN §3.16), between a
+/// transition and a cell ([`ReachCellView`]): into the cell for what the
+/// body puts there, drawn as an output arc is, and out of it to the
+/// transition for what the body removes there, drawn as an arc that takes
+/// as many. An entry that does both has both, drawn apart.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct ReachArrow {
+    /// The place that holds the nets: the reaching arc's place.
+    pub place: PlaceId,
+    /// The place reached, by its name in the nets: the cell's.
+    pub cell: String,
+    /// The reaching arc's transition.
+    pub transition: TransitionId,
+    /// How it is drawn: from the transition's entity to the cell's as
+    /// [`ArcViewKind::Output`] for a put, from the cell's to the
+    /// transition's as an [`ArcViewKind::Input`] that takes for a removal,
+    /// never curved as a back-arc, and fanned apart from the other arrows
+    /// between the two.
+    pub arrow: ArcView,
+}
+
+/// The entity for one arc, between the two entities it joins, or for one
+/// arrow of a closed group's box, which stands for every arc in one
 /// direction between the box and one node or between two boxes (DESIGN
 /// §3.13).
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EdgeView {
+pub struct ArcView {
     /// Where the arrow starts: the place (or its ghost, if the place is
-    /// ghosted) for an input edge, the transition for an output one, or a
+    /// ghosted) for an input arc, the transition for an output one, or a
     /// closed group's box ([`GroupView`]).
     pub from: Entity,
     /// Where the arrow ends.
     pub to: Entity,
     /// Which direction this is, and what it carries.
-    pub kind: EdgeViewKind,
-    /// Whether the layout set this edge aside to break a cycle, in which
+    pub kind: ArcViewKind,
+    /// Whether the layout set this arc aside to break a cycle, in which
     /// case it is drawn as a curve bowing out to one side.
     pub back: bool,
     /// Whether it crosses a group's frame: its place and its transition are
     /// drawn in different parts of the layout, one open group and another,
     /// or an open group and the nodes in no group. It took no part in the
-    /// layout, and is drawn fainter. Never true for an edge to a ghost.
+    /// layout, and is drawn fainter. Never true for an arc to a ghost.
     pub cross_group: bool,
-    /// Where it stands among the edges joining its two nodes in its
+    /// Where it stands among the arcs joining its two nodes in its
     /// direction, which are drawn as arrows of their own. A closed group's
     /// arrow is [`Fan::LONE`], whatever it stands for.
     pub fan: Fan,
 }
 
-/// Where an edge stands among the edges that join its two nodes in one
+/// Where an arc stands among the arcs that join its two nodes in one
 /// direction: the `nth` of `count`, from 0, in the order the net declares
-/// them, over a connection the order of `edges[]` (protocol §5.1). Two
-/// take edges of one transition on one place, each taking a token of its
+/// them, over a connection the order of `arcs[]` (protocol §5.1). Two
+/// take arcs of one transition on one place, each taking a token of its
 /// own, are two; each is drawn as an arrow of its own, a quadratic curve
 /// through the layout's control point for it
-/// ([`Layout::fan`](crate::Layout::fan)), and a lone edge straight.
+/// ([`Layout::fan`](crate::Layout::fan)), and a lone arc straight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fan {
     /// Which of them, from 0.
     pub nth: usize,
-    /// How many there are: 1 for a lone edge.
+    /// How many there are: 1 for a lone arc.
     pub count: usize,
 }
 
 impl Fan {
-    /// A lone edge, drawn straight.
+    /// A lone arc, drawn straight.
     pub const LONE: Fan = Fan { nth: 0, count: 1 };
 
-    /// The `nth` of the edges `layout` counts from `from` to `to`, the last
+    /// The `nth` of the arcs `layout` counts from `from` to `to`, the last
     /// of them for an `nth` past the count.
     pub(crate) fn of(
         layout: &petritype_layout::Layout,
         (from, to): (petritype_layout::LayoutNode, petritype_layout::LayoutNode),
         nth: usize,
     ) -> Fan {
-        let count = layout.edges_between(from, to).max(1);
+        let count = layout.arcs_between(from, to).max(1);
         Fan {
             nth: nth.min(count - 1),
             count,
@@ -617,40 +753,142 @@ impl Default for Fan {
     }
 }
 
-/// The two directions an [`EdgeView`] can have, carrying what each one
-/// knows, and the arrow of a closed group that stands for edges of both.
+/// The two directions an [`ArcView`] can have, carrying what each one
+/// knows, and the arrow of a closed group that stands for arcs of both.
 ///
-/// A closed group's arrow is drawn as the edges it stands for would be
-/// when they are all of one kind: input edges that read their place in one
-/// way, or output edges, its slot then its first edge's. Otherwise it is
-/// [`Merged`](EdgeViewKind::Merged).
+/// A closed group's arrow is drawn as the arcs it stands for would be
+/// when they are all alike: input arcs that declare the same
+/// ([`InputArc`]), or output arcs. Otherwise it is
+/// [`Merged`](ArcViewKind::Merged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EdgeViewKind {
-    /// place → transition, with how the transition reads the place.
-    Input(EdgeKind),
-    /// transition → place, with the output slot it writes into.
-    Output {
-        /// The place's index among the transition's declared outputs.
-        slot: usize,
-    },
-    /// A closed group's arrow standing for edges of more than one kind,
-    /// between two boxes or between a box and a node: drawn plainly, solid,
-    /// in the edge colour with an open head.
+pub enum ArcViewKind {
+    /// place → transition, with what the arc declares.
+    Input(InputArc),
+    /// transition → place.
+    Output,
+    /// A closed group's arrow standing for arcs that are not all alike,
+    /// between two boxes or between a box and a node: drawn plainly, a
+    /// solid line in the arc colour with a filled arrowhead and nothing at
+    /// its tail.
     Merged,
 }
 
-/// The ports of its tokens' nets an input edge says its body reaches, as
-/// the net declares them (petritype's `reaching`, the protocol's
-/// `reaches`, §5.1), in their declared order, on that edge's
-/// [`EdgeView`]: written on the canvas beside the edge, `reaches Orders
-/// In`, so that the outer drawing shows where the edge ends inside. Only
-/// an edge that names some has it. A closed group's arrow, which may stand
-/// for several edges, has none; the inspector still lists each edge's.
-#[derive(Component, Debug, Clone, PartialEq, Eq)]
-pub struct EdgeReach(
-    /// The port names, never empty.
-    pub Vec<String>,
-);
+/// What an input arc does with the tokens of its place, as the viewer
+/// draws and describes it: the core's [`Does`], and
+/// [`Unknown`](InputDoes::Unknown) for what this version does not know,
+/// which a newer runner may send (protocol §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputDoes {
+    /// Takes its tokens out of the place: a take arc, or a reset arc for
+    /// every token.
+    Take,
+    /// Lends the body its tokens where they lie, to look at: a read arc,
+    /// or a survey arc for every token.
+    Read,
+    /// Hands the body nothing, and enables its transition only while the
+    /// place holds fewer than its count of tokens its filter accepts: an
+    /// inhibitor arc.
+    Inhibit,
+    /// What this version does not know: drawn as unknown, never as an arc
+    /// that takes, and no token travels it.
+    Unknown,
+}
+
+impl InputDoes {
+    /// The core's `does`, or [`Unknown`](InputDoes::Unknown) for one this
+    /// version does not know.
+    pub fn of(does: Does) -> Self {
+        match does {
+            Does::Take => InputDoes::Take,
+            Does::Read => InputDoes::Read,
+            Does::Inhibit => InputDoes::Inhibit,
+            _ => InputDoes::Unknown,
+        }
+    }
+
+    /// The wire's word for it (protocol §5.1), `"take"`, `"read"` or
+    /// `"inhibit"`, and [`Unknown`](InputDoes::Unknown) for any other,
+    /// `"mutate"` and `"snapshot"` from an older runner among them.
+    pub fn named(word: &str) -> Self {
+        match word {
+            "take" => InputDoes::Take,
+            "read" => InputDoes::Read,
+            "inhibit" => InputDoes::Inhibit,
+            _ => InputDoes::Unknown,
+        }
+    }
+
+    /// The core's `does`, or `None` for [`Unknown`](InputDoes::Unknown).
+    pub fn does(self) -> Option<Does> {
+        match self {
+            InputDoes::Take => Some(Does::Take),
+            InputDoes::Read => Some(Does::Read),
+            InputDoes::Inhibit => Some(Does::Inhibit),
+            InputDoes::Unknown => None,
+        }
+    }
+}
+
+/// What an input arc declares, as the viewer draws it: what it does with
+/// its tokens, how many and whether it has a filter. The same for a net in
+/// process and a remote one, whose wire says it in `does`, `list_of` or
+/// `count`, `at_least` and `filter` (protocol §5.1). The filter itself is
+/// the arc's, in [`ArcSummary`](crate::ArcSummary), and so is its reach,
+/// which is drawn at the place that holds the nets ([`ReachArrow`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InputArc {
+    /// What it does with its tokens.
+    pub does: InputDoes,
+    /// How many: one token, a number, the literature's arc weight (a list
+    /// declared on an arc that takes or reads, a 1 included; for an
+    /// inhibitor arc the number of tokens that holds its transition back),
+    /// or every token with a least.
+    pub count: Count,
+    /// Whether it has a filter.
+    pub filtered: bool,
+}
+
+impl InputArc {
+    /// An arc that does `does` with `count` tokens, with no filter.
+    pub const fn new(does: InputDoes, count: Count) -> Self {
+        InputArc {
+            does,
+            count,
+            filtered: false,
+        }
+    }
+
+    /// The core's arc, `kind`, with a filter or without, `filtered`.
+    pub fn of(kind: ArcKind, filtered: bool) -> Self {
+        InputArc {
+            does: InputDoes::of(kind.does),
+            count: kind.count,
+            filtered,
+        }
+    }
+
+    /// The same arc with a filter.
+    pub const fn with_filter(self) -> Self {
+        InputArc {
+            filtered: true,
+            ..self
+        }
+    }
+
+    /// Whether firing through the arc removes tokens from its place: a
+    /// take arc or a reset arc.
+    pub fn consumes(self) -> bool {
+        self.does == InputDoes::Take
+    }
+}
+
+#[cfg(test)]
+impl InputArc {
+    /// A take arc of one token.
+    pub(crate) const TAKE: InputArc = InputArc::new(InputDoes::Take, Count::One);
+    /// A read arc of one token.
+    pub(crate) const READ: InputArc = InputArc::new(InputDoes::Read, Count::One);
+}
 
 /// Which part of the net the view shows.
 ///
@@ -664,7 +902,7 @@ pub struct EdgeReach(
 /// ghosts at the transitions). A port of a subnet place is in its subnet
 /// place's group. The filter names groups only: a node in no group is
 /// shown when a shown transition touches it, as the part's layout shows
-/// it. The edges drawn are those of the shown transitions. The shown part
+/// it. The arcs drawn are those of the shown transitions. The shown part
 /// is laid out on its own by
 /// [`Layout::compute_subgraph`](crate::Layout::compute_subgraph): one group
 /// is a plain drawing with no frame and no packing of the others; two or
@@ -782,8 +1020,15 @@ pub struct ViewIndex {
     pub transitions: HashMap<TransitionId, Entity>,
     /// One entity per token currently in the net's own shown places.
     pub tokens: HashMap<TokenId, Entity>,
-    /// One entity per edge, in the order the source reported them.
-    pub edges: Vec<Entity>,
+    /// One entity per arc, in the order the source reported them.
+    pub arcs: Vec<Entity>,
+    /// One entity per cell of a place that holds nets ([`ReachCellView`]),
+    /// by that place and the name of the place reached.
+    pub cells: HashMap<(PlaceId, String), Entity>,
+    /// One entity per arrow of a reach entry ([`ReachArrow`]), in the
+    /// order the arcs and their entries are declared, an entry's put before
+    /// its removal.
+    pub reaches: Vec<Entity>,
     /// One entity per ghost beside a transition, by the place, the
     /// transition and the side.
     pub ghosts: HashMap<(PlaceId, TransitionId, GhostSide), Entity>,
@@ -796,6 +1041,9 @@ pub struct ViewIndex {
     pub groups: Vec<Entity>,
     /// The same entities, by the group's name.
     pub(crate) by_group: HashMap<String, Entity>,
+    /// The line under the drawing that says how the net settles a conflict
+    /// ([`NetCaption`]), for a net that departs from the default.
+    pub(crate) caption: Option<Entity>,
     /// The places in declaration order.
     pub place_order: Vec<PlaceId>,
     /// The transitions in declaration order.
@@ -810,10 +1058,24 @@ pub struct ViewIndex {
     pub(crate) filter: ViewFilter,
     /// The groups this view was built with closed (DESIGN §3.13).
     pub(crate) closed: BTreeSet<String>,
-    /// The kinds of the input edges between each place and transition, in
-    /// the source's order, the `nth` being the edge whose [`Fan`] is the
-    /// `nth`: what [`ViewIndex::edges_travelled`] reads.
-    pub(crate) inputs: HashMap<(PlaceId, TransitionId), Vec<EdgeKind>>,
+    /// What the input arcs between each place and transition declare, in
+    /// the source's order, the `nth` being the arc whose [`Fan`] is the
+    /// `nth`: what [`ViewIndex::arcs_travelled`] reads.
+    pub(crate) inputs: HashMap<(PlaceId, TransitionId), Vec<InputArc>>,
+    /// Each token a firing took whose disc may still be on its way in, by
+    /// the token, with the firing's id and the disc: a token the firing
+    /// passes on goes on as that disc while it is still drawn.
+    pub(crate) taken: HashMap<TokenId, (FiringId, Entity)>,
+    /// What each firing reserved or between tries took, by its id, from
+    /// its reservation or its failed try, or the net's firings when the
+    /// view was built: the tokens drawn where they stood, which its launch
+    /// or its next try's sends in, and which neither `Launched` nor
+    /// `TryLaunched` lists.
+    pub(crate) waiting: HashMap<FiringId, Vec<(PlaceId, TokenId)>>,
+    /// What each firing in flight took, by its id, from its launch or the
+    /// net's firings when the view was built: the tokens a failed try sends
+    /// back to be drawn where they stood, which `TryFailed` does not list.
+    pub(crate) flying: HashMap<FiringId, Vec<(PlaceId, TokenId)>>,
 }
 
 impl ViewIndex {
@@ -824,27 +1086,28 @@ impl ViewIndex {
     }
 
     /// For each token of a firing of `transition`, in the order the firing
-    /// names them, by its place and its side, which of the edges between
-    /// the two on that side it travels, as the `nth` ([`Fan`]). A token put
-    /// out goes by the `k`th output edge to its place. A token taken, or
-    /// given back, goes by the consuming edge that took it (protocol §5.1):
-    /// the consuming edges between the place and the transition take in
-    /// their order, a take or a take-where one token, a take-all or a drain
-    /// every token left, wherever the other input edges stand among them.
-    /// Between two the view has no input edge for, the `k`th token goes by
-    /// the `k`th edge.
-    pub(crate) fn edges_travelled(
+    /// names them, by its place and its side, which of the arcs between
+    /// the two on that side it travels, as the `nth` ([`Fan`]), or `None`
+    /// for none. A token put out goes by the `k`th output arc to its place.
+    /// A token taken, or given back, goes by the arc that took it (protocol
+    /// §5.1): the arcs that take, between the place and the transition,
+    /// take in their order, each its count of tokens, or every token left
+    /// for a reset arc, wherever the other input arcs stand among them.
+    /// Between two the view has no input arc for, the `k`th token goes by
+    /// the `k`th arc. No token goes by an arc whose `does` this version
+    /// does not know.
+    pub(crate) fn arcs_travelled(
         &self,
         transition: TransitionId,
         legs: impl IntoIterator<Item = (PlaceId, GhostSide)>,
-    ) -> Vec<usize> {
+    ) -> Vec<Option<usize>> {
         let mut seen: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
         legs.into_iter()
             .map(|(place, side)| {
                 let k = seen.entry((place, side)).or_default();
                 let nth = match (side, self.inputs.get(&(place, transition))) {
-                    (GhostSide::Input, Some(kinds)) => taken_by(kinds, *k),
-                    _ => *k,
+                    (GhostSide::Input, Some(arcs)) => taken_by(arcs, *k),
+                    _ => Some(*k),
                 };
                 *k += 1;
                 nth
@@ -853,43 +1116,47 @@ impl ViewIndex {
     }
 }
 
-/// Which of `kinds`, the input edges between a place and a transition in
+/// Which of `arcs`, the input arcs between a place and a transition in
 /// their order, took the `k`th token a firing consumed from the place: the
-/// consuming ones take in turn, one token for a take or a take-where and
-/// every token left for a take-all or a drain, and the others none. Past
-/// the last, the last consuming edge; with none, the `k`th edge.
-fn taken_by(kinds: &[EdgeKind], k: usize) -> usize {
+/// ones that take, in turn, each its count of tokens, a reset arc every
+/// token left, and the others none. Past the last, the last that takes;
+/// with none, the `k`th arc, unless the arc that is drawn as, the last
+/// past the end, does what this version does not know: then `None`.
+fn taken_by(arcs: &[InputArc], k: usize) -> Option<usize> {
     let mut before = k;
     let mut last = None;
-    for (nth, kind) in kinds.iter().enumerate() {
-        if !kind.consumes() {
+    for (nth, arc) in arcs.iter().enumerate() {
+        if !arc.consumes() {
             continue;
         }
         last = Some(nth);
-        let takes_one = matches!(kind, EdgeKind::Take | EdgeKind::TakeWhere);
-        if before == 0 || !takes_one {
-            return nth;
+        match arc.count.weight() {
+            Some(count) if before >= count as usize => before -= count as usize,
+            _ => return Some(nth),
         }
-        before -= 1;
     }
-    last.unwrap_or(k)
+    let nth = last.unwrap_or(k);
+    let drawn = arcs.get(nth.min(arcs.len().saturating_sub(1)));
+    drawn
+        .is_none_or(|arc| arc.does != InputDoes::Unknown)
+        .then_some(nth)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A place's line comes from its own net: a port dotted, in a closed
-    /// net or one declared open; another place solid in a closed net and
-    /// dashed in an open one; a subnet place's box, and the circle on it
+    /// A place's line comes from its own net: a port dotted, in an encapsulated
+    /// net or one declared exposed; another place solid in an encapsulated net
+    /// and dashed in an exposed one; a subnet place's box, and the circle on it
     /// for its subnet's port, solid either way.
     #[test]
-    fn a_places_line_says_whether_it_is_a_port_and_whether_its_net_is_open() {
-        use petritype::{NetBuilder, TakeEdge};
+    fn a_places_line_says_whether_it_is_a_port_and_whether_its_net_is_exposed() {
+        use petritype::{Lent, NetBuilder, TakeArc};
 
         use crate::reader::NetView;
 
-        let world = |open: bool| {
+        let world = |exposed: bool| {
             let mut level = NetBuilder::new();
             let lobby = level.place::<u32>("Lobby");
             level.port(lobby);
@@ -900,19 +1167,24 @@ mod tests {
             b.port(door);
             let subnet = b.subnet_place("Level", level);
             let lobby = b.port_of::<u32>(subnet, "Lobby");
-            b.transition("Enter", (TakeEdge(hall),), (lobby,), |n: u32| (n,));
-            if open {
-                b.open();
+            b.transition(
+                "Enter",
+                (TakeArc::new(hall).named("n"),),
+                (lobby.named("lobby").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            );
+            if exposed {
+                b.exposed();
             }
             b.build().expect("the world builds")
         };
-        for (open, hall) in [(false, PlaceLine::Solid), (true, PlaceLine::Dashed)] {
-            let net = world(open);
+        for (exposed, hall) in [(false, PlaceLine::Solid), (true, PlaceLine::Dashed)] {
+            let net = world(exposed);
             let view = NetView::of_local(&net);
             let lines: Vec<(String, PlaceLine)> = view
                 .places()
                 .iter()
-                .map(|place| (place.name.clone(), PlaceLine::of(place, view.is_open())))
+                .map(|place| (place.name.clone(), PlaceLine::of(place, view.is_exposed())))
                 .collect();
             let expected = [
                 ("Door", PlaceLine::Dotted),
@@ -921,7 +1193,7 @@ mod tests {
                 ("Lobby", PlaceLine::Solid),
             ]
             .map(|(name, line)| (name.to_string(), line));
-            assert_eq!(lines, expected, "open {open}");
+            assert_eq!(lines, expected, "exposed {exposed}");
         }
     }
 
@@ -1093,39 +1365,201 @@ mod tests {
         assert_eq!(tween.position(), Vec2::ZERO);
     }
 
-    /// A consumed token goes by the consuming edge that took it, among the
-    /// edges between its place and its transition: the takes one token
-    /// each in turn, a take-all or a drain every token left, the others
-    /// none, wherever they stand (protocol §5.1). A token put out goes by
-    /// the `k`th output edge, and with no input edge known, the `k`th edge.
+    /// Each input arc as petritype writes it is read as it declares: what
+    /// it does, its count or its least and whether it has a filter, the
+    /// weights, a list of 1 told from an arc that declares none, leasts,
+    /// filters on reset and survey arcs, inhibitor arcs and a take that
+    /// reaches, read as the same take without one, among them; the wire's
+    /// words for what an arc does name the same, and any other word is
+    /// unknown, an older runner's `"mutate"` and `"snapshot"` among them.
     #[test]
-    fn a_consumed_token_goes_by_the_consuming_edge_that_took_it() {
-        use EdgeKind::{Drain, Mutate, Read, Snapshot, Take, TakeAll, TakeWhere};
+    fn each_input_arc_is_read_as_it_declares() {
+        use InputDoes::{Inhibit, Read, Take};
+        use petritype::{
+            ArcInfo, Filter, InhibitorArc, Lent, Net, NetBuilder, ReadArc, ResetArc, SurveyArc,
+            TakeArc,
+        };
+
+        let mut b = NetBuilder::new();
+        let p: Vec<_> = (0..15).map(|i| b.place::<u32>(&format!("P{i}"))).collect();
+        for &place in &p {
+            b.key(place, "k", |n: &u32| *n);
+        }
+        let one = || Filter::equal("k", 1i64);
+        b.transition(
+            "Takes",
+            (
+                TakeArc::new(p[0]).named("n"),
+                TakeArc::new(p[1]).list_of(3).named("three"),
+                TakeArc::new(p[13]).list_of(1).named("listed"),
+                TakeArc::new(p[2]).filter(one()).named("chosen"),
+                ResetArc::new(p[3]).named("rest"),
+                ResetArc::new(p[4]).at_least(1).named("batch"),
+                ResetArc::new(p[5])
+                    .at_least(2)
+                    .filter(one())
+                    .named("crates"),
+            ),
+            (),
+            |_: Lent<u32>,
+             _: Vec<Lent<u32>>,
+             _: Vec<Lent<u32>>,
+             _: Lent<u32>,
+             _: Vec<Lent<u32>>,
+             _: Vec<Lent<u32>>,
+             _: Vec<Lent<u32>>| {},
+        );
+        b.transition(
+            "Reads",
+            (
+                ReadArc::new(p[6]).named("n"),
+                ReadArc::new(p[7]).list_of(2).named("two"),
+                ReadArc::new(p[14]).list_of(1).named("listed"),
+                ReadArc::new(p[8]).filter(one()).named("chosen"),
+                SurveyArc::new(p[9]).named("all"),
+                SurveyArc::new(p[10])
+                    .at_least(1)
+                    .filter(one())
+                    .named("staff"),
+            ),
+            (),
+            |_: &u32, _: Vec<&u32>, _: Vec<&u32>, _: &u32, _: Vec<&u32>, _: Vec<&u32>| {},
+        )
+        .inhibitor(InhibitorArc::new(p[11]).named("closed"))
+        .inhibitor(
+            InhibitorArc::new(p[12])
+                .count(2)
+                .filter(one())
+                .named("urgent"),
+        );
+        let mut unit = NetBuilder::new();
+        let tray = unit.place::<u32>("Tray");
+        unit.port(tray);
+        let field = b.place_nested::<Net>("Field");
+        b.transition(
+            "Reaches",
+            (TakeArc::new(field).reaching(["Tray"]).named("unit"),),
+            (),
+            |_: Lent<Net>| {},
+        );
+        let net = b.build().expect("the net builds");
+
+        let read: Vec<InputArc> = net
+            .arcs()
+            .filter_map(|arc| match arc {
+                ArcInfo::Input { kind, filter, .. } => Some(InputArc::of(kind, filter.is_some())),
+                _ => None,
+            })
+            .collect();
+        let arc = |does, count| InputArc::new(does, count);
+        let all = |at_least| Count::All { at_least };
+        assert_eq!(
+            read,
+            [
+                arc(Take, Count::One),
+                arc(Take, Count::Number(3)),
+                arc(Take, Count::Number(1)),
+                arc(Take, Count::One).with_filter(),
+                arc(Take, all(0)),
+                arc(Take, all(1)),
+                arc(Take, all(2)).with_filter(),
+                arc(Read, Count::One),
+                arc(Read, Count::Number(2)),
+                arc(Read, Count::Number(1)),
+                arc(Read, Count::One).with_filter(),
+                arc(Read, all(0)),
+                arc(Read, all(1)).with_filter(),
+                arc(Inhibit, Count::Number(1)),
+                arc(Inhibit, Count::Number(2)).with_filter(),
+                // A reach changes nothing of how the arc itself is drawn.
+                arc(Take, Count::One),
+            ]
+        );
+        // Only an arc that takes takes.
+        assert_eq!(
+            read.iter().filter(|arc| arc.consumes()).count(),
+            8,
+            "{read:?}"
+        );
+
+        for (word, does) in [("take", Take), ("read", Read), ("inhibit", Inhibit)] {
+            assert_eq!(InputDoes::named(word), does, "{word}");
+            assert_eq!(does.does().map(InputDoes::of), Some(does), "{word}");
+        }
+        for word in ["mutate", "snapshot", "consume", "Take", ""] {
+            assert_eq!(InputDoes::named(word), InputDoes::Unknown, "{word:?}");
+        }
+        assert_eq!(InputDoes::Unknown.does(), None);
+        assert!(!arc(InputDoes::Unknown, Count::One).consumes());
+    }
+
+    /// A consumed token goes by the arc that took it, among the arcs
+    /// between its place and its transition: the arcs that take, each its
+    /// count of tokens in turn, a reset arc every token left, the others
+    /// none, wherever they stand (protocol §5.1). A token put out goes by
+    /// the `k`th output arc, and with no input arc known, the `k`th arc.
+    /// None goes by an arc this version does not know.
+    #[test]
+    fn a_consumed_token_goes_by_the_arc_that_took_it() {
         let (place, other) = (PlaceId::new(0), PlaceId::new(1));
         let t = TransitionId::new(0);
-        let travelled = |kinds: &[EdgeKind], legs: &[(PlaceId, GhostSide)]| {
+        let travelled = |arcs: &[InputArc], legs: &[(PlaceId, GhostSide)]| {
             let mut index = ViewIndex::default();
-            index.inputs.insert((place, t), kinds.to_vec());
-            index.edges_travelled(t, legs.iter().copied())
+            index.inputs.insert((place, t), arcs.to_vec());
+            index.arcs_travelled(t, legs.iter().copied())
         };
         let taken = |n| vec![(place, GhostSide::Input); n];
-        assert_eq!(travelled(&[Snapshot, Take, TakeWhere], &taken(2)), [1, 2]);
-        assert_eq!(travelled(&[Take, Mutate, Take, Read], &taken(2)), [0, 2]);
+        let some =
+            |nths: &[usize]| -> Vec<Option<usize>> { nths.iter().map(|&n| Some(n)).collect() };
+        let take = InputArc::TAKE;
+        let take_where = InputArc::TAKE.with_filter();
+        let read = InputArc::READ;
+        let reset = |at_least| InputArc::new(InputDoes::Take, Count::All { at_least });
+        let weighted = |count| InputArc::new(InputDoes::Take, Count::Number(count));
+        let inhibitor = InputArc::new(InputDoes::Inhibit, Count::Number(1));
+        let unknown = InputArc::new(InputDoes::Unknown, Count::One);
         assert_eq!(
-            travelled(&[Snapshot, Take, Drain], &taken(4)),
-            [1, 2, 2, 2],
-            "the take's one, then the drain's every one left"
+            travelled(&[read, take, take_where], &taken(2)),
+            some(&[1, 2])
         );
-        assert_eq!(travelled(&[Mutate, TakeAll], &taken(3)), [1, 1, 1]);
         assert_eq!(
-            travelled(&[Take, Take], &taken(3)),
-            [0, 1, 1],
+            travelled(&[take, read, take, read], &taken(2)),
+            some(&[0, 2])
+        );
+        assert_eq!(
+            travelled(&[read, take, reset(0)], &taken(4)),
+            some(&[1, 2, 2, 2]),
+            "the take's one, then the reset arc's every one left"
+        );
+        assert_eq!(travelled(&[read, reset(1)], &taken(3)), some(&[1, 1, 1]));
+        assert_eq!(
+            travelled(&[take, take], &taken(3)),
+            some(&[0, 1, 1]),
             "past the last"
         );
         assert_eq!(
-            travelled(&[Snapshot], &taken(2)),
-            [0, 1],
-            "no consuming edge"
+            travelled(&[read], &taken(2)),
+            some(&[0, 1]),
+            "no arc that takes"
+        );
+        // A weighted arc's tokens all travel it, and the next arc's after.
+        assert_eq!(
+            travelled(&[weighted(3), take], &taken(4)),
+            some(&[0, 0, 0, 1]),
+            "a weight of 3"
+        );
+        assert_eq!(
+            travelled(&[inhibitor, weighted(2), unknown, take], &taken(3)),
+            some(&[1, 1, 3]),
+            "an inhibitor arc and an unknown one take nothing"
+        );
+        // An arc this version does not know is travelled by nothing, even
+        // where a token would otherwise go by the `k`th arc.
+        assert_eq!(travelled(&[unknown], &taken(2)), [None, None]);
+        assert_eq!(
+            travelled(&[read, unknown], &taken(3)),
+            [Some(0), None, None],
+            "the second and after are drawn along the unknown one"
         );
         let mixed = [
             (other, GhostSide::Input),
@@ -1134,8 +1568,8 @@ mod tests {
             (place, GhostSide::Input),
         ];
         assert_eq!(
-            travelled(&[Snapshot, Take, Take], &mixed),
-            [0, 1, 0, 2],
+            travelled(&[read, take, take], &mixed),
+            some(&[0, 1, 0, 2]),
             "each place and side counted apart, an output by position"
         );
     }

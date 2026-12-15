@@ -1,12 +1,12 @@
-// 3: the buttons of the net are real. A Step by the viewer's key changes
+// 3: the buttons of the net are real. A Fire by the viewer's key changes
 // the net on the stand-in and the viewer follows it; Reset by its key; and
 // Start and Stop, by the stand-in's routes with the page's cookie, and by
-// the viewer's Repeat Step key.
+// the viewer's Repeat Fire key.
 
 const { keep } = require("../lib/results.js");
 const { expect, test } = require("../lib/fixtures.js");
 
-test("3. Step and Reset by the viewer's keys change post-office, and the viewer follows", async ({
+test("3. Fire and Reset by the viewer's keys change post-office, and the viewer follows", async ({
   page,
   viewer,
   standIn,
@@ -17,7 +17,7 @@ test("3. Step and Reset by the viewer's keys change post-office, and the viewer 
   expect((await viewer.facts()).marking_version).toBe(before.marking_version);
 
   const mark = viewer.netMark();
-  const step = /^POST \S+\/execution\/step$/;
+  const step = /^POST \S+\/execution\/fire$/;
   await viewer.focusCanvas();
   await page.keyboard.press("ArrowRight");
   await expect
@@ -50,7 +50,7 @@ test("3. Step and Reset by the viewer's keys change post-office, and the viewer 
 test.describe("on the traffic light", () => {
   test.use({ standInOptions: { net: "traffic-light" } });
 
-  test("3. Start and Stop by the routes with the page's cookie, and Repeat Step by Space", async ({
+  test("3. Start and Stop by the routes with the page's cookie, and Repeat Fire by Space", async ({
     page,
     viewer,
     standIn,
@@ -80,10 +80,10 @@ test.describe("on the traffic light", () => {
       .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
       .toBe(rest.marking_version);
 
-    // Repeat Step, the viewer's own run: Space steps again and again, and
+    // Repeat Fire, the viewer's own run: Space fires again and again, and
     // Space again ends it.
     const mark = viewer.netMark();
-    const steps = () => viewer.requested(mark, /^POST \S+\/execution\/step$/).length;
+    const steps = () => viewer.requested(mark, /^POST \S+\/execution\/fire$/).length;
     await viewer.focusCanvas();
     await page.keyboard.press("Space");
     await expect.poll(steps, { timeout: 15000 }).toBeGreaterThanOrEqual(3);

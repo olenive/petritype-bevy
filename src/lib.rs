@@ -1,23 +1,28 @@
 //! A [Bevy](https://bevy.org) visualiser for [`petritype`] nets.
 //!
 //! A [`Net`](petritype::Net) goes in as a resource and comes out as entities:
-//! one per place, transition, edge and token, laid out in ranks the way
+//! one per place, transition, arc and token, laid out in ranks the way
 //! Graphviz `dot` would. Systems launch firings when a [`RunMode`] asks for
-//! them, run their bodies off the main thread, drain the event log and apply
-//! the changes to those entities, and animate tokens travelling along the
-//! drawn edges from place to transition to place. The event log is what
+//! them, their bodies running off the main thread, land what has returned,
+//! drain the event log and apply the changes to those entities, and animate tokens travelling along the
+//! drawn arcs from place to transition to place. The event log is what
 //! makes this cheap: a frame costs O(changes), never O(state).
 //!
 //! ```no_run
 //! use bevy::prelude::*;
-//! use petritype::{NetBuilder, TakeEdge};
+//! use petritype::{Lent, NetBuilder, TakeArc};
 //! use petritype_bevy::{NetRes, PetritypePlugin};
 //!
 //! let mut b = NetBuilder::new();
 //! let inbox = b.place::<u32>("Inbox");
 //! let out = b.place::<u32>("Out");
 //! b.seed(inbox, [1, 2, 3]);
-//! b.transition("Double", (TakeEdge(inbox),), (out,), |n: u32| (n * 2,));
+//! b.transition(
+//!     "Double",
+//!     (TakeArc::new(inbox).named("n"),),
+//!     (out.named("doubled"),),
+//!     |n: Lent<u32>| (*n * 2,),
+//! );
 //! let net = b.build().expect("the net builds");
 //!
 //! App::new()
@@ -34,9 +39,9 @@
 //!   [`Layout`] (held in [`LayoutRes`]), the run modes ([`RunMode`],
 //!   [`Pace`], [`Executor`], [`Stepper`]), and the systems that keep
 //!   [`ViewIndex`], [`PlaceView`], [`TransitionView`], [`TokenView`] and
-//!   [`EdgeView`] equal to the net.
+//!   [`ArcView`] equal to the net.
 //!   It runs under `MinimalPlugins`, which is how it is tested. A token
-//!   moves along the arrow drawn for its edge, a [`Tween`] through the
+//!   moves along the arrow drawn for its arc, a [`Tween`] through the
 //!   arrow's own points, and every move takes the time [`Pace`] gives it
 //!   whatever its length.
 //! - [`Layout`] positions the nodes in ranks. It lays out each group the
@@ -47,7 +52,7 @@
 //!   net. A group may be closed instead: one box with a dotted outline, its
 //!   name and the count of the tokens in its places
 //!   ([`NetView::group_count`]), ranked among the nodes in no group, whose
-//!   arrows ([`MergedArrow`]) stand for its members' edges, the members
+//!   arrows ([`MergedArrow`]) stand for its members' arcs, the members
 //!   having no entity of their own. A token going in travels its arrow and
 //!   vanishes at the box, one coming out starts there, and the box flashes
 //!   when one of its transitions fires, or a transition inside a subnet
@@ -65,24 +70,26 @@
 //!   frames as [`Bounds`]; [`ToBevy`] turns them into Bevy's `Vec2` and
 //!   `Rect`.
 //! - Every system reads the net through a [`NetReader`], which hands out a
-//!   [`NetView`]: places, transitions and edges as [`PlaceSummary`] and
-//!   [`TransitionSummary`], counts, tokens, labels, fireability, and an
-//!   [`Epoch`] saying which net the ids belong to. The mirror drains the
-//!   event log through [`NetEvents`], the one write it makes. [`NetRes`] is
+//!   [`NetView`]: places, transitions and arcs as [`PlaceSummary`],
+//!   [`TransitionSummary`] and [`ArcSummary`], counts, tokens, labels, which transitions are
+//!   enabled, and an [`Epoch`] saying which net the ids belong to. The
+//!   mirror drains the event log through [`NetEvents`], the one write it
+//!   makes. [`NetRes`] is
 //!   the in-process source and [`RemoteNet`] the other; the systems do not
 //!   notice which one is present. Anything only a net in process can answer
 //!   goes through [`NetView::local`], and anything only a remote one can
 //!   through [`NetView::remote`].
 //! - [`RemoteNet`] is a net in another process, reached through the shared
-//!   protocol, version 2, and is inserted instead of [`NetRes`]. A runtime
+//!   protocol, version 3, and is inserted instead of [`NetRes`]. A runtime
 //!   that reports another version is refused over every transport, and the
 //!   status line says which version it speaks and which this viewer needs.
 //!   [`RemoteNet::connect`] takes a [`Transport`] and the net to load; the
 //!   first frames send `describe`, `load` and `get_state`, the view is built
 //!   from the state when it arrives, and the process's notifications keep
 //!   it, while [`Phase`] says how far the connection has got. The controls
-//!   drive it as they drive a net in process: Step and Repeat Step send
-//!   `step` and the [`Stepper`] follows what the process reports, Activate
+//!   drive it as they drive a net in process: Fire and Repeat Fire send
+//!   `fire`, Step sends `step`, and the [`Stepper`] follows the firings
+//!   each answer names, Activate
 //!   sends `start` and `stop`, and Reset sends `reset`. A selected token's
 //!   full value is fetched with `get_token` and read as a [`TokenValue`].
 //!   [`RemoteNet::spawn`] starts the process itself over a
@@ -146,16 +153,30 @@
 //! - A place's outline follows the libraries' Graphviz drawings
 //!   ([`PlaceLine`]): a port, a place its own net marks, is dotted in every
 //!   view of that net, the loaded net, a token's net and a subnet alike, and
-//!   the other places of a net declared open are dashed, in process and over
-//!   a connection. An input edge on a place of nets may name the
-//!   ports it reaches in its tokens' nets (`EdgeInfo::Input`'s `reaches`):
-//!   its entity carries them ([`EdgeReach`]), they are written beside it,
-//!   `reaches Orders In`, on the canvas and in a pane, and the inspector
-//!   lists them with the edge's kind.
-//! - A token with a colour, a remote one's `#rrggbb` or the style its place
-//!   is declared with in process, is drawn in it ([`NetView::colour`],
-//!   [`TokenColour`]), ringed in the theme's token colour; a place whose
-//!   style asks for it ([`NetView::place_style`]) is filled with the colour
+//!   the other places of a net declared exposed are dashed, in process and over
+//!   a connection. An input arc on a place of nets may name the
+//!   places its body changes in its tokens' nets ([`ArcSummary::Input`]'s
+//!   `reaches`). The arc is drawn as any arc; the place that holds the nets
+//!   has a cell for each place so named, drawn as a port in a box is, its
+//!   name beside it ([`ReachCellView`], where [`Layout::reach_cell`] puts
+//!   it; a port's cells in its box have none), and each
+//!   entry an arrow from the transition into its cell for what the body
+//!   puts and one out of it for what the body removes ([`ReachArrow`]). The
+//!   inspector names the places, each with what the body removes there
+//!   where its entry states it.
+//! - A place's limits are read from either source, though not drawn: its
+//!   capacity, minimum and holding ([`PlaceSummary`]), an output arc's
+//!   number and the arc it passes on ([`ArcSummary::Output`]), whether an
+//!   input arc cancels what is reserved in its tokens' nets, which the
+//!   inspector says ([`ArcSummary::Input`]'s `cancels_reserved`), what a reach
+//!   entry puts and removes ([`ReachSummary`]; only a removal's number is
+//!   drawn, where an input arc has a tail for it), why a limit holds a
+//!   transition back ([`TransitionSummary`]'s `held_back`), and the room a firing reserved
+//!   and what it left behind ([`NetView::firing_limits`]).
+//! - A token with a fill, a remote one's `#rrggbb` or the style its place
+//!   is declared with in process, is drawn in it ([`NetView::fill`],
+//!   [`TokenFill`]), ringed in the theme's token colour; a place whose
+//!   style asks for it ([`NetView::place_style`]) is filled with the fill
 //!   of the one token it holds.
 //! - The controls a net declares ([`NetView::controls`], [`ControlInfo`])
 //!   are drawn in the legend, a panel at the canvas's top-left ([`Legend`]),
@@ -164,9 +185,13 @@
 //!   in process or over the wire, and an answer of `nothing` or an error
 //!   ([`PressAnswer`]) is a note on the status line
 //!   ([`OuterNotes::press_note`]). The viewer never executes a control.
-//! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s
-//!   `key_names`), and the [`TokenFilter`] draws only the tokens of the
-//!   shown places whose keys it accepts, composing with the [`ViewFilter`].
+//! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s `keys`,
+//!   each a [`KeySummary`] with its kind and whether a token may lack it),
+//!   and the [`TokenFilter`] draws only the tokens of the shown places whose
+//!   keys it accepts, composing with the [`ViewFilter`]. An arc's filter is
+//!   a [`FilterSummary`] and a transition's guard a [`GuardSummary`], which
+//!   the inspector writes as a reader would, and the drawing writes the
+//!   guard under its transition's name.
 //!   A hidden token keeps its entity, marked [`FilteredOut`], and
 //!   [`HiddenTokens`] counts them, so that counts read `matching / count`
 //!   and a banner says how many are hidden. The [`FilterBar`] lists the keys
@@ -262,7 +287,7 @@
 //!   or the loaded net as ever, and turning the history off shows it live
 //!   where it is now, or takes the canvas up to the nearest net that lives.
 //! - [`RenderPlugin`] is the half that draws: meshes, sprites, text, gizmo
-//!   edges, the control bar, the hover tooltip, the inspector panel, the
+//!   arcs, the control bar, the hover tooltip, the inspector panel, the
 //!   mouse and the keyboard. It includes [`ThemePlugin`] and
 //!   [`CameraPlugin`]. The bar's Speed button drops down the speed control
 //!   ([`SpeedPanel`]), which sets [`Pace`] with `slower` and `faster`
@@ -294,7 +319,7 @@
 //!   it, the views on both sides following, and a double-click puts it back
 //!   where it stands by default. The line at the inspector moves the edge
 //!   it shares with the side panel while that is unfolded, the panel's
-//!   other edge staying. The widths hold for the session, through a fold
+//!   other arc staying. The widths hold for the session, through a fold
 //!   and an unfold. The canvas keeps [`LEAST_CANVAS_WIDTH`] and each panel
 //!   its own least width ([`LEAST_SIDE_PANEL_WIDTH`],
 //!   [`LEAST_INSPECTOR_WIDTH`]); a window resized keeps the panels' widths
@@ -304,8 +329,9 @@
 //!   thumbnail stack and the settings window above it, the key sheet and
 //!   the history's frame.
 //! - [`NetFactory`] rebuilds the net for Reset ([`ResetNet`]); a
-//!   [`Generation`] keeps results of bodies from before a reset out of the
-//!   new net. A remote net needs no factory: Reset asks its process.
+//!   [`Generation`] counts the resets and the firings in flight thrown away
+//!   with the old net. A remote net needs no factory: Reset asks its
+//!   process.
 //! - [`MirrorSystems`] names the mirror's four stages, for ordering your own
 //!   systems against them.
 //! - [`PetritypeEvent`] re-emits each drained [`petritype::Event`] as a Bevy
@@ -313,7 +339,8 @@
 //!
 //! # Keys
 //!
-//! `Space` toggles Repeat Step, `Right` takes one step while idle, `T`
+//! `Space` toggles Repeat Fire, `Right` fires one transition and `S` takes
+//! one maximal step while idle, `T`
 //! switches the theme, `R` resets, `F` frames the net, `I` shows or hides
 //! the inspector, `K` the filter bar, and `Escape` clears the selection
 //! (or closes the key sheet, below, while that is open).
@@ -357,14 +384,15 @@
 //! # Read-only
 //!
 //! Insert [`ViewMode::ReadOnly`] to make the view a pure viewer, for a net
-//! somebody else drives. The Step, Repeat Step, Activate and Reset buttons
-//! are not spawned and `Space`, `Right` and `R` do nothing; Speed, Theme,
+//! somebody else drives. The Fire, Step, Repeat Fire, Activate and Reset
+//! buttons are not spawned and `Right`, `S`, `Space` and `R` do nothing; Speed, Theme,
 //! Fit, Inspector, Filter, the thumbnail panel, the history player and the
 //! settings window, their keys (`-`, `+`, `T`, `F`, `I`, `K`, `M`, `G`,
 //! `H`, `E`, `,`, `.`), the groups' (`O`, `[`, `]`), the key sheet and
-//! its `?`, `Escape` and the status line stay. [`RunMode`] never changes, [`Stepper::request_step`] and
-//! [`ResetNet`] are ignored, and a [`RemoteNet`] is never sent `step`,
-//! `start`, `stop` or `reset`. The legend stays, and folds with `L`, but
+//! its `?`, `Escape` and the status line stay. [`RunMode`] never changes,
+//! [`Stepper::request_fire`], [`Stepper::request_step`] and [`ResetNet`]
+//! are ignored, and a [`RemoteNet`] is never sent `fire`, `step`, `start`,
+//! `stop` or `reset`. The legend stays, and folds with `L`, but
 //! every row is dim and nothing is pressed. The connection itself refuses
 //! to send anything that changes the net, whoever asks
 //! ([`RemoteNet::is_read_only`]), while reads go out. See [`ViewMode`] for
@@ -383,17 +411,23 @@
 //! # Not here yet
 //!
 //! A control's button mirrored at the node it acts on: the legend is where
-//! the controls live. The view writes to the net only through `launch` and
-//! `distribute`, when a [`RunMode`] or [`Stepper::request_step`] asks it
-//! to, and through `press`, when a control of the legend is pressed; the
+//! the controls live. The view writes to the net only through `fire`,
+//! `step` and `catch_up_deep`, when a [`RunMode`], [`Stepper::request_fire`] or
+//! [`Stepper::request_step`] asks it to and every frame, through `press`, when a control of the
+//! legend is pressed, and by asking it to keep its record of events; the
 //! inspector never writes to it.
 
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![forbid(unsafe_code)]
 
+mod abandoned;
 mod activity_window;
+mod arcs;
+#[cfg(test)]
+mod batch_tests;
 mod camera;
 mod clock;
+mod clock_rate;
 mod controls;
 mod convert;
 mod dividers;
@@ -426,7 +460,25 @@ mod speed;
 mod theme;
 mod thumbnail;
 mod thumbnail_panel;
+#[cfg(test)]
+mod timed_tests;
+#[cfg(test)]
+mod tries_tests;
 mod view;
+mod waiting;
+
+#[cfg(test)]
+mod gate;
+
+/// The conformance net `levels` as petritype-rs defines it (protocol §11),
+/// for the unit tests: a test build has petritype's `serde`, which it
+/// needs, through the dev-dependency on petritype-runner. It belongs to
+/// petritype-rs, so `cargo fmt` here leaves it alone.
+#[cfg(test)]
+#[path = "../../petritype-rs/petritype/examples/levels/net.rs"]
+#[allow(dead_code, unreachable_pub)]
+#[rustfmt::skip]
+mod levels_net;
 
 use bevy::prelude::*;
 
@@ -455,7 +507,7 @@ pub use pane::{
     OUTER_FLASH_DURATION, OUTER_NOTE_DURATION, OuterFlash, OuterNotes, PANE_SPACING, Pane,
 };
 pub use pane_render::{
-    PANE_EDGE_LAYER, PANE_LAYER, PaneCamera, PaneEdgeGizmos, PaneGizmos, SIDE_PANEL_WIDTH,
+    PANE_ARC_LAYER, PANE_LAYER, PaneArcGizmos, PaneCamera, PaneGizmos, SIDE_PANEL_WIDTH,
 };
 pub use petritype_layout::{
     ArrowEnd, Bounds, Direction, GhostSide, Ghosting, GroupBox, Layout, LayoutNode, LayoutPlace,
@@ -463,8 +515,11 @@ pub use petritype_layout::{
     TOKEN_CAPACITY,
 };
 pub use reader::{
-    ControlInfo, Epoch, InnerNet, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
-    PressStatus, TransitionSummary,
+    AbandonedFiring, ArcSummary, Capacity, ControlInfo, Epoch, FilterSummary, FiringLimits,
+    GuardSummary, HeldBackSummary, HoldingSummary, InnerNet, KeySummary, LeftBehindSummary,
+    LimitPlace, LimitSummary, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
+    PressStatus, PrioritySummary, ReachSummary, RoomReservedSummary, TieBreakSummary,
+    TransitionSummary,
 };
 pub use redraw::{DrawOnChange, DrawOnChangePlugin, EASED_FRAME, Redraw, SLOW_FRAME};
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
@@ -472,17 +527,19 @@ pub use remote::BrowserTransport;
 #[cfg(feature = "http")]
 pub use remote::HttpTransport;
 pub use remote::{
-    Address, InnerStatus, InnerViewId, OuterTouch, PathStep, Peek, Phase, QueryAnswer, QueryMatch,
-    RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport, TransportError, Wake,
+    Address, Heartbeat, InnerStatus, InnerViewId, LongestFiring, OuterTouch, PathStep, Peek, Phase,
+    QueryAnswer, QueryMatch, RemoteNet, ScriptedHandle, ScriptedTransport, TokenValue, Transport,
+    TransportError, Wake,
 };
 // A process to spawn and a socket to open: neither exists in a browser.
+pub use clock_rate::ClockRatePanel;
 #[cfg(not(target_arch = "wasm32"))]
 pub use remote::{ChildTransport, TcpTransport};
-pub use render::{EDGE_LAYER, EdgeCamera, EdgeGizmos, RenderPlugin};
+pub use render::{ARC_LAYER, ArcCamera, ArcGizmos, HeldCount, HoldersLit, RenderPlugin};
 pub use reset::{NetFactory, ResetNet};
-pub use run::{Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode};
+pub use run::{Executor, FiringPhase, Generation, Pace, RunMode, Stepper, ViewMode};
 pub use selection::{
-    CanvasClick, DOUBLE_CLICK, FiringStats, Inspector, Selection, TransitionStats,
+    CanvasClick, DOUBLE_CLICK, FiringStats, Inspector, Landing, Selection, TransitionStats,
 };
 pub use speed::SpeedPanel;
 pub use theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
@@ -492,10 +549,11 @@ pub use thumbnail::{
 };
 pub use thumbnail_panel::{CellSize, ThumbnailPanel};
 pub use view::{
-    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FLASH_DURATION, Fan, FilteredOut,
-    Flash, GhostBeside, GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceLine,
-    PlaceState, PlaceView, SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState,
-    TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
+    ArcView, ArcViewKind, Departing, Entering, FLASH_DURATION, Fan, FilteredOut, Flash,
+    GhostBeside, GhostView, GroupFlash, GroupView, HeldMark, InPane, InputArc, InputDoes,
+    PlaceFlash, PlaceLine, PlaceState, PlaceView, ReachArrow, ReachCellView, SubnetFlash,
+    TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
+    ViewFilter, ViewIndex,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and

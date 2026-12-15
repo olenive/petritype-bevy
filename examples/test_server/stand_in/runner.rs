@@ -2,18 +2,21 @@
 //! buffer the streams read.
 //!
 //! `petritype_runner::Owner` is the runner's state machine: it takes a
-//! request, a body that came home or a tick, and gives back lines and
-//! firings, doing nothing itself. One thread drives it the way the runner's
-//! own binary does (`petritype_runner::main`): a firing it hands out runs
-//! on a thread of its own and comes home as an input, a request waits
-//! behind a tick, and a net that ran a body inline is ticked again once
-//! nothing else waits. Every line it writes is either a response, which
-//! goes back to the route that asked, or a notification, which the buffer
-//! numbers and wraps in the worker's envelope for the streams.
+//! request, word that a body returned, or a tick, and gives back lines; the
+//! net starts its own bodies. One thread drives it the way the runner's own
+//! binary does (`petritype_runner::main`): a body's return, told by
+//! `Owner::wake_on_return`, comes as an input, a net that ran a body
+//! inline is ticked again once nothing else waits, and the owner is ticked
+//! when the earliest real-time limit of a firing in flight is due. Every
+//! line it writes is either a response, which goes back to the route that
+//! asked, or a notification, which the buffer numbers and wraps in the
+//! worker's envelope for the streams.
 //!
-//! What a real worker does that this does not: it keeps no log of its own
-//! besides the buffer, sends no `heartbeat`, `memory_stats` or `log`
-//! events, and serves one net.
+//! A `heartbeat` goes every [`HEARTBEAT`], as the runner's own loop sends
+//! it: the counts the owner keeps in its status cell, and the marking
+//! version and `running` of the last line it wrote. What a real worker does
+//! that this does not: it keeps no log of its own besides the buffer, sends
+//! no `memory_stats` or `log` events, and serves one net.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +25,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use petritype::Completed;
 use petritype_runner::protocol::Request;
 use petritype_runner::{Input, NetEntry, Outgoing, Owner, StatusCell};
 use serde_json::{Value, json};
@@ -30,9 +32,10 @@ use serde_json::{Value, json};
 use super::http::iso8601;
 use super::wire::{gap_marker, net_event};
 
-/// How often a net that is not ticked for its own sake is ticked anyway,
-/// as the runner binary's ticker does (its heartbeat period).
-const TICK: Duration = Duration::from_secs(1);
+/// The heartbeat period: every second while loaded, as the runner's own
+/// loop sends one (protocol §7.2), so that a viewer hears `running` change
+/// when another client starts or stops the net.
+const HEARTBEAT: Duration = Duration::from_secs(1);
 /// How many events the buffer keeps for a stream that reconnects; one
 /// whose cursor is older is told the replay is incomplete.
 const KEPT: usize = 10_000;
@@ -41,12 +44,13 @@ const KEPT: usize = 10_000;
 enum Message {
     /// A request, and where its response goes.
     Request(Request, Sender<Value>),
-    /// A body that ran on a thread of its own, home.
-    Completed(Completed),
+    /// A body of a firing the owner launched returned, `pace` ago.
+    Returned,
 }
 
-/// The filters the runner holds, by the net they project: `None` for the
-/// loaded net, an inner net by its nested id.
+/// The projections the runner holds, by the net they project: `None` for
+/// the loaded net, an inner net by its nested id; each the members
+/// `set_filter` gave it, `filter`, `places` and `prefix`, as an object.
 type Filters = BTreeMap<Option<String>, Value>;
 
 /// The runner in process: requests in, responses back, notifications into
@@ -66,27 +70,47 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Runner {
     /// The runner's state machine carrying `entries`, with `net` loaded, on
-    /// a thread of its own. Each body it runs on a thread of its own comes
-    /// home `pace` after it ends, and a net running bodies inline fires
-    /// again `pace` after each, so that a running net fires at a pace a
-    /// viewer can follow; zero is as fast as the bodies go. `net_id` is the
-    /// net's id on the stand-in, which the envelope carries.
+    /// a thread of its own. The return of each body on a thread of its own
+    /// is told to the owner `pace` after it ends, and a net running bodies
+    /// inline fires again `pace` after each, so that a running net fires at
+    /// a pace a viewer can follow; zero is as fast as the bodies go. A
+    /// request that comes meanwhile lands what has returned at once, as the
+    /// runner lands it whatever input comes next. `clock` is the clock the
+    /// net is loaded on, the real one when `None` (protocol §6.2). `net_id`
+    /// is the net's id on the stand-in, which the envelope carries.
     pub fn start(
         entries: Vec<NetEntry>,
         net: &str,
+        clock: Option<Value>,
         net_id: &str,
         pace: Duration,
     ) -> Result<Runner, String> {
         let events = Arc::new(Events::new(net_id));
         let filters = Arc::new(Mutex::new(Filters::new()));
-        let mut owner = Owner::new(entries, StatusCell::default(), TICK);
-        let load = Request::parse(
-            &json!({"id": "load", "method": "load", "params": {"net": net, "params": {}}})
-                .to_string(),
-        )
-        .map_err(|error| error.message)?;
+        let status = StatusCell::default();
+        let mut owner = Owner::new(entries, Arc::clone(&status), HEARTBEAT);
+        let (to_owner, inbox) = mpsc::channel();
+        let wake = to_owner.clone();
+        owner.wake_on_return(move || {
+            if pace.is_zero() {
+                let _ = wake.send(Message::Returned);
+                return;
+            }
+            let wake = wake.clone();
+            thread::spawn(move || {
+                thread::sleep(pace);
+                let _ = wake.send(Message::Returned);
+            });
+        });
+        let mut params = json!({"net": net, "params": {}});
+        if let Some(clock) = clock {
+            params["clock"] = clock;
+        }
+        let load =
+            Request::parse(&json!({"id": "load", "method": "load", "params": params}).to_string())
+                .map_err(|error| error.message)?;
         let mut loaded = None;
-        for outgoing in owner.handle(Input::Request(load), SystemTime::now()) {
+        for outgoing in owner.handle(Input::Request(load)) {
             if let Outgoing::Line(line) = outgoing {
                 let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 if line.get("id").is_some() {
@@ -106,14 +130,14 @@ impl Runner {
             }
             None => return Err(format!("the runner did not answer the load of {net}")),
         }
-        let (to_owner, inbox) = mpsc::channel();
         let driver = Driver {
             owner,
-            to_owner: to_owner.clone(),
             events: Arc::clone(&events),
             filters: Arc::clone(&filters),
             pace,
             replies: HashMap::new(),
+            status,
+            said: (0, false),
         };
         thread::Builder::new()
             .name("stand-in runner".into())
@@ -147,8 +171,8 @@ impl Runner {
         &self.events
     }
 
-    /// The filters the runner holds, the loaded net's first, as a stream's
-    /// `projection` announcement lists them.
+    /// The projections the runner holds, the loaded net's first, as a
+    /// stream's `projection` announcement lists them.
     pub fn filters(&self) -> Vec<(Option<String>, Value)> {
         lock(&self.filters)
             .iter()
@@ -162,37 +186,48 @@ impl Runner {
 /// What the owner's thread keeps.
 struct Driver {
     owner: Owner,
-    /// For the threads that run bodies, to send them home.
-    to_owner: Sender<Message>,
     events: Arc<Events>,
     filters: Arc<Mutex<Filters>>,
     pace: Duration,
     /// Where each request in the air is answered, with the request itself
     /// for a `set_filter`, whose answer moves the filters held.
     replies: HashMap<String, (Sender<Value>, Option<Value>)>,
+    /// The owner's status cell: what a heartbeat counts.
+    status: StatusCell,
+    /// The marking version and `running` of the last line the owner wrote.
+    said: (u64, bool),
 }
 
 impl Driver {
-    /// Feeds the owner until every sender is gone: requests and bodies as
+    /// Feeds the owner until every sender is gone: requests and returns as
     /// they come, a tick when nothing else waits and the net asked for one
-    /// (after the pace), and a tick every second besides.
+    /// (after the pace), and a tick when the earliest real-time limit of a
+    /// firing in flight is due. Nothing else wakes it.
     fn run(mut self, inbox: &Receiver<Message>) {
         let mut asked: Option<Instant> = None;
-        let mut next_tick = Instant::now() + TICK;
+        let mut beat_at = Instant::now() + HEARTBEAT;
         loop {
-            let due = asked.unwrap_or(next_tick);
-            let input = match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            let woken = self.owner.wake_in().map(|wait| Instant::now() + wait);
+            let due = [asked, woken, Some(beat_at)].into_iter().flatten().min();
+            let message = match due {
+                Some(due) => inbox.recv_timeout(due.saturating_duration_since(Instant::now())),
+                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            if matches!(message, Err(RecvTimeoutError::Timeout)) && Instant::now() >= beat_at {
+                self.beat();
+                beat_at = Instant::now() + HEARTBEAT;
+                continue;
+            }
+            let input = match message {
                 Ok(Message::Request(request, reply)) => {
                     let set_filter =
                         (request.method == "set_filter").then(|| request.params.clone());
                     self.replies.insert(request.id.clone(), (reply, set_filter));
                     Input::Request(request)
                 }
-                Ok(Message::Completed(completed)) => Input::Completed(completed),
+                Ok(Message::Returned) => Input::Returned,
                 Err(RecvTimeoutError::Timeout) => {
-                    if asked.take().is_none() {
-                        next_tick = Instant::now() + TICK;
-                    }
+                    asked = None;
                     Input::Tick
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -207,10 +242,19 @@ impl Driver {
     /// Hands one input to the owner and carries out what it says.
     fn handle(&mut self, input: Input) {
         let mut reloaded = false;
-        for outgoing in self.owner.handle(input, SystemTime::now()) {
+        for outgoing in self.owner.handle(input) {
             match outgoing {
                 Outgoing::Line(line) => {
                     let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let said = line.get("params").or_else(|| line.get("result"));
+                    if let Some(said) = said {
+                        if let Some(version) = said["marking_version"].as_u64() {
+                            self.said.0 = version;
+                        }
+                        if let Some(running) = said["running"].as_bool() {
+                            self.said.1 = running;
+                        }
+                    }
                     match line.get("id").and_then(Value::as_str) {
                         Some(id) => self.answer(id.to_string(), line),
                         None => {
@@ -219,14 +263,6 @@ impl Driver {
                         }
                     }
                 }
-                Outgoing::Launch(firing) => {
-                    let (to_owner, pace) = (self.to_owner.clone(), self.pace);
-                    thread::spawn(move || {
-                        let completed = firing.run();
-                        thread::sleep(pace);
-                        let _ = to_owner.send(Message::Completed(completed));
-                    });
-                }
                 // No route asks for `shutdown`.
                 Outgoing::Exit => {}
             }
@@ -234,6 +270,25 @@ impl Driver {
         if reloaded {
             self.filter_again();
         }
+    }
+
+    /// Puts a `heartbeat` into the buffer (protocol §7.2): the firings
+    /// reserved, in flight and between tries and the abandoned functions
+    /// the owner counts, the one in flight longest, and the version and
+    /// `running` of the last line it wrote.
+    fn beat(&mut self) {
+        let now = lock(&self.status).clone();
+        let mut params = json!({
+            "reserved": now.reserved, "in_flight": now.in_flight,
+            "between_tries": now.between_tries, "abandoned": now.abandoned,
+            "marking_version": self.said.0, "running": self.said.1,
+        });
+        if let Some(longest) = &now.longest {
+            params["longest"] = json!({"firing": longest.firing, "transition": longest.transition,
+                                      "launched_at": iso8601(longest.launched_at)});
+        }
+        self.events
+            .push(&json!({"method": "heartbeat", "params": params}));
     }
 
     /// Hands a response to the route waiting for it, and keeps the filters
@@ -252,11 +307,21 @@ impl Driver {
             // A net named by path alone whose answer gives no nested id
             // cannot be listed; the loaded net is the empty path.
             if net.is_some() || !inner {
+                // What the projection is: the members beside the address,
+                // and with none of them a clear.
+                let members: serde_json::Map<String, Value> = ["filter", "places", "prefix"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        let member = params.get(name).filter(|member| !member.is_null())?;
+                        Some((name.to_string(), member.clone()))
+                    })
+                    .collect();
                 let mut filters = lock(&self.filters);
-                match params.get("filter").filter(|filter| !filter.is_null()) {
-                    Some(filter) => filters.insert(net, filter.clone()),
-                    None => filters.remove(&net),
-                };
+                if members.is_empty() {
+                    filters.remove(&net);
+                } else {
+                    filters.insert(net, Value::Object(members));
+                }
             }
         }
         let _ = reply.send(line);
@@ -277,15 +342,12 @@ impl Driver {
             return;
         };
         let line = json!({"id": "stand-in-refilter", "method": "set_filter",
-                          "params": {"filter": filter}})
+                          "params": filter})
         .to_string();
         let Ok(request) = Request::parse(&line) else {
             return;
         };
-        for outgoing in self
-            .owner
-            .handle(Input::Request(request), SystemTime::now())
-        {
+        for outgoing in self.owner.handle(Input::Request(request)) {
             if let Outgoing::Line(line) = outgoing {
                 let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 if line.get("id").is_none() {

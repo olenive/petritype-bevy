@@ -6,26 +6,25 @@
 //! small circles packed inside their place (one that holds nets has a thin
 //! ring round it, and while it is hovered or selected a badge at its corner
 //! with the number of tokens inside; one the token filter hides is not
-//! drawn, and its place's count reads `matching / count`), and edges are
-//! gizmo arrows: straight for forward edges, curved for the back-edges the
-//! layout set aside, dashed for a keyed edge, which takes or mutates the
-//! oldest token its filter accepts, dotted for a read edge, which lends its
-//! tokens to look at, a dash and a dot by turns for a read-where, which is
-//! both ([`Line`]), and with a hollow head for an edge that accepts an
-//! empty place, a drain, a survey or a read-all ([`Arrowhead`]). An edge
-//! that names the ports it reaches in its tokens' nets has them written
-//! beside it, halfway along, `reaches Orders In` ([`EdgeReach`],
-//! [`reach_text`]). A place's outline is solid, dotted for a port of its
-//! own net, dashed for another place of a net declared open ([`PlaceLine`]);
+//! drawn, and its place's count reads `matching / count`), and arcs are
+//! arrows, straight for forward arcs and curved for the back-arcs the
+//! layout set aside, whose head, line and tail each say one thing of what
+//! the arc declares ([`crate::arcs`]). A place that holds nets has a cell,
+//! drawn as a port in a box is and named beside it where the layout leaves
+//! room, for each place of its nets a reach names,
+//! and each reach entry an arrow into its cell for what the body puts and
+//! one out of it for what the body removes ([`ReachCellView`],
+//! [`ReachArrow`]). A place's outline is solid, dotted for a port of its
+//! own net, dashed for another place of a net declared exposed ([`PlaceLine`]);
 //! a group's frame is dotted. Every colour comes from the [`Theme`]'s
 //! palette.
 //!
-//! Edges are drawn under the nodes and their labels. Bevy draws 2D gizmos
-//! after everything else a camera draws, so the edges are [`EdgeGizmos`] on
-//! their own render layer, [`EDGE_LAYER`], seen only by an [`EdgeCamera`]:
+//! Arcs are drawn under the nodes and their labels. Bevy draws 2D gizmos
+//! after everything else a camera draws, so the arcs are [`ArcGizmos`] on
+//! their own render layer, [`ARC_LAYER`], seen only by an [`ArcCamera`]:
 //! a child of the view's camera that renders just before it, with the same
 //! projection. The view's camera then draws on top without clearing, and
-//! the node fills and labels are slightly see-through, so an edge passing
+//! the node fills and labels are slightly see-through, so an arc passing
 //! under a node still shows faintly. The camera is
 //! framed, panned and zoomed by [`CameraPlugin`], the inspector panel
 //! is [`InspectorPlugin`], and the lines that set its width and the side
@@ -33,21 +32,24 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, RenderTarget};
 use bevy::gizmos::gizmos::GizmoBuffer;
-use bevy::mesh::ConvexPolygonMeshBuilder;
+use bevy::mesh::{ConvexPolygonMeshBuilder, Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::style::Fill;
-use petritype::{EdgeKind, PlaceId, TokenId};
-use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, PortCircle, TOKEN_CAPACITY};
+use petritype::{Batch, PlaceId, TokenId};
+use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, Point, PortCircle, TOKEN_CAPACITY};
 
+use crate::abandoned::{Abandoned, Within};
+use crate::arcs::{self, arc_colour, draw_arc, mark_visuals};
 use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::convert::ToBevy;
 use crate::dividers::DividerPlugin;
-use crate::filter::{HiddenTokens, count_label, count_text};
+use crate::filter::{HiddenTokens, count_label, count_text, guard_line, with_held};
 use crate::filter_bar::FilterBarPlugin;
 use crate::groups::{group_count, history_group_count};
 use crate::history_view::{self, HiddenForHistory, HistoryDisc, InFlightDisc, Motion};
@@ -57,39 +59,42 @@ use crate::inspector::InspectorPlugin;
 use crate::legend::{self, LegendPlugin};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterFlash, Pane};
-use crate::pane_render::{PANE_EDGE_LAYER, PaneCamera, PaneHover, PaneRenderPlugin};
-use crate::reader::{Epoch, NetReader, NetView};
+use crate::pane_render::{PANE_ARC_LAYER, PaneCamera, PaneHover, PaneRenderPlugin};
+use crate::reader::{
+    Epoch, GuardSummary, HeldInPlace, HeldTally, NetReader, NetView, PrioritySummary,
+    TransitionSummary,
+};
 use crate::route::{self, Shape};
 use crate::selection::{BADGE_OUTLINE, Selection, badge_disc};
 use crate::theme::{NODE_ALPHA, Paint, Palette, Theme, ThemePlugin};
 use crate::thumbnail::{Drawing, DrawingSource, ThumbnailSystems, drawing_palette};
 use crate::view::{
-    CountShown, Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, FilteredOut, GhostView,
-    GroupFlash, GroupView, InPane, PlaceLine, PlaceState, PlaceView, SubnetFlash, TokenColour,
-    TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViewIndex,
+    ArcView, CountShown, Departing, Entering, FilteredOut, GhostView, GroupFlash, GroupView,
+    HeldMark, InPane, NetCaption, PlaceLine, PlaceState, PlaceView, ReachArrow, ReachCellView,
+    SubnetFlash, TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
+    ViewIndex,
 };
 
-/// How long an arrowhead is.
-const TIP_LENGTH: f32 = 10.0;
 /// How much of a place's fill alpha its ghosts keep.
 const GHOST_FILL: f32 = 0.45;
-/// How much of an edge's alpha an edge that crosses a group's frame keeps.
-const CROSS_GROUP_ALPHA: f32 = 0.45;
+/// How much of an arc's alpha an arc that crosses a group's frame keeps.
+pub(crate) const CROSS_GROUP_ALPHA: f32 = 0.45;
 /// How wide a ghost's outline is, in pixels: half a place outline's, the
 /// gizmos' default two, so that a ghost stays quiet beside the place it
 /// stands for.
 const GHOST_LINE_WIDTH: f32 = 1.0;
 /// How many straight segments a circle's outline is drawn with.
 const OUTLINE_SEGMENTS: u32 = 64;
-/// How long one dash is, and the gap after it, in world units: a keyed
-/// edge's, and the outline of a place of a net declared open.
-const DASH: f32 = 7.0;
+/// How long one dash is, and the gap after it, in world units: an arc's
+/// with a filter, and the outline of a place of a net declared exposed.
+pub(crate) const DASH: f32 = 7.0;
 /// How long one dot is, in world units: short enough beside a [`DASH`] to
-/// read as a dot. A read edge's, a port's outline and a group's frame.
-const DOT: f32 = 2.0;
-/// The gap after a dot, and after a read-where's dash, in world units:
+/// read as a dot. The line of an arc whose tokens stay, a port's outline
+/// and a group's frame.
+pub(crate) const DOT: f32 = 2.0;
+/// The gap after a dot, and after the dash of a read with a filter, in world units:
 /// twice the dot, so that the gaps show as clearly as the dots.
-const DOT_GAP: f32 = 4.0;
+pub(crate) const DOT_GAP: f32 = 4.0;
 /// The radius of the rounded corners of a group's frame.
 const FRAME_CORNER: f32 = 14.0;
 /// How wide the ring round a token that holds nets is, in world units: at
@@ -111,38 +116,72 @@ const BADGE_FONT: f32 = 13.0;
 /// The badge's font size for three characters (`99+`), which then still
 /// fit the disc.
 const BADGE_FONT_SMALL: f32 = 9.5;
-/// The font size of the ports an edge reaches, written beside it: smaller
-/// than a place's or a transition's name, which it must not be read as.
-const REACH_FONT: f32 = 11.0;
-/// How far from its edge the ports it reaches are written, in world units.
-const REACH_GAP: f32 = 4.0;
-/// How far above its edge's entity, at [`EDGE_Z`](crate::mirror::EDGE_Z),
-/// the ports it reaches are written: level with the names beside the
-/// nodes, a unit above the nodes themselves.
-const REACH_Z: f32 = 1.0 - crate::mirror::EDGE_Z;
+/// The font size of a transition's name.
+const TRANSITION_NAME_FONT: f32 = 14.0;
+/// The font size of a ghost's name and of a cell's, the size the layout
+/// leaves a cell's name room for
+/// ([`ReachCell::label`](petritype_layout::ReachCell::label)).
+const SMALL_NAME_FONT: f32 = 10.0;
+/// How far the plate behind a cell's name reaches past the room the layout
+/// leaves for the name, on each side ([`NamePlate`]): past the drawn text,
+/// which the layout's estimate of its width matches, and well short of the
+/// cell, whose circle is 4 off that room.
+const NAME_PLATE_MARGIN: f32 = 1.5;
+/// How far in front of its cell the plate behind its name is drawn: in
+/// front of the arcs' marks and the place's and the cell's fills, behind
+/// the name, 1 in front of the cell, and every token, a token in flight
+/// included ([`TOKEN_Z`](crate::mirror::TOKEN_Z)). The arcs' lines are
+/// drawn by a camera of their own before the nodes, so the plate is in
+/// front of them at any depth.
+const NAME_PLATE_Z: f32 = 0.5;
+/// The font size of each row of a transition's box under its name, its
+/// auto-concurrency, its per thread, its priority and its guard: a little
+/// smaller than the name, which they qualify. A net's caption is drawn at
+/// it too.
+const ROW_FONT: f32 = 12.0;
+/// How far above the bottom of the framed drawing
+/// ([`framed_bounds`](crate::camera::framed_bounds)) a net's caption is
+/// centred: half the margin the camera frames the drawing with, so that the
+/// line sits in it, under the drawing and inside what the camera fits.
+pub(crate) const CAPTION_DROP: f32 = 15.0;
+/// The room left between a row under the name and each side of its box.
+const ROW_MARGIN: f32 = 8.0;
+/// The room left above the name and below the last row, in a box of more
+/// than one row.
+const ROW_PAD: f32 = 4.0;
+/// What stands for the multiplication sign in a transition's
+/// auto-concurrency row, `x3`: the bundled font has no `×` (DESIGN §3.18).
+pub(crate) const TIMES: char = 'x';
 
-/// The render layer the edges are drawn on. Keep it free of anything else:
-/// only an [`EdgeCamera`] sees it.
-pub const EDGE_LAYER: usize = 31;
+/// Six tenths of `size`: half a line of text of that size, and the width
+/// of a character of the bundled monospace font, its advance. Worked out
+/// as three fifths, so that a whole result comes out whole.
+const fn six_tenths(size: f32) -> f32 {
+    size * 3.0 / 5.0
+}
 
-/// The gizmos the edges are drawn with, on [`EDGE_LAYER`].
+/// The render layer the arcs are drawn on. Keep it free of anything else:
+/// only an [`ArcCamera`] sees it.
+pub const ARC_LAYER: usize = 31;
+
+/// The gizmos the arcs are drawn with, on [`ARC_LAYER`].
 #[derive(Debug, Default, Reflect, GizmoConfigGroup)]
-pub struct EdgeGizmos;
+pub struct ArcGizmos;
 
-/// The camera that draws the edges: a child of a `Camera2d` that draws the
+/// The camera that draws the arcs: a child of a `Camera2d` that draws the
 /// rest of the net, rendering just before it with the same projection.
-/// Filter it out (`Without<EdgeCamera>`) of a query that moves or reads
+/// Filter it out (`Without<ArcCamera>`) of a query that moves or reads
 /// "the" 2D camera; it follows its parent by itself.
 #[derive(Component, Debug)]
-pub struct EdgeCamera;
+pub struct ArcCamera;
 
-/// The view's own 2D camera, never its [`EdgeCamera`] nor a pane's
+/// The view's own 2D camera, never its [`ArcCamera`] nor a pane's
 /// camera.
-pub(crate) type ViewCameraFilter = (With<Camera2d>, Without<EdgeCamera>, Without<PaneCamera>);
+pub(crate) type ViewCameraFilter = (With<Camera2d>, Without<ArcCamera>, Without<PaneCamera>);
 
-/// On a `Camera2d` that has its [`EdgeCamera`].
+/// On a `Camera2d` that has its [`ArcCamera`].
 #[derive(Component, Debug)]
-struct HasEdgeCamera;
+struct HasArcCamera;
 
 /// The meshes and materials every view entity shares. Recolouring one of
 /// these materials recolours every entity using it, which is what makes a
@@ -173,6 +212,9 @@ pub(crate) struct ViewAssets {
     badge_outline: Handle<ColorMaterial>,
     /// The outline behind a coloured token, in the theme's token colour.
     token_outline_mesh: Handle<Mesh>,
+    /// A square of side 1, scaled to the plate behind each cell's name
+    /// ([`NamePlate`]).
+    plate_mesh: Handle<Mesh>,
     /// One material per token colour met, by its sRGB bytes: shared by
     /// every token of that colour, and never repainted by the theme.
     token_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
@@ -180,6 +222,16 @@ pub(crate) struct ViewAssets {
     /// DESIGN §3.11), by its sRGB bytes, at the place fill's opacity:
     /// shared, and never repainted by the theme.
     place_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
+    /// An arc's filled arrowhead, its tip at the origin pointing along x:
+    /// made when first drawn (DESIGN §3.10).
+    arrow_mesh: Option<Handle<Mesh>>,
+    /// A tail's filled square or least's box, by its width's bits.
+    tail_meshes: HashMap<u32, Handle<Mesh>>,
+    /// The outline of each hollow mark, made when first drawn.
+    hollow_meshes: HashMap<arcs::HollowMark, Handle<Mesh>>,
+    /// One material per colour an arc's filled marks are drawn in, by its
+    /// sRGB bytes: a theme change moves each mark to its new colour's.
+    mark_fills: HashMap<[u8; 4], Handle<ColorMaterial>>,
 }
 
 impl ViewAssets {
@@ -212,8 +264,13 @@ impl ViewAssets {
             badge: material(palette.badge()),
             badge_outline: material(palette.badge_text()),
             token_outline_mesh: meshes.add(Circle::new(layout.token_radius + OUTLINE_WIDTH)),
+            plate_mesh: meshes.add(Rectangle::new(1.0, 1.0)),
             token_fills: HashMap::new(),
             place_fills: HashMap::new(),
+            arrow_mesh: None,
+            tail_meshes: HashMap::new(),
+            hollow_meshes: HashMap::new(),
+            mark_fills: HashMap::new(),
         }
     }
 
@@ -239,8 +296,13 @@ impl ViewAssets {
             badge: Handle::default(),
             badge_outline: Handle::default(),
             token_outline_mesh: Handle::default(),
+            plate_mesh: Handle::default(),
             token_fills: HashMap::new(),
             place_fills: HashMap::new(),
+            arrow_mesh: None,
+            tail_meshes: HashMap::new(),
+            hollow_meshes: HashMap::new(),
+            mark_fills: HashMap::new(),
         }
     }
 
@@ -254,14 +316,14 @@ impl ViewAssets {
 }
 
 impl ViewAssets {
-    /// The material a token is drawn with: its own colour's, made the first
+    /// The material a token is drawn with: its own fill's, made the first
     /// time that colour is met, or the theme's.
     fn token_material(
         &mut self,
-        colour: Option<&TokenColour>,
+        colour: Option<&TokenFill>,
         materials: &mut Assets<ColorMaterial>,
     ) -> Handle<ColorMaterial> {
-        let Some(TokenColour(colour)) = colour else {
+        let Some(TokenFill(colour)) = colour else {
             return self.token.clone();
         };
         self.token_fills
@@ -272,7 +334,7 @@ impl ViewAssets {
 }
 
 impl ViewAssets {
-    /// The material a place tinted with its token's `colour` is filled
+    /// The material a place tinted with its token's fill, `colour`, is filled
     /// with, as see-through as the theme's place fill: made the first time
     /// that colour is met.
     fn place_fill(
@@ -284,6 +346,66 @@ impl ViewAssets {
         self.place_fills
             .entry(colour.to_srgba().to_u8_array())
             .or_insert_with(|| materials.add(ColorMaterial::from_color(colour)))
+            .clone()
+    }
+}
+
+impl ViewAssets {
+    /// The material an arc's filled marks of `colour` are drawn with: made
+    /// the first time that colour is met.
+    pub(crate) fn mark_material(
+        &mut self,
+        colour: Color,
+        materials: &mut Assets<ColorMaterial>,
+    ) -> Handle<ColorMaterial> {
+        self.mark_fills
+            .entry(colour.to_srgba().to_u8_array())
+            .or_insert_with(|| materials.add(ColorMaterial::from_color(colour)))
+            .clone()
+    }
+
+    /// An arc's filled arrowhead ([`arcs::ARROW_LENGTH`] long, its tip at
+    /// the origin, pointing along x).
+    pub(crate) fn arrow_mesh(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        self.arrow_mesh
+            .get_or_insert_with(|| {
+                let (length, half) = (arcs::ARROW_LENGTH, arcs::ARROW_HALF_WIDTH);
+                meshes.add(Triangle2d::new(
+                    Vec2::ZERO,
+                    Vec2::new(-length, half),
+                    Vec2::new(-length, -half),
+                ))
+            })
+            .clone()
+    }
+
+    /// A tail's filled square or least's box, `width` wide and
+    /// [`arcs::TAIL_BOX`] tall, its corners rounded.
+    pub(crate) fn tail_mesh(&mut self, width: f32, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        self.tail_meshes
+            .entry(width.to_bits())
+            .or_insert_with(|| {
+                meshes.add(rounded_box_mesh(
+                    Vec2::new(width, arcs::TAIL_BOX),
+                    arcs::TAIL_CORNER,
+                ))
+            })
+            .clone()
+    }
+
+    /// The outline of a hollow mark, the band between its edge and its
+    /// inside's ([`arcs::HollowMark::outlines`]).
+    pub(crate) fn hollow_mesh(
+        &mut self,
+        mark: arcs::HollowMark,
+        meshes: &mut Assets<Mesh>,
+    ) -> Handle<Mesh> {
+        self.hollow_meshes
+            .entry(mark)
+            .or_insert_with(|| {
+                let (outer, inner) = mark.outlines();
+                meshes.add(band_mesh(&outer, &inner))
+            })
             .clone()
     }
 }
@@ -322,7 +444,7 @@ struct TokenBadge;
 #[derive(Component, Debug)]
 struct BadgeText;
 
-/// The ring behind a token drawn in its own colour: the theme's token
+/// The ring behind a token drawn in its own fill: the theme's token
 /// colour, a little larger, so that the token reads on either theme
 /// whatever its colour (DESIGN §10).
 #[derive(Component, Debug)]
@@ -357,7 +479,7 @@ impl Plugin for RenderPlugin {
             DividerPlugin,
             LegendPlugin,
         ));
-        app.init_gizmo_group::<EdgeGizmos>()
+        app.init_gizmo_group::<ArcGizmos>()
             .init_gizmo_group::<GhostGizmos>();
         app.add_systems(
             Update,
@@ -365,11 +487,32 @@ impl Plugin for RenderPlugin {
                 .after(attach_token_visuals)
                 .after(history_view::follow_tokens),
         );
-        app.add_systems(Update, attach_edge_reaches.after(MirrorSystems::Refresh));
+        app.add_systems(
+            Update,
+            (attach_arc_marks, arcs::repaint_arc_marks)
+                .chain()
+                .after(MirrorSystems::Refresh),
+        );
+        app.add_systems(
+            Update,
+            (
+                draw_abandoned,
+                draw_waiting,
+                draw_reserved,
+                (light_holders.after(controls::hover), draw_held_marks).chain(),
+                count_holders,
+                mark_still_running.after(attach_transition_visuals),
+                mark_due
+                    .after(attach_transition_visuals)
+                    .after(mark_still_running),
+            )
+                .after(MirrorSystems::Refresh)
+                .after(history_view::follow_tokens),
+        );
         app.add_systems(Startup, setup_render)
             .add_systems(
                 PostUpdate,
-                (attach_edge_cameras, follow_edge_cameras)
+                (attach_arc_cameras, follow_arc_cameras)
                     .chain()
                     .before(CameraUpdateSystems),
             )
@@ -379,12 +522,16 @@ impl Plugin for RenderPlugin {
                     attach_place_visuals,
                     attach_transition_visuals,
                     attach_token_visuals,
-                    restyle_token_colours.after(attach_token_visuals),
+                    restyle_token_fills.after(attach_token_visuals),
                     fade_history_discs
                         .after(attach_token_visuals)
-                        .after(restyle_token_colours),
-                    attach_group_visuals,
-                    attach_ghost_visuals,
+                        .after(restyle_token_fills),
+                    (attach_group_visuals, attach_caption_visuals),
+                    (
+                        attach_ghost_visuals,
+                        attach_cell_visuals,
+                        repaint_name_plates.after(attach_cell_visuals),
+                    ),
                     restyle_places,
                     restyle_group_boxes.after(attach_group_visuals),
                     restyle_ghosts,
@@ -403,7 +550,7 @@ impl Plugin for RenderPlugin {
                         .after(attach_token_visuals)
                         .after(controls::hover)
                         .after(crate::pane_render::hover_panes),
-                    draw_edges,
+                    draw_arcs,
                     draw_outer_flashes,
                     legend::draw_lit_node,
                 )
@@ -429,8 +576,8 @@ fn setup_render(
     cameras: Query<(), With<Camera2d>>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
 ) {
-    let (edge_gizmos, _) = gizmo_store.config_mut::<EdgeGizmos>();
-    edge_gizmos.render_layers = RenderLayers::layer(EDGE_LAYER);
+    let (arc_gizmos, _) = gizmo_store.config_mut::<ArcGizmos>();
+    arc_gizmos.render_layers = RenderLayers::layer(ARC_LAYER);
     let (ghost_gizmos, _) = gizmo_store.config_mut::<GhostGizmos>();
     ghost_gizmos.line.width = GHOST_LINE_WIDTH;
     let palette = theme.palette();
@@ -447,18 +594,18 @@ fn setup_render(
     }
 }
 
-/// Gives every `Camera2d` an [`EdgeCamera`] child that renders the edges
+/// Gives every `Camera2d` an [`ArcCamera`] child that renders the arcs
 /// just before it, and stops the camera clearing what that child drew.
 #[allow(clippy::type_complexity)]
-fn attach_edge_cameras(
+fn attach_arc_cameras(
     mut commands: Commands,
     mut cameras: Query<
         (Entity, &mut Camera, Option<&RenderTarget>, Has<PaneCamera>),
-        (With<Camera2d>, Without<EdgeCamera>, Without<HasEdgeCamera>),
+        (With<Camera2d>, Without<ArcCamera>, Without<HasArcCamera>),
     >,
 ) {
     for (entity, mut camera, target, pane) in &mut cameras {
-        let edge_camera = Camera {
+        let arc_camera = Camera {
             order: camera.order - 1,
             clear_color: camera.clear_color,
             viewport: camera.viewport.clone(),
@@ -466,32 +613,32 @@ fn attach_edge_cameras(
             ..default()
         };
         camera.clear_color = ClearColorConfig::None;
-        // A pane's edges are on a layer of their own.
-        let layer = if pane { PANE_EDGE_LAYER } else { EDGE_LAYER };
+        // A pane's arcs are on a layer of their own.
+        let layer = if pane { PANE_ARC_LAYER } else { ARC_LAYER };
         let mut child = commands.spawn((
             Camera2d,
-            edge_camera,
+            arc_camera,
             RenderLayers::layer(layer),
-            EdgeCamera,
+            ArcCamera,
             Transform::IDENTITY,
             ChildOf(entity),
-            Name::new("petritype edge camera"),
+            Name::new("petritype arc camera"),
         ));
         if let Some(target) = target {
             child.insert(target.clone());
         }
-        commands.entity(entity).insert(HasEdgeCamera);
+        commands.entity(entity).insert(HasArcCamera);
     }
 }
 
-/// Keeps each [`EdgeCamera`]'s projection, viewport and activity equal to
+/// Keeps each [`ArcCamera`]'s projection, viewport and activity equal to
 /// its parent's; the transform follows by itself, as a child's does.
 #[allow(clippy::type_complexity)]
-fn follow_edge_cameras(
-    parents: Query<(Ref<Camera>, Ref<Projection>), Without<EdgeCamera>>,
-    mut edge_cameras: Query<(&ChildOf, Ref<EdgeCamera>, &mut Camera, &mut Projection)>,
+fn follow_arc_cameras(
+    parents: Query<(Ref<Camera>, Ref<Projection>), Without<ArcCamera>>,
+    mut arc_cameras: Query<(&ChildOf, Ref<ArcCamera>, &mut Camera, &mut Projection)>,
 ) {
-    for (parent, marker, mut camera, mut projection) in &mut edge_cameras {
+    for (parent, marker, mut camera, mut projection) in &mut arc_cameras {
         let Ok((parent_camera, parent_projection)) = parents.get(parent.parent()) else {
             continue;
         };
@@ -523,7 +670,12 @@ fn attach_place_visuals(
     let label = theme.palette().label;
     for (entity, view) in &places {
         let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
-        let count = place_count(&HiddenTokens::default(), &net, view.id);
+        let count = place_count(
+            &HiddenTokens::default(),
+            &net,
+            view.id,
+            net.held_in(view.id),
+        );
         let kind = net
             .place(view.id)
             .map_or(PlaceKind::Ordinary, |info| info.kind);
@@ -545,18 +697,26 @@ fn attach_place_visuals(
 /// the tokens inside its subnet, `3 tokens`; for a port in its box, the
 /// bare number the room beside its circle holds, `3`, or under a token
 /// filter `1/3`; for every other place, its count as
-/// [`count_label`] gives it.
-pub(crate) fn place_count(hidden: &HiddenTokens, net: &NetView, place: PlaceId) -> String {
+/// [`count_label`] gives it. A port's and a place's count the tokens drawn
+/// there and say how many a firing holds, `2 (1 held)` (DESIGN §3.19),
+/// as `held` gives them.
+pub(crate) fn place_count(
+    hidden: &HiddenTokens,
+    net: &NetView,
+    place: PlaceId,
+    held: HeldInPlace,
+) -> String {
     let Some(summary) = net.place(place) else {
-        return count_label(hidden, net, place);
+        return count_label(hidden, net, place, held);
     };
+    let drawn = net.count(place) + held.reserved;
     match summary.kind {
         PlaceKind::Subnet => count_text(net.subnet(place).map_or(0, |subnet| subnet.count)),
         PlaceKind::Port(_) if hidden.is_active() => {
-            format!("{}/{}", hidden.matching(net, place), net.count(place))
+            with_held(format!("{}/{drawn}", hidden.matching(net, place)), held)
         }
-        PlaceKind::Port(_) => net.count(place).to_string(),
-        PlaceKind::Ordinary => count_label(hidden, net, place),
+        PlaceKind::Port(_) => with_held(drawn.to_string(), held),
+        PlaceKind::Ordinary => count_label(hidden, net, place, held),
     }
 }
 
@@ -582,6 +742,34 @@ pub(crate) fn rounded_box_mesh(size: Vec2, corner: f32) -> Mesh {
         vertices: rounded_outline(size, corner),
     }
     .build()
+}
+
+/// The band between two closed outlines of as many points each, `outer`
+/// and `inner` inside it, the k-th point of one facing the k-th of the
+/// other: two triangles to each side of `outer`.
+pub(crate) fn band_mesh(outer: &[Vec2], inner: &[Vec2]) -> Mesh {
+    debug_assert_eq!(outer.len(), inner.len(), "two outlines of as many points");
+    let n = outer.len().min(inner.len());
+    let positions: Vec<[f32; 3]> = outer[..n]
+        .iter()
+        .chain(&inner[..n])
+        .map(|point| [point.x, point.y, 0.0])
+        .collect();
+    let count = n as u32;
+    let indices: Vec<u32> = (0..count)
+        .flat_map(|k| {
+            let next = (k + 1) % count;
+            [k, next, count + k, count + k, next, count + next]
+        })
+        .collect();
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 2 * n])
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 2 * n])
+    .with_inserted_indices(Indices::U32(indices))
 }
 
 /// The outline of a box of `size` centred on the origin, with corners
@@ -772,7 +960,7 @@ fn attach_ghost_visuals(
         ));
         commands.spawn((
             Text2d::new(name),
-            TextFont::from_font_size(10.0),
+            TextFont::from_font_size(SMALL_NAME_FONT),
             TextColor(label),
             Paint::Label,
             anchor,
@@ -780,6 +968,91 @@ fn attach_ghost_visuals(
             ChildOf(entity),
             Name::new("ghost name"),
         ));
+    }
+}
+
+/// The plate behind a cell's name (DESIGN §3.16): a box in the page's
+/// colour, in front of the arcs and behind the name, so that an arc
+/// passing under the name is broken there and the letters stay clean. The
+/// page is the ground of every view, the side panel's drawing and an inner
+/// window's too, whose cameras clear to it. A theme change repaints it
+/// ([`repaint_name_plates`]).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NamePlate;
+
+/// A cell of a place that holds nets, on the canvas and in a pane alike
+/// (DESIGN §3.16), filled as a port's circle in its subnet place's box is,
+/// at the port's size and with the place's fill at rest, and with no
+/// count, since it stands for a place in every net the place's tokens
+/// carry. Its name is drawn as a ghost's is, centred in the room its
+/// layout leaves for it
+/// ([`ReachCell::label`](petritype_layout::ReachCell::label)), on a
+/// [`NamePlate`] that room's size and [`NAME_PLATE_MARGIN`] more each
+/// side. A port's cells in its subnet place's box have no room for names,
+/// as the port has none, and only the tooltip names them.
+#[allow(clippy::type_complexity)]
+fn attach_cell_visuals(
+    mut commands: Commands,
+    (mut assets, mut materials): (ResMut<ViewAssets>, ResMut<Assets<ColorMaterial>>),
+    (layout, theme): (Res<LayoutRes>, Res<Theme>),
+    panes: Query<&Pane>,
+    cells: Query<(Entity, &ReachCellView, Option<&InPane>), Added<ReachCellView>>,
+) {
+    let palette = theme.palette();
+    for (entity, view, in_pane) in &cells {
+        commands.entity(entity).insert((
+            Mesh2d(assets.port_mesh.clone()),
+            MeshMaterial2d(assets.place_material(PlaceState::Idle)),
+        ));
+        let layout = match in_pane.map(|in_pane| panes.get(in_pane.0)) {
+            Some(Ok(pane)) => pane.layout(),
+            Some(Err(_)) => continue,
+            None => &**layout,
+        };
+        let Some((drawn, room)) = layout
+            .reach_cell(view.place, &view.name)
+            .and_then(|drawn| Some((drawn, drawn.label?)))
+        else {
+            continue;
+        };
+        let at = room.center().to_bevy() - drawn.centre.to_bevy();
+        let size = room.size().to_bevy() + Vec2::splat(2.0 * NAME_PLATE_MARGIN);
+        commands.spawn((
+            NamePlate,
+            Mesh2d(assets.plate_mesh.clone()),
+            MeshMaterial2d(assets.mark_material(palette.page, &mut materials)),
+            Transform::from_translation(at.extend(NAME_PLATE_Z)).with_scale(size.extend(1.0)),
+            ChildOf(entity),
+            Name::new("cell name plate"),
+        ));
+        commands.spawn((
+            Text2d::new(view.name.clone()),
+            TextFont::from_font_size(SMALL_NAME_FONT),
+            TextColor(palette.label),
+            Paint::Label,
+            Anchor::CENTER,
+            Transform::from_translation(at.extend(1.0)),
+            ChildOf(entity),
+            Name::new("cell name"),
+        ));
+    }
+}
+
+/// Repaints every cell name's plate when the theme changes, in the new
+/// page's colour.
+fn repaint_name_plates(
+    theme: Res<Theme>,
+    (mut assets, mut materials): (ResMut<ViewAssets>, ResMut<Assets<ColorMaterial>>),
+    mut plates: Query<&mut MeshMaterial2d<ColorMaterial>, With<NamePlate>>,
+) {
+    if !theme.is_changed() {
+        return;
+    }
+    let wanted = assets.mark_material(theme.palette().page, &mut materials);
+    for mut fill in &mut plates {
+        if fill.0 != wanted {
+            fill.0 = wanted.clone();
+        }
     }
 }
 
@@ -995,7 +1268,7 @@ pub(crate) fn group_outline<G: GizmoConfigGroup>(
         .corner_radius(corner + grow);
 }
 
-/// A box with the transition's name on it.
+/// A box with the transition's rows on it ([`transition_rows`]).
 #[allow(clippy::type_complexity)]
 fn attach_transition_visuals(
     mut commands: Commands,
@@ -1007,125 +1280,392 @@ fn attach_transition_visuals(
     let net = net.view();
     let palette = theme.palette();
     for (entity, view) in &transitions {
-        let name = net
-            .transition(view.id)
-            .map(|info| info.name)
-            .unwrap_or_default();
-        transition_visuals(&mut commands, &layout, &palette, entity, view, name);
+        let summary = net.transition(view.id);
+        transition_visuals(&mut commands, &layout, &palette, entity, view, summary);
     }
 }
 
-/// A transition's box and its name, on `entity`.
+/// One row of a transition's box: what it shows, what it is in the words
+/// the hover gives it, its font size and the name its text carries.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoxRow {
+    pub(crate) text: String,
+    pub(crate) what: String,
+    pub(crate) font: f32,
+    pub(crate) name: &'static str,
+}
+
+/// The rows of a transition's box, in order, as the drawings of
+/// petritype-dot have them: its name; its auto-concurrency above 1, `x3`,
+/// as 1 draws nothing; its batch firing as the library's [`Batch`]
+/// writes itself, `batch`, `batch 5..any`, `batch 1..10`, `batch 5..10`;
+/// how many of its bodies share a thread other than 1,
+/// `10 per thread`; its priority, `priority 5` for a number other than
+/// 0, which draws nothing, or `priority urgency` for a function named
+/// `urgency`; its guard (`[parcel.zone = van.zone]`, [`guard_line`]);
+/// `reads external state` for one that declares it, with `: the clock`
+/// where it says what and `, rechecked every 1s` where it says how often;
+/// its timing as the library's timing writes itself, `after 5min`, `every
+/// 30min from 2026-12-12T06:10:00.000Z`, `daily at 08:00 +01:00`, a
+/// designer's function by its name, a parameter as `<rising>`; its
+/// net-time deadline as `lands by` and the same words; for one of more
+/// than 1 try, `tries 3,` and its wait between tries as the library's wait
+/// writes itself ([`petritype::Timing::wait_words`]), `at once`, `waits
+/// 30s`, `waits 1s doubling`, `waits until every 5min`, `waits` and a
+/// designer's by its name; `switched off when failed` for one whose
+/// failure switches it off; and `waits for launch` for one whose firings
+/// wait for their launch. A length is written as the library writes one
+/// ([`petritype::Timing::length_words`]). The parameters a body reads,
+/// which those drawings add last, are no row here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transition_rows(
+    name: &str,
+    auto_concurrency: Option<u32>,
+    batch: Option<Batch>,
+    per_thread: Option<u32>,
+    priority: Option<&PrioritySummary>,
+    guard: Option<&GuardSummary>,
+    external: Option<&petritype::ExternalState>,
+    timing: Option<&petritype::Timing>,
+    deadline: Option<&petritype::Timing>,
+    tries: Tries<'_>,
+    waits_for_launch: bool,
+) -> Vec<BoxRow> {
+    let mut rows = vec![BoxRow {
+        text: name.to_string(),
+        what: "the transition's name".to_string(),
+        font: TRANSITION_NAME_FONT,
+        name: "transition name",
+    }];
+    if let Some(firings) = auto_concurrency.filter(|&firings| firings > 1) {
+        rows.push(BoxRow {
+            text: format!("{TIMES}{firings}"),
+            what: format!("auto-concurrency, up to {firings} firings in flight at once"),
+            font: ROW_FONT,
+            name: "transition auto-concurrency",
+        });
+    }
+    if let Some(batch) = batch {
+        let bounds = match (batch.at_least, batch.at_most) {
+            (1, None) => String::new(),
+            (least, None) => format!(", at least {least}"),
+            (1, Some(most)) => format!(", at most {most}"),
+            (least, Some(most)) => format!(", from {least} to {most}"),
+        };
+        rows.push(BoxRow {
+            text: batch.to_string(),
+            what: format!(
+                "batch firing: each firing does the transition as many times as fit{bounds}, as \
+                 one firing"
+            ),
+            font: ROW_FONT,
+            name: "transition batch",
+        });
+    }
+    if let Some(bodies) = per_thread.filter(|&bodies| bodies != 1) {
+        rows.push(BoxRow {
+            text: format!("{bodies} per thread"),
+            what: format!("{bodies} of its bodies share one of the run's threads"),
+            font: ROW_FONT,
+            name: "transition per thread",
+        });
+    }
+    let drawn = match priority {
+        Some(PrioritySummary::Function { name }) => Some(name.clone()),
+        Some(PrioritySummary::Number(number)) if *number != 0.0 => Some(number.to_string()),
+        _ => None,
+    };
+    if let Some(drawn) = drawn {
+        rows.push(BoxRow {
+            text: format!("priority {drawn}"),
+            what: "holds back transitions of lower priority in this net".to_string(),
+            font: ROW_FONT,
+            name: "transition priority",
+        });
+    }
+    if let Some(guard) = guard {
+        rows.push(BoxRow {
+            text: guard_line(guard),
+            what: "guard, which must pass for the transition to be enabled".to_string(),
+            font: ROW_FONT,
+            name: "transition guard",
+        });
+    }
+    if let Some(external) = external {
+        let mut text = "reads external state".to_string();
+        if let Some(what) = &external.what {
+            text.push_str(&format!(": {what}"));
+        }
+        if let Some(every) = external.recheck_every {
+            text.push_str(&format!(
+                ", rechecked every {}",
+                petritype::Timing::length_words(every)
+            ));
+        }
+        rows.push(BoxRow {
+            text,
+            what: "its guard, a filter or its priority reads what the net does not hold, so the \
+                   net asks again rather than keeping the answer"
+                .to_string(),
+            font: ROW_FONT,
+            name: "transition reads external state",
+        });
+    }
+    if let Some(timing) = timing {
+        rows.push(BoxRow {
+            text: timing.to_string(),
+            what: "timing: due then, counted from the instant it became enabled, and firable no \
+                   sooner"
+                .to_string(),
+            font: ROW_FONT,
+            name: "transition timing",
+        });
+    }
+    if let Some(deadline) = deadline {
+        rows.push(BoxRow {
+            text: format!("lands by {deadline}"),
+            what: "net-time deadline: each firing must have landed by then, counted from its \
+                   launch, or it fails"
+                .to_string(),
+            font: ROW_FONT,
+            name: "transition net-time deadline",
+        });
+    }
+    if tries.tries > 1 {
+        let wait = tries
+            .wait
+            .map_or_else(|| "waits".to_string(), petritype::Timing::wait_words);
+        rows.push(BoxRow {
+            text: format!("tries {}, {wait}", tries.tries),
+            what: format!(
+                "tries: a firing's function is started up to {} times, each try after one that \
+                 failed or ran out of its real-time limit once the wait is over",
+                tries.tries
+            ),
+            font: ROW_FONT,
+            name: "transition tries",
+        });
+    }
+    if tries.switched_off_when_failed {
+        rows.push(BoxRow {
+            text: "switched off when failed".to_string(),
+            what: "a firing that fails, a cancel excepted, switches the transition off".to_string(),
+            font: ROW_FONT,
+            name: "transition switched off when failed",
+        });
+    }
+    if waits_for_launch {
+        rows.push(BoxRow {
+            text: "waits for launch".to_string(),
+            what: "a firing chosen is reserved, its tokens taken, and its body runs once it is launched"
+                .to_string(),
+            font: ROW_FONT,
+            name: "transition waits for launch",
+        });
+    }
+    rows
+}
+
+/// What a transition's box draws of its tries: how many, its wait between
+/// them, and whether a failure switches it off.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tries<'a> {
+    pub(crate) tries: u32,
+    pub(crate) wait: Option<&'a petritype::Timing>,
+    pub(crate) switched_off_when_failed: bool,
+}
+
+impl Tries<'_> {
+    /// One try, not switched off when it fails: nothing drawn.
+    pub(crate) const ONE: Tries<'static> = Tries {
+        tries: 1,
+        wait: None,
+        switched_off_when_failed: false,
+    };
+}
+
+/// The line under a net's drawing that says how it settles a conflict
+/// among the transitions it could launch, as petritype-dot's caption does,
+/// or `None` for the default, first declared with no selector:
+/// `selector: prefer_urgent` alone where the net has a selector, since it
+/// then uses no tie-break, else `ties: last declared` or `ties: round
+/// robin`.
+pub(crate) fn conflict_caption(
+    tie_break: &crate::reader::TieBreakSummary,
+    selector: Option<&str>,
+) -> Option<String> {
+    match (selector, tie_break) {
+        (Some(name), _) => Some(format!("selector: {name}")),
+        (None, crate::reader::TieBreakSummary::FirstDeclared) => None,
+        (None, other) => Some(format!("ties: {}", other.words())),
+    }
+}
+
+/// A net's caption ([`conflict_caption`]), the text of its [`NetCaption`],
+/// centred under the drawing in the label colour, on the canvas and in a
+/// pane alike, a pane's taking the pane's render layer from its root.
+fn attach_caption_visuals(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    captions: Query<(Entity, &NetCaption), Added<NetCaption>>,
+) {
+    let palette = theme.palette();
+    for (entity, caption) in &captions {
+        commands.entity(entity).insert((
+            Text2d::new(caption.0.clone()),
+            TextFont::from_font_size(ROW_FONT),
+            TextColor(palette.label),
+            Paint::Label,
+            Visibility::Inherited,
+        ));
+    }
+}
+
+/// The rows of a transition's box the inspector repeats, in the hover's
+/// words, beside what it says of the transition otherwise: its batch
+/// firing, what it reads outside the net, its timing, its net-time
+/// deadline, its tries and whether a failure switches it off.
+pub(crate) const INSPECTED_ROWS: [&str; 6] = [
+    "transition batch",
+    "transition reads external state",
+    "transition timing",
+    "transition net-time deadline",
+    "transition tries",
+    "transition switched off when failed",
+];
+
+/// [`transition_rows`] of a transition as its net describes it.
+pub(crate) fn rows_of(summary: &TransitionSummary) -> Vec<BoxRow> {
+    transition_rows(
+        &summary.name,
+        summary.auto_concurrency,
+        summary.batch,
+        summary.per_thread,
+        summary.priority.as_ref(),
+        summary.guard.as_ref(),
+        summary.reads_external_state.as_ref(),
+        summary.timing.as_ref(),
+        summary.net_time_deadline.as_ref(),
+        Tries {
+            tries: summary.tries,
+            wait: summary.wait_between_tries.as_ref(),
+            switched_off_when_failed: summary.switched_off_when_failed,
+        },
+        summary.waits_for_launch,
+    )
+}
+
+/// How far above its box's centre each row is drawn, so that the rows, each
+/// 1.2 times its font size tall, are centred on the box together: half the
+/// height of every row below it, less half that of every row above.
+fn row_offsets(rows: &[BoxRow]) -> Vec<f32> {
+    let halves: Vec<f32> = rows.iter().map(|row| six_tenths(row.font)).collect();
+    (0..halves.len())
+        .map(|i| halves[i + 1..].iter().sum::<f32>() - halves[..i].iter().sum::<f32>())
+        .collect()
+}
+
+/// A transition's box, on `entity`, with its rows ([`transition_rows`])
+/// centred on it together, from `summary`, the transition as its net
+/// describes it. The box is the layout's transition size, which
+/// [`transition_size`] made room in for every row of the net.
 pub(crate) fn transition_visuals(
     commands: &mut Commands,
     layout: &Layout,
     palette: &Palette,
     entity: Entity,
     view: &TransitionView,
-    name: String,
+    summary: Option<TransitionSummary>,
 ) {
+    let rows = summary.map_or_else(
+        || {
+            transition_rows(
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false,
+            )
+        },
+        |summary| rows_of(&summary),
+    );
     commands.entity(entity).insert(Sprite::from_color(
         transition_colour(palette, view.state),
         layout.transition_size.to_bevy(),
     ));
-    commands.spawn((
-        Text2d::new(name),
-        TextFont::from_font_size(14.0),
-        TextColor(palette.label),
-        Paint::Label,
-        Transform::from_xyz(0.0, 0.0, 1.0),
-        ChildOf(entity),
-        Name::new("transition name"),
-    ));
-}
-
-/// The ports an edge reaches as the canvas writes them beside it, and the
-/// inspector after its kind: `reaches Orders In`, or `reaches Orders In,
-/// Shots Out` for two, in their declared order, as petritype-dot writes
-/// the last line of its label; `None` for an edge that names none.
-pub(crate) fn reach_text(ports: &[String]) -> Option<String> {
-    (!ports.is_empty()).then(|| format!("reaches {}", ports.join(", ")))
-}
-
-/// Where an edge's reach is written, from the points its arrow is drawn
-/// through ([`drawn_arrow`]): halfway along the arrow, [`REACH_GAP`] to one
-/// side, the text running away from the line. Beside a stretch that runs
-/// more up and down than across, to its right, the text's left end there;
-/// above one that runs across, the text centred on it. So in a top-down
-/// layout, whose edges run between ranks, it reads to the right of the
-/// edge, and in a left-right one above it. `None` for fewer than two
-/// points.
-pub(crate) fn reach_label_at(points: &[Vec2]) -> Option<(Vec2, Anchor)> {
-    let last = points.len().checked_sub(2)?;
-    let length: f32 = points
-        .windows(2)
-        .map(|pair| pair[0].distance(pair[1]))
-        .sum();
-    let mut left = length / 2.0;
-    for (k, pair) in points.windows(2).enumerate() {
-        let (from, to) = (pair[0], pair[1]);
-        let step = from.distance(to);
-        if left <= step || k == last {
-            let along = if step > 0.0 {
-                from.lerp(to, (left / step).min(1.0))
-            } else {
-                from
-            };
-            let across = to - from;
-            return Some(if across.y.abs() >= across.x.abs() {
-                (along + Vec2::new(REACH_GAP, 0.0), Anchor::CENTER_LEFT)
-            } else {
-                (along + Vec2::new(0.0, REACH_GAP), Anchor::BOTTOM_CENTER)
-            });
-        }
-        left -= step;
+    for (row, y) in rows.iter().zip(row_offsets(&rows)) {
+        commands.spawn((
+            Text2d::new(row.text.clone()),
+            TextFont::from_font_size(row.font),
+            TextColor(palette.label),
+            Paint::Label,
+            Transform::from_xyz(0.0, y, 1.0),
+            ChildOf(entity),
+            Name::new(row.name),
+        ));
     }
-    None
 }
 
-/// Writes the ports `reach` names beside the edge whose entity is
-/// `entity`: [`reach_text`] at [`reach_label_at`] of the edge's arrow
-/// `points`, in the `label` colour, as a child of that entity, which is at
-/// its drawing's origin, so that the text goes with the edge when the view
-/// is built again. Level with the names beside the nodes, over the edges.
-pub(crate) fn reach_visuals(
-    commands: &mut Commands,
-    label: Color,
-    entity: Entity,
-    reach: &EdgeReach,
-    points: &[Vec2],
-) {
-    let (Some(text), Some((at, anchor))) = (reach_text(&reach.0), reach_label_at(points)) else {
-        return;
-    };
-    // The text inherits its visibility through the edge's entity.
-    commands.entity(entity).insert(Visibility::Inherited);
-    commands.spawn((
-        Text2d::new(text),
-        TextFont::from_font_size(REACH_FONT),
-        TextColor(label),
-        Paint::Label,
-        anchor,
-        Transform::from_translation(at.extend(REACH_Z)),
-        ChildOf(entity),
-        Name::new("edge reach"),
-    ));
+/// The size every transition box of a net is drawn at: `least`, the size
+/// the layout was configured with, made wide enough for the widest row under
+/// a name (`boxes`, each one box's [`transition_rows`]), its characters at
+/// the bundled monospace font's advance, with a margin each side, and tall
+/// enough for the most rows, with room above and below, each rounded up to
+/// a whole unit, so that no row is ever cut short. One size for every box
+/// of the net, since the layout spaces the nodes by one transition size: a
+/// box of its own for each would reach into its neighbours'.
+pub(crate) fn transition_size(least: Point, boxes: impl IntoIterator<Item = Vec<BoxRow>>) -> Point {
+    let mut size = least;
+    for rows in boxes {
+        if rows.len() < 2 {
+            continue;
+        }
+        for row in &rows[1..] {
+            let chars = row.text.chars().count() as f32;
+            let width = six_tenths(chars * row.font).ceil() + 2.0 * ROW_MARGIN;
+            size.x = size.x.max(width);
+        }
+        let half: f32 = rows.iter().map(|row| six_tenths(row.font)).sum();
+        size.y = size.y.max((2.0 * (half + ROW_PAD)).ceil());
+    }
+    size
 }
 
-/// The ports an edge of the canvas reaches, written beside it when it is
-/// drawn ([`reach_visuals`]); a pane's are written by its own drawing.
-#[allow(clippy::type_complexity)]
-fn attach_edge_reaches(
+/// The marks of every arc of the canvas drawn this frame, and of every
+/// arrow of a reach: its filled shapes and its text ([`mark_visuals`]); a
+/// pane's are made by its own drawing.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn attach_arc_marks(
     mut commands: Commands,
+    mut assets: ResMut<ViewAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
-    edges: Query<(Entity, &EdgeView, &EdgeReach), (Added<EdgeReach>, Without<InPane>)>,
+    arcs: Query<(Entity, &ArcView), (Added<ArcView>, Without<InPane>)>,
+    reaches: Query<(Entity, &ReachArrow), (Added<ReachArrow>, Without<InPane>)>,
     nodes: ArrowNodes,
 ) {
-    let label = theme.palette().label;
-    for (entity, edge, reach) in &edges {
-        if let Some(points) = drawn_arrow(&layout, edge, &nodes) {
-            reach_visuals(&mut commands, label, entity, reach, &points);
+    let palette = theme.palette();
+    let arrows = reaches.iter().map(|(entity, reach)| (entity, &reach.arrow));
+    for (entity, arc) in arcs.iter().chain(arrows) {
+        if let Some(points) = drawn_arrow(&layout, arc, &nodes) {
+            mark_visuals(
+                &mut commands,
+                &mut assets,
+                &mut meshes,
+                &mut materials,
+                &palette,
+                entity,
+                arc,
+                &points,
+            );
         }
     }
 }
@@ -1133,8 +1673,8 @@ fn attach_edge_reaches(
 /// A small circle, for every token entity that has none yet, including a
 /// token that was produced and consumed within one frame, which never had a
 /// `TokenView` long enough to be seen as added, and for every history disc
-/// ([`HistoryDisc`], [`InFlightDisc`]), which has no colour of its own. A
-/// token with a [`TokenColour`] is filled with it and ringed in the theme's
+/// ([`HistoryDisc`], [`InFlightDisc`]), which has no fill of its own. A
+/// token with a [`TokenFill`] is filled with it and ringed in the theme's
 /// token colour.
 #[allow(clippy::type_complexity)]
 fn attach_token_visuals(
@@ -1142,7 +1682,7 @@ fn attach_token_visuals(
     mut assets: ResMut<ViewAssets>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     tokens: Query<
-        (Entity, Option<&TokenColour>),
+        (Entity, Option<&TokenFill>),
         (
             Or<(
                 With<TokenView>,
@@ -1167,7 +1707,7 @@ fn attach_token_visuals(
     }
 }
 
-/// The theme-coloured ring behind a coloured token.
+/// The theme-coloured ring behind a token with a fill.
 fn spawn_outline(commands: &mut Commands, assets: &ViewAssets, token: Entity) {
     commands.spawn((
         TokenOutline,
@@ -1180,25 +1720,25 @@ fn spawn_outline(commands: &mut Commands, assets: &ViewAssets, token: Entity) {
     ));
 }
 
-/// Keeps a drawn token's fill on its colour as it changes (a `mutated`, an
+/// Keeps a drawn token's material on its fill as it changes (a `mutated`, an
 /// `added`), and back on the theme's with its ring gone when it has none.
 #[allow(clippy::type_complexity)]
-fn restyle_token_colours(
+fn restyle_token_fills(
     mut commands: Commands,
     mut assets: ResMut<ViewAssets>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut coloured: Query<
         (
             Entity,
-            &TokenColour,
+            &TokenFill,
             &mut MeshMaterial2d<ColorMaterial>,
             Option<&Children>,
         ),
-        Changed<TokenColour>,
+        Changed<TokenFill>,
     >,
-    mut plain: Query<(&mut MeshMaterial2d<ColorMaterial>, Option<&Children>), Without<TokenColour>>,
+    mut plain: Query<(&mut MeshMaterial2d<ColorMaterial>, Option<&Children>), Without<TokenFill>>,
     outlines: Query<(), With<TokenOutline>>,
-    mut lost: RemovedComponents<TokenColour>,
+    mut lost: RemovedComponents<TokenFill>,
 ) {
     for (entity, colour, mut material, children) in &mut coloured {
         let wanted = assets.token_material(Some(colour), &mut materials);
@@ -1230,8 +1770,8 @@ fn restyle_token_colours(
 
 /// Fades each history disc whose [`Motion`] has it appear or disappear: a
 /// material of its own while it fades, its colour at the motion's opacity,
-/// and its shared material again once it is whole: the colour its token
-/// had at the moment shown ([`TokenColour`], kept by `ThumbnailPlugin` with
+/// and its shared material again once it is whole: the fill its token
+/// had at the moment shown ([`TokenFill`], kept by `ThumbnailPlugin` with
 /// the disc's [`HistoryToken`](crate::HistoryToken)), or the theme's. A disc
 /// not shown at all is hidden by `ThumbnailPlugin`, headless, and keeps the
 /// material it has.
@@ -1244,7 +1784,7 @@ fn fade_history_discs(
     mut discs: Query<
         (
             Option<&Motion>,
-            Option<&TokenColour>,
+            Option<&TokenFill>,
             &mut MeshMaterial2d<ColorMaterial>,
         ),
         Or<(With<HistoryDisc>, With<InFlightDisc>, With<Motion>)>,
@@ -1283,7 +1823,7 @@ fn fade_history_discs(
 pub(crate) struct GlowFill(Handle<ColorMaterial>);
 
 /// Swaps a place's material when its highlight changes, and keeps a place
-/// whose style fills it with its token's colour ([`Fill::Token`], protocol
+/// whose style fills it with its token's fill ([`Fill::Token`], protocol
 /// §5.1, DESIGN §3.11) in that colour while it holds exactly one token that
 /// has one: a material per colour, shared, as the tokens' are. A firing's
 /// input or output highlight wins while it lasts; otherwise, and for every
@@ -1295,7 +1835,7 @@ pub(crate) struct GlowFill(Handle<ColorMaterial>);
 /// [`decay_in_drawing`](petritype_activity::ActivitySettings::decay_in_drawing)
 /// on, every canvas place is filled by its glow and, under the flow hue,
 /// tinted by its flow, every frame, in a material of its own
-/// ([`GlowFill`]); a place filled by its token keeps its token's colour.
+/// ([`GlowFill`]); a place filled by its token keeps its token's fill.
 /// While the drawing follows the history, every canvas place is filled by
 /// the fold's levels so, whatever its style: its token is a live thing; by
 /// event, the places the entry shown took from and put into take the
@@ -1458,7 +1998,7 @@ fn token_fill(net: &NetView, place: PlaceId) -> Option<Color> {
         return None;
     }
     let token = *net.tokens(place).first()?;
-    net.colour(place, token)
+    net.fill(place, token)
 }
 
 /// Recolours a transition whose state changed, or every one when the theme
@@ -1511,11 +2051,11 @@ fn restyle_transitions(
 /// from a model: by its glow
 /// ([`Palette::transition`](petritype_activity::Palette::transition)) in
 /// the [drawing palette](drawing_palette), from the theme's idle colour
-/// toward the fireable green, and toward the failed colour while its
-/// failure level lasts. Under the decay, so when it is idle or could fire;
-/// in flight, failing now, chosen by a step or switched off, as it always
-/// is. From the history's fold, whatever its live state: in the running
-/// colour while the fold has it in flight, and never as fireable, which
+/// toward the enabled green, and toward the failed colour while its
+/// failure level lasts. Under the decay, so when it is idle, waiting or
+/// could fire; in flight, failing now, chosen by a step or switched off,
+/// as it always is. From the history's fold, whatever its live state: in the running
+/// colour while the fold has it in flight, and never as enabled, which
 /// the fold does not know.
 pub(crate) fn decaying_colour(
     palette: &Palette,
@@ -1525,7 +2065,8 @@ pub(crate) fn decaying_colour(
     state: TransitionState,
 ) -> Color {
     match (shown, state) {
-        (Drawing::History(_), _) | (_, TransitionState::Idle | TransitionState::Fireable) => {
+        (Drawing::History(_), _)
+        | (_, TransitionState::Idle | TransitionState::Enabled | TransitionState::Waiting) => {
             shown.transition_colour(transition, &drawing_palette(theme))
         }
         (_, state) => transition_colour(palette, state),
@@ -1535,12 +2076,15 @@ pub(crate) fn decaying_colour(
 /// The fill for each transition state.
 pub(crate) fn transition_colour(palette: &Palette, state: TransitionState) -> Color {
     match state {
-        TransitionState::Idle => palette.transition_idle,
-        TransitionState::Fireable => palette.transition_fireable,
+        // Waiting is filled as idle, and outlined in the enabled colour
+        // ([`draw_waiting`]).
+        TransitionState::Idle | TransitionState::Waiting => palette.transition_idle,
+        TransitionState::Enabled => palette.transition_enabled,
         TransitionState::Selected => palette.transition_selected,
         TransitionState::Running => palette.transition_running,
+        TransitionState::Reserved => palette.transition_reserved,
         TransitionState::Failed => palette.transition_failed,
-        TransitionState::Disabled => palette.transition_disabled,
+        TransitionState::SwitchedOff => palette.transition_switched_off,
     }
 }
 
@@ -1879,15 +2423,16 @@ fn token_visibility(
 
 /// Keeps the count beside each place equal to what the net holds: `3
 /// tokens`, or while a token filter is active `1 / 3 tokens`, the tokens
-/// that match over all of them (DESIGN §3.6). While the drawing follows the
-/// history, the fold's count, plainly: the filter does not know those
-/// tokens.
+/// that match over all of them (DESIGN §3.6), and how many of them a firing
+/// holds (DESIGN §3.19). While the drawing follows the history, the fold's
+/// count, plainly: the filter does not know those tokens.
 fn update_place_counts(
     net: NetReader,
     hidden: Res<HiddenTokens>,
     source: DrawingSource,
     places: Query<&PlaceView, Without<InPane>>,
     mut texts: Query<(&ChildOf, &mut Text2d), With<PlaceCountText>>,
+    mut tally: Local<HeldTally>,
 ) {
     let net = net.view();
     let history = source.history();
@@ -1897,7 +2442,7 @@ fn update_place_counts(
         };
         let count = match history {
             Some(fold) => history_count(&net, fold, view.id),
-            None => place_count(&hidden, &net, view.id),
+            None => place_count(&hidden, &net, view.id, tally.of(&net, view.id)),
         };
         if text.0 != count {
             text.0 = count;
@@ -1917,34 +2462,40 @@ pub(crate) fn history_count(
     let count = fold.place(place).map_or(0, |p| p.count);
     match net.place(place).map(|info| info.kind) {
         Some(PlaceKind::Port(_)) => count.to_string(),
-        Some(PlaceKind::Subnet) => place_count(&HiddenTokens::default(), net, place),
+        Some(PlaceKind::Subnet) => {
+            place_count(&HiddenTokens::default(), net, place, HeldInPlace::default())
+        }
         _ => count_text(count),
     }
 }
 
-/// Draws every edge, and the outline of every place, as gizmos: immediate
+/// Draws every arc, and the outline of every place, as gizmos: immediate
 /// mode, so a theme change is just a different colour next frame. The
-/// edges go to the [`EdgeCamera`], under the nodes; the outlines stay on
+/// arcs go to the [`ArcCamera`], under the nodes; the outlines stay on
 /// top of the fills.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn draw_edges(
+fn draw_arcs(
     mut gizmos: Gizmos,
-    mut edge_gizmos: Gizmos<EdgeGizmos>,
+    mut arc_gizmos: Gizmos<ArcGizmos>,
     mut ghost_gizmos: Gizmos<GhostGizmos>,
     layout: Res<LayoutRes>,
     theme: Res<Theme>,
-    edges: Query<&EdgeView, Without<InPane>>,
+    (arcs, reaches): (
+        Query<&ArcView, Without<InPane>>,
+        Query<&ReachArrow, Without<InPane>>,
+    ),
     nodes: ArrowNodes,
     places: Query<(&GlobalTransform, &PlaceView, Option<&PlaceLine>), Without<InPane>>,
+    cells: Query<(&GlobalTransform, &ReachCellView), Without<InPane>>,
     ghosts: Query<&GlobalTransform, (With<GhostView>, Without<InPane>)>,
 ) {
     let palette = theme.palette();
     draw_net(
         &mut gizmos,
-        &mut edge_gizmos,
+        &mut arc_gizmos,
         &layout,
         &palette,
-        edges.iter(),
+        arcs.iter().chain(reaches.iter().map(|reach| &reach.arrow)),
         &nodes,
         places.iter().map(|(at, view, line)| {
             (
@@ -1953,6 +2504,9 @@ fn draw_edges(
                 line.copied().unwrap_or_default(),
             )
         }),
+        cells
+            .iter()
+            .map(|(at, cell)| (at.translation().truncate(), cell_radius(&layout, cell))),
         Vec2::ZERO,
     );
     draw_ghosts(
@@ -1963,25 +2517,38 @@ fn draw_edges(
     );
 }
 
+/// The radius of a cell of a place that holds nets, as the layout put it:
+/// a port's.
+pub(crate) fn cell_radius(layout: &Layout, cell: &ReachCellView) -> f32 {
+    layout
+        .reach_cell(cell.place, &cell.name)
+        .map_or(layout.port_radius, |drawn| drawn.radius)
+}
+
 /// Draws one drawing's group frames and closed groups' boxes, dotted, and
-/// its places' outlines, each by its [`PlaceLine`] (with `outlines`), and
-/// edges (with `edges_with`), its layout's positions shifted by `origin`:
-/// the canvas's at the world's origin, a pane's at its own.
+/// its places' outlines, each by its [`PlaceLine`], and its cells' (with
+/// `outlines`), and arcs (with `arcs_with`), its layout's positions
+/// shifted by `origin`: the canvas's at the world's origin, a pane's at
+/// its own.
 ///
-/// Each edge is drawn through the points [`route::arrow`] gives for its
+/// Each arc is drawn through the points [`route::arrow`] gives for its
 /// two nodes, read from their own translations, which are their layout
-/// positions: the points a token travelling the edge moves through, so the
+/// positions: the points a token travelling the arc moves through, so the
 /// two cannot disagree (DESIGN §3.8). A closed group's arrow is drawn the
-/// same way, from or to its box.
+/// same way, from or to its box, and so is a reach's arrow
+/// ([`ReachArrow::arrow`]), from or to its cell. A cell, given by its
+/// centre and radius, is outlined solid, as a port in its subnet place's
+/// box is (DESIGN §3.16).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     outlines: &mut GizmoBuffer<A, ()>,
-    edges_with: &mut GizmoBuffer<B, ()>,
+    arcs_with: &mut GizmoBuffer<B, ()>,
     layout: &Layout,
     palette: &Palette,
-    edges: impl Iterator<Item = &'a EdgeView>,
+    arcs: impl Iterator<Item = &'a ArcView>,
     nodes: &ArrowNodes,
     places: impl Iterator<Item = (PlaceId, Vec2, PlaceLine)>,
+    cells: impl Iterator<Item = (Vec2, f32)>,
     origin: Vec2,
 ) {
     // An open group's frame, dotted, under the nodes; a closed group's box,
@@ -1990,7 +2557,7 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
     for name in layout.group_names() {
         if let Some(bounds) = layout.group_bounds(name).map(ToBevy::to_bevy) {
             dotted_rounded_rect(
-                edges_with,
+                arcs_with,
                 origin + bounds.center(),
                 bounds.size(),
                 FRAME_CORNER,
@@ -2018,12 +2585,17 @@ pub(crate) fn draw_net<'a, A: GizmoConfigGroup, B: GizmoConfigGroup>(
             }
         }
     }
-    for edge in edges {
-        let Some(points) = drawn_arrow(layout, edge, nodes) else {
+    for (centre, radius) in cells {
+        outlines
+            .circle_2d(centre, radius, palette.place_outline)
+            .resolution(OUTLINE_SEGMENTS);
+    }
+    for arc in arcs {
+        let Some(points) = drawn_arrow(layout, arc, nodes) else {
             continue;
         };
         let points: Vec<Vec2> = points.into_iter().map(|point| origin + point).collect();
-        draw_edge(edges_with, edge.kind, &points, edge_colour(palette, edge));
+        draw_arc(arcs_with, arc.kind, &points, arc_colour(palette, arc));
     }
 }
 
@@ -2034,7 +2606,7 @@ pub(crate) struct GhostGizmos;
 
 /// Draws each ghost (DESIGN §3.13) at its centre in `ghosts`: one thin,
 /// faint, solid circle of the ghost's radius, solid since a dashed one
-/// would read as a place of a net declared open.
+/// would read as a place of a net declared exposed.
 pub(crate) fn draw_ghosts<G: GizmoConfigGroup>(
     gizmos: &mut GizmoBuffer<G, ()>,
     layout: &Layout,
@@ -2113,172 +2685,9 @@ pub(crate) fn place_outline<G: GizmoConfigGroup>(
     }
 }
 
-/// The colour `edge` is drawn in: the palette's edge colour for one that
-/// moves tokens, its fainter [`edge_read`](Palette::edge_read) for a
-/// non-consuming edge, an input edge that leaves its tokens in their place
-/// (a snapshot, a survey, a mutation, a read edge), and either fainter
-/// still for an edge that crosses a group's frame.
-pub(crate) fn edge_colour(palette: &Palette, edge: &EdgeView) -> Color {
-    let colour = match edge.kind {
-        EdgeViewKind::Input(kind) if !kind.consumes() => palette.edge_read,
-        _ => palette.edge,
-    };
-    if edge.cross_group {
-        colour.with_alpha(colour.alpha() * CROSS_GROUP_ALPHA)
-    } else {
-        colour
-    }
-}
-
-/// How an edge's arrowhead is drawn, by its kind ([`Arrowhead::of`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Arrowhead {
-    /// Two strokes back from the tip, the line running into it: every edge
-    /// whose transition waits for its place to hold something, and every
-    /// output edge.
-    Open,
-    /// The same two strokes closed into a triangle by a third across their
-    /// ends, the line stopping at that one, and nothing drawn inside: an
-    /// input edge that accepts an empty place (`Drain`, `Survey`,
-    /// `ReadAll`), which never holds its transition back. With nothing
-    /// inside, the triangle shows whatever the edge is drawn on, the page,
-    /// the side panel's backdrop or an inner window's, in either theme; so
-    /// a drain reads apart from a `TakeAll`, a survey from a `Snapshot` and
-    /// a read-all from a `Read`.
-    Hollow,
-}
-
-impl Arrowhead {
-    /// The head an edge of `kind` is drawn with: hollow for an input edge
-    /// that does not require presence, open for every other. Independent of
-    /// its [`Line`], so a read-all is dotted with a hollow head, and a kind
-    /// both keyed and accepting an empty place would be dashed with one.
-    pub(crate) fn of(kind: EdgeViewKind) -> Self {
-        match kind {
-            EdgeViewKind::Input(kind) if !kind.requires_presence() => Arrowhead::Hollow,
-            _ => Arrowhead::Open,
-        }
-    }
-
-    /// The head at `tip` of a segment arriving from `from`: where the line
-    /// stops, and the head's strokes. Each stroke is [`TIP_LENGTH`] long,
-    /// back from the tip at 45 degrees either side, as Bevy's `arrow_2d`
-    /// draws them; a hollow head closes them with a stroke across their
-    /// ends, at which its line stops.
-    pub(crate) fn at(self, from: Vec2, tip: Vec2) -> (Vec2, Vec<[Vec2; 2]>) {
-        let back = (from - tip).normalize_or_zero();
-        let side = back.perp();
-        let reach = TIP_LENGTH * std::f32::consts::FRAC_1_SQRT_2;
-        let (left, right) = (tip + (back + side) * reach, tip + (back - side) * reach);
-        match self {
-            Arrowhead::Open => (tip, vec![[tip, left], [tip, right]]),
-            Arrowhead::Hollow => (
-                tip + back * reach,
-                vec![[tip, left], [tip, right], [left, right]],
-            ),
-        }
-    }
-}
-
-/// How an edge's line is drawn, by its kind ([`Line::of`]): what a keyed
-/// edge and a read edge add to it, each its own mark, so that a read-where,
-/// which is both, has both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Line {
-    /// Unbroken: a take, a take-all, a snapshot, a mutation, a drain and a
-    /// survey, every output edge, and a closed group's arrow of edges of
-    /// more than one kind.
-    Solid,
-    /// Dashes, [`DASHED`]: a keyed edge that takes or mutates the oldest
-    /// token its filter accepts (`TakeWhere`, `MutateWhere`).
-    Dashed,
-    /// Dots, [`DOTTED`]: a read edge that is not keyed (`Read`,
-    /// `ReadAll`), which lends its tokens to look at. Its colour is a
-    /// snapshot's and a mutation's, and the dots tell it from both.
-    Dotted,
-    /// A dash and a dot by turns, each followed by [`DOT_GAP`]: a
-    /// read-where, a read edge that is keyed.
-    DashDotted,
-}
-
-impl Line {
-    /// The line an edge of `kind` is drawn with: dashed for a keyed input
-    /// edge, dotted for a read edge, both by turns for a read-where, and
-    /// solid for every other.
-    pub(crate) fn of(kind: EdgeViewKind) -> Self {
-        let EdgeViewKind::Input(kind) = kind else {
-            return Line::Solid;
-        };
-        match (kind.is_keyed(), is_read(kind)) {
-            (true, true) => Line::DashDotted,
-            (true, false) => Line::Dashed,
-            (false, true) => Line::Dotted,
-            (false, false) => Line::Solid,
-        }
-    }
-
-    /// The lengths drawn and left out by turns, each pair a stroke and the
-    /// gap after it, repeated along the line; `None` for a solid line.
-    fn pattern(self) -> Option<&'static [[f32; 2]]> {
-        match self {
-            Line::Solid => None,
-            Line::Dashed => Some(DASHED),
-            Line::Dotted => Some(DOTTED),
-            Line::DashDotted => Some(&[[DASH, DOT_GAP], [DOT, DOT_GAP]]),
-        }
-    }
-}
-
-/// Whether `kind` is a read edge, which lends its tokens to look at:
-/// `Read`, `ReadWhere` or `ReadAll`.
-fn is_read(kind: EdgeKind) -> bool {
-    matches!(
-        kind,
-        EdgeKind::Read | EdgeKind::ReadWhere | EdgeKind::ReadAll
-    )
-}
-
-/// Draws one edge through `points`, its arrow's (two for a forward edge,
-/// more for a back-edge's curve), in `colour`: its line, solid, dashed,
-/// dotted or both by turns ([`Line::of`]), then its head on the last
-/// segment, open or hollow ([`Arrowhead::of`]). The line into the head is
-/// solid: a curve's last segment, and a broken straight line's last
-/// [`TIP_LENGTH`], so that a head never hangs off a gap.
-pub(crate) fn draw_edge<G: GizmoConfigGroup>(
-    gizmos: &mut GizmoBuffer<G, ()>,
-    kind: EdgeViewKind,
-    points: &[Vec2],
-    colour: Color,
-) {
-    let [.., last, tip] = points[..] else {
-        return;
-    };
-    let pattern = Line::of(kind).pattern();
-    // The line before the solid stretch into the head, and where that
-    // stretch starts.
-    let (body, neck) = match *points {
-        [start, _] if pattern.is_none() => (Vec::new(), start),
-        [start, _] => {
-            let neck = tip - (tip - start).normalize_or_zero() * TIP_LENGTH;
-            (vec![start, neck], neck)
-        }
-        _ => (points[..points.len() - 1].to_vec(), last),
-    };
-    if let Some(pattern) = pattern {
-        broken(gizmos, &body, pattern, colour);
-    } else if !body.is_empty() {
-        gizmos.linestrip_2d(body, colour);
-    }
-    let (stop, strokes) = Arrowhead::of(kind).at(neck, tip);
-    gizmos.line_2d(neck, stop, colour);
-    for [from, to] in strokes {
-        gizmos.line_2d(from, to, colour);
-    }
-}
-
-/// The entities an edge's arrow can end at, as [`drawn_arrow`] reads them:
-/// where each is, and what it is, a place, a ghost, a closed group's box or
-/// else a transition.
+/// The entities an arc's arrow can end at, as [`drawn_arrow`] reads them:
+/// where each is, and what it is, a place, a ghost, a closed group's box, a
+/// cell of a place that holds nets, or else a transition.
 pub(crate) type ArrowNodes<'w, 's> = Query<
     'w,
     's,
@@ -2287,47 +2696,47 @@ pub(crate) type ArrowNodes<'w, 's> = Query<
         Option<&'static PlaceView>,
         Has<GhostView>,
         Option<&'static GroupView>,
+        Option<&'static ReachCellView>,
     ),
 >;
 
-/// The points an edge is drawn through, in its drawing's own coordinates
+/// The points an arc is drawn through, in its drawing's own coordinates
 /// (a pane's relative to its root): [`route::arrow`] between its two nodes,
 /// fanned out from the others joining them by its [`Fan`](crate::Fan),
 /// from their own translations, which are their layout positions, a closed
-/// group's box at its centre (DESIGN §3.13). `None` for an edge whose nodes
+/// group's box at its centre (DESIGN §3.13). `None` for an arc whose nodes
 /// are gone.
-pub(crate) fn drawn_arrow(
-    layout: &Layout,
-    edge: &EdgeView,
-    nodes: &ArrowNodes,
-) -> Option<Vec<Vec2>> {
+pub(crate) fn drawn_arrow(layout: &Layout, arc: &ArcView, nodes: &ArrowNodes) -> Option<Vec<Vec2>> {
     // Each place by its own shape: a port's circle is smaller than a
-    // place's (DESIGN §3.12); a closed group's box by its size.
-    let shape_of = |place: Option<&PlaceView>, is_ghost: bool, group: Option<&GroupView>| {
+    // place's (DESIGN §3.12); a closed group's box by its size; a cell by
+    // its circle (DESIGN §3.16).
+    let shape_of = |(_, place, is_ghost, group, cell): (
+        &Transform,
+        Option<&PlaceView>,
+        bool,
+        Option<&GroupView>,
+        Option<&ReachCellView>,
+    )| {
         if is_ghost {
             Shape::Circle(layout.ghost_radius)
         } else if let Some(place) = place {
             Shape::place(layout, place.id)
+        } else if let Some(cell) = cell {
+            Shape::Circle(cell_radius(layout, cell))
         } else if let Some(drawn) = group.and_then(|group| layout.group_box(&group.name)) {
             Shape::Rect(drawn.size.to_bevy() / 2.0)
         } else {
             Shape::Box
         }
     };
-    let (from, from_place, from_ghost, from_group) = nodes.get(edge.from).ok()?;
-    let (to, to_place, to_ghost, to_group) = nodes.get(edge.to).ok()?;
+    let from = nodes.get(arc.from).ok()?;
+    let to = nodes.get(arc.to).ok()?;
     Some(route::arrow(
         layout,
-        (
-            from.translation.truncate(),
-            shape_of(from_place, from_ghost, from_group),
-        ),
-        (
-            to.translation.truncate(),
-            shape_of(to_place, to_ghost, to_group),
-        ),
-        edge.back,
-        edge.fan,
+        (from.0.translation.truncate(), shape_of(from)),
+        (to.0.translation.truncate(), shape_of(to)),
+        arc.back,
+        arc.fan,
     ))
 }
 
@@ -2375,6 +2784,587 @@ fn draw_outer_flashes(
     }
 }
 
+/// The words under the box of a transition whose abandoned function runs.
+pub(crate) const STILL_RUNNING: &str = "still running";
+
+/// How far outside a transition's box the outline of one whose abandoned
+/// function runs is drawn: outside the legend's lit outline.
+pub(crate) const ABANDONED_GROW: f32 = 8.0;
+/// How far inside a transition's box the outermost line of the outline of
+/// one that is waiting is drawn, and how many lines, a unit apart, make the
+/// outline: a band along the inside of the box's edge, clear of the rings
+/// drawn outside it.
+const WAITING_INSET: f32 = 1.0;
+const WAITING_LINES: usize = 3;
+
+/// Outlines every canvas transition that is enabled and not launching
+/// ([`TransitionState::Waiting`]), whatever the reason: its box is filled
+/// as an idle one is, and outlined just inside its edge in the enabled
+/// colour, opaque ([`waiting_outline`]), the one look between idle and lit
+/// (DESIGN §3.18). None while the drawing takes its fills from a model,
+/// under the decay or from the history, which draws no enabled colour
+/// either.
+fn draw_waiting(
+    mut gizmos: Gizmos,
+    theme: Res<Theme>,
+    layout: Res<LayoutRes>,
+    source: DrawingSource,
+    transitions: Query<(&TransitionView, &GlobalTransform), Without<InPane>>,
+) {
+    if source.get().is_some() {
+        return;
+    }
+    let colour = waiting_colour(&theme.palette());
+    let size = layout.transition_size.to_bevy();
+    for (view, at) in &transitions {
+        if view.state == TransitionState::Waiting {
+            waiting_outline(&mut gizmos, at.translation().truncate(), size, colour);
+        }
+    }
+}
+
+/// The colour of a waiting transition's outline: the enabled fill, opaque.
+pub(crate) fn waiting_colour(palette: &Palette) -> Color {
+    palette.transition_enabled.with_alpha(1.0)
+}
+
+/// The outline [`draw_waiting`] draws inside a transition's box of `size`
+/// at `centre`, on the canvas and in a pane alike: [`WAITING_LINES`] lines
+/// a unit apart, the outermost [`WAITING_INSET`] inside the box.
+pub(crate) fn waiting_outline<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    centre: Vec2,
+    size: Vec2,
+    colour: Color,
+) {
+    for k in 0..WAITING_LINES {
+        let inset = WAITING_INSET + k as f32;
+        gizmos.rect_2d(centre, size - Vec2::splat(2.0 * inset), colour);
+    }
+}
+
+/// Outlines the box of every transition of the canvas drawn
+/// [`TransitionState::Reserved`] in dashes, in
+/// [`Palette::held_reserved`], just inside its edge ([`dashed_outline`]):
+/// with its fill, the look of a transition that waits for someone, apart
+/// from a running one's by more than its colour. None while the drawing
+/// takes its fills from a model.
+fn draw_reserved(
+    mut gizmos: Gizmos,
+    theme: Res<Theme>,
+    layout: Res<LayoutRes>,
+    source: DrawingSource,
+    transitions: Query<(&TransitionView, &GlobalTransform), Without<InPane>>,
+) {
+    if source.get().is_some() {
+        return;
+    }
+    let colour = theme.palette().held_reserved;
+    let size = layout.transition_size.to_bevy();
+    for (view, at) in &transitions {
+        if view.state == TransitionState::Reserved {
+            dashed_outline(&mut gizmos, at.translation().truncate(), size, colour);
+        }
+    }
+}
+
+/// How long each dash of [`dashed_outline`] is, and each gap, in world
+/// units.
+const OUTLINE_DASH: f32 = 6.0;
+
+/// A dashed outline [`WAITING_INSET`] inside a box of `size` at
+/// `centre`: dashes of [`OUTLINE_DASH`] with gaps as long, along each side.
+pub(crate) fn dashed_outline<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    centre: Vec2,
+    size: Vec2,
+    colour: Color,
+) {
+    let half = size / 2.0 - Vec2::splat(WAITING_INSET);
+    let corners = [
+        centre + Vec2::new(-half.x, -half.y),
+        centre + Vec2::new(half.x, -half.y),
+        centre + Vec2::new(half.x, half.y),
+        centre + Vec2::new(-half.x, half.y),
+    ];
+    for k in 0..4 {
+        let (from, to) = (corners[k], corners[(k + 1) % 4]);
+        let length = from.distance(to);
+        let along = (to - from).normalize_or_zero();
+        let mut at = 0.0;
+        while at < length {
+            let end = (at + OUTLINE_DASH).min(length);
+            gizmos.line_2d(from + along * at, from + along * end, colour);
+            at += 2.0 * OUTLINE_DASH;
+        }
+    }
+}
+
+/// The colour of the ring round a token a firing holds
+/// ([`HeldMark`]): a reservation's, or a running firing's.
+pub(crate) fn held_colour(palette: &Palette, reserved: bool) -> Color {
+    if reserved {
+        palette.held_reserved
+    } else {
+        palette.held_running
+    }
+}
+
+/// How far outside a token's room its held ring is drawn, in world units,
+/// clear of the ring of a token that holds nets.
+const HELD_RING_GAP: f32 = 2.0;
+
+/// How many dashes the ring of a token a reservation holds has.
+const HELD_DASHES: u32 = 8;
+
+/// The radius of the ring round a token a firing holds, for a drawing laid
+/// out by `layout`: just outside the room it gives a token.
+pub(crate) fn held_ring_radius(layout: &Layout) -> f32 {
+    token_room(layout) + HELD_RING_GAP
+}
+
+/// The ring round a token a firing holds, at `centre`, of `radius`, in
+/// `colour`: in dashes for a reservation, `reserved`, and solid for a
+/// firing in flight, so that the two read apart by more than their colour.
+pub(crate) fn held_ring<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    centre: Vec2,
+    radius: f32,
+    colour: Color,
+    reserved: bool,
+) {
+    if reserved {
+        let dash = std::f32::consts::TAU / (2 * HELD_DASHES) as f32;
+        for k in 0..HELD_DASHES {
+            let turn = Rot2::radians(2.0 * dash * k as f32);
+            gizmos.arc_2d(Isometry2d::new(centre, turn), dash, radius, colour);
+        }
+    } else {
+        gizmos.circle_2d(Isometry2d::from_translation(centre), radius, colour);
+    }
+}
+
+/// The outline round the box of a transition, `size` laid out, at
+/// `centre`, that holds the token under the pointer, in its ring's colour.
+pub(crate) fn holder_outline<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    centre: Vec2,
+    size: Vec2,
+    colour: Color,
+) {
+    gizmos.rect_2d(centre, size + Vec2::splat(2.0 * HELD_RING_GAP), colour);
+}
+
+/// The transitions of the canvas lit because the token under the pointer
+/// is held by their firings ([`HeldMark::transitions`]); empty otherwise.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct HoldersLit(pub Vec<petritype::TransitionId>);
+
+/// Lights the transitions that hold the token under the pointer, when a
+/// firing holds it ([`HoldersLit`]).
+fn light_holders(
+    mut commands: Commands,
+    hovered: Option<Res<Hovered>>,
+    lit: Option<ResMut<HoldersLit>>,
+    tokens: Query<(&TokenView, &HeldMark), Without<InPane>>,
+) {
+    let wanted = match hovered.as_deref() {
+        Some(Hovered(Selection::Token { place, token })) => tokens
+            .iter()
+            .find(|(view, _)| view.id == *token && view.place == *place)
+            .map(|(_, mark)| mark.transitions.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    match lit {
+        Some(mut lit) if lit.0 != wanted => lit.0 = wanted,
+        Some(_) => {}
+        None => commands.insert_resource(HoldersLit(wanted)),
+    }
+}
+
+/// Rings every token of the canvas a firing holds ([`HeldMark`]), over
+/// the room the layout gives a token: solid in
+/// [`Palette::held_running`] for a firing in flight, in dashes in
+/// [`Palette::held_reserved`] for a reservation, so that the two read apart
+/// by more than their colour; and outlines each transition
+/// [`HoldersLit`] names in the colour of the hovered token's ring. A token
+/// not drawn (filtered out, past its place's capacity) is not ringed.
+#[allow(clippy::too_many_arguments)]
+fn draw_held_marks(
+    mut gizmos: Gizmos,
+    theme: Res<Theme>,
+    layout: Res<LayoutRes>,
+    hovered: Option<Res<Hovered>>,
+    lit: Option<Res<HoldersLit>>,
+    index: Res<ViewIndex>,
+    tokens: Query<
+        (
+            &TokenView,
+            &HeldMark,
+            &GlobalTransform,
+            &InheritedVisibility,
+        ),
+        Without<InPane>,
+    >,
+    boxes: Query<&GlobalTransform, With<TransitionView>>,
+) {
+    let palette = theme.palette();
+    let radius = held_ring_radius(&layout);
+    let mut hovered_ring = None;
+    for (view, mark, at, visible) in &tokens {
+        if !visible.get() {
+            continue;
+        }
+        let centre = at.translation().truncate();
+        let colour = held_colour(&palette, mark.reserved);
+        if matches!(hovered.as_deref(), Some(Hovered(Selection::Token { token, .. })) if *token == view.id)
+        {
+            hovered_ring = Some(colour);
+        }
+        held_ring(&mut gizmos, centre, radius, colour, mark.reserved);
+    }
+    let (Some(lit), Some(colour)) = (lit, hovered_ring) else {
+        return;
+    };
+    let size = layout.transition_size.to_bevy();
+    for transition in &lit.0 {
+        if let Some(at) = index
+            .transitions
+            .get(transition)
+            .and_then(|entity| boxes.get(*entity).ok())
+        {
+            holder_outline(&mut gizmos, at.translation().truncate(), size, colour);
+        }
+    }
+}
+
+/// The number beside a token more than one firing holds: how many do
+/// ([`HeldMark::holders`]), a child of the token, so that it moves and
+/// hides with it.
+#[derive(Component, Debug)]
+pub struct HeldCount;
+
+/// Puts the number of its holders beside a token more than one firing
+/// holds, keeps it to the count, and takes it off one held by one or none:
+/// on the canvas and in a pane, by the layout of the drawing it is in.
+fn count_holders(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    layout: Res<LayoutRes>,
+    marked: Query<(Entity, &HeldMark, Option<&InPane>), Changed<HeldMark>>,
+    marks: Query<&HeldMark>,
+    mut counts: Query<(Entity, &ChildOf, &mut Text2d), With<HeldCount>>,
+    panes: Query<&crate::pane::Pane>,
+) {
+    let mut shown: HashSet<Entity> = HashSet::new();
+    for (count, parent, mut text) in &mut counts {
+        match marks.get(parent.parent()) {
+            Ok(mark) if mark.holders > 1 => {
+                let wanted = mark.holders.to_string();
+                if text.0 != wanted {
+                    text.0 = wanted;
+                }
+                shown.insert(parent.parent());
+            }
+            _ => commands.entity(count).despawn(),
+        }
+    }
+    let palette = theme.palette();
+    let canvas = held_ring_radius(&layout);
+    for (entity, mark, in_pane) in &marked {
+        if mark.holders > 1 && !shown.contains(&entity) {
+            let room = match in_pane.and_then(|in_pane| panes.get(in_pane.0).ok()) {
+                Some(pane) => held_ring_radius(pane.layout()),
+                None => canvas,
+            };
+            commands.spawn((
+                HeldCount,
+                Text2d::new(mark.holders.to_string()),
+                TextFont::from_font_size(BADGE_FONT),
+                TextColor(held_colour(&palette, mark.reserved)),
+                Transform::from_xyz(room, room, BADGE_Z),
+                Visibility::Inherited,
+                ChildOf(entity),
+                Name::new("held count"),
+            ));
+        }
+    }
+}
+
+/// The words [`STILL_RUNNING`] under a transition's box, a child of its
+/// entity, while its abandoned function runs.
+#[derive(Component, Debug)]
+pub(crate) struct StillRunningMark;
+
+/// The line `due 06:30` under the box of a timed transition that waits for
+/// the clock, a child of its entity, while it waits.
+#[derive(Component, Debug)]
+pub(crate) struct DueMark;
+
+/// Puts `due 06:30` ([`crate::clock::due_words`]) under the box of every
+/// transition of the canvas or of a pane (the side panel's, an inner
+/// window's) that waits for the clock, drawn waiting and not yet due by the
+/// clock's reading, where `still running` goes, or under it where that is
+/// there too; nothing for one that is due. None for one hidden in a closed
+/// group, nor while the canvas's drawing, or the pane, follows the history.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn mark_due(
+    mut commands: Commands,
+    net: NetReader,
+    abandoned: Res<Abandoned>,
+    inner: InnerNets,
+    layout: Res<LayoutRes>,
+    theme: Res<Theme>,
+    source: DrawingSource,
+    (panes, folds): (Query<&Pane>, Option<Res<crate::pane_history::PaneFolds>>),
+    transitions: Query<(Entity, &TransitionView, Option<&Children>, Option<&InPane>)>,
+    mut marks: Query<(&mut Text2d, &mut TextColor, &mut Transform), With<DueMark>>,
+) {
+    let canvas = net.view();
+    let canvas_running = match Within::canvas(inner.get()) {
+        Some(within) => abandoned.transitions(&within),
+        None => Vec::new(),
+    };
+    // A pane's net, its functions still running and its layout, while it
+    // does not follow the history.
+    let of_pane = |root: Entity| {
+        let pane = panes.get(root).ok()?;
+        let view = pane.built()?;
+        if folds
+            .as_ref()
+            .is_some_and(|folds| folds.of_view(view).is_some())
+        {
+            return None;
+        }
+        let net = inner.get()?.net_view(view)?;
+        let running = Within::of(inner.get(), Some(view))
+            .map(|within| abandoned.transitions(&within))
+            .unwrap_or_default();
+        Some((net, running, pane.layout()))
+    };
+    let colour = due_colour(&theme.palette());
+    for (entity, view, children, in_pane) in &transitions {
+        let drawn = match in_pane {
+            None => {
+                (!source.follows_history()).then(|| (canvas, canvas_running.clone(), &**layout))
+            }
+            Some(in_pane) => of_pane(in_pane.0),
+        };
+        let layout = drawn.as_ref().map_or(&**layout, |(_, _, layout)| *layout);
+        let running = drawn
+            .as_ref()
+            .is_some_and(|(_, running, _)| running.contains(&view.id));
+        let wanted = drawn
+            .as_ref()
+            .filter(|_| {
+                view.state == TransitionState::Waiting
+                    && layout
+                        .hidden_in(crate::LayoutNode::Transition(view.id))
+                        .is_none()
+            })
+            .and_then(|(net, _, _)| {
+                let reading = net.reading();
+                net.due(view.id)
+                    .filter(|due| *due > reading)
+                    .map(|due| crate::clock::due_words(due, reading))
+            });
+        // Where `still running` goes, or a row under it while it is there.
+        let below = -(layout.transition_size.y / 2.0 + 0.6 * ROW_FONT + 4.0)
+            - if running { 1.2 * ROW_FONT } else { 0.0 };
+        let mark =
+            children.and_then(|children| children.iter().find(|child| marks.contains(*child)));
+        match (wanted, mark) {
+            (Some(words), None) => {
+                commands.spawn((
+                    Text2d::new(words),
+                    TextFont::from_font_size(ROW_FONT),
+                    TextColor(colour),
+                    Transform::from_xyz(0.0, below, 1.0),
+                    DueMark,
+                    ChildOf(entity),
+                    Name::new("transition due"),
+                ));
+            }
+            (None, Some(mark)) => commands.entity(mark).despawn(),
+            (Some(words), Some(mark)) => {
+                if let Ok((mut text, mut text_colour, mut at)) = marks.get_mut(mark) {
+                    if text.0 != words {
+                        text.0 = words;
+                    }
+                    if text_colour.0 != colour {
+                        text_colour.0 = colour;
+                    }
+                    if at.translation.y != below {
+                        at.translation.y = below;
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// The colour of the line under the box of a transition that waits for
+/// the clock: the label colour, as the box's rows.
+pub(crate) fn due_colour(palette: &Palette) -> Color {
+    palette.label
+}
+
+/// An outline in the failure colour around the box of every transition of
+/// the canvas whose abandoned function runs, for as long as it runs: until
+/// it returns, the net launches nothing (DESIGN §5). Around a closed
+/// group's box for one hidden in it; none while the drawing follows the
+/// history, the function being a live thing.
+#[allow(clippy::too_many_arguments)]
+fn draw_abandoned(
+    mut gizmos: Gizmos,
+    abandoned: Res<Abandoned>,
+    inner: InnerNets,
+    layout: Res<LayoutRes>,
+    theme: Res<Theme>,
+    source: DrawingSource,
+    index: Res<ViewIndex>,
+    nodes: Query<&GlobalTransform>,
+) {
+    if source.follows_history() || !abandoned.refusing() {
+        return;
+    }
+    let Some(within) = Within::canvas(inner.get()) else {
+        return;
+    };
+    let colour = theme.palette().transition_failed;
+    for transition in abandoned.transitions(&within) {
+        if let Some(group) = layout.hidden_in(crate::LayoutNode::Transition(transition)) {
+            for k in 0..2 {
+                group_outline(
+                    &mut gizmos,
+                    &layout,
+                    group,
+                    Vec2::ZERO,
+                    ABANDONED_GROW + k as f32,
+                    colour,
+                );
+            }
+            continue;
+        }
+        let Some(at) = index
+            .transitions
+            .get(&transition)
+            .and_then(|&entity| nodes.get(entity).ok())
+        else {
+            continue;
+        };
+        abandoned_outline(
+            &mut gizmos,
+            at.translation().truncate(),
+            layout.transition_size.to_bevy(),
+            colour,
+        );
+    }
+}
+
+/// The outline [`draw_abandoned`] draws around a transition's box of
+/// `size` at `centre`: two lines, [`ABANDONED_GROW`] outside the box and a
+/// unit beyond.
+pub(crate) fn abandoned_outline<G: GizmoConfigGroup>(
+    gizmos: &mut GizmoBuffer<G, ()>,
+    centre: Vec2,
+    size: Vec2,
+    colour: Color,
+) {
+    for k in 0..2 {
+        gizmos.rect_2d(
+            centre,
+            size + Vec2::splat(2.0 * (ABANDONED_GROW + k as f32)),
+            colour,
+        );
+    }
+}
+
+/// Puts [`STILL_RUNNING`] under the box of every transition of the canvas
+/// or of a pane whose abandoned function runs, in the failure colour, and
+/// takes it away when the function returns; none for a transition hidden
+/// in a closed group, nor while the canvas's drawing, or the pane, follows
+/// the history. The box's rows are sized once for the whole net, so the
+/// words go under it, not in it.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn mark_still_running(
+    mut commands: Commands,
+    abandoned: Res<Abandoned>,
+    inner: InnerNets,
+    layout: Res<LayoutRes>,
+    theme: Res<Theme>,
+    source: DrawingSource,
+    (panes, folds): (Query<&Pane>, Option<Res<crate::pane_history::PaneFolds>>),
+    transitions: Query<(Entity, &TransitionView, Option<&Children>, Option<&InPane>)>,
+    mut marks: Query<(&mut TextColor, &mut Transform), With<StillRunningMark>>,
+) {
+    // The functions still running and the layout, of the canvas's net or
+    // of a pane's.
+    let canvas = match Within::canvas(inner.get()) {
+        Some(within) if !source.follows_history() => abandoned.transitions(&within),
+        _ => Vec::new(),
+    };
+    let of_pane = |root: Entity| -> Option<(Vec<petritype::TransitionId>, &Layout)> {
+        let pane = panes.get(root).ok()?;
+        let view = pane.built()?;
+        let running = match Within::of(inner.get(), Some(view)) {
+            Some(within)
+                if folds
+                    .as_ref()
+                    .is_none_or(|folds| folds.of_view(view).is_none()) =>
+            {
+                abandoned.transitions(&within)
+            }
+            _ => Vec::new(),
+        };
+        Some((running, pane.layout()))
+    };
+    let colour = theme.palette().transition_failed;
+    for (entity, view, children, in_pane) in &transitions {
+        let (running, layout) = match in_pane {
+            None => (canvas.clone(), &**layout),
+            Some(in_pane) => match of_pane(in_pane.0) {
+                Some(drawn) => drawn,
+                None => (Vec::new(), &**layout),
+            },
+        };
+        let below = -(layout.transition_size.y / 2.0 + 0.6 * ROW_FONT + 4.0);
+        let wanted = running.contains(&view.id)
+            && layout
+                .hidden_in(crate::LayoutNode::Transition(view.id))
+                .is_none();
+        let mark =
+            children.and_then(|children| children.iter().find(|child| marks.contains(*child)));
+        match (wanted, mark) {
+            (true, None) => {
+                commands.spawn((
+                    Text2d::new(STILL_RUNNING),
+                    TextFont::from_font_size(ROW_FONT),
+                    TextColor(colour),
+                    Transform::from_xyz(0.0, below, 1.0),
+                    StillRunningMark,
+                    ChildOf(entity),
+                    Name::new("transition still running"),
+                ));
+            }
+            (false, Some(mark)) => commands.entity(mark).despawn(),
+            (true, Some(mark)) => {
+                if let Ok((mut text_colour, mut at)) = marks.get_mut(mark) {
+                    if text_colour.0 != colour {
+                        text_colour.0 = colour;
+                    }
+                    if at.translation.y != below {
+                        at.translation.y = below;
+                    }
+                }
+            }
+            (false, None) => {}
+        }
+    }
+}
+
 /// The ring an outer touch, or a firing inside a subnet place, puts around
 /// a place, by its own shape.
 pub(crate) fn outer_ring<G: GizmoConfigGroup>(
@@ -2389,13 +3379,13 @@ pub(crate) fn outer_ring<G: GizmoConfigGroup>(
     }
 }
 
-/// Dashes, [`DASH`] on and [`DASH`] off: a keyed edge's line and the
-/// outline of a place of a net declared open, the libraries' Graphviz
+/// Dashes, [`DASH`] on and [`DASH`] off: the line of an arc with a filter and the
+/// outline of a place of a net declared exposed, the libraries' Graphviz
 /// `dashed`.
-const DASHED: &[[f32; 2]] = &[[DASH, DASH]];
-/// Dots, [`DOT`] on and [`DOT_GAP`] off: a read edge's line, a port's
+pub(crate) const DASHED: &[[f32; 2]] = &[[DASH, DASH]];
+/// Dots, [`DOT`] on and [`DOT_GAP`] off: the line of an arc whose tokens stay, a port's
 /// outline and a group's frame, the libraries' Graphviz `dotted`.
-const DOTTED: &[[f32; 2]] = &[[DOT, DOT_GAP]];
+pub(crate) const DOTTED: &[[f32; 2]] = &[[DOT, DOT_GAP]];
 
 /// Draws the closed polyline through `points`, its first point again last,
 /// broken by `pattern` with every length stretched or shrunk alike so that
@@ -2427,7 +3417,7 @@ fn broken_round<G: GizmoConfigGroup>(
 /// stroke drawn and the gap after it, the pairs in turn and then again
 /// from the first, carried across its corners. Every length must be above
 /// zero.
-fn broken<G: GizmoConfigGroup>(
+pub(crate) fn broken<G: GizmoConfigGroup>(
     gizmos: &mut GizmoBuffer<G, ()>,
     points: &[Vec2],
     pattern: &[[f32; 2]],
@@ -2465,9 +3455,10 @@ mod tests {
     use std::time::Duration;
 
     use bevy::ecs::system::RunSystemOnce;
-    use petritype::{EdgeKind, PlaceId, TokenId};
+    use petritype::{Count, PlaceId, TokenId, TransitionId};
 
     use super::*;
+    use crate::view::{ArcViewKind, Fan, InputArc, InputDoes};
 
     fn token(world: &mut World, tween: Option<Tween>, overflow: bool) -> Entity {
         let mut entity = world.spawn((
@@ -2509,7 +3500,6 @@ mod tests {
     #[test]
     fn a_box_is_filled_with_rounded_corners_and_its_counts_say_what_is_inside() {
         use bevy::mesh::VertexAttributeValues;
-        use petritype::{NetBuilder, TakeEdge};
         let mesh = rounded_box_mesh(Vec2::new(200.0, 80.0), 12.0);
         let Some(VertexAttributeValues::Float32x3(points)) =
             mesh.attribute(Mesh::ATTRIBUTE_POSITION)
@@ -2530,26 +3520,31 @@ mod tests {
                 .all(|[x, y, _]| x.abs() < 100.0 - 1.0 || y.abs() < 40.0 - 1.0)
         );
 
-        let mut level = NetBuilder::new();
-        let lobby = level.place::<u32>("Lobby");
-        level.port(lobby);
-        level.seed(lobby, [1, 2, 3]);
-        let level = level.build().expect("a level");
-        let mut b = NetBuilder::new();
-        let door = b.place::<u32>("Door");
-        let level_1 = b.subnet_place("Level 1", level);
-        let lobby = b.port_of::<u32>(level_1, "Lobby");
-        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
-        let net = b.build().expect("a world");
+        // `levels` once every hero has cleared level 1: all three in its
+        // exit hall, none at the door.
+        let mut net = crate::levels_net::build_levels().expect("the levels build");
+        for _ in 0..12 {
+            let fired = net
+                .fire_with(None, petritype::Launch::WAIT)
+                .expect("a firing launches")
+                .expect("a firing");
+            assert!(
+                fired.outcome().is_some_and(petritype::Outcome::landed),
+                "no body fails"
+            );
+        }
+        let door = net.place_named("Door").expect("the door");
+        let level_1 = net.place_named("Level 1").expect("level 1");
+        let exit_hall = net
+            .port_ref::<crate::levels_net::Hero>(level_1, "Exit Hall")
+            .expect("its exit hall")
+            .id();
         let view = NetView::of_local(&net);
         let hidden = HiddenTokens::default();
-        assert_eq!(place_count(&hidden, &view, level_1.id()), "3 tokens");
-        assert_eq!(
-            place_count(&hidden, &view, lobby.id()),
-            "3",
-            "a bare number"
-        );
-        assert_eq!(place_count(&hidden, &view, door.id()), "0 tokens");
+        let count = |place| place_count(&hidden, &view, place, view.held_in(place));
+        assert_eq!(count(level_1), "3 tokens");
+        assert_eq!(count(exit_hall), "3", "a bare number");
+        assert_eq!(count(door), "0 tokens");
     }
 
     /// Whether `token` has the ring of a token that holds nets.
@@ -2829,7 +3824,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coloured_token_is_filled_with_its_colour_and_ringed_in_the_themes() {
+    fn a_token_with_a_fill_is_filled_with_it_and_ringed_in_the_themes() {
         let mut world = World::new();
         world.init_resource::<Assets<ColorMaterial>>();
         let palette = Theme::default().palette();
@@ -2843,9 +3838,9 @@ mod tests {
         let red = Color::srgb_u8(0xd9, 0x4f, 0x4f);
         let plain = token(&mut world, None, false);
         let coloured = token(&mut world, None, false);
-        world.entity_mut(coloured).insert(TokenColour(red));
+        world.entity_mut(coloured).insert(TokenFill(red));
         let twin = token(&mut world, None, false);
-        world.entity_mut(twin).insert(TokenColour(red));
+        world.entity_mut(twin).insert(TokenFill(red));
         world.run_system_once(attach_token_visuals).unwrap();
 
         let fill = |world: &World, entity: Entity| {
@@ -2888,7 +3883,7 @@ mod tests {
             "no ring on a plain one"
         );
         let (handle, colour) = fill(&world, coloured);
-        assert_eq!(colour, Some(red), "filled with its own colour");
+        assert_eq!(colour, Some(red), "filled with its own fill");
         assert_eq!(fill(&world, twin).0, handle, "one material per colour");
         assert_eq!(
             outlines(&mut world, coloured),
@@ -2896,360 +3891,672 @@ mod tests {
             "ringed in the theme's token colour"
         );
 
-        // Its colour going takes the fill and the ring back to the theme.
-        world.entity_mut(coloured).remove::<TokenColour>();
-        world.run_system_once(restyle_token_colours).unwrap();
+        // Its fill going takes the material and the ring back to the theme.
+        world.entity_mut(coloured).remove::<TokenFill>();
+        world.run_system_once(restyle_token_fills).unwrap();
         assert_eq!(fill(&world, coloured).0, token_material);
         assert!(outlines(&mut world, coloured).is_empty());
-        // And a new colour on a drawn token is taken up, ring and all.
+        // And a new fill on a drawn token is taken up, ring and all.
         let blue = Color::srgb_u8(0, 0, 0xff);
-        world.entity_mut(plain).insert(TokenColour(blue));
-        world.run_system_once(restyle_token_colours).unwrap();
+        world.entity_mut(plain).insert(TokenFill(blue));
+        world.run_system_once(restyle_token_fills).unwrap();
         assert_eq!(fill(&world, plain).1, Some(blue));
         assert_eq!(outlines(&mut world, plain).len(), 1);
     }
 
-    /// Every line `draw_edge` draws for an edge of `kind` through `points`
-    /// in `colour`, as its two ends, and the colours it drew them in.
-    fn drawn_lines(
-        kind: EdgeViewKind,
-        points: &[Vec2],
-        colour: Color,
-    ) -> (Vec<[Vec2; 2]>, Vec<LinearRgba>) {
-        let mut gizmos = GizmoBuffer::<EdgeGizmos, ()>::new();
-        draw_edge(&mut gizmos, kind, points, colour);
-        let mut lines: Vec<[Vec2; 2]> = gizmos
-            .list_positions
-            .chunks(2)
-            .map(|ends| [ends[0].truncate(), ends[1].truncate()])
-            .collect();
-        // A strip's points, one strip from the next parted by a NaN.
-        lines.extend(
-            gizmos
-                .strip_positions
-                .windows(2)
-                .filter(|ends| !ends[0].is_nan() && !ends[1].is_nan())
-                .map(|ends| [ends[0].truncate(), ends[1].truncate()]),
-        );
-        let colours = gizmos
-            .list_colors
-            .iter()
-            .chain(gizmos.strip_colors.iter().filter(|c| !c.red.is_nan()))
-            .copied()
-            .collect();
-        (lines, colours)
-    }
-
-    /// Whether `lines` has a line from `a` to `b`, either way round.
-    fn has_line(lines: &[[Vec2; 2]], a: Vec2, b: Vec2) -> bool {
-        let near = |p: Vec2, q: Vec2| p.abs_diff_eq(q, 1e-3);
-        lines
-            .iter()
-            .any(|&[p, q]| (near(p, a) && near(q, b)) || (near(p, b) && near(q, a)))
-    }
-
-    /// Whether any of `lines` passes inside the triangle with corners `a`,
-    /// `b` and `c`, off its sides.
-    fn crosses_inside(lines: &[[Vec2; 2]], [a, b, c]: [Vec2; 3]) -> bool {
-        let inside = |point: Vec2| {
-            let side = |p: Vec2, q: Vec2| (q - p).perp_dot(point - p);
-            let sides = [side(a, b), side(b, c), side(c, a)];
-            sides.iter().all(|s| *s > 1e-2) || sides.iter().all(|s| *s < -1e-2)
-        };
-        lines
-            .iter()
-            .any(|&[p, q]| (1..100).any(|i| inside(p.lerp(q, i as f32 / 100.0))))
-    }
-
+    /// The kitchen's arcs, and one of each other form, over a connection:
+    /// each arc's shapes and text are spawned on its entity where its shape
+    /// puts them, in its colour, its numbers and a least's box in the full
+    /// colour on every line, a least's number in the page's; a list of 1
+    /// has its number, one token none, and a take that reaches is drawn as
+    /// any take, with no mark for its reach. A theme change repaints them.
     #[test]
-    fn an_edge_that_accepts_an_empty_place_has_a_hollow_head() {
-        // An edge straight down onto its tip at the origin, and the corners
-        // of its head: back from the tip at 45 degrees either side.
-        let (start, tip) = (Vec2::new(0.0, 100.0), Vec2::ZERO);
-        let reach = TIP_LENGTH / 2f32.sqrt();
-        let (left, right) = (Vec2::new(-reach, reach), Vec2::new(reach, reach));
-        let head = [tip, left, right];
-        let base = Vec2::new(0.0, reach);
-        let input = EdgeViewKind::Input;
+    fn each_arcs_marks_are_spawned_on_it_as_its_shape_says() {
+        use crate::arcs::{ArcMark, ArcShape, HeadShape, repaint_arc_marks};
+        use crate::remote::testing::{live_on, no_progress, place, transition};
 
-        for kind in [EdgeKind::Drain, EdgeKind::Survey, EdgeKind::ReadAll] {
-            assert_eq!(Arrowhead::of(input(kind)), Arrowhead::Hollow, "{kind:?}");
-            let (lines, _) = drawn_lines(input(kind), &[start, tip], Color::WHITE);
-            for (a, b) in [(tip, left), (tip, right), (left, right)] {
-                assert!(
-                    has_line(&lines, a, b),
-                    "{kind:?}: no {a} to {b} in {lines:?}"
-                );
-            }
-            // A solid line runs whole to the base; the read-all's dots stop
-            // where its solid stretch into the head starts.
-            let from = match Line::of(input(kind)) {
-                Line::Solid => start,
-                _ => Vec2::new(0.0, TIP_LENGTH),
-            };
-            assert!(
-                has_line(&lines, from, base),
-                "{kind:?}: the line stops at the base"
-            );
-            assert!(!crosses_inside(&lines, head), "{kind:?}: nothing inside");
-            // Along a back-edge's curve too.
-            let curve = [Vec2::new(-40.0, 140.0), Vec2::new(-20.0, 60.0), start, tip];
-            let (lines, _) = drawn_lines(input(kind), &curve, Color::WHITE);
-            assert!(
-                has_line(&lines, left, right),
-                "{kind:?}: closed on the curve"
-            );
-            assert!(
-                !crosses_inside(&lines, head),
-                "{kind:?}: empty on the curve"
-            );
-        }
-
-        // Every other edge, the take-all, the snapshot and the read among
-        // them, has the open head, its line running into the tip.
-        let open = [
-            EdgeKind::TakeAll,
-            EdgeKind::Snapshot,
-            EdgeKind::Take,
-            EdgeKind::Mutate,
-            EdgeKind::TakeWhere,
-            EdgeKind::MutateWhere,
-            EdgeKind::Read,
-            EdgeKind::ReadWhere,
-        ]
-        .map(input)
-        .into_iter()
-        .chain([EdgeViewKind::Output { slot: 0 }]);
-        for kind in open {
-            assert_eq!(Arrowhead::of(kind), Arrowhead::Open, "{kind:?}");
-            let (lines, _) = drawn_lines(kind, &[start, tip], Color::WHITE);
-            assert!(has_line(&lines, tip, left) && has_line(&lines, tip, right));
-            assert!(!has_line(&lines, left, right), "{kind:?}: no base");
-            assert!(crosses_inside(&lines, head), "{kind:?}: the line runs in");
-        }
-        // A keyed edge is still dashed, its head open: dashes, then the
-        // solid stretch and the two strokes.
-        let (lines, _) = drawn_lines(input(EdgeKind::TakeWhere), &[start, tip], Color::WHITE);
-        assert!(lines.len() > 6, "{lines:?}");
-        assert!(has_line(&lines, Vec2::new(0.0, TIP_LENGTH), tip));
-    }
-
-    #[test]
-    fn a_keyed_edge_is_dashed_a_read_edge_dotted_and_a_read_where_both_by_turns() {
-        let input = EdgeViewKind::Input;
-        for (kind, line) in [
-            (EdgeKind::Take, Line::Solid),
-            (EdgeKind::TakeAll, Line::Solid),
-            (EdgeKind::Snapshot, Line::Solid),
-            (EdgeKind::Mutate, Line::Solid),
-            (EdgeKind::Drain, Line::Solid),
-            (EdgeKind::Survey, Line::Solid),
-            (EdgeKind::TakeWhere, Line::Dashed),
-            (EdgeKind::MutateWhere, Line::Dashed),
-            (EdgeKind::Read, Line::Dotted),
-            (EdgeKind::ReadAll, Line::Dotted),
-            (EdgeKind::ReadWhere, Line::DashDotted),
-        ] {
-            assert_eq!(Line::of(input(kind)), line, "{kind:?}");
-        }
-        assert_eq!(Line::of(EdgeViewKind::Output { slot: 0 }), Line::Solid);
-        assert_eq!(Line::of(EdgeViewKind::Merged), Line::Solid);
-
-        // Straight down onto its tip at the origin: the strokes above the
-        // solid stretch into the head, as their top and bottom ends, from
-        // the top.
-        let (start, tip) = (Vec2::new(0.0, 100.0), Vec2::ZERO);
-        let strokes = |kind| {
-            let (lines, _) = drawn_lines(input(kind), &[start, tip], Color::WHITE);
-            let mut strokes: Vec<(f32, f32)> = lines
-                .iter()
-                .filter(|[a, b]| a.x.abs() < 1e-3 && b.x.abs() < 1e-3)
-                .map(|[a, b]| (a.y.max(b.y), a.y.min(b.y)))
-                .filter(|(top, bottom)| *bottom > TIP_LENGTH - 1e-3 && top - bottom > 1e-3)
-                .collect();
-            strokes.sort_by(|p, q| q.0.total_cmp(&p.0));
-            strokes
-        };
-        // The strokes `pattern` lays from the start down to the solid
-        // stretch, the last one cut short there.
-        let laid = |pattern: &[[f32; 2]]| {
-            let mut laid = Vec::new();
-            let mut top = start.y;
-            for [on, off] in pattern.iter().cycle() {
-                if top <= TIP_LENGTH {
-                    break;
-                }
-                laid.push((top, (top - on).max(TIP_LENGTH)));
-                top -= on + off;
-            }
-            laid
-        };
-        let near = |drawn: &[(f32, f32)], expected: &[(f32, f32)]| {
-            drawn.len() == expected.len()
-                && drawn
-                    .iter()
-                    .zip(expected)
-                    .all(|(d, e)| (d.0 - e.0).abs() < 1e-3 && (d.1 - e.1).abs() < 1e-3)
-        };
-        for (kind, pattern) in [
-            (EdgeKind::TakeWhere, &[[DASH, DASH]][..]),
-            (EdgeKind::Read, &[[DOT, DOT_GAP]][..]),
-            (EdgeKind::ReadAll, &[[DOT, DOT_GAP]][..]),
-            (EdgeKind::ReadWhere, &[[DASH, DOT_GAP], [DOT, DOT_GAP]][..]),
-        ] {
-            let (drawn, expected) = (strokes(kind), laid(pattern));
-            assert!(expected.len() > 4, "{kind:?}: {expected:?}");
-            assert!(
-                near(&drawn, &expected),
-                "{kind:?}: {drawn:?}, not {expected:?}"
-            );
-        }
-        // A solid edge is one stroke, from the start into the head.
-        let (lines, _) = drawn_lines(input(EdgeKind::Snapshot), &[start, tip], Color::WHITE);
-        assert!(has_line(&lines, start, tip), "{lines:?}");
-    }
-
-    #[test]
-    fn the_ports_an_edge_reaches_are_written_halfway_along_it_and_to_one_side() {
-        let names =
-            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
-        assert_eq!(reach_text(&[]), None);
-        assert_eq!(
-            reach_text(&names(&["Orders In"])).as_deref(),
-            Some("reaches Orders In")
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Eggs"), place("Recipes"), place("Closed"),
+                           {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]},
+                           place("Crates"), place("Staff"), place("Waste"),
+                           {"name": "Field", "type_name": null, "serializable": false, "nested": true, "stepping": "inner_first"}, place("Log")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Cook"), transition("Serve Routine"),
+                                transition("Clear Crates"), transition("Brief Staff"),
+                                transition("Sweep"), transition("Hand Over"), transition("Mystery")],
+                "arcs": [
+                    {"name": "eggs", "place": "Eggs", "transition": "Cook", "direction": "in",
+                     "does": "take", "list_of": 3},
+                    {"name": "recipes", "place": "Recipes", "transition": "Cook",
+                     "direction": "in", "does": "read", "list_of": 2},
+                    {"name": "closed", "place": "Closed", "transition": "Cook",
+                     "direction": "in", "does": "inhibit", "count": 1},
+                    {"name": "order", "place": "Orders", "transition": "Serve Routine",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "equal", "key": "priority", "value": "routine"}},
+                    {"name": "urgent", "place": "Orders", "transition": "Serve Routine",
+                     "direction": "in", "does": "inhibit", "count": 2,
+                     "filter": {"function": "equal", "key": "priority", "value": "urgent"}},
+                    {"name": "crates", "place": "Crates", "transition": "Clear Crates",
+                     "direction": "in", "does": "take", "list_of": "all", "at_least": 2},
+                    {"name": "staff", "place": "Staff", "transition": "Brief Staff",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 1},
+                    {"name": "rota", "place": "Recipes", "transition": "Brief Staff",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 3},
+                    {"name": "waste", "place": "Waste", "transition": "Sweep",
+                     "direction": "in", "does": "take", "list_of": "all", "at_least": 0},
+                    {"name": "bin", "place": "Crates", "transition": "Sweep",
+                     "direction": "in", "does": "take", "list_of": 1},
+                    {"name": "unit", "place": "Field", "transition": "Hand Over",
+                     "direction": "in", "does": "take",
+                     "reaches": [{"place": "Orders In"}]},
+                    {"name": "thing", "place": "Waste", "transition": "Mystery",
+                     "direction": "in", "does": "consume", "count": 1},
+                    {"name": "omelette", "place": "Log", "transition": "Cook",
+                     "direction": "out", "count": 1},
+                ],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            Theme::Light,
         );
-        assert_eq!(
-            reach_text(&names(&["Shots Out", "Orders In"])).as_deref(),
-            Some("reaches Shots Out, Orders In"),
-            "in their declared order"
-        );
-
-        let near = |(at, anchor): (Vec2, Anchor), expected: Vec2, wanted: Anchor| {
-            (at - expected).length() < 1e-3 && anchor == wanted
-        };
-        // Down a top-down layout's edge: to its right, the text running
-        // away from it.
-        let down = [Vec2::new(10.0, 100.0), Vec2::new(10.0, 0.0)];
-        let at = reach_label_at(&down).expect("a place");
-        assert!(
-            near(at, Vec2::new(10.0 + REACH_GAP, 50.0), Anchor::CENTER_LEFT),
-            "{at:?}"
-        );
-        // Across a left-right layout's edge, either way: above it, centred.
-        for across in [
-            [Vec2::new(0.0, 20.0), Vec2::new(100.0, 20.0)],
-            [Vec2::new(100.0, 20.0), Vec2::new(0.0, 20.0)],
-        ] {
-            let at = reach_label_at(&across).expect("a place");
-            assert!(
-                near(at, Vec2::new(50.0, 20.0 + REACH_GAP), Anchor::BOTTOM_CENTER),
-                "{at:?}"
-            );
-        }
-        // A back-edge's curve, by the length along it: 30 up, then 40
-        // across, its middle 5 into the stretch across.
-        let curve = [Vec2::ZERO, Vec2::new(0.0, 30.0), Vec2::new(40.0, 30.0)];
-        let at = reach_label_at(&curve).expect("a place");
-        assert!(
-            near(at, Vec2::new(5.0, 30.0 + REACH_GAP), Anchor::BOTTOM_CENTER),
-            "{at:?}"
-        );
-        assert_eq!(reach_label_at(&[Vec2::ZERO]), None);
-        assert_eq!(reach_label_at(&[]), None);
-    }
-
-    #[test]
-    fn an_edge_that_reaches_ports_has_them_written_beside_it_and_no_other_edge_has_text() {
-        use petritype::{MutateEdge, Net, NetBuilder, ReadEdge, TakeEdge};
-
-        // The trays: `Hand Over` hands an order into a unit's `Orders In`,
-        // `Collect` takes its shots from `Shots Out`, and `Count` reads a
-        // unit and names nothing.
-        let mut unit = NetBuilder::new();
-        let orders_in = unit.place::<String>("Orders In");
-        let shots_out = unit.place::<String>("Shots Out");
-        unit.port(orders_in);
-        unit.port(shots_out);
-        let unit = unit.build().expect("a unit");
-        let mut b = NetBuilder::new();
-        let orders = b.place::<String>("Orders");
-        let field = b.place_nested::<Net>("Field");
-        let reports = b.place::<String>("Reports");
-        b.seed(field, [unit]);
-        b.transition(
-            "Hand Over",
-            (TakeEdge(orders), MutateEdge(field).reaching(["Orders In"])),
-            (),
-            |_: String, _: &mut Net| {},
-        );
-        b.transition(
-            "Collect",
-            (MutateEdge(field).reaching(["Shots Out"]),),
-            (reports,),
-            |_: &mut Net| (String::new(),),
-        );
-        b.transition("Count", (ReadEdge(field),), (reports,), |_: &Net| {
-            (String::new(),)
-        });
-        let mut app = drawn_app(b.build().expect("the trays build"));
-        app.update();
+        app.init_resource::<Assets<Mesh>>();
         let world = app.world_mut();
-        world.run_system_once(attach_edge_reaches).unwrap();
+        world.run_system_once(attach_arc_marks).unwrap();
         world.flush();
 
-        let mut written: Vec<(String, Vec2, Anchor, EdgeView, Paint)> = world
-            .query::<(&Text2d, &Name, &ChildOf, &Transform, &Anchor, &Paint)>()
+        /// One mark as drawn: its name, its text, whether it is a mesh,
+        /// its colour and where it is.
+        type Drawn = (String, Option<String>, bool, Color, Vec2);
+        let marks = |world: &mut World| -> Vec<(ArcView, Vec<Drawn>)> {
+            let arcs: Vec<(Entity, ArcView)> = world
+                .query::<(Entity, &ArcView)>()
+                .iter(world)
+                .map(|(entity, arc)| (entity, *arc))
+                .collect();
+            let materials = world.resource::<Assets<ColorMaterial>>();
+            let mut found: Vec<(ArcView, Vec<Drawn>)> = Vec::new();
+            for (entity, arc) in arcs {
+                let mut drawn: Vec<Drawn> = Vec::new();
+                for child in world
+                    .get::<Children>(entity)
+                    .map(|c| c.iter().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                {
+                    let Some(_) = world.get::<ArcMark>(child) else {
+                        continue;
+                    };
+                    let name = world.get::<Name>(child).unwrap().as_str().to_string();
+                    let text = world.get::<Text2d>(child).map(|text| text.0.clone());
+                    let fill = world
+                        .get::<MeshMaterial2d<ColorMaterial>>(child)
+                        .and_then(|fill| materials.get(&fill.0))
+                        .map(|material| material.color);
+                    let colour = world
+                        .get::<TextColor>(child)
+                        .map(|colour| colour.0)
+                        .or(fill)
+                        .expect("a colour");
+                    let at = world
+                        .get::<Transform>(child)
+                        .unwrap()
+                        .translation
+                        .truncate();
+                    drawn.push((name, text, fill.is_some(), colour, at));
+                }
+                drawn.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+                found.push((arc, drawn));
+            }
+            found
+        };
+        let hand_over = world
+            .query::<(Entity, &Name)>()
             .iter(world)
-            .filter(|(_, name, ..)| name.as_str() == "edge reach")
-            .map(|(text, _, parent, at, anchor, paint)| {
-                let edge = *world.get::<EdgeView>(parent.parent()).expect("an edge's");
+            .find(|(_, name)| name.as_str() == "transition Hand Over")
+            .map(|(entity, _)| entity)
+            .expect("Hand Over drawn");
+        let check = |world: &mut World, theme: Theme| {
+            let palette = theme.palette();
+            let mark = |name: &str, text: Option<&str>, mesh: bool, colour: Color| {
+                (name.to_string(), text.map(str::to_string), mesh, colour)
+            };
+            let head = |colour| mark("arc head", None, true, colour);
+            let found = marks(world);
+            let of = |does: InputDoes, count: Count| {
+                found
+                    .iter()
+                    .find(|(arc, _)| {
+                        matches!(arc.kind, ArcViewKind::Input(input)
+                            if input.does == does && input.count == count && arc.to != hand_over)
+                    })
+                    .unwrap_or_else(|| panic!("an arc that does {does:?} {count:?}: {found:?}"))
+            };
+            let without_place =
+                |(_, drawn): &(ArcView, Vec<Drawn>)| -> Vec<(String, Option<String>, bool, Color)> {
+                    drawn
+                        .iter()
+                        .map(|(name, text, mesh, colour, _)| {
+                            (name.clone(), text.clone(), *mesh, *colour)
+                        })
+                        .collect()
+                };
+            let (arc, read, grey) = (palette.arc, palette.arc_read, palette.arc_unknown());
+            for (does, count, expected) in [
                 (
-                    text.0.clone(),
-                    at.translation.truncate(),
-                    *anchor,
-                    edge,
-                    *paint,
-                )
-            })
-            .collect();
-        written.sort_by(|a, b| a.0.cmp(&b.0));
-        let texts: Vec<&str> = written.iter().map(|(text, ..)| text.as_str()).collect();
-        assert_eq!(texts, ["reaches Orders In", "reaches Shots Out"]);
-        let index = world.resource::<ViewIndex>();
-        let field_entity = index.places[&field.id()];
-        let transition_entity = |k: u32| index.transitions[&petritype::TransitionId::new(k)];
-        let ends = [transition_entity(0), transition_entity(1)];
-        for ((_, at, anchor, edge, paint), to) in written.iter().zip(ends) {
-            assert_eq!((edge.from, edge.to), (field_entity, to));
-            assert_eq!(edge.kind, EdgeViewKind::Input(EdgeKind::Mutate));
-            assert_eq!(*paint, Paint::Label);
-            // Where the arrow drawn for it puts it.
-            let edge = *edge;
-            let points = world
-                .run_system_once(move |layout: Res<LayoutRes>, nodes: ArrowNodes| {
-                    drawn_arrow(&layout, &edge, &nodes)
-                })
-                .unwrap()
-                .expect("drawn");
-            let expected = reach_label_at(&points).expect("a place");
-            assert!(
-                (*at - expected.0).length() < 1e-3,
-                "{at:?}, not {expected:?}"
+                    InputDoes::Take,
+                    Count::Number(3),
+                    vec![head(arc), mark("arc tail", Some("3"), false, arc)],
+                ),
+                (
+                    InputDoes::Read,
+                    Count::Number(2),
+                    vec![head(read), mark("arc tail", Some("2"), false, arc)],
+                ),
+                (InputDoes::Inhibit, Count::Number(1), vec![head(read)]),
+                (InputDoes::Take, Count::One, vec![head(arc)]),
+                (
+                    InputDoes::Take,
+                    Count::Number(1),
+                    vec![head(arc), mark("arc tail", Some("1"), false, arc)],
+                ),
+                (
+                    InputDoes::Inhibit,
+                    Count::Number(2),
+                    vec![head(read), mark("arc tail", Some("2"), false, arc)],
+                ),
+                (
+                    InputDoes::Take,
+                    Count::All { at_least: 2 },
+                    vec![
+                        head(arc),
+                        mark("arc tail", None, true, arc),
+                        mark("arc tail", Some("2"), false, palette.page),
+                    ],
+                ),
+                (
+                    InputDoes::Read,
+                    Count::All { at_least: 1 },
+                    vec![head(read), mark("arc tail", None, true, read)],
+                ),
+                (
+                    InputDoes::Read,
+                    Count::All { at_least: 3 },
+                    vec![
+                        head(read),
+                        mark("arc tail", None, true, arc),
+                        mark("arc tail", Some("3"), false, palette.page),
+                    ],
+                ),
+                (
+                    InputDoes::Take,
+                    Count::All { at_least: 0 },
+                    vec![head(arc), mark("arc tail", None, true, arc)],
+                ),
+                (
+                    InputDoes::Unknown,
+                    Count::Number(1),
+                    vec![mark("arc head", Some("?"), false, grey)],
+                ),
+            ] {
+                assert_eq!(
+                    without_place(of(does, count)),
+                    expected,
+                    "{theme:?}: {does:?} {count:?}"
+                );
+            }
+            // The take that reaches is drawn as a take of one: its head
+            // alone, its reach drawn at the cells.
+            let reaching = found
+                .iter()
+                .find(|(arc, _)| arc.to == hand_over)
+                .expect("the arc that reaches");
+            assert_eq!(
+                reaching.0.kind,
+                ArcViewKind::Input(InputArc::new(InputDoes::Take, Count::One))
             );
-            assert_eq!(*anchor, expected.1);
-        }
-        // The component says what is written, and the read edge, which
-        // names nothing, has none.
-        let mut reaches: Vec<Vec<String>> = world
-            .query::<&EdgeReach>()
+            assert_eq!(without_place(reaching), [head(arc)], "{theme:?}");
+            let output = found
+                .iter()
+                .find(|(arc, _)| matches!(arc.kind, ArcViewKind::Output))
+                .expect("the output arc");
+            assert_eq!(without_place(output), [head(arc)], "{theme:?}");
+        };
+        check(world, Theme::Light);
+
+        // Each where its arc's shape puts it: the arrowhead's mesh at the
+        // tip, turned along the arrow; a tail at its centre.
+        let eggs = marks(world)
+            .into_iter()
+            .find(|(arc, _)| {
+                arc.kind == ArcViewKind::Input(InputArc::new(InputDoes::Take, Count::Number(3)))
+            })
+            .expect("the eggs' arc");
+        let arc = eggs.0;
+        let points = world
+            .run_system_once(move |layout: Res<LayoutRes>, nodes: ArrowNodes| {
+                drawn_arrow(&layout, &arc, &nodes)
+            })
+            .unwrap()
+            .expect("drawn");
+        let shape = ArcShape::of(arc.kind, &points).expect("a shape");
+        let HeadShape::Arrow([tip, ..]) = shape.head else {
+            panic!("an arrowhead");
+        };
+        let (_, tail_at) = shape.tail.expect("a tail");
+        let at = |name: &str| {
+            eggs.1
+                .iter()
+                .find(|(n, ..)| n == name)
+                .map(|(.., at)| *at)
+                .expect("a mark")
+        };
+        assert!(at("arc head").distance(tip) < 1e-3);
+        assert!(at("arc tail").distance(tail_at) < 1e-3);
+        // Every arc with marks is visible through its entity.
+        let visible = world
+            .query_filtered::<&Visibility, With<ArcView>>()
             .iter(world)
-            .map(|reach| reach.0.clone())
-            .collect();
-        reaches.sort();
-        assert_eq!(
-            reaches,
-            [vec!["Orders In".to_string()], vec!["Shots Out".to_string()]]
+            .all(|visibility| *visibility == Visibility::Inherited);
+        assert!(visible);
+
+        // The other theme: every mark repainted.
+        world.insert_resource(Theme::Dark);
+        world.run_system_once(repaint_arc_marks).unwrap();
+        check(world, Theme::Dark);
+    }
+
+    /// A take or read arc that declares a list of 1 has its number at its
+    /// tail, saying its body gets a list, and one that declares none has
+    /// none, as an inhibitor arc's count of 1 has none (DESIGN §3.10): the
+    /// same net in process and over a connection.
+    #[test]
+    fn a_list_of_1_is_drawn_with_its_number_and_one_token_with_none() {
+        use crate::arcs::ArcMark;
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{InhibitorArc, Lent, NetBuilder, ReadArc, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let [shelf, crates, glazes, rules, alarms] =
+            ["Shelf", "Crates", "Glazes", "Rules", "Alarms"].map(|name| b.place::<u32>(name));
+        b.transition(
+            "Pack",
+            (
+                TakeArc::new(shelf).list_of(1).named("pot"),
+                TakeArc::new(crates).named("crate"),
+                ReadArc::new(glazes).list_of(1).named("glaze"),
+                ReadArc::new(rules).named("rule"),
+            ),
+            (),
+            |_: Vec<Lent<u32>>, _: Lent<u32>, _: Vec<&u32>, _: &u32| {},
+        )
+        .inhibitor(InhibitorArc::new(alarms).named("alarm"));
+        let net = b.build().expect("the net builds");
+        let arc = |name: &str, place: &str, fields: serde_json::Value| {
+            let mut arc = serde_json::json!({"name": name, "place": place, "transition": "Pack",
+                                             "direction": "in"});
+            if let (Some(arc), serde_json::Value::Object(fields)) = (arc.as_object_mut(), fields) {
+                arc.extend(fields);
+            }
+            arc
+        };
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "pack", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Shelf"), place("Crates"), place("Glazes"), place("Rules"),
+                           place("Alarms")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Pack")],
+                "arcs": [
+                    arc("pot", "Shelf", serde_json::json!({"does": "take", "list_of": 1})),
+                    arc("crate", "Crates", serde_json::json!({"does": "take"})),
+                    arc("glaze", "Glazes", serde_json::json!({"does": "read", "list_of": 1})),
+                    arc("rule", "Rules", serde_json::json!({"does": "read"})),
+                    arc("alarm", "Alarms", serde_json::json!({"does": "inhibit", "count": 1})),
+                ],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let (take, read) = (InputDoes::Take, InputDoes::Read);
+        let expected = [
+            (InputArc::new(take, Count::Number(1)), vec!["1".to_string()]),
+            (InputArc::new(take, Count::One), vec![]),
+            (InputArc::new(read, Count::Number(1)), vec!["1".to_string()]),
+            (InputArc::new(read, Count::One), vec![]),
+            (InputArc::new(InputDoes::Inhibit, Count::Number(1)), vec![]),
+        ];
+        // Each input arc drawn, by what it declares, with the numbers
+        // written at its tail.
+        let tails_of = |mut app: App| -> Vec<(InputArc, Vec<String>)> {
+            app.init_resource::<Assets<Mesh>>();
+            let world = app.world_mut();
+            world.run_system_once(attach_arc_marks).unwrap();
+            world.flush();
+            let arcs: Vec<(Entity, ArcViewKind)> = world
+                .query::<(Entity, &ArcView)>()
+                .iter(world)
+                .map(|(entity, arc)| (entity, arc.kind))
+                .collect();
+            let mut tails = Vec::new();
+            for (entity, kind) in arcs {
+                let ArcViewKind::Input(input) = kind else {
+                    continue;
+                };
+                let written: Vec<String> = world
+                    .get::<Children>(entity)
+                    .map(|children| children.iter().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|&child| {
+                        world.get::<ArcMark>(child).is_some()
+                            && world.get::<Name>(child).map(Name::as_str) == Some("arc tail")
+                    })
+                    .filter_map(|child| world.get::<Text2d>(child).map(|text| text.0.clone()))
+                    .collect();
+                tails.push((input, written));
+            }
+            tails
+        };
+        let in_process = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::Light,
         );
+        let over_a_connection = drawn_app_of(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            Theme::Light,
+        );
+        for (source, tails) in [
+            ("in process", tails_of(in_process)),
+            ("over a connection", tails_of(over_a_connection)),
+        ] {
+            for (arc, written) in &expected {
+                assert!(
+                    tails.contains(&(*arc, written.clone())),
+                    "{source}: {arc:?} with {written:?} among {tails:?}"
+                );
+            }
+            assert_eq!(tails.len(), expected.len(), "{source}: {tails:?}");
+        }
+    }
+
+    /// The marks spawned for arcs with a number or a hollow mark, straight
+    /// down from a place onto a transition, each alone and across a group's
+    /// frame, and repainted by a theme change: a bare number and a least's
+    /// box in the full colour on every line, as faint across a frame as
+    /// the rest of the arc, the least's number in the page's; a square that
+    /// holds no number in its line's colour; and each hollow mark, an
+    /// inhibitor arc's circle and a hollow square, its band mesh in its
+    /// line's colour, where the arc's shape puts it.
+    #[test]
+    fn numbers_are_in_the_full_colour_and_hollow_marks_are_bands_where_the_shape_puts_them() {
+        use crate::arcs::{ArcMark, HollowMark, least_width, repaint_arc_marks};
+        use bevy::mesh::VertexAttributeValues;
+
+        /// What a mark is drawn as: an arrowhead, a hollow mark's band, a
+        /// filled box of this width, or this text.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Drawn {
+            Arrow,
+            Band(HollowMark),
+            Filled(f32),
+            Written(&'static str),
+        }
+        /// Which colour it is painted in: its line's, the full colour, or
+        /// the page's.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Ink {
+            OfLine,
+            Full,
+            Page,
+        }
+        /// One mark an arc should have: its name, what it is drawn as and
+        /// its colour.
+        type Expected = Vec<(&'static str, Drawn, Ink)>;
+        /// One mark as spawned: its name, its text, its mesh and its
+        /// colour.
+        type Spawned = (String, Option<String>, Option<Handle<Mesh>>, Color);
+        use Drawn::{Arrow, Band, Filled, Written};
+        use Ink::{Full, OfLine, Page};
+        let (head, tail) = ("arc head", "arc tail");
+        let all = |at_least| Count::All { at_least };
+        let rows: Vec<(InputArc, Expected)> = vec![
+            (
+                InputArc::new(InputDoes::Take, Count::Number(3)),
+                vec![(head, Arrow, OfLine), (tail, Written("3"), Full)],
+            ),
+            (
+                InputArc::new(InputDoes::Read, Count::Number(2)),
+                vec![(head, Arrow, OfLine), (tail, Written("2"), Full)],
+            ),
+            (
+                InputArc::new(InputDoes::Inhibit, Count::Number(2)).with_filter(),
+                vec![
+                    (head, Band(HollowMark::Circle), OfLine),
+                    (tail, Written("2"), Full),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Read, all(3)),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Filled(least_width(3)), Full),
+                    (tail, Written("3"), Page),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Read, all(1)),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Filled(arcs::TAIL_BOX), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Read, all(0)),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Band(HollowMark::Square), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(0)),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Band(HollowMark::Square), OfLine),
+                ],
+            ),
+        ];
+        let points = [Vec2::new(0.0, 100.0), Vec2::ZERO];
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<ColorMaterial>>();
+        world.insert_resource(ViewAssets::blank());
+        world.insert_resource(Theme::Light);
+        let mut drawn: Vec<(Entity, ArcView, Expected)> = Vec::new();
+        for cross_group in [false, true] {
+            for (input, marks) in &rows {
+                let arc = ArcView {
+                    from: Entity::PLACEHOLDER,
+                    to: Entity::PLACEHOLDER,
+                    kind: ArcViewKind::Input(*input),
+                    back: false,
+                    cross_group,
+                    fan: crate::Fan::LONE,
+                };
+                let entity = world.spawn(arc).id();
+                world
+                    .run_system_once(
+                        move |mut commands: Commands,
+                              mut assets: ResMut<ViewAssets>,
+                              mut meshes: ResMut<Assets<Mesh>>,
+                              mut materials: ResMut<Assets<ColorMaterial>>,
+                              theme: Res<Theme>| {
+                            mark_visuals(
+                                &mut commands,
+                                &mut assets,
+                                &mut meshes,
+                                &mut materials,
+                                &theme.palette(),
+                                entity,
+                                &arc,
+                                &points,
+                            );
+                        },
+                    )
+                    .unwrap();
+                drawn.push((entity, arc, marks.clone()));
+            }
+        }
+
+        let check = |world: &mut World, theme: Theme| {
+            let palette = theme.palette();
+            let assets = world.resource::<ViewAssets>();
+            let materials = world.resource::<Assets<ColorMaterial>>();
+            let meshes = world.resource::<Assets<Mesh>>();
+            let mesh_of = |drawn: Drawn| match drawn {
+                Arrow => assets.arrow_mesh.clone(),
+                Band(mark) => assets.hollow_meshes.get(&mark).cloned(),
+                Filled(width) => assets.tail_meshes.get(&width.to_bits()).cloned(),
+                Written(_) => None,
+            };
+            for (entity, arc, expected) in &drawn {
+                let ArcViewKind::Input(input) = arc.kind else {
+                    unreachable!("input arcs only");
+                };
+                let fade = |colour: Color| {
+                    let share = if arc.cross_group {
+                        CROSS_GROUP_ALPHA
+                    } else {
+                        1.0
+                    };
+                    colour.with_alpha(colour.alpha() * share)
+                };
+                let line = fade(match input.does {
+                    InputDoes::Take => palette.arc,
+                    _ => palette.arc_read,
+                });
+                let paint = |ink: Ink| match ink {
+                    OfLine => line,
+                    Full => fade(palette.arc),
+                    Page => palette.page,
+                };
+                let mut found: Vec<Spawned> = Vec::new();
+                let mut placed: Vec<(String, Option<Handle<Mesh>>, Transform)> = Vec::new();
+                let children: Vec<Entity> = world
+                    .get::<Children>(*entity)
+                    .expect("marks")
+                    .iter()
+                    .collect();
+                for child in children {
+                    assert!(world.get::<ArcMark>(child).is_some(), "an arc mark");
+                    let name = world.get::<Name>(child).unwrap().as_str().to_string();
+                    let text = world.get::<Text2d>(child).map(|text| text.0.clone());
+                    let mesh = world.get::<Mesh2d>(child).map(|mesh| mesh.0.clone());
+                    let colour = match world.get::<TextColor>(child) {
+                        Some(colour) => colour.0,
+                        None => {
+                            let fill = world.get::<MeshMaterial2d<ColorMaterial>>(child);
+                            materials
+                                .get(&fill.expect("a fill").0)
+                                .expect("a material")
+                                .color
+                        }
+                    };
+                    placed.push((
+                        name.clone(),
+                        mesh.clone(),
+                        *world.get::<Transform>(child).unwrap(),
+                    ));
+                    found.push((name, text, mesh, colour));
+                }
+                let mut wanted: Vec<Spawned> = expected
+                    .iter()
+                    .map(|&(name, drawn, how)| {
+                        let text = match drawn {
+                            Written(text) => Some(text.to_string()),
+                            _ => None,
+                        };
+                        let mesh = match drawn {
+                            Written(_) => None,
+                            _ => Some(mesh_of(drawn).expect("a mesh made")),
+                        };
+                        (name.to_string(), text, mesh, paint(how))
+                    })
+                    .collect();
+                let key = |m: &Spawned| (m.0.clone(), m.1.clone(), format!("{:?}", m.2));
+                found.sort_by_key(key);
+                wanted.sort_by_key(key);
+                assert_eq!(
+                    found, wanted,
+                    "{theme:?} {input:?} crossing {}",
+                    arc.cross_group
+                );
+                // On a fainter line the number is not the line's colour.
+                if input.does != InputDoes::Take && !arc.cross_group {
+                    assert_ne!(paint(Full), line);
+                }
+
+                // Each hollow mark is its band, where the shape puts it.
+                for (name, mesh, at) in placed {
+                    for mark in [HollowMark::Circle, HollowMark::Square] {
+                        if mesh != mesh_of(Band(mark)) {
+                            continue;
+                        }
+                        let (outer, inner) = mark.outlines();
+                        let Some(VertexAttributeValues::Float32x3(positions)) = meshes
+                            .get(mesh.as_ref().unwrap())
+                            .unwrap()
+                            .attribute(Mesh::ATTRIBUTE_POSITION)
+                        else {
+                            panic!("positions");
+                        };
+                        let band: Vec<Vec2> = outer.iter().chain(&inner).copied().collect();
+                        assert_eq!(positions.len(), band.len());
+                        assert!(
+                            positions
+                                .iter()
+                                .zip(&band)
+                                .all(|([x, y, _], p)| Vec2::new(*x, *y).distance(*p) < 1e-5),
+                            "{mark:?}"
+                        );
+                        let world_of = |p: Vec2| at.transform_point(p.extend(0.0)).truncate();
+                        match mark {
+                            HollowMark::Circle => {
+                                assert_eq!(name, head);
+                                assert!(
+                                    world_of(Vec2::ZERO)
+                                        .distance(Vec2::new(0.0, arcs::INHIBITOR_RADIUS))
+                                        < 1e-4
+                                );
+                            }
+                            HollowMark::Square => {
+                                assert_eq!(name, tail);
+                                let centre =
+                                    Vec2::new(0.0, 100.0 - arcs::TAIL_GAP - arcs::TAIL_BOX / 2.0);
+                                assert!(world_of(Vec2::ZERO).distance(centre) < 1e-4);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        check(&mut world, Theme::Light);
+        world.insert_resource(Theme::Dark);
+        world.run_system_once(repaint_arc_marks).unwrap();
+        check(&mut world, Theme::Dark);
     }
 
     /// How far `point` is from the polyline through `points`.
@@ -3331,10 +4638,352 @@ mod tests {
             .collect()
     }
 
+    /// The outline of a transition whose abandoned function runs: two
+    /// closed rectangles in the colour given, outside its box.
+    #[test]
+    fn an_abandoned_functions_transition_is_outlined_outside_its_box() {
+        let (centre, size) = (Vec2::new(10.0, -5.0), Vec2::new(80.0, 40.0));
+        let mut gizmos = GizmoBuffer::<ArcGizmos, ()>::new();
+        let colour = Palette::LIGHT.transition_failed;
+        abandoned_outline(&mut gizmos, centre, size, colour);
+        let strips = strips_of(&gizmos);
+        assert_eq!(strips.len(), 2, "{strips:?}");
+        for (strip, grow) in strips.iter().zip([ABANDONED_GROW, ABANDONED_GROW + 1.0]) {
+            let half = size / 2.0 + Vec2::splat(grow);
+            for corner in [
+                half,
+                half * Vec2::new(-1.0, 1.0),
+                -half,
+                half * Vec2::new(1.0, -1.0),
+            ] {
+                assert!(
+                    strip
+                        .iter()
+                        .any(|point| point.distance(centre + corner) < 1e-3),
+                    "round every corner, {grow} outside: {strip:?}"
+                );
+            }
+            for point in strip {
+                let off = (*point - centre).abs();
+                assert!(
+                    (off.x - half.x).abs() < 1e-3 || (off.y - half.y).abs() < 1e-3,
+                    "{point} on the rectangle {grow} outside"
+                );
+                assert!(off.x <= half.x + 1e-3 && off.y <= half.y + 1e-3);
+            }
+        }
+        let wanted = LinearRgba::from(colour);
+        assert!(
+            gizmos
+                .strip_colors
+                .iter()
+                .all(|c| c.red.is_nan() || *c == wanted)
+        );
+    }
+
+    /// `still running` stands under the box of a transition of the canvas
+    /// while its abandoned function runs, in the failure colour, and goes
+    /// once it returns.
+    #[test]
+    fn still_running_stands_under_the_box_while_the_function_runs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace, Stepper};
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&gate);
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        let dry = b
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (shelf.named("pot").passing_on("pot"),),
+                move |pot: Lent<u32>| {
+                    while !held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    (pot.pass_on(),)
+                },
+            )
+            .real_time_limit(Duration::from_millis(20))
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Threads)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, mark_still_running.after(MirrorSystems::Refresh));
+        app.update();
+        let marks = |app: &mut App| {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<(&Text2d, &TextColor, &ChildOf), With<StillRunningMark>>();
+            query
+                .iter(app.world())
+                .map(|(text, colour, parent)| (text.0.clone(), colour.0, parent.parent()))
+                .collect::<Vec<_>>()
+        };
+        assert!(marks(&mut app).is_empty());
+
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        let started = std::time::Instant::now();
+        while app.world().resource::<NetRes>().0.counts().failed == 0 {
+            assert!(started.elapsed() < Duration::from_secs(2), "no time-out");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.update();
+        let box_of = app.world().resource::<ViewIndex>().transitions[&dry];
+        let failed = app.world().resource::<Theme>().palette().transition_failed;
+        assert_eq!(
+            marks(&mut app),
+            [(STILL_RUNNING.to_string(), failed, box_of)]
+        );
+
+        gate.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !app.world().resource::<NetRes>().0.abandoned().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "no return");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.update();
+        assert!(marks(&mut app).is_empty(), "returned");
+    }
+
+    /// C2: `due 06:10` stands under the box of a timed transition that
+    /// waits for the clock, in the label colour, and nothing once it is
+    /// due: `bakery` on a clock that stands still at 06:00, then advanced.
+    #[test]
+    fn the_due_instant_stands_under_a_box_that_waits_for_the_clock_and_goes_once_due() {
+        use std::time::Duration;
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::remote::testing::bakery_net;
+        use crate::run::{Executor, Pace};
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(bakery_net(0.0)))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, mark_due.after(MirrorSystems::Refresh));
+        app.update();
+        app.update();
+        let marks = |app: &mut App| {
+            let index = app.world().resource::<ViewIndex>().transitions.clone();
+            let mut query = app
+                .world_mut()
+                .query_filtered::<(&Text2d, &TextColor, &ChildOf), With<DueMark>>();
+            let mut marks: Vec<(u32, String, Color)> = query
+                .iter(app.world())
+                .map(|(text, colour, parent)| {
+                    let id = index
+                        .iter()
+                        .find(|(_, entity)| **entity == parent.parent())
+                        .map(|(id, _)| id.index())
+                        .expect("a transition's box");
+                    (id, text.0.clone(), colour.0)
+                })
+                .collect();
+            marks.sort_by_key(|(id, ..)| *id);
+            marks
+        };
+        let label = app.world().resource::<Theme>().palette().label;
+        assert_eq!(
+            marks(&mut app),
+            [
+                (1, "due 07:00".to_string(), label),
+                (2, "due 06:10".to_string(), label),
+                (3, "due 06:30".to_string(), label),
+            ],
+            "Rise, Stir and Open wait for the clock"
+        );
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .advance()
+            .expect("to 06:10");
+        app.update();
+        app.update();
+        let lines: Vec<String> = marks(&mut app)
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(lines, ["due 07:00", "due 06:30"], "Stir is due: no line");
+
+        // On a clock that moves, to 06:40: Open came due at 06:30 and waits,
+        // outranked by Stir; a transition due has no line, waiting or not.
+        let time = petritype::ManualTime::new(crate::remote::testing::six());
+        let mut net = bakery_net(0.0);
+        net.set_clock(
+            petritype::Clock::simulated(crate::remote::testing::six())
+                .rate(60.0)
+                .source(time.clone()),
+        )
+        .expect("a clock that moves");
+        app.world_mut().resource_mut::<NetRes>().0 = net;
+        time.move_on(Duration::from_secs(40));
+        app.update();
+        app.update();
+        let open =
+            app.world().resource::<ViewIndex>().transitions[&petritype::TransitionId::new(3)];
+        let waiting = app
+            .world()
+            .get::<TransitionView>(open)
+            .map(|view| view.state);
+        assert_eq!(waiting, Some(TransitionState::Waiting), "Open, outranked");
+        let lines: Vec<String> = marks(&mut app)
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(lines, ["due 07:00"], "only Rise is not yet due");
+    }
+
+    /// C2 in a pane: `due 06:10` stands under the box of a timed transition
+    /// that waits for the clock in the side panel's pane and in an inner
+    /// window's, as on the canvas, and goes once it is due, the box then
+    /// drawn firable: `bakery` carried by a token of a net on a clock that
+    /// stands still at 06:00, then advanced, which the net inside goes by.
+    #[test]
+    fn the_due_instant_stands_under_a_box_in_a_pane_and_goes_once_due() {
+        use petritype::{Clock, Net, NetBuilder};
+
+        use crate::inner_views::{InnerWindows, OpenInnerWindow};
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{bakery_net, six};
+
+        let mut b = NetBuilder::new();
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(desk, [bakery_net(0.0)]);
+        b.clock(Clock::simulated(six()).rate(0.0));
+        let mut app = ringed_app(b.build().expect("the net builds"));
+        let (token, _, _) = drawn_tokens(&mut app, None, desk.id())[0];
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: desk.id(),
+            token,
+        };
+        app.world_mut().write_message(OpenInnerWindow {
+            place: desk.id(),
+            token,
+        });
+        for _ in 0..3 {
+            app.update();
+        }
+        let panel = app
+            .world()
+            .resource::<SidePanel>()
+            .pane()
+            .expect("the panel's pane");
+        let window = app
+            .world()
+            .resource::<InnerWindows>()
+            .iter()
+            .next()
+            .expect("an inner window")
+            .pane;
+        assert_ne!(panel, window, "two panes");
+        // The lines `mark_due` leaves under the boxes of each pane, by
+        // transition, and the number of lines in all.
+        let lines = |app: &mut App| {
+            let world = app.world_mut();
+            world.run_system_once(mark_due).unwrap();
+            let mut marks =
+                world.query_filtered::<(&Text2d, &TextColor, &ChildOf), With<DueMark>>();
+            let marks: Vec<(Entity, String, Color)> = marks
+                .iter(world)
+                .map(|(text, colour, parent)| (parent.parent(), text.0.clone(), colour.0))
+                .collect();
+            let of = |pane: Entity| {
+                let boxes = &world.get::<Pane>(pane).expect("a pane").index().transitions;
+                let mut lines: Vec<(u32, String, Color)> = marks
+                    .iter()
+                    .filter_map(|(parent, text, colour)| {
+                        boxes
+                            .iter()
+                            .find(|(_, entity)| *entity == parent)
+                            .map(|(id, _)| (id.index(), text.clone(), *colour))
+                    })
+                    .collect();
+                lines.sort_by_key(|(id, ..)| *id);
+                lines
+            };
+            (of(panel), of(window), marks.len())
+        };
+        // How each pane draws Stir's box.
+        let stir = |app: &App| {
+            [panel, window].map(|pane| {
+                let boxes = &app
+                    .world()
+                    .get::<Pane>(pane)
+                    .expect("a pane")
+                    .index()
+                    .transitions;
+                app.world()
+                    .get::<TransitionView>(boxes[&petritype::TransitionId::new(2)])
+                    .expect("Stir's box")
+                    .state
+            })
+        };
+        assert_eq!(stir(&app), [TransitionState::Waiting; 2]);
+        let label = app.world().resource::<Theme>().palette().label;
+        let waiting = vec![
+            (1, "due 07:00".to_string(), label),
+            (2, "due 06:10".to_string(), label),
+            (3, "due 06:30".to_string(), label),
+        ];
+        assert_eq!(
+            lines(&mut app),
+            (waiting.clone(), waiting, 6),
+            "Rise, Stir and Open wait for the clock, in the panel and in the window"
+        );
+
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .advance()
+            .expect("to 06:10");
+        app.update();
+        app.update();
+        let waiting = vec![
+            (1, "due 07:00".to_string(), label),
+            (3, "due 06:30".to_string(), label),
+        ];
+        assert_eq!(
+            lines(&mut app),
+            (waiting.clone(), waiting, 4),
+            "Stir is due: no line, in either pane"
+        );
+        assert_eq!(
+            stir(&app),
+            [TransitionState::Enabled; 2],
+            "and its box is drawn so"
+        );
+    }
+
     #[test]
     fn a_groups_frame_is_dotted_all_the_way_round_its_rounded_outline() {
         let (centre, size) = (Vec2::new(50.0, -20.0), Vec2::new(300.0, 120.0));
-        let mut gizmos = GizmoBuffer::<EdgeGizmos, ()>::new();
+        let mut gizmos = GizmoBuffer::<ArcGizmos, ()>::new();
         dotted_rounded_rect(&mut gizmos, centre, size, FRAME_CORNER, Color::WHITE);
         let lines = lines_of(&gizmos);
         assert!(gizmos.strip_positions.is_empty(), "dots, no strip");
@@ -3369,48 +5018,57 @@ mod tests {
     }
 
     /// What `draw_net` draws with its outline gizmos for `places` in a
-    /// default layout, with no edges and no groups: its lines and strips.
-    fn outlines_drawn(places: Vec<(PlaceId, Vec2, PlaceLine)>) -> GizmoBuffer<EdgeGizmos, ()> {
+    /// default layout, with no arcs and no groups: its lines and strips.
+    fn outlines_drawn(places: Vec<(PlaceId, Vec2, PlaceLine)>) -> GizmoBuffer<ArcGizmos, ()> {
+        outlines_and_cells_drawn(places, Vec::new())
+    }
+
+    /// [`outlines_drawn`], with `cells`, each by its centre and radius.
+    fn outlines_and_cells_drawn(
+        places: Vec<(PlaceId, Vec2, PlaceLine)>,
+        cells: Vec<(Vec2, f32)>,
+    ) -> GizmoBuffer<ArcGizmos, ()> {
         let mut world = World::new();
         world
             .run_system_once(move |nodes: ArrowNodes| {
-                let (mut outlines, mut edges) = (GizmoBuffer::new(), GizmoBuffer::new());
-                draw_net::<EdgeGizmos, EdgeGizmos>(
+                let (mut outlines, mut arcs) = (GizmoBuffer::new(), GizmoBuffer::new());
+                draw_net::<ArcGizmos, ArcGizmos>(
                     &mut outlines,
-                    &mut edges,
+                    &mut arcs,
                     &Layout::default(),
                     &Theme::default().palette(),
                     std::iter::empty(),
                     &nodes,
                     places.clone().into_iter(),
+                    cells.clone().into_iter(),
                     Vec2::ZERO,
                 );
-                assert!(edges.list_positions.is_empty() && edges.strip_positions.is_empty());
+                assert!(arcs.list_positions.is_empty() && arcs.strip_positions.is_empty());
                 outlines
             })
             .unwrap()
     }
 
     /// A place's outline by its line, at its own radius and nothing beside
-    /// it: one solid circle for a place of a closed net that is no port,
-    /// dotted for a port, dashed for a place of a net declared open, each
+    /// it: one solid circle for a place of an encapsulated net that is no port,
+    /// dotted for a port, dashed for a place of a net declared exposed, each
     /// pattern closing round the circle with no seam.
     #[test]
-    fn a_places_outline_is_solid_dotted_for_a_port_and_dashed_in_a_net_declared_open() {
+    fn a_places_outline_is_solid_dotted_for_a_port_and_dashed_in_a_net_declared_exposed() {
         let layout = Layout::default();
         let r = layout.place_radius;
-        let [solid, port, open] = [0.0, 200.0, 400.0].map(|x| Vec2::new(x, 30.0));
+        let [solid, port, exposed] = [0.0, 200.0, 400.0].map(|x| Vec2::new(x, 30.0));
         let drawn = outlines_drawn(vec![
             (PlaceId::new(0), solid, PlaceLine::Solid),
             (PlaceId::new(1), port, PlaceLine::Dotted),
-            (PlaceId::new(2), open, PlaceLine::Dashed),
+            (PlaceId::new(2), exposed, PlaceLine::Dashed),
         ]);
         let (lines, strips) = (lines_of(&drawn), strips_of(&drawn));
         // The solid one: one strip round its own radius, no stroke.
         assert_eq!(
             strips.len(),
             1,
-            "one solid outline, the closed net's place's"
+            "one solid outline, the encapsulated net's place's"
         );
         assert!(
             strips[0]
@@ -3433,9 +5091,9 @@ mod tests {
                 })
                 .collect()
         };
-        // The port dotted, the open net's place dashed, each at the place's
+        // The port dotted, the exposed net's place dashed, each at the place's
         // own radius only.
-        for (centre, pattern) in [(port, [DOT, DOT_GAP]), (open, [DASH, DASH])] {
+        for (centre, pattern) in [(port, [DOT, DOT_GAP]), (exposed, [DASH, DASH])] {
             let broken = near(centre);
             assert!(
                 broken
@@ -3446,6 +5104,30 @@ mod tests {
             );
             assert_broken_round(&broken, &circle(centre), pattern);
         }
+    }
+
+    /// A cell of a place that holds nets is outlined as a port in its
+    /// subnet place's box is: one solid circle of its own radius, beside
+    /// the places' outlines (DESIGN §3.16).
+    #[test]
+    fn a_cell_is_outlined_solid_at_its_own_radius() {
+        let layout = Layout::default();
+        let (place, cell) = (Vec2::new(0.0, 30.0), Vec2::new(60.0, 30.0));
+        let r = layout.port_radius;
+        let drawn = outlines_and_cells_drawn(
+            vec![(PlaceId::new(0), place, PlaceLine::Solid)],
+            vec![(cell, r)],
+        );
+        assert!(lines_of(&drawn).is_empty(), "nothing broken");
+        let strips = strips_of(&drawn);
+        assert_eq!(strips.len(), 2, "the place's and the cell's");
+        assert!(
+            strips[1]
+                .iter()
+                .all(|p| (p.distance(cell) - r).abs() < 1e-3),
+            "{:?}",
+            strips[1]
+        );
     }
 
     /// A ghost's outline: one solid circle of its radius, no dash, drawn
@@ -3474,11 +5156,1441 @@ mod tests {
         assert!(GHOST_LINE_WIDTH < GizmoLineConfig::default().width);
     }
 
+    /// Every transition box of a net is the configured size made room in
+    /// for the widest guard line, at the bundled font's advance and with a
+    /// margin each side, and tall enough for a name and a guard; a net with
+    /// no guard, or only short ones, keeps the configured size.
+    #[test]
+    fn a_transition_box_makes_room_for_the_widest_guard() {
+        use petritype::ArcKey;
+
+        let least = Point::new(120.0, 50.0);
+        let named = |name: &str| GuardSummary::Function { name: name.into() };
+        let couriers = GuardSummary::SameKey {
+            arcs: [
+                ArcKey {
+                    arc: "order".into(),
+                    key: "courier".into(),
+                },
+                ArcKey {
+                    arc: "courier".into(),
+                    key: "name".into(),
+                },
+            ],
+        };
+        let guarded = |guard: &GuardSummary| {
+            transition_rows(
+                "T",
+                None,
+                None,
+                None,
+                None,
+                Some(guard),
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false,
+            )
+        };
+        assert_eq!(transition_size(least, []), least);
+        let seat_free = named("seat_free");
+        assert_eq!(
+            transition_size(least, [guarded(&seat_free)]),
+            least,
+            "it fits"
+        );
+        // `[order.courier = courier.name]`: 30 characters of 7.2, and 8 a
+        // side.
+        let wide = Point::new(216.0 + 16.0, 50.0);
+        assert_eq!(
+            transition_size(least, [guarded(&seat_free), guarded(&couriers)]),
+            wide
+        );
+        assert_eq!(
+            transition_size(least, [guarded(&couriers), guarded(&seat_free)]),
+            wide
+        );
+        // A configured box narrower and lower than a guard needs:
+        // `[seat_free]`, 11 characters of 7.2 rounded up, and 8 a side; a
+        // name of 14 and a guard of 12, each 1.2 times its size, and 4
+        // above and below, rounded up.
+        let small = Point::new(60.0, 20.0);
+        assert_eq!(
+            transition_size(small, [guarded(&seat_free)]),
+            Point::new(80.0 + 16.0, 40.0)
+        );
+    }
+
+    /// A transition's auto-concurrency above 1 is a row of its box straight
+    /// under its name, `x3`, before any guard, which the box makes room
+    /// for; at 1, or unsaid, there is no such row. Each row says what it
+    /// is, in petritype-dot's words.
+    #[test]
+    fn a_transition_box_has_a_row_for_an_auto_concurrency_above_one() {
+        let fits = GuardSummary::Function {
+            name: "fits".into(),
+        };
+        let texts = |rows: Vec<BoxRow>| -> Vec<(String, &'static str)> {
+            rows.into_iter().map(|row| (row.text, row.name)).collect()
+        };
+        assert_eq!(
+            texts(transition_rows(
+                "Check",
+                Some(3),
+                None,
+                None,
+                None,
+                Some(&fits),
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            )),
+            [
+                ("Check".to_string(), "transition name"),
+                ("x3".to_string(), "transition auto-concurrency"),
+                ("[fits]".to_string(), "transition guard"),
+            ]
+        );
+        for one in [Some(1), None] {
+            assert_eq!(
+                texts(transition_rows(
+                    "Check",
+                    one,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )),
+                [("Check".to_string(), "transition name")],
+                "{one:?}: nothing drawn"
+            );
+        }
+        let whats: Vec<String> = transition_rows(
+            "Check",
+            Some(3),
+            None,
+            None,
+            None,
+            Some(&fits),
+            None,
+            None,
+            None,
+            Tries::ONE,
+            false,
+        )
+        .into_iter()
+        .map(|row| row.what)
+        .collect();
+        assert_eq!(
+            whats,
+            [
+                "the transition's name",
+                "auto-concurrency, up to 3 firings in flight at once",
+                "guard, which must pass for the transition to be enabled",
+            ]
+        );
+
+        // A name of 14 and two rows of 12, each 1.2 times its size, and 4
+        // above and below, rounded up; `x12`, 3 characters of 7.2 rounded
+        // up, and 8 a side.
+        let small = Point::new(20.0, 20.0);
+        assert_eq!(
+            transition_size(
+                small,
+                [transition_rows(
+                    "T",
+                    Some(12),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )]
+            ),
+            Point::new(22.0 + 16.0, 40.0)
+        );
+        assert_eq!(
+            transition_size(
+                small,
+                [transition_rows(
+                    "T",
+                    Some(3),
+                    None,
+                    None,
+                    None,
+                    Some(&fits),
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )]
+            ),
+            Point::new(44.0 + 16.0, 54.0),
+            "`[fits]` the wider"
+        );
+        assert_eq!(
+            transition_size(
+                small,
+                [transition_rows(
+                    "A long name",
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )]
+            ),
+            small,
+            "a name alone keeps the configured size"
+        );
+    }
+
+    /// A transition's declared priority is a row of its box after the
+    /// auto-concurrency and before the guard, `priority 5` for a number
+    /// other than 0 and `priority urgency` for a function named `urgency`,
+    /// which the box makes room for; at 0, or unsaid, there is no such row.
+    /// The row says what it is, in petritype-dot's words.
+    #[test]
+    fn a_transition_box_has_a_row_for_a_priority_other_than_the_default() {
+        let fits = GuardSummary::Function {
+            name: "fits".into(),
+        };
+        let texts = |rows: Vec<BoxRow>| -> Vec<(String, &'static str)> {
+            rows.into_iter().map(|row| (row.text, row.name)).collect()
+        };
+        let five = PrioritySummary::Number(5.0);
+        let urgency = PrioritySummary::Function {
+            name: "urgency".into(),
+        };
+        assert_eq!(
+            texts(transition_rows(
+                "Cook",
+                Some(2),
+                None,
+                None,
+                Some(&five),
+                Some(&fits),
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            )),
+            [
+                ("Cook".to_string(), "transition name"),
+                ("x2".to_string(), "transition auto-concurrency"),
+                ("priority 5".to_string(), "transition priority"),
+                ("[fits]".to_string(), "transition guard"),
+            ]
+        );
+        assert_eq!(
+            texts(transition_rows(
+                "Cook",
+                None,
+                None,
+                None,
+                Some(&urgency),
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            )),
+            [
+                ("Cook".to_string(), "transition name"),
+                ("priority urgency".to_string(), "transition priority"),
+            ]
+        );
+        assert_eq!(
+            texts(transition_rows(
+                "Cook",
+                None,
+                None,
+                None,
+                Some(&PrioritySummary::Number(-1.5)),
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            )),
+            [
+                ("Cook".to_string(), "transition name"),
+                ("priority -1.5".to_string(), "transition priority"),
+            ]
+        );
+        for default in [Some(PrioritySummary::Number(0.0)), None] {
+            assert_eq!(
+                texts(transition_rows(
+                    "Cook",
+                    None,
+                    None,
+                    None,
+                    default.as_ref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )),
+                [("Cook".to_string(), "transition name")],
+                "{default:?}: nothing drawn"
+            );
+        }
+        let whats: Vec<String> = transition_rows(
+            "Cook",
+            Some(2),
+            None,
+            None,
+            Some(&five),
+            Some(&fits),
+            None,
+            None,
+            None,
+            Tries::ONE,
+            false,
+        )
+        .into_iter()
+        .map(|row| row.what)
+        .collect();
+        assert_eq!(
+            whats,
+            [
+                "the transition's name",
+                "auto-concurrency, up to 2 firings in flight at once",
+                "holds back transitions of lower priority in this net",
+                "guard, which must pass for the transition to be enabled",
+            ]
+        );
+
+        // A name of 14 and a row of 12, each 1.2 times its size, and 4
+        // above and below, rounded up; `priority urgency`, 16 characters
+        // of 7.2, and 8 a side.
+        let small = Point::new(20.0, 20.0);
+        assert_eq!(
+            transition_size(
+                small,
+                [transition_rows(
+                    "T",
+                    None,
+                    None,
+                    None,
+                    Some(&urgency),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )]
+            ),
+            Point::new(116.0 + 16.0, 40.0)
+        );
+    }
+
+    /// A transition of more than 1 try has a row for its tries and its
+    /// wait between them, in the library's words for the wait, `at once`,
+    /// `waits 30s`, `waits 1s doubling`, `waits until every 5min`, `waits
+    /// until daily at 08:00 +01:00`, `waits` and a designer's by its name, a
+    /// parameter in angle brackets; and one switched off when a firing
+    /// fails has a row `switched off when failed`: both after its deadline
+    /// and before `waits for launch`, as petritype-dot draws them. One try,
+    /// not switched off, draws neither, whatever its wait.
+    #[test]
+    fn tries_are_a_row_with_their_wait_and_a_switch_off_another() {
+        let texts = |tries: Tries<'_>, waits_for_launch: bool| -> Vec<String> {
+            transition_rows(
+                "Charge",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                tries,
+                waits_for_launch,
+            )
+            .into_iter()
+            .skip(1)
+            .map(|row| row.text)
+            .collect()
+        };
+        let waits = |wait: &petritype::Timing| {
+            texts(
+                Tries {
+                    tries: 3,
+                    wait: Some(wait),
+                    switched_off_when_failed: false,
+                },
+                false,
+            )
+        };
+        let designer = petritype::Timing::function("backoff", (), |_: petritype::SystemTime| {
+            None::<petritype::SystemTime>
+        });
+        for (wait, row) in [
+            (petritype::Timing::after(Duration::ZERO), "tries 3, at once"),
+            (
+                petritype::Timing::after(Duration::from_secs(30)),
+                "tries 3, waits 30s",
+            ),
+            (
+                petritype::Timing::after(petritype::TimingArgument::Parameter("pause".into())),
+                "tries 3, waits <pause>",
+            ),
+            (
+                petritype::Timing::doubling(Duration::from_secs(1)),
+                "tries 3, waits 1s doubling",
+            ),
+            (
+                petritype::Timing::every(Duration::from_secs(300)).into(),
+                "tries 3, waits until every 5min",
+            ),
+            (
+                petritype::Timing::daily_at("08:00", "+01:00"),
+                "tries 3, waits until daily at 08:00 +01:00",
+            ),
+            (designer, "tries 3, waits backoff"),
+        ] {
+            assert_eq!(waits(&wait), [row]);
+        }
+        let doubling = petritype::Timing::doubling(Duration::from_secs(1));
+        assert_eq!(
+            texts(
+                Tries {
+                    tries: 2,
+                    wait: Some(&doubling),
+                    switched_off_when_failed: true,
+                },
+                true,
+            ),
+            [
+                "tries 2, waits 1s doubling",
+                "switched off when failed",
+                "waits for launch"
+            ]
+        );
+        assert_eq!(
+            texts(
+                Tries {
+                    tries: 1,
+                    wait: Some(&doubling),
+                    switched_off_when_failed: true,
+                },
+                false,
+            ),
+            ["switched off when failed"]
+        );
+        assert!(texts(Tries::ONE, false).is_empty());
+    }
+
+    /// How many of a transition's bodies share one of a run's threads,
+    /// other than 1, is a row of its box straight after the auto-concurrency
+    /// and before the priority, `10 per thread`, which the box makes room
+    /// for; at 1, or unsaid, there is no such row. The row says what it is,
+    /// in petritype-dot's words.
+    #[test]
+    fn a_transition_box_has_a_row_for_a_per_thread_other_than_one() {
+        let texts = |rows: Vec<BoxRow>| -> Vec<(String, &'static str)> {
+            rows.into_iter().map(|row| (row.text, row.name)).collect()
+        };
+        let five = PrioritySummary::Number(5.0);
+        assert_eq!(
+            texts(transition_rows(
+                "Dry",
+                Some(3),
+                None,
+                Some(10),
+                Some(&five),
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            )),
+            [
+                ("Dry".to_string(), "transition name"),
+                ("x3".to_string(), "transition auto-concurrency"),
+                ("10 per thread".to_string(), "transition per thread"),
+                ("priority 5".to_string(), "transition priority"),
+            ]
+        );
+        assert_eq!(
+            texts(transition_rows(
+                "Dry",
+                None,
+                None,
+                Some(2),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            )),
+            [
+                ("Dry".to_string(), "transition name"),
+                ("2 per thread".to_string(), "transition per thread"),
+            ]
+        );
+        for one in [Some(1), None] {
+            assert_eq!(
+                texts(transition_rows(
+                    "Dry",
+                    None,
+                    None,
+                    one,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )),
+                [("Dry".to_string(), "transition name")],
+                "{one:?}: nothing drawn"
+            );
+        }
+        let whats: Vec<String> = transition_rows(
+            "Dry",
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Tries::ONE,
+            false,
+        )
+        .into_iter()
+        .map(|row| row.what)
+        .collect();
+        assert_eq!(
+            whats,
+            [
+                "the transition's name",
+                "10 of its bodies share one of the run's threads",
+            ]
+        );
+
+        // A name of 14 and a row of 12, each 1.2 times its size, and 4
+        // above and below, rounded up; `10 per thread`, 13 characters of
+        // 7.2 rounded up, and 8 a side.
+        let small = Point::new(20.0, 20.0);
+        assert_eq!(
+            transition_size(
+                small,
+                [transition_rows(
+                    "T",
+                    None,
+                    None,
+                    Some(10),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Tries::ONE,
+                    false
+                )]
+            ),
+            Point::new(94.0 + 16.0, 40.0)
+        );
+    }
+
+    /// A transition that fires in batches has a row of its box straight
+    /// after the auto-concurrency and before the bodies per thread, written
+    /// as the library's batch writes itself, `batch`, `batch 5..any`,
+    /// `batch 1..10`, `batch 5..10`, and saying what it is in
+    /// petritype-dot's words; one that does not has no such row. The
+    /// inspector repeats it.
+    #[test]
+    fn a_batch_is_a_row_after_the_auto_concurrency_and_before_the_per_thread() {
+        let rows = |batch: Option<Batch>| -> Vec<(String, String, &'static str)> {
+            transition_rows(
+                "Throw",
+                Some(3),
+                batch,
+                Some(10),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false,
+            )
+            .into_iter()
+            .map(|row| (row.text, row.what, row.name))
+            .collect()
+        };
+        let batch = |at_least, at_most| Some(Batch { at_least, at_most });
+        let row = |text: &str, bounds: &str| {
+            (
+                text.to_string(),
+                format!(
+                    "batch firing: each firing does the transition as many times as fit{bounds}, \
+                     as one firing"
+                ),
+                "transition batch",
+            )
+        };
+        for (declared, drawn) in [
+            (batch(1, None), row("batch", "")),
+            (batch(5, None), row("batch 5..any", ", at least 5")),
+            (batch(1, Some(10)), row("batch 1..10", ", at most 10")),
+            (batch(5, Some(10)), row("batch 5..10", ", from 5 to 10")),
+        ] {
+            let rows = rows(declared);
+            let names: Vec<&str> = rows.iter().map(|(_, _, name)| *name).collect();
+            assert_eq!(
+                names,
+                [
+                    "transition name",
+                    "transition auto-concurrency",
+                    "transition batch",
+                    "transition per thread",
+                ],
+                "{declared:?}"
+            );
+            assert_eq!(rows[2], drawn, "{declared:?}");
+        }
+        assert!(
+            rows(None)
+                .iter()
+                .all(|(_, _, name)| *name != "transition batch"),
+            "nothing drawn"
+        );
+        assert!(INSPECTED_ROWS.contains(&"transition batch"));
+    }
+
+    /// A guarded transition is drawn with its guard as one bracketed line
+    /// under its name, whole, the two lines centred on its box together;
+    /// an unguarded one with its name alone at the centre. Every box is the
+    /// layout's transition size, made room in for the widest guard, which
+    /// the layout spaced the nodes for.
+    #[test]
+    fn a_guarded_transition_is_drawn_with_its_guard_under_its_name() {
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::NetRes;
+        use crate::view::ViewIndex;
+
+        let long = "a_guard_whose_name_is_long_enough_to_be_cut_short_if_anything_were";
+        let mut b = NetBuilder::new();
+        let parcels = b.place::<(u32, i64)>("Parcels");
+        let vans = b.place::<(u32, i64)>("Vans");
+        let loaded = b.place::<u32>("Loaded");
+        b.key(parcels, "zone", |parcel: &(u32, i64)| parcel.1);
+        b.key(vans, "zone", |van: &(u32, i64)| van.1);
+        let load = b
+            .transition(
+                "Load",
+                (
+                    TakeArc::new(parcels).named("parcel"),
+                    TakeArc::new(vans).named("van"),
+                ),
+                (loaded.named("loaded"),),
+                |parcel: Lent<(u32, i64)>, _: Lent<(u32, i64)>| (parcel.0,),
+            )
+            .guard(Guard::all_of([
+                Guard::same_key(("parcel", "zone"), ("van", "zone")),
+                Guard::all_of([
+                    Guard::function(
+                        "fits",
+                        ("parcel", "van"),
+                        |_: &(u32, i64), _: &(u32, i64)| true,
+                    ),
+                    Guard::function(long, ("parcel",), |_: &(u32, i64)| true),
+                ]),
+            ]))
+            .id();
+        let unload = b
+            .transition(
+                "Unload",
+                (TakeArc::new(loaded).named("loaded"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let net = b.build().expect("the net builds");
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        app.update();
+        let world = app.world_mut();
+        world.run_system_once(attach_transition_visuals).unwrap();
+        let line = format!("[parcel.zone = van.zone and (fits and {long})]");
+        let size = world.resource::<LayoutRes>().transition_size;
+        assert_eq!(
+            size,
+            Point::new((line.len() * 36).div_ceil(5) as f32 + 16.0, 50.0),
+            "the layout spaced the nodes for the widest box"
+        );
+        let index = world.resource::<ViewIndex>();
+        let (load, unload) = (index.transitions[&load], index.transitions[&unload]);
+        let mut texts = world.query::<(&Text2d, &TextFont, &Name, &Transform, &ChildOf)>();
+        let mut lines = |of: Entity| -> Vec<(String, String, bevy::text::FontSize, f32)> {
+            let mut lines: Vec<_> = texts
+                .iter(world)
+                .filter(|(.., parent)| parent.parent() == of)
+                .map(|(text, font, name, at, _)| {
+                    (
+                        name.as_str().to_string(),
+                        text.0.clone(),
+                        font.font_size,
+                        at.translation.y,
+                    )
+                })
+                .collect();
+            lines.sort_by(|a, b| a.0.cmp(&b.0));
+            lines
+        };
+        let px = bevy::text::FontSize::Px;
+        assert_eq!(
+            lines(load),
+            [
+                ("transition guard".to_string(), line.clone(), px(12.0), -8.4),
+                (
+                    "transition name".to_string(),
+                    "Load".to_string(),
+                    px(14.0),
+                    7.2
+                ),
+            ]
+        );
+        assert_eq!(
+            lines(unload),
+            [(
+                "transition name".to_string(),
+                "Unload".to_string(),
+                px(14.0),
+                0.0
+            )]
+        );
+        for box_of in [load, unload] {
+            let sprite = world.get::<Sprite>(box_of).expect("a box");
+            assert_eq!(sprite.custom_size, Some(size.to_bevy()));
+        }
+    }
+
+    /// A transition whose auto-concurrency is above 1 is drawn with it as a
+    /// row straight after its name, `x3`, before its guard, the rows
+    /// centred on the box together, and the box made room in for three
+    /// rows; at 1 nothing is drawn for it.
+    #[test]
+    fn a_transitions_auto_concurrency_above_one_is_drawn_after_its_name() {
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::NetRes;
+        use crate::view::ViewIndex;
+
+        let mut b = NetBuilder::new();
+        let orders = b.place::<u32>("Orders");
+        let plates = b.place::<u32>("Plates");
+        let served = b.place::<u32>("Served");
+        let cook = b
+            .transition(
+                "Cook",
+                (TakeArc::new(orders).named("order"),),
+                (plates.named("plate"),),
+                |order: Lent<u32>| (*order,),
+            )
+            .auto_concurrency(3)
+            .guard(Guard::function("hot", ("order",), |_: &u32| true))
+            .id();
+        let plate = b
+            .transition(
+                "Plate",
+                (TakeArc::new(plates).named("plate"),),
+                (served.named("served"),),
+                |plate: Lent<u32>| (*plate,),
+            )
+            .auto_concurrency(2)
+            .id();
+        let serve = b
+            .transition(
+                "Serve",
+                (TakeArc::new(served).named("served"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .auto_concurrency(1)
+            .id();
+        let net = b.build().expect("the net builds");
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        app.update();
+        let world = app.world_mut();
+        world.run_system_once(attach_transition_visuals).unwrap();
+        let size = world.resource::<LayoutRes>().transition_size;
+        assert_eq!(
+            size,
+            Point::new(120.0, 54.0),
+            "the configured width, and three rows high"
+        );
+        let index = world.resource::<ViewIndex>();
+        let boxes = [cook, plate, serve].map(|t| index.transitions[&t]);
+        let mut texts = world.query::<(&Text2d, &TextFont, &Name, &Transform, &ChildOf)>();
+        let mut lines = |of: Entity| -> Vec<(String, String, bevy::text::FontSize, f32)> {
+            let mut lines: Vec<_> = texts
+                .iter(world)
+                .filter(|(.., parent)| parent.parent() == of)
+                .map(|(text, font, name, at, _)| {
+                    (
+                        name.as_str().to_string(),
+                        text.0.clone(),
+                        font.font_size,
+                        at.translation.y,
+                    )
+                })
+                .collect();
+            // Top to bottom.
+            lines.sort_by(|a, b| b.3.total_cmp(&a.3));
+            lines
+        };
+        let px = bevy::text::FontSize::Px;
+        let near = |drawn: Vec<(String, String, bevy::text::FontSize, f32)>,
+                    wanted: &[(&str, &str, f32, f32)]| {
+            assert_eq!(drawn.len(), wanted.len(), "{drawn:?}");
+            for (drawn, wanted) in drawn.iter().zip(wanted) {
+                assert_eq!(
+                    (drawn.0.as_str(), drawn.1.as_str(), drawn.2),
+                    (wanted.0, wanted.1, px(wanted.2))
+                );
+                assert!((drawn.3 - wanted.3).abs() < 1e-4, "{drawn:?} at {wanted:?}");
+            }
+        };
+        // Lines of 16.8, 14.4 and 14.4, centred together.
+        near(
+            lines(boxes[0]),
+            &[
+                ("transition name", "Cook", 14.0, 14.4),
+                ("transition auto-concurrency", "x3", 12.0, -1.2),
+                ("transition guard", "[hot]", 12.0, -15.6),
+            ],
+        );
+        near(
+            lines(boxes[1]),
+            &[
+                ("transition name", "Plate", 14.0, 7.2),
+                ("transition auto-concurrency", "x2", 12.0, -8.4),
+            ],
+        );
+        near(lines(boxes[2]), &[("transition name", "Serve", 14.0, 0.0)]);
+        for box_of in boxes {
+            let sprite = world.get::<Sprite>(box_of).expect("a box");
+            assert_eq!(sprite.custom_size, Some(size.to_bevy()));
+        }
+    }
+
+    /// Each transition's rows in a drawn app, top to bottom, by name and
+    /// text, in declaration order.
+    fn rows_drawn(app: &mut App) -> Vec<Vec<(String, String)>> {
+        app.update();
+        let world = app.world_mut();
+        world.run_system_once(attach_transition_visuals).unwrap();
+        let mut boxes: Vec<_> = world
+            .resource::<crate::view::ViewIndex>()
+            .transitions
+            .iter()
+            .map(|(id, entity)| (*id, *entity))
+            .collect();
+        boxes.sort_by_key(|(id, _)| *id);
+        let mut texts = world.query::<(&Text2d, &Name, &Transform, &ChildOf)>();
+        boxes
+            .into_iter()
+            .map(|(_, of)| {
+                let mut rows: Vec<_> = texts
+                    .iter(world)
+                    .filter(|(.., parent)| parent.parent() == of)
+                    .map(|(text, name, at, _)| {
+                        (name.as_str().to_string(), text.0.clone(), at.translation.y)
+                    })
+                    .collect();
+                rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+                rows.into_iter()
+                    .map(|(name, text, _)| (name, text))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A transition's priority other than 0 is drawn as a row after its
+    /// auto-concurrency and before its guard, `priority 5` for a number and
+    /// `priority urgency` for a function, alike for a net in process and a
+    /// net on a runner, whose topology carries it; the default draws
+    /// nothing.
+    #[test]
+    fn a_transitions_priority_is_drawn_after_its_auto_concurrency() {
+        use petritype::{Guard, Lent, NetBuilder, Priority, TakeArc};
+
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{live_on, no_progress, place, transition_with};
+
+        let row = |name: &str, text: &str| (name.to_string(), text.to_string());
+        let wanted = vec![
+            vec![
+                row("transition name", "Cook"),
+                row("transition auto-concurrency", "x2"),
+                row("transition priority", "priority 5"),
+                row("transition guard", "[hot]"),
+            ],
+            vec![
+                row("transition name", "Rush"),
+                row("transition priority", "priority urgency"),
+            ],
+            vec![row("transition name", "Serve")],
+        ];
+
+        let mut b = NetBuilder::new();
+        let orders = b.place::<u32>("Orders");
+        let plates = b.place::<u32>("Plates");
+        b.transition(
+            "Cook",
+            (TakeArc::new(orders).named("order"),),
+            (plates.named("plate"),),
+            |order: Lent<u32>| (*order,),
+        )
+        .auto_concurrency(2)
+        .priority(5.0)
+        .guard(Guard::function("hot", ("order",), |_: &u32| true));
+        b.transition(
+            "Rush",
+            (TakeArc::new(orders).named("order"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .priority(Priority::function("urgency", ("order",), |order: &u32| {
+            f64::from(*order)
+        }));
+        b.transition(
+            "Serve",
+            (TakeArc::new(plates).named("plate"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let net = b.build().expect("the net builds");
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        assert_eq!(rows_drawn(&mut app), wanted, "in process");
+
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Orders"), place("Plates")],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition_with("Cook", serde_json::json!({"auto_concurrency": 2, "priority": 5.0,
+                     "guard": {"function": "hot"}})),
+                    transition_with("Rush", serde_json::json!({"priority": "urgency"})),
+                    transition_with("Serve", serde_json::json!({"auto_concurrency": 1, "priority": 0.0})),
+                ],
+                "arcs": [
+                    {"name": "order", "place": "Orders", "transition": "Cook",
+                     "direction": "in", "does": "take"},
+                    {"name": "plate", "place": "Plates", "transition": "Cook",
+                     "direction": "out", "count": 1},
+                    {"name": "order", "place": "Orders", "transition": "Rush",
+                     "direction": "in", "does": "take"},
+                    {"name": "plate", "place": "Plates", "transition": "Serve",
+                     "direction": "in", "does": "take"},
+                ],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            Theme::default(),
+        );
+        assert_eq!(rows_drawn(&mut app), wanted, "on a runner");
+    }
+
+    /// A whole state, every field the protocol always sends, of a net with
+    /// one place `Orders` and the `transitions` given, each taking an order,
+    /// its topology carrying `extra`'s members too (a `tie_break` there
+    /// replaces the default).
+    fn whole_state(transitions: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let names: Vec<String> = transitions
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|t| t["name"].as_str().expect("a name").to_string())
+            .collect();
+        let arcs: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                json!({"name": "order", "place": "Orders", "transition": name,
+                       "direction": "in", "does": "take"})
+            })
+            .collect();
+        let states: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    json!({"switched_on": true, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                                      "enabling_degree": 0, "waiting_for_free_token": false,
+                                      "firable": false, "waiting_for_thread": false,
+                                      "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}}),
+                )
+            })
+            .collect();
+        let mut topology = json!({
+            "places": [{"name": "Orders", "type_name": "u32", "serializable": true}],
+            "transitions": transitions, "arcs": arcs, "tie_break": "first_declared",
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            topology[key] = value.clone();
+        }
+        json!({
+            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": topology,
+            "transitions": states,
+            "marking": {"places": {"Orders": {"count": 0, "tokens": []}}},
+            "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                         "last_landed": null, "last_progress_at": null},
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        })
+    }
+
+    /// How many of a transition's bodies share one of a run's threads,
+    /// other than 1, is drawn as a row straight after its auto-concurrency
+    /// and before its priority, `10 per thread`, alike for a net in process
+    /// and a net on a runner, whose topology carries it; 1 draws nothing.
+    #[test]
+    fn a_transitions_per_thread_is_drawn_after_its_auto_concurrency() {
+        use petritype::{Lent, NetBuilder, TakeArc};
+        use serde_json::json;
+
+        use crate::mirror::NetRes;
+        use crate::remote::testing::live_on;
+
+        let row = |name: &str, text: &str| (name.to_string(), text.to_string());
+        let wanted = vec![
+            vec![
+                row("transition name", "Dry"),
+                row("transition auto-concurrency", "x3"),
+                row("transition per thread", "10 per thread"),
+                row("transition priority", "priority 5"),
+            ],
+            vec![
+                row("transition name", "Fire"),
+                row("transition per thread", "2 per thread"),
+            ],
+            vec![row("transition name", "Glaze")],
+        ];
+
+        let mut b = NetBuilder::new();
+        let orders = b.place::<u32>("Orders");
+        b.transition(
+            "Dry",
+            (TakeArc::new(orders).named("order"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .auto_concurrency(3)
+        .per_thread(10)
+        .priority(5.0);
+        b.transition(
+            "Fire",
+            (TakeArc::new(orders).named("order"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .per_thread(2);
+        b.transition(
+            "Glaze",
+            (TakeArc::new(orders).named("order"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .per_thread(1);
+        let net = b.build().expect("the net builds");
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        assert_eq!(rows_drawn(&mut app), wanted, "in process");
+
+        let declared = |name: &str, firings: u32, bodies: u32, priority: f64| {
+            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                   "auto_concurrency": firings, "per_thread": bodies, "priority": priority})
+        };
+        let (remote, _handle) = live_on(whole_state(
+            json!([
+                declared("Dry", 3, 10, 5.0),
+                declared("Fire", 1, 2, 0.0),
+                declared("Glaze", 1, 1, 0.0)
+            ]),
+            json!({}),
+        ));
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            Theme::default(),
+        );
+        assert_eq!(rows_drawn(&mut app), wanted, "on a runner");
+    }
+
+    /// `selector: pick` alone for a net with a selector, `ties: last
+    /// declared` or `ties: round robin` for one without that breaks ties
+    /// otherwise than by the first declared, and nothing for the default;
+    /// a word this version does not know is written as it came.
+    #[test]
+    fn a_nets_conflict_caption_names_its_selector_or_a_tie_break_other_than_the_default() {
+        use crate::reader::TieBreakSummary;
+        let caption = conflict_caption;
+        assert_eq!(caption(&TieBreakSummary::FirstDeclared, None), None);
+        assert_eq!(
+            caption(&TieBreakSummary::LastDeclared, None).as_deref(),
+            Some("ties: last declared")
+        );
+        assert_eq!(
+            caption(&TieBreakSummary::RoundRobin, None).as_deref(),
+            Some("ties: round robin")
+        );
+        assert_eq!(
+            caption(&TieBreakSummary::LastDeclared, Some("prefer_urgent")).as_deref(),
+            Some("selector: prefer_urgent"),
+            "the tie-break unused"
+        );
+        assert_eq!(
+            caption(&TieBreakSummary::Other("coin_flip".into()), None).as_deref(),
+            Some("ties: coin flip")
+        );
+    }
+
+    /// The caption of the net on the canvas, the text of each
+    /// [`NetCaption`] there, and where it stands against the lowest box.
+    fn canvas_caption(app: &mut App) -> Option<(String, f32, f32)> {
+        app.update();
+        let world = app.world_mut();
+        world.run_system_once(attach_caption_visuals).unwrap();
+        let lowest = world
+            .query_filtered::<&Transform, (With<TransitionView>, Without<InPane>)>()
+            .iter(world)
+            .map(|at| at.translation.y)
+            .fold(f32::INFINITY, f32::min);
+        let half = world.resource::<LayoutRes>().transition_size.y / 2.0;
+        let mut captions =
+            world.query_filtered::<(&Text2d, &Transform), (With<NetCaption>, Without<InPane>)>();
+        let found: Vec<_> = captions
+            .iter(world)
+            .map(|(text, at)| (text.0.clone(), at.translation.y, lowest - half))
+            .collect();
+        assert!(found.len() <= 1, "one caption at most: {found:?}");
+        found.into_iter().next()
+    }
+
+    /// A net that settles a conflict otherwise than by the first declared
+    /// with no selector has one caption line under its drawing, the same
+    /// for a net in process and a net on a runner, whose topology carries
+    /// its `tie_break` and `selector`; the default draws none.
+    #[test]
+    fn a_nets_caption_under_its_drawing_says_how_it_settles_a_conflict() {
+        use petritype::{Lent, NetBuilder, Offered, Selector, TakeArc, TieBreak};
+        use serde_json::json;
+
+        use crate::mirror::NetRes;
+        use crate::remote::testing::live_on;
+
+        let in_process = |tie_break: Option<TieBreak>, selector: bool| {
+            let mut b = NetBuilder::new();
+            let orders = b.place::<u32>("Orders");
+            for name in ["Cook", "Serve"] {
+                b.transition(
+                    name,
+                    (TakeArc::new(orders).named("order"),),
+                    (),
+                    |_: Lent<u32>| {},
+                );
+            }
+            if let Some(tie_break) = tie_break {
+                b.tie_break(tie_break);
+            }
+            if selector {
+                b.selector(Selector::function("pick", (), |offered: &[Offered]| {
+                    offered.first().map(|o| o.transition)
+                }));
+            }
+            let net = b.build().expect("the net builds");
+            let mut app = drawn_app_of(
+                move |app| {
+                    app.insert_resource(NetRes(net));
+                },
+                Theme::default(),
+            );
+            canvas_caption(&mut app)
+        };
+        let on_a_runner = |extra: serde_json::Value| {
+            let declared = |name: &str| {
+                json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                       "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
+            };
+            let (remote, _handle) = live_on(whole_state(
+                json!([declared("Cook"), declared("Serve")]),
+                extra,
+            ));
+            let mut app = drawn_app_of(
+                move |app| {
+                    app.insert_resource(remote);
+                },
+                Theme::default(),
+            );
+            canvas_caption(&mut app)
+        };
+        let text = |found: Option<(String, f32, f32)>| {
+            if let Some((_, y, bottom)) = &found {
+                assert!(y < bottom, "{found:?}: under the lowest box");
+            }
+            found.map(|(text, _, _)| text)
+        };
+
+        assert_eq!(text(in_process(None, false)), None);
+        assert_eq!(text(in_process(Some(TieBreak::FirstDeclared), false)), None);
+        assert_eq!(
+            text(in_process(Some(TieBreak::LastDeclared), false)).as_deref(),
+            Some("ties: last declared")
+        );
+        assert_eq!(
+            text(in_process(Some(TieBreak::RoundRobin), false)).as_deref(),
+            Some("ties: round robin")
+        );
+        assert_eq!(
+            text(in_process(Some(TieBreak::LastDeclared), true)).as_deref(),
+            Some("selector: pick")
+        );
+
+        assert_eq!(text(on_a_runner(json!({}))), None);
+        assert_eq!(
+            text(on_a_runner(json!({"tie_break": "last_declared"}))).as_deref(),
+            Some("ties: last declared")
+        );
+        assert_eq!(
+            text(on_a_runner(json!({"tie_break": "round_robin"}))).as_deref(),
+            Some("ties: round robin")
+        );
+        assert_eq!(
+            text(on_a_runner(
+                json!({"tie_break": "last_declared", "selector": "prefer_urgent"})
+            ))
+            .as_deref(),
+            Some("selector: prefer_urgent")
+        );
+    }
+
+    /// The outline of a transition that is enabled and not launching: three
+    /// closed rectangles a unit apart in the colour given, the outermost a
+    /// unit inside its box, so that the band runs along the inside of its
+    /// edge; the colour is the enabled fill, opaque, and the box is filled
+    /// as an idle one is.
+    #[test]
+    fn a_waiting_transition_is_outlined_inside_its_box_in_the_enabled_colour() {
+        let (centre, size) = (Vec2::new(10.0, -5.0), Vec2::new(80.0, 40.0));
+        let mut gizmos = GizmoBuffer::<ArcGizmos, ()>::new();
+        let palette = Palette::LIGHT;
+        let colour = waiting_colour(&palette);
+        assert_eq!(colour, palette.transition_enabled.with_alpha(1.0));
+        waiting_outline(&mut gizmos, centre, size, colour);
+        let strips = strips_of(&gizmos);
+        assert_eq!(strips.len(), 3, "{strips:?}");
+        for (strip, inset) in strips.iter().zip([1.0, 2.0, 3.0]) {
+            let half = size / 2.0 - Vec2::splat(inset);
+            for point in strip {
+                let off = (*point - centre).abs();
+                assert!(
+                    (off.x - half.x).abs() < 1e-3 || (off.y - half.y).abs() < 1e-3,
+                    "{point} on the rectangle {inset} inside"
+                );
+                assert!(off.x <= half.x + 1e-3 && off.y <= half.y + 1e-3);
+            }
+        }
+        let wanted = LinearRgba::from(colour);
+        assert!(
+            gizmos
+                .strip_colors
+                .iter()
+                .all(|c| c.red.is_nan() || *c == wanted)
+        );
+        assert_eq!(
+            transition_colour(&palette, TransitionState::Waiting),
+            palette.transition_idle
+        );
+    }
+
+    /// A net drawn in a pane, here the side panel's view of a net a token
+    /// carries, is drawn as the canvas draws its net: its caption under it,
+    /// a transition that is enabled and not launching waiting, and `still
+    /// running` under the box of a transition whose abandoned function
+    /// runs; the canvas's net, with a selector, has its own caption.
+    #[test]
+    fn a_net_in_a_pane_has_its_caption_its_waiting_look_and_its_still_running_mark() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use petritype::{Lent, Net, NetBuilder, Offered, Selector, TakeArc, TieBreak};
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&gate);
+        let mut shop = NetBuilder::new();
+        let rack = shop.place::<u32>("Rack");
+        let shelf = shop.place::<u32>("Shelf");
+        let jobs = shop.place::<u32>("Jobs");
+        shop.seed(rack, [1]);
+        let dry = shop
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (shelf.named("pot").passing_on("pot"),),
+                move |pot: Lent<u32>| {
+                    while !held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    (pot.pass_on(),)
+                },
+            )
+            .real_time_limit(Duration::from_millis(20))
+            .id();
+        let glaze = shop
+            .transition(
+                "Glaze",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .priority(1.0)
+            .id();
+        let wash = shop
+            .transition(
+                "Wash",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        shop.tie_break(TieBreak::LastDeclared).exposed();
+        let mut shop = shop.build().expect("the shop builds");
+        shop.fire_with(dry, petritype::Launch::WAIT)
+            .expect("Dry launches");
+        assert_eq!(shop.abandoned().len(), 1, "Dry's function runs on");
+        // The jobs come once Dry has timed out, which Glaze would outrank.
+        shop.put(jobs, 1);
+        shop.put(jobs, 2);
+
+        let mut b = NetBuilder::new();
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(desk, [shop]);
+        b.selector(Selector::function("pick", (), |offered: &[Offered]| {
+            offered.first().map(|o| o.transition)
+        }));
+        let mut app = ringed_app(b.build().expect("the net builds"));
+        let (token, _, _) = drawn_tokens(&mut app, None, desk.id())[0];
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: desk.id(),
+            token,
+        };
+        for _ in 0..3 {
+            app.update();
+        }
+        let pane = app
+            .world()
+            .resource::<SidePanel>()
+            .pane()
+            .expect("the panel's pane");
+        let world = app.world_mut();
+        world.run_system_once(attach_caption_visuals).unwrap();
+        world.run_system_once(mark_still_running).unwrap();
+        let mut captions = world.query_filtered::<(&Text2d, Option<&InPane>), With<NetCaption>>();
+        let mut found: Vec<_> = captions
+            .iter(world)
+            .map(|(text, in_pane)| (text.0.clone(), in_pane.map(|p| p.0)))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("selector: pick".to_string(), None),
+                ("ties: last declared".to_string(), Some(pane))
+            ]
+        );
+        let boxes = world
+            .get::<Pane>(pane)
+            .expect("a pane")
+            .index()
+            .transitions
+            .clone();
+        let state = |id| {
+            world
+                .get::<TransitionView>(boxes[&id])
+                .expect("a box")
+                .state
+        };
+        assert_eq!(state(wash), TransitionState::Waiting, "outranked by Glaze");
+        assert_eq!(state(glaze), TransitionState::Enabled);
+        let mut marks = world.query_filtered::<(&Text2d, &ChildOf), With<StillRunningMark>>();
+        let marks: Vec<_> = marks
+            .iter(world)
+            .map(|(text, parent)| (text.0.clone(), parent.parent()))
+            .collect();
+        assert_eq!(marks, [(STILL_RUNNING.to_string(), boxes[&dry])]);
+        gate.store(true, Ordering::SeqCst);
+    }
+
     #[test]
     fn a_groups_title_and_its_nodes_names_are_drawn_whole() {
         use serde_json::json;
 
-        use crate::remote::testing::live_on;
+        use crate::remote::testing::{live_on, no_progress, transition_with};
         use crate::view::ViewIndex;
 
         // No character in a name means anything: the slashes stay, and the
@@ -3486,22 +6598,25 @@ mod tests {
         // empty name at build, so the net comes over a connection, as a
         // runner from before they did could send it.
         let (remote, _handle) = live_on(json!({
-            "protocol_version": 2, "runtime": "python", "net": "walk", "generation": 1,
+            "protocol_version": 3, "runtime": "python", "net": "walk", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "groups": ["Walk/Eat", ""],
                 "places": [
-                    {"name": "Walk/Trail", "group": "Walk/Eat"},
-                    {"name": "Walk Paid", "group": ""},
+                    {"name": "Walk/Trail", "type_name": null, "serializable": false, "group": "Walk/Eat"},
+                    {"name": "Walk Paid", "type_name": null, "serializable": false, "group": ""},
                 ],
-                "transitions": [{"name": "Walk/Leg", "group": "Walk/Eat"}],
-                "edges": [
-                    {"place": "Walk/Trail", "transition": "Walk/Leg", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Walk Paid", "transition": "Walk/Leg", "direction": "out"},
+                "tie_break": "first_declared",
+                "transitions": [transition_with("Walk/Leg", serde_json::json!({"group": "Walk/Eat"}))],
+                "arcs": [
+                    {"name": "walk_trail", "place": "Walk/Trail", "transition": "Walk/Leg",
+                     "direction": "in", "does": "take"},
+                    {"name": "walk_paid", "place": "Walk Paid", "transition": "Walk/Leg",
+                     "direction": "out", "count": 1},
                 ],
             },
             "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -3549,7 +6664,7 @@ mod tests {
 
     #[test]
     fn a_closed_groups_box_is_filled_titled_and_counts_its_tokens_live_and_from_the_history() {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
 
         use crate::mirror::NetRes;
         use crate::thumbnail::History;
@@ -3563,8 +6678,13 @@ mod tests {
         let on_road = b.place::<u32>("On Road");
         b.in_group(road, on_road);
         b.seed(home, [1, 2, 3]);
-        b.transition("Leave", (TakeEdge(home),), (on_road,), |n: u32| (n,))
-            .group(road);
+        b.transition(
+            "Leave",
+            (TakeArc::new(home).named("n"),),
+            (on_road.named("on_road").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        )
+        .group(road);
         let mut app = drawn_app(b.build().expect("the net builds"));
         app.init_resource::<Assets<Mesh>>().add_systems(
             Update,
@@ -3601,15 +6721,16 @@ mod tests {
             app.world_mut()
                 .resource_mut::<NetRes>()
                 .0
-                .step()
+                .fire_with(None, petritype::Launch::WAIT)
                 .expect("Leave fires");
             app.update();
         }
         app.update();
         assert_eq!(texts(&mut app), shown("Road", "2 tokens"));
 
-        // The history at its first entry: the box counts what the fold has
-        // there, one, and the live count again when it stops.
+        // The history at its first landing: the box counts what the fold
+        // has there, one, and the live count again when it stops; at the
+        // launch before it, none yet.
         {
             let mut history = app.world_mut().resource_mut::<History>();
             history.toggle();
@@ -3623,6 +6744,9 @@ mod tests {
             .0;
         app.world_mut().resource_mut::<History>().seek(first);
         app.update();
+        assert_eq!(texts(&mut app), shown("Road", "0 tokens"));
+        app.world_mut().resource_mut::<History>().seek(first + 1);
+        app.update();
         assert_eq!(texts(&mut app), shown("Road", "1 token"));
         app.world_mut().resource_mut::<History>().toggle();
         app.update();
@@ -3631,7 +6755,7 @@ mod tests {
 
     #[test]
     fn a_closed_groups_box_takes_the_mark_the_history_gives_the_transitions_hidden_in_it() {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
 
         use crate::mirror::NetRes;
         use crate::thumbnail::{Drawing, History};
@@ -3645,8 +6769,19 @@ mod tests {
         let on_road = b.place::<u32>("On Road");
         b.in_group(road, on_road);
         b.seed(home, [1, 2, 3]);
+        // Each Leave waits at the gate, so that the third stays in flight.
+        let gate = crate::gate::Gate::default();
+        let leaving = gate.clone();
         let leave = b
-            .transition("Leave", (TakeEdge(home),), (on_road,), |n: u32| (n,))
+            .transition(
+                "Leave",
+                (TakeArc::new(home).named("n"),),
+                (on_road.named("on_road").passing_on("n"),),
+                move |n: Lent<u32>| {
+                    leaving.wait();
+                    (n.pass_on(),)
+                },
+            )
             .group(road)
             .id();
         let mut app = drawn_app(b.build().expect("the net builds"));
@@ -3681,11 +6816,12 @@ mod tests {
         assert_eq!(fill(&app), (idle.clone(), at_rest), "live, a place's fill");
 
         // Two fired, then a third launched and in flight.
+        gate.let_through(2);
         for _ in 0..2 {
             app.world_mut()
                 .resource_mut::<NetRes>()
                 .0
-                .step()
+                .fire_with(None, petritype::Launch::WAIT)
                 .expect("Leave fires");
             app.update();
         }
@@ -3693,8 +6829,9 @@ mod tests {
             .world_mut()
             .resource_mut::<NetRes>()
             .0
-            .launch(leave)
-            .expect("Leave can fire");
+            .fire(leave)
+            .expect("Leave can fire")
+            .expect("named");
         app.update();
         {
             let mut history = app.world_mut().resource_mut::<History>();
@@ -3736,7 +6873,7 @@ mod tests {
                         .unwrap()
                         .get(k)
                         .map(|logged| &logged.entry),
-                    Some(petritype_activity::Entry::Fired { .. })
+                    Some(petritype_activity::Entry::Landed { .. })
                 )
             })
             .expect("a firing before the launch");
@@ -3752,46 +6889,14 @@ mod tests {
         app.world_mut().resource_mut::<History>().toggle();
         app.update();
         assert_eq!(fill(&app), (idle, at_rest));
-        let completed = firing.run();
-        app.world_mut()
+        gate.open();
+        let landed = app
+            .world_mut()
             .resource_mut::<NetRes>()
             .0
-            .distribute(completed)
+            .wait(&[firing])
             .unwrap();
-    }
-
-    #[test]
-    fn a_hollow_head_is_drawn_in_its_edges_colour_in_either_theme() {
-        let edge = |kind| EdgeView {
-            from: Entity::PLACEHOLDER,
-            to: Entity::PLACEHOLDER,
-            kind: EdgeViewKind::Input(kind),
-            back: false,
-            cross_group: false,
-            fan: crate::Fan::LONE,
-        };
-        let points = [Vec2::new(0.0, 100.0), Vec2::ZERO];
-        for theme in [Theme::Light, Theme::Dark] {
-            let palette = theme.palette();
-            for (kind, expected) in [
-                (EdgeKind::Drain, palette.edge),
-                (EdgeKind::TakeAll, palette.edge),
-                (EdgeKind::Survey, palette.edge_read),
-                (EdgeKind::Snapshot, palette.edge_read),
-                (EdgeKind::ReadAll, palette.edge_read),
-                (EdgeKind::Read, palette.edge_read),
-                (EdgeKind::ReadWhere, palette.edge_read),
-            ] {
-                let colour = edge_colour(&palette, &edge(kind));
-                assert_eq!(colour, expected, "{theme:?} {kind:?}");
-                let (_, colours) = drawn_lines(edge(kind).kind, &points, colour);
-                assert!(!colours.is_empty());
-                assert!(
-                    colours.iter().all(|c| *c == LinearRgba::from(expected)),
-                    "{theme:?} {kind:?}: every stroke in the edge's colour, none in the page's"
-                );
-            }
-        }
+        assert!(landed[0].landed());
     }
 
     fn visibility(world: &World, entity: Entity) -> Visibility {
@@ -3847,29 +6952,32 @@ mod tests {
     }
 
     #[test]
-    fn a_place_filled_by_its_token_takes_its_one_tokens_colour_and_loses_it_with_two_or_none() {
+    fn a_place_filled_by_its_token_takes_its_one_tokens_fill_and_loses_it_with_two_or_none() {
         use crate::mirror::MirrorPlugin;
-        use crate::remote::testing::live_on;
+        use crate::remote::testing::{live_on, no_progress, transition};
         use crate::view::ViewIndex;
         use serde_json::json;
         let state = json!({
-            "protocol_version": 2, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "traffic-light", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
-                    {"name": "Light", "type_name": "Colour", "style": {"fill": "token"}},
-                    {"name": "Waiting", "type_name": "String"},
+                    {"name": "Light", "serializable": false, "type_name": "Colour", "style": {"fill": "token"}},
+                    {"name": "Waiting", "serializable": false, "type_name": "String"},
                 ],
-                "transitions": [{"name": "Change"}],
-                "edges": [
-                    {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
-                    {"place": "Light", "transition": "Change", "direction": "out"},
+                "tie_break": "first_declared",
+                "transitions": [transition("Change")],
+                "arcs": [
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "in",
+                     "does": "take"},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "out", "count": 1},
                 ],
             },
             "marking": {"places": {
-                "Light": {"count": 1, "tokens": [{"id": "1", "label": "\"red\"", "color": "#ff6347"}]},
-                "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "\"Car 1\"", "color": "#ff6347"}]},
+                "Light": {"count": 1, "tokens": [{"id": "1", "label": "\"red\"", "fill": "#ff6347"}]},
+                "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "\"Car 1\"", "fill": "#ff6347"}]},
             }},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let (remote, handle) = live_on(state);
         let mut app = App::new();
@@ -3941,7 +7049,7 @@ mod tests {
         notify(
             &mut app,
             "added",
-            json!({"place": "Light", "id": "3", "label": "\"green\"", "color": "#32cd32",
+            json!({"place": "Light", "id": "3", "label": "\"green\"", "fill": "#32cd32",
                    "marking_version": 4, "running": false}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "two tokens");
@@ -3959,14 +7067,14 @@ mod tests {
             json!({"place": "Light", "id": "3", "marking_version": 6, "running": false}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "empty");
-        // One without a colour: the theme's fill.
+        // One without a fill: the theme's fill.
         notify(
             &mut app,
             "added",
             json!({"place": "Light", "id": "4", "label": "\"off\"",
                    "marking_version": 7, "running": false}),
         );
-        assert_eq!(fill(&mut app, light).0, idle, "a token without a colour");
+        assert_eq!(fill(&mut app, light).0, idle, "a token without a fill");
         // Red again, the material it had: one per colour.
         notify(
             &mut app,
@@ -3976,7 +7084,7 @@ mod tests {
         notify(
             &mut app,
             "added",
-            json!({"place": "Light", "id": "5", "label": "\"red\"", "color": "#ff6347",
+            json!({"place": "Light", "id": "5", "label": "\"red\"", "fill": "#ff6347",
                    "marking_version": 9, "running": false}),
         );
         assert_eq!(fill(&mut app, light).0, red, "one material per colour");
@@ -4009,15 +7117,20 @@ mod tests {
      {
         use bevy::time::TimeUpdateStrategy;
         use petritype::style::Rgb;
-        use petritype::{NetBuilder, TakeEdge, TransitionId};
+        use petritype::{Lent, NetBuilder, TakeArc, TransitionId};
 
         use crate::mirror::{MirrorPlugin, NetRes};
         use crate::run::{Executor, Pace, RunMode};
         use crate::thumbnail::{Activities, ThumbnailPlugin, cell_palette};
         use crate::view::ViewIndex;
 
-        // `Loop` passes a token round `Ring` for ever, which keeps Activate
-        // running; `Once` fires once; `Never` waits on an empty `Dry`.
+        // `Loop` would pass a token round `Ring` for ever; its body waits at
+        // the gate, so that it stays in flight and keeps Activate running.
+        // `Once` fires once; `Never` waits on an empty `Dry`. The bodies run
+        // on threads: a frame that waits for them lands them within it, and
+        // nothing is in flight when it ends.
+        let gate = crate::gate::Gate::default();
+        let circling = gate.clone();
         let mut b = NetBuilder::new();
         let ring = b.place::<u32>("Ring");
         let source = b.place::<u32>("Source");
@@ -4026,13 +7139,31 @@ mod tests {
         b.seed(ring, [1]);
         b.seed(source, [1]);
         let looping = b
-            .transition("Loop", (TakeEdge(ring),), (ring,), |n: u32| (n,))
+            .transition(
+                "Loop",
+                (TakeArc::new(ring).named("n"),),
+                (ring.named("ring").passing_on("n"),),
+                move |n: Lent<u32>| {
+                    circling.wait();
+                    (n.pass_on(),)
+                },
+            )
             .id();
         let once = b
-            .transition("Once", (TakeEdge(source),), (sink,), |n: u32| (n,))
+            .transition(
+                "Once",
+                (TakeArc::new(source).named("n"),),
+                (sink.named("sink").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            )
             .id();
         let never = b
-            .transition("Never", (TakeEdge(dry),), (sink,), |n: u32| (n,))
+            .transition(
+                "Never",
+                (TakeArc::new(dry).named("n"),),
+                (sink.named("sink").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            )
             .id();
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -4041,7 +7172,7 @@ mod tests {
             )))
             .add_plugins((MirrorPlugin, ThumbnailPlugin))
             .insert_resource(NetRes(b.build().expect("the net builds")))
-            .insert_resource(Executor::Inline)
+            .insert_resource(Executor::Threads)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
@@ -4058,6 +7189,20 @@ mod tests {
         for _ in 0..6 {
             app.update();
         }
+        let started = std::time::Instant::now();
+        while app
+            .world()
+            .resource::<NetRes>()
+            .0
+            .transition_counts(once)
+            .landed
+            == 0
+        {
+            assert!(started.elapsed() < Duration::from_secs(2), "Once lands");
+            std::thread::sleep(Duration::from_millis(1));
+            app.update();
+        }
+        app.update();
         assert_eq!(*app.world().resource::<RunMode>(), RunMode::Activate);
         let drawn = |app: &App, id: TransitionId| {
             let entity = app.world().resource::<ViewIndex>().transitions[&id];
@@ -4133,20 +7278,31 @@ mod tests {
                 "{id:?} as before"
             );
         }
+        gate.open();
     }
 
     // ----- the drawing following the history -------------------------------------
 
     /// `A -> Move -> B -> Pass -> C`, `seed` tokens in `A`.
     fn chain(seed: u32) -> petritype::Net {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         let mut b = NetBuilder::new();
         let a = b.place::<u32>("A");
         let b_place = b.place::<u32>("B");
         let c = b.place::<u32>("C");
         b.seed(a, 1..=seed);
-        b.transition("Move", (TakeEdge(a),), (b_place,), |n: u32| (n,));
-        b.transition("Pass", (TakeEdge(b_place),), (c,), |n: u32| (n,));
+        b.transition(
+            "Move",
+            (TakeArc::new(a).named("n"),),
+            (b_place.named("b_place").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
+        b.transition(
+            "Pass",
+            (TakeArc::new(b_place).named("n"),),
+            (c.named("c").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         b.build().expect("the net builds")
     }
 
@@ -4196,7 +7352,7 @@ mod tests {
             .init_resource::<Assets<Image>>()
             .add_plugins((MirrorPlugin, ThumbnailPlugin));
         source(&mut app);
-        app.insert_resource(Executor::Inline)
+        app.insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
@@ -4293,7 +7449,7 @@ mod tests {
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
-            .step()
+            .fire_with(None, petritype::Launch::WAIT)
             .expect("Move fires");
         // Three frames on, less than a dwell.
         for _ in 0..3 {
@@ -4328,11 +7484,18 @@ mod tests {
             .clone();
         let theme = Theme::default();
         let (palette, colours) = (theme.palette(), drawing_palette(theme));
-        // The entry shown is Move's firing: its places in the input and the
-        // output colour, as live; every other place from the fold.
-        let lit = [palette.place_input, palette.place_output];
-        assert_eq!(&places[..2], &lit, "A taken from, B put into");
+        // The entry shown is Move's landing: B, put into, in the output
+        // colour, as live; A, taken from at its launch, from the fold; and
+        // every other place from the fold within a dwell of the live
+        // colour.
+        assert_eq!(places[1], palette.place_output, "B put into");
         let index = app.world().resource::<ViewIndex>();
+        let a = index.place_order[0];
+        assert_eq!(
+            places[0],
+            Drawing::History(&fold).place_colour(a, &colours),
+            "A from the fold"
+        );
         for (k, id) in index.place_order.iter().enumerate().skip(2) {
             let shown = Drawing::History(&fold).place_colour(*id, &colours);
             assert_eq!(places[k], shown, "{id:?} is drawn from the fold");
@@ -4374,12 +7537,12 @@ mod tests {
         use crate::thumbnail::{History, RecordSettings};
 
         let mut app = drawn_app(chain(2));
-        // Two firings in one piece, then a staged one under Repeat Step.
+        // Two steps, then a firing under Repeat Fire.
         for _ in 0..2 {
             app.world_mut()
                 .resource_mut::<NetRes>()
                 .0
-                .step()
+                .fire_with(None, petritype::Launch::WAIT)
                 .expect("it fires");
             app.update();
         }
@@ -4401,11 +7564,18 @@ mod tests {
             .range()
             .expect("a range")
             .0;
+        // At Move's first launch: in flight in the fold, in the running
+        // colour, its token gone from A and not yet in B.
         app.world_mut().resource_mut::<History>().seek(first);
         app.update();
-        // After Move's first firing: one token in A and one in B, and
-        // Move at full brightness; Pass, fireable now, at rest in the idle
-        // grey, since the fold does not know what can fire.
+        let (_, transitions, counts) = drawn(&mut app);
+        assert_eq!(counts, ["1 token", "0 tokens", "0 tokens"]);
+        assert_eq!(transitions[0], palette.transition_running, "Move in flight");
+        // At its landing: one token in A and one in B, and Move at full
+        // brightness; Pass, enabled now, at rest in the idle grey, since
+        // the fold does not know what can fire.
+        app.world_mut().resource_mut::<History>().seek(first + 1);
+        app.update();
         let (_, transitions, counts) = drawn(&mut app);
         assert_eq!(counts, ["1 token", "1 token", "0 tokens"]);
         assert_eq!(transitions[0], brightest, "Move at its brightest");
@@ -4418,14 +7588,11 @@ mod tests {
             )
             .expect("Pass's view")
             .state;
-        assert_eq!(
-            live_pass,
-            TransitionState::Fireable,
-            "live, Pass could fire"
-        );
+        assert_eq!(live_pass, TransitionState::Enabled, "live, Pass could fire");
 
-        // One on: the second firing at its brightest, and the first a dwell
-        // dimmer unless it is the same transition.
+        // Two on, the second firing's landing: it at its brightest, and the
+        // first a dwell dimmer unless it is the same transition.
+        app.world_mut().resource_mut::<History>().step_forward();
         app.world_mut().resource_mut::<History>().step_forward();
         app.update();
         let (_, after, counts) = drawn(&mut app);
@@ -4437,14 +7604,14 @@ mod tests {
             "the counts moved"
         );
 
-        // A staged firing: in flight in the fold at its launch, it takes the
-        // running colour.
+        // The firing under Repeat Fire: in flight in the fold at its launch,
+        // it takes the running colour.
         app.world_mut().resource_mut::<History>().toggle();
-        *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
-        let fired = app.world().resource::<NetRes>().0.fired_count();
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+        let fired = app.world().resource::<NetRes>().0.counts().landed;
         for _ in 0..40 {
             app.update();
-            if app.world().resource::<NetRes>().0.fired_count() > fired {
+            if app.world().resource::<NetRes>().0.counts().landed > fired {
                 break;
             }
         }
@@ -4460,13 +7627,14 @@ mod tests {
             let events = history.events().expect("the log's player");
             let (first, last) = history.range().expect("a range");
             (first..=last)
+                .rev()
                 .find(|&k| {
                     matches!(
                         events.get(k).map(|logged| &logged.entry),
                         Some(petritype_activity::Entry::Launched { .. })
                     )
                 })
-                .expect("a launch")
+                .expect("its launch")
         };
         app.world_mut().resource_mut::<History>().seek(launched);
         app.update();
@@ -4557,7 +7725,7 @@ mod tests {
                 app.world_mut()
                     .resource_mut::<NetRes>()
                     .0
-                    .step()
+                    .fire_with(None, petritype::Launch::WAIT)
                     .expect("it fires");
                 app.update();
             }
@@ -4570,36 +7738,53 @@ mod tests {
             }
             app.update();
             let (first, last) = app.world().resource::<History>().range().expect("a range");
-            assert_eq!(last, first + 1, "{theme:?}: two firings in one piece");
+            assert_eq!(
+                last,
+                first + 3,
+                "{theme:?}: two firings, each launched and landed"
+            );
             let fold_colour = |app: &mut App, place: u32| {
                 let mut history = app.world_mut().resource_mut::<History>();
                 let fold = history.fold().expect("a fold").clone();
                 Drawing::History(&fold).place_colour(PlaceId::new(place), &colours)
             };
 
-            // Move's entry: A taken from, B put into, C from the fold; and
-            // so it stays while the history stands still.
+            // Move's launch: A taken from, B and C from the fold; and so it
+            // stays while the history stands still.
             app.world_mut().resource_mut::<History>().seek(first);
             app.update();
-            let c = fold_colour(&mut app, 2);
-            assert_eq!(place_fills(&mut app), [input, output, c], "{theme:?}");
+            let (b, c) = (fold_colour(&mut app, 1), fold_colour(&mut app, 2));
+            assert_eq!(place_fills(&mut app), [input, b, c], "{theme:?}");
             for _ in 0..30 {
                 app.update();
             }
-            let c = fold_colour(&mut app, 2);
+            let (b, c) = (fold_colour(&mut app, 1), fold_colour(&mut app, 2));
             assert_eq!(
                 place_fills(&mut app),
-                [input, output, c],
+                [input, b, c],
                 "{theme:?}: no fade while it stands"
             );
             assert_eq!(thumbnail_pixels(&app), fold_pixels(&mut app, theme));
 
-            // A step on: Pass's places take the colours, and A's are gone.
+            // A step on, its landing: B put into, and A's colour gone.
             app.world_mut().resource_mut::<History>().step_forward();
             app.update();
-            let a = fold_colour(&mut app, 0);
-            assert_eq!(place_fills(&mut app), [a, input, output], "{theme:?}");
+            let (a, c) = (fold_colour(&mut app, 0), fold_colour(&mut app, 2));
+            assert_eq!(place_fills(&mut app), [a, output, c], "{theme:?}");
             assert_ne!(a, input);
+            assert_eq!(thumbnail_pixels(&app), fold_pixels(&mut app, theme));
+
+            // Two on, Pass's launch and landing: its places take the
+            // colours in turn.
+            app.world_mut().resource_mut::<History>().step_forward();
+            app.update();
+            let (a, c) = (fold_colour(&mut app, 0), fold_colour(&mut app, 2));
+            assert_eq!(place_fills(&mut app), [a, input, c], "{theme:?}");
+            app.world_mut().resource_mut::<History>().step_forward();
+            app.update();
+            let (a, b) = (fold_colour(&mut app, 0), fold_colour(&mut app, 1));
+            assert_eq!(place_fills(&mut app), [a, b, output], "{theme:?}");
+            assert_ne!(b, input);
             assert_eq!(thumbnail_pixels(&app), fold_pixels(&mut app, theme));
 
             // By time: every place from the fold, as before.
@@ -4643,32 +7828,32 @@ mod tests {
     #[test]
     fn a_place_filled_by_its_token_takes_the_entrys_colour_and_a_place_both_taken_from_and_put_into_the_output_colour()
      {
-        use petritype::NetBuilder;
         use petritype::style::{PlaceStyle, Rgb, Style};
+        use petritype::{Lent, NetBuilder};
 
         use crate::mirror::NetRes;
         use crate::thumbnail::History;
 
-        // A lamp filled by its one token's colour, which `Change` takes and
+        // A lamp filled by its one token's fill, which `Change` takes and
         // puts back.
         let mut b = NetBuilder::new();
         let lamp = b.place::<String>("Lamp");
         b.seed(lamp, ["red".to_string()]);
         b.style(lamp, |_: &String| {
-            Style::default().with_colour(Rgb(0xff, 0x63, 0x47))
+            Style::default().with_fill(Rgb(0xff, 0x63, 0x47))
         });
         b.place_style(lamp, PlaceStyle::fill_token());
         b.transition(
             "Change",
-            (petritype::TakeEdge(lamp),),
-            (lamp,),
-            |c: String| (c,),
+            (petritype::TakeArc::new(lamp).named("c"),),
+            (lamp.named("lamp").passing_on("c"),),
+            |c: Lent<String>| (c.pass_on(),),
         );
         let mut app = drawn_app(b.build().expect("the lamp builds"));
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
-            .step()
+            .fire_with(None, petritype::Launch::WAIT)
             .expect("it fires");
         app.update();
         {
@@ -4677,7 +7862,8 @@ mod tests {
         }
         app.update();
         // A live firing lights it as taken from and then as put into, the
-        // last winning over its token's colour: so does the entry.
+        // last winning over its token's fill: so does the entry shown, its
+        // landing.
         let palette = Theme::default().palette();
         assert_eq!(place_fills(&mut app), [palette.place_output]);
     }
@@ -4687,7 +7873,7 @@ mod tests {
     /// A yard of five ships, each a net holding two tokens in its `Cargo`,
     /// and a `Gate` with one plain token, which `Leave` takes to `Road`.
     fn yard_of_five() -> petritype::Net {
-        use petritype::{Net, NetBuilder, TakeEdge};
+        use petritype::{Lent, Net, NetBuilder, TakeArc};
         let ships: Vec<Net> = (0..5)
             .map(|_| {
                 let mut ship = NetBuilder::new();
@@ -4702,7 +7888,12 @@ mod tests {
         let road = b.place::<u32>("Road");
         b.seed(yard, ships);
         b.seed(gate, [7]);
-        b.transition("Leave", (TakeEdge(gate),), (road,), |n: u32| (n,));
+        b.transition(
+            "Leave",
+            (TakeArc::new(gate).named("n"),),
+            (road.named("road").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         b.build().expect("the yard builds")
     }
 
@@ -4724,7 +7915,7 @@ mod tests {
             )))
             .add_plugins((MirrorPlugin, ThumbnailPlugin))
             .insert_resource(NetRes(net))
-            .insert_resource(Executor::Inline)
+            .insert_resource(Executor::Blocking)
             .init_resource::<Theme>()
             .init_resource::<PaneHover>()
             .insert_resource(ViewAssets::blank())
@@ -4910,7 +8101,7 @@ mod tests {
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
-            .step()
+            .fire_with(None, petritype::Launch::WAIT)
             .expect("Leave fires");
         app.update();
         app.world_mut().resource_mut::<History>().toggle();
@@ -5029,5 +8220,1687 @@ mod tests {
         let desk_entity = app.world().resource::<ViewIndex>().tokens[&desk_token];
         assert!(ringed(app.world(), desk_entity));
         assert_eq!(badge_on(app.world_mut(), desk_entity).as_deref(), Some("2"));
+    }
+
+    /// The desk: `Approve` waits for its launch, taking from `Inbox` and
+    /// reading `Rules`; `Check` and `Recheck` read the rule, their bodies
+    /// waiting at `gate`.
+    fn desk(gate: &crate::gate::Gate) -> (petritype::Net, [petritype::TransitionId; 3]) {
+        use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let rules = b.place::<u32>("Rules");
+        let done = b.place::<u32>("Done");
+        b.seed(inbox, [7]);
+        b.seed(rules, [1]);
+        let approve = b
+            .transition(
+                "Approve",
+                (
+                    TakeArc::new(inbox).named("order"),
+                    ReadArc::new(rules).named("rule"),
+                ),
+                (done.named("done").passing_on("order"),),
+                |order: Lent<u32>, _: &u32| (order.pass_on(),),
+            )
+            .waits_for_launch()
+            .id();
+        let mut readers = ["Check", "Recheck"].map(|name| {
+            let checking = gate.clone();
+            b.transition(
+                name,
+                (ReadArc::new(rules).named("rule"),),
+                (),
+                move |_: &u32| checking.wait(),
+            )
+            .id()
+        });
+        readers.sort();
+        let net = b.build().expect("the desk builds");
+        (net, [approve, readers[0], readers[1]])
+    }
+
+    /// A transition whose firings wait for their launch has a row saying
+    /// so, after the rest, with what it means on hover; one that does not
+    /// has none; and the box of such a transition in process draws it.
+    #[test]
+    fn a_transition_that_waits_for_its_launch_has_a_row_saying_so() {
+        let texts = |rows: &[BoxRow]| -> Vec<(String, &'static str)> {
+            rows.iter()
+                .map(|row| (row.text.clone(), row.name))
+                .collect()
+        };
+        let rows = transition_rows(
+            "Approve",
+            Some(2),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Tries::ONE,
+            true,
+        );
+        assert_eq!(
+            texts(&rows),
+            [
+                ("Approve".to_string(), "transition name"),
+                ("x2".to_string(), "transition auto-concurrency"),
+                (
+                    "waits for launch".to_string(),
+                    "transition waits for launch"
+                ),
+            ]
+        );
+        assert_eq!(
+            rows[2].what,
+            "a firing chosen is reserved, its tokens taken, and its body runs once it is launched"
+        );
+        assert_eq!(
+            texts(&transition_rows(
+                "Approve",
+                Some(2),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Tries::ONE,
+                false
+            ))
+            .len(),
+            2
+        );
+
+        use crate::mirror::NetRes;
+        let (net, [approve, check, _]) = desk(&crate::gate::Gate::opened());
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        app.update();
+        let world = app.world_mut();
+        world.run_system_once(attach_transition_visuals).unwrap();
+        let index = world.resource::<ViewIndex>();
+        let boxes = [approve, check].map(|t| index.transitions[&t]);
+        let mut named = world.query::<(&Text2d, &Name, &ChildOf)>();
+        let mut rows = |of: Entity| -> Vec<String> {
+            named
+                .iter(world)
+                .filter(|(.., parent)| parent.parent() == of)
+                .filter(|(_, name, _)| name.as_str() == "transition waits for launch")
+                .map(|(text, ..)| text.0.clone())
+                .collect()
+        };
+        assert_eq!(rows(boxes[0]), ["waits for launch"]);
+        assert!(rows(boxes[1]).is_empty());
+    }
+
+    /// The look of a transition with a reservation reads apart from a
+    /// running one's and from every other state's, in either theme, and
+    /// the two rings of a held token read apart from each other (and are
+    /// drawn one dashed, one solid, `draw_held_marks`).
+    #[test]
+    fn a_reservation_has_a_look_of_its_own_and_its_ring_another_than_a_running_firings() {
+        use TransitionState::*;
+        for theme in [Theme::Light, Theme::Dark] {
+            let palette = theme.palette();
+            let reserved = transition_colour(&palette, Reserved);
+            for other in [Idle, Enabled, Selected, Running, Failed, SwitchedOff] {
+                assert_ne!(
+                    reserved,
+                    transition_colour(&palette, other),
+                    "{theme:?} {other:?}"
+                );
+            }
+            assert_ne!(held_colour(&palette, true), held_colour(&palette, false));
+            assert_eq!(held_colour(&palette, true), palette.held_reserved);
+            assert_eq!(held_colour(&palette, false), palette.held_running);
+        }
+    }
+
+    /// A token two firings read shows the number of its holders beside it,
+    /// and hovering it lights the transitions that hold it; once they land
+    /// the number goes and nothing is lit.
+    #[test]
+    fn a_token_more_than_one_firing_holds_shows_how_many_and_its_hover_lights_them() {
+        use crate::inner_views::Hovered;
+        use crate::mirror::NetRes;
+
+        let gate = crate::gate::Gate::default();
+        let (net, [_, check, recheck]) = desk(&gate);
+        let rules = PlaceId::new(1);
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        app.add_systems(
+            Update,
+            (count_holders, light_holders).after(MirrorSystems::Refresh),
+        );
+        app.update();
+        for transition in [check, recheck] {
+            app.world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .fire(transition)
+                .expect("launches");
+        }
+        app.update();
+        let rule = app
+            .world()
+            .resource::<NetRes>()
+            .0
+            .tokens(rules)
+            .next()
+            .expect("the rule")
+            .0;
+        let entity = app.world().resource::<ViewIndex>().tokens[&rule];
+        let count = |world: &mut World| -> Option<String> {
+            let mut counts = world.query::<(&Text2d, &ChildOf, &HeldCount)>();
+            counts
+                .iter(world)
+                .find(|(_, parent, _)| parent.parent() == entity)
+                .map(|(text, ..)| text.0.clone())
+        };
+        // Frames on: the number is put on, and kept.
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(count(app.world_mut()).as_deref(), Some("2"));
+        app.insert_resource(Hovered(Selection::Token {
+            place: rules,
+            token: rule,
+        }));
+        app.update();
+        assert_eq!(app.world().resource::<HoldersLit>().0, [check, recheck]);
+
+        gate.open();
+        let started = std::time::Instant::now();
+        while app.world().resource::<NetRes>().0.counts().landed < 2 {
+            assert!(started.elapsed() < Duration::from_secs(10), "both land");
+            app.update();
+        }
+        for _ in 0..2 {
+            app.update();
+        }
+        assert_eq!(count(app.world_mut()), None);
+        assert!(app.world().resource::<HoldersLit>().0.is_empty());
+    }
+
+    /// The count beside a place counts the tokens drawn there, a token a
+    /// firing reserved took among them, and says how many of them a firing
+    /// holds, for a reservation and for a running firing that reads, so
+    /// that the number and the discs agree; with none held it reads as
+    /// before. In process.
+    #[test]
+    fn the_count_beside_a_place_counts_what_is_drawn_and_how_many_are_held() {
+        use petritype::Launch;
+        use petritype::control::Value;
+
+        use crate::mirror::NetRes;
+
+        let gate = crate::gate::Gate::default();
+        let (net, [approve, check, _]) = desk(&gate);
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::default(),
+        );
+        app.update();
+        let counts = |app: &mut App| drawn(app).2;
+        assert_eq!(counts(&mut app), ["1 token", "1 token", "0 tokens"]);
+        let fire = |app: &mut App, transition| {
+            let firing = app
+                .world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .fire(transition)
+                .expect("chosen")
+                .expect("named");
+            app.update();
+            firing
+        };
+        let reserved = fire(&mut app, approve);
+        assert_eq!(
+            counts(&mut app),
+            ["1 token (1 held)", "1 token (1 held)", "0 tokens"],
+            "the order the reservation took, drawn where it stood, and the rule it reads"
+        );
+        let checking = fire(&mut app, check);
+        assert_eq!(
+            counts(&mut app),
+            ["1 token (1 held)", "1 token (1 held)", "0 tokens"],
+            "a token two firings hold is one held token"
+        );
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .launch_with(reserved.id(), Value::None, Launch::WAIT)
+            .expect("launched");
+        app.update();
+        assert_eq!(
+            counts(&mut app),
+            ["0 tokens", "1 token (1 held)", "1 token"],
+            "landed, the rule still read by Check"
+        );
+        gate.open();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .wait(&[checking])
+            .expect("of this net");
+        app.update();
+        assert_eq!(counts(&mut app), ["0 tokens", "1 token", "1 token"]);
+    }
+
+    /// The same over the wire: the count beside a place counts a token the
+    /// state's reservation took where it stood, and the token it reads as
+    /// held, as the notifications move them.
+    #[test]
+    fn over_the_wire_the_count_beside_a_place_counts_what_is_drawn_and_how_many_are_held() {
+        use crate::remote::testing::{live_on, no_progress, transition, transition_with};
+        use serde_json::json;
+
+        let state = json!({
+            "protocol_version": 3, "runtime": "rust", "net": "desk", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Inbox", "serializable": true, "type_name": "u32"},
+                    {"name": "Rules", "serializable": true, "type_name": "u32"},
+                    {"name": "Done", "serializable": true, "type_name": "u32"},
+                ],
+                "tie_break": "first_declared",
+                "transitions": [transition_with("Approve", json!({"waits_for_launch": true})),
+                                transition("Check")],
+                "arcs": [
+                    {"name": "order", "place": "Inbox", "transition": "Approve", "direction": "in",
+                     "does": "take"},
+                    {"name": "rule", "place": "Rules", "transition": "Approve", "direction": "in",
+                     "does": "read"},
+                    {"name": "done", "place": "Done", "transition": "Approve", "direction": "out", "count": 1},
+                    {"name": "rule", "place": "Rules", "transition": "Check", "direction": "in",
+                     "does": "read"},
+                ],
+            },
+            "marking": {"places": {
+                "Inbox": {"count": 1, "tokens": [{"id": "1", "label": "7"}]},
+                "Rules": {"count": 1, "tokens": [{"id": "2", "label": "1"}]},
+                "Done": {"count": 0, "tokens": []},
+            }},
+            "transitions": {}, "progress": no_progress(), "abandoned": [],
+            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        });
+        let (remote, handle) = live_on(state);
+        let mut app = drawn_app_of(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            Theme::default(),
+        );
+        app.update();
+        let tell = |app: &mut App, method: &str, params: serde_json::Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+            app.update();
+            app.update();
+        };
+        let counts = |app: &mut App| drawn(app).2;
+        assert_eq!(counts(&mut app), ["1 token", "1 token", "0 tokens"]);
+        tell(
+            &mut app,
+            "reserved",
+            json!({"firing": 1, "transition": "Approve", "reserved_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "order", "place": "Inbox", "id": "1", "does": "take"},
+                              {"arc": "rule", "place": "Rules", "id": "2", "does": "read"}],
+                   "marking_version": 4, "running": false}),
+        );
+        assert_eq!(
+            counts(&mut app),
+            ["1 token (1 held)", "1 token (1 held)", "0 tokens"]
+        );
+        tell(
+            &mut app,
+            "launched",
+            json!({"firing": 2, "transition": "Check", "launched_at": "2026-12-08T10:00:01.000Z",
+                   "tokens": [{"arc": "rule", "place": "Rules", "id": "2", "does": "read"}],
+                   "marking_version": 5, "running": false}),
+        );
+        tell(
+            &mut app,
+            "launched",
+            json!({"firing": 1, "transition": "Approve", "launched_at": "2026-12-08T10:00:02.000Z",
+                   "marking_version": 6, "running": false}),
+        );
+        assert_eq!(
+            counts(&mut app),
+            ["0 tokens", "1 token (1 held)", "0 tokens"],
+            "the order gone in at the launch, the rule read by both"
+        );
+        tell(
+            &mut app,
+            "landed",
+            json!({"firing": 1, "transition": "Approve",
+                   "produced": [{"arc": "done", "place": "Done", "id": "3", "label": "7"}],
+                   "duration_ms": 0.1, "marking_version": 7, "running": false}),
+        );
+        tell(
+            &mut app,
+            "landed",
+            json!({"firing": 2, "transition": "Check", "produced": [], "duration_ms": 0.1,
+                   "marking_version": 8, "running": false}),
+        );
+        assert_eq!(counts(&mut app), ["0 tokens", "1 token", "1 token"]);
+    }
+
+    /// The cellar: its subnet `Cellar` keeps a bottle in its port `Rack`,
+    /// which `Inspect`, inside, reads and waits for its launch; `Taste`,
+    /// around it, reads the rack through the port and waits for its launch,
+    /// its body waiting at `gate`. With the subnet place, the window on
+    /// the rack, and the two transitions.
+    fn cellar(
+        gate: &crate::gate::Gate,
+    ) -> (
+        petritype::Net,
+        PlaceId,
+        PlaceId,
+        [petritype::TransitionId; 2],
+    ) {
+        use petritype::{NetBuilder, ReadArc};
+
+        let mut inner = NetBuilder::new();
+        let rack = inner.place::<u32>("Rack");
+        inner.port(rack);
+        inner.seed(rack, [1]);
+        let inspect = inner
+            .transition(
+                "Inspect",
+                (ReadArc::new(rack).named("bottle"),),
+                (),
+                |_: &u32| {},
+            )
+            .waits_for_launch()
+            .id();
+        let inner = inner.build().expect("the cellar builds");
+        let mut b = NetBuilder::new();
+        let cellar = b.subnet_place("Cellar", inner);
+        let window = b.port_of::<u32>(cellar, "Rack");
+        let tasting = gate.clone();
+        let taste = b
+            .transition(
+                "Taste",
+                (ReadArc::new(window).named("bottle"),),
+                (),
+                move |_: &u32| tasting.wait(),
+            )
+            .waits_for_launch()
+            .id();
+        let net = b.build().expect("the house builds");
+        (net, cellar.id(), window.id(), [inspect, taste])
+    }
+
+    /// In a pane, as on the canvas, a token a firing holds is ringed in its
+    /// holders' state, counted beside its place, has the number of its
+    /// holders beside it when more than one, and lights the pane's
+    /// transitions that hold it while it is under the pointer; a holder on
+    /// the other side of the port, a firing of the net around, says whether
+    /// it is reserved, as it does on the canvas of the net around. In
+    /// process.
+    #[test]
+    fn in_a_pane_a_held_token_is_ringed_counted_and_lights_its_holders() {
+        use petritype::control::Value;
+
+        use crate::inner_views::SidePanel;
+        use crate::mirror::NetRes;
+        use crate::pane::Pane;
+        use crate::pane_render::{PaneHoldersLit, attach_pane_visuals, update_pane_counts};
+
+        let gate = crate::gate::Gate::default();
+        let (net, cellar, window, [inspect, taste]) = cellar(&gate);
+        let mut app = ringed_app(net);
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
+            .init_resource::<PaneHoldersLit>()
+            .add_systems(
+                Update,
+                (
+                    (attach_pane_visuals, update_pane_counts).chain(),
+                    crate::pane_render::light_pane_holders,
+                    count_holders,
+                )
+                    .after(MirrorSystems::Refresh),
+            );
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        *app.world_mut().resource_mut::<Selection>() = Selection::Place(cellar);
+        for _ in 0..3 {
+            app.update();
+        }
+        let pane = app
+            .world()
+            .resource::<SidePanel>()
+            .pane()
+            .expect("the panel's pane");
+        let rack = PlaceId::new(0);
+        let [(bottle, in_pane, _)] = drawn_tokens(&mut app, Some(pane), rack)[..] else {
+            panic!("one bottle in the pane");
+        };
+        let mark = |app: &App, entity: Entity| app.world().get::<HeldMark>(entity).cloned();
+        let count = |app: &mut App| -> String {
+            let place = app
+                .world()
+                .get::<Pane>(pane)
+                .expect("a pane")
+                .index()
+                .places[&rack];
+            let mut texts = app
+                .world_mut()
+                .query_filtered::<(&Text2d, &ChildOf), With<PlaceCountText>>();
+            texts
+                .iter(app.world())
+                .find(|(_, parent)| parent.parent() == place)
+                .map(|(text, _)| text.0.clone())
+                .expect("its count")
+        };
+        let holders_shown = |app: &mut App, entity: Entity| -> Option<String> {
+            let mut texts = app
+                .world_mut()
+                .query_filtered::<(&Text2d, &ChildOf), With<HeldCount>>();
+            texts
+                .iter(app.world())
+                .find(|(_, parent)| parent.parent() == entity)
+                .map(|(text, _)| text.0.clone())
+        };
+        assert_eq!(mark(&app, in_pane), None, "free");
+        assert_eq!(count(&mut app), "1 token");
+
+        // Inspect, inside, reserved: the bottle is ringed as a
+        // reservation's in the pane and counted held.
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .subnet_scope(cellar, |inside| inside.fire(inspect))
+            .expect("the cellar")
+            .expect("reserves");
+        for _ in 0..2 {
+            app.update();
+        }
+        assert_eq!(
+            mark(&app, in_pane),
+            Some(HeldMark {
+                reserved: true,
+                holders: 1,
+                transitions: vec![inspect],
+            })
+        );
+        assert_eq!(count(&mut app), "1 token (1 held)");
+        // Under the pointer in the pane, it lights Inspect there.
+        app.world_mut().resource_mut::<PaneHover>().0 = Some((pane, bottle));
+        app.update();
+        assert_eq!(
+            app.world().resource::<PaneHoldersLit>().0,
+            Some((pane, vec![inspect]))
+        );
+
+        // Taste, around it, reserved, reads the bottle through the port: a
+        // holder on the other side, reserved too, and two of them.
+        let tasting = app
+            .world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .fire(taste)
+            .expect("chosen")
+            .expect("reserves");
+        for _ in 0..2 {
+            app.update();
+        }
+        assert_eq!(
+            mark(&app, in_pane),
+            Some(HeldMark {
+                reserved: true,
+                holders: 2,
+                transitions: vec![inspect],
+            }),
+            "both reserved"
+        );
+        assert_eq!(holders_shown(&mut app, in_pane).as_deref(), Some("2"));
+        assert_eq!(count(&mut app), "1 token (1 held)", "one token, held twice");
+        assert_eq!(
+            app.world().resource::<PaneHoldersLit>().0,
+            Some((pane, vec![inspect])),
+            "the pane's own holder alone"
+        );
+        let house = NetView::of_local(&app.world().resource::<NetRes>().0);
+        let around: Vec<(String, bool)> = house
+            .token_holders(window, bottle)
+            .iter()
+            .map(|holder| (holder.to_string(), holder.reserved))
+            .collect();
+        assert_eq!(
+            around,
+            [
+                ("firing 1 of Inspect in the subnet Cellar".to_string(), true),
+                ("firing 1 of Taste".to_string(), true),
+            ],
+            "the net around says the same"
+        );
+        assert_eq!(
+            place_count(
+                &HiddenTokens::default(),
+                &house,
+                window,
+                house.held_in(window)
+            ),
+            "1 (1 held)",
+            "the window's count in the subnet place's box"
+        );
+
+        // Taste launched, its body held at the gate: one holder runs.
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .launch(tasting.id(), Value::None)
+            .expect("launched");
+        for _ in 0..2 {
+            app.update();
+        }
+        assert_eq!(
+            mark(&app, in_pane).map(|mark| (mark.reserved, mark.holders)),
+            Some((false, 2)),
+            "ringed as running"
+        );
+        gate.open();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .wait(&[tasting])
+            .expect("of this net");
+        for _ in 0..2 {
+            app.update();
+        }
+        assert_eq!(
+            mark(&app, in_pane).map(|mark| (mark.reserved, mark.holders)),
+            Some((true, 1)),
+            "Inspect's reservation alone"
+        );
+        assert_eq!(holders_shown(&mut app, in_pane), None);
+    }
+
+    /// What a drawing shows of its reaches (DESIGN §3.16): each cell by the
+    /// place that holds it, its name and its centre, and each arrow by its
+    /// transition, its cell, how it is drawn, whether it goes into the
+    /// cell, its fan and the points it is drawn through.
+    type ReachesDrawn = (
+        Vec<(PlaceId, String, Vec2)>,
+        Vec<(TransitionId, String, ArcViewKind, bool, Fan, Vec<Vec2>)>,
+    );
+
+    /// The canvas's reaches as drawn: its cells in the order of the places
+    /// and then of the layout, each the one the layout gives, and every
+    /// arrow in the order spawned, each checked to join its transition's
+    /// entity and its cell's and to end on the cell's circle.
+    fn reaches_drawn(app: &mut App) -> ReachesDrawn {
+        let index = app.world().resource::<ViewIndex>();
+        let (by_name, reaches, transitions, places) = (
+            index.cells.clone(),
+            index.reaches.clone(),
+            index.transitions.clone(),
+            index.place_order.clone(),
+        );
+        let layout = app.world().resource::<LayoutRes>().0.clone();
+        let mut cells = Vec::new();
+        for place in places {
+            for cell in layout.reach_cells(place) {
+                let entity = by_name[&(place, cell.name.clone())];
+                let world = app.world();
+                assert_eq!(
+                    world.get::<ReachCellView>(entity),
+                    Some(&ReachCellView {
+                        place,
+                        name: cell.name.clone()
+                    })
+                );
+                let at = world.get::<Transform>(entity).expect("placed").translation;
+                assert_eq!(
+                    at.truncate(),
+                    cell.centre.to_bevy(),
+                    "where the layout puts it"
+                );
+                cells.push((place, cell.name.clone(), at.truncate()));
+            }
+        }
+        assert_eq!(
+            cells.len(),
+            by_name.len(),
+            "the cells the layout gives, no other"
+        );
+        let arrows = reaches
+            .iter()
+            .map(|&entity| {
+                let reach = app
+                    .world()
+                    .get::<ReachArrow>(entity)
+                    .expect("an arrow")
+                    .clone();
+                let cell = by_name[&(reach.place, reach.cell.clone())];
+                let at = transitions[&reach.transition];
+                let into = reach.arrow.to == cell;
+                assert_eq!(
+                    (reach.arrow.from, reach.arrow.to),
+                    if into { (at, cell) } else { (cell, at) },
+                    "{reach:?}"
+                );
+                let arrow = reach.arrow;
+                let points = app
+                    .world_mut()
+                    .run_system_once(move |layout: Res<LayoutRes>, nodes: ArrowNodes| {
+                        drawn_arrow(&layout, &arrow, &nodes)
+                    })
+                    .unwrap()
+                    .expect("drawn");
+                let drawn = layout.reach_cell(reach.place, &reach.cell).expect("a cell");
+                let on_cell = if into { points.last() } else { points.first() };
+                let off = on_cell.expect("points").distance(drawn.centre.to_bevy());
+                assert!(
+                    (off - drawn.radius - route::OUTLINE_CLEARANCE).abs() < 1e-3,
+                    "{reach:?} ends on its cell's circle: {off}"
+                );
+                (
+                    reach.transition,
+                    reach.cell,
+                    arrow.kind,
+                    into,
+                    arrow.fan,
+                    points,
+                )
+            })
+            .collect();
+        (cells, arrows)
+    }
+
+    /// The arrows of `drawn` without their points.
+    fn arrows_of(drawn: &ReachesDrawn) -> Vec<(TransitionId, String, ArcViewKind, bool, Fan)> {
+        drawn
+            .1
+            .iter()
+            .map(|(transition, cell, kind, into, fan, _)| {
+                (*transition, cell.clone(), *kind, *into, *fan)
+            })
+            .collect()
+    }
+
+    /// What is put, drawn as an output arc; what is removed, as an arc
+    /// that takes that many.
+    const PUT: ArcViewKind = ArcViewKind::Output;
+    fn removes(count: Count) -> ArcViewKind {
+        ArcViewKind::Input(InputArc::new(InputDoes::Take, count))
+    }
+
+    /// The conformance nets `trays` and `transit`, in process and over the
+    /// Rust runner's state machine, draw their reaches alike (DESIGN §3.16):
+    /// a cell for each place a reach of an arc at a place of nets names,
+    /// where the layout puts it, and for each entry an arrow from the
+    /// transition into the cell for what the body puts and one out of it
+    /// to the transition for what it removes, ending on the cell's circle.
+    /// In `trays`, `Field`'s cells are `Orders In` and `Shots Out`, in the
+    /// order first named; `Hand Over` only puts, `Collect` only removes, at
+    /// least one, and `Change Order` does both, its two arrows bowed to
+    /// either side of the line between the two. In `transit`, `Arrive`
+    /// removes any number from `Doors Closed` and puts into `Doors Open`
+    /// and `Announcements`, each `Alight` removes one from `Door` and each
+    /// `Board` puts there.
+    #[test]
+    fn a_reach_is_drawn_at_its_cells_alike_in_process_and_over_the_wire() {
+        use crate::mirror::NetRes;
+        use crate::remote::testing::conformance_net;
+
+        let lone = Fan::LONE;
+        for name in ["trays", "transit"] {
+            let (built, remote) = conformance_net(name);
+            let transition = |name: &str| built.transition_named(name).expect("a transition");
+            let field = built.place_named("Field");
+            let named: Vec<(String, TransitionId)> = built
+                .transitions()
+                .map(|(id, info)| (info.name.to_string(), id))
+                .collect();
+            let (hand_over, collect, change, arrive) = if name == "trays" {
+                (
+                    Some(transition("Hand Over")),
+                    Some(transition("Collect")),
+                    Some(transition("Change Order")),
+                    None,
+                )
+            } else {
+                (None, None, None, Some(transition("Arrive")))
+            };
+            let mut here = drawn_app_of(
+                |app| {
+                    app.insert_resource(NetRes(built));
+                },
+                Theme::Light,
+            );
+            let mut there = drawn_app_of(
+                |app| {
+                    app.insert_resource(remote);
+                },
+                Theme::Light,
+            );
+            let drawn = reaches_drawn(&mut here);
+            assert_eq!(
+                reaches_drawn(&mut there),
+                drawn,
+                "{name}: the same over the wire"
+            );
+            let arrows = arrows_of(&drawn);
+            let cell = |name: &str| name.to_string();
+            if let (Some(field), Some(hand_over), Some(collect), Some(change)) =
+                (field, hand_over, collect, change)
+            {
+                let cells: Vec<(PlaceId, String)> = drawn
+                    .0
+                    .iter()
+                    .map(|(place, name, _)| (*place, name.clone()))
+                    .collect();
+                assert_eq!(
+                    cells,
+                    [(field, cell("Orders In")), (field, cell("Shots Out"))]
+                );
+                assert_eq!(
+                    arrows,
+                    [
+                        (hand_over, cell("Orders In"), PUT, true, lone),
+                        (
+                            collect,
+                            cell("Shots Out"),
+                            removes(Count::All { at_least: 1 }),
+                            false,
+                            lone
+                        ),
+                        (
+                            change,
+                            cell("Orders In"),
+                            PUT,
+                            true,
+                            Fan { nth: 0, count: 2 }
+                        ),
+                        (
+                            change,
+                            cell("Orders In"),
+                            removes(Count::One),
+                            false,
+                            Fan { nth: 0, count: 2 }
+                        ),
+                    ]
+                );
+                // Change Order's two arrows bow to either side of the line
+                // from the transition to the cell: both can be seen.
+                let layout = here.world().resource::<LayoutRes>().0.clone();
+                let from = layout
+                    .position_of_transition(change)
+                    .expect("placed")
+                    .to_bevy();
+                let to = layout
+                    .reach_cell(field, "Orders In")
+                    .expect("a cell")
+                    .centre
+                    .to_bevy();
+                let side = |points: &[Vec2]| {
+                    let middle = points[points.len() / 2];
+                    (to - from).perp_dot(middle - from)
+                };
+                let [put, removal] = [&drawn.1[2].5, &drawn.1[3].5];
+                assert!(
+                    side(put) * side(removal) < 0.0 && side(put).abs() > 10.0,
+                    "apart: {} and {}",
+                    side(put),
+                    side(removal)
+                );
+            }
+            if let Some(arrive) = arrive {
+                let of = |transition: TransitionId| -> Vec<(String, ArcViewKind, bool, Fan)> {
+                    arrows
+                        .iter()
+                        .filter(|arrow| arrow.0 == transition)
+                        .map(|(_, cell, kind, into, fan)| (cell.clone(), *kind, *into, *fan))
+                        .collect()
+                };
+                assert_eq!(
+                    of(arrive),
+                    [
+                        (
+                            cell("Doors Closed"),
+                            removes(Count::All { at_least: 0 }),
+                            false,
+                            lone
+                        ),
+                        (cell("Doors Open"), PUT, true, lone),
+                        (cell("Announcements"), PUT, true, lone),
+                    ]
+                );
+                let (mut alights, mut boards) = (0, 0);
+                for (name, id) in &named {
+                    if name.starts_with("Alight") {
+                        assert_eq!(of(*id), [(cell("Door"), removes(Count::One), false, lone)]);
+                        alights += 1;
+                    } else if name.starts_with("Board") {
+                        assert_eq!(of(*id), [(cell("Door"), PUT, true, lone)]);
+                        boards += 1;
+                    }
+                }
+                assert!(alights > 0 && boards > 0, "{named:?}");
+            }
+        }
+    }
+
+    /// Each arrow of a reach has the marks an arc of its kind and number
+    /// has, and no other (DESIGN §3.10, §3.16): a put's arrowhead at its
+    /// cell, and no number; a removal's arrowhead at its transition and
+    /// its number at the cell as an input arc's tail, nothing for exactly
+    /// one and the filled square for one or more, in `trays` in process.
+    /// The arcs that take the units have their arrowheads alone. A theme
+    /// change repaints the arrows' marks. Each cell is filled as a port's
+    /// circle is.
+    #[test]
+    fn a_reachs_arrows_have_the_marks_of_an_arc_of_their_kind_and_number() {
+        use crate::arcs::{ArcMark, repaint_arc_marks};
+        use crate::mirror::NetRes;
+        use crate::remote::testing::conformance_net;
+
+        let (built, _) = conformance_net("trays");
+        let mut app = drawn_app_of(
+            |app| {
+                app.insert_resource(NetRes(built));
+            },
+            Theme::Light,
+        );
+        app.init_resource::<Assets<Mesh>>();
+        let drawn = reaches_drawn(&mut app);
+        let world = app.world_mut();
+        world.run_system_once(attach_arc_marks).unwrap();
+        world.run_system_once(attach_cell_visuals).unwrap();
+        world.flush();
+        // Each cell filled as a port's circle is, the place's fill at rest.
+        let assets = world.resource::<ViewAssets>();
+        let (port, fill) = (assets.port_mesh.clone(), assets.place_idle.clone());
+        let cells: Vec<Entity> = world
+            .resource::<ViewIndex>()
+            .cells
+            .values()
+            .copied()
+            .collect();
+        assert_eq!(cells.len(), 2);
+        for cell in cells {
+            assert_eq!(world.get::<Mesh2d>(cell).map(|mesh| &mesh.0), Some(&port));
+            assert_eq!(
+                world
+                    .get::<MeshMaterial2d<ColorMaterial>>(cell)
+                    .map(|fill| &fill.0),
+                Some(&fill)
+            );
+        }
+        let marks = |world: &mut World| -> Vec<Vec<(String, bool, Color, Vec2)>> {
+            let entities = world.resource::<ViewIndex>().reaches.clone();
+            entities
+                .iter()
+                .map(|&entity| {
+                    let children: Vec<Entity> = world
+                        .get::<Children>(entity)
+                        .map(|c| c.iter().collect())
+                        .unwrap_or_default();
+                    let mut found: Vec<(String, bool, Color, Vec2)> = children
+                        .into_iter()
+                        .filter(|&child| world.get::<ArcMark>(child).is_some())
+                        .map(|child| {
+                            let name = world.get::<Name>(child).unwrap().as_str().to_string();
+                            let fill = world
+                                .get::<MeshMaterial2d<ColorMaterial>>(child)
+                                .and_then(|fill| {
+                                    world.resource::<Assets<ColorMaterial>>().get(&fill.0)
+                                })
+                                .map(|material| material.color);
+                            let colour = world
+                                .get::<TextColor>(child)
+                                .map(|colour| colour.0)
+                                .or(fill)
+                                .expect("a colour");
+                            let at = world
+                                .get::<Transform>(child)
+                                .unwrap()
+                                .translation
+                                .truncate();
+                            (name, fill.is_some(), colour, at)
+                        })
+                        .collect();
+                    found.sort_by(|a, b| a.0.cmp(&b.0));
+                    found
+                })
+                .collect()
+        };
+        let check = |world: &mut World, theme: Theme| {
+            let arc = theme.palette().arc;
+            let found = marks(world);
+            let names: Vec<Vec<(&str, bool, Color)>> = found
+                .iter()
+                .map(|marks| {
+                    marks
+                        .iter()
+                        .map(|(name, mesh, colour, _)| (name.as_str(), *mesh, *colour))
+                        .collect()
+                })
+                .collect();
+            let head = ("arc head", true, arc);
+            assert_eq!(
+                names,
+                [
+                    vec![head],
+                    vec![head, ("arc tail", true, arc)],
+                    vec![head],
+                    vec![head],
+                ],
+                "{theme:?}: Hand Over's put, Collect's removal, Change Order's put and removal"
+            );
+            found
+        };
+        let found = check(world, Theme::Light);
+        // A put's head at the cell, a removal's at the transition, and
+        // Collect's square at the cell end.
+        for ((_, _, _, into, _, points), marks) in drawn.1.iter().zip(&found) {
+            let head = marks
+                .iter()
+                .find(|mark| mark.0 == "arc head")
+                .expect("a head")
+                .3;
+            assert!(head.distance(*points.last().unwrap()) < 1e-3, "at the tip");
+            if let Some(tail) = marks.iter().find(|mark| mark.0 == "arc tail") {
+                assert!(!into);
+                assert!(tail.3.distance(points[0]) < tail.3.distance(*points.last().unwrap()));
+            }
+        }
+        // And repainted with the theme.
+        world.insert_resource(Theme::Dark);
+        world.run_system_once(repaint_arc_marks).unwrap();
+        check(world, Theme::Dark);
+        // The arcs that take the units are drawn as any take of one: no
+        // mark of the reach on them.
+        let named: Vec<String> = world
+            .query::<(&ArcMark, &Name)>()
+            .iter(world)
+            .map(|(_, name)| name.as_str().to_string())
+            .collect();
+        assert!(
+            named
+                .iter()
+                .all(|name| name == "arc head" || name == "arc tail"),
+            "{named:?}"
+        );
+    }
+
+    /// A place that holds nets drawn as ghosts beside its transitions keeps
+    /// its cells at its home, where the layout puts them, and its reach's
+    /// arrows are drawn there, from each transition to the home's cells, as
+    /// when it is not ghosted, while its arcs are drawn at the ghosts.
+    #[test]
+    fn a_ghosted_place_of_nets_has_its_cells_and_its_reachs_arrows_at_home() {
+        use petritype_layout::Ghosting;
+
+        use crate::mirror::NetRes;
+        use crate::remote::testing::conformance_net;
+
+        let (built, _) = conformance_net("trays");
+        let field = built.place_named("Field").expect("Field");
+        let mut plain = drawn_app_of(
+            {
+                let built = conformance_net("trays").0;
+                move |app| {
+                    app.insert_resource(NetRes(built));
+                }
+            },
+            Theme::Light,
+        );
+        let mut ghosted = drawn_app_of(
+            |app| {
+                app.insert_resource(NetRes(built));
+                app.insert_resource(LayoutRes(
+                    Layout::default().with_ghosting(Ghosting::named(["Field"])),
+                ));
+            },
+            Theme::Light,
+        );
+        assert!(ghosted.world().resource::<LayoutRes>().0.is_ghosted(field));
+        // Field's three arcs are drawn at its ghosts.
+        let world = ghosted.world_mut();
+        let at_ghosts = world
+            .query::<&ArcView>()
+            .iter(world)
+            .filter(|arc| {
+                world
+                    .get::<GhostView>(arc.from)
+                    .or_else(|| world.get::<GhostView>(arc.to))
+                    .is_some_and(|ghost| ghost.place == field)
+            })
+            .count();
+        assert_eq!(
+            at_ghosts, 6,
+            "three taking arcs and three passing the unit back"
+        );
+        // Its cells at home, and every arrow to them, as unghosted.
+        let drawn = reaches_drawn(&mut ghosted);
+        let home = ghosted.world().resource::<ViewIndex>().places[&field];
+        assert!(ghosted.world().get::<PlaceView>(home).is_some());
+        let names: Vec<&str> = drawn.0.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Orders In", "Shots Out"]);
+        assert_eq!(arrows_of(&drawn), arrows_of(&reaches_drawn(&mut plain)));
+    }
+
+    /// A click on a cell selects the place that holds it, as a click on a
+    /// ghost selects its place; just past the cell's circle it does not.
+    #[test]
+    fn a_click_on_a_cell_selects_the_place_that_holds_it() {
+        use crate::remote::testing::conformance_net;
+        use crate::selection::CanvasClick;
+
+        let (built, _) = conformance_net("trays");
+        let field = built.place_named("Field").expect("Field");
+        let mut app = ringed_app(built);
+        let layout = app.world().resource::<LayoutRes>().0.clone();
+        let cell = layout
+            .reach_cell(field, "Shots Out")
+            .expect("a cell")
+            .clone();
+        let centre = cell.centre.to_bevy();
+        let apart = |app: &mut App| {
+            let frames = crate::selection::DOUBLE_CLICK.as_millis() / 16 + 2;
+            for _ in 0..frames {
+                app.update();
+            }
+        };
+        app.world_mut().write_message(CanvasClick {
+            world: centre + Vec2::new(cell.radius - 0.5, 0.0),
+        });
+        app.update();
+        assert_eq!(
+            *app.world().resource::<Selection>(),
+            Selection::Place(field)
+        );
+        apart(&mut app);
+        // Away from Field, the cell and everything else: nothing.
+        let past = centre
+            + (centre - layout.position_of_place(field).unwrap().to_bevy()).normalize()
+                * (cell.radius + 1.0);
+        app.world_mut().write_message(CanvasClick { world: past });
+        app.update();
+        assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+        // On its name, nothing either, as on a ghost's name or a place's.
+        apart(&mut app);
+        let name = cell.label.expect("room for its name").center().to_bevy();
+        assert!(name.distance(centre) > cell.radius);
+        app.world_mut().write_message(CanvasClick { world: name });
+        app.update();
+        assert_eq!(*app.world().resource::<Selection>(), Selection::None);
+    }
+
+    // ----- a cell's name -------------------------------------------------------------
+
+    /// A cell's name as a view draws it: the place that holds the cell,
+    /// the cell's name, the text drawn, its font size, its anchor, its
+    /// colour, its paint, and where it sits from the cell's centre.
+    type CellNameDrawn = (
+        PlaceId,
+        String,
+        String,
+        bevy::text::FontSize,
+        Anchor,
+        Color,
+        Paint,
+        Vec3,
+    );
+
+    /// Every cell's name drawn in one view, the canvas's (`pane` `None`) or
+    /// a pane's, sorted by the place and the cell, each checked to be a
+    /// child of a cell and the only name of its cell; and the cells of that
+    /// view, by the place and the name, sorted.
+    fn cell_names(
+        app: &mut App,
+        pane: Option<Entity>,
+    ) -> (Vec<CellNameDrawn>, Vec<(PlaceId, String)>) {
+        let world = app.world_mut();
+        let all: HashMap<Entity, (ReachCellView, Option<Entity>)> = world
+            .query::<(Entity, &ReachCellView, Option<&InPane>)>()
+            .iter(world)
+            .map(|(entity, view, in_pane)| {
+                (entity, (view.clone(), in_pane.map(|in_pane| in_pane.0)))
+            })
+            .collect();
+        let named: Vec<Entity> = world
+            .query::<(Entity, &Name)>()
+            .iter(world)
+            .filter(|(_, name)| name.as_str() == "cell name")
+            .map(|(entity, _)| entity)
+            .collect();
+        let mut names: Vec<(Entity, CellNameDrawn)> = Vec::new();
+        for entity in named {
+            let parent = world.get::<ChildOf>(entity).expect("a child").parent();
+            let (cell, in_pane) = all.get(&parent).expect("a child of a cell");
+            if *in_pane != pane {
+                continue;
+            }
+            let font = world.get::<TextFont>(entity).expect("a font");
+            names.push((
+                parent,
+                (
+                    cell.place,
+                    cell.name.clone(),
+                    world.get::<Text2d>(entity).expect("a text").0.clone(),
+                    font.font_size,
+                    *world.get::<Anchor>(entity).expect("an anchor"),
+                    world.get::<TextColor>(entity).expect("a colour").0,
+                    *world.get::<Paint>(entity).expect("a paint"),
+                    world.get::<Transform>(entity).expect("placed").translation,
+                ),
+            ));
+        }
+        let owners: HashSet<Entity> = names.iter().map(|(owner, _)| *owner).collect();
+        assert_eq!(owners.len(), names.len(), "one name a cell");
+        let mut names: Vec<CellNameDrawn> = names.into_iter().map(|(_, name)| name).collect();
+        names.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut cells: Vec<(PlaceId, String)> = all
+            .into_values()
+            .filter(|(_, in_pane)| *in_pane == pane)
+            .map(|(cell, _)| (cell.place, cell.name))
+            .collect();
+        cells.sort();
+        (names, cells)
+    }
+
+    /// The names `layout` has room for among `cells`, as a view draws each:
+    /// its own text, 10-point as a ghost's, centred in the room in the
+    /// label colour of `theme`, in front of the cell.
+    fn names_with_room(
+        layout: &Layout,
+        cells: &[(PlaceId, String)],
+        theme: Theme,
+    ) -> Vec<CellNameDrawn> {
+        cells
+            .iter()
+            .filter_map(|(place, name)| {
+                let drawn = layout.reach_cell(*place, name).expect("a cell");
+                let room = drawn.label?;
+                Some((
+                    *place,
+                    name.clone(),
+                    name.clone(),
+                    bevy::text::FontSize::Px(10.0),
+                    Anchor::CENTER,
+                    theme.palette().label,
+                    Paint::Label,
+                    (room.center().to_bevy() - drawn.centre.to_bevy()).extend(1.0),
+                ))
+            })
+            .collect()
+    }
+
+    /// The plate behind a cell's name as a view draws it: the place that
+    /// holds the cell, the cell's name, the plate's size, where it sits
+    /// from the cell's centre, its depth there included, and its colour.
+    type PlateDrawn = (PlaceId, String, Vec2, Vec3, Color);
+
+    /// Every plate behind a cell's name drawn in one view, the canvas's
+    /// (`pane` `None`) or a pane's, sorted by the place and the cell, each
+    /// checked to be a child of a cell, the only plate of its cell, and a
+    /// unit square scaled to its size.
+    fn cell_plates(app: &mut App, pane: Option<Entity>) -> Vec<PlateDrawn> {
+        let world = app.world_mut();
+        let square = world.resource::<ViewAssets>().plate_mesh.clone();
+        let plates: Vec<Entity> = world
+            .query_filtered::<Entity, With<NamePlate>>()
+            .iter(world)
+            .collect();
+        let mut found: Vec<(Entity, PlateDrawn)> = Vec::new();
+        for entity in plates {
+            let parent = world.get::<ChildOf>(entity).expect("a child").parent();
+            let cell = world
+                .get::<ReachCellView>(parent)
+                .expect("a child of a cell");
+            if world.get::<InPane>(parent).map(|in_pane| in_pane.0) != pane {
+                continue;
+            }
+            assert_eq!(
+                world.get::<Mesh2d>(entity).map(|mesh| &mesh.0),
+                Some(&square)
+            );
+            let fill = &world
+                .get::<MeshMaterial2d<ColorMaterial>>(entity)
+                .expect("filled")
+                .0;
+            let colour = world
+                .resource::<Assets<ColorMaterial>>()
+                .get(fill)
+                .expect("a material")
+                .color;
+            let at = world.get::<Transform>(entity).expect("placed");
+            assert_eq!(at.scale.z, 1.0);
+            found.push((
+                parent,
+                (
+                    cell.place,
+                    cell.name.clone(),
+                    at.scale.truncate(),
+                    at.translation,
+                    colour,
+                ),
+            ));
+        }
+        let owners: HashSet<Entity> = found.iter().map(|(owner, _)| *owner).collect();
+        assert_eq!(owners.len(), found.len(), "one plate a cell");
+        let mut plates: Vec<PlateDrawn> = found.into_iter().map(|(_, plate)| plate).collect();
+        plates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        plates
+    }
+
+    /// The plates behind the names `layout` has room for among `cells`:
+    /// each the room and 1.5 more on every side, centred on the room, half
+    /// a unit in front of its cell, between the arcs and the name, in the
+    /// page's colour of `theme`.
+    fn plates_with_room(
+        layout: &Layout,
+        cells: &[(PlaceId, String)],
+        theme: Theme,
+    ) -> Vec<PlateDrawn> {
+        cells
+            .iter()
+            .filter_map(|(place, name)| {
+                let drawn = layout.reach_cell(*place, name).expect("a cell");
+                let room = drawn.label?;
+                Some((
+                    *place,
+                    name.clone(),
+                    room.size().to_bevy() + Vec2::splat(3.0),
+                    (room.center().to_bevy() - drawn.centre.to_bevy()).extend(0.5),
+                    theme.palette().page,
+                ))
+            })
+            .collect()
+    }
+
+    /// [`drawn_app_of`] with the cells' visuals attached every frame, as
+    /// `RenderPlugin` attaches them.
+    fn named_app_of(source: impl FnOnce(&mut App), theme: Theme) -> App {
+        let mut app = drawn_app_of(source, theme);
+        app.add_systems(Update, attach_cell_visuals.after(MirrorSystems::Refresh));
+        app.update();
+        app
+    }
+
+    /// Each cell of an ordinary place has its name drawn as a ghost's is,
+    /// 10-point in the label colour, centred in the room the layout leaves
+    /// for it, in front of the cell (DESIGN §3.16). In `trays`, in process
+    /// and over the Rust runner's state machine alike, `Orders In`, named
+    /// by transitions before `Field` and after it, sits beside its circle,
+    /// to its right top down, its name to its right; `Shots Out`, named by
+    /// `Collect` alone, after it, under the circle, its name between the
+    /// cell and the circle.
+    #[test]
+    fn a_cells_name_is_drawn_centred_in_the_room_the_layout_leaves_it() {
+        use crate::mirror::NetRes;
+        use crate::remote::testing::conformance_net;
+
+        let (built, remote) = conformance_net("trays");
+        let field = built.place_named("Field").expect("Field");
+        let mut here = named_app_of(
+            |app| {
+                app.insert_resource(NetRes(built));
+            },
+            Theme::Light,
+        );
+        let mut there = named_app_of(
+            |app| {
+                app.insert_resource(remote);
+            },
+            Theme::Light,
+        );
+        let layout = here.world().resource::<LayoutRes>().0.clone();
+        let (names, cells) = cell_names(&mut here, None);
+        assert_eq!(
+            cells,
+            [
+                (field, "Orders In".to_string()),
+                (field, "Shots Out".to_string())
+            ]
+        );
+        assert_eq!(names, names_with_room(&layout, &cells, Theme::Light));
+        assert_eq!(names.len(), 2, "both named");
+        assert_eq!(
+            cell_names(&mut there, None),
+            (names, cells),
+            "the same over the wire"
+        );
+
+        assert_eq!(layout.direction, Direction::TopDown);
+        let (at, r) = (
+            layout.position_of_place(field).expect("placed").to_bevy(),
+            layout.place_radius,
+        );
+        let cell = |name: &str| {
+            let drawn = layout.reach_cell(field, name).expect("a cell");
+            let room = drawn.label.expect("room for its name").to_bevy();
+            (drawn.centre.to_bevy(), drawn.radius, room)
+        };
+        let (orders_in, radius, room) = cell("Orders In");
+        assert!(
+            orders_in.x - radius > at.x + r && (orders_in.y - at.y).abs() < r,
+            "Orders In beside Field: {orders_in} by {at}"
+        );
+        assert!(room.min.x > orders_in.x + radius, "its name to its right");
+        let (shots_out, radius, room) = cell("Shots Out");
+        assert!(
+            shots_out.y + radius < at.y - r && (shots_out.x - at.x).abs() < r,
+            "Shots Out under Field: {shots_out} by {at}"
+        );
+        assert!(
+            room.min.y > shots_out.y + radius && room.max.y < at.y - r,
+            "its name between it and the circle: {room:?}"
+        );
+    }
+
+    /// Behind each cell's name is a plate in the page's colour, the room
+    /// the layout leaves for the name and 1.5 more each side, clear of the
+    /// cell and of the place's circle and token, so that an arc passing
+    /// under the name is broken there (DESIGN §3.16): in front of every
+    /// mark of an arc and reach arrow, whose lines a camera of their own
+    /// draws first, and behind the name and every token. A theme change
+    /// repaints it. In `trays`, in process and over the Rust runner's
+    /// state machine alike.
+    #[test]
+    fn a_cells_name_has_a_plate_in_the_pages_colour_between_the_arcs_and_the_name() {
+        use crate::arcs::ArcMark;
+        use crate::mirror::NetRes;
+        use crate::remote::testing::conformance_net;
+
+        let (built, remote) = conformance_net("trays");
+        let field = built.place_named("Field").expect("Field");
+        let mut here = named_app_of(
+            |app| {
+                app.insert_resource(NetRes(built));
+            },
+            Theme::Light,
+        );
+        let mut there = named_app_of(
+            |app| {
+                app.insert_resource(remote);
+            },
+            Theme::Light,
+        );
+        let layout = here.world().resource::<LayoutRes>().0.clone();
+        let (_, cells) = cell_names(&mut here, None);
+        let plates = cell_plates(&mut here, None);
+        assert_eq!(plates, plates_with_room(&layout, &cells, Theme::Light));
+        assert_eq!(plates.len(), 2, "one behind each name");
+        assert_eq!(
+            cell_plates(&mut there, None),
+            plates,
+            "the same over the wire"
+        );
+
+        // Clear of its cell, a little more than the margin, and of the
+        // place's circle, which holds the token.
+        let home = layout.position_of_place(field).expect("placed").to_bevy();
+        for (_, name, size, at, _) in &plates {
+            let cell = layout.reach_cell(field, name).expect("a cell");
+            let centre = cell.centre.to_bevy();
+            let plate = Rect::from_center_size(centre + at.truncate(), *size);
+            let off = |point: Vec2| point.clamp(plate.min, plate.max).distance(point);
+            assert!(off(centre) > cell.radius + 2.0, "{name}: {}", off(centre));
+            assert!(off(home) > layout.place_radius, "{name}: {}", off(home));
+        }
+
+        // In front of the arcs' marks, behind the name and every token.
+        here.init_resource::<Assets<Mesh>>();
+        let world = here.world_mut();
+        world.run_system_once(attach_arc_marks).unwrap();
+        world.flush();
+        let z = |world: &World, entity: Entity| {
+            let own = world
+                .get::<Transform>(entity)
+                .expect("placed")
+                .translation
+                .z;
+            match world.get::<ChildOf>(entity) {
+                Some(parent) => {
+                    own + world
+                        .get::<Transform>(parent.parent())
+                        .expect("placed")
+                        .translation
+                        .z
+                }
+                None => own,
+            }
+        };
+        let depths = |world: &mut World, name: &str| -> Vec<f32> {
+            let named: Vec<Entity> = world
+                .query::<(Entity, &Name)>()
+                .iter(world)
+                .filter(|(_, n)| n.as_str() == name)
+                .map(|(entity, _)| entity)
+                .collect();
+            named.into_iter().map(|entity| z(world, entity)).collect()
+        };
+        let marks: Vec<Entity> = world
+            .query_filtered::<Entity, With<ArcMark>>()
+            .iter(world)
+            .collect();
+        assert!(!marks.is_empty());
+        let front_mark = marks
+            .iter()
+            .map(|&mark| z(world, mark))
+            .fold(f32::MIN, f32::max);
+        let tokens: Vec<Entity> = world
+            .query_filtered::<Entity, With<TokenView>>()
+            .iter(world)
+            .collect();
+        assert!(!tokens.is_empty());
+        let back_token = tokens
+            .iter()
+            .map(|&token| z(world, token))
+            .fold(f32::MAX, f32::min);
+        let (plate_z, name_z) = (depths(world, "cell name plate"), depths(world, "cell name"));
+        assert_eq!((plate_z.len(), name_z.len()), (2, 2));
+        for (plate, name) in plate_z.iter().zip(&name_z) {
+            assert!(
+                front_mark < *plate && plate < name && *plate < back_token,
+                "marks {front_mark}, plate {plate}, name {name}, tokens {back_token}"
+            );
+        }
+
+        // Repainted with the theme.
+        world.insert_resource(Theme::Dark);
+        world.run_system_once(repaint_name_plates).unwrap();
+        let dark = cell_plates(&mut here, None);
+        assert_eq!(dark, plates_with_room(&layout, &cells, Theme::Dark));
+        assert_ne!(Theme::Dark.palette().page, Theme::Light.palette().page);
+    }
+
+    /// A yard of buses, each a net, as petritype-layout's tests have one: a
+    /// subnet place `Yard` whose port `Lot` holds buses, and `Depot`, which
+    /// holds them too. `Tidy`, in the group `Front`, moves a bus from `Lot`
+    /// to `Depot`, reaching `Bays`, and `Service`, in the group `Back` with
+    /// `Depot`, moves one back, reaching `Engine` and `Seats`. Given with
+    /// the ids of `Lot` and `Depot`.
+    fn bus_yard() -> (petritype::Net, PlaceId, PlaceId) {
+        use petritype::{Lent, Net, NetBuilder, TakeArc};
+
+        let mut inner = NetBuilder::new();
+        let lot = inner.place_nested::<Net>("Lot");
+        inner.port(lot);
+        let mut b = NetBuilder::new();
+        let (front, back) = (b.group("Front"), b.group("Back"));
+        let yard = b.subnet_place("Yard", inner.build().expect("the yard builds"));
+        let lot = b.port_of::<Net>(yard, "Lot");
+        let depot = b.place_nested::<Net>("Depot");
+        b.in_group(back, depot);
+        b.transition(
+            "Tidy",
+            (TakeArc::new(lot).reaching(["Bays"]).named("bus"),),
+            (depot.named("bus").passing_on("bus"),),
+            |bus: Lent<Net>| (bus.pass_on(),),
+        )
+        .group(front);
+        b.transition(
+            "Service",
+            (TakeArc::new(depot)
+                .reaching(["Engine", "Seats"])
+                .named("bus"),),
+            (lot.named("bus").passing_on("bus"),),
+            |bus: Lent<Net>| (bus.pass_on(),),
+        )
+        .group(back);
+        (b.build().expect("the net builds"), lot.id(), depot.id())
+    }
+
+    /// A port's cells in its subnet place's box have no names drawn, since
+    /// the box has no room for them, nor plates, and an ordinary place's
+    /// do, each on its plate; a cell's name and plate go with its cell,
+    /// under a closed group and under a view filter that leaves its place
+    /// out (DESIGN §3.13, §3.16).
+    #[test]
+    fn a_ports_cells_are_unnamed_and_a_cells_name_goes_with_its_cell() {
+        use crate::mirror::NetRes;
+
+        let (net, lot, depot) = bus_yard();
+        let yard = net.place_named("Yard").expect("Yard");
+        let mut app = named_app_of(
+            |app| {
+                app.insert_resource(NetRes(net));
+            },
+            Theme::Light,
+        );
+        let check = |app: &mut App| {
+            let layout = app.world().resource::<LayoutRes>().0.clone();
+            let (names, cells) = cell_names(app, None);
+            assert_eq!(names, names_with_room(&layout, &cells, Theme::Light));
+            let plates = cell_plates(app, None);
+            assert_eq!(plates, plates_with_room(&layout, &cells, Theme::Light));
+            let named: Vec<(PlaceId, String)> = names
+                .into_iter()
+                .map(|(place, cell, ..)| (place, cell))
+                .collect();
+            let plated: Vec<(PlaceId, String)> = plates
+                .into_iter()
+                .map(|(place, cell, ..)| (place, cell))
+                .collect();
+            assert_eq!(plated, named, "a plate behind each name, and no other");
+            (named, cells)
+        };
+        let of = |place: PlaceId, names: &[&str]| -> Vec<(PlaceId, String)> {
+            names.iter().map(|name| (place, name.to_string())).collect()
+        };
+
+        // Both groups open: Lot's cell in Yard's box, unnamed, and Depot's
+        // two, named.
+        app.world_mut()
+            .resource_mut::<crate::ClosedGroups>()
+            .open_all();
+        app.update();
+        app.update();
+        let (named, cells) = check(&mut app);
+        let layout = app.world().resource::<LayoutRes>().0.clone();
+        assert!(layout.subnet_box(yard).is_some());
+        assert_eq!(
+            layout.reach_cell(lot, "Bays").map(|cell| cell.label),
+            Some(None)
+        );
+        let mut all = of(lot, &["Bays"]);
+        all.extend(of(depot, &["Engine", "Seats"]));
+        all.sort();
+        assert_eq!(cells, all);
+        assert_eq!(named, of(depot, &["Engine", "Seats"]));
+
+        // Back closed: Depot is in its box, with no cells and no names.
+        app.world_mut()
+            .resource_mut::<crate::ClosedGroups>()
+            .close("Back");
+        app.update();
+        app.update();
+        let (named, cells) = check(&mut app);
+        assert!(cells.iter().all(|(place, _)| *place != depot), "{cells:?}");
+        assert!(named.is_empty(), "{named:?}");
+
+        // Open again, then a filter that shows Front alone: Depot is left
+        // out, and so are its cells and their names.
+        app.world_mut()
+            .resource_mut::<crate::ClosedGroups>()
+            .open_all();
+        app.update();
+        app.update();
+        assert_eq!(check(&mut app).0, of(depot, &["Engine", "Seats"]));
+        app.insert_resource(crate::view::ViewFilter::group("Front"));
+        app.update();
+        app.update();
+        let (named, cells) = check(&mut app);
+        assert!(cells.iter().all(|(place, _)| *place != depot), "{cells:?}");
+        assert!(named.is_empty(), "{named:?}");
+    }
+
+    /// In a pane, here the side panel's view of the `trays` a token holds,
+    /// each cell is named as on the canvas, on its plate, where the pane's
+    /// own layout leaves room for its name. The pane's drawing sits on the
+    /// page, as the canvas's does, so the plate is the page's colour.
+    #[test]
+    fn in_a_pane_a_cell_is_named_where_the_panes_layout_leaves_room() {
+        use petritype::{Net, NetBuilder};
+
+        use crate::remote::testing::conformance_net;
+
+        let mut b = NetBuilder::new();
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(desk, [conformance_net("trays").0]);
+        let mut app = ringed_app(b.build().expect("the net builds"));
+        let (token, _, _) = drawn_tokens(&mut app, None, desk.id())[0];
+        app.world_mut().resource_mut::<SidePanel>().open = true;
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: desk.id(),
+            token,
+        };
+        for _ in 0..3 {
+            app.update();
+        }
+        let pane = app
+            .world()
+            .resource::<SidePanel>()
+            .pane()
+            .expect("the panel's pane");
+        app.init_resource::<Assets<ColorMaterial>>();
+        app.world_mut()
+            .run_system_once(attach_cell_visuals)
+            .unwrap();
+        app.world_mut().flush();
+        let layout = app
+            .world()
+            .get::<Pane>(pane)
+            .expect("a pane")
+            .layout()
+            .clone();
+        let (names, cells) = cell_names(&mut app, Some(pane));
+        let named: Vec<&str> = cells.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(named, ["Orders In", "Shots Out"]);
+        assert_eq!(names.len(), 2, "both named");
+        assert_eq!(names, names_with_room(&layout, &cells, Theme::default()));
+        let plates = cell_plates(&mut app, Some(pane));
+        assert_eq!(plates.len(), 2, "one behind each name");
+        assert_eq!(plates, plates_with_room(&layout, &cells, Theme::default()));
+        assert_eq!(
+            cell_names(&mut app, None),
+            (vec![], vec![]),
+            "none on the canvas"
+        );
+        assert_eq!(cell_plates(&mut app, None), vec![]);
     }
 }

@@ -17,20 +17,21 @@
 //! cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
 //! ```
 //!
-//! and the same net, or a fleet of three trucks, under the Rust runner's
-//! example binary (built first with `cargo build --manifest-path
-//! ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner`):
+//! and the same net, or the city with every vehicle bound for the harbour,
+//! under the Rust runner's example binary (built first with `cargo build
+//! --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example
+//! parcel_runner`):
 //!
 //! ```text
 //! cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
-//! cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
 //! cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
+//! cargo run --example remote -- --net transit --param destination=Harbour -- ../petritype-rs/target/debug/examples/parcel_runner
 //! ```
 //!
-//! The last is a city whose vehicles carry cabins, nets of their own: a
-//! token that holds nets has a ring round it and, hovered or selected,
-//! shows the number of tokens inside; with one selected, `Enter`, a
-//! double-click or the Descend button shows its cabin in place of the city
+//! The city's vehicles carry cabins, nets of their own: a token that holds
+//! nets has a ring round it and, hovered or selected, shows the number of
+//! tokens inside; with one selected, `Enter`, a double-click or the
+//! Descend button shows its cabin in place of the city
 //! and `Backspace` (or Up) goes back; `P` (or the Panel button) shows it in
 //! a side panel beside the city instead, the Window button in a window of
 //! its own, and the inspector peeks inside.
@@ -67,8 +68,9 @@
 //!
 //! The view is empty for the moment it takes the process to load the net;
 //! the status line says how far it has got. Then the controls ask the
-//! process to do what the `parcel` example does itself: **Step** and
-//! **Repeat Step** send one `step` at a time and animate what it reports,
+//! process to do what the `parcel` example does itself: **Fire** and
+//! **Repeat Fire** send one `fire` at a time, **Step** a `step`, and
+//! animate what each reports,
 //! **Activate** has the process run on its own until it stops or the mode
 //! is left, and **Reset** has it rebuild the net from its own factory. The
 //! process's stderr goes to the log. Closing the window closes the
@@ -150,12 +152,12 @@ Under the Rust runner's example binary, built first with
   cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
 then:
   cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
-  cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
+  cargo run --example remote -- --net transit --param destination=Harbour -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net levels -- ../petritype-rs/target/debug/examples/parcel_runner
   cargo run --example remote -- --net groups -- ../petritype-rs/target/debug/examples/parcel_runner
 
-Keys: Right steps, Space toggles Repeat Step, R resets, T switches the theme,
+Keys: Right fires, S steps, Space toggles Repeat Fire, R resets, T switches the theme,
 F frames the net, I shows the inspector, Escape clears the selection. A token
 that holds nets (transit's vehicles) has a ring round it, and hovered or
 selected shows the tokens inside: select it and press Enter to show its
@@ -189,7 +191,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, bool
             "--param" => {
                 let pair = args.next().ok_or(false)?;
                 let (key, value) = pair.split_once('=').ok_or(false)?;
-                // `trucks=3` is a number, `name=fleet` a string.
+                // `delay_s=0.5` is a number, `destination=Harbour` a string.
                 let value = serde_json::from_str(value)
                     .unwrap_or_else(|_| Value::String(value.to_string()));
                 parsed.params.insert(key.to_string(), value);

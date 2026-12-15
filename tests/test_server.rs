@@ -6,7 +6,7 @@
 //! desktop carrier, `HttpTransport` with the bearer token, drives it as a
 //! browser would drive it with the cookie: every route the relay writes
 //! comes back as the request line it came from, and a headless viewer goes
-//! live, steps and runs the net. The rules a browser meets are checked over
+//! live, fires and runs the net. The rules a browser meets are checked over
 //! plain sockets: the origin rule, sign-in and sign-out, the preflight, the
 //! count of event streams, and the page's policy header, the stand-in's and
 //! the one it serves the page alone under for a server outside it.
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use common::*;
-use petritype_bevy::{HttpTransport, RunMode, StepPhase, Stepper};
+use petritype_bevy::{HttpTransport, RunMode, Stepper};
 use stand_in::api::{BusyAnswer, COOKIE, EXPOSED};
 use stand_in::{Config, Held, PageAlone, StandIn, WORKER_ID};
 
@@ -255,7 +255,7 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 /// value and a value of `null`.
 fn every_route() -> Vec<(&'static str, Value)> {
     let path = json!([{"place": "Depot/North", "token": "17", "net": "#cabin"}]);
-    let filter = json!({"clauses": [{"key": "class", "values": ["Bird"]}]});
+    let filter = json!({"function": "equal", "key": "class", "value": "Bird"});
     vec![
         ("get_state", json!({})),
         ("get_state", json!({"token_limit": 5})),
@@ -288,7 +288,17 @@ fn every_route() -> Vec<(&'static str, Value)> {
             "query",
             json!({"filter": filter, "token_limit": 10, "nested_id": "c-17"}),
         ),
+        (
+            "query",
+            json!({"filter": filter, "places": ["Forest"], "prefix": "Fo", "token_limit": 10}),
+        ),
         ("set_filter", json!({"filter": filter, "nested_id": "c-17"})),
+        (
+            "set_filter",
+            json!({"filter": filter, "places": ["Forest", {"place": "Level 1", "port": "Lobby"}],
+                   "prefix": "Fo"}),
+        ),
+        ("set_filter", json!({"places": ["Forest"]})),
         ("set_filter", json!({})),
         ("step", json!({})),
         ("stop", json!({})),
@@ -299,8 +309,8 @@ fn every_route() -> Vec<(&'static str, Value)> {
             "inject",
             json!({"place": "Posts", "port": "Inbox", "token": "Zed", "path": path}),
         ),
-        ("enable", json!({"transition": "Dispatch Truck"})),
-        ("disable", json!({"transition": "Forge"})),
+        ("switch_on", json!({"transition": "Dispatch Truck"})),
+        ("switch_off", json!({"transition": "Forge"})),
         ("press", json!({"control": "car", "value": "Taxi"})),
         ("press", json!({"control": "lights", "value": false})),
         ("press", json!({"control": "change", "value": null})),
@@ -358,7 +368,9 @@ fn a_filter_the_server_cannot_apply_or_without_a_client_is_refused_before_the_ru
     let stand_in = start();
     let port = stand_in.ports().1;
     let path = net_path(&stand_in, "/filter?client=c-1");
-    let with_param = json!({"filter": {"clauses": [{"key": "price", "param": "limit"}]}});
+    let with_param = json!({"filter": {"function": "all_of", "filters": [
+        {"function": "present", "key": "price"},
+        {"function": "at_most", "key": "price", "parameter": "limit"}]}});
     let answer = exchange(port, "POST", &path, &[bearer()], &with_param.to_string());
     assert_eq!(answer.status, 422);
     assert_eq!(answer.json()["reason"], "invalid_params");
@@ -545,7 +557,7 @@ fn a_route_the_busy_hook_answers_timeout_goes_on_and_its_effect_arrives_on_the_s
     );
     // The runner took it a moment after: the letter is delivered, and the
     // stream says so.
-    stream.read_until("\"kind\":\"fired\"");
+    stream.read_until("\"kind\":\"landed\"");
     assert!(
         stand_in
             .routed()
@@ -588,7 +600,7 @@ fn a_step_while_a_step_is_in_progress_is_refused_409_with_no_reason_and_reaches_
     );
     assert_eq!(stand_in.busy_left(), 1);
     // Once the first step has landed, a step goes again.
-    stream.read_until("\"kind\":\"fired\"");
+    stream.read_until("\"kind\":\"landed\"");
     stand_in.set_busy(BusyAnswer::Timeout, 0);
     eventually("the first step to be over", || {
         exchange(port, "POST", &step, &[bearer()], "").status == 200
@@ -634,8 +646,43 @@ fn wait_for(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
 
 const LETTERS: PlaceId = PlaceId::new(0);
 
+/// The stand-in holds `bakery` on a simulated clock that stands still at
+/// 06:00: the desktop viewer draws its timed transitions waiting for the
+/// clock, and, the server having no route for `advance` or
+/// `set_clock_rate`, its connection moves no clock, so the clock's
+/// controls are not offered.
 #[test]
-fn the_desktop_viewer_goes_live_on_post_office_and_a_step_delivers_the_letter() {
+fn the_desktop_viewer_draws_bakery_waiting_for_a_clock_the_relay_cannot_move() {
+    let stand_in = start_holding(Held::Bakery, Duration::ZERO);
+    let mut app = viewer_on(&stand_in);
+    wait_for(&mut app, "the connection to go live", |app| {
+        phase(app) == Phase::Live
+    });
+    assert!(!remote(&app).moves_clock(), "a relay moves no clock");
+    let names = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect::<Vec<_>>()
+    });
+    let states: Vec<(String, TransitionState)> = (0..names.len())
+        .map(|i| {
+            let id = TransitionId::new(i as u32);
+            (names[i].clone(), transition_state(&mut app, id))
+        })
+        .collect();
+    for (name, state) in &states {
+        let wanted = if ["Rise", "Stir", "Open"].contains(&name.as_str()) {
+            TransitionState::Waiting
+        } else {
+            TransitionState::Idle
+        };
+        assert_eq!(*state, wanted, "{name}: {states:?}");
+    }
+}
+
+#[test]
+fn the_desktop_viewer_goes_live_on_post_office_and_a_fire_delivers_the_letter() {
     let stand_in = start();
     let mut app = viewer_on(&stand_in);
     wait_for(&mut app, "the connection to go live", |app| {
@@ -658,11 +705,11 @@ fn the_desktop_viewer_goes_live_on_post_office_and_a_step_delivers_the_letter() 
     assert_eq!(remote(&app).runtime(), Some("rust"));
     eventually("the event stream", || stand_in.counts().open == 1);
 
-    app.world_mut().resource_mut::<Stepper>().request_step();
-    wait_for(&mut app, "the letter to go and the step to end", |app| {
+    app.world_mut().resource_mut::<Stepper>().request_fire();
+    wait_for(&mut app, "the letter to go and the Fire to end", |app| {
         read(app, |view| view.count(LETTERS)) == 0
-            && read(app, |view| view.fired_count()) == 1
-            && app.world().resource::<Stepper>().phase() == StepPhase::Ready
+            && read(app, |view| view.counts().landed) == 1
+            && FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
     });
     // Delivered into the front post's inbox, its port: the posts stay.
     let posts = read(&mut app, |view| view.places()[2].count);
@@ -670,7 +717,7 @@ fn the_desktop_viewer_goes_live_on_post_office_and_a_step_delivers_the_letter() 
 }
 
 #[test]
-fn the_desktop_viewer_waits_out_a_busy_net_and_lets_go_of_a_step_it_did_not_answer() {
+fn the_desktop_viewer_waits_out_a_busy_net_and_lets_go_of_a_fire_it_did_not_answer() {
     let stand_in = start();
     // The first state is refused once: the viewer says so, and asks again
     // five seconds later by its clock.
@@ -683,21 +730,21 @@ fn the_desktop_viewer_waits_out_a_busy_net_and_lets_go_of_a_step_it_did_not_answ
     });
     assert_eq!(remote(&app).status(), "live");
     eventually("the event stream", || stand_in.counts().open == 1);
-    // A step answered `timeout`: the stepper is let go, and the letter
-    // arrives on the stream as the step goes on.
+    // A `fire` answered `timeout`: the stepper is let go, and the letter
+    // arrives on the stream as the firing goes on.
     stand_in.set_busy(BusyAnswer::Timeout, 1);
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     wait_for(&mut app, "the letter to go", |app| {
         read(app, |view| view.count(LETTERS)) == 0
-            && app.world().resource::<Stepper>().phase() == StepPhase::Ready
+            && FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
     });
     assert_eq!(remote(&app).busy(), None, "the event ended the words");
-    let steps = stand_in
+    let fires = stand_in
         .routed()
         .iter()
-        .filter(|routed| routed.method == "step")
+        .filter(|routed| routed.method == "fire")
         .count();
-    assert_eq!(steps, 1, "not sent again");
+    assert_eq!(fires, 1, "not sent again");
 }
 
 #[test]
@@ -709,18 +756,18 @@ fn the_desktop_viewer_starts_and_stops_the_traffic_light() {
     });
     *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
     wait_for(&mut app, "the light to change three times", |app| {
-        read(app, |view| view.fired_count()) >= 3 && remote(app).running()
+        read(app, |view| view.counts().landed) >= 3 && remote(app).running()
     });
     *app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
     wait_for(&mut app, "the light to stop", |app| !remote(app).running());
     // One body may still be on its way home when `stop` is answered.
-    let mut last = read(&mut app, |view| view.fired_count());
+    let mut last = read(&mut app, |view| view.counts().landed);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(150));
         for _ in 0..5 {
             update(&mut app);
         }
-        let now = read(&mut app, |view| view.fired_count());
+        let now = read(&mut app, |view| view.counts().landed);
         if now == last {
             break;
         }
@@ -731,7 +778,7 @@ fn the_desktop_viewer_starts_and_stops_the_traffic_light() {
         update(&mut app);
     }
     assert_eq!(
-        read(&mut app, |view| view.fired_count()),
+        read(&mut app, |view| view.counts().landed),
         last,
         "it stopped"
     );
@@ -1045,8 +1092,8 @@ fn the_twenty_fifth_stream_is_refused_and_a_closed_socket_frees_its_slot() {
         &[bearer()],
         "",
     );
-    again.read_until("\"kind\":\"fired\"");
-    streams[0].read_until("\"kind\":\"fired\"");
+    again.read_until("\"kind\":\"landed\"");
+    streams[0].read_until("\"kind\":\"landed\"");
     drop(streams);
     drop(again);
     eventually("every stream to be counted closed", || {
@@ -1068,9 +1115,10 @@ fn a_reconnect_resumes_from_its_cursor_and_the_first_connection_is_told_where_th
     let opening = first.read_until("\"current_seq\"");
     assert!(opening.contains("\"kind\":\"projection\""), "{opening}");
     assert!(opening.contains("\"reason\":\"restarted\""), "{opening}");
-    let step = net_path(&stand_in, "/execution/step");
-    exchange(port, "POST", &step, &[bearer()], "");
-    let seen = first.read_until("\"kind\":\"fired\"");
+    // One firing at a time: Deliver first, then Forge.
+    let fire = net_path(&stand_in, "/execution/fire");
+    exchange(port, "POST", &fire, &[bearer()], "");
+    let seen = first.read_until("\"kind\":\"landed\"");
     let seq: u64 = seen
         .lines()
         .filter_map(|line| line.strip_prefix("id: "))
@@ -1078,11 +1126,12 @@ fn a_reconnect_resumes_from_its_cursor_and_the_first_connection_is_told_where_th
         .max()
         .expect("numbered events");
     drop(first);
-    exchange(port, "POST", &step, &[bearer()], "");
+    exchange(port, "POST", &fire, &[bearer()], "");
     // From the cursor: what followed it, without a marker.
     let mut again = open_stream_after(&stand_in, WORKER_ID, seq, &[bearer()]);
     assert_eq!(again.status, 200);
-    // Forge took the forgery and the closed post, whose ledger refused it.
+    // Forge took the forgery and the encapsulated post, whose ledger refused
+    // it.
     let seen = again.read_until("\"kind\":\"failed\"");
     assert!(!seen.contains("stream_gap"), "{seen}");
     assert!(!seen.contains(&format!("id: {seq}\n")), "{seen}");

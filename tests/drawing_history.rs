@@ -17,8 +17,8 @@ use petritype::style::Rgb;
 use petritype_activity::{Activity, Entry, Thumbnail};
 use petritype_bevy::{
     Activities, CanvasClick, Executor, History, HistoryDisc, HistoryMode, InFlightDisc, LayoutRes,
-    Motion, NetRes, RecordSettings, RunMode, STEP_MOTION, StepPhase, Stepper, ThumbnailImage,
-    ThumbnailPlugin, ToBevy,
+    Motion, NetRes, RecordSettings, RunMode, STEP_MOTION, Stepper, ThumbnailImage, ThumbnailPlugin,
+    ToBevy,
 };
 
 const A: PlaceId = PlaceId::new(0);
@@ -33,8 +33,18 @@ fn chain() -> Net {
     let b_place = b.place::<u32>("B");
     let c = b.place::<u32>("C");
     b.seed(a, [1, 2, 3]);
-    b.transition("Move", (TakeEdge(a),), (b_place,), |n: u32| (n,));
-    b.transition("Pass", (TakeEdge(b_place),), (c,), |n: u32| (n,));
+    b.transition(
+        "Move",
+        (TakeArc::new(a).named("n"),),
+        (b_place.named("b_place").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
+    b.transition(
+        "Pass",
+        (TakeArc::new(b_place).named("n"),),
+        (c.named("c").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     b.build().expect("the net builds")
 }
 
@@ -47,7 +57,7 @@ fn local(net: Net, tween: Duration) -> App {
         .init_resource::<Assets<Image>>()
         .add_plugins((MirrorPlugin, ThumbnailPlugin))
         .insert_resource(NetRes(net))
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: tween,
             activate_tween: tween,
@@ -57,7 +67,7 @@ fn local(net: Net, tween: Duration) -> App {
 }
 
 fn fired(app: &App) -> u64 {
-    app.world().resource::<NetRes>().0.fired_count()
+    app.world().resource::<NetRes>().0.counts().landed
 }
 
 fn history(app: &mut App) -> Mut<'_, History> {
@@ -68,10 +78,12 @@ fn history(app: &mut App) -> Mut<'_, History> {
 /// machine is ready, then goes idle.
 fn repeat_steps(app: &mut App, firings: u64) {
     let target = fired(app) + firings;
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..400 {
         update(app);
-        if fired(app) >= target && app.world().resource::<Stepper>().phase() == StepPhase::Ready {
+        if fired(app) >= target
+            && FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
+        {
             *app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
             update(app);
             return;
@@ -199,48 +211,43 @@ fn at_an_entry_each_place_draws_the_folds_count_in_discs_and_the_live_tokens_hid
 }
 
 #[test]
-fn stepping_forward_over_a_fired_entry_moves_a_disc_from_the_place_taken_from_to_the_place_put_to()
-{
+fn stepping_forward_over_a_launch_and_then_its_landing_moves_a_disc_from_the_place_taken_from_to_the_place_put_to()
+ {
     let mut app = local(chain(), Duration::ZERO);
-    // Two firings in one piece, as `step` makes them: each a `Fired`.
+    // Two firings, each launched and landed in one call, as `fire` makes
+    // them when it waits.
     for _ in 0..2 {
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
-            .step()
+            .fire_with(None, petritype::Launch::WAIT)
             .expect("it fires");
         update(&mut app);
     }
     by_event(&mut app);
-    let events = app
-        .world()
-        .resource::<History>()
-        .events()
-        .expect("the log's player")
-        .clone();
-    let (first, last) = app.world().resource::<History>().range().expect("a range");
-    let (at, taken, put) = (first..=last)
-        .find_map(|entry| match &events.get(entry)?.entry {
-            Entry::Fired {
-                consumed, produced, ..
-            } if entry > first => Some((entry, consumed[0].0, produced[0].0)),
-            _ => None,
-        })
-        .expect("a fired entry after the first");
-    history(&mut app).seek(at - 1);
+    let (launched, landed, _, taken, put) = a_firing(&app);
+    history(&mut app).seek(launched - 1);
     update(&mut app);
     let before = disc_counts(&mut app);
     assert_eq!(before, fold_counts(&mut app));
 
     history(&mut app).step_forward();
     update(&mut app);
-    let after = disc_counts(&mut app);
-    assert_eq!(after, fold_counts(&mut app));
+    let between = disc_counts(&mut app);
+    assert_eq!(between, fold_counts(&mut app));
     assert_eq!(
-        after[&taken],
+        between[&taken],
         before[&taken] - 1,
         "{taken:?} gave its token"
     );
+    assert_eq!(between[&put], before[&put], "{put:?} has nothing yet");
+
+    step_up_to(&mut app, landed);
+    history(&mut app).step_forward();
+    update(&mut app);
+    let after = disc_counts(&mut app);
+    assert_eq!(after, fold_counts(&mut app));
+    assert_eq!(after[&taken], before[&taken] - 1);
     assert_eq!(after[&put], before[&put] + 1, "{put:?} took it");
 }
 
@@ -451,15 +458,15 @@ fn along(at: Vec2, from: Vec2, to: Vec2) -> (f32, f32) {
     (share, at.distance(from + line * share))
 }
 
-/// Three firings in one piece on the chain, as `step` makes them, and the
-/// history by event at the newest.
+/// Three firings on the chain, each launched and landed in one call, as
+/// `fire` makes them when it waits, and the history by event at the newest.
 fn fired_three_times() -> App {
     let mut app = local(chain(), Duration::ZERO);
     for _ in 0..3 {
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
-            .step()
+            .fire_with(None, petritype::Launch::WAIT)
             .expect("it fires");
         update(&mut app);
     }
@@ -467,31 +474,59 @@ fn fired_three_times() -> App {
     app
 }
 
-/// The first `Fired` entry after the oldest kept, with the place it took
-/// from and the place it put to.
-fn a_fired_entry(app: &App) -> (u64, PlaceId, PlaceId, TransitionId) {
+/// The first firing launched after the oldest entry kept: its `Launched`
+/// entry, the `Landed` entry with its firing, its transition, the place it
+/// took from and the place it put to.
+fn a_firing(app: &App) -> (u64, u64, TransitionId, PlaceId, PlaceId) {
     let history = app.world().resource::<History>();
     let events = history.events().expect("the log's player");
     let (first, last) = history.range().expect("a range");
-    (first + 1..=last)
+    let (launched, firing, transition, taken) = (first + 1..=last)
         .find_map(|entry| match &events.get(entry)?.entry {
-            Entry::Fired {
+            Entry::Launched {
+                firing,
                 transition,
-                consumed,
-                produced,
-            } => Some((entry, consumed[0].0, produced[0].0, *transition)),
+                tokens: Some(tokens),
+                ..
+            } => Some((entry, *firing, *transition, tokens[0].place)),
             _ => None,
         })
-        .expect("a fired entry after the first")
+        .expect("a launch after the first entry");
+    let (landed, put) = (launched + 1..=last)
+        .find_map(|entry| match &events.get(entry)?.entry {
+            Entry::Landed {
+                firing: f,
+                produced,
+                ..
+            } if *f == firing => Some((entry, produced[0].place)),
+            _ => None,
+        })
+        .expect("its landing");
+    (launched, landed, transition, taken, put)
+}
+
+/// Steps the history forward, one entry at a time and each motion run to
+/// its end, until the next step is the one over `entry`.
+fn step_up_to(app: &mut App, entry: u64) {
+    while app
+        .world()
+        .resource::<History>()
+        .position()
+        .is_some_and(|at| at + 1 < entry)
+    {
+        history(app).step_forward();
+        update(app);
+        settle(app);
+    }
 }
 
 #[test]
-fn a_step_over_a_fired_entry_moves_its_disc_along_the_input_edge_pauses_on_the_transition_and_rests_in_the_place_put_to()
+fn a_step_over_a_launch_moves_its_disc_along_the_input_arc_onto_the_transition_and_a_step_over_its_landing_pauses_there_and_rests_it_in_the_place_put_to()
  {
     let mut app = fired_three_times();
     assert!(RecordSettings::default().motion, "on by default");
-    let (entry, taken, put, transition) = a_fired_entry(&app);
-    history(&mut app).seek(entry - 1);
+    let (launched, landed, transition, taken, put) = a_firing(&app);
+    history(&mut app).seek(launched - 1);
     update(&mut app);
     settle(&mut app);
     let layout = app.world().resource::<LayoutRes>().0.clone();
@@ -503,12 +538,48 @@ fn a_step_over_a_fired_entry_moves_its_disc_along_the_input_edge_pauses_on_the_t
             .to_bevy(),
     );
 
+    // The launch: in along the input arc, to stay on the transition.
     history(&mut app).step_forward();
     update(&mut app);
     let journeys = moving(&mut app);
     assert_eq!(journeys.len(), 1, "one token moves: {journeys:?}");
     let (disc, motion, _) = journeys[0];
-    assert_eq!(motion.via, Some(centre), "through the transition");
+    assert_eq!(motion.via, Some(centre), "to the transition");
+    assert_eq!(motion.to, centre, "and stays there");
+    assert_eq!(motion.duration, STEP_MOTION);
+    assert_eq!(motion.started, now(&app));
+    assert_eq!(
+        app.world().get::<InFlightDisc>(disc).map(|d| d.transition),
+        Some(transition),
+        "bound for the transition"
+    );
+
+    // Halfway along its leg in, a fifth of the motion: between its place
+    // and the transition, on the arrow.
+    run_to(&mut app, motion.started, STEP_MOTION, 0.2);
+    let at = moving(&mut app)[0].2;
+    let (share, off) = along(at, from, centre);
+    assert!(0.05 < share && share < 0.95, "between: {share}");
+    assert!(off < layout.place_radius, "on the arrow: {off} off it");
+
+    // At the end it rests on the transition.
+    run_to(&mut app, motion.started, STEP_MOTION, 1.0);
+    assert!(moving(&mut app).is_empty(), "over after {STEP_MOTION:?}");
+    let on = held(&mut app);
+    assert!(
+        matches!(on.as_slice(), [(d, t, at)] if *d == disc && *t == transition && at.distance(centre) < 1e-3),
+        "on the transition's centre: {on:?}"
+    );
+
+    // The landing: a pause on the transition, then out to the place put to.
+    step_up_to(&mut app, landed);
+    history(&mut app).step_forward();
+    update(&mut app);
+    let journeys = moving(&mut app);
+    assert_eq!(journeys.len(), 1, "one token moves: {journeys:?}");
+    let (out, motion, _) = journeys[0];
+    assert_eq!(out, disc, "the disc on the transition goes on");
+    assert_eq!((motion.from, motion.via), (centre, Some(centre)));
     assert_eq!(motion.duration, STEP_MOTION);
     assert_eq!(motion.started, now(&app));
     let rest = app
@@ -525,14 +596,6 @@ fn a_step_over_a_fired_entry_moves_its_disc_along_the_input_edge_pauses_on_the_t
             .to_bevy()
     );
 
-    // Halfway along its leg in, a fifth of the motion: between its place
-    // and the transition, on the arrow.
-    run_to(&mut app, motion.started, STEP_MOTION, 0.2);
-    let at = moving(&mut app)[0].2;
-    let (share, off) = along(at, from, centre);
-    assert!(0.05 < share && share < 0.95, "between: {share}");
-    assert!(off < layout.place_radius, "on the arrow: {off} off it");
-
     // Half way: the pause on the transition.
     run_to(&mut app, motion.started, STEP_MOTION, 0.5);
     assert!(
@@ -544,19 +607,26 @@ fn a_step_over_a_fired_entry_moves_its_disc_along_the_input_edge_pauses_on_the_t
     run_to(&mut app, motion.started, STEP_MOTION, 1.0);
     assert!(moving(&mut app).is_empty(), "over after {STEP_MOTION:?}");
     assert_eq!(app.world().get::<HistoryDisc>(disc), Some(&rest));
+    assert!(held(&mut app).is_empty(), "none left on the transition");
     settle(&mut app);
 }
 
 #[test]
-fn a_step_back_over_a_fired_entry_plays_its_journey_the_other_way() {
+fn a_step_back_over_a_landing_and_then_its_launch_plays_their_journeys_the_other_way() {
     let mut app = fired_three_times();
-    let (entry, taken, put, transition) = a_fired_entry(&app);
-    history(&mut app).seek(entry - 1);
+    let (launched, landed, transition, taken, put) = a_firing(&app);
+    history(&mut app).seek(launched - 1);
     update(&mut app);
     settle(&mut app);
+    // Forward over the launch and over its landing, each motion kept.
     history(&mut app).step_forward();
     update(&mut app);
-    let (_, forward, _) = moving(&mut app)[0];
+    let (_, launch, _) = moving(&mut app)[0];
+    settle(&mut app);
+    step_up_to(&mut app, landed);
+    history(&mut app).step_forward();
+    update(&mut app);
+    let (_, landing, _) = moving(&mut app)[0];
     settle(&mut app);
     let layout = app.world().resource::<LayoutRes>().0.clone();
     let (to, centre) = (
@@ -567,6 +637,8 @@ fn a_step_back_over_a_fired_entry_plays_its_journey_the_other_way() {
             .to_bevy(),
     );
 
+    // Back over the landing: from the slot it came to, back onto the
+    // transition.
     history(&mut app).step_back();
     update(&mut app);
     let journeys = moving(&mut app);
@@ -574,8 +646,45 @@ fn a_step_back_over_a_fired_entry_plays_its_journey_the_other_way() {
     let (disc, back, _) = journeys[0];
     assert_eq!(
         (back.from, back.via, back.to),
-        (forward.to, forward.via, forward.from),
-        "from the slot it came to, through the transition, to the slot it left"
+        (landing.to, landing.via, landing.from),
+        "from the slot it came to, back onto the transition"
+    );
+    assert_eq!(
+        app.world().get::<InFlightDisc>(disc).map(|d| d.transition),
+        Some(transition),
+        "in flight again"
+    );
+    // Halfway along its leg in: on the output side, heading back.
+    run_to(&mut app, back.started, STEP_MOTION, 0.2);
+    let at = moving(&mut app)[0].2;
+    let (share, off) = along(at, to, centre);
+    assert!(0.05 < share && share < 0.95, "on the output arc: {share}");
+    assert!(off < layout.place_radius, "on the arrow: {off} off it");
+    update(&mut app);
+    let next = moving(&mut app)[0].2;
+    assert!(next.distance(centre) < at.distance(centre), "heading back");
+    settle(&mut app);
+
+    // Back over the launch: from the transition to the slot it left.
+    while app
+        .world()
+        .resource::<History>()
+        .position()
+        .is_some_and(|at| at > launched)
+    {
+        history(&mut app).step_back();
+        update(&mut app);
+        settle(&mut app);
+    }
+    history(&mut app).step_back();
+    update(&mut app);
+    let journeys = moving(&mut app);
+    assert_eq!(journeys.len(), 1, "{journeys:?}");
+    let (disc, undone, _) = journeys[0];
+    assert_eq!(
+        (undone.from, undone.via, undone.to),
+        (launch.to, launch.via, launch.from),
+        "from the transition, through it, to the slot it left"
     );
     let rest = app
         .world()
@@ -583,17 +692,8 @@ fn a_step_back_over_a_fired_entry_plays_its_journey_the_other_way() {
         .copied()
         .expect("a slot");
     assert_eq!(rest.place, taken, "back to the place taken from");
-
-    // Halfway along its leg in: on the output side, heading back.
-    run_to(&mut app, back.started, STEP_MOTION, 0.2);
-    let at = moving(&mut app)[0].2;
-    let (share, off) = along(at, to, centre);
-    assert!(0.05 < share && share < 0.95, "on the output edge: {share}");
-    assert!(off < layout.place_radius, "on the arrow: {off} off it");
-    update(&mut app);
-    let next = moving(&mut app)[0].2;
-    assert!(next.distance(centre) < at.distance(centre), "heading back");
     settle(&mut app);
+    assert!(held(&mut app).is_empty(), "none left on the transition");
 }
 
 #[test]
@@ -690,34 +790,11 @@ fn a_second_step_during_a_motion_finishes_the_first_at_once() {
 }
 
 #[test]
-fn a_launch_leaves_its_discs_on_the_transition_and_its_distribution_takes_them_on() {
+fn a_launch_leaves_its_discs_on_the_transition_and_its_landing_takes_them_on() {
     let mut app = local(chain(), Duration::ZERO);
     repeat_steps(&mut app, 2);
     by_event(&mut app);
-    let (launched, distributed, transition, taken, put) = {
-        let history = app.world().resource::<History>();
-        let events = history.events().expect("the log's player");
-        let (first, last) = history.range().expect("a range");
-        let (launched, transition, taken) = (first + 1..=last)
-            .find_map(|entry| match &events.get(entry)?.entry {
-                Entry::Launched {
-                    transition,
-                    consumed,
-                } => Some((entry, *transition, consumed[0].0)),
-                _ => None,
-            })
-            .expect("a launch after the first entry");
-        let (distributed, put) = (launched + 1..=last)
-            .find_map(|entry| match &events.get(entry)?.entry {
-                Entry::Distributed {
-                    transition: t,
-                    produced,
-                } if *t == transition => Some((entry, produced[0].0)),
-                _ => None,
-            })
-            .expect("its distribution");
-        (launched, distributed, transition, taken, put)
-    };
+    let (launched, landed, transition, taken, put) = a_firing(&app);
     let centre = app
         .world()
         .resource::<LayoutRes>()
@@ -745,7 +822,7 @@ fn a_launch_leaves_its_discs_on_the_transition_and_its_distribution_takes_them_o
         .world()
         .resource::<History>()
         .position()
-        .is_some_and(|at| at + 1 < distributed)
+        .is_some_and(|at| at + 1 < landed)
     {
         history(&mut app).step_forward();
         update(&mut app);
@@ -753,7 +830,7 @@ fn a_launch_leaves_its_discs_on_the_transition_and_its_distribution_takes_them_o
         assert_eq!(held(&mut app), gathered, "held while in flight");
     }
 
-    // The distribution takes it on, out of the transition to the place.
+    // The landing takes it on, out of the transition to the place.
     history(&mut app).step_forward();
     update(&mut app);
     let journeys = moving(&mut app);

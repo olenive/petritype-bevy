@@ -11,21 +11,42 @@ use petritype::style::Rgb;
 use petritype::{BuildError, Marking};
 use petritype_activity::{Delta, Entry, EventLog, Grid, Record, Thumbnail};
 use petritype_bevy::{
-    Activities, Executor, Ghosting, Histories, History, HistoryMode, LastSave, Layout, LayoutNode,
-    LayoutRes, NetActivity, NetFactory, NetRes, RecordSettings, ResetNet, RunMode, SaveRecord,
-    StepPhase, Stepper, Theme, ThumbnailImage, ThumbnailPlugin,
+    Activities, Executor, Ghosting, Histories, History, HistoryMode, Layout, LayoutNode, LayoutRes,
+    NetActivity, NetFactory, NetRes, RecordSettings, ResetNet, RunMode, Stepper, Theme,
+    ThumbnailImage, ThumbnailPlugin,
 };
+#[cfg(feature = "serde")]
+use petritype_bevy::{LastSave, SaveRecord};
 
 /// `A -> Move -> B -> Pass -> C`, seeded into `A`, resettable.
 fn chain() -> Result<Net, BuildError> {
+    chain_gated(&Gate::opened())
+}
+
+/// [`chain`], `Move`'s body waiting at `gate`.
+fn chain_gated(gate: &Gate) -> Result<Net, BuildError> {
+    let moving = gate.clone();
     let mut b = NetBuilder::new();
     b.resettable();
     let a = b.place::<u32>("A");
     let b_place = b.place::<u32>("B");
     let c = b.place::<u32>("C");
     b.seed(a, [1]);
-    b.transition("Move", (TakeEdge(a),), (b_place,), |n: u32| (n,));
-    b.transition("Pass", (TakeEdge(b_place),), (c,), |n: u32| (n,));
+    b.transition(
+        "Move",
+        (TakeArc::new(a).named("n"),),
+        (b_place.named("b_place").passing_on("n"),),
+        move |n: Lent<u32>| {
+            moving.wait();
+            (n.pass_on(),)
+        },
+    );
+    b.transition(
+        "Pass",
+        (TakeArc::new(b_place).named("n"),),
+        (c.named("c").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     b.build()
 }
 
@@ -43,9 +64,12 @@ fn join() -> Net {
     let out = b.place::<u32>("Out");
     b.transition(
         "Join",
-        (TakeEdge(left), TakeEdge(right)),
-        (out,),
-        |a: u32, _: u32| (a,),
+        (
+            TakeArc::new(left).named("a"),
+            TakeArc::new(right).named("right"),
+        ),
+        (out.named("out").passing_on("a"),),
+        |a: Lent<u32>, _: Lent<u32>| (a.pass_on(),),
     );
     b.build().expect("the net builds")
 }
@@ -58,7 +82,7 @@ fn local(net: Net) -> App {
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .add_plugins((MirrorPlugin, ThumbnailPlugin))
         .insert_resource(NetRes(net))
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -88,20 +112,31 @@ fn grouped() -> Net {
     }
     b.transition(
         "Go A",
-        (TakeEdge(a_in), TakeEdge(hub)),
-        (a_out,),
-        |n: u32, _: u32| (n,),
+        (
+            TakeArc::new(a_in).named("n"),
+            TakeArc::new(hub).named("hub"),
+        ),
+        (a_out.named("a_out").passing_on("n"),),
+        |n: Lent<u32>, _: Lent<u32>| (n.pass_on(),),
     )
     .group(a);
     b.transition(
         "Go B",
-        (TakeEdge(b_in), TakeEdge(hub)),
-        (b_mid,),
-        |n: u32, _: u32| (n,),
+        (
+            TakeArc::new(b_in).named("n"),
+            TakeArc::new(hub).named("hub"),
+        ),
+        (b_mid.named("b_mid").passing_on("n"),),
+        |n: Lent<u32>, _: Lent<u32>| (n.pass_on(),),
     )
     .group(group_b);
-    b.transition("Next B", (TakeEdge(b_mid),), (b_out,), |n: u32| (n,))
-        .group(group_b);
+    b.transition(
+        "Next B",
+        (TakeArc::new(b_mid).named("n"),),
+        (b_out.named("b_out").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    )
+    .group(group_b);
     b.build().expect("the net builds")
 }
 
@@ -196,21 +231,21 @@ fn cell(app: &App, node: LayoutNode) -> (Rgb, Rgb) {
     )
 }
 
-fn phase(app: &App) -> StepPhase {
-    app.world().resource::<Stepper>().phase()
+fn phase(app: &App) -> FirePhase {
+    FirePhase::of(app.world().resource::<Stepper>())
 }
 
 fn fired(app: &App) -> u64 {
-    app.world().resource::<NetRes>().0.fired_count()
+    app.world().resource::<NetRes>().0.counts().landed
 }
 
 /// Asks for one step, and runs frames until it is over.
 fn step(app: &mut App) {
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     let before = fired(app);
     for _ in 0..20 {
         app.update();
-        if fired(app) > before && phase(app) == StepPhase::Ready {
+        if fired(app) > before && phase(app) == FirePhase::Ready {
             return;
         }
     }
@@ -251,7 +286,7 @@ fn a_step_lights_the_fired_transitions_cell_and_the_places_it_touched() {
     }
 
     // It fades: two seconds on, Move's pulse has gone and its ember, a
-    // launch's hit and half of one at the distribute, is what is left.
+    // launch's hit and half of one at the landing, is what is left.
     for _ in 0..125 {
         app.update();
     }
@@ -260,21 +295,25 @@ fn a_step_lights_the_fired_transitions_cell_and_the_places_it_touched() {
 }
 
 #[test]
-fn a_launch_holds_the_transition_until_its_distribute() {
-    let mut app = local(chain().expect("the net builds"));
+fn a_launch_holds_the_transition_until_it_lands() {
+    // Move's body waits at the gate, on a thread, so that it is in flight
+    // until the test lets it land.
+    let gate = Gate::default();
+    let mut app = local(chain_gated(&gate).expect("the net builds"));
     // A second a move: the step waits for its token to reach Move.
     app.insert_resource(Pace {
         step_tween: Duration::from_secs(1),
         activate_tween: Duration::from_secs(1),
-    });
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    })
+    .insert_resource(Executor::Threads);
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     for _ in 0..5 {
         app.update();
-        if matches!(phase(&app), StepPhase::Absorbing(_)) {
+        if matches!(phase(&app), FirePhase::Absorbing(_)) {
             break;
         }
     }
-    assert_eq!(phase(&app), StepPhase::Absorbing(MOVE), "launched");
+    assert_eq!(phase(&app), FirePhase::Absorbing(MOVE), "launched");
     // Half a second: past the pulse's half-life, and held.
     for _ in 0..30 {
         app.update();
@@ -284,13 +323,14 @@ fn a_launch_holds_the_transition_until_its_distribute() {
     assert_eq!(t.pulse, 1.0, "held at full");
     assert_eq!(glow(&app, transition(MOVE)), 1.0);
 
-    for _ in 0..60 {
+    gate.open();
+    let started = std::time::Instant::now();
+    while fired(&app) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "Move lands");
         app.update();
-        if fired(&app) == 1 {
-            break;
-        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(fired(&app), 1, "distributed");
+    assert_eq!(fired(&app), 1, "landed");
     let t = shown(&app).activity().transition(MOVE).expect("Move");
     assert!(!t.in_flight, "no longer in flight");
     for _ in 0..20 {
@@ -298,6 +338,69 @@ fn a_launch_holds_the_transition_until_its_distribute() {
     }
     let t = shown(&app).activity().transition(MOVE).expect("Move");
     assert!(t.pulse < 0.6, "and decaying: {t:?}");
+}
+
+/// `A -> Approve -> B`, `Approve` waiting for its launch, its body waiting
+/// at `gate`.
+fn approval(gate: &Gate) -> Net {
+    let approving = gate.clone();
+    let mut b = NetBuilder::new();
+    let a = b.place::<u32>("A");
+    let b_place = b.place::<u32>("B");
+    b.seed(a, [1]);
+    b.transition(
+        "Approve",
+        (TakeArc::new(a).named("n"),),
+        (b_place.named("b_place").passing_on("n"),),
+        move |n: Lent<u32>| {
+            approving.wait();
+            (n.pass_on(),)
+        },
+    )
+    .waits_for_launch();
+    b.build().expect("the net builds")
+}
+
+/// A reserved transition is not shown working: its cell is not held in
+/// flight while it waits for its launch, and is from its launch until it
+/// lands.
+#[test]
+fn a_reserved_transition_is_not_shown_working_until_its_launch() {
+    const APPROVE: TransitionId = TransitionId::new(0);
+    let gate = Gate::default();
+    let mut app = local(approval(&gate));
+    app.insert_resource(Executor::Threads);
+    let firing = app
+        .world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .fire(APPROVE)
+        .expect("reserves")
+        .expect("named");
+    assert!(firing.is_reserved());
+    for _ in 0..30 {
+        app.update();
+    }
+    let t = shown(&app).activity().transition(APPROVE).expect("Approve");
+    assert!(!t.in_flight, "reserved, not working: {t:?}");
+    assert!(t.pulse < 1.0, "not held at full: {t:?}");
+
+    app.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .launch(APPROVE, petritype::control::Value::None)
+        .expect("launches");
+    for _ in 0..3 {
+        app.update();
+    }
+    let t = shown(&app).activity().transition(APPROVE).expect("Approve");
+    assert!(t.in_flight, "working from its launch");
+    gate.open();
+    let started = std::time::Instant::now();
+    while fired(&app) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "Approve lands");
+        app.update();
+    }
 }
 
 /// The texture's size, once the plugin has made it.
@@ -317,7 +420,7 @@ fn the_texture_is_a_pixel_per_cell_and_resizes_when_the_net_changes() {
         .init_resource::<Assets<Image>>()
         .add_plugins((MirrorPlugin, ThumbnailPlugin))
         .insert_resource(NetRes(chain().expect("the net builds")))
-        .insert_resource(Executor::Inline);
+        .insert_resource(Executor::Blocking);
     app.update();
     // Top-down: one column of five ranks.
     assert_eq!(texture_size(&app), Some(UVec2::new(1, 5)));
@@ -412,9 +515,73 @@ fn same_picture(local: &App, remote: &App, when: &str) {
     );
 }
 
+/// The conformance net `parcel-distribution` (`common::parcel_distribution_net`)
+/// built again with the same places, transitions, arcs and seed, `Stage`'s
+/// body waiting at `gate`: its twin, which can hold a firing of `Stage` in
+/// flight for as long as a test needs.
+fn parcel_distribution_gated(gate: &Gate) -> Net {
+    use common::parcel_distribution_net::{Parcel, dispatch_truck};
+    use petritype::{InhibitorArc, ResetArc};
+    let staging_body = gate.clone();
+    let mut b = NetBuilder::new();
+    b.resettable();
+    let receiving = b.place::<Parcel>("Receiving");
+    let sorting = b.place::<Parcel>("Sorting");
+    let staging = b.place::<Parcel>("Staging Area");
+    let dispatched = b.place::<Parcel>("Dispatched");
+    for place in [receiving, sorting, staging, dispatched] {
+        b.serializable(place);
+    }
+    b.port(receiving);
+    b.seed(receiving, (1..=7).map(|id| Parcel { id, deferrals: 0 }));
+    b.transition(
+        "Sort",
+        (TakeArc::new(receiving).named("parcel"),),
+        (sorting.named("parcel").passing_on("parcel"),),
+        |parcel: Lent<Parcel>| (parcel.pass_on(),),
+    );
+    b.transition(
+        "Stage",
+        (TakeArc::new(sorting).named("parcel"),),
+        (staging.named("parcel").passing_on("parcel"),),
+        move |parcel: Lent<Parcel>| {
+            staging_body.wait();
+            (parcel.pass_on(),)
+        },
+    );
+    b.transition(
+        "Dispatch Truck",
+        (ResetArc::new(staging).at_least(2).named("parcels"),),
+        (
+            dispatched
+                .named("dispatched")
+                .passing_on("parcels")
+                .at_least(0),
+            staging.named("left").at_most_as_many_as("parcels"),
+        ),
+        dispatch_truck,
+    );
+    b.transition(
+        "Dispatch Last Truck",
+        (ResetArc::new(staging).at_least(1).named("parcels"),),
+        (
+            dispatched
+                .named("dispatched")
+                .passing_on("parcels")
+                .at_least(0),
+            staging.named("left").at_most_as_many_as("parcels"),
+        ),
+        dispatch_truck,
+    )
+    .inhibitor(InhibitorArc::new(receiving).named("receiving"))
+    .inhibitor(InhibitorArc::new(sorting).named("sorting"));
+    b.build().expect("the net builds")
+}
+
 #[test]
 fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_events() {
-    let mut here = local(parcel_distribution(&Params::new()).expect("the net builds"));
+    let gate = Gate::default();
+    let mut here = local(parcel_distribution_gated(&gate));
     let (transport, handle) = ScriptedTransport::new();
     let mut there = headless(RemoteNet::connect(
         transport,
@@ -432,60 +599,75 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     same_picture(&here, &there, "at rest");
     assert_eq!(
         shown(&here).activity().place(RECEIVING).map(|p| p.count),
-        Some(8)
+        Some(7)
     );
 
-    // Sort fires in one piece, taking parcel 1.
+    // Sort launches and lands in one go, taking parcel 1.
     here.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .step()
+        .fire_with(None, petritype::Launch::WAIT)
         .expect("Sort fires");
-    notify(&handle, "fired", sort_fired(1, 1, 9));
+    sort_fires(&handle, 1, 1, 1, 8);
     here.update();
     there.update();
     same_picture(&here, &there, "Sort fired");
     assert!(glow(&here, transition(SORT)) > 0.9);
 
-    // Stage launches, and distributes two frames later.
-    let firing = here
-        .world_mut()
+    // Stage launches without waiting: its body, held at the gate, is in
+    // flight on its thread while frames go by, as the remote net's is
+    // between its `launched` and its `landed`.
+    here.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .launch(STAGE)
+        .fire_with(STAGE, petritype::Launch::default())
         .expect("Stage launches");
     notify(
         &handle,
         "launched",
-        json!({"transition": "Stage", "consumed": [["Sorting", "9"]],
-               "marking_version": 2, "running": true}),
+        json!({"firing": 2, "transition": "Stage",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
+               "marking_version": 3, "running": true}),
     );
     here.update();
     there.update();
     same_picture(&here, &there, "Stage launched");
-    assert!(
-        shown(&there)
-            .activity()
-            .transition(STAGE)
-            .expect("Stage")
-            .in_flight
-    );
+    for app in [&here, &there] {
+        let stage = shown(app).activity().transition(STAGE).expect("Stage");
+        assert!(stage.in_flight, "{stage:?}");
+    }
     here.update();
     there.update();
-    here.world_mut()
-        .resource_mut::<NetRes>()
+    same_picture(&here, &there, "Stage in flight");
+
+    // Its body returns, which frees its thread before the net lands it: the
+    // next frame lands it, as the remote net's next line does.
+    gate.open();
+    let started = std::time::Instant::now();
+    while !here
+        .world()
+        .resource::<NetRes>()
         .0
-        .distribute(firing.run())
-        .expect("Stage distributes");
+        .threads_in_use()
+        .is_empty()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "Stage's body returns"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     notify(
         &handle,
-        "distributed",
-        json!({"transition": "Stage", "produced": [["Staging Area", "10", parcel(1)]],
-               "duration_ms": 0.5, "marking_version": 3, "running": false}),
+        "landed",
+        json!({"firing": 2, "transition": "Stage",
+               "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
+                             "label": parcel(1)}],
+               "duration_ms": 0.5, "marking_version": 4, "running": false}),
     );
     here.update();
     there.update();
-    same_picture(&here, &there, "Stage distributed");
+    same_picture(&here, &there, "Stage landed");
     let staging = shown(&there).activity().place(STAGING).expect("Staging");
     assert_eq!(staging.count, 1);
     assert!(staging.flow > 0.0);
@@ -523,7 +705,7 @@ fn a_step_under_repeat_step_adds_a_bin_that_counts_it_and_the_ring_drops_the_old
         (Duration::from_millis(100), Some(10)),
         "started afresh by the new settings"
     );
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..40 {
         app.update();
         if fired(&app) >= 2 {
@@ -554,12 +736,12 @@ fn a_step_under_repeat_step_adds_a_bin_that_counts_it_and_the_ring_drops_the_old
             .is_some_and(|a| a.pulse_hits == 1 && a.count == 0),
         "A gave its token: {bin:?}"
     );
-    // The token lands in B at Move's distribute, in that bin or a later one.
+    // The token lands in B at Move's landing, in that bin or a later one.
     let mut after = Delta::default();
     for later in &kept.bins[moved..] {
         after.absorb(&later.delta);
     }
-    assert_eq!(after.transitions[&MOVE].distributes, 1);
+    assert_eq!(after.transitions[&MOVE].landings, 1);
     assert!(after.places[&B].pulse_hits >= 1, "B took it: {after:?}");
     assert_eq!(after.transitions[&PASS].fires, 1);
     // Each bin marks the events the model took in it.
@@ -640,6 +822,8 @@ fn the_record_flip_off_drops_the_recorders_and_a_new_bin_clears_them() {
     );
 }
 
+// A record is saved as JSON only under the `serde` feature.
+#[cfg(feature = "serde")]
 #[test]
 fn save_writes_the_canvas_record_under_the_directory_named_by_the_net_and_its_start() {
     let directory = std::env::temp_dir().join(format!(
@@ -689,7 +873,7 @@ fn save_writes_the_canvas_record_under_the_directory_named_by_the_net_and_its_st
     let file = std::fs::File::open(&events).expect("the log's file is there");
     let back = EventLog::read_json(file).expect("it reads back");
     assert_eq!(&back, log(&app), "the same log");
-    assert!(back.len() >= 2, "the step's launch and distribute");
+    assert!(back.len() >= 2, "the step's launch and landing");
     std::fs::remove_dir_all(&directory).expect("cleaned up");
 }
 
@@ -720,7 +904,7 @@ fn history(app: &mut App) -> Mut<'_, History> {
 #[test]
 fn a_repeat_step_logs_an_entry_per_event_each_inside_the_range_of_its_frames_bin() {
     let mut app = local(chain().expect("the net builds"));
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..40 {
         app.update();
         if fired(&app) >= 2 {
@@ -757,7 +941,7 @@ fn a_repeat_step_logs_an_entry_per_event_each_inside_the_range_of_its_frames_bin
         // The bin of the frame that took it counts it.
         let delta = holding[0];
         match &logged.entry {
-            Entry::Launched { transition, .. } | Entry::Fired { transition, .. } => {
+            Entry::Launched { transition, .. } => {
                 kinds.push("fire");
                 assert!(
                     delta
@@ -767,25 +951,26 @@ fn a_repeat_step_logs_an_entry_per_event_each_inside_the_range_of_its_frames_bin
                     "{logged:?} in {delta:?}"
                 );
             }
-            Entry::Distributed { transition, .. } => {
-                kinds.push("distribute");
+            Entry::Landed { transition, .. } => {
+                kinds.push("land");
                 assert!(
                     delta
                         .transitions
                         .get(transition)
-                        .is_some_and(|t| t.distributes >= 1),
+                        .is_some_and(|t| t.landings >= 1),
                     "{logged:?} in {delta:?}"
                 );
             }
-            other => kinds.push(if matches!(other, Entry::Mutated { .. }) {
-                "mutate"
-            } else {
-                "other"
-            }),
+            _ => kinds.push("other"),
         }
     }
     assert_eq!(
         kinds.iter().filter(|k| **k == "fire").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "land").count(),
         2,
         "{kinds:?}"
     );
@@ -808,7 +993,12 @@ fn serial() -> Net {
     b.serializable(a);
     b.serializable(b_place);
     b.seed(a, [1]);
-    b.transition("Move", (TakeEdge(a),), (b_place,), |n: u32| (n,));
+    b.transition(
+        "Move",
+        (TakeArc::new(a).named("n"),),
+        (b_place.named("b_place").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     b.build().expect("the net builds")
 }
 
@@ -860,7 +1050,12 @@ fn blinker() -> Net {
     let mut b = NetBuilder::new();
     let lamp = b.place::<u32>("Lamp");
     b.seed(lamp, [0]);
-    b.transition("Change", (TakeEdge(lamp),), (lamp,), |n: u32| (n + 1,));
+    b.transition(
+        "Change",
+        (TakeArc::new(lamp).named("n"),),
+        (lamp.named("lamp"),),
+        |n: Lent<u32>| (*n + 1,),
+    );
     b.build().expect("the net builds")
 }
 
@@ -869,7 +1064,7 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
     let mut app = local(blinker());
     record_settings(&mut app).events = 4;
     app.update();
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..200 {
         app.update();
         if log(&app).dropped() >= 2 {
@@ -984,7 +1179,7 @@ fn a_history_turned_on_with_nothing_recorded_names_no_position_moves_for_nothing
 
         // The first bin or entry kept: at the newest, as when turned on.
         if mode == HistoryMode::Events {
-            app.world_mut().resource_mut::<Stepper>().request_step();
+            app.world_mut().resource_mut::<Stepper>().request_fire();
         }
         let mut frames = 0;
         while app.world().resource::<History>().range().is_none() {
@@ -1011,7 +1206,7 @@ fn a_history_turned_on_with_nothing_recorded_names_no_position_moves_for_nothing
 #[test]
 fn the_history_turns_on_at_the_newest_at_once_jumps_to_the_oldest_and_the_newest_turns_it_off() {
     let mut app = local(blinker());
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..60 {
         app.update();
     }
@@ -1074,4 +1269,44 @@ fn the_history_turns_on_at_the_newest_at_once_jumps_to_the_oldest_and_the_newest
     app.insert_resource(settings);
     app.update();
     assert!(!app.world().resource::<History>().is_on());
+}
+
+/// A firing cancelled over the wire is no failure of the net's own: its
+/// cell does not glow as a failure, as a failed body's does.
+#[test]
+fn a_cancelled_firing_does_not_glow_as_a_failure() {
+    let (transport, handle) = ScriptedTransport::new();
+    let mut there = headless(RemoteNet::connect(
+        transport,
+        Some("parcel-distribution"),
+        json!({}),
+    ));
+    there.add_plugins(ThumbnailPlugin);
+    connect(
+        &mut there,
+        &handle,
+        python_describe(),
+        python_load(1),
+        python_state(1),
+    );
+    let failure = |app: &App| {
+        shown(app)
+            .activity()
+            .transition(SORT)
+            .expect("Sort")
+            .failure
+    };
+    let failed = |version: u64, firing: u64, kind: &str| {
+        json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
+               "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
+               "marking_version": version, "running": false})
+    };
+    notify(&handle, "launched", sort_launched(1, 1, 1));
+    notify(&handle, "failed", failed(2, 1, "cancelled"));
+    there.update();
+    assert_eq!(failure(&there), 0.0, "cancelled: no failure");
+    notify(&handle, "launched", sort_launched(3, 2, 1));
+    notify(&handle, "failed", failed(4, 2, "body"));
+    there.update();
+    assert!(failure(&there) > 0.0, "a body that failed glows");
 }

@@ -10,9 +10,10 @@
 //! gap, a gap or a reload fetches the whole state again and rebuilds the
 //! view, and a token the mirror does not know pages its place.
 //!
-//! The controls drive it through the systems in `drive`: Step and Repeat
-//! Step send `step`, Activate sends `start` and `stop`, Reset sends `reset`,
-//! and a selected token is fetched with `get_token` (DESIGN §5, §6).
+//! The controls drive it through the systems in `drive`: Fire and Repeat
+//! Fire send `fire`, Step sends `step`, Activate sends `start` and `stop`,
+//! Reset sends `reset`, and a selected token is fetched with `get_token`
+//! (DESIGN §5, §6).
 //!
 //! A token that holds nets knows how many tokens they hold, kept from the
 //! `nested` notifications. Beside the outer mirror the connection
@@ -63,7 +64,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{Filter, KeyValue, Keys, PlaceId, TokenId};
+use petritype::{KeyValue, Keys, PlaceId, Query, TokenId, TransitionId};
 use serde_json::{Value, json};
 
 use crate::reader::PressStatus;
@@ -80,24 +81,26 @@ pub(crate) use inner::{GONE, GONE_BECAUSE, Inner, holds_not};
 pub use inner::{InnerStatus, InnerViewId, OuterTouch, Peek};
 pub(crate) use mirror::Mirror;
 use mirror::Touch;
+pub use mirror::{Heartbeat, LongestFiring};
 use record::Recorded;
 pub(crate) use record::{NetChange, Taped, WireLook};
 pub use transport::{ScriptedHandle, ScriptedTransport, Transport, TransportError, Wake};
 // A process to spawn and a socket to open: neither exists in a browser.
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{ChildTransport, TcpTransport};
+pub(crate) use wire::Holder as WireHolder;
 use wire::{HeldFilter, Line, Notification};
 
 /// The protocol version this viewer speaks, and the only one it reads
 /// (protocol §10): a runtime that reports another is refused.
-const PROTOCOL_VERSION: u64 = 2;
+const PROTOCOL_VERSION: u64 = 3;
 /// How many stderr lines [`RemoteNet::log`] keeps.
 const LOG_LINES: usize = 1000;
 /// The page `get_place_tokens` asks for when a place has a gap.
 const PAGE: usize = 200;
 /// What a phase reads while the canvas waits for an inner net's state.
 const SYNCING: &Phase = &Phase::Syncing;
-/// What the status says while the net is busy in a transition body.
+/// What the status says while the server says the net is busy.
 const BUSY: &str = "the net is busy";
 /// The least wait before a read a busy net refused is asked again, counted
 /// from the refusal, whatever the refusal was, while the net is still busy
@@ -111,8 +114,14 @@ const TIMEOUT: &str = "timeout";
 /// The code of a request a relay did not send, since enough requests
 /// already wait behind the transition body the net runs.
 const NET_BUSY: &str = "net_busy";
+/// The reason of an `execution_stopped` whose run stopped with only
+/// firings reserved left, waiting for their launch (protocol §6.3).
+const WAITING_FOR_LAUNCH: &str = "waiting_for_launch";
+/// The reason a run stops when a timed transition is enabled and not yet
+/// due on a clock that stands still (protocol §6.3).
+const WAITING_FOR_CLOCK: &str = "waiting_for_clock";
 
-/// Whether an error says the net is busy in a transition body, which is no
+/// Whether an error says the net is busy, which is no
 /// failure of the net or of whatever carries the request: `timeout` or
 /// `net_busy`.
 fn says_busy(error: &wire::ErrorBody) -> bool {
@@ -130,8 +139,8 @@ fn may_end_busy(outcome: &Result<Value, wire::ErrorBody>) -> bool {
 }
 
 /// Whether a notification ends the busy time: every event of the net does
-/// but a `heartbeat`, which says a body still runs, whatever it names and
-/// wherever it comes from, inside a `nested` too. A relay's `projection`
+/// but a `heartbeat`, which counts what is reserved and in flight, whatever
+/// it names and wherever it comes from, inside a `nested` too. A relay's `projection`
 /// and `stream_gap` are its word on the connection, not the net's.
 fn ends_busy(notification: &Notification) -> bool {
     match notification {
@@ -281,6 +290,17 @@ impl PathStep {
             PathStep::Token { place, .. } | PathStep::Subnet { place } => place,
         }
     }
+
+    /// The step as protocol §12.1 writes it, for a request that names a
+    /// net by its path.
+    pub(crate) fn json(&self) -> Value {
+        match self {
+            PathStep::Token { place, token, net } => {
+                json!({"place": place, "token": token, "net": net})
+            }
+            PathStep::Subnet { place } => json!({ "place": place }),
+        }
+    }
 }
 
 impl fmt::Display for PathStep {
@@ -356,19 +376,37 @@ pub struct Address {
 /// those systems.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// `step` answered: whether a transition fired, and whether its body
-    /// failed.
-    Step { fired: bool, failed: bool },
-    /// `step` answered with an error.
-    StepError(String),
-    /// `step` answered that the net is busy (`timeout` or `net_busy`): no
-    /// failure, and nothing to wait for. Answered `timeout`, the step goes
-    /// on and its notifications come in their time; answered `net_busy`, it
-    /// was not sent.
-    StepBusy(String),
+    /// `fire` or `step` answered at launch: the firings it launched, each
+    /// with its end when it had ended as the answer was written, the
+    /// firings it reserved for transitions that wait for their launch, and
+    /// the version after the launches.
+    Launched {
+        firings: Vec<wire::AnsweredFiring>,
+        reserved: Vec<wire::AnsweredFiring>,
+        version: u64,
+    },
+    /// `fire` or `step` refused, with the error's code and message, or
+    /// answered with what could not be read (`internal`).
+    LaunchRefused { code: String, message: String },
+    /// `launch` of the oldest reservation of the transition named, asked
+    /// by [`RemoteNet::launch`], refused, with the error's code and
+    /// message, or answered with what could not be read (`internal`).
+    ReservedLaunchRefused {
+        transition: String,
+        code: String,
+        message: String,
+    },
+    /// `fire` or `step` answered that the net is busy (`timeout` or
+    /// `net_busy`): no failure, and nothing to wait for. Answered
+    /// `timeout`, the request goes on and its notifications come in their
+    /// time; answered `net_busy`, it was not sent.
+    LaunchBusy(String),
     /// `start` answered with an error, or with `net_busy`: the net is not
     /// running for it.
-    StartError(String),
+    StartError(wire::ErrorBody),
+    /// `advance` or `set_clock_rate` refused, with the error's code and
+    /// message (protocol §6.3).
+    ClockRefused { code: String, message: String },
     /// `reset` answered with an error.
     ResetError(String),
     /// The net process stopped running on its own.
@@ -394,15 +432,16 @@ pub(crate) enum Scope {
 }
 
 /// The connection's projection (DESIGN §3.6): the net it is on, the nested
-/// id of that net when it is an inner one, and the filter, as last sent with
-/// `set_filter`. The nested id is kept so that the far end can be told to
-/// drop the filter by it when the view it was set on goes, after which the
-/// view, and so its address, is no longer at hand.
+/// id of that net when it is an inner one, and the query, its filter,
+/// places and prefix, as last sent with `set_filter`. The nested id is kept
+/// so that the far end can be told to drop the filter by it when the view
+/// it was set on goes, after which the view, and so its address, is no
+/// longer at hand.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ConnectionFilter {
     pub(crate) scope: Scope,
     pub(crate) nested_id: Option<String>,
-    pub(crate) filter: Filter,
+    pub(crate) query: Query,
 }
 
 /// What a request in the air was for, so that its answer is read with the
@@ -431,6 +470,9 @@ pub(crate) enum Pending {
     /// `get_state {nested_id, token_limit: 0}` asked after the token
     /// holding an inner view's net was taken: does the net live on?
     Probe(InnerViewId),
+    /// `get_state {path, token_limit: 0}` of a net above an inner view
+    /// that no view above it follows: who holds that net.
+    Around(InnerViewId, Vec<PathStep>),
     /// `get_state {nested_id}` of an inner net the connection records for
     /// its history (`record`).
     Record(String),
@@ -439,8 +481,11 @@ pub(crate) enum Pending {
     Recount(Scope),
     /// `set_filter` for one net: with a filter (`true`), or clearing it.
     SetFilter(Scope, bool),
-    /// `step`.
-    Step,
+    /// `fire` or `step`, by method.
+    Launch(String),
+    /// `launch` of the oldest reservation of the transition named, in one
+    /// net ([`RemoteNet::launch`]).
+    ReservedLaunch(Scope, String),
     /// `start`.
     Start,
     /// `stop`.
@@ -449,6 +494,8 @@ pub(crate) enum Pending {
     Reset,
     /// `press` of the control named.
     Press(String),
+    /// `advance` or `set_clock_rate`, by method.
+    Clock(String),
     /// Anything else, by method.
     Other(String),
 }
@@ -463,7 +510,8 @@ impl Pending {
             | Pending::Distinct(scope, ..)
             | Pending::Query(scope, _)
             | Pending::Recount(scope)
-            | Pending::SetFilter(scope, _) => Some(*scope),
+            | Pending::SetFilter(scope, _)
+            | Pending::ReservedLaunch(scope, _) => Some(*scope),
             _ => None,
         }
     }
@@ -608,7 +656,7 @@ impl Followed {
 /// has got.
 ///
 /// Once it is live the controls drive it as they drive a net in process:
-/// Step and Repeat Step send `step`, Activate sends `start` and leaving it
+/// Fire and Repeat Fire send `fire`, Step sends `step`, Activate sends `start` and leaving it
 /// `stop`, and Reset sends `reset`. A selected token's full value is
 /// fetched with `get_token` ([`token_value`](RemoteNet::token_value)).
 /// [`request`](RemoteNet::request) sends any other request by hand.
@@ -663,12 +711,6 @@ pub struct RemoteNet {
     revision: u64,
     /// What the status line says about the last descend or ascend.
     notice: Option<String>,
-    /// The outer firing under way, from its `launched` to its landing, and
-    /// its serial: what a change inside an inner net in between is put down
-    /// to (protocol §12.4).
-    outer_firing: Option<(String, u64)>,
-    /// Counts the outer firings.
-    firing_serial: u64,
     /// Counts the outer touches of every inner view, for their stamps.
     touch_stamp: u64,
     /// The inspector's peeks into inner nets, by nested id.
@@ -690,7 +732,7 @@ pub struct RemoteNet {
     /// The time the frame was given, by the app's real clock: what the wait
     /// before a busy net is asked again for a state is read against.
     now: Duration,
-    /// Whether the last answer said the net is busy in a transition body,
+    /// Whether the last answer said the net is busy,
     /// until the next answer of the net or notification of it.
     busy: bool,
     /// Whether the view is read-only ([`ViewMode`](crate::ViewMode)), as
@@ -708,6 +750,13 @@ pub struct RemoteNet {
     running_word: Option<RunningWord>,
     /// Where on the sequence the last `reloaded` was heard.
     reloaded_at: u64,
+    /// Whether the last `execution_stopped` said the run stopped because
+    /// what is left waits for a launch, until a launch or a reload.
+    stopped_for_launch: bool,
+    /// Whether the last `execution_stopped` said the run stopped because a
+    /// timed transition is enabled and not yet due, on a clock that stands
+    /// still, until a launch, a move of the clock or a reload.
+    stopped_for_clock: bool,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -768,8 +817,6 @@ impl RemoteNet {
             outcomes: Vec::new(),
             revision: 0,
             notice: None,
-            outer_firing: None,
-            firing_serial: 0,
             touch_stamp: 0,
             peeks: HashMap::new(),
             projection: None,
@@ -785,6 +832,8 @@ impl RemoteNet {
             asked_at: HashMap::new(),
             running_word: None,
             reloaded_at: 0,
+            stopped_for_launch: false,
+            stopped_for_clock: false,
         }
     }
 
@@ -932,10 +981,10 @@ impl RemoteNet {
         *self.phase() == Phase::Live
     }
 
-    /// `the net is busy` while the net is busy in a transition body, as the
-    /// last answer said (`timeout` or `net_busy`): from that answer until
-    /// the next answer of the net or notification of it arrives, a
-    /// `heartbeat` aside, which only says that the body still runs. An
+    /// `the net is busy` while the last answer said the net is busy
+    /// (`timeout` or `net_busy`): from that answer until the next answer of
+    /// the net or notification of it arrives, a `heartbeat` aside, which
+    /// counts what is reserved and in flight. An
     /// answer of the net is a success or a refusal with a code of its own; a
     /// refusal a relay could name only by its HTTP status leaves the busy
     /// time as it was. It is no failure of the net or of the connection:
@@ -965,7 +1014,7 @@ impl RemoteNet {
     /// while the view is [`ViewMode::ReadOnly`](crate::ViewMode::ReadOnly),
     /// as the mirror's systems tell it at the start of every frame. Then
     /// [`request`](RemoteNet::request) sends no `step`, `start`, `stop`,
-    /// `reset`, `inject`, `enable`, `disable`, `press` or `set_param`,
+    /// `reset`, `inject`, `switch_on`, `switch_off`, `press` or `set_param`,
     /// whoever asks, and answers each with an error; reads, `query`,
     /// `distinct` and `set_filter` among them, go out as before.
     pub fn is_read_only(&self) -> bool {
@@ -1226,14 +1275,40 @@ impl RemoteNet {
         self.outer.mirror.running
     }
 
-    /// The last heartbeat: when the running body started and which
-    /// transition it belongs to, each `None` when no body runs.
-    pub fn heartbeat(&self) -> Option<(Option<&str>, Option<&str>)> {
-        self.outer
-            .mirror
-            .last_heartbeat
-            .as_ref()
-            .map(|(started, transition)| (started.as_deref(), transition.as_deref()))
+    /// Whether the net process's run stopped because what is left waits
+    /// for a launch (`execution_stopped`, reason `waiting_for_launch`), and
+    /// nothing has run or launched since, nor has the net reloaded.
+    pub fn waits_for_launch(&self) -> bool {
+        self.stopped_for_launch && !self.outer.mirror.running
+    }
+
+    /// Whether the net process's run stopped because a timed transition is
+    /// enabled and not yet due (`execution_stopped`, reason
+    /// `waiting_for_clock`), and nothing has run, launched or moved the
+    /// clock since, nor has the net reloaded.
+    pub fn waits_for_clock(&self) -> bool {
+        self.stopped_for_clock && !self.outer.mirror.running
+    }
+
+    /// The clock the net goes by, its tree's: as the loaded net's last
+    /// state told it, and each `clock`, `idle` and `execution_stopped`
+    /// since; `None` before a state.
+    pub(crate) fn clock(&self) -> Option<crate::clock::NetClock> {
+        self.outer.mirror.clock
+    }
+
+    /// Whether this connection can move the net's clock: its transport
+    /// carries `advance` and `set_clock_rate` ([`Transport::moves_clock`]),
+    /// as a net process on pipes does, and a relay, which has no route for
+    /// them, does not.
+    pub fn moves_clock(&self) -> bool {
+        self.transport.moves_clock()
+    }
+
+    /// The last heartbeat: the firings in flight and the abandoned
+    /// functions in the whole tree, and the firing that has run longest.
+    pub fn heartbeat(&self) -> Option<&Heartbeat> {
+        self.outer.mirror.last_heartbeat.as_ref()
     }
 
     /// The net process's stderr, oldest first, with the connection's own
@@ -1344,24 +1419,20 @@ impl RemoteNet {
         !self.canvas().mirror.is_partial()
     }
 
-    /// Asks for every token of the net shown that `filter` lets through
-    /// with `query` (protocol §13.3), the first `token_limit` of them
+    /// Asks for every token of the net shown that `query` keeps, with
+    /// `query` (protocol §13.3): its filter, and beside it its places and
+    /// prefix, each when it has one, the first `token_limit` matches
     /// listed; the answer replaces [`query_answer`](RemoteNet::query_answer).
     /// Nothing is sent before the connection is live.
-    pub fn query(&mut self, filter: &Filter, token_limit: usize) {
+    pub fn query(&mut self, query: &Query, token_limit: usize) {
         if !self.is_live() {
             return;
         }
         let scope = self.canvas_scope();
         let pending = Pending::Query(scope, self.canvas().mirror.generation);
-        let filter = self.canvas().mirror.filter_json(filter);
-        let params = self.addressed(
-            scope,
-            json!({
-                "filter": filter,
-                "token_limit": token_limit,
-            }),
-        );
+        let mut params = self.canvas().mirror.query_json(query);
+        params.insert("token_limit".into(), json!(token_limit));
+        let params = self.addressed(scope, Value::Object(params));
         self.send_quietly("query", params, pending);
     }
 
@@ -1371,19 +1442,19 @@ impl RemoteNet {
         self.canvas().query_answer.as_ref()
     }
 
-    /// Projects the net the canvas shows through `filter` on the
+    /// Projects the net the canvas shows through `query` on the
     /// connection (`set_filter`, protocol §13.4), so that the process
     /// stops sending what the tokens it hides are, or ends the projection
     /// with `None`. The token filter's `projected` switch calls it every
     /// frame ([`TokenFilter`](crate::TokenFilter), DESIGN §3.6).
     ///
-    /// A new filter sends `set_filter {filter}`, naming an inner net shown
-    /// by its nested id, then a whole `get_state`, which lists only the
-    /// tokens the filter lets through, each place with its true `count`
-    /// and its `matching`; the mirror is replaced and the view rebuilt, so
-    /// a hidden token has no entity. Ending it sends `set_filter` without a
-    /// filter, then a whole `get_state`, which brings the hidden tokens
-    /// back. When the canvas changes net, the old net's projection ends and
+    /// A new query sends `set_filter {filter?, places?, prefix?}`, naming
+    /// an inner net shown by its nested id, then a whole `get_state`, which
+    /// lists only the tokens the filter lets through, each place with its
+    /// true `count` and its `matching`; the mirror is replaced and the view
+    /// rebuilt, so a hidden token has no entity. Ending it sends
+    /// `set_filter` with none of them, then a whole `get_state`, which
+    /// brings the hidden tokens back. When the canvas changes net, the old net's projection ends and
     /// the new one's begins. The same filter again sends nothing. Nothing
     /// is projected over a transport that cannot
     /// ([`Transport::sets_filters`]), before the net's first state, or
@@ -1392,19 +1463,19 @@ impl RemoteNet {
     /// While a net is projected the mirror keeps its counts true: a
     /// `hidden` moves its place's count and the version, and an `added` or
     /// `removed` no firing in flight explains (a token crossing the
-    /// filter), or a firing whose lists are shorter than its edges (hidden
+    /// filter), or a firing whose lists are shorter than its arcs (hidden
     /// tokens taken or placed), is followed by a `get_state {token_limit:
     /// 0}` whose counts replace the mirror's.
     ///
-    /// A `set_filter` the far end refuses (a relay refuses a `{key, param}`
-    /// clause, which it cannot evaluate) leaves the net unprojected, its
+    /// A `set_filter` the far end refuses (a relay may refuse a filter that
+    /// names a net parameter, which it cannot evaluate) leaves the net unprojected, its
     /// counts the view filter's, and says why on the status line
     /// ([`notice`](RemoteNet::notice)) and in the [`log`](RemoteNet::log);
     /// the same filter is not sent again, a change of it is. A relay's
     /// word that it no longer holds the projection (its stream's
     /// `projection`, DESIGN §3.6) sets it again, and a filter it still
     /// holds at an address not projected is cleared.
-    pub fn project(&mut self, filter: Option<&Filter>) {
+    pub fn project(&mut self, query: Option<&Query>) {
         let scope = self.canvas_scope();
         // A net shown from the history is drawn from what the history kept,
         // and nothing is asked of it (DESIGN §3.14).
@@ -1413,10 +1484,10 @@ impl RemoteNet {
             && matches!(self.phase, Phase::Live | Phase::Syncing)
             && self.outer.mirror.generation > 0
             && !kept;
-        let wanted = filter.filter(|_| usable).map(|filter| ConnectionFilter {
+        let wanted = query.filter(|_| usable).map(|query| ConnectionFilter {
             scope,
             nested_id: self.nested_id_of(scope),
-            filter: filter.clone(),
+            query: query.clone(),
         });
         if wanted == self.projection {
             return;
@@ -1444,13 +1515,11 @@ impl RemoteNet {
             }
         }
         if let Some(ConnectionFilter {
-            scope: now, filter, ..
+            scope: now, query, ..
         }) = &wanted
-            && let Some(json) = self
-                .followed(*now)
-                .map(|net| net.mirror.filter_json(filter))
+            && let Some(json) = self.followed(*now).map(|net| net.mirror.query_json(query))
         {
-            let params = self.addressed(*now, json!({ "filter": json }));
+            let params = self.addressed(*now, Value::Object(json));
             let sent = self.send_quietly("set_filter", params, Pending::SetFilter(*now, true));
             if let Some(net) = self.followed_mut(*now) {
                 net.projected = true;
@@ -1506,10 +1575,11 @@ impl RemoteNet {
         self.transport.sets_filters()
     }
 
-    /// Counts one projected net again, with `get_state {token_limit: 0}`,
-    /// unless a whole state is on its way, which will say; one such read in
-    /// the air per net, and another after it if the counts fell into doubt
-    /// meanwhile.
+    /// Counts one net again, with `get_state {token_limit: 0}`: a projected
+    /// net whose counts fell into doubt, or a net told a firing failed out
+    /// of time, whose state says whether its function was abandoned. Not
+    /// while a whole state is on its way, which will say; one such read in
+    /// the air per net, and another after it if doubt came meanwhile.
     fn recount(&mut self, scope: Scope) {
         let Some(net) = self.followed_mut(scope) else {
             return;
@@ -1530,9 +1600,10 @@ impl RemoteNet {
         }
     }
 
-    /// A count read answered: every place's count and `matching` are
-    /// taken from it, when it reflects the mirror's version, as on a pipe it
-    /// does (every line before the answer is applied, none after it is). A
+    /// A count read answered: every place's count and `matching`, and the
+    /// net's abandoned functions, are taken from it, when it reflects the
+    /// mirror's version, as on a pipe it does (every line before the answer
+    /// is applied, none after it is). A
     /// read ahead of the mirror, as over a relay, whose answer can overtake
     /// the stream, is kept until the mirror reaches its version and taken
     /// then (`apply_state`). A read behind it, or doubt since it was asked,
@@ -1552,7 +1623,7 @@ impl RemoteNet {
         {
             Ok(state) => state,
             Err(error) => {
-                warn!("counting a projected net again failed: {error}");
+                warn!("counting a net again failed: {error}");
                 return;
             }
         };
@@ -1567,7 +1638,7 @@ impl RemoteNet {
             return;
         }
         let current = state.marking_version == net.mirror.marking_version;
-        if current && net.mirror.reconcile_counts(&state) {
+        if current && net.mirror.reconcile(&state) {
             self.revision += 1;
         }
         if !current || again {
@@ -1612,12 +1683,12 @@ impl RemoteNet {
     /// every read after them, which waits for them, sees the right filters.
     fn on_projection(&mut self, held: &[HeldFilter]) {
         // The projection standing on this connection, if any: its net, its
-        // address and its filter as sent. One refused is not standing.
+        // address and its members as sent. One refused is not standing.
         let ours = self.projection.clone().and_then(|projection| {
             let net = self
                 .followed(projection.scope)
                 .filter(|net| net.projected)?;
-            let json = net.mirror.filter_json(&projection.filter);
+            let json = net.mirror.query_json(&projection.query);
             Some((projection.scope, projection.nested_id, json))
         });
         let address = ours.as_ref().map(|(_, nested_id, _)| nested_id.as_deref());
@@ -1635,11 +1706,11 @@ impl RemoteNet {
         if let Some((scope, nested_id, json)) = ours
             && !held
                 .iter()
-                .any(|entry| entry.nested_id == nested_id && entry.filter == json)
+                .any(|entry| entry.nested_id == nested_id && entry.projection() == json)
         {
             info!("the relay no longer holds the projection: setting it again");
             self.log_line("projection set again: the relay no longer held it".to_string());
-            let params = self.addressed(scope, json!({ "filter": json }));
+            let params = self.addressed(scope, Value::Object(json));
             let sent = self.send_quietly("set_filter", params, Pending::SetFilter(scope, true));
             if let Some(net) = self.followed_mut(scope) {
                 net.filter_request = sent;
@@ -1694,7 +1765,8 @@ impl RemoteNet {
     /// `reset` and `press` as the controls' own, exactly as if they had
     /// sent it; any
     /// other answer is logged at debug level, and an error at warning
-    /// level.
+    /// level; a refusal of a request that would change the net, with the
+    /// runner's code and words, is kept in the [`log`](RemoteNet::log) too.
     ///
     /// While the canvas shows an inner net ([`descend`](RemoteNet::descend)),
     /// a `get_state`, `get_place_tokens` or `get_token` that names no net is
@@ -1739,10 +1811,11 @@ impl RemoteNet {
                 Some(Ok(id)) => Pending::GetToken(scope, TokenId::new(id), generation),
                 _ => Pending::Other(method.to_string()),
             },
-            "step" => Pending::Step,
+            "fire" | "step" => Pending::Launch(method.to_string()),
             "start" => Pending::Start,
             "stop" => Pending::Stop,
             "reset" => Pending::Reset,
+            "advance" | "set_clock_rate" => Pending::Clock(method.to_string()),
             "press" => Pending::Press(params["control"].as_str().unwrap_or_default().to_string()),
             other => Pending::Other(other.to_string()),
         };
@@ -1771,6 +1844,38 @@ impl RemoteNet {
         Ok(id)
     }
 
+    /// Sends `launch {transition}` for the oldest reservation of
+    /// `transition` (protocol §6.3): in the loaded net, or for `Some` in the
+    /// net of that inner view, named by its nested id as `inject` takes it
+    /// (§12.3). It is answered as a named `fire`, what it launched coming
+    /// as its notifications; a refusal comes back as
+    /// [`Outcome::ReservedLaunchRefused`], and is kept in the
+    /// [`log`](RemoteNet::log) as any refused change is.
+    ///
+    /// # Errors
+    ///
+    /// When the net named has no such transition, the view is read-only or
+    /// shows its net from the history, or the transport cannot send, which
+    /// also closes the connection.
+    pub(crate) fn launch(
+        &mut self,
+        within: Option<InnerViewId>,
+        transition: TransitionId,
+    ) -> Result<String, TransportError> {
+        let scope = within.map_or(Scope::Outer, Scope::Inner);
+        let name = self
+            .followed(scope)
+            .and_then(|net| net.mirror.transition(transition))
+            .map(|known| known.name.clone())
+            .ok_or_else(|| {
+                TransportError(format!(
+                    "not sent: `launch` names a transition the net does not have ({transition:?})"
+                ))
+            })?;
+        let params = self.addressed(scope, json!({ "transition": name }));
+        self.send("launch", params, Pending::ReservedLaunch(scope, name))
+    }
+
     /// Takes the control outcomes `wanted` picks, oldest first, leaving
     /// the rest for the system they belong to.
     pub(crate) fn take_outcomes(&mut self, wanted: impl Fn(&Outcome) -> bool) -> Vec<Outcome> {
@@ -1786,6 +1891,12 @@ impl RemoteNet {
 
     /// What the canvas reads: the inner view it shows once that view's
     /// state is in, the loaded net otherwise.
+    /// The id the loaded net gives its transition `name`, if it has one: a
+    /// firing an answer names of the loaded net's own.
+    pub(crate) fn outer_transition(&self, name: &str) -> Option<petritype::TransitionId> {
+        self.outer.mirror.transition_id(name).ok()
+    }
+
     pub(crate) fn canvas(&self) -> &Followed {
         self.canvas_net()
             .and_then(|id| self.inner.get(&id))
@@ -1931,7 +2042,7 @@ impl RemoteNet {
         // where the request stands (`running`).
         if matches!(
             pending,
-            Pending::Start | Pending::Stop | Pending::Step | Pending::GetState(Scope::Outer)
+            Pending::Start | Pending::Stop | Pending::Launch(_) | Pending::GetState(Scope::Outer)
         ) {
             self.note_asked(&id);
         }
@@ -2180,27 +2291,58 @@ impl RemoteNet {
             }
             (Pending::SetFilter(_, false), Err(error)) => warn!("`set_filter` failed: {error}"),
             (Pending::Probe(view), outcome) => self.on_probe(view, outcome),
+            (Pending::Around(view, path), outcome) => self.on_around(view, &path, outcome),
             (Pending::Record(nested_id), outcome) => {
                 self.on_recorded_state(&nested_id, &id, outcome);
             }
-            (Pending::Step, Ok(result)) => match wire::decode::<wire::StepResult>("step", result) {
-                Ok(step) => {
-                    self.answered_running(sent, said_version, step.running, false);
-                    self.outcomes.push(Outcome::Step {
-                        fired: step.fired,
-                        failed: step.failed,
+            (Pending::Launch(method), Ok(result)) => {
+                match wire::decode::<wire::FireResult>(&method, result) {
+                    Ok(answer) => {
+                        self.answered_running(sent, said_version, answer.running, false);
+                        self.outcomes.push(Outcome::Launched {
+                            firings: answer.firings,
+                            reserved: answer.reserved,
+                            version: answer.marking_version,
+                        });
+                    }
+                    // Nothing can be learnt from it, and a stepper waiting
+                    // on it must not wait for ever.
+                    Err(message) => self.outcomes.push(Outcome::LaunchRefused {
+                        code: "internal".to_string(),
+                        message,
+                    }),
+                }
+            }
+            // Not sent again, and not waited for.
+            (Pending::Launch(_), Err(error)) if busy => {
+                self.outcomes.push(Outcome::LaunchBusy(error.to_string()));
+            }
+            (Pending::Launch(method), Err(error)) => {
+                debug!("`{method}` refused: {error}");
+                self.outcomes.push(Outcome::LaunchRefused {
+                    code: error.code,
+                    message: error.message,
+                });
+            }
+            // Answered as a named `fire`; what it launched comes as its
+            // notifications.
+            (Pending::ReservedLaunch(_, transition), Ok(result)) => {
+                if let Err(message) = wire::decode::<wire::FireResult>("launch", result) {
+                    self.outcomes.push(Outcome::ReservedLaunchRefused {
+                        transition,
+                        code: "internal".to_string(),
+                        message,
                     });
                 }
-                // Nothing can be learnt from it, and a stepper waiting on it
-                // must not wait for ever.
-                Err(error) => self.outcomes.push(Outcome::StepError(error)),
-            },
-            // Not sent again, and not waited for.
-            (Pending::Step, Err(error)) if busy => {
-                self.outcomes.push(Outcome::StepBusy(error.to_string()));
             }
-            (Pending::Step, Err(error)) => {
-                self.outcomes.push(Outcome::StepError(error.to_string()))
+            (Pending::ReservedLaunch(_, transition), Err(error)) => {
+                debug!("`launch` of {transition:?} refused: {error}");
+                self.log_line(format!("`launch` refused: {error}"));
+                self.outcomes.push(Outcome::ReservedLaunchRefused {
+                    transition,
+                    code: error.code,
+                    message: error.message,
+                });
             }
             (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
                 debug!("the net process answered: {result}");
@@ -2214,7 +2356,15 @@ impl RemoteNet {
                 info!("`start` was not answered in time, and goes on: {error}");
             }
             (Pending::Start, Err(error)) => {
-                self.outcomes.push(Outcome::StartError(error.to_string()));
+                self.outcomes.push(Outcome::StartError(error));
+            }
+            (Pending::Clock(method), Ok(result)) => debug!("`{method}` answered: {result}"),
+            (Pending::Clock(method), Err(error)) => {
+                debug!("`{method}` refused: {error}");
+                self.outcomes.push(Outcome::ClockRefused {
+                    code: error.code,
+                    message: error.message,
+                });
             }
             (Pending::Stop, Err(error)) if busy => info!("`stop` was answered busy: {error}"),
             (Pending::Stop, Err(error)) => warn!("`stop` failed: {error}"),
@@ -2250,7 +2400,15 @@ impl RemoteNet {
                 });
             }
             (Pending::Other(method), Ok(result)) => debug!("`{method}` answered: {result}"),
-            (Pending::Other(method), Err(error)) => warn!("`{method}` failed: {error}"),
+            (Pending::Other(method), Err(error)) => {
+                warn!("`{method}` failed: {error}");
+                // A change the net refused, an `inject` into a net a firing
+                // holds (`held_by_firing`) among them: the runner's words,
+                // where a program reads the connection's notes.
+                if changes_net(&method) {
+                    self.log_line(format!("`{method}` refused: {error}"));
+                }
+            }
         }
     }
 
@@ -2571,9 +2729,18 @@ impl RemoteNet {
     /// said of a busy net: every read owed or waiting goes at the end of
     /// the frame's lines. A `projection` and a `stream_gap` do not: they are
     /// a relay's word on the connection, not the net's. Nor does a
-    /// `heartbeat`, whatever it names, over any transport: it is the word
-    /// of the worker or of the net that a body still runs, and is kept as
-    /// the last heartbeat.
+    /// `heartbeat`, whatever it names, over any transport: it counts what
+    /// is reserved and in flight, says nothing of an answer owed, and is
+    /// kept as the last heartbeat.
+    /// Takes the earliest instant anything is due in the tree, as an
+    /// `idle` or an `execution_stopped` told it, into the clock held.
+    fn tell_next_due(&mut self, next_due: Option<&str>) {
+        if let Some(clock) = &mut self.outer.mirror.clock {
+            clock.next_due = next_due.and_then(crate::clock::parse);
+            self.revision += 1;
+        }
+    }
+
     fn on_notification(&mut self, notification: Notification) {
         if ends_busy(&notification) && self.busy {
             self.end_busy();
@@ -2581,6 +2748,17 @@ impl RemoteNet {
         let said = notification.running().zip(notification.said_version());
         let reloaded = matches!(notification, Notification::Reloaded { .. });
         let was_running = self.outer.mirror.running;
+        // A launch anywhere in the tree, or a reload, ends what a run that
+        // stopped to wait for a launch waited for.
+        let launched =
+            |notification: &Notification| matches!(notification, Notification::Launched { .. });
+        if reloaded
+            || launched(&notification)
+            || matches!(&notification, Notification::Nested { event, .. } if launched(event))
+        {
+            self.stopped_for_launch = false;
+            self.stopped_for_clock = false;
+        }
         // One notification, one arrival on the history's sequence, once it
         // moves a net; what it does to the loaded net is what the outer
         // mirror queues for it.
@@ -2610,27 +2788,58 @@ impl RemoteNet {
                 }
                 self.fetch_state(Scope::Outer);
             }
-            Notification::Fireable {
+            Notification::Enabled {
                 transitions,
+                capacity,
                 marking_version,
                 ..
             } => {
                 if self.awaits_state(Scope::Outer) {
-                    let held = Held::Fireable {
+                    let held = Held::Enabled {
                         version: marking_version,
                         transitions,
+                        capacity,
                     };
                     self.hold(Scope::Outer, held);
                 } else {
-                    self.outer.mirror.set_fireable(&transitions);
+                    self.outer
+                        .mirror
+                        .apply_enabled(&transitions, capacity.as_ref());
                 }
             }
-            Notification::Idle { idle_since, .. } => {
-                debug!("the net process is idle since {idle_since:?}");
+            Notification::Clock {
+                now,
+                rate,
+                next_due,
+                ..
+            } => {
+                let told = wire::Clock {
+                    kind: wire::ClockKind::Simulated,
+                    now,
+                    rate: Some(rate),
+                    next_due,
+                };
+                self.outer.mirror.clock = mirror::net_clock(&told, crate::clock::now());
+                self.stopped_for_clock = false;
+                self.revision += 1;
+            }
+            Notification::Idle {
+                idle_since,
+                next_due,
+                ..
+            } => {
+                debug!("the net process is idle since {idle_since:?}, next due {next_due:?}");
+                self.tell_next_due(next_due.as_deref());
             }
             Notification::ExecutionStopped {
-                reason, message, ..
+                reason,
+                message,
+                next_due,
+                ..
             } => {
+                self.stopped_for_launch = reason == WAITING_FOR_LAUNCH;
+                self.stopped_for_clock = reason == WAITING_FOR_CLOCK;
+                self.tell_next_due(next_due.as_deref());
                 let reason = match message {
                     Some(message) => format!("{reason}: {message}"),
                     None => reason,
@@ -2639,14 +2848,33 @@ impl RemoteNet {
                 self.outcomes.push(Outcome::ExecutionStopped { reason });
             }
             Notification::Heartbeat {
-                step_started_at,
-                executing_transition,
+                reserved,
+                in_flight,
+                between_tries,
+                abandoned,
+                longest,
+                marking_version,
                 ..
             } => {
-                self.outer
-                    .mirror
-                    .set_heartbeat(step_started_at, executing_transition);
+                let beat = Heartbeat::of(
+                    (reserved, in_flight, between_tries),
+                    abandoned,
+                    longest,
+                    marking_version,
+                );
+                self.outer.mirror.set_heartbeat(beat);
                 self.revision += 1;
+                // Its counts and a state read at the same moment agree: a
+                // picture that disagrees is read again.
+                if self.holds_state(Scope::Outer)
+                    && !self.outer.is_syncing()
+                    && self.outer.mirror.heartbeat_disagrees()
+                {
+                    debug!(
+                        "the heartbeat's counts differ from the mirror's: reading the state again"
+                    );
+                    self.resync(Scope::Outer);
+                }
             }
             Notification::LoadProgress { step, message, .. } => {
                 debug!("loading: {step:?} {message:?}");
@@ -2713,29 +2941,16 @@ impl RemoteNet {
     }
 
     /// A state notification of the loaded net. A firing is remembered from
-    /// its `launched` to its landing, so that what it does inside an inner
-    /// net in between is put down to it (`inner`); a firing in one piece
-    /// claims what was done inside just before its `fired`, which is where
-    /// such a runtime writes it. A token holding an inner view's net that
-    /// leaves is followed up, and at the landing an inner view whose token
-    /// did not come back is asked after. A change of the ports of its
-    /// subnet places is applied to the views of those subnets too
+    /// its `launched` to the landing or failure with its id, so that what
+    /// it does inside an inner net in between is put down to it (`inner`).
+    /// A token holding an inner view's net that leaves is followed up, and
+    /// at a landing an inner view whose token did not come back is asked
+    /// after. A change of the ports of its subnet places is applied to the
+    /// views of those subnets too
     /// ([`tell_subnets`](RemoteNet::tell_subnets)).
     fn on_outer_state_notification(&mut self, notification: Notification) {
-        match &notification {
-            Notification::Launched { transition, .. } | Notification::Fired { transition, .. } => {
-                self.firing_serial += 1;
-                self.outer_firing = Some((transition.clone(), self.firing_serial));
-                self.claim_pending_touches(None, transition, self.firing_serial);
-            }
-            _ => {}
-        }
-        let lands = matches!(
-            notification,
-            Notification::Fired { .. }
-                | Notification::Distributed { .. }
-                | Notification::Failed { .. }
-        );
+        self.note_holders(None, &notification);
+        let lands = inner::landing(&notification);
         let ports = notification
             .subnet_versions()
             .is_some()
@@ -2752,10 +2967,9 @@ impl RemoteNet {
         self.apply_state(Scope::Outer, notification);
         self.follow_released_holders(Scope::Outer);
         if let Some(told) = ports {
-            self.tell_subnets(Scope::Outer, &told, lands);
+            self.tell_subnets(Scope::Outer, &told, lands.is_some());
         }
-        if lands {
-            self.outer_firing = None;
+        if lands.is_some() {
             self.probe_orphans(None);
         }
     }
@@ -2768,7 +2982,7 @@ impl RemoteNet {
     /// applied once the state is in (`held`).
     fn apply_state(&mut self, scope: Scope, notification: Notification) {
         if self.awaits_state(scope) {
-            return self.hold(scope, Held::Event(notification));
+            return self.hold(scope, Held::Event(Box::new(notification)));
         }
         self.apply_with(scope, |mirror| mirror.apply(notification));
     }
@@ -2806,7 +3020,8 @@ impl RemoteNet {
     /// whole state is on its way, and follows up what it came to: unknown
     /// tokens page their places, any other gap fetches the whole state, a
     /// token put into a nested place is read for its nets, and doubt about
-    /// the counts under a projection counts again.
+    /// the counts under a projection, or about a firing failed out of time,
+    /// counts again.
     fn apply_with(
         &mut self,
         scope: Scope,
@@ -2828,7 +3043,7 @@ impl RemoteNet {
         if let Some(parked) = net.parked.take() {
             let version = net.mirror.marking_version;
             if version == parked.marking_version {
-                counted = net.mirror.reconcile_counts(&parked);
+                counted = net.mirror.reconcile(&parked);
                 doubt = false;
             } else if version < parked.marking_version {
                 net.parked = Some(parked);
@@ -2928,8 +3143,8 @@ impl RemoteNet {
 
 /// Why a runtime that reports `version` (in `describe`, or in the state of
 /// the loaded net) is refused, saying which version it speaks and which
-/// this viewer needs; `None` for version 2, the one this viewer reads. A
-/// reader of version 2 does not read version 1 (protocol §10), and the
+/// this viewer needs; `None` for version 3, the one this viewer reads. A
+/// reader of version 3 does not read version 2 (protocol §10), and the
 /// same holds over every transport.
 fn wrong_version(version: Option<u64>) -> Option<String> {
     match version {
@@ -2950,15 +3165,19 @@ fn wrong_version(version: Option<u64>) -> Option<String> {
 fn changes_net(method: &str) -> bool {
     matches!(
         method,
-        "step"
+        "fire"
+            | "step"
+            | "launch"
             | "start"
             | "stop"
             | "reset"
             | "inject"
-            | "enable"
-            | "disable"
+            | "switch_on"
+            | "switch_off"
             | "press"
             | "set_param"
+            | "advance"
+            | "set_clock_rate"
     )
 }
 
@@ -2982,11 +3201,270 @@ pub(crate) fn pump(
 /// What the crate's own tests share about a remote net: a scripted net
 /// process taken live by hand, without an app, on a small transit net whose
 /// bus holds a cabin.
+/// The Rust runner's example nets, `bakery` among them, included by path
+/// as the stand-in and the integration tests include them, for the tests
+/// ([`testing`]). It belongs to petritype-rs, so `cargo fmt` here leaves it
+/// alone.
+#[cfg(test)]
+#[path = "../../../petritype-rs/petritype-runner/examples/parcel_runner/nets.rs"]
+#[allow(dead_code, unreachable_pub, unused_imports, clippy::all)]
+#[rustfmt::skip]
+mod nets;
+
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::collections::VecDeque;
+
+    use petritype_runner::protocol::Request;
+    use petritype_runner::{Input, Outgoing, Owner};
     use serde_json::{Value, json};
 
-    use super::{RemoteNet, ScriptedHandle, ScriptedTransport};
+    use super::{RemoteNet, ScriptedHandle, ScriptedTransport, Transport, TransportError};
+
+    use super::nets;
+
+    /// Where `bakery`'s clock starts in these tests: 06:00 UTC on
+    /// 2026-12-12, as its transcripts load it.
+    pub(crate) const SIX: &str = "2026-12-12T06:00:00.000Z";
+
+    /// [`SIX`] as an instant.
+    pub(crate) fn six() -> petritype::SystemTime {
+        crate::clock::parse(SIX).expect("an instant")
+    }
+
+    /// `bakery` built in process, on a simulated clock at `rate` from
+    /// [`SIX`]: `Stir` due at 06:10, `Open` at 06:30, `Rise` at 07:00.
+    pub(crate) fn bakery_net(rate: f64) -> petritype::Net {
+        let mut net = nets::bakery::bakery(serde_json::from_value(json!({})).expect("params"))
+            .expect("bakery builds");
+        net.set_clock(petritype::Clock::simulated(six()).rate(rate))
+            .expect("a clock");
+        net
+    }
+
+    /// The Rust runner's state machine carrying `bakery`, which it loads on
+    /// a simulated clock standing still at [`SIX`], whatever `load` asks:
+    /// a [`RunnerTransport`].
+    pub(crate) struct BakeryTransport(SimulatedTransport);
+
+    impl BakeryTransport {
+        pub(crate) fn new() -> Self {
+            BakeryTransport(SimulatedTransport::carrying(nets::bakery_registry(), SIX))
+        }
+    }
+
+    impl Transport for BakeryTransport {
+        fn send(&mut self, line: &str) -> Result<(), TransportError> {
+            self.0.send(line)
+        }
+
+        fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+            self.0.receive()
+        }
+    }
+
+    /// The Rust runner's state machine carrying some nets, which it loads
+    /// on a simulated clock standing still at an instant, whatever `load`
+    /// asks: a [`RunnerTransport`].
+    pub(crate) struct SimulatedTransport(RunnerTransport, &'static str);
+
+    impl SimulatedTransport {
+        /// Carrying `nets`, each loaded on a clock standing at `start`.
+        pub(crate) fn carrying(nets: Vec<petritype_runner::NetEntry>, start: &'static str) -> Self {
+            SimulatedTransport(RunnerTransport::carrying(nets), start)
+        }
+    }
+
+    impl Transport for SimulatedTransport {
+        fn send(&mut self, line: &str) -> Result<(), TransportError> {
+            let mut value: Value =
+                serde_json::from_str(line).map_err(|error| TransportError(error.to_string()))?;
+            if value["method"] == "load" {
+                value["params"]["clock"] = json!({"kind": "simulated", "start": self.1});
+            }
+            self.0.send(&value.to_string())
+        }
+
+        fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+            self.0.receive()
+        }
+    }
+
+    /// Where `workshop`'s clock starts in these tests: 08:00 UTC on
+    /// 2026-12-14, as its transcript of failures loads it.
+    pub(crate) const EIGHT: &str = "2026-12-14T08:00:00.000Z";
+
+    /// `workshop` built in process, on a simulated clock standing still at
+    /// [`EIGHT`].
+    pub(crate) fn workshop_net() -> petritype::Net {
+        let mut net = nets::workshop::workshop(&serde_json::from_value(json!({})).expect("params"))
+            .expect("workshop builds");
+        stand_at_eight(&mut net);
+        net
+    }
+
+    /// Sets `net` on a simulated clock standing still at [`EIGHT`].
+    pub(crate) fn stand_at_eight(net: &mut petritype::Net) {
+        net.set_clock(petritype::Clock::simulated(
+            crate::clock::parse(EIGHT).expect("an instant"),
+        ))
+        .expect("a clock");
+    }
+
+    /// The state the Rust runner's state machine writes of `workshop`,
+    /// loaded on a clock standing still at [`EIGHT`], once it has answered
+    /// `requests`: what a reader that joins then reads.
+    pub(crate) fn workshop_state_after(requests: &[(&str, Value)]) -> Value {
+        state_after(nets::workshop_registry(), "workshop", requests)
+    }
+
+    /// The state the Rust runner's state machine carrying `nets` writes of
+    /// the net `name`, loaded on a clock standing still at [`EIGHT`], once
+    /// it has answered `requests`: what a reader that joins then reads.
+    pub(crate) fn state_after(
+        nets: Vec<petritype_runner::NetEntry>,
+        name: &str,
+        requests: &[(&str, Value)],
+    ) -> Value {
+        let mut transport = SimulatedTransport::carrying(nets, EIGHT);
+        let load = ("load", json!({"net": name}));
+        let read = ("get_state", json!({}));
+        for (id, (method, params)) in std::iter::once(&load)
+            .chain(requests)
+            .chain(std::iter::once(&read))
+            .enumerate()
+        {
+            let line = json!({"id": id.to_string(), "method": method, "params": params});
+            transport
+                .send(&line.to_string())
+                .expect("the runner takes it");
+        }
+        let last = (requests.len() + 1).to_string();
+        transport
+            .receive()
+            .expect("the runner writes")
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|answer| answer["id"] == last.as_str())
+            .map(|answer| answer["result"].clone())
+            .expect("the state")
+    }
+
+    /// A remote net live on `workshop`, served by the Rust runner's state
+    /// machine on a simulated clock standing still at [`EIGHT`].
+    pub(crate) fn live_workshop() -> RemoteNet {
+        live_carrying(nets::workshop_registry(), "workshop")
+    }
+
+    /// A remote net live on the net `name`, served by the Rust runner's
+    /// state machine carrying `nets` on a simulated clock standing still at
+    /// [`EIGHT`].
+    pub(crate) fn live_carrying(nets: Vec<petritype_runner::NetEntry>, name: &str) -> RemoteNet {
+        let transport = SimulatedTransport::carrying(nets, EIGHT);
+        let mut remote = RemoteNet::connect(transport, Some(name), json!({}));
+        for _ in 0..5 {
+            remote.pump();
+        }
+        assert!(remote.is_live(), "{}", remote.status());
+        remote
+    }
+
+    /// The Rust runner's conformance net `kiln` and nothing else, for
+    /// [`live_carrying`] and [`state_after`].
+    pub(crate) fn kiln_registry() -> Vec<petritype_runner::NetEntry> {
+        nets::kiln_registry()
+    }
+
+    /// `kiln` built in process, on a simulated clock standing still at
+    /// [`EIGHT`], with a pot of each id of `pots` put into `Greenware` and a
+    /// lump of each id of `lumps` into `Clay`, as an `inject` of
+    /// `{"id": id}` puts each over the wire.
+    pub(crate) fn kiln_net(pots: &[&str], lumps: &[&str]) -> petritype::Net {
+        use nets::kiln::{Lump, Pot};
+        let mut net = nets::kiln::kiln(&petritype_runner::Params::new()).expect("kiln builds");
+        stand_at_eight(&mut net);
+        let greenware = net.place_ref::<Pot>("Greenware").expect("Greenware");
+        for id in pots {
+            net.put(greenware, Pot { id: id.to_string() });
+        }
+        let clay = net.place_ref::<Lump>("Clay").expect("Clay");
+        for id in lumps {
+            net.put(clay, Lump { id: id.to_string() });
+        }
+        net
+    }
+
+    /// The Rust runner's state machine carrying `nets`: a transport whose
+    /// requests are answered at once, with every notification they bring,
+    /// for nets whose bodies run within the call that launches them.
+    pub(crate) struct RunnerTransport {
+        owner: Owner,
+        lines: VecDeque<String>,
+    }
+
+    impl RunnerTransport {
+        pub(crate) fn carrying(nets: Vec<petritype_runner::NetEntry>) -> Self {
+            RunnerTransport {
+                owner: Owner::new(
+                    nets,
+                    petritype_runner::StatusCell::default(),
+                    std::time::Duration::from_secs(30),
+                ),
+                lines: VecDeque::new(),
+            }
+        }
+    }
+
+    impl Transport for RunnerTransport {
+        fn send(&mut self, line: &str) -> Result<(), TransportError> {
+            let request = Request::parse(line).map_err(|error| TransportError(error.message))?;
+            let mut input = Some(Input::Request(request));
+            while let Some(next) = input.take() {
+                for outgoing in self.owner.handle(next) {
+                    if let Outgoing::Line(line) = outgoing {
+                        self.lines.push_back(line);
+                    }
+                }
+                if self.owner.wants_tick() {
+                    input = Some(Input::Tick);
+                }
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+            Ok(self.lines.drain(..).collect())
+        }
+    }
+
+    /// A remote net live on `bakery` over [`BakeryTransport`].
+    pub(crate) fn live_bakery() -> RemoteNet {
+        let mut remote = RemoteNet::connect(BakeryTransport::new(), Some("bakery"), json!({}));
+        for _ in 0..5 {
+            remote.pump();
+        }
+        assert!(remote.is_live(), "{}", remote.status());
+        remote
+    }
+
+    /// The Rust runner's conformance net `name`, `trays` or `transit`,
+    /// built in process as its example binary builds it, and the same net
+    /// live over the runner's own state machine ([`RunnerTransport`]).
+    pub(crate) fn conformance_net(name: &str) -> (petritype::Net, RemoteNet) {
+        let built = match name {
+            "trays" => nets::trays::trays(&petritype_runner::Params::new()),
+            "transit" => nets::transit(serde_json::from_value(json!({})).expect("params")),
+            _ => panic!("no conformance net {name:?} here"),
+        }
+        .unwrap_or_else(|error| panic!("{name} builds: {error}"));
+        let transport = RunnerTransport::carrying(nets::registry());
+        let mut remote = RemoteNet::connect(transport, Some(name), json!({}));
+        for _ in 0..5 {
+            remote.pump();
+        }
+        assert!(remote.is_live(), "{}", remote.status());
+        (built, remote)
+    }
 
     /// The cabin's nested id.
     pub(crate) const CABIN: &str = "7";
@@ -2998,30 +3476,80 @@ pub(crate) mod testing {
         handle.push(json!({ "id": id, "result": result }).to_string());
     }
 
+    /// `describe`'s answer of a Rust net process carrying the one net `net`.
+    pub(crate) fn describe(net: &str) -> Value {
+        json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.4.0",
+               "nets": [{"name": net}]})
+    }
+
+    /// A place as a topology declares it that declares no type, its tokens
+    /// with no JSON form.
+    pub(crate) fn place(name: &str) -> Value {
+        json!({"name": name, "type_name": null, "serializable": false})
+    }
+
+    /// A transition as a topology declares it, every field at the runners'
+    /// defaults.
+    pub(crate) fn transition(name: &str) -> Value {
+        json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+               "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
+    }
+
+    /// [`transition`] with `fields` set over its defaults.
+    pub(crate) fn transition_with(name: &str, fields: Value) -> Value {
+        let mut transition = transition(name);
+        if let (Some(transition), Value::Object(fields)) = (transition.as_object_mut(), fields) {
+            transition.extend(fields);
+        }
+        transition
+    }
+
+    /// The state of a transition that has not fired: switched on, enabled
+    /// and firable at `degree` above 0, nothing in flight.
+    pub(crate) fn transition_state(degree: u32) -> Value {
+        json!({"switched_on": true, "enabled": degree > 0, "reserved": [], "in_flight": [], "between_tries": [],
+               "enabling_degree": degree, "waiting_for_free_token": false,
+               "firable": degree > 0, "waiting_for_thread": false, "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}})
+    }
+
+    /// A net's progress before any firing.
+    pub(crate) fn no_progress() -> Value {
+        json!({"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+               "last_landed": null, "last_progress_at": null})
+    }
+
     /// The outer net: the bus (token 1) in `Depot` holding `aboard`
     /// passengers, and `Platform@Depot` with one passenger (token 2).
     pub(crate) fn city(aboard: usize) -> Value {
         json!({
-            "protocol_version": 2, "runtime": "rust", "net": "transit", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
-                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true},
+                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true,
+                     "stepping": "inner_first"},
                     {"name": "Platform@Depot", "type_name": "String", "serializable": true},
                 ],
-                "transitions": [{"name": "Board Depot"}],
-                "edges": [
-                    {"place": "Platform@Depot", "transition": "Board Depot", "direction": "in", "kind": "take"},
-                    {"place": "Depot", "transition": "Board Depot", "direction": "in", "kind": "mutate"},
+                "transitions": [transition("Board Depot")],
+                "arcs": [
+                    {"name": "passenger", "place": "Platform@Depot", "transition": "Board Depot",
+                     "direction": "in", "does": "take"},
+                    {"name": "vehicle", "place": "Depot", "transition": "Board Depot",
+                     "direction": "in", "does": "take", "reaches": [{"place": "Door"}]},
+                    {"name": "vehicle", "place": "Depot", "transition": "Board Depot",
+                     "direction": "out", "count": 1},
                 ],
+                "tie_break": "first_declared",
             },
-            "transitions": {"Board Depot": {"enabled": true, "fireable": true, "in_flight": false}},
+            "transitions": {"Board Depot": transition_state(1)},
             "marking": {"places": {
                 "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Vehicle { name: \"Bus 1\" }",
                     "nets": [{"name": "cabin", "nested_id": CABIN, "path": cabin_path(),
                               "template": "Cabin", "count": aboard}]}]},
                 "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"Dan\""}]},
             }},
+            "progress": no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -3036,43 +3564,53 @@ pub(crate) mod testing {
             .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
             .collect();
         json!({
-            "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
             "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
             "topology": {
-                "places": [{"name": "Door"}, {"name": "Seats"}],
-                "transitions": [{"name": "Sit"}],
-                "edges": [
-                    {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
-                    {"place": "Seats", "transition": "Sit", "direction": "out"},
+                "places": [{"name": "Door", "type_name": null, "serializable": false},
+                           {"name": "Seats", "type_name": null, "serializable": false}],
+                "transitions": [transition("Sit")],
+                "arcs": [
+                    {"name": "passenger", "place": "Door", "transition": "Sit", "direction": "in",
+                     "does": "take"},
+                    {"name": "seats", "place": "Seats", "transition": "Sit", "direction": "out", "count": 1},
                 ],
+                "tie_break": "first_declared",
             },
+            "transitions": {},
             "marking": {"places": {"Door": {"count": door, "tokens": tokens}}},
+            "progress": no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
     /// A small net with keys: `Forest` holding a robin (token 0, a bird) and
     /// a fox (token 1, a mammal), each keyed by `species` and `class`, and
-    /// `Migrate` taking the oldest bird from it through a keyed edge into
+    /// `Migrate` taking the oldest bird from it through a keyed arc into
     /// `Sky`, which declares no keys.
     pub(crate) fn zoo() -> Value {
         json!({
-            "protocol_version": 2, "runtime": "rust", "net": "zoo", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "zoo", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
                     {"name": "Forest", "type_name": "Species", "serializable": true,
-                     "key_names": ["species", "class"]},
-                    {"name": "Sky", "type_name": "Species"},
+                     "keys": [{"name": "species", "kind": "string"},
+                              {"name": "class", "kind": "string"}]},
+                    {"name": "Sky", "type_name": "Species", "serializable": false},
                 ],
-                "transitions": [{"name": "Migrate"}],
-                "edges": [
-                    {"place": "Forest", "transition": "Migrate", "direction": "in",
-                     "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
-                    {"place": "Sky", "transition": "Migrate", "direction": "out"},
+                "transitions": [transition("Migrate")],
+                "arcs": [
+                    {"name": "species", "place": "Forest", "transition": "Migrate",
+                     "direction": "in",
+                     "does": "take",
+                     "filter": {"function": "equal", "key": "class", "value": "Bird"}},
+                    {"name": "sky", "place": "Sky", "transition": "Migrate", "direction": "out", "count": 1},
                 ],
+                "tie_break": "first_declared",
             },
-            "transitions": {"Migrate": {"enabled": true, "fireable": true, "in_flight": false}},
+            "transitions": {"Migrate": transition_state(1)},
             "marking": {"places": {
                 "Forest": {"count": 2, "tokens": [
                     {"id": "0", "label": "Robin", "keys": {"species": "Robin", "class": "Bird"}},
@@ -3080,6 +3618,8 @@ pub(crate) mod testing {
                 ]},
                 "Sky": {"count": 0, "tokens": []},
             }},
+            "progress": no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -3088,10 +3628,7 @@ pub(crate) mod testing {
         let (transport, handle) = ScriptedTransport::new();
         let mut remote = RemoteNet::connect(transport, None, json!({}));
         remote.pump();
-        answer(
-            &handle,
-            json!({"protocol_version": 2, "runtime": "rust", "nets": [{"name": "zoo"}]}),
-        );
+        answer(&handle, describe("zoo"));
         remote.pump();
         answer(
             &handle,
@@ -3114,10 +3651,7 @@ pub(crate) mod testing {
         let (transport, handle) = ScriptedTransport::new();
         let mut remote = RemoteNet::connect(transport, None, json!({}));
         remote.pump();
-        answer(
-            &handle,
-            json!({"protocol_version": 2, "runtime": "rust", "nets": [{"name": "transit"}]}),
-        );
+        answer(&handle, describe("transit"));
         remote.pump();
         answer(
             &handle,

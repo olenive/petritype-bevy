@@ -85,7 +85,7 @@ use crate::histories::{Histories, NetName};
 use crate::history_view;
 use crate::inner_nets::{InnerNets, Inners};
 use crate::mirror::{LayoutRes, MirrorSystems, PetritypeEvent};
-use crate::reader::{Epoch, NetReader, NetView, PlaceSummary, TransitionSummary};
+use crate::reader::{ArcSummary, Epoch, NetReader, NetView, PlaceSummary, TransitionSummary};
 use crate::redraw::{DrawOnChange, Redraw};
 use crate::remote::InnerViewId;
 use crate::run::RunMode;
@@ -1368,7 +1368,7 @@ impl NetActivity {
         layout.compute_named(
             summaries.iter().map(PlaceSummary::layout_place),
             laid,
-            view.edges(),
+            view.arcs().iter().map(ArcSummary::layout_arc),
             &groups,
         );
         let grid =
@@ -1539,13 +1539,16 @@ impl NetActivity {
                 add(*place);
                 Vec::new()
             }
-            Event::Fired {
-                consumed, produced, ..
-            } => consumed.iter().chain(produced).map(|(p, _)| *p).collect(),
-            Event::Launched { consumed, .. } | Event::Failed { consumed, .. } => {
-                consumed.iter().map(|(p, _)| *p).collect()
-            }
-            Event::Distributed { produced, .. } => produced.iter().map(|(p, _)| *p).collect(),
+            Event::Reserved { tokens, .. }
+            | Event::Launched {
+                tokens: Some(tokens),
+                ..
+            } => crate::mirror::taken(tokens)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect(),
+            Event::Failed { put_back, .. } => put_back.iter().map(|token| token.place).collect(),
+            Event::Landed { produced, .. } => produced.iter().map(|token| token.place).collect(),
             Event::Added { place, .. }
             | Event::Removed { place, .. }
             | Event::Mutated { place, .. } => vec![*place],
@@ -1639,7 +1642,7 @@ impl NetActivity {
 
 /// The thumbnail's palette for a theme: the activity crate's, whose two
 /// palettes mirror the viewer's two themes. A transition at rest is the
-/// fireable green, so that the resting cells tell a place from a
+/// enabled green, so that the resting cells tell a place from a
 /// transition.
 pub(crate) fn cell_palette(theme: Theme) -> petritype_activity::Palette {
     match theme {
@@ -1689,28 +1692,28 @@ pub(crate) struct HistoryFold(
 );
 
 /// The highlight an entry of the log gives the places it touched, as the
-/// live drawing lights them for the same event (`Apply::event`): a `Fired`
-/// entry its places taken from in the input colour and then its places put
-/// into in the output colour, so that a place both taken from and put into
-/// is in the output colour; a `Launched` entry its places taken from, a
-/// `Distributed` entry its places put into; and a failure, an `Added`, a
-/// `Removed`, a `Mutated` and a correction none, as live.
+/// live drawing lights them for the same event (`Apply::event`): a
+/// `Launched` entry its places taken from in the input colour (not those
+/// it only reads), a `Landed` entry its places put into in the output
+/// colour; and a failure, an `Added`, a `Removed`, a `Mutated` and a
+/// correction none, as live.
 pub(crate) fn entry_highlights(entry: &Entry) -> HashMap<PlaceId, PlaceState> {
-    let none: &[(PlaceId, petritype::TokenId)] = &[];
-    let (taken, put) = match entry {
-        Entry::Fired {
-            consumed, produced, ..
-        } => (&consumed[..], &produced[..]),
-        Entry::Launched { consumed, .. } => (&consumed[..], none),
-        Entry::Distributed { produced, .. } => (none, &produced[..]),
-        _ => (none, none),
-    };
     let mut lit = HashMap::new();
-    for &(place, _) in taken {
-        lit.insert(place, PlaceState::InputSelected);
-    }
-    for &(place, _) in put {
-        lit.insert(place, PlaceState::OutputSelected);
+    match entry {
+        Entry::Launched {
+            tokens: Some(tokens),
+            ..
+        } => {
+            for (place, _) in crate::mirror::taken(tokens) {
+                lit.insert(place, PlaceState::InputSelected);
+            }
+        }
+        Entry::Landed { produced, .. } => {
+            for token in produced {
+                lit.insert(token.place, PlaceState::OutputSelected);
+            }
+        }
+        _ => {}
     }
     lit
 }
@@ -2370,15 +2373,19 @@ pub(crate) fn paint_picture(activity: &Activity, grid: &Grid, theme: Theme, imag
 mod tests {
     use bevy::ecs::system::RunSystemOnce;
     use bevy::time::TimeUpdateStrategy;
-    use petritype::{BuildError, Net, NetBuilder, NetId, Stepping, TakeEdge, TokenId};
+    use petritype::{
+        BuildError, Does, FailureKind, FiringId, InputToken, Lent, Net, NetBuilder, NetId,
+        Stepping, TakeArc, TokenId,
+    };
     use petritype_activity::{Logged, Standing};
 
     use super::*;
     use crate::history_view::HistoryDisc;
     use crate::inner_nets::InnerNetsMut;
     use crate::mirror::{MirrorPlugin, NetRes};
+    use crate::mirror::{puts, takes};
     use crate::reset::{NetFactory, ResetNet};
-    use crate::run::{Executor, Pace, StepPhase, Stepper};
+    use crate::run::{Executor, FiringPhase, Pace, Stepper};
 
     /// How much time one update takes, as far as the app is concerned.
     const FRAME: Duration = Duration::from_millis(16);
@@ -2393,7 +2400,12 @@ mod tests {
         let door = b.place::<u32>("Door");
         let seats = b.place::<u32>("Seats");
         b.seed(door, 1..=aboard);
-        b.transition("Sit", (TakeEdge(door),), (seats,), |n: u32| (n,));
+        b.transition(
+            "Sit",
+            (TakeArc::new(door).named("n"),),
+            (seats.named("seats").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         b.build().expect("the cabin builds")
     }
 
@@ -2409,40 +2421,19 @@ mod tests {
         b.stepping(lot, Stepping::Passive);
         b.seed(queue, 1..=8);
         b.seed(lot, (1..=4).map(cabin));
-        b.transition("Board", (TakeEdge(queue),), (gone,), |n: u32| (n,));
+        b.transition(
+            "Board",
+            (TakeArc::new(queue).named("n"),),
+            (gone.named("gone").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         b.build()
     }
 
-    /// A level of a world: heroes come in by its `Lobby` port, `Fight`
-    /// takes them to its `Arena` and `Win` to its `Exit Hall` port.
-    fn level() -> Net {
-        let mut b = NetBuilder::new();
-        let lobby = b.place::<u32>("Lobby");
-        let arena = b.place::<u32>("Arena");
-        let exit = b.place::<u32>("Exit Hall");
-        b.port(lobby);
-        b.port(exit);
-        b.transition("Fight", (TakeEdge(lobby),), (arena,), |n: u32| (n,));
-        b.transition("Win", (TakeEdge(arena),), (exit,), |n: u32| (n,));
-        b.build().expect("the level builds")
-    }
-
-    /// A world of one level, three heroes at its `Door` (place 0), whom
-    /// `Enter` takes into the level (place 2) and `Leave` from its exit
-    /// hall to `Outside` (place 1).
-    fn world() -> Net {
-        let mut b = NetBuilder::new();
-        let door = b.place::<u32>("Door");
-        let outside = b.place::<u32>("Outside");
-        let level = b.subnet_place("Level", level());
-        let lobby = b.port_of::<u32>(level, "Lobby");
-        let exit = b.port_of::<u32>(level, "Exit Hall");
-        b.seed(door, 1..=3);
-        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
-        b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
-        b.build().expect("the world builds")
-    }
-    const LEVEL: PlaceId = PlaceId::new(2);
+    /// `Level 1` of the conformance net `levels`, whose `Enter` takes Ada,
+    /// Bram and Cato in turn from the `Door` (place 0) into its lobby; the
+    /// world's `Outside` is place 7.
+    const LEVEL: PlaceId = PlaceId::new(1);
 
     /// The mirror and the thumbnail's model on `net` in process, bodies
     /// inline, moves instant, and a step of the history changing the discs
@@ -2454,7 +2445,7 @@ mod tests {
             .add_plugins((MirrorPlugin, ThumbnailPlugin))
             .insert_resource(NetRes(net))
             .insert_resource(NetFactory::new(yard))
-            .insert_resource(Executor::Inline)
+            .insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
@@ -2466,13 +2457,13 @@ mod tests {
 
     /// One step, played out: a firing of the net or of a net inside it.
     fn step(app: &mut App) {
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         for _ in 0..8 {
             app.update();
         }
         assert_eq!(
             app.world().resource::<Stepper>().phase(),
-            StepPhase::Ready,
+            FiringPhase::Ready,
             "the step is over"
         );
     }
@@ -2632,44 +2623,44 @@ mod tests {
             lit.sort_by_key(|(place, _)| *place);
             lit
         };
-        // A firing: taken from in the input colour, put into in the output
-        // colour, and a place both in the output colour, as live.
-        assert_eq!(
-            lit(Entry::Fired {
-                transition,
-                consumed: vec![(a, t(1)), (b, t(2))],
-                produced: vec![(b, t(3)), (c, t(4))],
-            }),
-            [(a, In), (b, Out), (c, Out)]
-        );
+        let firing = FiringId::new(1);
+        // A launch: the places taken from in the input colour, not one
+        // only read; a landing: the places put into in the output colour,
+        // as live.
+        let mut tokens = takes(&[(a, t(1)), (b, t(2))]);
+        tokens.push(InputToken {
+            arc: 1,
+            place: c,
+            id: t(5),
+            does: Does::Read,
+        });
         assert_eq!(
             lit(Entry::Launched {
+                firing,
                 transition,
-                consumed: vec![(a, t(1))],
+                tokens: Some(tokens),
+                times: None,
             }),
-            [(a, In)]
+            [(a, In), (b, In)]
         );
         assert_eq!(
-            lit(Entry::Distributed {
+            lit(Entry::Landed {
+                firing,
                 transition,
-                produced: vec![(c, t(1))],
+                produced: puts(&[(b, t(3)), (c, t(4))]),
+                note: None,
             }),
-            [(c, Out)]
+            [(b, Out), (c, Out)]
         );
         // A failure, a token added, removed or changed from outside, and a
         // correction light nothing, as live.
         for entry in [
             Entry::Failed {
+                firing,
                 transition,
-                consumed: vec![(a, t(1))],
-                restored: true,
+                kind: FailureKind::Body,
                 error: String::new(),
-            },
-            Entry::Failed {
-                transition,
-                consumed: vec![(a, t(1))],
-                restored: false,
-                error: String::new(),
+                put_back: puts(&[(a, t(1))]),
             },
             Entry::Added {
                 place: a,
@@ -2814,17 +2805,17 @@ mod tests {
 
     #[test]
     fn a_trip_inside_a_subnet_place_keeps_the_worlds_history_and_the_levels_which_goes_on_unseen() {
-        let mut app = app_on(world());
+        let mut app = app_on(crate::levels_net::build_levels().expect("the levels build"));
         step(&mut app);
         frames(&mut app, 10);
         let before = entries(&app);
         assert!(!before.is_empty());
         descend(&mut app, LEVEL, None);
         let level_epoch = shown(&app).epoch();
-        // Inside the level, the world steps on: the hero fights and wins in
-        // there, inner first, and then the world fires a transition of its
-        // own.
-        for _ in 0..3 {
+        // Inside the level, the world steps on: Ada walks in, fights and
+        // wins in there, inner first, and then the world fires a transition
+        // of its own, Bram's `Enter`.
+        for _ in 0..4 {
             step(&mut app);
         }
         frames(&mut app, 10);
@@ -2836,13 +2827,13 @@ mod tests {
         assert!(
             after[before.len()..].iter().any(|(_, logged)| matches!(
                 logged.entry,
-                Entry::Launched { .. } | Entry::Distributed { .. } | Entry::Fired { .. }
+                Entry::Launched { .. } | Entry::Landed { .. }
             )),
             "the world's own firing meanwhile, taken as it came: {after:?}"
         );
         by_event(&mut app);
         let (first, newest) = app.world().resource::<History>().range().expect("a range");
-        step_back_through(&mut app, newest, first, &[PlaceId::new(0), PlaceId::new(1)]);
+        step_back_through(&mut app, newest, first, &[PlaceId::new(0), PlaceId::new(7)]);
         history(&mut app).toggle();
         app.update();
 
@@ -2861,12 +2852,12 @@ mod tests {
             .map(|(_, logged)| &logged.entry)
             .collect();
         assert!(
-            meanwhile.iter().any(|entry| matches!(
-                entry,
-                Entry::Launched { .. } | Entry::Distributed { .. } | Entry::Fired { .. }
-            )) && !meanwhile
+            meanwhile
                 .iter()
-                .any(|entry| matches!(entry, Entry::Count { .. } | Entry::InFlight { .. })),
+                .any(|entry| matches!(entry, Entry::Launched { .. } | Entry::Landed { .. }))
+                && !meanwhile
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Count { .. } | Entry::InFlight { .. })),
             "the level's own firings, as they came: {meanwhile:?}"
         );
         // The counts are the level's own.

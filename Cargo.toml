@@ -1,6 +1,6 @@
 [package]
 name = "petritype-bevy"
-version = "0.1.0"
+version = "0.2.0"
 description = "A Bevy visualiser for petritype nets."
 edition = "2024"
 rust-version = "1.96"
@@ -113,10 +113,23 @@ browser = [
     "dep:web-sys",
 ]
 
-# The in-process traffic light: petritype-rs's example net, included by
-# path, whose places are serializable.
+# The in-process parcel distribution centre, traffic light, levels and
+# bakery: petritype-rs's example nets, included by path, whose places are
+# serializable.
+[[example]]
+name = "parcel"
+required-features = ["serde"]
+
 [[example]]
 name = "traffic_light"
+required-features = ["serde"]
+
+[[example]]
+name = "levels"
+required-features = ["serde"]
+
+[[example]]
+name = "bakery"
 required-features = ["serde"]
 
 # The bundle a page loads: the viewer on a page's canvas, watching a net

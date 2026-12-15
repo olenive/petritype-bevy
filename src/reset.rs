@@ -14,11 +14,11 @@
 //! (`remote::drive::reset`). It is on whenever the connection is live.
 
 use bevy::prelude::*;
-use petritype::{BuildError, Net};
+use petritype::Net;
 
 use crate::mirror::NetRes;
 use crate::reader::NetView;
-use crate::run::{Generation, RunMode, Stepper};
+use crate::run::{Generation, Launches, RunMode, Stepper};
 use crate::view::ViewIndex;
 
 /// How to build the net from scratch, for Reset.
@@ -45,16 +45,28 @@ use crate::view::ViewIndex;
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The build may fail with any error that can be boxed: a
+/// [`BuildError`](petritype::BuildError), or one of the author's own, such
+/// as a template's. A reset whose build fails keeps the current net and
+/// logs the error's message.
 #[derive(Resource)]
 pub struct NetFactory(
     /// Builds a fresh net. Called once per reset.
-    pub Box<dyn Fn() -> Result<Net, BuildError> + Send + Sync>,
+    pub Box<dyn Fn() -> Result<Net, BoxedError> + Send + Sync>,
 );
 
+/// An error of any kind that can cross a thread, as a [`NetFactory`]
+/// holds its build's.
+type BoxedError = Box<dyn std::error::Error + Send + Sync>;
+
 impl NetFactory {
-    /// A factory from any function that builds the net.
-    pub fn new(build: impl Fn() -> Result<Net, BuildError> + Send + Sync + 'static) -> Self {
-        Self(Box::new(build))
+    /// A factory from any function that builds the net, whatever error it
+    /// fails with.
+    pub fn new<E: Into<BoxedError>>(
+        build: impl Fn() -> Result<Net, E> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Box::new(move || build().map_err(Into::into)))
     }
 }
 
@@ -100,8 +112,16 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 /// Replaces the net with a fresh build and forces the view to be rebuilt.
 ///
 /// Everything tied to the old net goes with it: the mode drops to idle, the
-/// stepper drops any firing it held, and the [`Generation`] moves on so that
-/// bodies still running for the old net are discarded when they finish.
+/// stepper forgets the firings it followed, and the [`Generation`] moves
+/// on, counting the firings the old net had in flight, whose bodies run on
+/// and hand their results to the net they were launched on, which is gone.
+/// The new net keeps its record of events for the mirror
+/// ([`Net::record_events`]), and two things go on in it, as at a runner's
+/// reset: its firing ids follow the old net's
+/// ([`Net::continue_firing_ids`]), and a function still running, one the
+/// old net abandoned once it has noticed what ran out of time
+/// ([`Net::catch_up`]) or the body of a firing it had in flight, keeps the
+/// new one from launching until it returns ([`Net::continue_abandoned`]).
 /// Clearing the view's epoch makes `build_view`, which runs next,
 /// despawn every view entity — tweens, departing tokens, highlights and
 /// flashes included — and lay the new net out from scratch. The layout is a
@@ -117,7 +137,7 @@ pub(crate) fn reset_net(
     mut net: ResMut<NetRes>,
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
-    mut generation: ResMut<Generation>,
+    (mut generation, mut launches): (ResMut<Generation>, ResMut<Launches>),
     mut index: ResMut<ViewIndex>,
 ) {
     if requests.read().count() == 0 {
@@ -130,15 +150,103 @@ pub(crate) fn reset_net(
         return;
     }
     *mode = RunMode::Idle;
-    let fresh = match (factory.0)() {
+    let mut fresh = match (factory.0)() {
         Ok(fresh) => fresh,
         Err(error) => {
             warn!("reset failed, keeping the current net: {error}");
             return;
         }
     };
+    // A new net keeps no record until asked.
+    fresh.record_events(true);
+    // What the old net has in flight goes with it, whether its body has
+    // returned or not.
+    generation.discard(net.0.firings_in_flight().len());
+    // What the old net logs here goes with it.
+    net.0.catch_up();
+    fresh.continue_firing_ids(&net.0);
+    fresh.continue_abandoned(&net.0);
     stepper.reset();
+    launches.clear();
     generation.bump();
     net.0 = fresh;
     index.epoch = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::log::{tracing, tracing_subscriber};
+    use petritype::NetBuilder;
+
+    use super::*;
+
+    /// A build's own error, not a `BuildError`: what a net built from a
+    /// template or a file may fail with.
+    #[derive(Debug)]
+    struct NoSuchTemplate;
+
+    impl std::fmt::Display for NoSuchTemplate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("no template named Level")
+        }
+    }
+
+    impl std::error::Error for NoSuchTemplate {}
+
+    /// What the log is sent to: every line, kept.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_build_failing_with_an_error_of_its_own_keeps_the_net_and_logs_why() {
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let start = b.place::<u32>("Start");
+        b.seed(start, [7]);
+        let mut world = World::new();
+        world.insert_resource(NetRes(b.build().expect("the net builds")));
+        world.insert_resource(NetFactory::new(|| Err::<Net, _>(NoSuchTemplate)));
+        world.insert_resource(RunMode::RepeatFire);
+        world.init_resource::<Stepper>();
+        world.init_resource::<Generation>();
+        world.init_resource::<Launches>();
+        world.init_resource::<ViewIndex>();
+        world.init_resource::<Messages<ResetNet>>();
+        world.write_message(ResetNet);
+
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            world.run_system_once(reset_net).expect("the system runs");
+        });
+
+        let log = String::from_utf8(logged.0.lock().expect("the log").clone()).expect("text");
+        assert!(
+            log.contains("reset failed, keeping the current net: no template named Level"),
+            "{log}"
+        );
+        let net = &world.resource::<NetRes>().0;
+        assert_eq!(net.count(net.place_named("Start").expect("Start")), 1);
+        assert_eq!(world.resource::<Generation>().current(), 0);
+        assert_eq!(*world.resource::<RunMode>(), RunMode::Idle);
+    }
 }

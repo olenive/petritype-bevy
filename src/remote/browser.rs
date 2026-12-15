@@ -330,6 +330,11 @@ impl Transport for BrowserTransport {
     fn keeps_order(&self) -> bool {
         false
     }
+
+    /// petritype-server has no route for `advance` or `set_clock_rate`.
+    fn moves_clock(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for BrowserTransport {

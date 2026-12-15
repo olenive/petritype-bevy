@@ -6,9 +6,10 @@
 //! security policy the server session intends to send, and the API's, which
 //! answers the server's routes and the worker's event stream with a session
 //! cookie, the cross-origin headers and the refusal of a forged request.
-//! Behind the routes the Rust runner holds `post-office`, or with `--net
-//! traffic-light` a net that never runs dry. `stand_in/mod.rs` says where
-//! it differs from the server.
+//! Behind the routes the Rust runner holds `post-office`, with `--net
+//! traffic-light` a net that never runs dry, or with `--net bakery` timed
+//! transitions on a simulated clock. `stand_in/mod.rs` says where it
+//! differs from the server.
 //!
 //! ```text
 //! cargo run --example test_server -- --page web/test-page --bundle target/browser-bundle
@@ -44,7 +45,8 @@ usage: cargo run --example test_server -- [OPTIONS]
   --bundle DIR          the bundle wasm-bindgen made, served under /bundle/ (target/browser-bundle)
   --page-port PORT      the page's origin (8770)
   --api-port PORT       the API origin (8771)
-  --net NAME            post-office (the default) or traffic-light, a net that never runs dry
+  --net NAME            post-office (the default); traffic-light, a net that never runs dry; or
+                        bakery, timed transitions on a simulated clock that stands still
   --net-id ID           the net's id on the stand-in
   --token TOKEN         the bearer token for the desktop viewer (made up and printed if not given)
   --api-host HOST       localhost (the default) or 127.0.0.1: the API origin the page's policy names

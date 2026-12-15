@@ -81,22 +81,22 @@ test("12. the contract: its version, refused options, the theme, read-only, the 
   const announced = await viewer.announced();
   expect(announced.slice(-3)).toEqual(["closed: the page stopped the viewer", "syncing", "live"]);
 
-  // Keys reach the viewer only while the canvas has the focus: a Step
+  // Keys reach the viewer only while the canvas has the focus: a Fire
   // pressed with the focus on a button of the page sends nothing.
   const mark = viewer.netMark();
   await page.focus("#stop");
   await page.keyboard.press("ArrowRight");
   await wait(1500);
-  const stepsWithoutFocus = viewer.requested(mark, /^POST \S+\/execution\/step$/).length;
+  const stepsWithoutFocus = viewer.requested(mark, /^POST \S+\/execution\/fire$/).length;
   expect(stepsWithoutFocus).toBe(0);
   await viewer.focusCanvas();
   await page.keyboard.press("ArrowRight");
-  await expect.poll(() => viewer.requested(mark, /^POST \S+\/execution\/step$/).length, { timeout: 10000 }).toBe(1);
+  await expect.poll(() => viewer.requested(mark, /^POST \S+\/execution\/fire$/).length, { timeout: 10000 }).toBe(1);
 
   // The manifest beside the bundle.
   const manifest = await page.evaluate(async () => (await fetch("bundle/manifest.json", { cache: "no-store" })).json());
   expect(manifest.contract_version).toBe(1);
-  expect(manifest.protocol_version).toBe(2);
+  expect(manifest.protocol_version).toBe(3);
   expect(manifest.viewer_commit).toMatch(/^[0-9a-f]{40}$/);
   expect(typeof manifest.viewer_tree_dirty).toBe("boolean");
   expect(manifest.files.map((file) => file.name)).toEqual(["browser.js", "browser_bg.wasm"]);

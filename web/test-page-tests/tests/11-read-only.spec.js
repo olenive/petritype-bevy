@@ -1,13 +1,13 @@
 // 11: read-only is real. Started with `readOnly: true`, the viewer sends
 // nothing that changes the net, whatever key is pressed and wherever the
 // bar is clicked: the stand-in's request log is the judge. Then
-// `set_read_only(false)` and a Step goes through.
+// `set_read_only(false)` and a Fire goes through.
 
 const { keep } = require("../lib/results.js");
 const { expect, test, wait } = require("../lib/fixtures.js");
 
 /** A request that changes the net, in the stand-in's log. */
-const CHANGES = /^api POST \S+\/(execution\/(step|start|stop|reset)|inject|enable|disable|press)\b/;
+const CHANGES = /^api POST \S+\/(execution\/(fire|step|start|stop|reset)|inject|enable|disable|press)\b/;
 
 /**
  * Every key a person might press on the canvas, the viewer's own among
@@ -33,7 +33,7 @@ const KEYS = [
   "Escape",
 ];
 
-test("11. read-only: no key and no click on the bar changes the net; set_read_only(false) and a Step goes", async ({
+test("11. read-only: no key and no click on the bar changes the net; set_read_only(false) and a Fire goes", async ({
   page,
   viewer,
   standIn,
@@ -77,7 +77,7 @@ test("11. read-only: no key and no click on the bar changes the net; set_read_on
   expect(after.marking_version).toBe(before.marking_version);
   expect(after.generation).toBe(before.generation);
 
-  // Interactive again: a Step goes through.
+  // Interactive again: a Fire goes through.
   await viewer.call("set_read_only", false);
   await expect.poll(async () => (await viewer.facts()).read_only, { timeout: 5000 }).toBe(false);
   const stepAt = standIn.mark();
@@ -85,7 +85,7 @@ test("11. read-only: no key and no click on the bar changes the net; set_read_on
   await page.keyboard.press("Escape");
   await page.keyboard.press("ArrowRight");
   await expect
-    .poll(() => standIn.requests(stepAt, /^api POST \S+\/execution\/step 200$/).length, { timeout: 10000 })
+    .poll(() => standIn.requests(stepAt, /^api POST \S+\/execution\/fire 200$/).length, { timeout: 10000 })
     .toBe(1);
   const stepped = await standIn.state();
   expect(stepped.marking_version).toBeGreaterThan(after.marking_version);

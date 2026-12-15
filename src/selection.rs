@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{Event as NetEvent, PlaceId, TokenId, TransitionId};
+use petritype::{Event as NetEvent, FailureKind, FiringId, PlaceId, TokenId, TransitionId};
 use petritype_layout::{Layout, LayoutNode};
 
 use crate::convert::ToBevy;
@@ -23,10 +23,11 @@ use crate::history_view::{HiddenForHistory, HistoryDisc, HistoryToken};
 use crate::inner_nets::InnerNetsMut;
 use crate::mirror::{LayoutRes, PetritypeEvent};
 use crate::reader::{Epoch, NetReader};
+use crate::run;
 use crate::thumbnail::{Activities, DrawingSource};
 use crate::view::{
-    CountShown, FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView,
-    TransitionView, ViewIndex,
+    CountShown, Departing, FilteredOut, GhostView, InPane, PlaceView, ReachCellView, TakenBy,
+    TokenOverflow, TokenView, TransitionView, ViewIndex,
 };
 
 /// How soon a second click on the same token must follow the first to be a
@@ -107,16 +108,31 @@ pub struct CanvasClick {
 /// What has happened to one transition since the net was built.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransitionStats {
-    /// How many firings of it completed: one per `Fired` (a sequential
-    /// firing) or `Distributed` (a staged one, which is how this app fires).
+    /// How many firings of it completed: one per `Landed`.
     pub fired: u64,
     /// The error of its last firing, if that firing failed. A later
     /// successful firing clears it.
     pub last_failure: Option<String>,
+    /// Its last landing seen.
+    pub last_landing: Option<Landing>,
 }
 
-/// Per-transition firing counts and last failures, kept from the
-/// [`PetritypeEvent`]s.
+/// A landing, as the viewer tells of it: the firing, and the note its body
+/// handed back saying what the firing meant, if it handed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landing {
+    /// The firing that landed.
+    pub firing: FiringId,
+    /// Its transition.
+    pub transition: TransitionId,
+    /// The body's note, shown as text.
+    pub note: Option<String>,
+}
+
+/// Per-transition firing counts, last landings and last failures, and the
+/// net's last landing, kept from the [`PetritypeEvent`]s. A failure is kept
+/// once the tokens its firing took are in at its transition, when it
+/// flashes (DESIGN §4.4).
 ///
 /// Starts empty for each net: when the net is replaced, by a reset or
 /// otherwise, everything recorded about the old one is forgotten.
@@ -125,6 +141,11 @@ pub struct FiringStats {
     /// The net these numbers are about.
     epoch: Option<Epoch>,
     per_transition: HashMap<TransitionId, TransitionStats>,
+    /// The failures whose firings' tokens are still on their way in, with
+    /// their errors.
+    held: Vec<(FiringId, TransitionId, String)>,
+    /// The net's last landing seen, of any transition.
+    last_landing: Option<Landing>,
 }
 
 impl FiringStats {
@@ -151,6 +172,12 @@ impl FiringStats {
             .and_then(|stats| stats.last_failure.as_deref())
     }
 
+    /// The net's last landing seen, of any of its transitions: what the
+    /// status line tells of it, its note.
+    pub fn last_landing(&self) -> Option<&Landing> {
+        self.last_landing.as_ref()
+    }
+
     /// The [`Epoch`] of the net these numbers are about, once the mirror
     /// has run.
     pub fn epoch(&self) -> Option<Epoch> {
@@ -168,34 +195,65 @@ pub(crate) fn build(app: &mut App) {
         .add_message::<CanvasClick>();
 }
 
-/// Counts completed firings and keeps the last failure of each transition,
-/// starting afresh whenever the net is a different one.
+/// Counts completed firings and keeps the last landing and the last failure
+/// of each transition, and the net's last landing, starting afresh
+/// whenever the net is a different one. A failure is kept once no token its
+/// firing took is still on its way in on the canvas.
 pub(crate) fn track_firings(
     net: NetReader,
     mut stats: ResMut<FiringStats>,
     mut events: MessageReader<PetritypeEvent>,
+    departing: Query<(&Departing, Option<&TakenBy>), Without<InPane>>,
 ) {
     let epoch = net.view().epoch();
     if stats.epoch != Some(epoch) {
         stats.epoch = Some(epoch);
         stats.per_transition.clear();
+        stats.held.clear();
+        stats.last_landing = None;
     }
+    let stats = &mut *stats;
     for PetritypeEvent(event) in events.read() {
         match event {
-            NetEvent::Fired { transition, .. } | NetEvent::Distributed { transition, .. } => {
+            NetEvent::Landed {
+                firing,
+                transition,
+                note,
+                ..
+            } => {
+                let landing = Landing {
+                    firing: *firing,
+                    transition: *transition,
+                    note: note.clone(),
+                };
                 let entry = stats.per_transition.entry(*transition).or_default();
                 entry.fired += 1;
                 entry.last_failure = None;
+                entry.last_landing = Some(landing.clone());
+                stats.last_landing = Some(landing);
             }
+            // A firing a reset or a load cancelled is no failure of the
+            // net's own.
             NetEvent::Failed {
-                transition, error, ..
-            } => {
-                let entry = stats.per_transition.entry(*transition).or_default();
-                entry.last_failure = Some(error.clone());
+                firing,
+                transition,
+                kind,
+                error,
+                ..
+            } if *kind != FailureKind::Cancelled => {
+                stats.held.push((*firing, *transition, error.clone()));
             }
             _ => {}
         }
     }
+    let per_transition = &mut stats.per_transition;
+    stats.held.retain(|(firing, transition, error)| {
+        if run::absorbing(departing.iter(), &[(*firing, *transition)]) {
+            return true;
+        }
+        per_transition.entry(*transition).or_default().last_failure = Some(error.clone());
+        false
+    });
 }
 
 /// Forgets the selection when the net it pointed into is gone: a reset
@@ -315,11 +373,12 @@ pub(crate) fn select_at(
     transitions: Query<(&TransitionView, &Transform), Without<InPane>>,
     places: Query<(&PlaceView, &Transform), Without<InPane>>,
     ghosts: Query<(&GhostView, &Transform), Without<InPane>>,
-    (discs, histories, activities, source): (
+    (discs, histories, activities, source, cells): (
         Query<(&HistoryDisc, &HistoryToken, &Transform), Without<InPane>>,
         Option<Res<Histories>>,
         Option<Res<Activities>>,
         DrawingSource,
+        Query<(&ReachCellView, &Transform), Without<InPane>>,
     ),
 ) {
     let held_by = activities
@@ -327,27 +386,37 @@ pub(crate) fn select_at(
         .and_then(Activities::canvas_name)
         .and_then(|name| histories.as_deref()?.get(name.as_deref()));
     for click in clicks.read() {
-        let picked = pick(
+        let on_cell = pick_cell(
             &layout,
             click.world,
-            tokens
+            cells
                 .iter()
-                .map(|(view, at, counted)| {
-                    (view.place, view.id, at.translation.truncate(), counted)
-                })
-                .chain(discs.iter().map(|(disc, named, at)| {
-                    (disc.place, named.token, at.translation.truncate(), false)
-                })),
-            transitions
-                .iter()
-                .map(|(view, at)| (view.id, at.translation.truncate())),
-            places
-                .iter()
-                .map(|(view, at)| (view.id, at.translation.truncate())),
-            ghosts
-                .iter()
-                .map(|(view, at)| (view.place, at.translation.truncate())),
+                .map(|(cell, at)| (cell, at.translation.truncate())),
         );
+        let picked = match on_cell {
+            Some(cell) => Selection::Place(cell.place),
+            None => pick(
+                &layout,
+                click.world,
+                tokens
+                    .iter()
+                    .map(|(view, at, counted)| {
+                        (view.place, view.id, at.translation.truncate(), counted)
+                    })
+                    .chain(discs.iter().map(|(disc, named, at)| {
+                        (disc.place, named.token, at.translation.truncate(), false)
+                    })),
+                transitions
+                    .iter()
+                    .map(|(view, at)| (view.id, at.translation.truncate())),
+                places
+                    .iter()
+                    .map(|(view, at)| (view.id, at.translation.truncate())),
+                ghosts
+                    .iter()
+                    .map(|(view, at)| (view.place, at.translation.truncate())),
+            ),
+        };
         selection.set_if_neq(picked.clone());
         if picked != Selection::None && !inspector.open {
             inspector.open = true;
@@ -490,6 +559,23 @@ pub(crate) fn pick(
     Selection::None
 }
 
+/// The cell of a place that holds nets whose circle holds `world`, each by
+/// its own radius (DESIGN §3.16), given with its centre: a click there
+/// selects the place that holds it, as a click on a ghost selects its
+/// place, and the tooltip names it. Asked before [`pick`], since nothing is
+/// drawn over a cell, and a port's cells lie in its subnet place's box,
+/// which they win over as the port's circle does.
+pub(crate) fn pick_cell<'a>(
+    layout: &Layout,
+    world: Vec2,
+    cells: impl IntoIterator<Item = (&'a ReachCellView, Vec2)>,
+) -> Option<&'a ReachCellView> {
+    cells
+        .into_iter()
+        .find(|(cell, at)| at.distance(world) <= crate::render::cell_radius(layout, cell))
+        .map(|(cell, _)| cell)
+}
+
 /// The height of an open group's title, from the top of its frame: the
 /// title starts 8 below it, in 18-unit type.
 const TITLE_HEIGHT: f32 = 30.0;
@@ -583,23 +669,16 @@ mod tests {
 
     #[test]
     fn a_ports_circle_is_picked_over_its_box_and_the_box_elsewhere_in_it() {
-        use petritype::{NetBuilder, TakeEdge};
-        let mut level = NetBuilder::new();
-        let lobby = level.place::<u32>("Lobby");
-        let exit = level.place::<u32>("Exit Hall");
-        level.port(lobby);
-        level.port(exit);
-        level.transition("Fight", (TakeEdge(lobby),), (exit,), |n: u32| (n,));
-        let level = level.build().expect("a level");
-        let mut b = NetBuilder::new();
-        let door = b.place::<u32>("Door");
-        let level_1 = b.subnet_place("Level 1", level);
-        let lobby = b.port_of::<u32>(level_1, "Lobby");
-        let exit = b.port_of::<u32>(level_1, "Exit Hall");
-        let outside = b.place::<u32>("Outside");
-        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
-        b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
-        let net = b.build().expect("a world");
+        // `levels`, whose `Level 1` has the ports `Lobby` and `Exit Hall`.
+        let net = crate::levels_net::build_levels().expect("the levels build");
+        let door = net.place_named("Door").expect("the door");
+        let level_1 = net.place_named("Level 1").expect("level 1");
+        let port = |name: &str| {
+            net.port_ref::<crate::levels_net::Hero>(level_1, name)
+                .expect("a port")
+                .id()
+        };
+        let (lobby, exit) = (port("Lobby"), port("Exit Hall"));
         let mut layout = Layout::default();
         layout.compute(&net);
         let at = |place: PlaceId| layout.position_of_place(place).expect("placed").to_bevy();
@@ -614,9 +693,9 @@ mod tests {
                 std::iter::empty(),
             )
         };
-        let drawn = layout.subnet_box(level_1.id()).expect("a box").clone();
+        let drawn = layout.subnet_box(level_1).expect("a box").clone();
         // On a port's circle: the port, though the box is under it too.
-        for port in [lobby.id(), exit.id()] {
+        for port in [lobby, exit] {
             let circle = at(port);
             assert!(drawn.bounds().contains(circle.to_array().into()));
             assert_eq!(pick_at(circle), Selection::Place(port));
@@ -625,17 +704,17 @@ mod tests {
         }
         // On the box's title, away from the circles: the subnet place.
         let title = drawn.title.center().to_bevy();
-        assert_eq!(pick_at(title), Selection::Place(level_1.id()));
+        assert_eq!(pick_at(title), Selection::Place(level_1));
         // Just outside the box: nothing.
         let outside_box = drawn.centre.to_bevy() + Vec2::new(drawn.size.x / 2.0 + 2.0, 0.0);
         assert_eq!(pick_at(outside_box), Selection::None);
         // A place is still picked within its own radius.
-        assert_eq!(pick_at(at(door.id())), Selection::Place(door.id()));
+        assert_eq!(pick_at(at(door)), Selection::Place(door));
     }
 
     #[test]
     fn a_closed_box_and_an_open_frames_title_pick_their_group_and_the_rest_of_the_frame_does_not() {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         // `Trail -Hike-> Summit` in `Walk`, open; `Pack -Eat-> Eaten` in
         // `Eat`, closed.
         let mut b = NetBuilder::new();
@@ -649,10 +728,20 @@ mod tests {
         b.in_group(walk, summit);
         b.in_group(eat, pack);
         b.in_group(eat, eaten);
-        b.transition("Hike", (TakeEdge(trail),), (summit,), |n: u32| (n,))
-            .group(walk);
-        b.transition("Eat", (TakeEdge(pack),), (eaten,), |n: u32| (n,))
-            .group(eat);
+        b.transition(
+            "Hike",
+            (TakeArc::new(trail).named("n"),),
+            (summit.named("summit").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        )
+        .group(walk);
+        b.transition(
+            "Eat",
+            (TakeArc::new(pack).named("n"),),
+            (eaten.named("eaten").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        )
+        .group(eat);
         let net = b.build().expect("the net builds");
         let mut layout = Layout::default().with_closed(["Eat"]);
         layout.compute(&net);

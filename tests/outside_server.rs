@@ -15,8 +15,8 @@
 //!   subnet places showing the most;
 //! - `PETRITYPE_OUTSIDE_SLOW_NET`, optional, a net whose step outlasts the
 //!   server's bound of 15 seconds;
-//! - `PETRITYPE_OUTSIDE_SILENT_NET`, optional, a net that answers nothing
-//!   while a body runs inline, a Rust net's;
+//! - `PETRITYPE_OUTSIDE_SILENT_NET`, optional, a Rust net that answers
+//!   nothing while a body runs within a call;
 //! - `PETRITYPE_OUTSIDE_RICH_NET`, optional, a Rust net with keys, controls,
 //!   a subnet place with ports and a place holding more tokens than a state
 //!   lists, laid out as `controls-rust` is: `Parcels`, `Sort`, `Sorted`,
@@ -37,8 +37,8 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use petritype::Filter;
-use petritype_bevy::{HttpTransport, InnerStatus, RunMode, StepPhase, Stepper, TokenFilter};
+use petritype::{Filter, Query};
+use petritype_bevy::{HttpTransport, InnerStatus, RunMode, Stepper, TokenFilter};
 
 /// How long a wait may take before the test fails: above the server's own
 /// bounds, 15 s for a step and 60 s for a reset.
@@ -445,10 +445,10 @@ fn the_mirror_holds_what_the_servers_state_lists_before_and_after_a_step() {
     assert_eq!(remote(&app).generation(), state["generation"]);
     assert_eq!(mirror_tokens(&mut app), server_tokens(&state));
 
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     update(&mut app);
     wait_for(&mut app, "the step", |app| {
-        app.world().resource::<Stepper>().phase() == StepPhase::Ready
+        FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
     });
     let step = lines.last_id("step").expect("a step sent");
     eprintln!("step: {}", said(&lines.answer(&step).expect("answered")));
@@ -619,7 +619,7 @@ fn every_read_the_viewer_makes_and_what_the_server_answers() {
             net.view()
                 .places()
                 .into_iter()
-                .find_map(|place| place.key_names.first().cloned())
+                .find_map(|place| place.keys.first().map(|key| key.name.clone()))
         })
         .expect("the reader runs");
     let key = key.unwrap_or_else(|| "name".to_string());
@@ -627,7 +627,7 @@ fn every_read_the_viewer_makes_and_what_the_server_answers() {
     note(&format!("distinct of {key:?}"), &answer);
     app.world_mut()
         .resource_mut::<RemoteNet>()
-        .query(&Filter::new(), 5);
+        .query(&Query::new(), 5);
     wait_for(&mut app, "the query's answer", |app| {
         remote(app).query_answer().is_some()
             || lines
@@ -684,8 +684,8 @@ fn every_read_the_viewer_makes_and_what_the_server_answers() {
 
 /// What the controls send: a token inside a subnet after a step, Start and
 /// Stop by the run mode, a press of a control the net does not declare,
-/// `enable` and `disable`, which a token of scope `operate` may or may not
-/// be allowed, and Reset. Each answer is said.
+/// `switch_on` and `switch_off`, which a token of scope `operate` may or
+/// may not be allowed, and Reset. Each answer is said.
 #[test]
 fn the_controls_and_what_the_operate_scope_is_answered() {
     let Some(outside) = outside("the_controls_and_what_the_operate_scope_is_answered") else {
@@ -697,10 +697,10 @@ fn the_controls_and_what_the_operate_scope_is_answered() {
 
     // A step, then a token inside the first subnet place, if the step put
     // one there.
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     update(&mut app);
     wait_for(&mut app, "the step", |app| {
-        app.world().resource::<Stepper>().phase() == StepPhase::Ready
+        FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
     });
     let subnet = app
         .world_mut()
@@ -780,34 +780,34 @@ fn the_controls_and_what_the_operate_scope_is_answered() {
     );
     eprintln!("press of an undeclared control: {}", said(&answer));
 
-    // Enable and disable: the first transition, enabled already, enabled
-    // again; and only if that is allowed, disabled and enabled again.
+    // Switch on and off: the first transition, switched on already,
+    // switched on again; and only if that is allowed, off and on again.
     let transition = state["topology"]["transitions"][0]["name"]
         .as_str()
         .expect("a transition")
         .to_string();
-    let enable = ask(
+    let switch_on = ask(
         &mut app,
         &lines,
-        "enable",
+        "switch_on",
         json!({"transition": transition}),
     );
-    eprintln!("enable {transition:?}: {}", said(&enable));
-    if enable.is_ok() {
-        let disable = ask(
+    eprintln!("switch_on {transition:?}: {}", said(&switch_on));
+    if switch_on.is_ok() {
+        let switch_off = ask(
             &mut app,
             &lines,
-            "disable",
+            "switch_off",
             json!({"transition": transition}),
         );
-        eprintln!("disable {transition:?}: {}", said(&disable));
+        eprintln!("switch_off {transition:?}: {}", said(&switch_off));
         let again = ask(
             &mut app,
             &lines,
-            "enable",
+            "switch_on",
             json!({"transition": transition}),
         );
-        eprintln!("enable {transition:?} again: {}", said(&again));
+        eprintln!("switch_on {transition:?} again: {}", said(&again));
     }
     assert_eq!(
         phase(&app),
@@ -846,12 +846,12 @@ fn a_step_that_outlasts_the_servers_bound() {
         return;
     };
     let (mut app, lines) = live(&outside, &net);
-    // From its start, so that its transition is fireable.
+    // From its start, so that its transition is enabled.
     reset(&mut app, &lines);
     let version = remote(&app).marking_version();
     let started = Instant::now();
     let from = lines.received.lock().expect("not poisoned").len();
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     let mut changes: Vec<String> = Vec::new();
     let mut came: Vec<String> = Vec::new();
     let mut last = String::new();
@@ -876,7 +876,7 @@ fn a_step_that_outlasts_the_servers_bound() {
         let now = format!(
             "{} | stepper {:?} | version {}",
             remote(&app).status(),
-            app.world().resource::<Stepper>().phase(),
+            FirePhase::of(app.world().resource::<Stepper>()),
             remote(&app).marking_version()
         );
         if now != last {
@@ -1035,7 +1035,7 @@ fn server_count(state: &Value, name: &str) -> u64 {
 #[track_caller]
 fn step_once(app: &mut App, lines: &Lines, outside: &Outside, net: &str) -> String {
     let before = lines.last_id("step");
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     let mut answer = None;
     wait_for(app, "the step's answer", |_| {
         let id = lines.last_id("step");
@@ -1049,12 +1049,12 @@ fn step_once(app: &mut App, lines: &Lines, outside: &Outside, net: &str) -> Stri
     let state = server_read(outside, net, "/execution/state?token_limit=0");
     wait_for(app, "the mirror at the server's version", |app| {
         remote(app).marking_version() == state["marking_version"]
-            && app.world().resource::<Stepper>().phase() == StepPhase::Ready
+            && FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
     });
     said(&answer.expect("answered"))
 }
 
-/// A Rust net that answers nothing while its inline body runs
+/// A Rust net that answers nothing while a body runs within a call
 /// (`PETRITYPE_OUTSIDE_SILENT_NET`): the step is answered `timeout` at the
 /// server's bound of 15 s and never sent again; the busy words hold from
 /// then until the landing, whatever heartbeat comes in the body; a read
@@ -1082,7 +1082,7 @@ fn a_silent_net_while_its_body_runs() {
     let started = Instant::now();
     let mut seen_sent = lines.sent.lock().expect("not poisoned").len();
     let mut seen_received = lines.received.lock().expect("not poisoned").len();
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     let mut changes: Vec<String> = Vec::new();
     let mut traffic: Vec<String> = Vec::new();
     let mut heartbeats: Vec<String> = Vec::new();
@@ -1109,7 +1109,7 @@ fn a_silent_net_while_its_body_runs() {
         let now = format!(
             "{} | stepper {:?} | running {} | version {}",
             remote(&app).status(),
-            app.world().resource::<Stepper>().phase(),
+            FirePhase::of(app.world().resource::<Stepper>()),
             remote(&app).running(),
             remote(&app).marking_version()
         );
@@ -1569,7 +1569,7 @@ fn a_rich_net_paged_to_its_ends_its_keys_controls_and_one_inject() {
     }
     app.world_mut()
         .resource_mut::<RemoteNet>()
-        .query(&Filter::new().key_in("region", ["north"]), 3);
+        .query(&Query::from(Filter::equal("region", "north")), 3);
     wait_for(&mut app, "the query's answer", |_| {
         lines
             .last_id("query")

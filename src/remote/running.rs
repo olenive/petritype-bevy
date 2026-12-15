@@ -194,7 +194,8 @@ mod tests {
         };
         answer(
             &handle,
-            json!({"protocol_version": 2, "runtime": "python", "nets": [{"name": "transit"}]}),
+            json!({"protocol_version": 3, "runtime": "python", "runtime_version": "0.9.0",
+                   "nets": [{"name": "transit"}]}),
         );
         remote.pump();
         answer(
@@ -233,7 +234,7 @@ mod tests {
     /// The run's end: nothing more to fire, at `version`.
     fn ran_dry(version: u64) -> String {
         json!({"method": "execution_stopped",
-               "params": {"reason": "no_fireable_transitions", "marking_version": version, "running": false}})
+               "params": {"reason": "no_enabled_transitions", "marking_version": version, "running": false}})
         .to_string()
     }
 

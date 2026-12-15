@@ -9,8 +9,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{EdgeInfo, Event as NetEvent, Net, PlaceId, TokenId, TransitionId};
-use petritype_layout::{ArrowEnd, GhostSide, Layout, LayoutNode, LayoutTransition, PlaceKind};
+use petritype::{
+    Count, Does, Event as NetEvent, FailureKind, FiringId, InputToken, Net, PlaceId, PlacedToken,
+    Removal, TokenId, TransitionId,
+};
+use petritype_layout::{
+    ArrowEnd, GhostSide, Layout, LayoutNode, LayoutTransition, PlaceKind, Point,
+};
 
 use crate::convert::ToBevy;
 use crate::filter;
@@ -19,21 +24,25 @@ use crate::inner_views;
 use crate::local_views::{self, LocalViews};
 use crate::pane;
 use crate::reader::{
-    self, Epoch, NetEvents, NetReader, NetView, PlaceSummary, SubnetActivity, TransitionSummary,
+    self, ArcSummary, Epoch, NetEvents, NetReader, NetView, PlaceSummary, ReachSummary,
+    SubnetActivity, TransitionSummary,
 };
 use crate::remote::{self, RemoteNet};
 use crate::reset::{self, ResetNet};
 use crate::route;
 use crate::run::{
-    self, Completions, Executor, Generation, Pace, RunMode, StepPhase, Stepper, ViewMode,
+    self, Executor, FiringPhase, Generation, HeldFailures, Launches, Pace, RunMode, Stepper,
+    ViewMode,
 };
 use crate::selection;
 use crate::view::{
-    Departing, EdgeReach, EdgeView, EdgeViewKind, Entering, Fan, FilteredOut, Flash, GhostBeside,
-    GhostView, GroupFlash, GroupView, InPane, PlaceFlash, PlaceLine, PlaceState, PlaceView,
-    SubnetFlash, TokenColour, TokenOverflow, TokenView, TransitionState, TransitionView, Tween,
-    ViaGhost, ViewFilter, ViewIndex,
+    ArcView, ArcViewKind, Departing, Entering, Fan, FilteredOut, Flash, FlashAfter, GhostBeside,
+    GhostView, GroupFlash, GroupView, HeldMark, InPane, InputArc, InputDoes, NetCaption,
+    PlaceFlash, PlaceLine, PlaceState, PlaceView, ReachArrow, ReachCellView, SubnetFlash, TakenBy,
+    TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
+    ViewFilter, ViewIndex,
 };
+use crate::waiting::Ready;
 
 /// The z a place or transition is drawn at.
 pub(crate) const NODE_Z: f32 = 0.0;
@@ -42,8 +51,8 @@ pub(crate) const PORT_Z: f32 = 0.1;
 /// The z a token is drawn at: in front of the place holding it and of the
 /// transition absorbing it.
 pub(crate) const TOKEN_Z: f32 = 2.0;
-/// The z an edge entity sits at: behind everything else.
-pub(crate) const EDGE_Z: f32 = -1.0;
+/// The z an arc entity sits at: behind everything else.
+pub(crate) const ARC_Z: f32 = -1.0;
 /// The z a group's title is drawn at: behind the nodes.
 pub(crate) const GROUP_Z: f32 = -0.5;
 
@@ -78,9 +87,11 @@ pub struct NetRes(
 ///
 /// A newtype for the same reason as [`NetRes`]: [`Layout`] lives in
 /// petritype-layout and `Resource` in Bevy. The mirror starts from the
-/// default; insert one with the layout's configuration set before the app
-/// runs, and the mirror computes the positions with it whenever it builds
-/// the view, with the groups the net declares (DESIGN §3.13):
+/// default, the layout's own but with its ghosts far enough from their
+/// transitions for the marks of an arc to one (DESIGN §3.10); insert one
+/// with the layout's configuration set before the app runs, and the mirror
+/// computes the positions with it whenever it builds the view, with the
+/// groups the net declares (DESIGN §3.13):
 ///
 /// ```no_run
 /// # use bevy::prelude::*;
@@ -98,11 +109,21 @@ pub struct NetRes(
 ///
 /// It derefs to the [`Layout`], so a system reads positions straight off a
 /// `Res<LayoutRes>`, and converts them with [`ToBevy`](crate::ToBevy).
-#[derive(Resource, Debug, Clone, PartialEq, Default, Deref, DerefMut)]
+#[derive(Resource, Debug, Clone, PartialEq, Deref, DerefMut)]
 pub struct LayoutRes(
     /// The layout: its configuration, and what it last computed.
     pub Layout,
 );
+
+impl Default for LayoutRes {
+    /// The layout's defaults, with the ghost gap an arc to a ghost needs
+    /// for its marks and a whole period of its line.
+    fn default() -> Self {
+        let mut layout = Layout::default();
+        layout.ghost_gap = crate::arcs::ghost_gap();
+        LayoutRes(layout)
+    }
+}
 
 /// The places whose token stacks changed this frame and must be laid out
 /// again.
@@ -110,7 +131,8 @@ pub struct LayoutRes(
 pub(crate) struct DirtyPlaces(pub(crate) HashSet<PlaceId>);
 
 /// The token entities whose label, or inner count, the net has changed
-/// under them: a mutation, which may have changed their keys too.
+/// under them: a replace (`Mutated`), which may have changed their keys
+/// too, or something done inside a net a token carries (`Nested`).
 #[derive(Component, Debug)]
 pub(crate) struct StaleLabel;
 
@@ -120,9 +142,9 @@ pub(crate) struct StaleLabel;
 #[derive(Component, Debug)]
 pub(crate) struct Unplaced;
 
-/// A token entity produced by a remote firing whose inputs are still
-/// travelling to it: its first move waits this long, so that the firing
-/// plays as in, then out (DESIGN §4.4).
+/// A token entity coming out of a transition whose firing's inputs may
+/// still be travelling to it: its first move waits this long, so that the
+/// firing plays as in, then out, or in, then back (DESIGN §4.4).
 #[derive(Component, Debug)]
 pub(crate) struct Held(Duration);
 
@@ -132,6 +154,13 @@ pub(crate) struct Held(Duration);
 /// (DESIGN §3.8).
 #[derive(Component, Debug)]
 pub(crate) struct Inbound(Vec<Vec2>);
+
+/// A token passed on whose disc was still on its way in to the transition:
+/// its [`Inbound`] route begins with the rest of that way, which takes the
+/// place of the wait a token coming out of the transition has ([`Held`]),
+/// and so adds that wait to its move.
+#[derive(Component, Debug)]
+pub(crate) struct Onward(Duration);
 
 /// One drained [`petritype::Event`], re-emitted so that other systems can
 /// react to the same change the mirror did.
@@ -160,7 +189,7 @@ pub enum MirrorSystems {
     /// then spawn the view entities and lay them out, if the net is not the
     /// one the view was built from.
     Build,
-    /// For a net in process, distribute finished bodies, then launch
+    /// For a net in process, land finished bodies, then launch
     /// whatever the [`RunMode`] says; for a remote net, send `start`,
     /// `stop` or `step` as the mode says and follow the step's phases.
     Step,
@@ -188,13 +217,17 @@ impl Plugin for MirrorPlugin {
         filter::build(app);
         inner_views::build(app);
         app.init_resource::<RunMode>()
+            .init_resource::<crate::abandoned::Abandoned>()
             .init_resource::<Pace>()
             .init_resource::<Executor>()
             .init_resource::<Stepper>()
-            .init_resource::<Completions>()
+            .init_resource::<Launches>()
+            .init_resource::<HeldFailures>()
+            .init_resource::<run::ClockSleep>()
             .init_resource::<Generation>()
             .init_resource::<ViewIndex>()
             .init_resource::<LayoutRes>()
+            .init_resource::<BoxSizes>()
             .init_resource::<ViewFilter>()
             .init_resource::<GroupsAtStart>()
             .init_resource::<ViewMode>()
@@ -202,10 +235,12 @@ impl Plugin for MirrorPlugin {
             .init_resource::<LocalViews>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
+            .add_message::<run::ClockRequest>()
             .add_systems(
                 Startup,
                 (
                     reader::check_source,
+                    reader::keep_record.run_if(resource_exists::<NetRes>),
                     remote::pump.run_if(resource_exists::<RemoteNet>),
                     build_view,
                 )
@@ -215,6 +250,9 @@ impl Plugin for MirrorPlugin {
                 Update,
                 (
                     (
+                        // A net swapped in since the last frame keeps its
+                        // record too.
+                        reader::keep_record.run_if(resource_exists::<NetRes>),
                         remote::pump.run_if(resource_exists::<RemoteNet>),
                         local_views::new_frame.run_if(resource_exists::<NetRes>),
                         // Before the canvas drains the events of the net it
@@ -228,22 +266,28 @@ impl Plugin for MirrorPlugin {
                         remote::drive::reset
                             .run_if(resource_exists::<RemoteNet>)
                             .run_if(run::interactive),
+                        run::move_clock
+                            .run_if(resource_exists::<NetRes>)
+                            .run_if(run::interactive),
+                        remote::drive::move_clock
+                            .run_if(resource_exists::<RemoteNet>)
+                            .run_if(run::interactive),
                         build_view,
                     )
                         .chain()
                         .in_set(MirrorSystems::Build),
                     (
-                        run::collect_completions.run_if(resource_exists::<NetRes>),
+                        run::catch_up.run_if(resource_exists::<NetRes>),
                         (run::activate, run::step)
                             .chain()
-                            .after(run::collect_completions)
+                            .after(run::catch_up)
                             .run_if(resource_exists::<NetRes>)
                             .run_if(run::interactive),
                         (remote::drive::activate, remote::drive::step)
                             .chain()
                             .run_if(resource_exists::<RemoteNet>)
                             .run_if(run::interactive),
-                        run::discard_step_requests.run_if(run::read_only),
+                        run::discard_requests.run_if(run::read_only),
                     )
                         .in_set(MirrorSystems::Step),
                     (
@@ -251,6 +295,7 @@ impl Plugin for MirrorPlugin {
                         // descend or an ascend asked by the controls.
                         build_view,
                         mirror_events,
+                        crate::abandoned::track,
                         // A net in process logs as it is driven, and the
                         // canvas's drain routes its inner nets' events to
                         // their views: the panes follow it.
@@ -267,9 +312,11 @@ impl Plugin for MirrorPlugin {
                         layout_tokens,
                         tick_tweens,
                         tick_flash,
+                        run::release_failures,
                         tick_place_flash,
                         mirror_ghost_states,
                         derive_transition_states,
+                        mark_held_tokens,
                         selection::track_firings,
                         selection::forget_stale_selection,
                         selection::forget_hidden_selection,
@@ -287,6 +334,7 @@ impl Plugin for MirrorPlugin {
                             pane::refresh_pane_labels,
                             pane::layout_pane_tokens,
                             pane::derive_pane_states,
+                            pane::mark_pane_held_tokens,
                             pane::note_outer_touches,
                             (inner_views::fetch_panel_token, inner_views::peek_selected)
                                 .chain()
@@ -305,7 +353,7 @@ impl Plugin for MirrorPlugin {
     }
 }
 
-/// Lays the net out, spawns one entity per place, transition, edge and
+/// Lays the net out, spawns one entity per place, transition, arc and
 /// token, and records them in [`ViewIndex`].
 ///
 /// A no-op unless the net's [`Epoch`], the [`ViewFilter`] or the canvas's
@@ -328,6 +376,7 @@ fn build_view(
     departing: Query<Entity, (Or<(With<Departing>, With<Entering>)>, Without<InPane>)>,
     (filter, mut closed, start): (Res<ViewFilter>, ResMut<ClosedGroups>, Res<GroupsAtStart>),
     mut out: MessageWriter<PetritypeEvent>,
+    mut boxes: ResMut<BoxSizes>,
 ) {
     let epoch = net.view().epoch();
     let same_net = index.epoch == Some(epoch);
@@ -346,9 +395,12 @@ fn build_view(
         .values()
         .chain(index.transitions.values())
         .chain(index.tokens.values())
-        .chain(index.edges.iter())
+        .chain(index.arcs.iter())
+        .chain(index.cells.values())
+        .chain(index.reaches.iter())
         .chain(index.groups.iter())
         .chain(index.ghosts.values())
+        .chain(index.caption.iter())
         .copied()
         .chain(departing.iter())
     {
@@ -357,14 +409,20 @@ fn build_view(
     dirty.0.clear();
     let shown = groups::shown_net(epoch, view.remote().and_then(RemoteNet::canvas_net));
     closed.follow(shown, view.groups(), *start);
+    let least = boxes.least(layout.transition_size);
     *index = spawn_view(
         &mut commands,
         &view,
         &mut layout,
+        least,
         &filter,
         closed.closed(),
         None,
     );
+    *boxes = BoxSizes {
+        configured: least,
+        given: Some(layout.transition_size),
+    };
 
     index.epoch = Some(epoch);
     index.filter = filter.clone();
@@ -378,39 +436,72 @@ fn build_view(
     }
 }
 
+/// The transition size the canvas's layout was configured with, and the
+/// size its boxes' rows last made it ([`spawn_view`]): a size the layout
+/// holds other than the one last given is a new configuration, set since.
+/// A resource, since every instance of `build_view` reads and writes it.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct BoxSizes {
+    configured: Point,
+    given: Option<Point>,
+}
+
+impl BoxSizes {
+    /// The size the boxes start from before the guards widen them: the one
+    /// configured, which is `held`, the layout's size now, unless `held` is
+    /// the size last given.
+    fn least(&self, held: Point) -> Point {
+        if self.given == Some(held) {
+            self.configured
+        } else {
+            held
+        }
+    }
+}
+
 /// Lays out the part of `view` the `filter` shows, with the groups the
 /// net declares and those named in `closed` drawn closed, and spawns one
-/// entity per place, transition, edge, ghost, group and token drawn,
+/// entity per place, transition, arc, ghost, group and token drawn,
 /// returning the index of them (its epoch and filter left for the caller
-/// to set). An input edge that names the ports it reaches in its tokens'
-/// nets carries them ([`EdgeReach`]), for the drawing to write.
+/// to set). Each arc's entity carries what the arc declares
+/// ([`ArcViewKind`]), which is what the drawing reads.
 ///
 /// A node hidden in a closed group's box has no entity, nor do the tokens
 /// of a place hidden there: the box is one entity, a [`GroupView`], and
-/// each of its arrows one [`EdgeView`], standing for every edge in one
+/// each of its arrows one [`ArcView`], standing for every arc in one
 /// direction between the box and one node or another box (DESIGN §3.13).
 ///
 /// With a `root`, every entity is a child of it and carries [`InPane`]: a
 /// pane's drawing of an inner view, which the canvas's systems leave
 /// alone.
+///
+/// Every transition box is `least` made room in for the rows of the net's
+/// boxes ([`transition_size`](crate::render::transition_size)), which the layout
+/// is given as its transition size before it is computed, so that it
+/// spaces the nodes for the boxes as drawn.
 pub(crate) fn spawn_view(
     commands: &mut Commands,
     view: &NetView,
     layout: &mut Layout,
+    least: Point,
     filter: &ViewFilter,
     closed: &BTreeSet<String>,
     root: Option<Entity>,
 ) -> ViewIndex {
-    let mut index = ViewIndex::default();
+    let mut index = ViewIndex {
+        waiting: view.waiting_takes().into_iter().collect(),
+        flying: view.in_flight_takes().into_iter().collect(),
+        ..ViewIndex::default()
+    };
     let in_pane = |entity: &mut EntityCommands| {
         if let Some(root) = root {
             entity.insert((InPane(root), ChildOf(root)));
         }
     };
     let places = view.places();
-    // Whether the net shown declares itself open: how its places are
+    // Whether the net shown declares itself exposed: how its places are
     // outlined, in every view of it.
-    let open = view.is_open();
+    let exposed = view.is_exposed();
     // Every port of the net, shown or not: its tokens carry its subnet's
     // ids, which the net's own tokens may carry too, so none of them is
     // ever looked up by id among the net's (DESIGN §3.12).
@@ -419,12 +510,14 @@ pub(crate) fn spawn_view(
         .filter(|place| place.is_window())
         .map(|place| place.id)
         .collect();
-    let transitions: Vec<LayoutTransition> = view
-        .transitions()
+    let summaries = view.transitions();
+    layout.transition_size =
+        crate::render::transition_size(least, summaries.iter().map(crate::render::rows_of));
+    let transitions: Vec<LayoutTransition> = summaries
         .iter()
         .map(TransitionSummary::layout_transition)
         .collect();
-    let all_edges = view.edges();
+    let all_arcs = view.arcs();
     // The net's groups, in the order it declares them: the open ones are
     // framed in it (DESIGN §3.13).
     let groups = view.groups();
@@ -436,13 +529,13 @@ pub(crate) fn spawn_view(
     // Each place goes to the layout with its kind, so that a subnet place
     // is one node, a box holding the circles of its ports (DESIGN §3.12),
     // and each node with its group.
-    let (places, transitions, edges) = match shown(filter, &places, &transitions, &all_edges) {
+    let (places, transitions, arcs) = match shown(filter, &places, &transitions, &all_arcs) {
         Some(part) => {
             layout.compute_subgraph(
                 part.0.iter().map(PlaceSummary::layout_place),
                 part.1.iter().cloned(),
-                part.2.iter().cloned(),
-                all_edges.iter().cloned(),
+                part.2.iter().map(ArcSummary::layout_arc),
+                all_arcs.iter().map(ArcSummary::layout_arc),
                 &groups,
                 filter.group_names().as_deref(),
             );
@@ -452,10 +545,10 @@ pub(crate) fn spawn_view(
             layout.compute_named(
                 places.iter().map(PlaceSummary::layout_place),
                 transitions.iter().cloned(),
-                all_edges.iter().cloned(),
+                all_arcs.iter().map(ArcSummary::layout_arc),
                 &groups,
             );
-            (places, transitions, all_edges)
+            (places, transitions, all_arcs)
         }
     };
 
@@ -500,18 +593,32 @@ pub(crate) fn spawn_view(
             Name::new(format!("place {name}")),
             Transform::from_translation(centre.extend(z)),
         ));
-        entity.insert(PlaceLine::of(summary, open));
+        entity.insert(PlaceLine::of(summary, exposed));
         in_pane(&mut entity);
         let entity = entity.id();
         index.places.insert(*place, entity);
         index.place_order.push(*place);
+        // Its cells, where the layout puts them, a port's in its box, drawn
+        // over a box as the port is (DESIGN §3.16).
+        for cell in layout.reach_cells(*place) {
+            let mut entity = commands.spawn((
+                ReachCellView {
+                    place: *place,
+                    name: cell.name.clone(),
+                },
+                Name::new(format!("cell {} of {name}", cell.name)),
+                Transform::from_translation(cell.centre.to_bevy().extend(PORT_Z)),
+            ));
+            in_pane(&mut entity);
+            index.cells.insert((*place, cell.name.clone()), entity.id());
+        }
         // A port of a subnet place shows its count at its circle, and its
         // tokens, the subnet's, are not drawn out here.
         if summary.is_window() {
             continue;
         }
 
-        for (k, token) in view.tokens(*place).into_iter().enumerate() {
+        for (k, token) in view.drawn_tokens(*place).into_iter().enumerate() {
             let label = view.label(*place, token).unwrap_or_default();
             let slot = layout.position_of_token(*place, k).map(ToBevy::to_bevy);
             let mut entity = commands.spawn((
@@ -527,8 +634,8 @@ pub(crate) fn spawn_view(
             if slot.is_none() {
                 entity.insert(TokenOverflow);
             }
-            if let Some(colour) = view.colour(*place, token) {
-                entity.insert(TokenColour(colour));
+            if let Some(colour) = view.fill(*place, token) {
+                entity.insert(TokenFill(colour));
             }
             in_pane(&mut entity);
             index.tokens.insert(token, entity.id());
@@ -613,47 +720,32 @@ pub(crate) fn spawn_view(
         index.group_ghosts.insert((place, group, side), entity);
     }
 
-    // How each edge of the part is drawn, by its ends, for the closed
-    // groups' arrows that stand for it: every edge's, two take edges on one
+    // How each arc of the part is drawn, by its ends, for the closed
+    // groups' arrows that stand for it: every arc's, two take arcs on one
     // place being two.
-    let mut kinds: HashMap<(LayoutNode, LayoutNode), Vec<EdgeViewKind>> = HashMap::new();
-    for edge in edges {
-        // The ports an input edge says it reaches, written beside it.
-        let (from, to, kind, reaches) = match edge {
-            EdgeInfo::Input {
-                place,
-                transition,
-                kind,
-                reaches,
-                ..
-            } => (
-                LayoutNode::Place(place),
-                LayoutNode::Transition(transition),
-                EdgeViewKind::Input(kind),
-                reaches,
+    let mut kinds: HashMap<(LayoutNode, LayoutNode), Vec<ArcViewKind>> = HashMap::new();
+    for arc in &arcs {
+        let (from, to, kind) = match (arc, arc.input()) {
+            (_, Some(input)) => (
+                LayoutNode::Place(arc.place()),
+                LayoutNode::Transition(arc.transition()),
+                ArcViewKind::Input(input),
             ),
-            EdgeInfo::Output {
-                transition,
-                place,
-                slot,
-            } => (
-                LayoutNode::Transition(transition),
-                LayoutNode::Place(place),
-                EdgeViewKind::Output { slot },
-                Vec::new(),
+            (ArcSummary::Output { .. }, None) => (
+                LayoutNode::Transition(arc.transition()),
+                LayoutNode::Place(arc.place()),
+                ArcViewKind::Output,
             ),
-            // `EdgeInfo` is `#[non_exhaustive]`: a direction this version
-            // does not know about is simply not drawn.
-            _ => continue,
+            (ArcSummary::Input { .. }, None) => continue,
         };
         let ends = kinds.entry((from, to)).or_default();
-        // Which of the edges joining the two it is, in declaration order.
+        // Which of the arcs joining the two it is, in declaration order.
         let fan = Fan::of(layout, (from, to), ends.len());
         ends.push(kind);
         if let (
             LayoutNode::Place(place),
             LayoutNode::Transition(transition),
-            EdgeViewKind::Input(kind),
+            ArcViewKind::Input(kind),
         ) = (from, to, kind)
         {
             index
@@ -662,12 +754,12 @@ pub(crate) fn spawn_view(
                 .or_default()
                 .push(kind);
         }
-        // An edge with an end hidden in a closed group's box is drawn as
+        // An arc with an end hidden in a closed group's box is drawn as
         // one of its arrows, below, and one inside a box not at all.
         if layout.hidden_in(from).is_some() || layout.hidden_in(to).is_some() {
             continue;
         }
-        let ghosted_edge = [from, to]
+        let ghosted_arc = [from, to]
             .iter()
             .any(|n| matches!(n, LayoutNode::Place(p) if layout.is_ghosted(*p)));
         // A ghosted place is joined through its ghost beside the transition.
@@ -687,25 +779,96 @@ pub(crate) fn spawn_view(
             continue;
         };
         let mut entity = commands.spawn((
-            EdgeView {
+            ArcView {
                 from: from_entity,
                 to: to_entity,
                 kind,
-                back: layout.is_back_edge(from, to),
+                back: layout.is_back_arc(from, to),
                 // Its ends in two frames, or one in a frame and one among
                 // the nodes in no group.
-                cross_group: !ghosted_edge && layout.group_of(from) != layout.group_of(to),
+                cross_group: !ghosted_arc && layout.group_of(from) != layout.group_of(to),
                 fan,
             },
-            Name::new("edge"),
-            Transform::from_xyz(0.0, 0.0, EDGE_Z),
+            Name::new("arc"),
+            Transform::from_xyz(0.0, 0.0, ARC_Z),
         ));
-        if !reaches.is_empty() {
-            entity.insert(EdgeReach(reaches));
-        }
         in_pane(&mut entity);
         let entity = entity.id();
-        index.edges.push(entity);
+        index.arcs.push(entity);
+    }
+
+    // Each arrow of a reach (DESIGN §3.16), between its transition and the
+    // cell at the place that holds the nets: at the place's home, a
+    // ghosted place's included, whose arcs are drawn at its ghosts. None
+    // where the transition or the cell has no entity, hidden in a closed
+    // group's box or out of the part shown; a closed group's arrows do not
+    // stand for them.
+    let mut arrows: Vec<(PlaceId, String, TransitionId, ArcViewKind)> = Vec::new();
+    for arc in &arcs {
+        let ArcSummary::Input {
+            place,
+            transition,
+            does: InputDoes::Take,
+            reaches,
+            ..
+        } = arc
+        else {
+            continue;
+        };
+        for reach in reaches {
+            for kind in reach_kinds(reach) {
+                arrows.push((*place, reach.place.clone(), *transition, kind));
+            }
+        }
+    }
+    // The arrows between one transition and one cell, fanned apart in the
+    // order made, each by its slot counted from the transition toward the
+    // cell, so that a put and a removal between the two are not drawn as
+    // one.
+    let mut between: HashMap<(TransitionId, PlaceId, &str), usize> = HashMap::new();
+    for (place, cell, transition, _) in &arrows {
+        *between.entry((*transition, *place, cell)).or_default() += 1;
+    }
+    let mut slots: HashMap<(TransitionId, PlaceId, &str), usize> = HashMap::new();
+    for (place, cell, transition, kind) in &arrows {
+        let key = (*transition, *place, cell.as_str());
+        let count = between[&key];
+        let slot = slots.entry(key).or_default();
+        let nth = match kind {
+            ArcViewKind::Output => *slot,
+            _ => count - 1 - *slot,
+        };
+        *slot += 1;
+        let (Some(&at), Some(&cell_entity)) = (
+            index.transitions.get(transition),
+            index.cells.get(&(*place, cell.clone())),
+        ) else {
+            continue;
+        };
+        let (from, to) = match kind {
+            ArcViewKind::Output => (at, cell_entity),
+            _ => (cell_entity, at),
+        };
+        let mut entity = commands.spawn((
+            ReachArrow {
+                place: *place,
+                cell: cell.clone(),
+                transition: *transition,
+                arrow: ArcView {
+                    from,
+                    to,
+                    kind: *kind,
+                    back: false,
+                    cross_group: layout.group_of(LayoutNode::Place(*place))
+                        != layout.group_of(LayoutNode::Transition(*transition)),
+                    fan: Fan { nth, count },
+                },
+            },
+            Name::new("reach arrow"),
+            Transform::from_xyz(0.0, 0.0, ARC_Z),
+        ));
+        in_pane(&mut entity);
+        index.reaches.push(entity.id());
     }
 
     // Each arrow of a closed group's box, between the box and the entity
@@ -740,14 +903,14 @@ pub(crate) fn spawn_view(
             ArrowEnd::Node(node) => layout.group_of(*node),
         };
         let mut entity = commands.spawn((
-            EdgeView {
+            ArcView {
                 from,
                 to,
                 kind: merged_kind(
                     merged
-                        .edges
+                        .arcs
                         .iter()
-                        .filter_map(|edge| kinds.get(edge))
+                        .filter_map(|arc| kinds.get(arc))
                         .flatten(),
                 ),
                 back: merged.back,
@@ -755,39 +918,95 @@ pub(crate) fn spawn_view(
                 fan: Fan::LONE,
             },
             Name::new("closed group's arrow"),
-            Transform::from_xyz(0.0, 0.0, EDGE_Z),
+            Transform::from_xyz(0.0, 0.0, ARC_Z),
         ));
         in_pane(&mut entity);
         let entity = entity.id();
-        index.edges.push(entity);
+        index.arcs.push(entity);
+    }
+    // How the net settles a conflict, one line under the drawing where it
+    // departs from the default, centred under the nodes in the margin the
+    // camera frames them with.
+    let caption =
+        crate::render::conflict_caption(&view.tie_break(), view.selector_name().as_deref());
+    if let (Some(text), Some(nodes), Some(framed)) = (
+        caption,
+        layout.bounds(),
+        crate::camera::framed_bounds(layout, index.place_order.iter().copied()),
+    ) {
+        let at = Vec2::new(
+            nodes.to_bevy().center().x,
+            framed.min.y + crate::render::CAPTION_DROP,
+        );
+        let mut entity = commands.spawn((
+            NetCaption(text),
+            Name::new("net caption"),
+            Transform::from_translation(at.extend(NODE_Z)),
+        ));
+        in_pane(&mut entity);
+        index.caption = Some(entity.id());
     }
     index
 }
 
-/// How a closed group's arrow is drawn, from the kinds of the edges it
-/// stands for: as they are when they are all of one kind (input edges
-/// reading their place one way, or output edges), and plainly,
-/// [`EdgeViewKind::Merged`], otherwise.
-fn merged_kind<'a>(mut kinds: impl Iterator<Item = &'a EdgeViewKind>) -> EdgeViewKind {
+/// How the arrows of one reach entry are drawn (DESIGN §3.16), in order:
+/// for what the body puts there, an output arc's, into the cell; for what
+/// it removes there, an arc's that takes as many, out of it. An entry that
+/// states no removal removes nothing, and one that states a removal and no
+/// put puts nothing, so an entry has one arrow or both.
+pub(crate) fn reach_kinds(reach: &ReachSummary) -> Vec<ArcViewKind> {
+    let puts = reach.count.is_some() || reach.removes.is_none();
+    let removes = reach
+        .removes
+        .map(|removal| ArcViewKind::Input(InputArc::new(InputDoes::Take, removal_count(removal))));
+    puts.then_some(ArcViewKind::Output)
+        .into_iter()
+        .chain(removes)
+        .collect()
+}
+
+/// The count an arc that takes would declare to be drawn with a removal's
+/// marks: none for exactly one, the number for exactly that many, and for a
+/// least with no most every token with that least, the hollow or filled
+/// square or the boxed number. An input arc never has a most, so a removal
+/// with one, and a form this version does not know, has no mark: it is
+/// drawn as one token, and only the inspector says its numbers.
+pub(crate) fn removal_count(removal: Removal) -> Count {
+    match removal {
+        Removal::Exactly(1) => Count::One,
+        Removal::Exactly(count) => Count::Number(count),
+        Removal::Range {
+            at_least,
+            at_most: None,
+        } => Count::All { at_least },
+        _ => Count::One,
+    }
+}
+
+/// How a closed group's arrow is drawn, from the kinds of the arcs it
+/// stands for: as they are when they are all alike (input arcs that
+/// declare the same, what they do, how many and whether with a filter, or
+/// output arcs), and plainly, [`ArcViewKind::Merged`], otherwise.
+fn merged_kind<'a>(mut kinds: impl Iterator<Item = &'a ArcViewKind>) -> ArcViewKind {
     let Some(&first) = kinds.next() else {
-        return EdgeViewKind::Merged;
+        return ArcViewKind::Merged;
     };
-    let alike = |kind: &EdgeViewKind| match (first, kind) {
-        (EdgeViewKind::Input(a), EdgeViewKind::Input(b)) => a == *b,
-        (EdgeViewKind::Output { .. }, EdgeViewKind::Output { .. }) => true,
+    let alike = |kind: &ArcViewKind| match (first, kind) {
+        (ArcViewKind::Input(a), ArcViewKind::Input(b)) => a == *b,
+        (ArcViewKind::Output, ArcViewKind::Output) => true,
         _ => false,
     };
     if kinds.all(alike) {
         first
     } else {
-        EdgeViewKind::Merged
+        ArcViewKind::Merged
     }
 }
 
-/// The places, transitions and edges a filter shows.
-type Part = (Vec<PlaceSummary>, Vec<LayoutTransition>, Vec<EdgeInfo>);
+/// The places, transitions and arcs a filter shows.
+type Part = (Vec<PlaceSummary>, Vec<LayoutTransition>, Vec<ArcSummary>);
 
-/// What a [`ViewFilter`] shows, as places, transitions and edges in
+/// What a [`ViewFilter`] shows, as places, transitions and arcs in
 /// declaration order, or `None` for the whole net.
 ///
 /// The filter names groups (DESIGN §3.13): a node in no group is in no
@@ -798,7 +1017,7 @@ fn shown(
     filter: &ViewFilter,
     places: &[PlaceSummary],
     transitions: &[LayoutTransition],
-    edges: &[EdgeInfo],
+    arcs: &[ArcSummary],
 ) -> Option<Part> {
     if filter.group_names()?.is_empty() {
         return None;
@@ -827,20 +1046,13 @@ fn shown(
     if own.is_empty() && keep.is_empty() {
         return None;
     }
-    let mine: Vec<EdgeInfo> = edges
+    let mine: Vec<ArcSummary> = arcs
         .iter()
-        .filter(|edge| match edge {
-            EdgeInfo::Input { transition, .. } | EdgeInfo::Output { transition, .. } => {
-                own.contains(transition)
-            }
-            _ => false,
-        })
+        .filter(|arc| own.contains(&arc.transition()))
         .cloned()
         .collect();
-    for edge in &mine {
-        if let EdgeInfo::Input { place, .. } | EdgeInfo::Output { place, .. } = edge {
-            keep.insert(*place);
-        }
+    for arc in &mine {
+        keep.insert(arc.place());
     }
     // A port shown brings its box, and a box all its ports.
     let boxes: HashSet<PlaceId> = places
@@ -877,10 +1089,8 @@ fn shown(
     ))
 }
 
-/// Everything one pass of [`mirror_events`] writes through, gathered so
-/// that the per-event helpers take one argument instead of eight.
-/// What a pass knows of a token entity it spawned, whose components are not
-/// in the world yet.
+/// What a pass knows of a token entity it spawned, or sent on out of a
+/// transition, whose components are not in the world yet.
 pub(crate) struct Spawned {
     /// Where it starts out.
     at: Vec2,
@@ -891,6 +1101,13 @@ pub(crate) struct Spawned {
     hold: Duration,
 }
 
+/// The discs of taken tokens on their way in to their transitions, with the
+/// firings that took them, their moves, and the panes they are drawn in.
+pub(crate) type TakenDiscs<'w, 's> =
+    Query<'w, 's, (&'static TakenBy, &'static Tween, Option<&'static InPane>), With<Departing>>;
+
+/// Everything one pass of [`mirror_events`] writes through, gathered so
+/// that the per-event helpers take one argument instead of eight.
 pub(crate) struct Apply<'a, 'w, 's> {
     pub(crate) commands: &'a mut Commands<'w, 's>,
     pub(crate) index: &'a mut ViewIndex,
@@ -904,36 +1121,51 @@ pub(crate) struct Apply<'a, 'w, 's> {
     /// until the commands are applied, so a token produced and consumed in
     /// one frame is found here.
     pub(crate) spawned: HashMap<Entity, Spawned>,
+    /// The way in to its transition of each token entity that departed
+    /// during this pass: its [`Tween`] is not in the world yet.
+    pub(crate) departed: HashMap<Entity, Vec<Vec2>>,
+    /// The discs of taken tokens still on their way in to their
+    /// transitions, the canvas's and the panes', by their firings.
+    pub(crate) taken_discs: &'a TakenDiscs<'a, 'a>,
+    /// Each disc sent in to a transition during this pass, by its firing,
+    /// with how long it takes to get there: its [`Tween`] is not in the
+    /// world yet.
+    pub(crate) sent_in: Vec<(FiringId, Duration)>,
     /// How long a move started now takes.
     pub(crate) tween: Duration,
-    /// How long a token arriving from a transition waits before it moves:
-    /// zero, except for a remote net while a step's inputs may still be
-    /// travelling (DESIGN §4.4), for the outputs of a remote firing
-    /// reported in one piece outside Activate, and in a pane for the
-    /// outputs of any firing reported in one piece.
+    /// How long a token a landing sends out of its transition waits before
+    /// it moves: zero, except while a step's inputs may still be
+    /// travelling (DESIGN §4.4), for the tokens of a remote firing whose
+    /// landing came in the same pass as its launch outside Activate, and
+    /// in a pane for those of any such firing. A failure's tokens wait for
+    /// its own inputs instead ([`inputs_left`](Apply::inputs_left)).
     pub(crate) hold: Duration,
     /// The pane whose drawing this is, whose root every token spawned is a
     /// child of; `None` for the canvas.
     pub(crate) root: Option<Entity>,
 }
 
-/// One edge a token travels, by its transition, its side and which of the
-/// edges between that transition and the token's place on that side it is,
+/// One arc a token travels, by its transition, its side and which of the
+/// arcs between that transition and the token's place on that side it is,
 /// from 0, in declaration order ([`Fan`]).
-type Edge = (TransitionId, GhostSide, usize);
+type TravelledArc = (TransitionId, GhostSide, usize);
+
+/// What [`by_arc`] gives for a token: its place, the token, and which arc
+/// it travels, `None` for none.
+type ByArc = (PlaceId, TokenId, Option<usize>);
 
 /// Each token of a firing of `transition` on `side`, `consumed` (or given
-/// back) on the input side, `produced` on the output side, with the edge it
-/// travels ([`ViewIndex::edges_travelled`]): a consumed token by the
-/// consuming edge that took it, among the consuming edges between its
+/// back) on the input side, `produced` on the output side, with the arc it
+/// travels ([`ViewIndex::arcs_travelled`]): a consumed token by the
+/// consuming arc that took it, among the consuming arcs between its
 /// place and the transition (protocol §5.1).
-fn by_edge(
+fn by_arc(
     index: &ViewIndex,
     transition: TransitionId,
     side: GhostSide,
     tokens: &[(PlaceId, TokenId)],
-) -> Vec<(PlaceId, TokenId, usize)> {
-    let nths = index.edges_travelled(transition, tokens.iter().map(|&(place, _)| (place, side)));
+) -> Vec<ByArc> {
+    let nths = index.arcs_travelled(transition, tokens.iter().map(|&(place, _)| (place, side)));
     tokens
         .iter()
         .zip(nths)
@@ -944,8 +1176,8 @@ fn by_edge(
 impl Apply<'_, '_, '_> {
     /// Spawns the entity for a token that is now in `place`, unless it
     /// already has one. With `from`, it comes out of that transition along
-    /// the arrow of the edge on that side ([`route::route_out`]): the output
-    /// edge for a token the transition produced, the input edge backwards
+    /// the arrow of the arc on that side ([`route::route_out`]): the output
+    /// arc for a token the transition produced, the input arc backwards
     /// for one a failed firing gave back. It starts at the transition's
     /// centre and travels the arrow to its slot, after waiting
     /// [`hold`](Apply::hold). Without, or from a transition the view does
@@ -954,12 +1186,20 @@ impl Apply<'_, '_, '_> {
     /// Through a ghost of the place, the token travels the arrow to the
     /// ghost, and only then belongs to its slot.
     ///
-    /// Across an edge with an end hidden in a closed group's box, the token
+    /// Across an arc with an end hidden in a closed group's box, the token
     /// travels the box's arrow instead ([`arrive_through_box`](Apply::arrive_through_box)).
     ///
-    /// `from` names the edge as well: the `nth` of the edges between the
-    /// two on that side, in declaration order ([`Edge`]).
-    fn arrive(&mut self, place: PlaceId, token: TokenId, from: Option<Edge>) {
+    /// `from` names the arc as well: the `nth` of the arcs between the
+    /// two on that side, in declaration order ([`TravelledArc`]). `firing`
+    /// is the firing that placed it: a token that firing took goes on as
+    /// the disc that went in.
+    fn arrive(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        from: Option<TravelledArc>,
+        firing: Option<FiringId>,
+    ) {
         if let Some((transition, side, _)) = from
             && route::through_box(self.layout, place, transition)
         {
@@ -974,8 +1214,8 @@ impl Apply<'_, '_, '_> {
         // transition goes along the arrow into the port's circle, and no
         // further.
         if self.index.windows.contains(&place) {
-            if let Some(edge) = from {
-                self.enter_port(place, edge);
+            if let Some(arc) = from {
+                self.enter_port(place, arc);
             }
             return;
         }
@@ -989,12 +1229,78 @@ impl Apply<'_, '_, '_> {
         let via = from.and_then(|(transition, side, _)| {
             route::ghost_beside(self.layout, place, transition, side)
         });
+        // The same token coming out of the firing that took it, passed on
+        // or given back: its own disc goes on, if it is still drawn.
+        let taken = self.index.taken.remove(&token);
+        if let (Some(firing), Some((took, entity)), Some(route)) = (firing, taken, &route)
+            && took == firing
+            && self.go_on(place, token, entity, route, via)
+        {
+            return;
+        }
         self.spawn_arriving(place, token, route, via);
+    }
+
+    /// Sends the disc `entity` of a token on its way in to a transition on
+    /// out of it along `route` into `place`, as the token it stands for:
+    /// the rest of its way in first, then the way out, in one move that
+    /// takes a move's time and the [`hold`](Apply::hold) the transition's
+    /// other outputs wait. `false`, and nothing done, when the disc is no
+    /// longer drawn: it reached the transition and was taken in.
+    fn go_on(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        entity: Entity,
+        route: &[Vec2],
+        via: Option<Vec2>,
+    ) -> bool {
+        // The way it has left to go in.
+        let rest = match (self.departed.get(&entity), self.transforms.get(entity)) {
+            (Some(way), _) => way.clone(),
+            (None, Ok((_, Some(tween)))) if !tween.is_finished() => tween.remaining(),
+            _ => return false,
+        };
+        let at = rest.first().copied().unwrap_or_default();
+        let inbound: Vec<Vec2> = rest
+            .into_iter()
+            .chain(route.iter().skip(1).copied())
+            .collect();
+        let label = self.view.label(place, token).unwrap_or_default();
+        let mut disc = self.commands.entity(entity);
+        disc.remove::<(Departing, Tween, TokenFill)>().insert((
+            TokenView {
+                id: token,
+                place,
+                label: label.clone(),
+                inner_count: self.view.inner_count(place, token),
+            },
+            Name::new(format!("token {label}")),
+            Inbound(inbound.clone()),
+            Onward(self.hold),
+        ));
+        if let Some(colour) = self.view.fill(place, token) {
+            disc.insert(TokenFill(colour));
+        }
+        if let Some(ghost) = via {
+            disc.insert(ViaGhost(ghost));
+        }
+        self.departed.remove(&entity);
+        self.spawned.insert(
+            entity,
+            Spawned {
+                at,
+                inbound,
+                hold: Duration::ZERO,
+            },
+        );
+        self.index.tokens.insert(token, entity);
+        true
     }
 
     /// A token `transition` put into `place` (`side` being
     /// [`GhostSide::Output`]), or a failed firing gave back to it
-    /// ([`GhostSide::Input`]), across an edge with an end hidden in a
+    /// ([`GhostSide::Input`]), across an arc with an end hidden in a
     /// closed group's box (DESIGN §3.13). It travels the box's arrow, from
     /// the transition's centre or from the edge of the box hiding the
     /// transition ([`route::merged_route_out`]). Into a place hidden in a
@@ -1055,8 +1361,8 @@ impl Apply<'_, '_, '_> {
             Name::new(format!("token {label}")),
             Transform::from_translation(start.extend(TOKEN_Z)),
         ));
-        if let Some(colour) = self.view.colour(place, token) {
-            entity.insert(TokenColour(colour));
+        if let Some(colour) = self.view.fill(place, token) {
+            entity.insert(TokenFill(colour));
         }
         let mut inbound = Vec::new();
         match route {
@@ -1090,7 +1396,7 @@ impl Apply<'_, '_, '_> {
     }
 
     /// Turns the entity for a consumed token into a [`Departing`] one,
-    /// travelling from wherever it is now along the arrow of its input edge
+    /// travelling from wherever it is now along the arrow of its input arc
     /// to the centre of the transition that took it ([`route::route_in`]).
     ///
     /// A token taken while it is still on its way into the place, on the
@@ -1105,21 +1411,32 @@ impl Apply<'_, '_, '_> {
     /// box takes it along the box's arrow to the edge of the box, where it
     /// vanishes, from the place's ghost beside the box when the place is
     /// ghosted (DESIGN §3.13). It leaves along the arrow of the `nth` of the
-    /// input edges between the two, in declaration order.
-    fn depart(&mut self, place: PlaceId, token: TokenId, transition: TransitionId, nth: usize) {
+    /// input arcs between the two, in declaration order; with no `nth`,
+    /// taken by an arc no token travels, it vanishes where it is.
+    fn depart(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        (firing, transition): (FiringId, TransitionId),
+        nth: Option<usize>,
+    ) {
+        let Some(nth) = nth else {
+            self.vanish(place, token);
+            return;
+        };
         // A port's tokens have no discs, nor do a hidden place's: one taken
         // leaves from the port's circle, or the box's edge, along the arrow.
         if self.index.windows.contains(&place)
             || self.layout.hidden_in(LayoutNode::Place(place)).is_some()
         {
-            self.leave_unseen(place, token, transition, nth);
+            self.leave_unseen(place, token, (firing, transition), nth);
             return;
         }
         self.dirty.0.insert(place);
         let Some(entity) = self.index.tokens.remove(&token) else {
             return;
         };
-        // The place is drawn, so the edge is a box's arrow when a box hides
+        // The place is drawn, so the arc is a box's arrow when a box hides
         // the transition.
         let boxed = route::through_box(self.layout, place, transition);
         if self.layout.position_of_transition(transition).is_none() && !boxed {
@@ -1129,19 +1446,25 @@ impl Apply<'_, '_, '_> {
         let ghost = route::ghost_beside(self.layout, place, transition, GhostSide::Input);
         // The way it still has to go to reach its place, and how long it
         // has yet to wait before going.
-        let (mut route, wait) = match (ghost, self.transforms.get(entity)) {
-            (Some(ghost), _) => (vec![ghost], Duration::ZERO),
-            (None, Ok((_, Some(tween)))) if !tween.is_straight() && !tween.is_finished() => {
+        // One this pass spawned or sent on is read from the pass, its
+        // components not being in the world yet.
+        let (mut route, wait) = match (
+            ghost,
+            self.spawned.get(&entity),
+            self.transforms.get(entity),
+        ) {
+            (Some(ghost), ..) => (vec![ghost], Duration::ZERO),
+            (None, Some(spawned), _) if !spawned.inbound.is_empty() => {
+                (spawned.inbound.clone(), spawned.hold)
+            }
+            (None, Some(spawned), _) => (vec![spawned.at], Duration::ZERO),
+            (None, None, Ok((_, Some(tween)))) if !tween.is_straight() && !tween.is_finished() => {
                 (tween.remaining(), tween.delay.saturating_sub(tween.elapsed))
             }
-            (None, Ok((transform, _))) => (vec![transform.translation.truncate()], Duration::ZERO),
-            (None, Err(_)) => match self.spawned.get(&entity) {
-                Some(spawned) if !spawned.inbound.is_empty() => {
-                    (spawned.inbound.clone(), spawned.hold)
-                }
-                Some(spawned) => (vec![spawned.at], Duration::ZERO),
-                None => (vec![Vec2::ZERO], Duration::ZERO),
-            },
+            (None, None, Ok((transform, _))) => {
+                (vec![transform.translation.truncate()], Duration::ZERO)
+            }
+            (None, None, Err(_)) => (vec![Vec2::ZERO], Duration::ZERO),
         };
         let from = route.first().copied().unwrap_or_default();
         let reached = route.last().copied().unwrap_or_default();
@@ -1152,6 +1475,10 @@ impl Apply<'_, '_, '_> {
         }
         .unwrap_or_default();
         route.extend(onward.into_iter().skip(1));
+        self.sent_in.push((firing, wait + self.tween));
+        self.index.taken.insert(token, (firing, entity));
+        self.departed.insert(entity, route.clone());
+        self.spawned.remove(&entity);
         let mut entity = self.commands.entity(entity);
         entity
             .remove::<(
@@ -1162,9 +1489,11 @@ impl Apply<'_, '_, '_> {
                 ViaGhost,
                 Held,
                 Inbound,
+                Onward,
             )>()
             .insert((
                 Departing { transition, token },
+                TakenBy(firing),
                 Tween::along(route, self.tween).delayed(wait),
             ));
         if ghost.is_some() {
@@ -1172,7 +1501,8 @@ impl Apply<'_, '_, '_> {
         }
     }
 
-    /// Despawns the entity for a token taken out from outside the net.
+    /// Despawns the entity for a token taken out from outside the net, or
+    /// by an arc no token travels.
     fn vanish(&mut self, place: PlaceId, token: TokenId) {
         if self.index.windows.contains(&place) {
             return;
@@ -1183,12 +1513,12 @@ impl Apply<'_, '_, '_> {
         }
     }
 
-    /// A token travelling out of the transition of `edge` along its arrow
+    /// A token travelling out of the transition of `arc` along its arrow
     /// into the circle of the port `place`, where it goes out of sight
-    /// ([`Entering`]): the output edge for a produced token, an input edge
+    /// ([`Entering`]): the output arc for a produced token, an input arc
     /// backwards for one a failed firing gave back. Nothing without an
     /// arrow to travel.
-    fn enter_port(&mut self, place: PlaceId, (transition, side, nth): Edge) {
+    fn enter_port(&mut self, place: PlaceId, (transition, side, nth): TravelledArc) {
         let Some(route) = route::route_out(self.layout, transition, place, side, nth) else {
             return;
         };
@@ -1212,18 +1542,18 @@ impl Apply<'_, '_, '_> {
         }
     }
 
-    /// A token taken by `transition` from `place`, whose tokens the view
-    /// does not draw: a port's circle (DESIGN §3.12), or a place hidden in
-    /// a closed group's box (DESIGN §3.13). It leaves the circle, or the
-    /// edge of the box, along the arrow to the transition's centre, or to
-    /// the edge of the box hiding the transition, as a [`Departing`]
-    /// token, which a step waits for as for any other. Between two nodes
-    /// of one box nothing travels.
+    /// A token taken by the firing `firing` of `transition` from `place`,
+    /// whose tokens the view does not draw: a port's circle (DESIGN §3.12),
+    /// or a place hidden in a closed group's box (DESIGN §3.13). It leaves
+    /// the circle, or the edge of the box, along the arrow to the
+    /// transition's centre, or to the edge of the box hiding the
+    /// transition, as a [`Departing`] token, which a step waits for as for
+    /// any other. Between two nodes of one box nothing travels.
     fn leave_unseen(
         &mut self,
         place: PlaceId,
         token: TokenId,
-        transition: TransitionId,
+        (firing, transition): (FiringId, TransitionId),
         nth: usize,
     ) {
         let at = self.layout.position_of_place(place).map(ToBevy::to_bevy);
@@ -1235,9 +1565,11 @@ impl Apply<'_, '_, '_> {
         let Some(route) = route else {
             return;
         };
+        self.sent_in.push((firing, self.tween));
         let start = route.first().copied().unwrap_or_default();
         let mut entity = self.commands.spawn((
             Departing { transition, token },
+            TakenBy(firing),
             Name::new("token leaving"),
             Transform::from_translation(start.extend(TOKEN_Z)),
             Tween::along(route, self.tween),
@@ -1253,18 +1585,18 @@ impl Apply<'_, '_, '_> {
     /// took from or put into lights up as a place a firing touches does.
     fn subnet_event(&mut self, place: PlaceId, event: &NetEvent) {
         let (taken, put): (Vec<PlaceId>, Vec<PlaceId>) = match event {
-            NetEvent::Fired {
-                consumed, produced, ..
+            NetEvent::Reserved { tokens, .. }
+            | NetEvent::Launched {
+                tokens: Some(tokens),
+                ..
             } => (
-                consumed.iter().map(|(p, _)| *p).collect(),
-                produced.iter().map(|(p, _)| *p).collect(),
+                self::taken(tokens).into_iter().map(|(p, _)| p).collect(),
+                Vec::new(),
             ),
-            NetEvent::Launched { consumed, .. } => {
-                (consumed.iter().map(|(p, _)| *p).collect(), Vec::new())
-            }
-            NetEvent::Distributed { produced, .. } => {
-                (Vec::new(), produced.iter().map(|(p, _)| *p).collect())
-            }
+            NetEvent::Landed { produced, .. } => (
+                Vec::new(),
+                produced.iter().map(|token| token.place).collect(),
+            ),
             NetEvent::Removed { place, .. } => (vec![*place], Vec::new()),
             NetEvent::Added { place, .. } => (Vec::new(), vec![*place]),
             _ => (Vec::new(), Vec::new()),
@@ -1310,18 +1642,36 @@ impl Apply<'_, '_, '_> {
         self.highlights.push((place, state));
     }
 
-    fn consumed(&mut self, transition: TransitionId, consumed: &[(PlaceId, TokenId)]) {
-        for (place, token, nth) in by_edge(self.index, transition, GhostSide::Input, consumed) {
-            self.depart(place, token, transition, nth);
+    /// The tokens the firing `firing` of `transition` took leave for it.
+    fn consumed(
+        &mut self,
+        (firing, transition): (FiringId, TransitionId),
+        consumed: &[(PlaceId, TokenId)],
+    ) {
+        for (place, token, nth) in by_arc(self.index, transition, GhostSide::Input, consumed) {
+            self.depart(place, token, (firing, transition), nth);
             self.highlight(place, PlaceState::InputSelected);
         }
     }
 
-    fn produced(&mut self, transition: TransitionId, produced: &[(PlaceId, TokenId)]) {
-        for (place, token, nth) in by_edge(self.index, transition, GhostSide::Output, produced) {
-            self.arrive(place, token, Some((transition, GhostSide::Output, nth)));
+    /// The tokens the firing `firing` of `transition` produced arrive.
+    fn produced(
+        &mut self,
+        (firing, transition): (FiringId, TransitionId),
+        produced: &[(PlaceId, TokenId)],
+    ) {
+        for (place, token, nth) in by_arc(self.index, transition, GhostSide::Output, produced) {
+            let from = nth.map(|nth| (transition, GhostSide::Output, nth));
+            self.arrive(place, token, from, Some(firing));
             self.highlight(place, PlaceState::OutputSelected);
         }
+        self.done_with(firing);
+    }
+
+    /// Forgets the discs of what the firing `firing` took once it has
+    /// landed or failed: what it did not send on is gone with it.
+    fn done_with(&mut self, firing: FiringId) {
+        self.index.taken.retain(|_, (took, _)| *took != firing);
     }
 }
 
@@ -1329,18 +1679,21 @@ impl Apply<'_, '_, '_> {
 ///
 /// This is the whole update channel: O(changes) per frame, never O(state).
 ///
-/// For a remote net under a step whose inputs may still be travelling (the
-/// stepper is [`Requested`](StepPhase::Requested) or
-/// [`Absorbing`](StepPhase::Absorbing)), the tokens a firing sends out of
-/// its transition wait for the inputs' travel time before they move. A
-/// one-piece runtime reports a firing as one `fired`, and a fast body can
-/// land in the same frame it launched; either way the playback reads as in,
-/// then out (DESIGN §4.4).
+/// Under a Fire or a Step whose inputs may still be travelling (the stepper
+/// is [`Requested`](FiringPhase::Requested) or
+/// [`Absorbing`](FiringPhase::Absorbing)), the tokens a firing sends out of
+/// its transition wait for the inputs' travel time before they move: a
+/// fast body can land in the same frame it launched, and the playback
+/// still reads as in, then out (DESIGN §4.4).
 ///
-/// So do the outputs of a remote firing told in one piece that nobody here
-/// asked for: a net whose program fires it itself, or that another viewer
-/// steps, tells each firing as one `fired` with both halves at once. Under
-/// Activate they do not wait, as nothing does there.
+/// So do those of a remote firing nobody here asked for whose landing comes
+/// in the same pass as its launch, paired by the firing's id: a net whose
+/// program fires it itself, or that another viewer steps. Under Activate
+/// they do not wait, as nothing does there.
+///
+/// The tokens a failure gives back wait, in every mode, until the tokens
+/// its firing took are in, and the failure flashes then: it plays as in,
+/// then back.
 #[allow(clippy::too_many_arguments)]
 fn mirror_events(
     mut commands: Commands,
@@ -1351,7 +1704,10 @@ fn mirror_events(
     mode: Res<RunMode>,
     pace: Res<Pace>,
     stepper: Res<Stepper>,
-    transforms: Query<(&'static Transform, Option<&'static Tween>)>,
+    (transforms, taken_discs): (
+        Query<(&'static Transform, Option<&'static Tween>)>,
+        TakenDiscs,
+    ),
     mut places: Query<&mut PlaceView>,
     mut out: MessageWriter<PetritypeEvent>,
 ) {
@@ -1373,18 +1729,19 @@ fn mirror_events(
     let tween = pace.tween_for(*mode);
     let inputs_travelling = matches!(
         stepper.phase(),
-        StepPhase::Requested | StepPhase::Absorbing(_)
+        FiringPhase::Requested | FiringPhase::Absorbing
     );
-    let hold = if view.remote().is_some() && inputs_travelling {
+    let hold = if inputs_travelling {
         tween
     } else {
         Duration::ZERO
     };
-    let one_piece_hold = if view.remote().is_some() && *mode != RunMode::Activate {
+    let together_hold = if view.remote().is_some() && *mode != RunMode::Activate {
         tween
     } else {
         hold
     };
+    let launched = launched_in(&events);
     let mut apply = Apply {
         commands: &mut commands,
         index: &mut index,
@@ -1394,13 +1751,16 @@ fn mirror_events(
         transforms: &transforms,
         highlights: Vec::new(),
         spawned: HashMap::new(),
+        departed: HashMap::new(),
+        taken_discs: &taken_discs,
+        sent_in: Vec::new(),
         tween,
         hold,
         root: None,
     };
     for event in events {
-        apply.hold = if matches!(event, NetEvent::Fired { .. }) {
-            one_piece_hold
+        apply.hold = if ends_one_of(&event, &launched) {
+            together_hold
         } else {
             hold
         };
@@ -1426,59 +1786,152 @@ impl Apply<'_, '_, '_> {
         }
     }
 
-    /// Applies one event to the drawing.
+    /// How long until every token the firing `firing` took is in at its
+    /// transition: the most time any of its discs still on the way in has
+    /// left, those sent in this pass among them; zero when none is.
+    fn inputs_left(&self, firing: FiringId) -> Duration {
+        let drawn = self
+            .taken_discs
+            .iter()
+            .filter(|(by, _, pane)| by.0 == firing && pane.map(|pane| pane.0) == self.root)
+            .map(|(_, tween, _)| tween.time_left());
+        self.sent_in
+            .iter()
+            .filter(|(by, _)| *by == firing)
+            .map(|(_, left)| *left)
+            .chain(drawn)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Flashes `transition` for a failure, or the box of the closed group
+    /// hiding it, once `wait` is over: when the tokens its firing took are
+    /// in.
+    fn flash_failure(&mut self, transition: TransitionId, wait: Duration) {
+        let group = self
+            .layout
+            .hidden_in(LayoutNode::Transition(transition))
+            .and_then(|group| self.index.by_group.get(group));
+        let flashes = self
+            .index
+            .transitions
+            .get(&transition)
+            .map(|&entity| (entity, false))
+            .into_iter()
+            .chain(group.map(|&entity| (entity, true)));
+        for (entity, group) in flashes {
+            let mut entity = self.commands.entity(entity);
+            match (wait.is_zero(), group) {
+                (true, false) => entity.insert(Flash::default()),
+                (true, true) => entity.insert(GroupFlash::default()),
+                (false, _) => entity.insert(FlashAfter::new(wait, group)),
+            };
+        }
+    }
+
+    /// Applies one event to the drawing. A launch's tokens taken leave for
+    /// its transition, and those it reads stay where they are; its landing
+    /// or failure, paired with it by the firing's id, sends its tokens out.
     pub(crate) fn event(&mut self, event: &NetEvent) {
         match event {
-            NetEvent::Fired {
-                transition,
-                consumed,
-                produced,
-            } => {
-                self.flash_group(LayoutNode::Transition(*transition));
-                self.consumed(*transition, consumed);
-                self.produced(*transition, produced);
+            // A reservation's tokens stay drawn where they stood, held,
+            // until its launch, which sends them in.
+            NetEvent::Reserved { firing, tokens, .. } => {
+                self.index.waiting.insert(*firing, taken(tokens));
             }
             NetEvent::Launched {
+                firing,
                 transition,
-                consumed,
-            } => {
-                self.flash_group(LayoutNode::Transition(*transition));
-                self.consumed(*transition, consumed);
-            }
-            NetEvent::Distributed {
-                transition,
-                produced,
-            } => self.produced(*transition, produced),
-            NetEvent::Failed {
-                transition,
-                consumed,
-                restored,
+                tokens,
                 ..
             } => {
-                for (place, token, nth) in
-                    by_edge(self.index, *transition, GhostSide::Input, consumed)
-                {
-                    if *restored {
-                        // Back at the front of their places with the ids
-                        // they had: travel back from the transition along
-                        // their input edge, or stay put if a sequential
-                        // `step` never moved them.
-                        self.arrive(place, token, Some((*transition, GhostSide::Input, nth)));
-                    } else {
-                        self.depart(place, token, *transition, nth);
-                    }
-                }
-                if let Some(&entity) = self.index.transitions.get(transition) {
-                    self.commands.entity(entity).insert(Flash::default());
-                }
                 self.flash_group(LayoutNode::Transition(*transition));
+                let took = match tokens {
+                    Some(tokens) => taken(tokens),
+                    None => self.index.waiting.remove(firing).unwrap_or_default(),
+                };
+                self.consumed((*firing, *transition), &took);
+                self.index.flying.insert(*firing, took);
             }
-            NetEvent::Added { place, token } => self.arrive(*place, *token, None),
-            NetEvent::Removed { place, token } => self.vanish(*place, *token),
+            // A try that failed while tries remain: its tokens come back out
+            // of the transition as a failure's do, and stay drawn where they
+            // stood, held, as a reservation's are, until its next try sends
+            // them in. The failure of the try flashes.
+            NetEvent::TryFailed {
+                firing, transition, ..
+            } => {
+                let took = self.index.flying.remove(firing).unwrap_or_default();
+                let wait = self.inputs_left(*firing);
+                let hold = std::mem::replace(&mut self.hold, wait);
+                for (place, token, nth) in by_arc(self.index, *transition, GhostSide::Input, &took)
+                {
+                    let from = nth.map(|nth| (*transition, GhostSide::Input, nth));
+                    self.arrive(place, token, from, None);
+                }
+                self.hold = hold;
+                self.done_with(*firing);
+                self.index.waiting.insert(*firing, took);
+                self.flash_failure(*transition, wait);
+            }
+            // Its next try: what it kept goes in, as a reservation's launch
+            // sends it.
+            NetEvent::TryLaunched {
+                firing, transition, ..
+            } => {
+                self.flash_group(LayoutNode::Transition(*transition));
+                let took = self.index.waiting.remove(firing).unwrap_or_default();
+                self.consumed((*firing, *transition), &took);
+                self.index.flying.insert(*firing, took);
+            }
+            NetEvent::Landed {
+                firing,
+                transition,
+                produced,
+                ..
+            } => {
+                self.index.flying.remove(firing);
+                self.produced((*firing, *transition), &placed(produced));
+            }
+            NetEvent::Failed {
+                firing,
+                transition,
+                kind,
+                put_back,
+                ..
+            } => {
+                // In, then back: a disc still on its way in goes on to the
+                // transition, and the tokens come back out of it once the
+                // last is in, as a landing's come out, along their input
+                // arcs, with the ids they had, to where they stood (their
+                // slots are the net's order, read when the place is laid
+                // out, `place_tokens`). The failure flashes then.
+                // A reservation, or a firing between tries, that a cancel
+                // or its deadline ended leaves its tokens where they are
+                // drawn: they are free again.
+                self.index.waiting.remove(firing);
+                self.index.flying.remove(firing);
+                let wait = self.inputs_left(*firing);
+                let hold = std::mem::replace(&mut self.hold, wait);
+                for (place, token, nth) in
+                    by_arc(self.index, *transition, GhostSide::Input, &placed(put_back))
+                {
+                    let from = nth.map(|nth| (*transition, GhostSide::Input, nth));
+                    self.arrive(place, token, from, None);
+                }
+                self.hold = hold;
+                self.done_with(*firing);
+                // A firing a reset or a load cancelled is no failure of the
+                // net's own: its tokens go back, and nothing flashes.
+                if *kind != FailureKind::Cancelled {
+                    self.flash_failure(*transition, wait);
+                }
+            }
+            NetEvent::Added { place, token, .. } => self.arrive(*place, *token, None, None),
+            NetEvent::Removed { place, token, .. } => self.vanish(*place, *token),
             // Something happened inside a token's net (a net in process
             // says so as it happens): its count is read again. A port's
             // token has no disc out here, and its id is its subnet's.
-            NetEvent::Mutated { place, token } | NetEvent::Nested { place, token, .. } => {
+            NetEvent::Mutated { place, token, .. } | NetEvent::Nested { place, token, .. } => {
                 if !self.index.windows.contains(place)
                     && let Some(&entity) = self.index.tokens.get(token)
                 {
@@ -1489,7 +1942,7 @@ impl Apply<'_, '_, '_> {
             // in the subnet's own ids: its box flashes, and its ports light
             // up. Their counts are read from the net, which sees the ports.
             NetEvent::Subnet { place, event, .. } => self.subnet_event(*place, event),
-            // `Toggled` is read straight off the net when the transition's
+            // `Switched` is read straight off the net when the transition's
             // state is derived; `ParamChanged` names a type, not a node; and
             // `Event` is `#[non_exhaustive]`.
             _ => {}
@@ -1498,11 +1951,73 @@ impl Apply<'_, '_, '_> {
 }
 
 /// Whether `event` is a transition firing, here or in a net inside, at any
-/// depth: what flashes a subnet place's box.
+/// depth: what flashes a subnet place's box. A try launched or failed is.
 pub(crate) fn fires(event: &NetEvent) -> bool {
     match event {
-        NetEvent::Fired { .. } | NetEvent::Launched { .. } | NetEvent::Failed { .. } => true,
+        NetEvent::Launched { .. }
+        | NetEvent::Failed { .. }
+        | NetEvent::TryFailed { .. }
+        | NetEvent::TryLaunched { .. } => true,
         NetEvent::Subnet { event, .. } | NetEvent::Nested { event, .. } => fires(event),
+        _ => false,
+    }
+}
+
+/// The tokens a launch took out of their places, not those it reads, and
+/// where they were.
+pub(crate) fn taken(tokens: &[InputToken]) -> Vec<(PlaceId, TokenId)> {
+    tokens
+        .iter()
+        .filter(|token| token.does == Does::Take)
+        .map(|token| (token.place, token.id))
+        .collect()
+}
+
+/// Tokens a firing placed, produced or put back, and where they are.
+pub(crate) fn placed(tokens: &[PlacedToken]) -> Vec<(PlaceId, TokenId)> {
+    tokens.iter().map(|token| (token.place, token.id)).collect()
+}
+
+/// For tests: a launch's tokens, each taken by the input arc 0.
+#[cfg(test)]
+pub(crate) fn takes(tokens: &[(PlaceId, TokenId)]) -> Vec<InputToken> {
+    tokens
+        .iter()
+        .map(|&(place, id)| InputToken {
+            arc: 0,
+            place,
+            id,
+            does: Does::Take,
+        })
+        .collect()
+}
+
+/// For tests: tokens a firing placed, each by the arc 0.
+#[cfg(test)]
+pub(crate) fn puts(tokens: &[(PlaceId, TokenId)]) -> Vec<PlacedToken> {
+    tokens
+        .iter()
+        .map(|&(place, id)| PlacedToken { arc: 0, place, id })
+        .collect()
+}
+
+/// The firings `events` launch.
+pub(crate) fn launched_in(events: &[NetEvent]) -> HashSet<FiringId> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            NetEvent::Launched { firing, .. } => Some(*firing),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `event` lands or fails one of the firings `launched`.
+pub(crate) fn ends_one_of(event: &NetEvent, launched: &HashSet<FiringId>) -> bool {
+    match event {
+        NetEvent::Landed { firing, .. } | NetEvent::Failed { firing, .. } => {
+            launched.contains(firing)
+        }
         _ => false,
     }
 }
@@ -1542,7 +2057,7 @@ fn refresh_labels(
     }
 }
 
-/// Re-reads one token's label, inner count and colour from `net`.
+/// Re-reads one token's label, inner count and fill from `net`.
 pub(crate) fn refresh_label(
     commands: &mut Commands,
     net: &NetView,
@@ -1560,12 +2075,12 @@ pub(crate) fn refresh_label(
     }
     let mut entity = commands.entity(entity);
     entity.remove::<StaleLabel>();
-    match net.colour(view.place, view.id) {
+    match net.fill(view.place, view.id) {
         Some(colour) => {
-            entity.insert(TokenColour(colour));
+            entity.insert(TokenFill(colour));
         }
         None => {
-            entity.remove::<TokenColour>();
+            entity.remove::<TokenFill>();
         }
     }
 }
@@ -1585,6 +2100,7 @@ pub(crate) type SlottedTokens<'w, 's> = Query<
         Option<&'static ViaGhost>,
         Has<FilteredOut>,
         Option<&'static Inbound>,
+        Option<&'static Onward>,
     ),
     With<TokenView>,
 >;
@@ -1640,12 +2156,21 @@ pub(crate) fn place_tokens(
             .to_bevy();
         // The slot the next drawn token takes.
         let mut k = 0;
-        for token in net.tokens(place) {
+        for token in net.drawn_tokens(place) {
             let Some(&entity) = index.tokens.get(&token) else {
                 continue;
             };
-            let Ok((mut transform, tween, held, unplaced, overflow, via, filtered, inbound)) =
-                tokens.get_mut(entity)
+            let Ok((
+                mut transform,
+                tween,
+                held,
+                unplaced,
+                overflow,
+                via,
+                filtered,
+                inbound,
+                onward,
+            )) = tokens.get_mut(entity)
             else {
                 continue;
             };
@@ -1655,12 +2180,15 @@ pub(crate) fn place_tokens(
             }
             let delay = held.map_or(Duration::ZERO, |Held(delay)| *delay);
             let here = transform.translation.truncate();
-            // The route out of the transition, from where the token is.
+            // The route out of the transition, from where the token is,
+            // with the rest of its way in first for one that went on
+            // before it got there.
+            let longer = onward.map_or(Duration::ZERO, |Onward(hold)| *hold);
             let route = |end: Option<Vec2>| {
                 let rest = inbound.map_or(&[][..], |Inbound(route)| route.get(1..).unwrap_or(&[]));
                 Tween::along(
                     [here].into_iter().chain(rest.iter().copied()).chain(end),
-                    duration,
+                    duration + longer,
                 )
                 .delayed(delay)
             };
@@ -1672,7 +2200,7 @@ pub(crate) fn place_tokens(
                         Some(_) => route(None),
                         None => Tween::new(here, ghost, duration).delayed(delay),
                     };
-                    entity.insert(tween).remove::<Inbound>();
+                    entity.insert(tween).remove::<(Inbound, Onward)>();
                 }
                 continue;
             }
@@ -1680,7 +2208,7 @@ pub(crate) fn place_tokens(
                 // Hidden by the token filter: parked at the centre, without
                 // a slot, until it is shown again and snaps into one.
                 transform.translation = centre.extend(TOKEN_Z);
-                entity.remove::<(Tween, Unplaced, TokenOverflow, Inbound)>();
+                entity.remove::<(Tween, Unplaced, TokenOverflow, Inbound, Onward)>();
                 continue;
             }
             let slot = layout.position_of_token(place, k).map(ToBevy::to_bevy);
@@ -1688,7 +2216,7 @@ pub(crate) fn place_tokens(
             let Some(slot) = slot else {
                 // Not drawn: park it at the centre, out of everyone's way.
                 transform.translation = centre.extend(TOKEN_Z);
-                entity.remove::<(Tween, Unplaced, Inbound)>();
+                entity.remove::<(Tween, Unplaced, Inbound, Onward)>();
                 if !overflow {
                     entity.insert(TokenOverflow);
                 }
@@ -1699,11 +2227,13 @@ pub(crate) fn place_tokens(
             }
             if unplaced {
                 transform.translation = slot.extend(TOKEN_Z);
-                entity.remove::<(Tween, Unplaced, Inbound)>();
+                entity.remove::<(Tween, Unplaced, Inbound, Onward)>();
                 continue;
             }
             if inbound.is_some() {
-                entity.insert(route(Some(slot))).remove::<Inbound>();
+                entity
+                    .insert(route(Some(slot)))
+                    .remove::<(Inbound, Onward)>();
                 continue;
             }
             match tween {
@@ -1784,14 +2314,28 @@ fn mirror_ghost_states(
 }
 
 /// Times out the failure flashes, the flashes of the boxes whose subnets
-/// fired, and those of the closed groups' boxes.
+/// fired, and those of the closed groups' boxes, and starts each failure's
+/// flash held until its firing's tokens are in.
 fn tick_flash(
     mut commands: Commands,
     time: Res<Time>,
+    mut held: Query<(Entity, &mut FlashAfter)>,
     mut flashing: Query<(Entity, &mut Flash)>,
     mut boxes: Query<(Entity, &mut SubnetFlash)>,
     mut groups: Query<(Entity, &mut GroupFlash)>,
 ) {
+    for (entity, mut after) in &mut held {
+        after.left.tick(time.delta());
+        if after.left.is_finished() {
+            let mut entity = commands.entity(entity);
+            entity.remove::<FlashAfter>();
+            if after.group {
+                entity.insert(GroupFlash::default());
+            } else {
+                entity.insert(Flash::default());
+            }
+        }
+    }
     for (entity, mut flash) in &mut groups {
         flash.0.tick(time.delta());
         if flash.0.is_finished() {
@@ -1812,8 +2356,8 @@ fn tick_flash(
     }
 }
 
-/// Times out the place highlights — except during a Repeat Step firing,
-/// which clears its own when its animation is over.
+/// Times out the place highlights — except during a Fire or a Step, which
+/// clears its own when its animation is over.
 fn tick_place_flash(
     mut commands: Commands,
     time: Res<Time>,
@@ -1832,14 +2376,15 @@ fn tick_place_flash(
     }
 }
 
-/// The fireable transitions, recomputed only when the net's state has moved:
-/// fireability runs the guards, and the version moves on every event that
-/// could change their answer. A remote net's set moves with its `fireable`
+/// The firable transitions and those enabled and not launching,
+/// recomputed only when the net's state has moved: finding them runs the
+/// guards and the priorities, and the version moves on every event that
+/// could change their answer. A remote net's sets move with its `enabled`
 /// notifications as well.
 #[derive(Debug, Default)]
-struct FireableCache {
-    key: Option<(Epoch, (u64, u64))>,
-    fireable: HashSet<TransitionId>,
+struct ReadyCache {
+    key: Option<(Epoch, (u64, u64, usize))>,
+    ready: Ready,
 }
 
 /// Works out how each transition is drawn, from the net and the stepper.
@@ -1849,50 +2394,191 @@ struct FireableCache {
 fn derive_transition_states(
     net: NetReader,
     stepper: Res<Stepper>,
-    mut cache: Local<FireableCache>,
+    mut cache: Local<ReadyCache>,
     mut transitions: Query<(&mut TransitionView, Has<Flash>), Without<InPane>>,
 ) {
     let net = net.view();
     // The epoch too: after a reset, a fresh net starts its counters at zero
-    // again. A remote net is told its fireable set apart from the version,
+    // again. A remote net is told its firable set apart from the version,
     // so its key carries both.
-    let key = (net.epoch(), net.fireable_key());
+    let key = (net.epoch(), net.enabled_key());
     if cache.key != Some(key) {
-        cache.fireable = net.fireable().into_iter().collect();
+        cache.ready = Ready::of(&net);
         cache.key = Some(key);
     }
     let chosen = match stepper.phase() {
-        run::StepPhase::Absorbing(t) | run::StepPhase::Settling(t) => Some(t),
-        _ => None,
+        FiringPhase::Absorbing | FiringPhase::Settling => stepper.transitions(),
+        _ => Vec::new(),
     };
     for (mut view, failed) in &mut transitions {
-        let state = transition_state(&net, view.id, failed, chosen, &cache.fireable);
+        let state = transition_state(&net, view.id, failed, &chosen, &cache.ready);
         if view.state != state {
             view.state = state;
         }
     }
 }
 
-/// How a transition is drawn: a failure flash first, then being the one a
-/// step chose, then in flight, then its switch, then fireability.
+/// Marks each token of the canvas a firing holds, and unmarks one no
+/// longer held ([`HeldMark`]): read again when the net has moved, or a
+/// token entity is new.
+fn mark_held_tokens(
+    mut commands: Commands,
+    net: NetReader,
+    mut seen: Local<Option<(u64, u64, usize)>>,
+    tokens: Query<(Entity, &TokenView, Option<&HeldMark>), Without<InPane>>,
+    fresh: Query<(), (Added<TokenView>, Without<InPane>)>,
+) {
+    let net = net.view();
+    let key = net.enabled_key();
+    if *seen == Some(key) && fresh.is_empty() {
+        return;
+    }
+    *seen = Some(key);
+    let names: HashMap<String, TransitionId> = net
+        .transitions()
+        .into_iter()
+        .map(|summary| (summary.name, summary.id))
+        .collect();
+    for (entity, view, marked) in &tokens {
+        let holders = net.token_holders(view.place, view.id);
+        let mark = HeldMark::of(&holders, |name| names.get(name).copied());
+        if mark.as_ref() == marked {
+            continue;
+        }
+        match mark {
+            Some(mark) => commands.entity(entity).insert(mark),
+            None => commands.entity(entity).remove::<HeldMark>(),
+        };
+    }
+}
+
+/// How a transition is drawn: a failure flash first, then being one the
+/// Fire or Step under way launched (`chosen`), then in flight, then having
+/// a firing reserved or between tries, which waits as a reservation does,
+/// then its switch, then whether it is enabled
+/// and not launching, then whether it is firable, as `ready` says: an
+/// enabled transition that one of higher priority holds back, or a firable
+/// one waiting for a free token, is drawn waiting.
 pub(crate) fn transition_state(
     net: &NetView,
     transition: TransitionId,
     failed: bool,
-    chosen: Option<TransitionId>,
-    fireable: &HashSet<TransitionId>,
+    chosen: &[TransitionId],
+    ready: &Ready,
 ) -> TransitionState {
     if failed {
         TransitionState::Failed
-    } else if chosen == Some(transition) {
+    } else if chosen.contains(&transition) {
         TransitionState::Selected
     } else if net.is_in_flight(transition) {
         TransitionState::Running
-    } else if !net.is_enabled(transition) {
-        TransitionState::Disabled
-    } else if fireable.contains(&transition) {
-        TransitionState::Fireable
+    } else if net.is_reserved(transition) || net.is_between_tries(transition) {
+        TransitionState::Reserved
+    } else if !net.is_switched_on(transition) {
+        TransitionState::SwitchedOff
+    } else if ready.waiting.contains_key(&transition) {
+        TransitionState::Waiting
+    } else if ready.firable.contains(&transition) {
+        TransitionState::Enabled
     } else {
         TransitionState::Idle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use petritype::Count;
+
+    use super::*;
+    use crate::view::{InputArc, InputDoes};
+
+    /// Each reach entry's arrows (DESIGN §3.16): one into the cell for an
+    /// entry that puts, as an output arc, and one out of it for one that
+    /// removes, as an arc that takes as many; an entry that states a
+    /// removal and no put has the second alone, one that states nothing or
+    /// only a put the first alone. A removal's number has the marks an
+    /// input arc of it has: none for exactly one, the number for exactly
+    /// more, the square or the boxed number for a least alone; a removal
+    /// with a most has none, an input arc having no mark for a most.
+    #[test]
+    fn a_reach_entry_has_an_arrow_for_what_it_puts_and_one_for_what_it_removes() {
+        use petritype::OutputCount;
+
+        let put = ArcViewKind::Output;
+        let removes = |count| ArcViewKind::Input(InputArc::new(InputDoes::Take, count));
+        let range = |at_least, at_most| Removal::Range { at_least, at_most };
+        let entry = |count: Option<OutputCount>, removal: Option<Removal>| {
+            reach_kinds(&ReachSummary::new("Door", count, None, removal))
+        };
+        assert_eq!(entry(None, None), [put]);
+        assert_eq!(entry(Some(OutputCount::Exactly(2)), None), [put]);
+        assert_eq!(
+            entry(None, Some(Removal::Exactly(1))),
+            [removes(Count::One)]
+        );
+        assert_eq!(
+            entry(Some(OutputCount::ONE), Some(Removal::Exactly(1))),
+            [put, removes(Count::One)]
+        );
+        for (removal, count) in [
+            (Removal::Exactly(1), Count::One),
+            (Removal::Exactly(3), Count::Number(3)),
+            (range(0, None), Count::All { at_least: 0 }),
+            (range(1, None), Count::All { at_least: 1 }),
+            (range(2, None), Count::All { at_least: 2 }),
+            (range(0, Some(2)), Count::One),
+            (range(1, Some(1)), Count::One),
+        ] {
+            assert_eq!(removal_count(removal), count, "{removal:?}");
+        }
+    }
+
+    /// A closed group's arrow is drawn as the arcs it stands for when they
+    /// declare the same, weight, least and filter included, and plainly
+    /// when they differ in any of them; output arcs as the first. A reach
+    /// is drawn at its cells, so it is no part of the arc's kind.
+    #[test]
+    fn a_boxs_arrow_is_drawn_as_its_arcs_when_they_declare_the_same() {
+        let input = |arc: InputArc| ArcViewKind::Input(arc);
+        let weighted = InputArc::new(InputDoes::Take, Count::Number(3));
+        let least = InputArc::new(InputDoes::Read, Count::All { at_least: 2 });
+        for alike in [
+            weighted,
+            least.with_filter(),
+            InputArc::new(InputDoes::Inhibit, Count::Number(2)),
+        ] {
+            assert_eq!(
+                merged_kind([input(alike), input(alike)].iter()),
+                input(alike),
+                "{alike:?}"
+            );
+        }
+        for (a, b) in [
+            (weighted, InputArc::TAKE),
+            (weighted, weighted.with_filter()),
+            (
+                least,
+                InputArc::new(InputDoes::Read, Count::All { at_least: 1 }),
+            ),
+            (
+                InputArc::TAKE,
+                InputArc::new(InputDoes::Inhibit, Count::Number(1)),
+            ),
+        ] {
+            assert_eq!(
+                merged_kind([input(a), input(b)].iter()),
+                ArcViewKind::Merged,
+                "{a:?} and {b:?}"
+            );
+        }
+        assert_eq!(
+            merged_kind([ArcViewKind::Output, ArcViewKind::Output].iter()),
+            ArcViewKind::Output
+        );
+        assert_eq!(
+            merged_kind([input(InputArc::TAKE), ArcViewKind::Output].iter()),
+            ArcViewKind::Merged
+        );
+        assert_eq!(merged_kind([].iter()), ArcViewKind::Merged);
     }
 }

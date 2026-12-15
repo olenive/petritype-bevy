@@ -18,7 +18,7 @@ const WORKER_ID = "7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d";
 /**
  * Starts a stand-in and resolves once it prints the address to open.
  *
- * `options`: `net` (`post-office` or `traffic-light`), `netId`, `apiHost`
+ * `options`: `net` (`post-office`, `traffic-light` or `bakery`), `netId`, `apiHost`
  * (`localhost` or `127.0.0.1`), `crossSiteCookie`, `paceMs`, and the ports,
  * free ones when not given.
  */

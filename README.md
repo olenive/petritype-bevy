@@ -4,10 +4,10 @@ A [Bevy](https://bevy.org) visualiser for [`petritype`](https://github.com/oleni
 nets: typed, executable, observable Petri nets.
 
 A `Net` goes in as a resource and comes out as entities: one per place,
-transition, edge and token, laid out in ranks the way Graphviz `dot` would.
+transition, arc and token, laid out in ranks the way Graphviz `dot` would.
 The app launches firings when you ask it to, runs their bodies off the main
 thread, mirrors the net's event log onto those entities, and animates tokens
-travelling along the drawn edges from place to transition to place. A frame
+travelling along the drawn arcs from place to transition to place. A frame
 costs O(changes), never O(state).
 
 ```rust
@@ -29,26 +29,30 @@ so it builds only with that repository checked out beside this one:
 git clone https://github.com/olenive/petritype-rs
 git clone https://github.com/olenive/petritype-bevy
 cd petritype-bevy
-cargo run --example parcel
+cargo run --example parcel --features serde
 ```
 
 On Linux, Bevy needs `libasound2-dev`, `libudev-dev`, `libwayland-dev`,
 `libxkbcommon-dev` and `pkg-config`. The tests (`just check`) also spawn both
 runners: the Rust one, built in `../petritype-rs`, and the Python one, run
 through [uv](https://docs.astral.sh/uv/) in a checkout of
-[petritype](https://github.com/olenive/petritype) at `../petritype`.
+[petritype](https://github.com/olenive/petritype) at `../petritype`. Both
+must speak protocol version 3, the one this viewer reads: petritype-rs 0.5.0
+and petritype 0.7.0 or later.
 
 ## The demo
 
 ```
-cargo run --example parcel
+cargo run --example parcel --features serde
 ```
 
-A parcel distribution centre: `Receiving -> Sort -> Sorting -> Stage ->
-Staging Area -> Dispatch Truck -> Dispatched`, seeded with eight parcels. The
-truck loads the whole platform at once, and every fourth parcel misses its
-first truck, which is the edge curving back up to Staging Area. It starts
-idle, so the seeded parcels are visible before anything moves.
+A parcel distribution centre, petritype-rs's own example net: `Receiving ->
+Sort -> Sorting -> Stage -> Staging Area -> Dispatch Truck -> Dispatched`,
+seeded with seven parcels. A truck takes the whole platform once it holds
+two, and `Dispatch Last Truck` what is left once `Receiving` and `Sorting`
+are empty (its inhibitor arcs). Every fourth parcel misses its first truck,
+back along the arcs curving up to Staging Area: parcel 4 goes on the last.
+It starts idle, the seeded parcels in view.
 
 `cargo run --example remote` shows the same net running in another process,
 under the Python or the Rust runner ([Try it](#try-it)).
@@ -65,27 +69,39 @@ named as typed, and `Change` turns the light. The light's token is drawn in
 its lamp's colour, and its place filled with it.
 
 ```
-cargo run --example levels
+cargo run --example levels --features serde
 ```
 
-A small world of two levels, in process: each level is a subnet place, a
-place that holds a net of its own, built from one definition. Heroes at
-the door enter the first level by its lobby, climb from its exit hall into
-the lobby of the second, and leave its exit hall for outside. Each level is
-drawn closed, as a box with a circle for each port; select one and press
-`Enter` to see inside it ([below](#subnet-places)).
+A world of two levels, in process, with the Rust example's net: each level
+is a subnet place, a place that holds a net of its own, built from one
+template. Ada, Bram and Cato enter the first level by its lobby, fight in
+its arena, climb from its exit hall into the lobby of the second, fight
+again, and leave for outside. Each level is drawn closed, as a box with a
+circle for each port; select one and press `Enter` to see inside it
+([below](#subnet-places)).
 
 ```
 cargo run --example hike
 ```
 
-A walker on a hike, in process: walking and eating both read and change one
-place, the walker's `Energy`. The two concerns are groups, `Walk` and `Eat`,
-and `Energy`, which both change, is in neither. Each group starts closed, one
-box with a dotted outline, its name and the count of the tokens in its
-places, with an arrow from `Energy` into each; click a box and press `O` (or
-double-click it) to open it into a frame of its own with its name as the
-title, or press `]` to open both ([below](#groups)).
+A hiker, in process, with the Rust example's net: walking, eating and
+resting each take the one `Energy` token and put a new one back. The three
+concerns are groups, `Walk`, `Eat` and `Rest`, and `Energy` is in none. Each
+group starts closed, one box with a dotted outline, its name and the count
+of the tokens in its places, with arrows between it and `Energy`; click a
+box and press `O` (or double-click it) to open it into a frame of its own
+with its name as the title, or press `]` to open them all
+([below](#groups)).
+
+```
+cargo run --example bakery --features serde
+```
+
+The conformance net of timed transitions, in process, on a simulated clock
+that stands still at 06:00: `Stir`, `Open` and `Rise` wait for the clock,
+each with its due instant under its box. **Advance** (`A`) moves the clock
+to what is next due, and **Clock** sets its rate
+([below](#fire-step-and-the-two-modes)).
 
 ## Controls
 
@@ -126,11 +142,14 @@ a panel is dragged.
 
 | Control | What it does |
 |---|---|
-| **Step** button, or `Right` | One animated step, while idle. Ignored while a step is under way. |
-| **Repeat Step** button, or `Space` | Toggle Repeat Step mode. |
+| **Fire** button, or `Right` | One transition fires, the one the net chooses, animated, while idle. Ignored while a Fire or a Step is under way. |
+| **Step** button, or `S` | Every transition that can fire now fires, at once (a maximal step), animated, while idle. Ignored likewise. |
+| **Repeat Fire** button, or `Space` | Toggle Repeat Fire mode. |
 | **Activate** button | Toggle Activate mode. |
+| **Advance** button, or `A` | For a net on a simulated clock: move the clock to the next instant something is due, as `advance` with no instant does. On a clock that stands still the library refuses while something due has not happened, and the status line says so. There only for a simulated clock, in an interactive view, and not over petritype-server, which has no route for it. |
+| **Clock** button | Beside Advance, under the same rule: drop down the clock rate's panel, `clock rate`, **stand still** (rate 0), **slower**, the rate, **faster**. Slower and faster step through 0, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600 and 3600; click the rate to type any other, as the speed control's time is typed. Lit while open. |
 | **Reset** button, or `R` | Rebuild the net from its `NetFactory`: the starting marking, counters at zero. Greyed out unless the net is resettable and a factory is present, its tooltip then saying why under its key. For a remote net, sends `reset` to its process, and is on whenever the connection is live. |
-| **Speed** button | Drop down the speed control under it, or fold it away: `ms per move`, a **slower** button, a slider (click or drag along it; further right is faster), a **faster** button, and the time, `700 ms` by default (halved on 2026-10-16, from 1400). From 100 to 5000 ms. The slider is logarithmic, so that halving the time is the same slide anywhere along it (707 ms in the middle), in steps of 10 ms. Click the time to type it: it shows the digits with a caret (`700\|`), digits and `Backspace` edit them, `Enter` or a click anywhere else sets the time, `Escape` cancels; while you type, the bar's keys are off. Activate's moves follow at 2 to 7 of it (200 ms by default). A change applies to the moves started afterwards: one under way keeps its time. Lasts for the session. Lit while open. Works in a read-only view. |
+| **Speed** button | Drop down the speed control under it, or fold it away: `ms per move`, a **slower** button, a slider (click or drag along it; further right is faster), a **faster** button, and the time, `700 ms` by default. From 100 to 5000 ms. The slider is logarithmic, so that halving the time is the same slide anywhere along it (707 ms in the middle), in steps of 10 ms. Click the time to type it: it shows the digits with a caret (`700\|`), digits and `Backspace` edit them, `Enter` or a click anywhere else sets the time, `Escape` cancels; while you type, the bar's keys are off. Activate's moves follow at 2 to 7 of it (200 ms by default). A change applies to the moves started afterwards: one under way keeps its time. Lasts for the session. Lit while open. Works in a read-only view. |
 | **slower** button, or `-` | 100 ms more per move. The key works whether the speed control is open or not, read-only too. |
 | **faster** button, or `+` (`=`) | 100 ms less per move. |
 | **Light** / **Dark** button, or `T` | Switch the theme (dark by default). |
@@ -139,7 +158,7 @@ a panel is dragged.
 | **Filter** button, or `K` | Show or hide the filter bar: the keys of the shown places and their values, which choose the tokens drawn ([below](#keys-and-the-token-filter)). Works in a read-only view. |
 | **`5 tokens hidden by filter \| clear`** | There only while a token filter is active: how many tokens it hides (`, projected` while the net is projected through it). One click clears it. |
 | **Project** button, in the filter bar | Remote nets only, on a pipe or on petritype-server: project the net shown through the token filter on the connection, so that the far end stops telling of the tokens it hides; again to stop. Lit while projecting; dim, with a tooltip saying why, for a net in process, over a connection that takes no `set_filter`, or while no filter is set ([below](#keys-and-the-token-filter)). |
-| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a token's badge, select that token; where two tokens' drawings meet, the one whose centre is nearer. On a subnet place's box, select the subnet place; on a port's circle in the box, the port. On a closed group's box, or on an open group's title, select the group. In the side panel, select within the inner net it shows. While the drawing follows the history, a disc that stands for a token is selected as that token, as it was then. |
+| Click | Select a place, transition or token and open the inspector; on empty canvas, clear the selection. On a token's badge, select that token; where two tokens' drawings meet, the one whose centre is nearer. On a subnet place's box, select the subnet place; on a port's circle in the box, the port; on a cell, the place that holds it. On a closed group's box, or on an open group's title, select the group. In the side panel, select within the inner net it shows. While the drawing follows the history, a disc that stands for a token is selected as that token, as it was then. |
 | Double-click | On a token that holds nets: descend into its first net, as `Enter` does. On a subnet place's box: descend into its subnet. On a group's box or title: open or close it, as `O` does, on the canvas or in the side panel. While the history is on, on a disc whose token held nets: open the net it held as it stood at the moment the history shows, drawn from what the history kept of it, whether it lives where it was, lives elsewhere or is gone; on a subnet place's box, its subnet at that moment. A net the history kept nothing of opens live where the net shown holds it, and otherwise the status line says why not. |
 | Double-click in the side panel | On a token that holds nets (a disc that stands for one, while the history is on) or a subnet place's box: show that net in the panel, one level down from the net it shows, the canvas where it was; on a group's box or title, open or close it. Its status line names the path as it goes down. |
 | `O` | Open the selected group if it is closed, and close it if it is open ([below](#groups)): on the canvas, or with the pointer over the side panel the group selected there. An inner window takes no clicks, so it has no selected group. Works in a read-only view. |
@@ -163,17 +182,24 @@ a panel is dragged.
 | Wheel or trackpad pinch | Zoom about the pointer, from 20 times closer to 20 times further than the fitted view. Over the inspector, or the activity settings window, the wheel scrolls it instead. Over the side panel's drawing, or in an inner window, it zooms that pane the same way. |
 | Left or middle drag | Pan the canvas, or the side panel's drawing or an inner window when it starts there. A press and release that moves less than 4 pixels is a click. |
 | Drag the line at a panel's edge; double-click it | The line at the left edge of the side panel, while it is unfolded, and of the inspector, while it is open, is lit in the theme's active colour while the pointer is over it, and the pointer takes the shape for resizing a column. A left press on it and a drag moves it, the views on both sides following as it goes: the line at the side panel sets the side panel's width, the canvas taking up the difference; the line at the inspector sets the inspector's, the side panel left of it taking up the difference while it is unfolded, so that its other edge stays, and the canvas while the panel is folded. A line stops where the canvas would be narrower than 120 pixels, room for the closed history player, the side panel narrower than 200 or the inspector narrower than 220. A double-click on a line puts it back where it stands by default. The widths hold for the session, through a fold and an unfold; a window made narrower or wider keeps them where it has room and gives the canvas the rest, drawing the side panel narrower first, then the inspector, where it has not. A press on a line never pans, selects, or reaches the canvas or a pane. Inner windows are windows of their own, with no such lines. Works in a read-only view. |
-| Hover a button | After 400 ms, its tooltip names the key it answers to (`Right`, `Space`, `R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Activate and Window have no key. The history player's symbols say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`; its **History** button names `H`. By event, the steps add three lines on what a step moves through, and so does the player's line: `a step moves one net event: an event of transit, the net on the canvas`, `what happens inside its inner nets falls between its events`, `to step through those, go inside one, or watch the side panel's own line`; by time the line says a step moves one bin of the net's record. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. Over **?**: `keys and the pointer (?)`. |
-| Hover | A token's full label (and, for one that holds nets, its badge on the canvas or in a pane, the count of the tokens inside, `3 tokens inside`, then `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`; over a closed group's box or an open group's title, the group's name, the count of the tokens in its places and how to open or close it, `Walk`, `3 tokens inside` and `group: O or a double-click opens or closes it`. While the drawing follows the history, over a disc that stands for a token, the label that token had at the moment shown (`token #17` when the history kept none), and for one that held nets how many tokens they held then, where the histories tell it, and, when its net is no longer held in the net shown, where it is: `its net is gone: it opens as it stood then`, `its net lives elsewhere now: it opens as it stood then`, remotely `its net is not in this net now: it opens as it stood then`, or `nothing of its net was kept, and it is not here to open`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
+| Hover a button | After 400 ms, its tooltip names the key it answers to (`R`, `T`, `F`, `I`, `K`, `Enter`, `P`, `Backspace`, `-`, `+`, and `L` over the legend's header; Speed's names `-` and `+`), and a dim Reset says why under it. Fire, Step and Repeat Fire say what they do, in words for a reader who does not know Petri nets, their key in brackets: `Fire: one transition fires, the one the net chooses (Right)`, `Step: every transition that can fire now fires, at once (S)`, `Repeat Fire: Fire again and again, each once the last is drawn (Space)`. Activate and Window have no key. The history player's symbols say what they do, with the key in brackets: `oldest`, `back one (,)`, `play`, `forward one (.)`, `newest, live`, `by time (E)` or `by event (E)`, and `settings (G)`; its **History** button names `H`. By event, the steps add three lines on what a step moves through, and so does the player's line: `a step moves one net event: an event of transit, the net on the canvas`, `what happens inside its inner nets falls between its events`, `to step through those, go inside one, or watch the side panel's own line`; by time the line says a step moves one bin of the net's record. Over the speed control's time: `type ms per move: Enter sets it, Escape cancels`. Over **?**: `keys and the pointer (?)`. |
+| Hover | A token's full label (and, for one that holds nets, its badge on the canvas or in a pane, the count of the tokens inside, `3 tokens inside`, then `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state (for one that is waiting, why: `waits for the clock, due 06:30`, `outranked by Dismiss (priority 1)` or `waiting for a free token`; `its timing failed`), then a line for each row of its box under the name, `x3: auto-concurrency, up to 3 firings in flight at once`, `after 5min: timing: due then, counted from the instant it became enabled, and firable no sooner` and the like, as petritype-dot's tooltip has them, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`; a cell's name and the place that holds it, `Shots Out` and `in the nets Field's tokens hold`; over a closed group's box or an open group's title, the group's name, the count of the tokens in its places and how to open or close it, `Walk`, `3 tokens inside` and `group: O or a double-click opens or closes it`. While the drawing follows the history, over a disc that stands for a token, the label that token had at the moment shown (`token #17` when the history kept none), and for one that held nets how many tokens they held then, where the histories tell it, and, when its net is no longer held in the net shown, where it is: `its net is gone: it opens as it stood then`, `its net lives elsewhere now: it opens as it stood then`, remotely `its net is not in this net now: it opens as it stood then`, or `nothing of its net was kept, and it is not here to open`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
 
-The status line shows `fired`, the net's `state` counter, the mode, how
-many transitions are `in flight`, the token filter if one is active
-(`filter: class in {Mammal}`, and `, projected` while the net is projected
-through it), and that `F` fits the view. While an inner net is shown it
-starts with where it is, every level of it, `transit > Depot/#17/cabin`,
-names for a moment the outer firing that just touched it (`outer: Board
-Depot`), and counts `fired: 3 inner | 5 outer`: the inner net's own
-firings, and the outer ones that touched it since it was opened.
+The status line shows `fired`, the firings that landed, and beside it the
+note the last landing's body handed back, as text (`note: held for the
+parade`), the net's `state` counter, the mode, how many firings are
+`reserved` and `between tries` while any is and how many are `in flight`, the clock where there
+is something to say of it (`clock 06:10 stands still` or `clock 06:10 x60`
+for a simulated one, `x` standing for the `×` the bundled font lacks, and
+`next due 06:30` for any clock while something is due), what a stopped net
+waits for (`waiting: waits for the clock`), a refusal in the net's words,
+the token filter if one is active (`filter: class in {"Mammal"}`, and `, projected` while the net
+is projected through it), and that `F` fits the view. While an inner net is
+shown it starts with where it is, every level of it, `transit >
+Depot/#17/cabin`, names for a moment the outer firing that just touched it
+(`outer: Board Depot`), and counts `fired: 3 inner | 5 outer`: the inner
+net's own firings that landed, and the outer ones that touched it since it
+was opened.
 
 ## Camera and inspector
 
@@ -194,21 +220,32 @@ player and its margins; `LEAST_SIDE_PANEL_WIDTH`, 200; and
 `LEAST_INSPECTOR_WIDTH`, 220, room for a net's three buttons side by side.
 
 The inspector is read-only. With nothing selected it shows the net: counts
-of places, transitions and edges, whether the net is closed or open
-([below](#closed-nets)), the fired count, the tie-break, whether the
-net is resettable, the run mode and the executor. For a place: its name, its
-token type, its count, whether its net marks it a port (`port: yes,
-reached from outside this net`), for a place that holds nets its stepping
+of places, transitions and arcs, whether the net is encapsulated or exposed
+([below](#encapsulated-nets)), `fired`, the firings that landed, the run
+mode and, for a net in process, its tie-break, whether it is resettable,
+whether a frame waits for the bodies it launches (`executor`) and, once an
+observer has failed, how many times and why (`observers failed: 3 (what an
+observer draws may be wrong)`). For
+a place: its name, its token type, its count, whether its net marks it a
+port (`port: yes, reached from outside this net`), for a place that holds nets its stepping
 rule in plain words, the tokens in it (oldest first, up to 50), and the
 transitions that read or take from it and fill it. For a transition: its
-state, current priority, whether it is enabled, in flight and detachable,
-how many times it has fired, its last failure, its inputs, outputs and
-parameters. For a token: its place, its keys, its full label, and, with this
-crate's `serde` feature, its JSON if the place is serializable; for a token
-that holds nets, its nets, each with Descend, Window and Panel buttons, and
-a peek inside the one the side panel shows (`Inside cabin`: each place with
-its count, the fireable transitions, then whether that net is closed or
-open). For a subnet place: its
+state, current priority, whether it is switched on, for a timed one since
+when it has been enabled and when it is due (`enabled since 06:00, due
+06:10`), its firings reserved, with a **Launch** button that launches the
+oldest with no value, between tries (`firing 7, try 1 of 2 failed, next
+due 08:00:01`) and in flight (`firing 4, try 2 of 3, 12 s, due 06:30, late
+by 15s, lands by 06:35`, counted on the net's clock), a batch firing with
+its times (`firing 4, 3 times`), the box's rows for its batch, reading
+external state, its timing, its net-time deadline, its tries and its
+switch-off with what each means, its four counts, its last landing with
+the note its body handed back (`note: held for the parade`), its last
+failure, its inputs, outputs and parameters. For a token: its place, its
+keys, its full label, and, with this crate's `serde` feature, its JSON if
+the place is serializable; for a token that holds nets, its nets, each with Descend,
+Window and Panel buttons, and a peek inside the one the side panel shows
+(`Inside cabin`: each place with its count, the enabled transitions, then
+whether that net is encapsulated or exposed). For a subnet place: its
 template's name, its stepping rule, the count of tokens inside, each port
 with its count, and its subnet with Descend, Window and Panel buttons. For a
 port: its name, the subnet place it belongs to, and the rest as for any
@@ -235,7 +272,7 @@ by what the net is doing. A firing lights its transition, and every token
 taken or added lights its place; a light fades fast (the *pulse*, a
 half-life of 300 ms) and leaves a trace that fades slowly (the *ember*, 20
 s), so a net that fires now and then still shows where. A transition in
-flight holds full brightness until it distributes, and one that failed takes
+flight holds full brightness until it lands, and one that failed takes
 the theme's failed colour for a moment. A place holding tokens is lit by its
 count too: half bright for one, three quarters for two. The thumbnail is
 always of the whole net, whatever the view filter narrows the drawing to,
@@ -359,15 +396,14 @@ history counts there, at the slots its tokens take at rest, and its count
 reads that count, `3 tokens`. The places and transitions take the decay
 colours from the history's levels: a transition that fired flashes and
 fades, one in flight takes the running colour and one whose failure is
-fresh the failed colour, and none draws as fireable, which the history does
+fresh the failed colour, and none draws as enabled, which the history does
 not know; the live highlights, the step's chosen transition and the failure
 flashes do not draw. By event, the places the entry shown took tokens from
 are filled in the input colour and those it put tokens into in the output
 colour, as a live firing fills them, for as long as that entry is shown,
 and play moves the colours on with each entry: a launch lights the places
-it took from, a distribution those it put into, a firing in one piece
-both, a place both taken from and put into is in the output colour, a
-place filled by its token's colour takes the entry's colour too, and a
+it took from (not those it only reads), a landing those it put into, a
+place filled by its token's fill takes the entry's colour too, and a
 failure, a token added or removed from outside and a corrected count light
 nothing, as live. A place hidden in a closed group's box lights nothing,
 as live, and the box keeps the colour the history gives it; a port's
@@ -380,11 +416,10 @@ tell it; a click selects it as that token. A token the history cannot name,
 past the first page of a place a remote net lists by pages, or after a
 correction of the place's count, is a plain disc that nothing picks. By event, each step moves the discs
 of the entry stepped over along the arrows, as live tokens travel: a
-firing's leave their places, pause on the transition and go on to the
-places it put to, a launch's gather on the transition while it is in
-flight and its distribution takes them on, a failure's come back or fade on
-the transition, and a disc that appears or disappears otherwise fades in
-place. Across a closed group's box a disc goes as a live token of the same
+launch's leave their places and gather on the transition while it is in
+flight, the landing of that firing takes them on to the places it put
+to, a failure's come back, and a disc
+that appears or disappears otherwise fades in place. Across a closed group's box a disc goes as a live token of the same
 event does: one going in travels the box's arrow and vanishes at its edge,
 one coming out starts there, one between two boxes goes from edge to edge,
 a firing wholly inside a box moves nothing and changes its count, and no
@@ -400,13 +435,17 @@ active colour runs along the canvas's edge meanwhile, under the bar, right
 of the filter bar while it is open and left of the inspector and the side
 panel while they are open, and a caption centred under the bar says where
 the history is, `bin 1234, 0:12.3` or `net event 5678, 0:12.3`, and by event
-what that entry did: `fired dispatch: inbox -2, queue +1`, `launched
-dispatch: inbox -1`, `count inbox = 3` and the like.
+what that entry did: `launched dispatch: inbox -2`, `launched Throw, 3
+times: Clay -6` for a batch firing, `landed dispatch:
+queue +1`, a landing's note after it, `landed hold: holds +1, note: held for
+the parade`, `count inbox = 3` and the like. A reserved token leaves its
+place at the reservation in the history, where the live drawing keeps it
+until the launch: the activity record does not tell where it stood.
 The live tokens are hidden with the net running on underneath: the run
 controls, the speed, the filter and the record work on it. The inspector
 shows a selected place or token of the canvas as the history has it, under
 a first row reading `history` in the frame's colour: a place's count and
-the tokens it held with the labels they had, a token's label and colour
+the tokens it held with the labels they had, a token's label and fill
 then and the nets it held, and a last line saying that a token's full value
 is shown only for the live net. A token selected that its place did not hold
 at the moment says where it was: `In flight at this moment, with Sit: taken
@@ -417,7 +456,7 @@ of counts) says `The history does not name this token at this moment.` The net a
 side panel's net it shows live, its first row reading `live`, except in a
 net opened from the history, as the next paragraphs tell, where they read
 `history` too. A place's
-tooltip gives the history's count and a transition's its name alone, and a
+tooltip gives the history's count and a transition's no state, and a
 click selects and fires nothing, as ever.
 
 While the history is on, go inside: a double-click on a disc whose token
@@ -497,7 +536,7 @@ covers neither, and its
 rows scroll under the wheel when they do not fit, as the inspector's do. A
 row per setting: sliders for
 each layer's jump and half-life, on the wall clock in seconds or on the
-firings clock in firings of the net, the distribute hit, the count curve's
+firings clock in firings of the net, the landing hit, the count curve's
 half-count and cap, the flow gain and the staleness dim's half-life and
 floor; and buttons, lit while on, for *Glow adds up* (the pulse and the
 ember added rather than the larger taken), *Decay in the drawing*,
@@ -537,42 +576,115 @@ place brightens as its tokens come and go and, under the flow hue, tints by
 its flow; a transition brightens when it fires and fades after. In flight it
 keeps the running colour, failed the failed colour, switched off the
 switched-off colour, and a place filled by its token keeps its token's
-colour. Step and Repeat Step draw as they always did, the highlights lasting
-until the token moves end. With the setting off, Activate draws as it
+colour. Fire, Step and Repeat Fire draw as they always did, the highlights
+lasting until the token moves end. With the setting off, Activate draws as it
 always did.
 
-## The two modes
+## Fire, Step and the two modes
 
-- **Repeat Step** is for watching. One firing at a time, chosen by one
-  deep step of the net (`Net::step_deep_staged`): for a net whose places
-  hold nets, the place's stepping rule says whether its nets fire before
-  the net, in turn with it or after it ([below](#tokens-that-hold-nets));
-  the net's own turn is its selector's choice (a custom one if the net has
-  one, otherwise highest priority, then declaration order). The
-  chosen transition and its input places light up, the consumed tokens travel
-  into the transition, and only then does its body run, on a thread of its
-  own. When it finishes, the output places light up and the produced tokens
-  travel out. The next firing waits for that animation. Click the button
-  again to stop after the current firing. A failed firing flashes the
-  transition red; if the transition restores its tokens, they travel back.
-- **Activate** is for running. Every frame takes one deep step's turns: a
-  firing in a net inside is that frame's, and the net's own turn launches
-  what the net chooses until it chooses nothing, as the core's concurrent
-  driver does, each result distributed as its thread finishes. Tokens
-  travel faster, and nothing waits for them.
+- **Fire** launches one firing, the net's choice (`Net::fire` given no
+  transition): for a net whose places hold nets, the place's stepping rule
+  says whether its nets fire before the net, in turn with it or after it
+  ([below](#tokens-that-hold-nets)); the net's own turn is its choice among
+  its firable transitions, those of the highest priority, by its selector
+  if it was built with one, otherwise by its tie-break. The chosen
+  transition and its input places light up and its body starts, on a
+  thread of its own unless its transition is inline, while the consumed
+  tokens travel into the transition. The net lands the firing once the
+  body has returned; the output places light up and the produced tokens
+  travel out, a token passed on as itself, under its id, never before the
+  consumed tokens could have arrived. A failed firing's tokens reach the
+  transition, which then flashes red, and travel back to where they stood.
+  A failed try with tries left is drawn alike, but its tokens stay held
+  there, ringed as a reserved firing's are, and its transition is drawn
+  reserved until the next try sends them in again.
+- **Step** launches a maximal step of the net's own transitions
+  (`Net::step`): every firing that can start now, drawn as one Fire is,
+  together.
+- **Repeat Fire** is for watching: Fire again and again, each waiting for
+  the last one's animation. Click the button again to stop after the
+  current firing.
+- **Activate** is for running. Every frame fires the net's choice as a
+  step does: a firing in a net inside is that frame's, and with one of the
+  net's own it launches a maximal step of the net's own transitions
+  (`Net::step`). Both are held to the capacity in threads, by default as
+  many as the machine runs at once. Tokens travel faster, and nothing
+  waits for them.
 
-Both go back to idle by themselves when nothing is fireable and nothing is in
-flight, or, with a warning, when the net cannot choose (a fireable
-transition's priority is `NaN`). Bodies running when you stop a mode are
-still distributed.
+Both go back to idle by themselves when nothing can launch and nothing is
+in flight (but Activate on a net in process waiting for a clock that moves,
+which sleeps until the next due instant, taking no frames meanwhile), when
+a firing fails (the net would choose it again; Repeat Fire
+once the failure is drawn), but not one whose failure switched its
+transition off, or, with a warning, when the net cannot choose (a priority
+that is not a finite number, or a selector that declines). Bodies running
+when you stop a mode still land: every frame the viewer lands what has
+returned and launches the tries that are due, in the net and every net
+inside it (`Net::catch_up_deep`).
 
-A token travels along the arrow drawn for its edge, around the curve of a
-back-edge too: from its slot to where the arrow leaves its place, along the
+A transition that could fire now is lit. One that is enabled and not
+launching, timed and not yet due, outranked by one of higher priority,
+waiting for a free token or waiting for a thread (its body does not fit the
+capacity in threads until a body returns), is *waiting*: filled as an idle
+one, outlined in the lit colour, with the reason on hover and in the
+inspector, which also shows the capacity in threads and what of it is in
+use. One that waits for the clock has `due 06:30` under its box, and is
+lit from that instant, with or without an event to say so; one whose
+timing failed is idle, as one whose priority function failed is. One with
+a firing reserved or between tries, and none in flight, is drawn
+*reserved*, in a fill of its own outlined in dashes; that firing's tokens
+stay in their places, ringed as every token a firing holds is (a read
+arc's while its firing runs), and the place's count says how many are
+held, `2 tokens (1 held)`. One switched off takes the switched-off colour.
+
+Under its name a transition's box has a row for each thing it declares
+away from the default, as petritype-dot's drawing has: `x3`, its
+auto-concurrency; `batch 5..10`, a batch firing, which does the transition
+as many times as fit, here 5 to 10, as one firing, its arcs' numbers being
+for one time; `10 per thread`; `priority 5`; its guard; `reads external
+state`; its timing, `after 5min`; `lands by` its net-time deadline; `tries
+3, waits 1s doubling`; `switched off when failed`; and `waits for launch`.
+Every box of a net is sized for the widest row and the most rows, and the
+hover says what each row means.
+
+Every instant of a net is on its clock (`Net::now`, or the state's
+`clock`, carried forward by the viewer's own time at the rate told), and so
+is every time counted since one: a firing reserved or in flight, the
+heartbeat's longest, an abandoned function. On a clock that stands still
+they stand still. An instant is written as a time of day in UTC, `06:10`,
+its seconds and milliseconds where they are not whole, its date where it is
+not the reading's. The animations go by the viewer's own time. A net that settles a tie
+otherwise than by the first declared has a line under its drawing: `ties:
+last declared`, `ties: round robin`, or `selector: prefer_urgent` for a
+net with a selector.
+
+Every transition has a real-time limit, counted from its firing's launch
+until its body returns, so the animation does not use it. A firing past
+it fails as any failure does. A body still running then is abandoned,
+and until it returns the net launches nothing, even after a reset: a Fire
+or a Step is refused and a mode goes back to idle. For as long as it runs the
+viewer says so: the transition is outlined in the failure colour with
+`still running` under it, in a pane too, the status line starts
+`launches refused: Dry ran out of time (limit 0.05 s) or was cancelled,
+and its function is still running, 12 s` (`ran past its net-time
+deadline` for one that had not landed by its net-time deadline), the controls that would launch
+(the legend's fire rows among them) are dim, say why and send nothing,
+and the tooltip and the inspector say the same; when it returns, the
+status line says so for a moment. A launch for which no thread can be
+had is refused too. A transition
+can be enabled and unable to launch, every token it would take being read
+by a firing in flight or carrying a net with one in flight; with nothing
+of the net's own in flight, the status line says what it waits for
+(`waiting: ` and the library's words).
+
+A token travels along the arrow drawn for its arc, around the curve of a
+back-arc too: from its slot to where the arrow leaves its place, along the
 arrow, and into the transition's centre; a produced token the same way out,
 to its slot (through a ghost, to the ghost and then into its slot). Every
 move takes the same time whatever its length, so a long curve is covered
-faster than a short arrow: 700 ms under Repeat Step and while idle, 200 ms
-under Activate, by default since 2026-10-16 (1400 and 400 before). The speed control sets both (`Pace::set_step_tween`, which
+faster than a short arrow: 700 ms under Fire, Step, Repeat Fire and while
+idle, 200 ms under Activate, by default. The speed control sets both
+(`Pace::set_step_tween`, which
 keeps that ratio); an app can set `Pace` itself, and the control shows it.
 
 ## Reset
@@ -584,7 +696,8 @@ things:
 
 - the net declares it, with `NetBuilder::resettable()` in its definition;
 - the app inserts a `NetFactory` beside the `NetRes`, usually the same
-  function that built the first net:
+  function that built the first net, failing with a `BuildError` or any
+  error of its own that can be boxed:
 
 ```rust
 .insert_resource(NetRes(build()?))
@@ -592,11 +705,15 @@ things:
 ```
 
 Without both, the button is greyed out and hovering it says what is missing.
+A build that fails keeps the current net, and the log says why.
 
 Reset drops the mode to idle, abandons any animation, replaces the net and
 rebuilds the whole view (an identical net lays out identically). Bodies still
-running on threads cannot be stopped; when they finish, their results are
-recognised as belonging to the old net and thrown away.
+running on threads cannot be stopped; their results go to the old net and
+are thrown away with it (`Generation` counts them). The new net's
+firing ids go on from the old one's, and a function the old net abandoned
+keeps the new one from launching until it returns, as at a runner's reset,
+and is still shown.
 
 A remote net needs neither the flag nor a factory: Reset asks its process,
 which rebuilds the net from its own factory with the same parameters
@@ -620,20 +737,27 @@ own events, drawn as a step's are.
   text box with a `send` button. Click a widget or press its digit. A
   slider's or a text control's box takes typing, `Enter` sends, `Escape`
   goes back to the last value sent, and while you type the bar's keys are
-  off. A control that fires a transition is dim while it cannot fire (a
-  press is still sent, and the net says it did nothing); a switch shows the
-  transition's switch; a read-only view dims every row and sends nothing.
+  off. A control that fires a transition is dim while it is not firable,
+  held back by one of higher priority included (a press is still sent, and
+  the net says it did nothing or refuses it, `outranked`), and while a
+  function the net abandoned runs, when it sends nothing; one that launches
+  is lit only while its transition, switched on, has a firing reserved, and
+  one that cancels while it has one; a switch shows the transition's
+  switch; a read-only view dims every row and sends nothing.
   Resting on a row rings the place or transition it acts on, and resting on
-  a node lights its rows. When the net does nothing for a press, or refuses
-  it, the status line says so for three seconds with the control's label,
-  `Change: Change is not fireable`. The legend stays while an inner net is
+  a node lights its rows. A press that fires is answered at its launch,
+  its body running as a Fire's does, or refused with the reason it cannot
+  launch. When the net does nothing for a press, refuses it, or its firing
+  fails (once drawn), the status line says so for three seconds with the
+  control's label and the net's words, `Change: transition "Change" is
+  not enabled: no binding`. The legend stays while an inner net is
   shown: the controls are the outer net's.
-- **Token colours.** A token whose place declares a style is drawn in its
-  colour, ringed in the theme's token colour, as a remote token with a
-  `color` is.
+- **Token fills.** A token whose place declares a style is drawn in its
+  fill, ringed in the theme's token colour, as a remote token with a
+  `fill` is.
 - **A place filled by its token.** A place styled `fill: token` is filled
-  with the colour of the one token it holds, while it holds exactly one
-  that has a colour; a firing's highlight wins while it lasts.
+  with the fill of the one token it holds, while it holds exactly one
+  that has a fill; a firing's highlight wins while it lasts.
 
 The traffic light (`examples/traffic_light.rs`, and the conformance net
 `traffic-light` under either runner) declares `+ Car`, a text box that adds
@@ -647,7 +771,7 @@ Step.
 
 A subnet place holds a net of its own, its subnet, which the net around it
 reaches only through the subnet's port places (`NetBuilder::subnet_place`,
-`port_of`). `cargo run --example levels` shows one.
+`port_of`). The `levels` example shows two.
 
 - **Closed.** The subnet place is drawn as a box with rounded corners: its
   name as the title, the count of tokens inside under it (its ports
@@ -693,36 +817,36 @@ subnet each tell a change of a port once, and each notification of such a
 change gives the new version of both nets, so the viewer applies it to
 both views and neither of them reads its state again (protocol §12.7).
 
-## Closed nets
+## Encapsulated nets
 
-Every net is closed unless its definition declares it open (petritype's
-`NetBuilder::open`): from outside it (the program, a runner's requests, a
-body of a net around it) tokens land only at its ports, so a net that
-marks none takes nothing from outside. The inspector says which, in the
-overview right after the counts, for the canvas's net and the side panel's
-alike, and last in a peek into a token's net:
+Every net is encapsulated unless its definition declares it exposed
+(petritype's `NetBuilder::exposed`): from outside it (the program, a
+runner's requests, a body of a net around it) tokens land only at its ports,
+so a net that marks none takes nothing from outside. The inspector says
+which, in the overview right after the counts, for the canvas's net and the
+side panel's alike, and last in a peek into a token's net:
 
 | row | the net |
 |---|---|
-| `closed: writes from outside land only at its ports` | marks a port |
-| `closed: it marks no port, so nothing from outside can be put into it` | marks no port |
-| `open: declared open, writes from outside land at any place` | declares itself open |
+| `encapsulated: writes from outside land only at its ports` | marks a port |
+| `encapsulated: it marks no port, so nothing from outside can be put into it` | marks no port |
+| `exposed: declared exposed, writes from outside land at any place` | declares itself exposed |
 
-A net in process answers itself (`Net::is_closed`, `Net::is_open`), a
-remote one by its own topology, closed unless it shows `open`;
-`NetView::is_closed` and `NetView::is_open` give either. A closed net also
-keeps the program and the runner out of every net inside it, so a net
-inside one has a second row, `shielded by Depot/#1/cabin, closed: the
-program and the runner write nothing into it`, naming the nearest closed
-net around as the breadcrumb does. A subnet place's own rows leave the
-rule out, since the net around a subnet does not say whether the subnet
-declares itself open.
+A net in process answers itself (`Net::is_encapsulated`, `Net::is_exposed`),
+a remote one by its own topology, encapsulated unless it shows `exposed`;
+`NetView::is_encapsulated` and `NetView::is_exposed` give either. An
+encapsulated net also keeps the program and the runner out of every net
+inside it, so a net inside one has a second row, `shielded by
+Depot/#1/cabin, encapsulated: the program and the runner write nothing into
+it`, naming the nearest encapsulated net around as the breadcrumb does. A
+subnet place's own rows leave the rule out, since the net around a subnet
+does not say whether the subnet declares itself exposed.
 
 The viewer writes no token itself. An `inject` a host program sends
 through `RemoteNet::request` that the rule refuses is answered
-`closed_net`, which the viewer logs as a warning, and nothing in the view
-changes. The conformance net `post-office` shows a closed post beside an
-open one:
+`encapsulated_net`, which the viewer logs as a warning, and nothing in the
+view changes. The conformance net `post-office` shows an encapsulated post
+beside an exposed one:
 
 ```text
 cargo run --example remote -- --net post-office -- ../petritype-rs/target/debug/examples/parcel_runner
@@ -730,10 +854,10 @@ cargo run --example remote -- --net post-office -- uv run --directory ../petrity
 ```
 
 `Posts` holds a `Post`, which marks its `Inbox` a port, and an `Open
-Post`, the same declared open; the office declares itself open, so that a
-host reaches the posts. `Deliver` puts a letter into the front post's
-`Inbox`; `Forge` writes a forgery into its `Ledger`, which the closed post
-refuses, and the firing fails.
+Post`, the same declared exposed; the office declares itself exposed, so
+that a host reaches the posts. `Deliver` puts a letter into the front post's
+`Inbox`; `Forge` writes a forgery into its `Ledger`, which the encapsulated
+post refuses, and the firing fails.
 
 ## A net in another process
 
@@ -754,23 +878,27 @@ and kept from then on by the process's notifications, the same way a local
 net's event log keeps it. A notification that skips a version, or a reload,
 fetches the whole state again and rebuilds the view; a place holding more
 tokens than the state listed is paged when a notification names one of the
-rest. The protocol is `../petritype/PROTOCOL.md`, version 2, the only one
+rest. The protocol is `../petritype/PROTOCOL.md`, version 3, the only one
 this viewer reads: a runtime that reports another version, in `describe`
 or in its state, is refused over every transport, and the status line says
 which it speaks and which the viewer needs (`closed: the runtime speaks
-protocol version 1, and this viewer needs version 2`). Until the connection is
-live the status line shows how far it has got (`loading`, `syncing`, or
+protocol version 2, and this viewer needs version 3`). Until the connection
+is live the status line shows how far it has got (`loading`, `syncing`, or
 `closed:` and why) in place of the counts, and the inspector's overview
 shows the runtime, the net, the generation and the connection.
 
-The controls drive a remote net as they drive one in process. Step and
-Repeat Step send `step`, and the animation follows what the process reports.
-Both runners report a firing in two pieces, as its body starts and when it
-has run, and the transition is shown running between them. A runtime that
-reports a firing in one piece, after its body has run (legal, though
-neither runner has since 2026-10-04), still has its consumed tokens travel
-in and then its produced tokens travel out. Activate sends `start`, leaving it sends `stop`, and the mode goes
-back to idle when the process stops on its own. Reset sends `reset`, and
+The controls drive a remote net as they drive one in process. Fire and
+Repeat Fire send `fire` and Step sends `step`, each answered at launch with
+the firings it launched, and the animation follows what the process
+reports. A press the net refuses is said on the status line with the
+refusal's reason.
+Both runners report every firing as it launches and as it lands or fails,
+the two paired by the firing's id, and the transition is shown running
+between them. A firing whose landing or failure arrives with its launch
+still has its consumed tokens travel in, and then its produced tokens
+travel out, or the same tokens back. Activate sends `start`,
+leaving it sends `stop`, and the mode goes back to idle when the process
+stops on its own. Reset sends `reset`, and
 the view is rebuilt from the fresh state. Selecting a token fetches its full
 value with `get_token`, shown in the inspector as JSON or as the runtime's
 own rendering of it.
@@ -798,7 +926,7 @@ off the nets its tokens hold:
   station to station. A token in there that holds a net of its own is
   descended into the same way, as deep as the nesting goes, and the status
   line lists every level (`transit > Depot/#17/cabin > Racks/#3/luggage`).
-  Those levels are the inner net's path, which protocol version 2 gives as
+  Those levels are the inner net's path, which the protocol gives as
   a list of steps, and the viewer writes this text from them for display
   only, so a place may be called anything, `/` and a leading `#` included.
   `Backspace` (or **Up**) goes one level back at once: every level above
@@ -817,7 +945,7 @@ off the nets its tokens hold:
   one per inner net; the canvas and the panel may show the same net at the
   same time. Close it as any window.
 - **A peek.** With such a token selected, the inspector lists its inner
-  net's places with their counts and its fireable transitions, read once
+  net's places with their counts and its enabled transitions, read once
   and again only when something inside moves (a net in process is read on
   the spot); hovering the token then shows the counts too.
 
@@ -825,17 +953,17 @@ A token that holds several nets (a bus with its cabin and its hold) lists
 each in the inspector, with **Descend**, **Window** and **Panel** buttons
 of its own; `Enter`, a double-click and the bar's buttons take the first,
 and the side panel shows the one the inspector chose last. A net in process
-moves inside as well as out: Step, Repeat Step and Activate step it by the
+moves inside as well as out: Fire, Repeat Fire and Activate step it by the
 core's deep step, as its drivers and both runners do, so each place that
 holds nets fires them by its own stepping rule: inner first, the default,
 before the net around them; take turns, in turn with it; outer first, when
-it has nothing to fire; passive, never, leaving them to a body or the
-program. The inspector shows a place's rule in plain words, for a net in
+it has nothing to fire; passive, never, leaving them to the program. The
+inspector shows a place's rule in plain words, for a net in
 process and a remote one alike (`stepping: inner first: its nets fire
 until they rest, then this net`).
 
-Step, Repeat Step, Activate and Reset still act on the whole net, so a step
-may fire outside or inside. When a firing of the outer net touches an inner
+Fire, Step, Repeat Fire, Activate and Reset still act on the whole net, so
+a Fire may fire outside or inside. When a firing of the outer net touches an inner
 net that is shown anywhere (a passenger boarding the bus, the bus arriving
 and opening its doors), the status line of whatever shows it names that
 firing for a moment (`outer: Board Depot`) and the inner places it touched
@@ -847,9 +975,9 @@ of it works over HTTP as over a pipe ([below](#a-net-on-petritype-server)).
 `open_inner_net`, `close_inner` and `peek` do the same from code; DESIGN.md
 §3.5 has the rules.
 
-A token whose runtime gives it a colour (`color`, `#rrggbb`, protocol
-§5.3; Python's `.color`) is drawn in it, ringed in the theme's token colour
-so that it reads on either theme; a colour that is not `#rrggbb` is ignored,
+A token whose runtime gives it a fill (`fill`, `#rrggbb`, protocol §5.3;
+Python's `.fill`) is drawn in it, ringed in the theme's token colour so
+that it reads on either theme; a fill that is not `#rrggbb` is ignored,
 and a net in process keeps the theme's colour.
 
 To start the net process yourself and connect to it over its stdin and
@@ -871,31 +999,31 @@ transport underneath, for use with `connect`.
 ### Try it
 
 The conformance net under the Python runner, then under the Rust runner's
-example binary (built first), then the Rust runner's fleet net with three
-trucks:
+example binary (built first), then the Rust runner's city, plain and with
+every vehicle bound for the harbour:
 
 ```
 cargo run --example remote -- --net parcel-distribution -- uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution
 cargo build --manifest-path ../petritype-rs/Cargo.toml -p petritype-runner --example parcel_runner
 cargo run --example remote -- --net parcel-distribution -- ../petritype-rs/target/debug/examples/parcel_runner
-cargo run --example remote -- --net parcel-fleet --param trucks=3 -- ../petritype-rs/target/debug/examples/parcel_runner
 cargo run --example remote -- --net transit -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net transit --param destination=Harbour -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
 Everything after `--` is the command; `--net` picks the net (the first one
 the process describes by default) and each `--param KEY=VALUE` is one load
-parameter, read as JSON when it is JSON (`trucks=3` is a number) and as a
-string otherwise. `--open-groups`, before the `--` and in every form of the
+parameter, read as JSON when it is JSON (`delay_s=0.5` is a number) and as
+a string otherwise (`destination=Harbour`). `--open-groups`, before the `--` and in every form of the
 example (`--server` and `--attach` too), starts every group of every view
 open, where by default each starts closed ([Groups](#groups)). The same net runs under either runtime, and the viewer
-does not care which. The last is the nets-as-tokens conformance net, a city
-whose vehicles carry cabins. Every cabin has `Doors Open` and `Doors
+does not care which. The city is the nets-as-tokens conformance net, whose
+vehicles carry cabins. Every cabin has `Doors Open` and `Doors
 Closed` places holding one token per door (`Front` on the bus, `Bow` and
 `Stern` on the ferry), so a vehicle's state is where its doors are, and the
 bus's badge, hovered or selected, reads 1 before anyone boards. Select the bus and press `P`:
-the side panel shows its cabin, and each Step that boards a passenger is
+the side panel shows its cabin, and each Fire that boards a passenger is
 named there (`outer: Board Depot`) as the passenger appears at the `Door`.
-Repeat Step runs the whole journey on its own: the city fires what it can,
+Repeat Fire runs the whole journey on its own: the city fires what it can,
 a cabin gets its turn when the city cannot (passengers sit or stand, the
 doors close one by one), the bus departs, arrives with its doors opened and
 an announcement up, and its passengers alight; after 45 firings all seven
@@ -905,7 +1033,7 @@ to watch the ferry's deck in a window of its own while you do.
 
 The conformance net of groups, which both runners carry, starts with its
 two groups, `Sorting` and `Packing`, closed: a box each, counting the tokens
-in its places, beside `Inbox`, in no group, the letter in it. A Step takes
+in its places, beside `Inbox`, in no group, the letter in it. A Fire takes
 the letter into `Sorting`'s box, whose count says so, a second into
 `Packing`'s, and a third seals it inside the subnet place `Box`, hidden in
 `Packing`, whose box flashes for it; `]` opens both into their frames, and
@@ -941,8 +1069,8 @@ PETRITYPE_TOKEN=petri_pat_... cargo run --example remote --features http -- --se
 
 `NET_ID` is the net's id on the server. The personal access token is read
 from `PETRITYPE_TOKEN`, never from the command line, which a shell keeps in
-its history. Scope `read` is enough to watch; Step, Repeat Step, Activate,
-Reset and the legend's controls need `operate`. With a `read` token they
+its history. Scope `read` is enough to watch; Fire, Step, Repeat Fire,
+Activate, Reset and the legend's controls need `operate`. With a `read` token they
 are refused: the mode goes back to idle, and a refused press is said on the
 status line. What differs from a spawned process: the net must
 already be loaded on the server's page (there is no `describe` or `load`,
@@ -955,48 +1083,45 @@ server relays it. In code:
 ```
 
 `HttpTransport` is the transport underneath. Each request goes to the
-server's route for its method: the reads, `step`, `start`, `stop`, `reset`,
-`inject`, `enable`, `disable`, `query`, `distinct`, the filter, and `press`,
-a legend's control, which needs a worker whose net answers it (a Python net
-from petritype 0.3.0). These are the routes of the server's version 2
-build, where no name is part of a route's path: a place's tokens are read
-at `/place-tokens` with the place as a query value, `enable` and `disable`
-carry the transition in their body, and `distinct` is always a `POST` with
-a body, so that a port is named by its pair. A refusal is read by its
-`reason`, the protocol's code, whatever its status. The net's state is
-read once the event stream has reached the net's worker, so that no event
-falls between the two, and an event that comes while a state is being read
-is kept and applied once the state is in, unless the state holds it
-already. Whether the net runs is the latest word: an answer or a state
-older than what the stream last said, a `start` answered after its run
-has ended among them, does not say it runs. A dropped event stream
-is reopened, and the state fetched again since what was missed is unknown;
-a refused token, a net that is not on a worker, or a refused event stream
-closes the connection and the status line says why. A token refused on any
-request closes it with `the server refused the token`, and the event stream
-closes at once. A place holding more tokens than the state lists is paged
-through the server as through a pipe.
+server's route for its method: the reads, `fire`, `step`, `start`, `stop`, `reset`,
+`inject`, `switch_on`, `switch_off`, `query`, `distinct`, the filter, and
+`press`, a legend's control. These are the routes of the server's
+version 2 build, where no name is part of a route's path: a place's tokens
+are read at `/place-tokens` with the place as a query value, `switch_on` and
+`switch_off` go to `/enable` and `/disable` with the transition in the body,
+and `distinct` is always a `POST` with a body, so that a port is named by
+its pair. A refusal is read by its `reason`, the protocol's code, whatever
+its status. The net's state is read once the event stream has reached the
+net's worker, so that no event falls between the two, and an event that
+comes while a state is being read is kept and applied once the state is in,
+unless the state holds it already. Whether the net runs is the latest word:
+an answer or a state older than what the stream last said, a `start`
+answered after its run has ended among them, does not say it runs. A dropped
+event stream is reopened, and the state fetched again since what was missed
+is unknown; a refused token, a net that is not on a worker, or a refused
+event stream closes the connection and the status line says why. A token
+refused on any request closes it with `the server refused the token`, and
+the event stream closes at once. A place holding more tokens than the state
+lists is paged through the server as through a pipe.
 
-A Rust net answers nothing while a transition body runs inline, so the
-server may answer `timeout` (it took the request and the net did not answer
-in time) or `net_busy` (enough requests already wait, and this one was not
-sent). Neither is a failure. The viewer keeps the state it has, and the
-status line and the inspector say `the net is busy` until the next answer
-or event of the net, a `heartbeat` aside, which only says that the body
-still runs. An answer of the net is a success or a refusal that carries a
-`reason`. A refusal with none, which the viewer can name only by its
-status, is the server's own word, such as the `409` it gives a step while
-another step of the net is in progress, and leaves the words and every
-wait as they were. Every read a busy net refused is asked again no sooner than
-five seconds after its refusal, and meanwhile the viewer begins no other
-read of its own accord, since each different read waits on the server
-behind the body: after a gap in the stream it asks the loaded net's state,
-and the inner nets' wait. What a person asks for goes at once. When the
-next answer or event that ends the words comes, everything that waited is
-asked at once. A
-step, press, start or stop answered `timeout` goes on and is not sent
-again: what it does arrives on the event stream. One answered `net_busy`
-was not sent, and may be pressed again.
+The server may answer a request `timeout` (it took the request and the net
+did not answer in time) or `net_busy` (enough requests already wait, and
+this one was not sent). Neither is a failure. The viewer keeps the state it
+has, and the status line and the inspector say `the net is busy` until the
+next answer or event of the net, a `heartbeat` aside, which counts what is
+reserved, in flight and between tries. An answer of the net is a success or a refusal that
+carries a `reason`; a refusal with none, which the viewer can name only by
+its status, is the server's own word, such as the `409` it gives a `fire` or
+`step` while another of the net is in progress, and leaves the words and
+every wait as they were. Every read a busy net refused is asked again no
+sooner than five seconds after its refusal, and meanwhile the viewer begins
+no other read of its own accord, since each waits on the server as a
+request of its own: after a gap in the stream it asks the loaded net's
+state, and the inner nets' wait. What a person asks for goes at once. When
+the busy time ends, everything that waited is asked at once. A `fire`,
+`step`, press, start or stop answered `timeout` goes on and is not sent
+again: what it does arrives on the event stream. One answered `net_busy` was
+not sent, and may be pressed again.
 
 Tokens that hold nets work over HTTP as over a pipe: descend, the side
 panel, a window and the peek, at any depth. The server relays an inner
@@ -1007,9 +1132,8 @@ the net process, which every viewer shares, and applies it to that
 viewer's reads and event stream. The transport mints an id for the
 connection, a UUID, and sends it with every request the server projects;
 a `read` token is enough, since a filter changes only what this viewer is
-shown. The server cannot apply a filter with a clause that reads a net
-parameter (`{key, param}`, which only the net process can evaluate): it
-refuses one, and the status line says `projection refused:` and why, the
+shown. The server cannot apply a filter that names a net parameter, which
+only the net process can evaluate: it refuses one, and the status line says `projection refused:` and why, the
 filter staying the view's own. If the server forgets a filter (it
 restarted, or the stream was closed for an hour), its event stream says so
 when it reopens, and the viewer sets it again; a filter it still holds that
@@ -1027,7 +1151,7 @@ cargo run --example remote -- --attach 127.0.0.1:7878
 ```
 
 The program fires its net itself, so the view is read-only: there is no
-Step, Repeat Step, Activate or Reset, and the legend's controls are dim.
+Fire, Step, Repeat Fire, Activate or Reset, and the legend's controls are dim.
 Everything that only reads works as over a pipe, tokens that hold nets
 included: descend, the side panel, a window and the peek. The token filter
 works on what the view holds; **Project** is not offered, since a host
@@ -1131,9 +1255,10 @@ answers the next `K` whole state reads of a viewer `N` ms after the state
 was read, so that what the net does meanwhile reaches the viewer's stream
 first.
 It differs from the server in places, its filter above all:
-`examples/test_server/stand_in/mod.rs` says where. As of 24 November 2026 the page and its program are built and
-checked for the target, the stand-in is tested on the desktop, and the page
-is tested in browsers by the tests below.
+`examples/test_server/stand_in/mod.rs` says where. The page and its
+program are built and checked for the target, the stand-in is tested on the
+desktop (`tests/test_server.rs`), and the page in browsers by the tests
+below.
 
 **The page for petritype-server itself.** With `--outside-api` and the
 API origin of a server outside it, the stand-in serves the page alone, on
@@ -1221,9 +1346,8 @@ password, and `PETRITYPE_OUTSIDE_NET` a net loaded there and stopped (one
 with subnet places shows the most). Three more name nets for the tests that
 need them, which skip without: `PETRITYPE_OUTSIDE_SLOW_NET` a net whose step
 outlasts the server's bound of 15 seconds; `PETRITYPE_OUTSIDE_SILENT_NET` a
-net that answers nothing while a body runs inline, a Rust net's, whose tests
-(`07-silent`) each wait out a body of about 40 seconds, one viewer at a
-time; and `PETRITYPE_OUTSIDE_RICH_NET` a Rust net with keys, controls, a
+Rust net whose body runs about 40 seconds, whose tests (`07-silent`) each
+wait one out, one viewer at a time; and `PETRITYPE_OUTSIDE_RICH_NET` a Rust net with keys, controls, a
 subnet place and a place holding more tokens than a state lists, laid out
 as the server's `controls-rust` is (`08-rich`). It refuses to run unless
 the first four are set and the server answers. Each
@@ -1251,7 +1375,7 @@ skips, saying so, which is all `just check` sees of it.
 ## Layout
 
 Places and transitions are ranked top to bottom by their longest path from a
-source; edges that close a cycle are set aside as back-edges and drawn as a
+source; arcs that close a cycle are set aside as back-arcs and drawn as a
 curve bowing to the right. Within a rank, nodes are ordered to reduce
 crossings. To change it, insert a `LayoutRes` holding a `Layout` before the
 app runs: set `direction`, `rank_sep` or `node_sep` on a `Layout::default()`,
@@ -1267,86 +1391,114 @@ into Bevy's `Vec2` and `Rect`: `layout.position_of_place(id)?.to_bevy()`.
 The lines are those of the libraries' Graphviz drawings (`petritype-dot`):
 one meaning to each pattern in every drawing, nothing that looks nested but
 a nested net, and a quiet default that lets firings and moving tokens stand
-out. A port of its own net is dotted, another place of a net declared open
-dashed, and every other place solid, a subnet place's box and its ports'
-circles among them; a group's frame and box are dotted, and a ghost is a
-thin, faint, solid circle.
+out. A port of its own net is dotted, another place of a net declared
+exposed dashed, and every other place solid, a subnet place's box and its
+ports' circles among them; a group's frame and box are dotted, and a ghost
+is a thin, faint, solid circle.
 
-### Edges
+### Arcs
 
-An edge is drawn by what it does to its place, and the styles combine:
+No words are written on an arc, and at most one number. Each part of the
+arrow says one thing of what the arc declares (`InputArc`, read from either
+source):
 
-| Drawn | Edge |
+| Part | Drawn | Says |
+|---|---|---|
+| head, at the transition | a filled arrowhead | the arc takes or reads (every output arc and a closed group's arrow have one too) |
+| | a small hollow circle | an inhibitor arc: its transition is enabled only while the place holds fewer than its count of tokens its filter accepts |
+| | `?` | an arc whose `does` this viewer does not know |
+| line | solid, in the arc colour | the arc takes its tokens |
+| | dotted, in the fainter `arc_read` | its tokens stay: a read, survey or inhibitor arc |
+| | dashed, or a dash and a dot by turns where dotted | it has a filter |
+| | solid and grey | an arc this viewer does not know |
+| tail, at the place | nothing | one token, or an inhibitor arc's count of 1 |
+| | a number | a list of that many (`.list_of(n)`, the arc weight, a 1 included, since the body gets a list), or an inhibitor arc's count above 1 (`InhibitorArc::count`) |
+| | a small square, hollow | every token, none needed (`ResetArc`, `SurveyArc`) |
+| | a small square, filled | every token, at least one (`at_least(1)`) |
+| | a number in a filled box, in the page's colour | every token, at least that many |
+
+A bare number is exact and a number in a box a least, so the two cannot be
+mistaken. An arc that takes tokens holding nets and reaches into them
+(`TakeArc::reaching`) is drawn as any arc; its reach is drawn at the place
+that holds the nets, in the same parts (`ReachCellView`, `ReachArrow`):
+
+| Drawn | Says |
 |---|---|
-| in the theme's edge colour | one that moves tokens: an input edge that takes them (`TakeEdge`, `TakeAllEdge`, `TakeWhereEdge`, `DrainEdge`), and every output edge |
-| in the theme's fainter colour, `edge_read` | a non-consuming edge, an input edge that leaves its tokens in their place (`SnapshotEdge`, `SurveyEdge`, `MutateEdge`, `MutateWhereEdge`, and the read edges `ReadEdge`, `ReadWhereEdge`, `ReadAllEdge`) |
-| dashed | a keyed edge, which takes or mutates the oldest token its filter accepts (`TakeWhereEdge`, `MutateWhereEdge`) |
-| dotted | a read edge, which lends the body its tokens to look at without taking or copying them (`ReadEdge` the front token, `ReadAllEdge` every token) |
-| a dash and a dot by turns | a read-where, a read edge that is keyed: it lends the oldest token its filter accepts (`ReadWhereEdge`) |
-| with a hollow arrowhead, an outline with nothing inside | an input edge that accepts an empty place: it reads every token there is, zero or more, and never holds its transition back (`DrainEdge` takes them all, `SurveyEdge` copies them all, `ReadAllEdge` lends them all) |
-| curved | a back-edge, set aside to break a cycle |
-| two or more arrows curving apart | as many take edges of one transition on one place, each taking a token of its own (`cargo run --example oxygen`): the middle one of an odd count straight, and the `k`th token a firing takes from the place travels the `k`th consuming edge's arrow (protocol §5.1) |
-| at under half its opacity | an edge that crosses a group's frame |
-| from or to a closed group's box, ending at its edge | one arrow of the box: every edge in one direction between the box and one node, or another box, drawn as those edges are when they are all of one kind, and plainly, solid with an open head in the edge colour, when they are not |
-| with `reaches Orders In` written beside it, halfway along | an input edge on a place of nets that names the ports of its tokens' nets its body reaches (`MutateEdge(field).reaching(["Orders In"])`, on any edge kind): the only ports of a closed net its body may write, so that the outer drawing shows where the edge ends inside |
+| a small circle by the place, as a port in a subnet place's box, its name beside it on a plate of the page's colour, which breaks an arc passing under it | a cell: a place of the nets its tokens carry that a reach of an arc at it names, in the order first named, on the side of the transitions that name it, or beside the circle where they are on both sides; a port that holds nets holds its cells in its box, unnamed there |
+| an arrow from the transition into a cell, as an output arc | the body may put tokens there |
+| an arrow out of a cell to the transition, as an arc that takes, its number at the cell | the body removes tokens there: nothing for exactly one, the number for exactly more, the square or the boxed number for a least |
 
-So a drain is a take-all's colour with a hollow head, and a survey a
-snapshot's. A read is a snapshot's colour, dotted, and so told from a
-snapshot and a mutation, which are solid; a read-all is dotted with a
-hollow head, and a read-where adds a keyed edge's dashes to a read's dots.
-The inspector names each input edge's kind, `Waiting (Drain)` or
-`Barracks (ReadAll)`, a keyed one's filter, `Barracks (ReadWhere
-leader = Inspections.leader)`, and last the ports an edge reaches, `Field
-(Mutate, reaches Orders In)`. The reach is written beside the edge itself,
-to the right of one that runs up and down and above one that runs across;
-a closed group's arrow has none written, and the inspector lists each
-edge's. The protocol has a conformance net for each:
+An entry that does both has both arrows, bowed apart, and the inspector
+says each removal.
+
+Every arc also shows where it stands in the layout:
+
+| Drawn | Arc |
+|---|---|
+| curved | a back-arc, set aside to break a cycle |
+| two or more arrows curving apart | as many arcs of one transition on one place, a take and an inhibitor arc among them (`cargo run --example remote -- --net ballroom -- ../petritype-rs/target/debug/examples/parcel_runner`, whose `Form a Set` takes twice from one place): the middle one of an odd count straight, and the tokens a firing takes travel the arrow of the arc that took them, all of a weighted arc's along it (protocol §5.1) |
+| at under half its opacity | an arc that crosses a group's frame |
+| from or to a closed group's box, ending at its edge | one arrow of the box: every arc in one direction between the box and one node, or another box, drawn as those arcs are when they are all alike, and plainly when they are not: solid, in the arc colour, with a filled arrowhead and nothing at its tail |
+
+The inspector says each input arc in words from what it declares, its name
+first: among a transition's inputs `order from Orders: takes one where
+priority = "routine"`, among a place's arcs `urgent to Serve Routine:
+inhibits at 2 where priority = "urgent"`, then `takes 3`, `reads all, at
+least 1`, `takes one, reaches Orders In`, `takes one, reaches Shots Out
+(removes 1 or more)`, `takes one, cancels reserved` (not drawn yet), or
+`does what this viewer does not know`. No token travels an arc this viewer
+does not know. The protocol has a conformance net for each:
 
 ```
 cargo run --example remote -- --net shop -- ../petritype-rs/target/debug/examples/parcel_runner
 cargo run --example remote -- --net traffic-light -- ../petritype-rs/target/debug/examples/parcel_runner
 cargo run --example remote -- --net roll-call -- ../petritype-rs/target/debug/examples/parcel_runner
 cargo run --example remote -- --net trays -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net kitchen -- ../petritype-rs/target/debug/examples/parcel_runner
+cargo run --example remote -- --net depot -- ../petritype-rs/target/debug/examples/parcel_runner
 ```
 
-In the shop, `Price Order` surveys the promotions running and leaves them
-running; it starts empty. In the traffic light, the light is one place,
-`Light`, whose one token is its colour, `"red"`, `"green"` or `"amber"`,
-and there are two transitions. `Go` drains the cars waiting, every one in
-one firing, and reads the light through a plain snapshot, solid with an
-open head in the fainter colour, leaving its token where it is; `Change`
-takes the light
-and writes the next colour back. `Go` is guarded on green and someone
-waiting, so its drain never fires on an empty queue here (the shop's
-survey shows the zero case); `Change` is not guarded. The guard is not on
-the wire, and the viewer lights what the runner says is fireable: `Change`
-alone, except at green with cars waiting, when `Go` is fireable beside it
-and, declared first, fires. It starts with the light at red and nobody waiting, and the
-light cycles by itself, so Repeat Step and Activate run on until stopped.
-Tokens, orders and promotions and cars, reach both through the protocol's
-`inject` at the nets' ports, which the viewer's controls do not send.
+In the shop, `Price Order` takes an order and reads every promotion
+running, none needed, through a survey arc, which leaves them running; it
+gives a receipt and a saving per promotion that applies. It starts empty
+and is hosted 24/7. In the traffic light, the light is one place, `Light`,
+whose one token is its colour, and `Go` takes every car waiting, none
+needed, through a reset arc and reads the light; `Change` takes the light
+and writes the next colour back. `Go` is guarded
+by `green_and_waiting`, written under its name. The light cycles by itself,
+so Repeat Fire and Activate run on until stopped.
 
 In the roll call, `Barracks` holds two squads, each a net, keyed by
-`leader`, its first member: Ada and Ben, and Cy. `Call the Roll` takes a
-call and reads every squad through a read-all, `Check the Front` takes a
-check and reads the front squad through a read, and `Inspect` takes an
-inspection and reads, through a read-where, the squad led by the leader it
-names. Each writes one roll line to `Roll`, `Sarge: Ada 2, Cy 1` for a
-call. The squads stay in the barracks, ids and all: a firing names only
-the request it took, and no `mutated` comes for a squad read. Calls,
-checks and inspections reach it through `inject`.
+`leader`. `Call the Roll` reads every squad, `Check the Front` the front
+one, up to two checks at once (`x2` under its name), `Inspect` the one
+led by the leader the inspection it takes names, by its guard
+`[inspection.leader = squad.leader]`, and `Dismiss` takes one. The
+squads read stay in the barracks, ids and all.
 
-In the trays, `Field` holds one unit, a net with two trays, `Orders In`
-and `Shots Out`, both ports. `Hand Over` takes an order and hands it into
-the unit's `Orders In`, its edge on `Field` written `reaches Orders In`;
-the unit's `Fire` shoots it into `Shots Out`; and `Collect`, its edge
-written `reaches Shots Out`, takes the shot into `Reports`. Orders reach
-it through `inject`, and three steps take one from `Orders` to `Reports`.
+In the trays, `Field` holds one unit, a net with two ports, `Orders In`
+and `Shots Out`. `Hand Over` hands an order into the unit's `Orders In`,
+`Collect` takes the shots from `Shots Out`, and `Change Order` swaps the
+order in `Orders In` for a change. Each takes the unit and passes it on
+back to `Field`, whose cells are `Orders In`, beside it, since `Hand Over`
+above and `Change Order` below name it, and `Shots Out`, under it: an
+arrow from `Hand Over` into `Orders In`, one out of `Shots Out` to
+`Collect` with a filled square, and two between `Change Order` and
+`Orders In`. The inspector says `reaches Orders In`, `reaches Shots Out
+(removes 1 or more)` and `reaches Orders In (removes 1)`.
+
+In the kitchen, `Cook` takes 3 eggs and reads 2 recipes, while `Closed`
+holds no sign; `Serve Routine` takes a routine order while fewer than 2
+urgent ones wait; `Clear Crates` takes every crate, at least 2; `Compost`
+every scrap of food, at least 1; and `Brief Staff` takes a notice and reads
+every member of staff, at least 1.
+
+In every one, tokens reach the net through the protocol's `inject` at its
+ports, which the viewer's controls do not send.
 
 ### Groups
 
 A net with several subsystems is unreadable as one layered drawing: each
-subsystem is stretched over the full height and the edges between them cross
+subsystem is stretched over the full height and the arcs between them cross
 everything. A *group* is a named set of places and transitions of one net,
 set in its definition, that only drawings read: `NetBuilder::group(name)`,
 `in_group` and `TransitionBuilder::group` in the core, `group=` on a node in
@@ -1358,19 +1510,19 @@ would with none.
 The groups come with the net, so every view draws them, with no setting to
 turn them on: the canvas, the side panel and the inner windows, for a net in
 process and for a remote one alike. An open group is laid out by the layered
-algorithm over only its own edges, in a frame with a faint dotted outline
+algorithm over only its own arcs, in a frame with a faint dotted outline
 and the group's name as its title, under the nodes. The nodes in no group
 are laid out together first, with no frame, and the groups follow in the
 order the net declares them, packed in rows into the shape that fills a
-landscape window best, `Layout::group_gap` apart. An edge that crosses a frame is drawn
-straight, fainter, and plays no part in ranking. A subnet place in a group
-is drawn inside its frame as anywhere else. Every node is drawn under its
-whole name: no character in a name means anything. The nodes of a rank are
-spaced so that the name beside each fits between it and its neighbour;
-`Layout::fit_labels` set to `false` spaces them evenly. `Layout::group_names`, `group_bounds` and
-`group_of` expose the result, and each framed group is a `GroupView`
-entity. `cargo run --example hike` shows two groups round the place they
-share.
+landscape window best, `Layout::group_gap` apart. An arc that crosses a
+frame is drawn straight, fainter, and plays no part in ranking. A subnet
+place in a group is drawn inside its frame as anywhere else. Every node is
+drawn under its whole name: no character in a name means anything. The nodes
+of a rank are spaced so that the name beside each fits between it and its
+neighbour; `Layout::fit_labels` set to `false` spaces them evenly.
+`Layout::group_names`, `group_bounds` and `group_of` expose the result, and
+each framed group is a `GroupView` entity. `cargo run --example hike` shows
+three groups round the place they share.
 
 A group is drawn **closed** or **open**, and every group starts closed, so
 that a large net first shows as a few named boxes and the nodes in no group.
@@ -1378,10 +1530,10 @@ Closed, a group is one box with a dotted outline in the places' outline
 colour, its name, and the count of the tokens in its places (a subnet
 place's being those its ports hold; the token filter is not applied),
 ranked among the nodes in no group as a place would be. Its members are not
-drawn and have no entity, a subnet place among them with its ports. An edge
+drawn and have no entity, a subnet place among them with its ports. An arc
 between a member and a node outside is drawn as one of the box's arrows,
-ending at its edge, one per direction and node however many edges it
-stands for, and an edge wholly inside the group is not drawn. A token going
+ending at its edge, one per direction and node however many arcs it
+stands for, and an arc wholly inside the group is not drawn. A token going
 in travels its arrow and vanishes at the box, one coming out starts at the
 box, and a firing wholly inside shows as the box's flash, in the firing
 colour, and its changed count. A subnet place hidden in the box has no box
@@ -1414,16 +1566,16 @@ click on a hidden node's cell pans to its box.
 
 ### Ghosts
 
-A hub place that dozens of transitions read or write puts a long edge across
+A hub place that dozens of transitions read or write puts a long arc across
 the drawing for each one. Name it in `Layout::ghosting` (or ghost every place
-with at least some number of edges) and those edges are not drawn to it.
+with at least some number of arcs) and those arcs are not drawn to it.
 The place keeps one home node, in its group's frame if it is in one,
 holding its tokens and count; each transition it is joined to gets a small,
-faint ghost of it instead, above the transition for an input edge and below
-for an output one (left and right in a left-right layout), and the edge
+faint ghost of it instead, above the transition for an input arc and below
+for an output one (left and right in a left-right layout), and the arc
 runs between the two; joined to a closed group, it gets one ghost beside
 the box on each side it needs, and the box's arrow runs from or to it.
-Ghosts and their edges are left out of ranking and ordering, so a hub no
+Ghosts and their arcs are left out of ranking and ordering, so a hub no
 longer distorts the layout, and the layout leaves room for them.
 
 ```rust
@@ -1432,8 +1584,8 @@ Layout::default().with_ghosting(Ghosting::named(["Events", "Dice"]))
 
 A ghost shows its home place's highlight, and hovering or selecting it is
 hovering or selecting that place (the ghosts of a selected place are ringed
-too). Tokens stay in the home place: one taken through a ghosted edge flies
-from the ghost to the transition, and one put through a ghosted edge flies
+too). Tokens stay in the home place: one taken through a ghosted arc flies
+from the ghost to the transition, and one put through a ghosted arc flies
 from the transition to the ghost and then snaps into its slot, so nothing
 crosses the screen. `Layout::is_ghosted`, `ghosts` and `ghost_position`
 expose the result, and each ghost is a `GhostView` entity.
@@ -1476,17 +1628,21 @@ says the rest.
 
 ## Keys and the token filter
 
-A place may declare *keys*, named attributes its tokens carry
-(`NetBuilder::keys` in the core; `key_names` and `keys` on the wire,
-protocol §13): a habitat holding species keys each by `species`, `class`
-and `diet`. The inspector shows a token's keys above its label, and the
-token filter draws only the tokens whose keys you choose.
+A place may declare *keys*, named attributes its tokens carry, each of a
+kind, and some a token may lack (`NetBuilder::key` in the core, a key
+function returning an `Option` for one that may be absent; `keys` on the
+wire, protocol §13): a habitat holding species keys each by `species`,
+`class` and `diet`. The inspector lists a place's keys, one that may be
+absent marked so, and a token's above its label, none for a key it lacks;
+the token filter draws only the tokens whose keys you choose.
 
 Press `K` (or **Filter**) for the filter bar, on the left. It lists the
 keys of the places shown and, under each, its values as toggles: one click
-on `Mammal` draws only mammals, a second on `Bird` birds and mammals too. A
-key's **tabs** switch turns its values into tabs, `all` and one per value,
-one of them chosen. Tokens the filter hides are not drawn and cannot be
+on `Mammal` draws only mammals, a second on `Bird` birds and mammals too
+(`class in {"Mammal", "Bird"}`). A key's **tabs** switch turns its values into tabs, `all` and one per value,
+one of them chosen. A key that is a number with a fraction is compared by
+order only, so it offers no values, and the bar says so under it. Tokens
+the filter hides are not drawn and cannot be
 selected, but they are never taken for absent: a place's count reads
 `matching / count` (`1 / 2 tokens`), its tooltip says how many are hidden,
 the status line names the filter, and a banner before the status line reads
@@ -1503,23 +1659,26 @@ fn mammals_only(mut filter: ResMut<TokenFilter>) {
 }
 ```
 
-or with `toggle(key, value)`, `clear()`, or a core `Filter` in its
-`filter` field (whose `places` and `prefix` the bar leaves alone).
-`HiddenTokens` says how many tokens of each shown place it hides, and a
-hidden token's entity carries `FilteredOut`. It works the same for a net
-in process and for a remote one. For a remote place holding more tokens
+or with `toggle(key, value)`, `clear()`, or a core `Query` in its `query`
+field: any standard filter (`Filter::absent("courier")`,
+`Filter::greater_than("weight", 20.0)`), and the `places` and `prefix` the
+bar leaves alone. The viewer judges a token by its keys alone, so a
+comparison with a net parameter and a designer's filter keep nothing until
+the net is projected through them. `HiddenTokens` says how many tokens of
+each shown place it hides, and a hidden token's entity carries
+`FilteredOut`. It works the same for a net in process and for a remote
+one. For a remote place holding more tokens
 than its state listed, the viewer knows the keys of the listed ones only:
 its count reads `1+ / 300 tokens`, and when the filter bar opens the
 process is asked for each key's values over the whole net (`distinct`).
-`RemoteNet::query` asks the process for every token a filter lets through,
-with its data. A keyed edge, which takes the oldest token its filter
-accepts, is drawn dashed, and the inspector shows its filter; a
-read-where, which lends that token to look at, is drawn with a dash and a
-dot by turns. A filter
-that chooses by another input of the same firing reads `name =
-Orders.courier`: the courier whose `name` is the `courier` of the order
-the firing gets from `Orders`, with a source on a port named by its pair,
-`name = Yard/Bay.courier`.
+`RemoteNet::query` asks the process for every token a query keeps, with
+its data. An arc with a filter is drawn dashed, or with a dash and a dot
+by turns where its tokens stay, and the inspector writes its filter as
+petritype-dot and the Python drawing do: `weight > $limit`, `class =
+"Bird"`, `zone in {7, 9}`, `courier absent`, `even_zone` for a designer's
+filter, `two_heaviest over all` for a filter over all, and `name =
+Orders.courier` for one that chooses by another input of the same firing,
+a source on a port named by its pair, `name = Yard/Bay.courier`.
 
 For a remote net, on a pipe or on petritype-server, **Project** in the
 filter bar (or `TokenFilter::projected`) has the far end apply the filter
@@ -1532,7 +1691,7 @@ the projection hides, the viewer reads the counts again (`get_state
 {token_limit: 0}`). Off, the hidden tokens are read back. Project is dim,
 and its tooltip says why, for a net in process, over a connection that
 takes no `set_filter`, or while no filter is set. A filter refused by the
-far end (over HTTP, one with a `{key, param}` clause) is said on the status
+far end (over HTTP, one that names a net parameter) is said on the status
 line, and the filter stays the view's own. A projection hides tokens of the
 net it is set on and nothing of the nets inside them: both runners go on
 telling every event of a hidden token's inner net, whole, through that
@@ -1545,7 +1704,7 @@ cargo run --example remote -- --net wildlife -- ../petritype-rs/target/debug/exa
 ```
 
 shows the keys' conformance net: species in habitats, with `class`, `diet`
-and `species` to filter by. Repeat Step runs the autumn: the birds of the
+and `species` to filter by. Repeat Fire runs the autumn: the birds of the
 forest and the tundra migrate to the wetland, the egret spreads there from
 the savanna, the deer and the lemmings decline to a floor; nineteen
 firings, and the zebra never leaves the grass.
@@ -1559,12 +1718,15 @@ firings, and the zebra never leaves the grass.
   canvas's closed groups (`ClosedGroups`, and `GroupsAtStart` for how every
   view starts), and
   the systems that keep `PlaceView`, `TransitionView`, `TokenView` and
-  `EdgeView` equal to the net and move tokens with `Tween`s. They are named by
-  the `MirrorSystems` set, so your own systems can order against them. Each
-  drained event is also re-emitted as a `PetritypeEvent` message. Systems
-  read the net through `NetReader`, a `NetView` of whichever source is
-  present: `NetRes` for a net in process, `RemoteNet` for one in another
-  process.
+  `ArcView` equal to the net and move tokens with `Tween`s. They are named
+  by the `MirrorSystems` set, so your own systems can order against them.
+  Each drained event is also re-emitted as a `PetritypeEvent` message.
+  Systems read the net through `NetReader`, a `NetView` of whichever source
+  is present: `NetRes` for a net in process, `RemoteNet` for one in another
+  process. It asks the net in `NetRes` to keep its record of events, at
+  startup and again in any frame that finds it not keeping one, and reads
+  that record, so an app that also drains the record takes the viewer's
+  events.
 - **`ThumbnailPlugin`** needs no window either. It keeps `Activities`: the
   activity model of petritype-activity for the net the canvas shows and for
   each inner view open beside it, fed the events the mirror drains (the
@@ -1583,17 +1745,18 @@ firings, and the zebra never leaves the grass.
   `Motion` along the arrows, a launch leaving `InFlightDisc`s on its
   transition. Its systems are the
   `ThumbnailSystems` set, after the mirror's.
-- **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the edges
+- **`RenderPlugin`** needs `DefaultPlugins`. It draws the entities, the arcs
   (as gizmos), the control bar, the legend, the thumbnail panel and the
   activity settings window, the history player, the key sheet, the
   history's frame, the tooltip and the inspector panel, the lines at the
   inspector's and the side panel's left edges with the widths they set
-  (`PanelWidths`), and reads the mouse and the keyboard. The edges are drawn under the nodes, by
-  an `EdgeCamera` it adds as a child of each `Camera2d` (filter it out of
-  your own camera queries with `Without<EdgeCamera>`); node fills and labels
-  are slightly see-through (`NODE_ALPHA`) so an edge under a node still shows. It includes **`ThemePlugin`**
-  (`Theme::Light` or `Theme::Dark`, each with a `Palette`; dark is the
-  default) and **`CameraPlugin`** (framing, panning and zooming).
+  (`PanelWidths`), and reads the mouse and the keyboard. The arcs are drawn
+  under the nodes, by an `ArcCamera` it adds as a child of each `Camera2d`
+  (filter it out of your own camera queries with `Without<ArcCamera>`); node
+  fills and labels are slightly see-through (`NODE_ALPHA`) so an arc under a
+  node still shows. It includes **`ThemePlugin`** (`Theme::Light` or
+  `Theme::Dark`, each with a `Palette`; dark is the default) and
+  **`CameraPlugin`** (framing, panning and zooming).
 - **`DrawOnChangePlugin`**, not part of `PetritypePlugin` and off unless
   added, draws a frame only when something changed, where Bevy otherwise
   draws one as often as the display shows one. The windowing library's
@@ -1612,8 +1775,8 @@ firings, and the zebra never leaves the grass.
   adds it; the desktop viewer and the games that embed it draw as before.
 
 Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
-`MinimalPlugins` + `MirrorPlugin` with time stepped by hand, bodies run inline
-(`Executor::Inline`) and zero-length moves (`Pace`), and checks after every
+`MinimalPlugins` + `MirrorPlugin` with time stepped by hand, each frame waiting
+for the bodies it launches (`Executor::Blocking`), zero-length moves (`Pace`), and checks after every
 frame that the set of token entities *is* the net's marking.
 `tests/inspect.rs` does the same for the selection, the firing statistics and
 the camera (with a window and a camera spawned by hand), and
@@ -1628,21 +1791,24 @@ event log and the save, `tests/drawing_history.rs` for the drawing
 following the history (the discs, the live tokens hidden and shown again,
 a live step underneath, a click, the setting off, and the discs moving
 over a step by event, back, under play, through a launch and its
-distribution, a jump and the motion off; the colours, the counts, the
+landing, a jump and the motion off; the colours, the counts, the
 frame, each kind of entry's journey and the fades, and
 the discs crossing a closed box along the live tokens' paths, are tested
 in the crate, beside the systems that draw them),
-`tests/empty_places.rs` for the drain and survey edges, `tests/groups.rs`
-for groups open and closed in every view (the boxes, their arrows, counts,
-flashes and ghosts, a firing inside a hidden subnet place flashing its
-group's box on the canvas, in the side panel and in a window, tokens into
-and out of a box, the history's discs through a box with the box opened
-and closed under them, closing and opening per view with tokens in
+`tests/empty_places.rs` for the survey and reset arcs, by the shop's and
+the traffic light's scripts and on a light whose `Go` is guarded on green
+alone, so that its reset arc fires on an empty `Waiting`; `tests/groups.rs`
+for groups open and closed in every view (boxes, arrows, counts, flashes
+and ghosts, a hidden subnet place's firing flashing its group's box in
+every view, tokens into and out of a box, the history's discs through one
+opened and closed under them, closing and opening per view with tokens in
 flight, the clicks, the filter, a subnet place in a closed group, the Rust
-runner's state machine and the examples),
-through the shop's script (the survey) and the traffic light's (the
-drain), and on a light with `Go` guarded on green alone, whose drain fires
-on an empty `Waiting`. The legend's tests are in the crate (`src/legend.rs`),
+runner's state machine and the examples); `tests/subnets.rs` and
+`tests/remote_subnets.rs` for subnet places; `tests/reserved.rs` and
+`tests/tries.rs` for a firing reserved and one that tries again; and
+`tests/remote_attach.rs` for a program's `HostServer`. In the crate,
+`src/timed_tests.rs`, `src/tries_tests.rs` and `src/batch_tests.rs` test
+timed transitions, tries and batch firing, and `src/legend.rs` the legend,
 on a scripted remote net and on a net in process, with the tests that lay
 out the bar, the legend, the thumbnail panel, the history player and the
 settings window with Bevy UI's own layout and check that none covers
@@ -1658,9 +1824,9 @@ key on it and every key it names bound, and its layout at 1280 by 720 and
 dragged, the views on both sides, the player and the thumbnail stack
 following in each frame of the drag, the least widths, a window resized,
 the double-click, and a press on a line reaching neither the canvas nor
-the side panel's drawing. A pane's entities (the
-side panel's and the windows' drawings) are marked `InPane`; the canvas's
-are the ones without it.
+the side panel's drawing. A pane's entities (the side panel's and the
+windows' drawings) are marked `InPane`; the canvas's are the ones without
+it.
 `tests/remote_process.rs` spawns the real runners and drives them in real
 time: the Rust runner from `PETRITYPE_RUNNER_BIN`, or from
 `../petritype-rs/target/debug/examples/parcel_runner` once that is built,
@@ -1670,21 +1836,26 @@ such as `uv run --directory ../petritype python -m petritype.runner
 derives its module from the same variable, swapping the value after
 `--module` for `tests.protocol_nets.slow_body`, and the shop's and the
 traffic light's, under both runners, for `tests.protocol_nets.shop` and
-`tests.protocol_nets.traffic_light` (the traffic light's drained by Step,
-and its controls pressed), and the post office's, for
-`tests.protocol_nets.post_office` (each post shown closed or open, and a
-host's `inject` landing at the closed post's port and refused at its
-`Ledger`). The keyed edges of `couriers`, the read
-edges of `roll-call`, a roll called among them, and the reaches of
-`trays`, the unit's ports dotted and an order taken through to `Reports`,
-run under the Rust runner alone. A test whose runner is
+`tests.protocol_nets.traffic_light` (its reset arc fired by Step, and its
+controls pressed), and the post office's, for
+`tests.protocol_nets.post_office` (each post shown encapsulated or exposed,
+and a host's `inject` landing at the encapsulated post's port and refused at
+its `Ledger`), and the kitchen's arcs, read and drawn as they declare,
+for `tests.protocol_nets.kitchen`, and the reaches of `trays`, the unit's
+ports dotted and an order taken through to `Reports`, for
+`tests.protocol_nets.trays`. The filtered arcs of `couriers` and the read
+arcs of `roll-call`, a roll called among them, run under the Rust runner
+alone. A test whose runner is
 not there says what to set and passes, as do the token filter's and the
-projection's, on `wildlife`, under an example binary built before the keys or before the net's second edition (petritype-rs `cd9475d`), and the survey's and the drain's, on `shop` and `traffic-light`, under a runner from before the traffic light took the shop's drain (2026-10-16). `tests/remote_http.rs`, with
-`--features http`, runs the HTTP transport against a fake control plane
-on a local socket (inner views, the projection through the relay and a
-press among it), and against a real server when `PETRITYPE_SERVER_URL`,
-`PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set: a step and a reset, and a
-press of the net's first button when it declares one.
+projection's, on `wildlife`, under an example binary built before the keys
+or before `wildlife` had twenty species, and the survey's, on `shop`, under
+a runner whose shop is not yet the priced one.
+`tests/remote_http.rs`, with `--features http`, runs the HTTP transport
+against a fake control plane on a local socket (inner views, the projection
+through the relay and a press among it), and against a real server when
+`PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set: a
+step and a reset, and a press of the net's first button when it declares
+one.
 
 The same gate runs on GitHub Actions on every push to `main` and every pull
 request. A weekly advisory audit and Dependabot cover the dependencies.
@@ -1717,8 +1888,28 @@ else. It is the same file as in petritype-rs.
 
 ## Not here yet
 
-A control's button mirrored at the node it acts on, a badge on the canvas
-that unfolds its rows there: the legend stays where the controls live.
+- Marks petritype-dot draws, which this viewer reads and does not draw: a
+  place's capacity and minimum (`capacity 5`, `keeps 2`); an output arc's
+  number and the arc it passes on (`3`, `passes on parcels`); for a reach,
+  the number a body puts, what it passes on and a removal with a most,
+  drawn as one token; and an input arc's `cancels reserved`, which the
+  inspector says.
+- Why a place's limit holds a transition back, the room a firing reserved
+  and what an arc that takes all left behind: read, and shown nowhere.
+- In the history, the tokens a firing reserved or between tries holds,
+  drawn in their places: the activity record does not tell where they stood.
+- Controls of the viewer's own to switch a transition on or off, to cancel
+  a reserved firing, or to launch one with a value or by its id: these go
+  only through a control the net declares.
+- A subnet place unfolded inside the drawing around it.
+- For a port that holds nets, its cells' names in its subnet place's box,
+  which leaves no room for them, and those cells placed away from the
+  arrows that cross the box.
+- A control's button mirrored at the node it acts on, a badge on the canvas
+  that unfolds its rows there: the legend stays where the controls live.
+- Running until an instant (`start {until}`).
+- Routes for the clock over petritype-server, `advance` and
+  `set_clock_rate`, and so the clock's controls in a page.
 
 ## Licence
 

@@ -38,7 +38,7 @@ impl Theme {
 }
 
 /// How opaque node fills and labels are, out of 255: enough to read, and
-/// little enough that an edge drawn under them still shows faintly.
+/// little enough that an arc drawn under them still shows faintly.
 pub const NODE_ALPHA: u8 = 217;
 
 /// Every colour the app draws with, for one theme.
@@ -46,7 +46,7 @@ pub const NODE_ALPHA: u8 = 217;
 pub struct Palette {
     /// The page behind everything: the `ClearColor`.
     pub page: Color,
-    /// A place's fill. Node fills are slightly see-through, so an edge
+    /// A place's fill. Node fills are slightly see-through, so an arc
     /// that passes under a node still shows faintly.
     pub place_fill: Color,
     /// A place's outline.
@@ -58,22 +58,35 @@ pub struct Palette {
     /// A transition that cannot fire.
     pub transition_idle: Color,
     /// A transition that could fire.
-    pub transition_fireable: Color,
-    /// The transition Repeat Step chose.
+    pub transition_enabled: Color,
+    /// A transition the Fire or Step under way launched.
     pub transition_selected: Color,
     /// A transition whose body is running.
     pub transition_running: Color,
+    /// A transition with a firing reserved, waiting for its launch, and
+    /// none in flight: violet, apart from the gold of a running one, and
+    /// outlined in dashes ([`held_reserved`](Palette::held_reserved)).
+    pub transition_reserved: Color,
+    /// The dashed ring round a token a firing reserved holds, and the
+    /// dashed outline of a transition with a reservation: a deeper tone of
+    /// [`transition_reserved`](Palette::transition_reserved), which reads
+    /// on a place's fill and on a token.
+    pub held_reserved: Color,
+    /// The solid ring round a token a firing in flight holds (one a read
+    /// arc reads): a deeper tone of the running gold, which reads on a
+    /// place's fill and on a token.
+    pub held_running: Color,
     /// A transition whose firing just failed.
     pub transition_failed: Color,
     /// A transition switched off.
-    pub transition_disabled: Color,
+    pub transition_switched_off: Color,
     /// A token.
     pub token: Color,
-    /// An edge that moves tokens.
-    pub edge: Color,
-    /// A non-consuming edge, an input edge that leaves its tokens in their
-    /// place: a snapshot, a survey, a mutation or a read edge.
-    pub edge_read: Color,
+    /// An arc that moves tokens.
+    pub arc: Color,
+    /// An input arc that leaves its tokens in their place: a read, survey
+    /// or inhibitor arc.
+    pub arc_read: Color,
     /// Text, on the page and in the bar.
     pub text: Color,
     /// A place's or transition's name and count: [`text`](Self::text),
@@ -109,14 +122,17 @@ impl Palette {
         place_input: Color::srgba_u8(255, 224, 150, NODE_ALPHA),
         place_output: Color::srgba_u8(178, 236, 196, NODE_ALPHA),
         transition_idle: Color::srgba_u8(226, 232, 240, NODE_ALPHA),
-        transition_fireable: Color::srgba_u8(154, 230, 180, NODE_ALPHA),
+        transition_enabled: Color::srgba_u8(154, 230, 180, NODE_ALPHA),
         transition_selected: Color::srgba_u8(246, 173, 85, NODE_ALPHA),
         transition_running: Color::srgba_u8(246, 224, 94, NODE_ALPHA),
+        transition_reserved: Color::srgba_u8(214, 188, 250, NODE_ALPHA),
+        held_reserved: Color::srgb_u8(128, 90, 213),
+        held_running: Color::srgb_u8(214, 158, 46),
         transition_failed: Color::srgba_u8(252, 129, 129, NODE_ALPHA),
-        transition_disabled: Color::srgba_u8(203, 213, 224, NODE_ALPHA),
+        transition_switched_off: Color::srgba_u8(203, 213, 224, NODE_ALPHA),
         token: Color::srgb_u8(26, 54, 93),
-        edge: Color::srgb_u8(45, 55, 72),
-        edge_read: Color::srgb_u8(160, 174, 192),
+        arc: Color::srgb_u8(45, 55, 72),
+        arc_read: Color::srgb_u8(160, 174, 192),
         text: Color::srgb_u8(26, 32, 44),
         label: Color::srgba_u8(26, 32, 44, NODE_ALPHA),
         bar: Color::srgb_u8(237, 242, 247),
@@ -138,14 +154,17 @@ impl Palette {
         place_input: Color::srgba_u8(116, 66, 16, NODE_ALPHA),
         place_output: Color::srgba_u8(34, 84, 61, NODE_ALPHA),
         transition_idle: Color::srgba_u8(45, 55, 72, NODE_ALPHA),
-        transition_fireable: Color::srgba_u8(39, 103, 73, NODE_ALPHA),
+        transition_enabled: Color::srgba_u8(39, 103, 73, NODE_ALPHA),
         transition_selected: Color::srgba_u8(192, 86, 33, NODE_ALPHA),
         transition_running: Color::srgba_u8(183, 121, 31, NODE_ALPHA),
+        transition_reserved: Color::srgba_u8(85, 60, 154, NODE_ALPHA),
+        held_reserved: Color::srgb_u8(183, 148, 244),
+        held_running: Color::srgb_u8(246, 224, 94),
         transition_failed: Color::srgba_u8(197, 48, 48, NODE_ALPHA),
-        transition_disabled: Color::srgba_u8(74, 85, 104, NODE_ALPHA),
+        transition_switched_off: Color::srgba_u8(74, 85, 104, NODE_ALPHA),
         token: Color::srgb_u8(247, 250, 252),
-        edge: Color::srgb_u8(160, 174, 192),
-        edge_read: Color::srgb_u8(74, 85, 104),
+        arc: Color::srgb_u8(160, 174, 192),
+        arc_read: Color::srgb_u8(74, 85, 104),
         text: Color::srgb_u8(226, 232, 240),
         label: Color::srgba_u8(226, 232, 240, NODE_ALPHA),
         bar: Color::srgb_u8(45, 55, 72),
@@ -158,6 +177,15 @@ impl Palette {
         group_frame: Color::srgba_u8(99, 179, 237, 80),
         group_title: Color::srgba_u8(99, 179, 237, 200),
     };
+
+    /// An arc whose `does` this version does not know: a neutral grey as
+    /// light as the arc colour and the read arc's together, so that it is
+    /// neither of them in either theme.
+    pub fn arc_unknown(&self) -> Color {
+        let (arc, read) = (self.arc.to_srgba(), self.arc_read.to_srgba());
+        let grey = (arc.red + arc.green + arc.blue + read.red + read.green + read.blue) / 6.0;
+        Color::srgb(grey, grey, grey)
+    }
 
     /// The ring round a token that holds nets: the badge's colour, the
     /// place outline's, opaque, which stands off the place's fill as the
@@ -180,7 +208,7 @@ impl Palette {
     }
 
     /// The banner that says how many tokens the token filter hides: the
-    /// colour of a transition Repeat Step chose, opaque, which stands out of
+    /// colour of a transition a Fire or a Step launched, opaque, which stands out of
     /// the bar in either theme and reads with the button text on it.
     pub fn banner(&self) -> Color {
         self.transition_selected.with_alpha(1.0)
@@ -193,11 +221,13 @@ impl Palette {
         self.transition_selected.with_alpha(1.0)
     }
 
-    /// The side panel's backdrop: the page a quarter darker, opaque, so the
-    /// pane reads as a surface of its own. It wore the bar's colour at
-    /// first, which in the dark theme is the idle transition's fill, and
-    /// the first look on screen (2026-10-13) found every box that could not
-    /// fire gone into it.
+    /// The side panel's backdrop: the page a quarter darker, opaque. A
+    /// pane's drawing sits on the page's colour, since its camera clears to
+    /// it, so the backdrop shows only where the drawing does not cover it.
+    /// The panel wore the bar's colour throughout at first, which in the
+    /// dark theme is the idle transition's fill, and the first look on
+    /// screen (2026-10-13) found every box that could not fire gone into
+    /// it.
     pub fn panel(&self) -> Color {
         let page = self.page.to_srgba();
         Color::srgb(page.red * 0.75, page.green * 0.75, page.blue * 0.75)

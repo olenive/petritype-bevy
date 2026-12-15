@@ -26,11 +26,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
-use bevy::log::warn;
+use bevy::log::{debug, warn};
 use petritype::{
-    Clause, EdgeInfo, EdgeKind, Event, Filter, InputKey, KeyValue, Keys, Net, PlaceId, Stepping,
-    TokenId, TransitionId,
+    AtMost, Count, Counts, Does, Event, ExternalState, FailureKind, Filter, FiringId, InputToken,
+    KeyKind, KeyValue, Keys, Net, Operand, OutputCount, PlaceId, PlacedToken, Query, Removal,
+    Stepping, TokenId, TransitionId,
 };
 use serde_json::Value;
 
@@ -39,8 +41,16 @@ use petritype::style::PlaceStyle;
 use petritype_layout::PlaceKind;
 
 use super::PathStep;
-use super::wire::{self, NetRef, Notification, PlaceName, PlaceTokens, State};
-use crate::reader::{ControlInfo, PlaceSummary, SubnetActivity, TransitionSummary};
+use super::wire::{self, Enabling, NetRef, Notification, PlaceName, PlaceTokens, State};
+use crate::clock::{LaunchTime, NetClock};
+use crate::reader::{
+    AbandonedFiring, ArcSummary, BetweenTries, Capacity, ControlInfo, FilterSummary, FiringLimits,
+    GuardSummary, HeldBackSummary, HoldingSummary, KeySummary, LeftBehindSummary, LimitPlace,
+    LimitSummary, PlaceSummary, PrioritySummary, ReachSummary, RoomReservedSummary, SubnetActivity,
+    TieBreakSummary, TransitionSummary,
+};
+use crate::view::InputDoes;
+use crate::waiting::Outranker;
 
 /// One place as the mirror knows it.
 #[derive(Debug, Clone)]
@@ -53,8 +63,9 @@ pub(crate) struct RemotePlace {
     /// The rule by which deep stepping fires the nets it holds, for a
     /// place that holds nets (protocol §12.3).
     pub(crate) stepping: Option<Stepping>,
-    /// The keys it derives from its tokens, in declaration order.
-    pub(crate) key_names: Vec<String>,
+    /// The keys it derives from its tokens, each with its kind and whether
+    /// a token may lack it, in declaration order.
+    pub(crate) keys: Vec<KeySummary>,
     /// How the viewer draws it, as the net declares it.
     pub(crate) style: Option<PlaceStyle>,
     /// The true number of tokens, which may exceed `tokens.len()`.
@@ -63,8 +74,13 @@ pub(crate) struct RemotePlace {
     /// net is projected (protocol §13.4): read from the last state, page or
     /// count, and kept since by the tokens that came and went.
     pub(crate) matching: Option<usize>,
-    /// The tokens the mirror knows, oldest first.
+    /// The tokens the mirror knows, in the place's order, oldest first.
+    /// Their ids say nothing of it: a token passed on keeps its id.
     pub(crate) tokens: VecDeque<TokenId>,
+    /// The same, with each token a launch took from the place still in
+    /// the slot it stood in until its firing lands or fails: where a
+    /// failure puts it back.
+    slots: VecDeque<TokenId>,
     /// What kind of place it is: ordinary, a subnet place, or the place
     /// this net has for a port of one of its subnet places, named by the
     /// pair of that subnet place and the port's own name (DESIGN §3.12).
@@ -83,6 +99,16 @@ pub(crate) struct RemotePlace {
     /// The group it is in, or `None`; always `None` for the place this net
     /// has for a port of one of its subnet places.
     pub(crate) group: Option<String>,
+    /// The most tokens it may hold, or `None` for a place with no limit.
+    pub(crate) capacity: Option<u32>,
+    /// The fewest tokens a token leaving it must leave behind: 0 unless
+    /// declared.
+    pub(crate) minimum: u32,
+    /// For a place with a capacity, its tokens out with firings and the
+    /// room they hold in it: as the last state gave them, counted on since
+    /// by this net's own firings from their `reserved` or `launched` to
+    /// their `landed` or `failed`.
+    pub(crate) holding: HoldingSummary,
 }
 
 impl RemotePlace {
@@ -94,17 +120,121 @@ impl RemotePlace {
             serializable: false,
             nested: false,
             stepping: None,
-            key_names: Vec::new(),
+            keys: Vec::new(),
             style: None,
             count: 0,
             matching: None,
             tokens: VecDeque::new(),
+            slots: VecDeque::new(),
             kind: PlaceKind::Ordinary,
             port: false,
             subnet: None,
             port_in: None,
             group: None,
+            capacity: None,
+            minimum: 0,
+            holding: HoldingSummary::default(),
         }
+    }
+
+    /// Puts `token` at the back, the newest: an arrival, a token passed
+    /// on from another place among them, whatever its id. A slot it kept
+    /// from a launch is given up.
+    fn push_back(&mut self, token: TokenId) {
+        self.forget_slot(token);
+        self.tokens.push_back(token);
+        self.slots.push_back(token);
+    }
+
+    /// Takes `token` out for good.
+    fn remove(&mut self, token: TokenId) {
+        if let Some(at) = self.tokens.iter().position(|t| *t == token) {
+            self.tokens.remove(at);
+        }
+        self.forget_slot(token);
+    }
+
+    /// Takes `token` out for a launch: it keeps its slot.
+    fn lend(&mut self, token: TokenId) {
+        if let Some(at) = self.tokens.iter().position(|t| *t == token) {
+            self.tokens.remove(at);
+        }
+    }
+
+    /// Gives up the slot `token` kept, if it kept one.
+    fn forget_slot(&mut self, token: TokenId) {
+        if let Some(at) = self.slots.iter().position(|t| *t == token) {
+            self.slots.remove(at);
+        }
+    }
+
+    /// Puts a token a launch took back in the slot it kept, among the
+    /// tokens there now; `false`, and nothing done, when it kept none.
+    fn put_in_slot(&mut self, token: TokenId) -> bool {
+        let Some(slot) = self.slots.iter().position(|t| *t == token) else {
+            return false;
+        };
+        // The listed tokens are the slots less those a launch holds, in
+        // the same order: count the listed ones before its slot.
+        let mut at = 0;
+        for &standing in self.slots.range(..slot) {
+            if self.tokens.get(at) == Some(&standing) {
+                at += 1;
+            }
+        }
+        self.tokens.insert(at, token);
+        true
+    }
+
+    /// Puts `token` right after `after`, or at the front for `None`: where
+    /// the net on the other side of a port says a failure put it back.
+    /// `false`, and nothing done, for an `after` the place does not list.
+    fn put_after(&mut self, token: TokenId, after: Option<TokenId>) -> bool {
+        let (listed, slot) = match after {
+            None => (0, 0),
+            Some(after) => {
+                let listed = self.tokens.iter().position(|t| *t == after);
+                let slot = self.slots.iter().position(|t| *t == after);
+                match (listed, slot) {
+                    (Some(listed), Some(slot)) => (listed + 1, slot + 1),
+                    _ => return false,
+                }
+            }
+        };
+        self.forget_slot(token);
+        self.tokens.insert(listed, token);
+        self.slots.insert(slot.min(self.slots.len()), token);
+        true
+    }
+
+    /// Lists a page of the place, read from its front, in its order: the
+    /// tokens a launch holds keep slots among them, each right after the
+    /// last token before it that the page lists too, or at the front.
+    fn list(&mut self, page: VecDeque<TokenId>) {
+        let listed: HashSet<TokenId> = self.tokens.iter().copied().collect();
+        let paged: HashSet<TokenId> = page.iter().copied().collect();
+        let mut slots = page.clone();
+        // Each held token, with the last token before it the page lists.
+        let mut before: Option<TokenId> = None;
+        let mut held: Vec<(Option<TokenId>, TokenId)> = Vec::new();
+        for &token in &self.slots {
+            if listed.contains(&token) {
+                if paged.contains(&token) {
+                    before = Some(token);
+                }
+            } else if !paged.contains(&token) {
+                held.push((before, token));
+                before = Some(token);
+            }
+        }
+        for (before, token) in held {
+            let at = before
+                .and_then(|before| slots.iter().position(|t| *t == before))
+                .map_or(0, |at| at + 1);
+            slots.insert(at, token);
+        }
+        self.tokens = page;
+        self.slots = slots;
     }
 }
 
@@ -112,13 +242,253 @@ impl RemotePlace {
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteTransition {
     pub(crate) name: String,
-    pub(crate) enabled: bool,
+    pub(crate) switched_on: bool,
+    /// Whether a firing of it is in flight: one the mirror keeps in
+    /// [`Mirror::flights`].
     pub(crate) in_flight: bool,
+    /// Its firings launched, landed and failed: as the state gave them,
+    /// counted on from each `launched`, `landed` and `failed`.
+    pub(crate) counts: Counts,
+    /// The priority of its binding, as the state gave it: `None` for one
+    /// with no binding.
     pub(crate) priority: Option<f64>,
+    /// Its priority as declared, or `None` when the topology does not say.
+    pub(crate) declared_priority: Option<PrioritySummary>,
     /// The runtime's `detail`, flattened into rows.
     pub(crate) detail: Vec<(String, String)>,
     /// The group it is in, or `None`.
     pub(crate) group: Option<String>,
+    /// Its guard, or `None`.
+    pub(crate) guard: Option<GuardSummary>,
+    /// Whether its body runs on the thread that runs its firing, or `None`
+    /// when the topology does not say.
+    pub(crate) inline: Option<bool>,
+    /// Whether a firing chosen for it is reserved and waits for its
+    /// launch, as the topology says.
+    pub(crate) waits_for_launch: bool,
+    /// Its real-time limit, or `None` when the topology does not say, or
+    /// says what no limit is.
+    pub(crate) real_time_limit: Option<Duration>,
+    /// The most of its firings that may be in flight at once, or `None`
+    /// when the topology says what is not at least 1.
+    pub(crate) auto_concurrency: Option<u32>,
+    /// How many of its bodies share one of a run's threads, or `None` when
+    /// the topology says what is not at least 1.
+    pub(crate) per_thread: Option<u32>,
+    /// How many more of its firings could start now, as the state gave it,
+    /// set since by each `enabled` that names it.
+    pub(crate) enabling_degree: u32,
+    /// Whether it is enabled with degree 0, every token it fits in use: as
+    /// the state gave it, set since by each `enabled` that names it.
+    pub(crate) waiting_for_free_token: bool,
+    /// Whether it is firable: enabled, and held back by no transition of
+    /// higher priority. As the state gave it, set since by each `enabled`
+    /// that names it.
+    pub(crate) firable: bool,
+    /// Whether it is firable, its tokens free, and its body does not fit
+    /// the capacity in threads: as the state gave it, set since by each
+    /// `enabled` that names it.
+    pub(crate) waiting_for_thread: bool,
+    /// What holds it back by priority, as the library names it: as the
+    /// state gave it, set since by each `enabled` that names it.
+    pub(crate) outranked_by: Option<Outranker>,
+    /// Whether its priority function failed: as the state gave it, set
+    /// since by each `enabled` that names it.
+    pub(crate) priority_failed: bool,
+    /// What it declares it reads that the net does not hold, or `None`
+    /// for a transition that declares nothing.
+    pub(crate) reads_external_state: Option<ExternalState>,
+    /// Its timing, or `None` for a transition that is not timed.
+    pub(crate) timing: Option<petritype::Timing>,
+    /// Its net-time deadline, or `None` for one that declares none.
+    pub(crate) net_time_deadline: Option<petritype::Timing>,
+    /// How many times one of its firings' function may be started.
+    pub(crate) tries: u32,
+    /// Its wait between tries, for one of more than 1 try; `None`
+    /// otherwise.
+    pub(crate) wait_between_tries: Option<petritype::Timing>,
+    /// Whether a failure of one of its firings, a cancel excepted, switches
+    /// it off.
+    pub(crate) switched_off_when_failed: bool,
+    /// Its batch firing, for a transition that fires in batches; `None`
+    /// otherwise.
+    pub(crate) batch: Option<petritype::Batch>,
+    /// For a timed transition enabled, since when it has been, and when it
+    /// is due: as the state gave them, set since by each `enabled` that
+    /// names it; `None` otherwise, or for a time that does not read.
+    pub(crate) enabled_since: Option<LaunchTime>,
+    pub(crate) due: Option<LaunchTime>,
+    /// Whether its timing failed: as the state gave it, set since by each
+    /// `enabled` that names it.
+    pub(crate) timing_failed: bool,
+    /// The place's limit that alone keeps it from being enabled: as the
+    /// state gave it, set since by each `enabled` that names it.
+    pub(crate) held_back: Option<HeldBackSummary>,
+}
+
+/// A firing as the mirror knows it, from its `reserved` or `launched`, or
+/// from a state's `reserved`, `in_flight` or `between_tries`: reserved, in
+/// flight, or between tries.
+#[derive(Debug, Clone)]
+pub(crate) struct Flight {
+    /// Its transition.
+    pub(crate) transition: TransitionId,
+    /// Whether it is reserved and waits for its launch: told by its
+    /// `reserved`, or by the state's `reserved`, until its `launched`.
+    pub(crate) reserved: bool,
+    /// Whether it is between tries: told by its `try_failed`, or by the
+    /// state's `between_tries`, until its `try_launched`.
+    pub(crate) between_tries: bool,
+    /// The number of its try: the one in flight, or between tries the
+    /// last made; 1 for its first.
+    pub(crate) try_number: u32,
+    /// When its next try is due, between tries; `None` otherwise, or for
+    /// a time the wire wrote that does not read.
+    pub(crate) next_try_at: Option<LaunchTime>,
+    /// When it was reserved, for a firing reserved first; `None` for one
+    /// launched as it was chosen, or a time the wire wrote that does not
+    /// read.
+    pub(crate) reserved_at: Option<LaunchTime>,
+    /// When it was launched, on the net's clock; `None` for a reservation,
+    /// or a time the wire wrote that does not read.
+    pub(crate) launched_at: Option<LaunchTime>,
+    /// For a firing of a timed transition, the due instant it was chosen
+    /// for; `None` for an untimed one.
+    pub(crate) due_at: Option<LaunchTime>,
+    /// Its net-time deadline, worked out at its launch; `None` for a
+    /// reservation, or a firing whose transition declares none.
+    pub(crate) deadline_at: Option<LaunchTime>,
+    /// On a batch firing, how many times it does its transition, as its
+    /// first moment told it; `None` for any other.
+    pub(crate) times: Option<u32>,
+    /// What its launch took, as the mirror knew each token, so that its
+    /// failure can put them back with their labels, and its landing that
+    /// passes one on can keep its nets; what its body wrote into those
+    /// nets is counted on them meanwhile.
+    took: Vec<(TokenId, RemoteToken)>,
+    /// What it holds against places' limits, as its state entry, its
+    /// `reserved` or its `launched` told it.
+    pub(crate) limits: FiringLimits,
+    /// The places of this net it took a token from, a place a token: what
+    /// it holds out of them until it lands or fails.
+    out_of: Vec<PlaceId>,
+}
+
+impl Flight {
+    /// A firing a state or a net lists at `stage`, reserved or launched
+    /// `at`, with what it took, what it holds against places' limits and
+    /// the places it took from; no due instant, deadline or times.
+    fn listed(
+        transition: TransitionId,
+        stage: Stage,
+        at: Option<LaunchTime>,
+        took: Vec<(TokenId, RemoteToken)>,
+        limits: FiringLimits,
+        out_of: Vec<PlaceId>,
+    ) -> Self {
+        let (try_number, next_try_at) = match stage {
+            Stage::Reserved => (1, None),
+            Stage::InFlight(try_number) => (try_number, None),
+            Stage::BetweenTries(try_number, next_try_at) => (try_number, next_try_at),
+        };
+        let reserved = matches!(stage, Stage::Reserved);
+        Flight {
+            transition,
+            reserved,
+            between_tries: matches!(stage, Stage::BetweenTries(..)),
+            try_number,
+            next_try_at,
+            reserved_at: at.filter(|_| reserved),
+            launched_at: at.filter(|_| !reserved),
+            due_at: None,
+            deadline_at: None,
+            times: None,
+            took,
+            limits,
+            out_of,
+        }
+    }
+
+    /// Whether it waits, its body not running: reserved, or between tries.
+    /// Its tokens taken are drawn where they stood, held.
+    pub(crate) fn waits(&self) -> bool {
+        self.reserved || self.between_tries
+    }
+}
+
+/// Where a firing a state or a net lists stands: reserved; in flight on
+/// its try; or between tries, the tries made so far and when the next is
+/// due.
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    Reserved,
+    InFlight(u32),
+    BetweenTries(u32, Option<LaunchTime>),
+}
+
+/// A remote net's last heartbeat (protocol §7.2): the firings reserved, in
+/// flight and between tries, and the abandoned functions, in the whole
+/// tree, the loaded net and every net inside it, and the firing that has
+/// run longest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Heartbeat {
+    /// The firings reserved in the loaded net and every net inside it.
+    pub reserved: u64,
+    /// The firings in flight in the loaded net and every net inside it.
+    pub in_flight: u64,
+    /// The firings between tries in the loaded net and every net inside
+    /// it.
+    pub between_tries: u64,
+    /// The abandoned functions that make the tree refuse launches.
+    pub abandoned: u64,
+    /// The firing in flight launched earliest; `None` when none is.
+    pub longest: Option<LongestFiring>,
+    /// The loaded net's version it was written at.
+    pub marking_version: u64,
+}
+
+/// The firing in flight a heartbeat names: the one launched earliest in the
+/// tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LongestFiring {
+    /// The firing's id, in its net.
+    pub firing: FiringId,
+    /// Its transition's name.
+    pub transition: String,
+    /// When it was launched, by the wall clock; `None` for a time the wire
+    /// wrote that does not read.
+    pub launched_at: Option<LaunchTime>,
+    /// Its net's nested id, for a net inside the loaded one.
+    pub nested_id: Option<String>,
+    /// Its net's path, for a net inside the loaded one.
+    pub path: Option<Vec<PathStep>>,
+}
+
+impl Heartbeat {
+    /// A heartbeat as the wire told it.
+    pub(crate) fn of(
+        (reserved, in_flight, between_tries): (u64, u64, u64),
+        abandoned: u64,
+        longest: Option<wire::Longest>,
+        marking_version: u64,
+    ) -> Self {
+        Heartbeat {
+            reserved,
+            in_flight,
+            between_tries,
+            abandoned,
+            longest: longest.map(|longest| LongestFiring {
+                firing: FiringId::new(longest.firing),
+                transition: longest.transition,
+                launched_at: crate::clock::parse(&longest.launched_at),
+                nested_id: longest.nested_id,
+                path: longest.path,
+            }),
+            marking_version,
+        }
+    }
 }
 
 /// One known token.
@@ -126,9 +496,9 @@ pub(crate) struct RemoteTransition {
 pub(crate) struct RemoteToken {
     pub(crate) place: PlaceId,
     pub(crate) label: String,
-    /// The colour its runtime gave it, as the wire spells it (`#rrggbb`),
+    /// The fill its runtime gave it, as the wire spells it (`#rrggbb`),
     /// which the view draws it with when it can read it.
-    pub(crate) color: Option<String>,
+    pub(crate) fill: Option<String>,
     /// The nets it holds, as its last full listing (a state, a page, a
     /// `get_token`) gave them, their counts kept since by the `nested`
     /// notifications. `None` for a token that holds none, and for one that
@@ -160,10 +530,17 @@ pub(crate) struct Applied {
 }
 
 /// What known of a token a port's change carries for it, when the
-/// notification that tells the change does not: a token a failed firing put
-/// back, read from the mirror that saw it put back. Its label, colour and
-/// keys.
-pub(crate) type Known = (String, Option<String>, Option<BTreeMap<String, KeyValue>>);
+/// notification that tells the change does not say where it stands: a
+/// token a failed firing put back, or a firing passed back, read from the
+/// mirror that saw it. Its label, colour and keys, and where it stands
+/// there: right after the token `after`, or at the front for `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Known {
+    pub(crate) label: String,
+    pub(crate) fill: Option<String>,
+    pub(crate) keys: Option<BTreeMap<String, KeyValue>>,
+    pub(crate) after: Option<TokenId>,
+}
 
 /// One change of a port place, as a notification of the net on one side of
 /// the port tells it, to be applied to the mirror of the net on the other
@@ -175,17 +552,18 @@ pub(crate) enum Change {
     /// A token came into the place, at its back.
     Put {
         label: String,
-        color: Option<String>,
+        fill: Option<String>,
         keys: Option<BTreeMap<String, KeyValue>>,
     },
-    /// A failed firing put back what it took, at the front, with the id it
-    /// had: known, or `None` when nothing told what the token is, which
-    /// pages the place.
+    /// A token back where it stood, with the id it had: what a failed
+    /// firing put back, or what a firing passed on back to the place it
+    /// took it from. Known, with the token before it, or `None` when
+    /// nothing told what the token is, which pages the place.
     PutBack { known: Option<Known> },
     /// A token there changed in place.
     Changed {
         label: Option<String>,
-        color: Option<String>,
+        fill: Option<String>,
         keys: Option<BTreeMap<String, KeyValue>>,
     },
     /// A token the connection's filter hides came or went (`kind` as a
@@ -206,18 +584,20 @@ pub(crate) struct Told {
 /// order it tells them, each with the place's name as the notification
 /// gives it and the token's wire id: what a port place, whose changes the
 /// net on its other side must take too, is read from. A launched firing
-/// took its consumed tokens, a landing put its produced ones, a failure
-/// that restored put them back, and a failure that did not changed
-/// nothing it had not already (protocol §12.7).
+/// took the tokens it takes, not those it reads, a landing put its
+/// produced ones, and a failure put back what it took (protocol §12.7).
 pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<String>, Change)> {
-    let took = |entries: &[wire::Consumed]| {
-        entries
+    match notification {
+        Notification::Reserved { tokens, .. }
+        | Notification::Launched {
+            tokens: Some(tokens),
+            ..
+        } => tokens
             .iter()
-            .map(|entry| (entry.place.clone(), Some(entry.id.clone()), Change::Took))
-            .collect::<Vec<_>>()
-    };
-    let put = |entries: &[wire::Produced]| {
-        entries
+            .filter(|token| token.taken())
+            .map(|token| (token.place.clone(), Some(token.id.clone()), Change::Took))
+            .collect(),
+        Notification::Landed { produced, .. } => produced
             .iter()
             .map(|entry| {
                 (
@@ -225,24 +605,13 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
                     Some(entry.id.clone()),
                     Change::Put {
                         label: entry.label.clone(),
-                        color: entry.color.clone(),
+                        fill: entry.fill.clone(),
                         keys: entry.keys.clone(),
                     },
                 )
             })
-            .collect::<Vec<_>>()
-    };
-    match notification {
-        Notification::Fired {
-            consumed, produced, ..
-        } => [took(consumed), put(produced)].concat(),
-        Notification::Launched { consumed, .. } => took(consumed),
-        Notification::Distributed { produced, .. } => put(produced),
-        Notification::Failed {
-            restored: true,
-            consumed,
-            ..
-        } => consumed
+            .collect(),
+        Notification::Failed { put_back, .. } => put_back
             .iter()
             .map(|entry| {
                 (
@@ -257,7 +626,7 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
             port,
             id,
             label,
-            color,
+            fill,
             keys,
             ..
         } => vec![(
@@ -265,7 +634,7 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
             Some(id.clone()),
             Change::Put {
                 label: label.clone(),
-                color: color.clone(),
+                fill: fill.clone(),
                 keys: keys.clone(),
             },
         )],
@@ -281,7 +650,7 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
             port,
             id,
             label,
-            color,
+            fill,
             keys,
             ..
         } => vec![(
@@ -289,7 +658,7 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
             Some(id.clone()),
             Change::Changed {
                 label: label.clone(),
-                color: color.clone(),
+                fill: fill.clone(),
                 keys: keys.clone(),
             },
         )],
@@ -306,38 +675,33 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
 
 /// How many tokens an event of a net put into the net's own places, less
 /// those it took out (DESIGN §3.5): `added` one more, `removed` one fewer,
-/// `fired` its produced less its consumed, `launched` its consumed fewer,
-/// `distributed` its produced more, a `failed` that restored its consumed
-/// back; nothing else moves it. An entry that names a port of one of the
-/// net's own subnet places, by its pair, is left out: those tokens are that
-/// subnet's, counted in its own entry (protocol §12.7). `None` for an inner
-/// `reloaded`, which says the net was replaced wholesale.
+/// `launched` those it took fewer (not those it read), `landed` its
+/// produced more, `failed` its put back more; nothing else moves it. An
+/// entry that names a port of one of the net's own subnet places, by its
+/// pair, is left out: those tokens are that subnet's, counted in its own
+/// entry (protocol §12.7). `None` for an inner `reloaded`, which says the
+/// net was replaced wholesale.
 fn inside_delta(event: &Notification) -> Option<isize> {
-    let own_consumed = |entries: &[wire::Consumed]| {
-        entries
-            .iter()
-            .filter(|entry| entry.place.port.is_none())
-            .count() as isize
-    };
-    let own_produced = |entries: &[wire::Produced]| {
-        entries
-            .iter()
-            .filter(|entry| entry.place.port.is_none())
-            .count() as isize
+    let own = |places: &mut dyn Iterator<Item = &PlaceName>| {
+        places.filter(|place| place.port.is_none()).count() as isize
     };
     Some(match event {
         Notification::Added { port: None, .. } => 1,
         Notification::Removed { port: None, .. } => -1,
-        Notification::Fired {
-            consumed, produced, ..
-        } => own_produced(produced) - own_consumed(consumed),
-        Notification::Launched { consumed, .. } => -own_consumed(consumed),
-        Notification::Distributed { produced, .. } => own_produced(produced),
-        Notification::Failed {
-            restored: true,
-            consumed,
+        Notification::Reserved { tokens, .. }
+        | Notification::Launched {
+            tokens: Some(tokens),
             ..
-        } => own_consumed(consumed),
+        } => -own(&mut tokens
+            .iter()
+            .filter(|token| token.taken())
+            .map(|token| &token.place)),
+        Notification::Landed { produced, .. } => {
+            own(&mut produced.iter().map(|entry| &entry.place))
+        }
+        Notification::Failed { put_back, .. } => {
+            own(&mut put_back.iter().map(|entry| &entry.place))
+        }
         Notification::Reloaded { .. } => return None,
         _ => 0,
     })
@@ -400,14 +764,23 @@ pub(crate) struct Mirror {
     /// The tokens of the ports of its subnet places, by subnet place and
     /// id: ids the subnets mint.
     port_tokens: HashMap<(PlaceId, TokenId), RemoteToken>,
-    /// The tokens a launched firing took, by transition, so that a failure
-    /// that restores them can put them back with their labels.
-    airborne: HashMap<TransitionId, Vec<(TokenId, RemoteToken)>>,
-    fireable: HashSet<TransitionId>,
-    /// Moves whenever the fireable set does, which the version alone does
-    /// not say: a `fireable` notification leaves the version where it is.
-    pub(crate) fireable_stamp: u64,
-    pub(crate) edges: Vec<EdgeInfo>,
+    /// Every firing in flight, by its id: told by its `launched`, or by
+    /// the state's `in_flight` for one launched before the state was read.
+    pub(crate) flights: HashMap<FiringId, Flight>,
+    /// The firings that hold each token a firing reads, or an abandoned
+    /// function keeps, by its place and id, oldest first, as the wire names
+    /// them: told by a state or a page, and kept since by the
+    /// notifications (protocol §7.1), those of the net on the other side
+    /// of a port among them. A token free has none.
+    holders: HashMap<(PlaceId, TokenId), Vec<wire::Holder>>,
+    /// Tokens in flight whose nets' count could no longer be told (an
+    /// inner `reloaded`): read again once they land or are put back.
+    recount: HashSet<TokenId>,
+    enabled: HashSet<TransitionId>,
+    /// Moves whenever the enabled set does, which the version alone does
+    /// not say: an `enabled` notification leaves the version where it is.
+    pub(crate) enabled_stamp: u64,
+    pub(crate) arcs: Vec<ArcSummary>,
     /// The controls the net declares, in declaration order, read as the
     /// core's kinds (DESIGN §3.11).
     pub(crate) controls: Vec<ControlInfo>,
@@ -415,26 +788,54 @@ pub(crate) struct Mirror {
     /// and transitions are drawn under. Its subnets and the nets its tokens
     /// hold have their own, in their own mirrors.
     pub(crate) groups: Vec<String>,
-    /// Whether the net's definition declares it open: the topology's
-    /// `open`, or [`Net::is_open`] for a net in process (DESIGN §3.17).
-    pub(crate) open: bool,
-    /// Whether the net is closed, so that from outside it tokens land only
-    /// at its ports: a topology with no `open`
-    /// ([`wire::Topology::is_closed`]), or [`Net::is_closed`] for a net in
-    /// process (DESIGN §3.17).
-    pub(crate) closed: bool,
+    /// Whether the net's definition declares it exposed: the topology's
+    /// `exposed`, or [`Net::is_exposed`] for a net in process (DESIGN §3.17).
+    pub(crate) exposed: bool,
+    /// Whether the net is encapsulated, so that from outside it tokens land
+    /// only at its ports: a topology with no `exposed`
+    /// ([`wire::Topology::is_encapsulated`]), or [`Net::is_encapsulated`] for a
+    /// net in process (DESIGN §3.17).
+    pub(crate) encapsulated: bool,
+    /// How the net breaks a tie among the transitions it could launch when
+    /// it has no selector: the topology's `tie_break`, or
+    /// [`Net::tie_break`] for a net in process.
+    pub(crate) tie_break: TieBreakSummary,
+    /// The name of the net's selector, or `None` for a net without one:
+    /// the topology's `selector`, or [`Net::selector_name`] for a net in
+    /// process.
+    pub(crate) selector: Option<String>,
     pub(crate) generation: u64,
     pub(crate) marking_version: u64,
     pub(crate) running: bool,
     pub(crate) progress: wire::Progress,
+    /// The net's own firings whose functions the engine abandoned and which
+    /// still run: as the last state gave them, less those told returned
+    /// since (protocol §5, §6.3).
+    pub(crate) abandoned: Vec<AbandonedFiring>,
+    /// The capacity in threads and what of it is in use: as the last state
+    /// gave it, set since by each `enabled` that carries it; `None` before
+    /// a state.
+    pub(crate) capacity: Option<Capacity>,
+    /// The clock the net goes by, its tree's: as the last state gave it,
+    /// set since by each `clock` that names it, or read from a net in
+    /// process; `None` before a state, or for one whose reading does not
+    /// read.
+    pub(crate) clock: Option<NetClock>,
     pub(crate) runtime: Option<String>,
     pub(crate) net_name: Option<String>,
     /// For an inner net: its path and template, as its state said.
     pub(crate) path: Option<Vec<PathStep>>,
     pub(crate) template: Option<String>,
+    /// For an inner net: its nested id, as its state said; `None` for the
+    /// loaded net, as the protocol names it.
+    pub(crate) nested_id: Option<String>,
+    /// For an inner net a firing holds (protocol §12.3): the firings that
+    /// hold it, oldest first, as its last state said, less those told
+    /// landed or failed since.
+    pub(crate) held_by: Vec<wire::Holder>,
     /// Which known token holds each inner net, by nested id, with the place
     /// it is in.
-    holders: HashMap<String, (PlaceId, TokenId)>,
+    carriers: HashMap<String, (PlaceId, TokenId)>,
     /// Tokens whose inner counts changed with no event of their own, for the
     /// view to read again; drained by the view.
     pub(crate) touched: Vec<TokenId>,
@@ -449,8 +850,8 @@ pub(crate) struct Mirror {
     /// drained by `RemoteNet`, which follows up the inner views open on
     /// them (DESIGN §3.5).
     pub(crate) released: Vec<(String, bool)>,
-    /// `(step_started_at, executing_transition)` of the last heartbeat.
-    pub(crate) last_heartbeat: Option<(Option<String>, Option<String>)>,
+    /// The last heartbeat.
+    pub(crate) last_heartbeat: Option<Heartbeat>,
     /// What the view has not drained yet.
     pub(crate) events: Vec<Event>,
     /// Whether the connection projects this net through a filter
@@ -520,10 +921,12 @@ fn remote_place(place: wire::Place) -> RemotePlace {
         serializable: place.serializable,
         nested: place.nested,
         stepping: rule,
-        key_names: place.key_names,
+        keys: place.keys.iter().map(wire::Key::summary).collect(),
         style,
         port: place.port,
         group: place.group,
+        capacity: place.capacity,
+        minimum: place.minimum.unwrap_or(0),
         ..RemotePlace::named(place.name)
     }
 }
@@ -535,21 +938,78 @@ pub(crate) fn token_id(id: &str) -> Result<TokenId, Gap> {
         .map_err(|_| Gap::BadId(id.to_string()))
 }
 
-/// An input edge's kind; anything this version does not know is a plain
-/// edge (protocol §5.1).
-fn edge_kind(kind: Option<&str>) -> EdgeKind {
-    match kind {
-        Some("take_all") => EdgeKind::TakeAll,
-        Some("snapshot") => EdgeKind::Snapshot,
-        Some("mutate") => EdgeKind::Mutate,
-        Some("take_where") => EdgeKind::TakeWhere,
-        Some("mutate_where") => EdgeKind::MutateWhere,
-        Some("drain") => EdgeKind::Drain,
-        Some("survey") => EdgeKind::Survey,
-        Some("read") => EdgeKind::Read,
-        Some("read_where") => EdgeKind::ReadWhere,
-        Some("read_all") => EdgeKind::ReadAll,
-        _ => EdgeKind::Take,
+/// How many tokens an input arc takes, reads or is held back by, from its
+/// `list_of`, `count` and `at_least` (protocol §5.1): a list it declares,
+/// an inhibitor arc's count, or one token where it carries neither. One of
+/// every token that leaves out its least is given 0, none required.
+fn arc_count(arc: &wire::TopologyArc) -> Count {
+    match (&arc.list_of, &arc.count) {
+        (Some(wire::ListOf::All), _) => Count::All {
+            at_least: arc.at_least.unwrap_or(0),
+        },
+        (Some(wire::ListOf::Number(count)), _) | (None, Some(wire::Count::Number(count))) => {
+            Count::Number(*count)
+        }
+        // A count on an arc that takes or reads, and as many as an arc on
+        // an input arc, are refused as the topology is read.
+        (None, Some(wire::Count::AsManyAs(_)) | None) => Count::One,
+    }
+}
+
+/// An output arc's or a reach entry's number as the core's (protocol
+/// §5.1): its `count`, or its `at_least` and `at_most`; `None` for one
+/// that carries neither, which the topology refuses for an output arc and
+/// which is a reach entry that declares no number.
+fn output_count(
+    count: Option<&wire::Count>,
+    at_least: Option<u32>,
+    at_most: Option<&wire::AtMost>,
+) -> Option<OutputCount> {
+    Some(match (count, at_least, at_most) {
+        (Some(wire::Count::Number(count)), ..) => OutputCount::Exactly(*count),
+        (Some(wire::Count::AsManyAs(arc)), ..) => OutputCount::AsManyAs(arc.clone()),
+        (None, Some(at_least), Some(most)) => OutputCount::Range {
+            at_least,
+            at_most: match most {
+                wire::AtMost::Number(most) => AtMost::Number(*most),
+                wire::AtMost::Any => AtMost::Any,
+                wire::AtMost::AsManyAs(arc) => AtMost::AsManyAs(arc.clone()),
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// A reach entry as every source describes it.
+fn reach_summary(entry: &wire::ReachEntry) -> ReachSummary {
+    ReachSummary::new(
+        entry.place.clone(),
+        output_count(entry.count.as_ref(), entry.at_least, entry.at_most.as_ref()),
+        entry.passes_on.clone(),
+        removal(entry),
+    )
+}
+
+/// What a reach entry's body removes, as the core's (protocol §5.1):
+/// `removes`, or `removes_at_least` and `removes_at_most`, `"any"` for no
+/// most; `None` for an entry that states no removal. The topology refuses
+/// a removal in no form of its own before this reads it.
+fn removal(entry: &wire::ReachEntry) -> Option<Removal> {
+    match (
+        entry.removes,
+        entry.removes_at_least,
+        &entry.removes_at_most,
+    ) {
+        (Some(count), ..) => Some(Removal::Exactly(count)),
+        (None, Some(at_least), Some(wire::AtMost::Number(most))) => Some(Removal::Range {
+            at_least,
+            at_most: Some(*most),
+        }),
+        (None, Some(at_least), Some(wire::AtMost::Any)) => Some(Removal::Range {
+            at_least,
+            at_most: None,
+        }),
+        _ => None,
     }
 }
 
@@ -589,9 +1049,14 @@ impl Mirror {
             net_name: Some(state.net),
             path: state.path,
             template: state.template,
-            open: state.topology.open,
-            closed: state.topology.is_closed(),
+            nested_id: state.nested_id,
+            held_by: state.held_by,
+            exposed: state.topology.exposed,
+            encapsulated: state.topology.is_encapsulated(),
+            tie_break: TieBreakSummary::from_wire(&state.topology.tie_break),
+            selector: state.topology.selector,
             groups: state.topology.groups,
+            clock: net_clock(&state.clock, crate::clock::now()),
             ..Mirror::default()
         };
         // A subnet place, and right after it the places this net has for
@@ -651,30 +1116,63 @@ impl Mirror {
                 ));
             }
             let live = state.transitions.get(&transition.name);
-            if live.is_some_and(|t| t.fireable) {
-                mirror.fireable.insert(id);
+            if live.is_some_and(|t| t.enabled) {
+                mirror.enabled.insert(id);
             }
+            let held_back = mirror.held_back(live.and_then(|t| t.held_back.as_ref()));
+            let batch = transition.batch();
             mirror.transitions.push(RemoteTransition {
                 detail: detail_rows(transition.detail.as_ref()),
                 group: transition.group,
+                guard: transition.guard.as_ref().map(guard_summary),
+                inline: Some(transition.inline),
+                waits_for_launch: transition.waits_for_launch,
+                real_time_limit: real_time_limit(&transition.name, transition.real_time_limit),
+                auto_concurrency: at_least_one(
+                    &transition.name,
+                    "auto_concurrency",
+                    transition.auto_concurrency,
+                ),
+                per_thread: at_least_one(&transition.name, "per_thread", transition.per_thread),
+                declared_priority: transition.priority,
                 name: transition.name,
-                enabled: live.is_none_or(|t| t.enabled),
-                in_flight: live.is_some_and(|t| t.in_flight),
+                switched_on: live.is_none_or(|t| t.switched_on),
+                in_flight: live.is_some_and(|t| !t.in_flight.is_empty()),
+                enabling_degree: live.map_or(0, |t| t.enabling_degree),
+                waiting_for_free_token: live.is_some_and(|t| t.waiting_for_free_token),
+                firable: live.is_some_and(|t| t.firable),
+                waiting_for_thread: live.is_some_and(|t| t.waiting_for_thread),
+                counts: live.map(|t| t.counts).unwrap_or_default(),
                 priority: live.and_then(|t| t.priority),
+                outranked_by: live.and_then(|t| t.outranked_by.as_ref()).map(outranker),
+                priority_failed: live.is_some_and(|t| t.priority_failed),
+                reads_external_state: transition.reads_external_state.map(external_state),
+                timing: transition.timing.map(|timing| timing.0),
+                net_time_deadline: transition.net_time_deadline.map(|deadline| deadline.0),
+                tries: transition.tries,
+                wait_between_tries: transition.wait_between_tries.map(|wait| wait.0),
+                switched_off_when_failed: transition.switched_off_when_failed,
+                batch,
+                enabled_since: live.and_then(|t| instant(t.enabled_since.as_deref())),
+                due: live.and_then(|t| instant(t.due.as_deref())),
+                timing_failed: live.is_some_and(|t| t.timing_failed),
+                held_back,
             });
         }
+        mirror.abandoned = mirror.abandoned_of(&state.abandoned);
+        mirror.capacity = Some(capacity_of(&state.capacity));
         mirror.controls = state
             .topology
             .controls
             .into_iter()
             .filter_map(|control| mirror.control(control))
             .collect();
-        for edge in &state.topology.edges {
-            match mirror.edge(edge) {
-                Some(edge) => mirror.edges.push(edge),
+        for arc in &state.topology.arcs {
+            match mirror.arc(arc) {
+                Some(arc) => mirror.arcs.push(arc),
                 None => warn!(
-                    "skipped an edge between {:?} and {:?} that the net does not have",
-                    edge.place, edge.transition
+                    "skipped an arc between {:?} and {:?} that the net does not have",
+                    arc.place, arc.transition
                 ),
             }
         }
@@ -704,9 +1202,139 @@ impl Mirror {
                 });
             }
         }
+        mirror.install_flights(&state.transitions)?;
         // A whole state is drawn from scratch: nothing to redraw.
         mirror.touched.clear();
         Ok(mirror)
+    }
+
+    /// Takes every firing in flight a state lists: its id, its launch, the
+    /// tokens it took, which are in no place, with what their entries say
+    /// of them, and those it reads, held. Where a token it took stood is
+    /// not said: it keeps a slot at the front of its place, after those of
+    /// the firings launched before, as a token taken first in line does,
+    /// so that a failure puts it back without the place being read. A
+    /// firing the state lists `reserved` or `between_tries` is kept the
+    /// same way, reserved or between tries, its tokens drawn in those
+    /// slots.
+    fn install_flights<'a>(
+        &mut self,
+        transitions: &'a BTreeMap<String, wire::TransitionState>,
+    ) -> Result<(), String> {
+        /// A firing the state lists: its id, its transition, where it
+        /// stands, the time it was reserved or launched, its due instant,
+        /// its deadline and its times, its tokens, and the room it reserved
+        /// and what it left behind.
+        type Listed<'b> = (
+            FiringId,
+            TransitionId,
+            Stage,
+            &'b str,
+            (Option<&'b str>, Option<&'b str>, Option<u32>),
+            &'b [wire::InFlightToken],
+            (&'b [wire::RoomReserved], &'b [wire::LeftBehind]),
+        );
+        let launched = |t, stage, firing: &'a wire::InFlightFiring| -> Listed<'a> {
+            (
+                FiringId::new(firing.firing),
+                t,
+                stage,
+                firing.launched_at.as_str(),
+                (
+                    firing.due_at.as_deref(),
+                    firing.deadline_at.as_deref(),
+                    firing.times,
+                ),
+                &firing.tokens[..],
+                (&firing.room_reserved[..], &firing.left_behind[..]),
+            )
+        };
+        let mut told: Vec<Listed> = Vec::new();
+        for (name, live) in transitions {
+            let Some(&t) = self.transition_ids.get(name) else {
+                continue;
+            };
+            told.extend(live.reserved.iter().map(|firing| {
+                let at = firing.reserved_at.as_str();
+                (
+                    FiringId::new(firing.firing),
+                    t,
+                    Stage::Reserved,
+                    at,
+                    (firing.due_at.as_deref(), None, firing.times),
+                    &firing.tokens[..],
+                    (&firing.room_reserved[..], &firing.left_behind[..]),
+                )
+            }));
+            told.extend(live.in_flight.iter().map(|firing| {
+                launched(t, Stage::InFlight(firing.try_number.unwrap_or(1)), firing)
+            }));
+            told.extend(live.between_tries.iter().map(|between| {
+                let next_try_at = instant(Some(&between.next_try_at));
+                let stage = Stage::BetweenTries(between.try_number, next_try_at);
+                launched(t, stage, &between.firing)
+            }));
+        }
+        told.sort_by_key(|(firing, ..)| firing.get());
+        let mut slots: BTreeMap<PlaceId, Vec<TokenId>> = BTreeMap::new();
+        for (firing, t, stage, at, (due_at, deadline_at, times), entries, (room, left)) in told {
+            let listed: Vec<wire::FiringToken> = entries
+                .iter()
+                .map(wire::InFlightToken::firing_token)
+                .collect();
+            let unread = |gap: Gap| {
+                format!(
+                    "the state's firing {} of {:?} could not be read: {gap}",
+                    firing.get(),
+                    self.transitions[t.index() as usize].name
+                )
+            };
+            let tokens = self.resolve_tokens(t, &listed).map_err(unread)?;
+            let limits = self.firing_limits(room, left).map_err(unread)?;
+            let mut took = Vec::new();
+            let mut out_of = Vec::new();
+            for ((token, _), entry) in tokens.into_iter().zip(entries) {
+                let entry = &entry.token;
+                match token.does {
+                    Does::Take => {
+                        let known = RemoteToken {
+                            place: token.place,
+                            label: entry.label.clone(),
+                            fill: entry.fill.clone(),
+                            nets: entry.nets.clone().filter(|nets| !nets.is_empty()),
+                            keys: self.keys_of(token.place, entry.keys.clone()),
+                        };
+                        slots.entry(token.place).or_default().push(token.id);
+                        took.push((token.id, known));
+                        out_of.push(token.place);
+                    }
+                    _ => {
+                        if !entry.held_by.is_empty() {
+                            self.set_holders(token.place, token.id, entry.held_by.clone());
+                        }
+                    }
+                }
+            }
+            // The state's holdings count it already.
+            let flight = Flight::listed(t, stage, crate::clock::parse(at), took, limits, out_of);
+            self.flights.insert(
+                firing,
+                Flight {
+                    due_at: instant(due_at),
+                    deadline_at: instant(deadline_at),
+                    times,
+                    ..flight
+                },
+            );
+        }
+        for (place, taken) in slots {
+            if let Some(record) = self.place_mut(place) {
+                let mut front: VecDeque<TokenId> = taken.into();
+                front.append(&mut record.slots);
+                record.slots = front;
+            }
+        }
+        Ok(())
     }
 
     /// Lists a place's tokens as a state's marking gives them, and takes
@@ -722,32 +1350,39 @@ impl Mirror {
                 continue;
             };
             let keys = self.keys_of(place, token.keys);
-            self.put_back(place, id, token.label, token.color, keys);
+            self.put_back(place, id, token.label, token.fill, keys);
             self.set_nets(place, id, token.nets);
+            self.set_holders(place, id, token.held_by);
         }
         if let Some(record) = self.place_mut(place) {
             record.count = marking.count;
             record.matching = marking.matching;
+            record.holding =
+                HoldingSummary::new(marking.out.unwrap_or(0), marking.coming.unwrap_or(0));
         }
     }
 
     /// A mirror of a net in process, read whole: what an inner view of a
     /// net in process draws from, kept so that it can still be drawn while
     /// a body holds the token whose net it is (DESIGN §3.5). Its tokens
-    /// carry the colours their places' styles give them, its version is
-    /// the net's state counter and its firings the net's count; `name` is
-    /// the net's name within its token.
+    /// carry the fills their places' styles give them, its version is
+    /// the net's state counter and its counts the net's and each
+    /// transition's; `name` is the net's name within its token.
     pub(crate) fn from_local(net: &Net, name: &str) -> Mirror {
         let mut mirror = Mirror {
             generation: 1,
             marking_version: net.state_counter(),
             net_name: Some(name.to_string()),
             template: crate::reader::local_template(net),
-            open: net.is_open(),
-            closed: net.is_closed(),
+            exposed: net.is_exposed(),
+            encapsulated: net.is_encapsulated(),
+            tie_break: TieBreakSummary::of(net.tie_break()),
+            selector: net.selector_name().map(str::to_string),
+            nested_id: Some(net.id().to_string()),
+            clock: Some(NetClock::of_net(net, crate::clock::now())),
             ..Mirror::default()
         };
-        mirror.progress.step_count = net.fired_count();
+        mirror.progress.counts = net.counts();
         for (id, info) in net.places() {
             let kind = crate::reader::kind_of(&info);
             // A port is named by its pair: two subnet places built from one
@@ -767,7 +1402,7 @@ impl Mirror {
                 serializable: info.serializable,
                 nested: info.nested,
                 stepping: info.stepping,
-                key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
+                keys: crate::reader::key_summaries(info.keys),
                 style: info.style,
                 count: info.count,
                 kind,
@@ -781,6 +1416,9 @@ impl Mirror {
                 }),
                 port_in: crate::reader::port_in(net, id),
                 group: info.group.map(str::to_string),
+                capacity: info.capacity,
+                minimum: info.minimum,
+                holding: crate::reader::local_holding(net, id, info.capacity).unwrap_or_default(),
                 ..RemotePlace::named(info.name.to_string())
             });
             let tokens: VecDeque<TokenId> = net.tokens(id).map(|(token, _)| token).collect();
@@ -799,33 +1437,152 @@ impl Mirror {
                 let known = RemoteToken {
                     place: id,
                     label: net.label(id, token).unwrap_or_default(),
-                    color: net
+                    fill: net
                         .style(id, token)
-                        .and_then(|style| style.colour)
+                        .and_then(|style| style.fill)
                         .map(|colour| colour.to_string()),
                     nets: nets.filter(|nets| !nets.is_empty()),
                     keys: net.keys(id, token),
                 };
                 mirror.index(token, &known);
                 mirror.insert_known(token, known);
+                let holders = crate::reader::local_holders(net, net.token_held_by(id, token));
+                mirror.set_holders(id, token, holders);
             }
             if let Some(record) = mirror.place_mut(id) {
+                record.slots.clone_from(&tokens);
                 record.tokens = tokens;
             }
         }
+        let reserved = net.firings_reserved().into_iter().map(|firing| {
+            (
+                firing.firing,
+                firing.transition,
+                Stage::Reserved,
+                firing.reserved_at,
+                (firing.due_at, None, firing.times),
+                firing.tokens,
+                FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
+            )
+        });
+        let launched = net.firings_in_flight().into_iter().map(|firing| {
+            (
+                firing.firing,
+                firing.transition,
+                Stage::InFlight(firing.try_number),
+                firing.launched_at,
+                (firing.due_at, firing.deadline_at, firing.times),
+                firing.tokens,
+                FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
+            )
+        });
+        let between = net.firings_between_tries().into_iter().map(|firing| {
+            (
+                firing.firing,
+                firing.transition,
+                Stage::BetweenTries(firing.try_number, Some(firing.next_try_at)),
+                firing.launched_at,
+                (firing.due_at, firing.deadline_at, firing.times),
+                firing.tokens,
+                FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
+            )
+        });
+        for (id, transition, stage, at, (due_at, deadline_at, times), tokens, limits) in
+            reserved.chain(launched).chain(between)
+        {
+            let out_of = tokens
+                .iter()
+                .filter(|token| token.does == Does::Take)
+                .map(|token| token.place)
+                .collect();
+            let mut took = Vec::new();
+            for token in &tokens {
+                if token.does == Does::Take {
+                    let Some(taken) = net.taken_token(token.place, token.id) else {
+                        continue;
+                    };
+                    let known = RemoteToken {
+                        place: token.place,
+                        label: taken.label(),
+                        fill: taken
+                            .style()
+                            .and_then(|style| style.fill)
+                            .map(|colour| colour.to_string()),
+                        nets: None,
+                        keys: taken.keys(),
+                    };
+                    took.push((token.id, known));
+                }
+            }
+            // A token a firing reserved or between tries took is drawn where
+            // it stood, which the library does not say: among its place's
+            // tokens by id.
+            if !matches!(stage, Stage::InFlight(_)) {
+                for (token, known) in &took {
+                    if let Some(record) = mirror.place_mut(known.place) {
+                        let at = record.slots.iter().position(|t| t > token);
+                        record
+                            .slots
+                            .insert(at.unwrap_or(record.slots.len()), *token);
+                    }
+                }
+            }
+            let flight = Flight::listed(transition, stage, Some(at), took, limits, out_of);
+            mirror.flights.insert(
+                id,
+                Flight {
+                    due_at,
+                    deadline_at,
+                    times,
+                    ..flight
+                },
+            );
+        }
+        let firable = crate::reader::local_firable(net);
         for (id, info) in net.transitions() {
             mirror.transition_ids.insert(info.name.to_string(), id);
             mirror.transitions.push(RemoteTransition {
                 name: info.name.to_string(),
-                enabled: info.enabled,
+                switched_on: info.switched_on,
                 in_flight: info.in_flight,
+                counts: info.counts,
                 priority: crate::reader::local_priority(net, id),
+                declared_priority: Some(PrioritySummary::of(info.priority)),
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
+                guard: info.guard.map(GuardSummary::of),
+                inline: Some(info.inline),
+                waits_for_launch: info.waits_for_launch,
+                real_time_limit: Some(info.real_time_limit),
+                auto_concurrency: Some(info.auto_concurrency),
+                per_thread: Some(info.per_thread),
+                enabling_degree: net.enabling_degree(id),
+                waiting_for_free_token: net.is_waiting_for_free_token(id),
+                firable: firable.contains(&id),
+                waiting_for_thread: net.is_waiting_for_thread(id),
+                outranked_by: crate::reader::local_outranker(net, id),
+                priority_failed: net.priority_failed(id),
+                reads_external_state: info.reads_external_state.cloned(),
+                timing: info.timing.cloned(),
+                net_time_deadline: info.net_time_deadline.cloned(),
+                tries: info.tries,
+                wait_between_tries: info.wait_between_tries.cloned(),
+                switched_off_when_failed: info.switched_off_when_failed,
+                batch: info.batch,
+                enabled_since: net.enabled_since(id),
+                due: net.due(id),
+                timing_failed: net.timing_failed(id),
+                held_back: crate::reader::local_held_back(net, id),
             });
         }
-        mirror.fireable = net.fireable().into_iter().collect();
-        mirror.edges = net.edges().collect();
+        mirror.abandoned = net
+            .abandoned()
+            .iter()
+            .map(AbandonedFiring::of_local)
+            .collect();
+        mirror.capacity = Some(Capacity::of_net(net));
+        mirror.enabled = net.enabled().into_iter().collect();
+        mirror.arcs = net.arcs().filter_map(ArcSummary::of).collect();
         mirror.controls = ControlInfo::of_net(net);
         mirror.groups = net.groups().map(str::to_string).collect();
         mirror
@@ -835,8 +1592,8 @@ impl Mirror {
     /// `None`, with a warning, for a kind or an action this version does
     /// not know: the control is dropped, the net loads. A node the net does
     /// not have is no node; a name both a place and a transition have is
-    /// read by the action, a transition for `fire` and `enable`, a place
-    /// otherwise.
+    /// read by the action, a transition for `fire`, `switch`, `launch` and
+    /// `cancel`, a place otherwise.
     fn control(&self, control: wire::Control) -> Option<ControlInfo> {
         let config = control.config.unwrap_or_default();
         let kind = match control.kind.as_str() {
@@ -874,7 +1631,9 @@ impl Mirror {
             None => None,
             Some("inject") => Some(Action::Inject),
             Some("fire") => Some(Action::Fire),
-            Some("enable") => Some(Action::Enable),
+            Some("launch") => Some(Action::Launch),
+            Some("cancel") => Some(Action::Cancel),
+            Some("switch") => Some(Action::Switch),
             Some(other) => {
                 warn!(
                     "skipped control {:?}: its action {other:?} is not one this viewer knows",
@@ -887,7 +1646,9 @@ impl Mirror {
             let place = self.place_ids.get(name).copied().map(Node::Place);
             let transition = self.transition_ids.get(name).copied().map(Node::Transition);
             let found = match action {
-                Some(Action::Fire | Action::Enable) => transition.or(place),
+                Some(Action::Fire | Action::Launch | Action::Cancel | Action::Switch) => {
+                    transition.or(place)
+                }
                 _ => place.or(transition),
             };
             if found.is_none() {
@@ -918,156 +1679,155 @@ impl Mirror {
         })
     }
 
-    /// An edge of the topology as the core's, or `None` if it names a node
-    /// the net does not have or a direction this version does not know. A
-    /// keyed edge carries its filter (protocol §13.5); a filter on any other
-    /// kind is not the core's to carry, and is dropped. An input edge
-    /// carries the ports it says it reaches, as the wire names them (§5.1),
-    /// none when it names none.
-    fn edge(&self, edge: &wire::Edge) -> Option<EdgeInfo> {
+    /// An arc of the topology as the viewer reads it, by its name, or
+    /// `None` if it names a node the net does not have or a direction this
+    /// version does not know. An input arc keeps what it does (protocol
+    /// §5.1), a `does` this version does not know as
+    /// [`InputDoes::Unknown`], with a warning, so that it is drawn as
+    /// unknown and never as an arc that takes; its count, its least, its
+    /// filter, places by id (§13.5), the places it says it reaches, as the
+    /// wire names them, none when it names none, and whether it cancels
+    /// what is reserved.
+    fn arc(&self, arc: &wire::TopologyArc) -> Option<ArcSummary> {
         let place = self
-            .resolve_name(&PlaceName::of(&edge.place, edge.port.as_deref()))
+            .resolve_name(&PlaceName::of(&arc.place, arc.port.as_deref()))
             .ok()?;
-        let transition = *self.transition_ids.get(&edge.transition)?;
-        match edge.direction.as_str() {
+        let transition = *self.transition_ids.get(&arc.transition)?;
+        match arc.direction.as_str() {
             "in" => {
-                let kind = edge_kind(edge.kind.as_deref());
-                let filter = match &edge.filter {
-                    Some(filter) if kind.is_keyed() => Some(self.filter(filter)),
-                    _ => None,
-                };
-                Some(EdgeInfo::Input {
+                let word = arc.does.as_deref().unwrap_or("");
+                let does = InputDoes::named(word);
+                if does == InputDoes::Unknown {
+                    warn!(
+                        "the arc {:?} of {:?} does {word:?}, which this version does not \
+                         know: it is drawn as unknown",
+                        arc.name, arc.transition
+                    );
+                }
+                Some(ArcSummary::Input {
+                    name: arc.name.clone(),
                     place,
                     transition,
-                    kind,
-                    filter,
-                    reaches: edge.reaches.clone(),
+                    does,
+                    count: arc_count(arc),
+                    filter: arc.filter.as_ref().map(Self::filter_summary),
+                    reaches: arc.reaches.iter().map(reach_summary).collect(),
+                    cancels_reserved: arc.cancels_reserved == Some(true),
                 })
             }
-            "out" => Some(EdgeInfo::Output {
+            "out" => Some(ArcSummary::Output {
+                name: arc.name.clone(),
                 transition,
                 place,
-                slot: edge.slot.unwrap_or(0),
+                count: output_count(arc.count.as_ref(), arc.at_least, arc.at_most.as_ref())
+                    .unwrap_or(OutputCount::ONE),
+                passes_on: arc.passes_on.clone(),
             }),
             _ => None,
         }
     }
 
-    /// A wire filter as the core's: places by name, and ports by their
-    /// pairs, become ids, a name the net does not have is dropped (with a
-    /// warning), a clause with `input` chooses by that input's key
-    /// ([`Clause::IsInput`]), and a clause with none of `values`, `param`
-    /// and `input` accepts nothing.
-    ///
-    /// A clause whose `input` names a place the net does not have is
-    /// dropped with a warning, as such a name in `places` is: the edge
-    /// keeps its other clauses, and none is made up in its place.
-    pub(crate) fn filter(&self, filter: &wire::Filter) -> Filter {
-        let clauses = filter
-            .clauses
-            .iter()
-            .filter_map(
-                |clause| match (&clause.input, &clause.values, &clause.param) {
-                    (Some(input), _, _) => self.input_clause(&clause.key, input),
-                    (None, None, Some(param)) => Some(Clause::IsParam {
-                        key: clause.key.clone(),
-                        param: param.clone(),
-                    }),
-                    (None, values, _) => Some(Clause::In {
-                        key: clause.key.clone(),
-                        values: values.clone().unwrap_or_default(),
-                    }),
-                },
-            )
-            .collect();
-        let places = filter.places.as_ref().map(|names| {
-            names
-                .iter()
-                .filter_map(|name| {
-                    let id = self.resolve_name(name).ok();
-                    if id.is_none() {
-                        warn!("a filter names {name}, which is not a place of the net");
-                    }
-                    id
-                })
-                .collect()
-        });
-        Filter {
-            clauses,
-            places,
-            prefix: filter.prefix.clone(),
-        }
-    }
-
-    /// A clause on `key` that chooses by another input as the core's, its
-    /// source by id; `None`, with a warning, for a source the net does not
-    /// have.
-    fn input_clause(&self, key: &str, input: &wire::InputKey) -> Option<Clause> {
-        let name = input.place_name();
-        match self.resolve_name(&name) {
-            Ok(place) => Some(Clause::IsInput {
-                key: key.to_string(),
-                input: InputKey {
-                    place,
-                    key: input.key.clone(),
-                    net: None,
-                },
-            }),
-            Err(_) => {
-                warn!(
-                    "ignored the clause on {key:?} of a filter, whose input {name} is not a \
-                     place of the net"
-                );
-                None
+    /// A wire filter as every source describes one: the standard filters as
+    /// they are, a designer's filter and a filter over all by their names.
+    fn filter_summary(filter: &wire::Filter) -> FilterSummary {
+        match filter {
+            wire::Filter::Compare {
+                comparison,
+                key,
+                operand,
+            } => FilterSummary::Compare {
+                key: key.clone(),
+                comparison: *comparison,
+                operand: operand.clone(),
+            },
+            wire::Filter::OneOf { key, values } => FilterSummary::OneOf {
+                key: key.clone(),
+                values: values.clone(),
+            },
+            wire::Filter::AllOf { filters } => FilterSummary::AllOf {
+                filters: filters.iter().map(Self::filter_summary).collect(),
+            },
+            wire::Filter::Absent { key } => FilterSummary::Absent { key: key.clone() },
+            wire::Filter::Present { key } => FilterSummary::Present { key: key.clone() },
+            wire::Filter::Function { name, over_all } => {
+                if *over_all {
+                    FilterSummary::OverAll { name: name.clone() }
+                } else {
+                    FilterSummary::Function { name: name.clone() }
+                }
             }
         }
     }
 
-    /// A core filter in the protocol's shape (§13.2), places by name and a
-    /// port by its pair (§12.7), for a request that carries one (`query`,
-    /// `set_filter`). A place this net does not have is left out, and so is
-    /// a clause that chooses by such a place.
+    /// A query's members in the protocol's shape (§13.3, §13.4), for a
+    /// request that carries one (`query`, `set_filter`): its `filter`, and
+    /// beside it its `places`, by name and a port by its pair (§12.7), and
+    /// its `prefix`, each only when the query has it. A place this net does
+    /// not have is left out.
     ///
-    /// A clause that chooses by another input is written as a keyed edge's
-    /// filter has it, `{key, input: {place, port?, key}}` (§13.5). The
-    /// viewer's own token filter never holds one; a filter from code that
-    /// does reaches the runner whole, and the runner refuses it with
+    /// Any filter is written as it is, a designer's by its name. The
+    /// viewer's own token filter never holds one; a query from code that
+    /// does reaches the far end whole, and the runner refuses it with
     /// `invalid_params` and says why.
-    pub(crate) fn filter_json(&self, filter: &Filter) -> Value {
-        let clauses: Vec<Value> = filter
-            .clauses
-            .iter()
-            .filter_map(|clause| match clause {
-                Clause::In { key, values } => Some(serde_json::json!({
-                    "key": key,
-                    "values": values.iter().map(wire::key_value_json).collect::<Vec<_>>(),
-                })),
-                Clause::IsParam { key, param } => {
-                    Some(serde_json::json!({ "key": key, "param": param }))
-                }
-                Clause::IsInput { key, input } => self.wire_name(input.place).map(|name| {
-                    let mut source = serde_json::json!({ "place": name.place, "key": input.key });
-                    if let Some(port) = name.port {
-                        source["port"] = Value::String(port);
-                    }
-                    serde_json::json!({ "key": key, "input": source })
-                }),
-                // A clause this version does not know cannot be written.
-                _ => None,
-            })
-            .collect();
-        let mut json = serde_json::json!({ "clauses": clauses });
-        if let Some(places) = &filter.places {
+    pub(crate) fn query_json(&self, query: &Query) -> serde_json::Map<String, Value> {
+        let mut json = serde_json::Map::new();
+        if let Some(filter) = query.filter.as_ref().and_then(Self::filter_json) {
+            json.insert("filter".into(), filter);
+        }
+        if let Some(places) = &query.places {
             let names: Vec<Value> = places
                 .iter()
                 .filter_map(|place| self.wire_name(*place).map(|name| name.json()))
                 .collect();
-            json["places"] = Value::Array(names);
+            json.insert("places".into(), Value::Array(names));
         }
-        if let Some(prefix) = &filter.prefix {
-            json["prefix"] = Value::String(prefix.clone());
+        if let Some(prefix) = &query.prefix {
+            json.insert("prefix".into(), Value::String(prefix.clone()));
         }
         json
+    }
+
+    /// A core filter in the protocol's shape (§13.2), with `"function"`;
+    /// `None` for a kind of filter this version cannot write, and an
+    /// `all_of` left with nothing.
+    fn filter_json(filter: &Filter) -> Option<Value> {
+        let mut json = serde_json::Map::new();
+        json.insert("function".into(), Value::String(filter.name().to_string()));
+        match filter {
+            Filter::Compare { key, operand, .. } => {
+                json.insert("key".into(), Value::String(key.clone()));
+                match operand {
+                    Operand::Value(value) => {
+                        json.insert("value".into(), wire::key_value_json(value));
+                    }
+                    Operand::Parameter(name) => {
+                        json.insert("parameter".into(), Value::String(name.clone()));
+                    }
+                }
+            }
+            Filter::OneOf { key, values } => {
+                json.insert("key".into(), Value::String(key.clone()));
+                let values = values.iter().map(wire::key_value_json).collect();
+                json.insert("values".into(), Value::Array(values));
+            }
+            Filter::AllOf { filters } => {
+                let filters: Vec<Value> = filters.iter().filter_map(Self::filter_json).collect();
+                if filters.is_empty() {
+                    return None;
+                }
+                json.insert("filters".into(), Value::Array(filters));
+            }
+            Filter::Absent { key } | Filter::Present { key } => {
+                json.insert("key".into(), Value::String(key.clone()));
+            }
+            Filter::Function(_) => {}
+            Filter::OverAll(_) => {
+                json.insert("over".into(), Value::String("all".into()));
+            }
+            // A filter this version does not know cannot be written.
+            _ => return None,
+        }
+        Some(Value::Object(json))
     }
 
     /// A token's keys from the wire as the core's [`Keys`]: in the order the
@@ -1079,11 +1839,11 @@ impl Mirror {
         wire: Option<BTreeMap<String, KeyValue>>,
     ) -> Option<Keys> {
         let mut wire = wire?;
-        let declared = self.place(place).map_or(&[][..], |p| &p.key_names[..]);
+        let declared = self.place(place).map_or(&[][..], |p| &p.keys[..]);
         let mut keys: Vec<(&'static str, KeyValue)> = Vec::with_capacity(wire.len());
-        for name in declared {
-            if let Some(value) = wire.remove(name) {
-                keys.push((intern(name), value));
+        for key in declared {
+            if let Some(value) = wire.remove(&key.name) {
+                keys.push((intern(&key.name), value));
             }
         }
         keys.extend(wire.into_iter().map(|(name, value)| (intern(&name), value)));
@@ -1148,31 +1908,43 @@ impl Mirror {
     }
 
     /// The same net kept as a shape for the history to draw it from
-    /// (DESIGN §3.14): its places, transitions, edges, groups and subnets,
+    /// (DESIGN §3.14): its places, transitions, arcs, groups and subnets,
     /// each place's count as read, and nothing that is the live net's: no
     /// token, no control, no event, nothing in flight, nothing pending.
     pub(crate) fn kept_shape(&self) -> Mirror {
         let mut kept = self.clone();
         kept.tokens.clear();
         kept.port_tokens.clear();
-        kept.airborne.clear();
+        kept.flights.clear();
+        kept.recount.clear();
+        kept.carriers.clear();
         kept.holders.clear();
+        kept.held_by.clear();
         kept.controls.clear();
         kept.events.clear();
         kept.touched.clear();
         kept.landed_nested.clear();
         kept.released.clear();
         kept.subnet_activity.clear();
-        kept.fireable.clear();
+        kept.enabled.clear();
+        kept.abandoned.clear();
         kept.doubt = false;
         kept.running = false;
         kept.last_heartbeat = None;
         for place in &mut kept.places {
             place.tokens.clear();
+            place.slots.clear();
             place.matching = None;
         }
         for transition in &mut kept.transitions {
             transition.in_flight = false;
+            transition.enabling_degree = 0;
+            transition.waiting_for_free_token = false;
+            transition.firable = false;
+            transition.waiting_for_thread = false;
+            transition.outranked_by = None;
+            transition.priority_failed = false;
+            transition.held_back = None;
         }
         kept
     }
@@ -1190,7 +1962,7 @@ impl Mirror {
             .iter()
             .map(|transition| 96 + transition.name.len())
             .sum();
-        std::mem::size_of::<Mirror>() + places + transitions + self.edges.len() * 64
+        std::mem::size_of::<Mirror>() + places + transitions + self.arcs.len() * 64
     }
 
     /// A place's record.
@@ -1278,30 +2050,248 @@ impl Mirror {
         self.transitions.get_mut(transition.index() as usize)
     }
 
-    /// `[place, id]` entries in the core's ids, a port's by its pair.
-    fn resolve(&self, entries: &[wire::Consumed]) -> Result<Vec<(PlaceId, TokenId)>, Gap> {
-        entries
+    /// The position of `transition`'s arc named `name` among its input
+    /// arcs, or with `output` among its output arcs, in the topology's
+    /// order: the core's index of the arc.
+    pub(crate) fn arc_index(
+        &self,
+        transition: TransitionId,
+        name: &str,
+        output: bool,
+    ) -> Result<usize, Gap> {
+        self.arcs
             .iter()
-            .map(|entry| Ok((self.resolve_name(&entry.place)?, token_id(&entry.id)?)))
+            .filter(|arc| match arc {
+                ArcSummary::Input { transition: t, .. } => !output && *t == transition,
+                ArcSummary::Output { transition: t, .. } => output && *t == transition,
+            })
+            .position(|arc| match arc {
+                ArcSummary::Input { name: n, .. } | ArcSummary::Output { name: n, .. } => n == name,
+            })
+            .ok_or_else(|| Gap::UnknownName(format!("arc {name:?}")))
+    }
+
+    /// A `launched`'s tokens in the core's ids, each with its wire id.
+    pub(crate) fn resolve_tokens(
+        &self,
+        transition: TransitionId,
+        tokens: &[wire::FiringToken],
+    ) -> Result<Vec<(InputToken, String)>, Gap> {
+        tokens
+            .iter()
+            .map(|token| {
+                let input = InputToken {
+                    arc: self.arc_index(transition, &token.arc, false)?,
+                    place: self.resolve_name(&token.place)?,
+                    id: token_id(&token.id)?,
+                    does: token.does,
+                };
+                Ok((input, token.id.clone()))
+            })
             .collect()
     }
 
-    /// Produced entries in the core's ids, with their labels, colours and
-    /// keys.
-    fn resolve_produced(&self, entries: &[wire::Produced]) -> Result<Vec<Arrival>, Gap> {
+    /// A `failed`'s `put_back` in the core's ids, each token with its wire
+    /// id.
+    pub(crate) fn resolve_put_back(
+        &self,
+        transition: TransitionId,
+        tokens: &[wire::PutBack],
+    ) -> Result<Vec<(PlacedToken, String)>, Gap> {
+        tokens
+            .iter()
+            .map(|token| {
+                let placed = PlacedToken {
+                    arc: self.arc_index(transition, &token.arc, false)?,
+                    place: self.resolve_name(&token.place)?,
+                    id: token_id(&token.id)?,
+                };
+                Ok((placed, token.id.clone()))
+            })
+            .collect()
+    }
+
+    /// Produced entries in the core's ids, with their arcs, labels,
+    /// colours and keys.
+    fn resolve_produced(
+        &self,
+        transition: TransitionId,
+        entries: &[wire::Produced],
+    ) -> Result<Vec<Arrival>, Gap> {
         entries
             .iter()
             .map(|entry| {
                 let place = self.resolve_name(&entry.place)?;
                 Ok(Arrival {
+                    arc: self.arc_index(transition, &entry.arc, true)?,
                     place,
                     token: token_id(&entry.id)?,
                     label: entry.label.clone(),
-                    color: entry.color.clone(),
+                    fill: entry.fill.clone(),
                     keys: self.keys_of(place, entry.keys.clone()),
                 })
             })
             .collect()
+    }
+
+    /// The firing `firing` of `transition` is over, landed or failed: what
+    /// it was, as the mirror knew it, and the transition in flight only
+    /// while another of its firings is.
+    fn land(&mut self, firing: FiringId, transition: TransitionId) -> Option<Flight> {
+        let flight = self.flights.remove(&firing);
+        if let Some(flight) = &flight {
+            self.count_holding(&flight.out_of, &flight.limits.room_reserved, false);
+        }
+        self.note_flying(transition);
+        flight
+    }
+
+    /// Marks `transition` in flight while a firing of it the mirror keeps
+    /// is, neither reserved nor between tries.
+    fn note_flying(&mut self, transition: TransitionId) {
+        let flying = self
+            .flights
+            .values()
+            .any(|each| each.transition == transition && !each.waits());
+        if let Some(record) = self.transition_mut(transition) {
+            record.in_flight = flying;
+        }
+    }
+
+    /// The holder that names a firing of this net in flight, as the wire
+    /// names it: with this net's nested id, for a net inside.
+    fn own_holder(&self, firing: FiringId, transition: TransitionId) -> wire::Holder {
+        wire::Holder {
+            firing: firing.get(),
+            transition: self
+                .transition(transition)
+                .map(|record| record.name.clone())
+                .unwrap_or_default(),
+            nested_id: self.nested_id.clone(),
+            reserved: false,
+            between_tries: false,
+        }
+    }
+
+    /// Marks the token `token` of `place` held by `holder`, after any
+    /// holder it has: the newest launch. A firing that holds it already
+    /// holds it as `holder` says, reserved or not.
+    pub(crate) fn hold(&mut self, place: PlaceId, token: TokenId, holder: wire::Holder) {
+        let holders = self.holders.entry((place, token)).or_default();
+        match holders
+            .iter_mut()
+            .find(|held| (held.firing, &held.nested_id) == (holder.firing, &holder.nested_id))
+        {
+            Some(held) => *held = holder,
+            None => holders.push(holder),
+        }
+    }
+
+    /// The firing `firing` of the net `nested_id` (`None` the loaded net)
+    /// was launched from its reservation: wherever it holds a token or this
+    /// net, it holds it as a firing in flight. Returns whether it held any.
+    pub(crate) fn launch_holder(&mut self, firing: u64, nested_id: Option<&str>) -> bool {
+        let mut changed = false;
+        for holder in self.holders.values_mut().flatten().chain(&mut self.held_by) {
+            if holder.firing == firing
+                && holder.nested_id.as_deref() == nested_id
+                && holder.reserved
+            {
+                holder.reserved = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The firing `firing` of the net `nested_id` (`None` the loaded net)
+    /// went between tries, or with `between_tries` false launched its next
+    /// try: wherever it holds a token or this net, it holds it so. Returns
+    /// whether it held any.
+    pub(crate) fn stage_holder(
+        &mut self,
+        firing: u64,
+        nested_id: Option<&str>,
+        between_tries: bool,
+    ) -> bool {
+        let mut changed = false;
+        for holder in self.holders.values_mut().flatten().chain(&mut self.held_by) {
+            if holder.firing == firing
+                && holder.nested_id.as_deref() == nested_id
+                && !holder.reserved
+                && holder.between_tries != between_tries
+            {
+                holder.between_tries = between_tries;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Takes every mark of the firing `firing` of the net `nested_id`
+    /// (`None` the loaded net) off the tokens and the net it held: it
+    /// landed, failed or returned. Returns whether it held any.
+    pub(crate) fn release_holder(&mut self, firing: u64, nested_id: Option<&str>) -> bool {
+        let named = |holder: &wire::Holder| {
+            holder.firing == firing && holder.nested_id.as_deref() == nested_id
+        };
+        let before = self.holders.values().map(Vec::len).sum::<usize>() + self.held_by.len();
+        self.holders.retain(|_, holders| {
+            holders.retain(|holder| !named(holder));
+            !holders.is_empty()
+        });
+        self.held_by.retain(|holder| !named(holder));
+        before != self.holders.values().map(Vec::len).sum::<usize>() + self.held_by.len()
+    }
+
+    /// The firings that hold the token `token` of `place`, oldest first,
+    /// as the wire names them; none for a token free.
+    pub(crate) fn holders_of(&self, place: PlaceId, token: TokenId) -> &[wire::Holder] {
+        self.holders.get(&(place, token)).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many of the tokens it knows in `place` a firing holds.
+    pub(crate) fn held_count(&self, place: PlaceId) -> usize {
+        self.place(place).map_or(0, |record| {
+            record
+                .tokens
+                .iter()
+                .filter(|token| self.holders.contains_key(&(place, **token)))
+                .count()
+        })
+    }
+
+    /// The net whose nested id is `nested_id` (`None` the loaded net), a
+    /// holder's, in words: `None` for this net itself, the subnet of one of
+    /// its subnet places by that place's name, the net around this one at
+    /// a port, and any other by its nested id.
+    pub(crate) fn holder_net_words(&self, nested_id: Option<&str>) -> Option<String> {
+        if nested_id == self.nested_id.as_deref() {
+            return None;
+        }
+        let subnet = nested_id
+            .and_then(|id| self.subnet_place_of(id))
+            .and_then(|place| self.place(place))
+            .map(|record| record.name.clone());
+        Some(match (subnet, nested_id) {
+            (Some(place), _) => format!("the subnet {place}"),
+            (None, None) => "the outer net".to_string(),
+            (None, Some(id)) => format!("net {id}"),
+        })
+    }
+
+    /// Sets the holders of a token as a listing of it gave them.
+    pub(crate) fn set_holders(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        holders: Vec<wire::Holder>,
+    ) {
+        if holders.is_empty() {
+            self.holders.remove(&(place, token));
+        } else {
+            self.holders.insert((place, token), holders);
+        }
     }
 
     /// Whether the mirror knows `token` to be in `place`.
@@ -1315,12 +2305,27 @@ impl Mirror {
         place: PlaceId,
         token: TokenId,
         label: String,
-        color: Option<String>,
+        fill: Option<String>,
         keys: Option<Keys>,
+    ) {
+        self.put_in(place, token, label, fill, keys, false);
+    }
+
+    /// Puts a token into its place: at the back, the newest, or, for one a
+    /// firing passed on back to the place it took it from (`stood`), in the
+    /// slot it kept there, since it never left.
+    fn put_in(
+        &mut self,
+        place: PlaceId,
+        token: TokenId,
+        label: String,
+        fill: Option<String>,
+        keys: Option<Keys>,
+        stood: bool,
     ) {
         if let Some(known) = self.record_of_mut(place, token) {
             known.label = label;
-            known.color = color;
+            known.fill = fill;
             if keys.is_some() {
                 known.keys = keys;
             }
@@ -1329,7 +2334,9 @@ impl Mirror {
         let Some(record) = self.place_mut(place) else {
             return;
         };
-        record.tokens.push_back(token);
+        if !(stood && record.put_in_slot(token)) {
+            record.push_back(token);
+        }
         record.count += 1;
         // Under a projection every token the mirror learns of matches.
         if let Some(matching) = record.matching.as_mut() {
@@ -1340,7 +2347,7 @@ impl Mirror {
             RemoteToken {
                 place,
                 label,
-                color,
+                fill,
                 nets: None,
                 keys,
             },
@@ -1349,8 +2356,11 @@ impl Mirror {
 
     /// Takes a token out of its place, returning what was known of it, or
     /// `None` if the mirror did not know it. The count drops either way:
-    /// the net process says it left.
-    fn take(&mut self, place: PlaceId, token: TokenId) -> Option<RemoteToken> {
+    /// the net process says it left. A token taken by a launch (`lent`)
+    /// keeps its slot in the place's order until its firing lands or fails.
+    fn take(&mut self, place: PlaceId, token: TokenId, lent: bool) -> Option<RemoteToken> {
+        // Out of its place, no reader holds it.
+        self.holders.remove(&(place, token));
         let known = self.holds(place, token);
         let record = self.place_mut(place)?;
         record.count = record.count.saturating_sub(1);
@@ -1360,34 +2370,52 @@ impl Mirror {
         if let Some(matching) = record.matching.as_mut() {
             *matching = matching.saturating_sub(1);
         }
-        if let Some(at) = record.tokens.iter().position(|t| *t == token) {
-            record.tokens.remove(at);
+        if lent {
+            record.lend(token);
+        } else {
+            record.remove(token);
         }
         let known = self.remove_known(place, token)?;
         self.unindex(&known);
         Some(known)
     }
 
-    /// Puts a token back at the front of its place.
-    fn put_front(&mut self, token: TokenId, known: RemoteToken) {
+    /// Puts a token a failed firing gave back where it stood in its place:
+    /// in the slot it kept since its launch took it, or, for one the net
+    /// on the other side of a port took, right after the token the other
+    /// side's mirror has before it (`after`). `false`, and nothing done,
+    /// when the place has no such slot or does not list that token.
+    fn put_where_it_stood(
+        &mut self,
+        token: TokenId,
+        known: RemoteToken,
+        after: Option<Option<TokenId>>,
+    ) -> bool {
         let place = known.place;
         let Some(record) = self.place_mut(place) else {
-            return;
+            return false;
         };
-        record.tokens.push_front(token);
+        let back = match after {
+            None => record.put_in_slot(token),
+            Some(after) => record.put_after(token, after),
+        };
+        if !back {
+            return false;
+        }
         record.count += 1;
         if let Some(matching) = record.matching.as_mut() {
             *matching += 1;
         }
         self.index(token, &known);
         self.insert_known(token, known);
+        true
     }
 
     /// Records which token holds each of `known`'s inner nets.
     fn index(&mut self, token: TokenId, known: &RemoteToken) {
         for net in known.nets.iter().flatten() {
             if !net.nested_id.is_empty() {
-                self.holders
+                self.carriers
                     .insert(net.nested_id.clone(), (known.place, token));
             }
         }
@@ -1406,7 +2434,7 @@ impl Mirror {
     /// Forgets which token held `known`'s inner nets.
     fn unindex(&mut self, known: &RemoteToken) {
         for net in known.nets.iter().flatten() {
-            self.holders.remove(&net.nested_id);
+            self.carriers.remove(&net.nested_id);
         }
     }
 
@@ -1451,7 +2479,7 @@ impl Mirror {
 
     /// The token the mirror knows to hold the inner net `nested_id`.
     pub(crate) fn holder(&self, nested_id: &str) -> Option<TokenId> {
-        self.holders.get(nested_id).map(|&(_, token)| token)
+        self.carriers.get(nested_id).map(|&(_, token)| token)
     }
 
     /// Keeps the count of the inner net `nested_id` from one of its events,
@@ -1472,7 +2500,8 @@ impl Mirror {
         {
             net.count = net.count.saturating_add_signed(delta);
         }
-        let Some(&(place, token)) = self.holders.get(nested_id) else {
+        let Some(&(place, token)) = self.carriers.get(nested_id) else {
+            self.count_in_flight(nested_id, delta);
             return Touch::Nobody;
         };
         // A port's token has no count out here, and its id is its subnet's:
@@ -1504,13 +2533,69 @@ impl Mirror {
         }
     }
 
-    /// Records the fireable set a `fireable` notification sent.
-    pub(crate) fn set_fireable(&mut self, names: &[String]) {
-        self.fireable = names
-            .iter()
-            .filter_map(|name| self.transition_ids.get(name).copied())
-            .collect();
-        self.fireable_stamp += 1;
+    /// A state's `abandoned` in this net's ids, a firing of a transition
+    /// the net does not have skipped with a warning.
+    fn abandoned_of(&self, told: &[wire::AbandonedFiring]) -> Vec<AbandonedFiring> {
+        told.iter()
+            .filter_map(|each| match self.transition_ids.get(&each.transition) {
+                Some(&transition) => Some(AbandonedFiring {
+                    generation: each.generation,
+                    kind: Some(failure_kind(&each.kind)),
+                    launched_at: crate::clock::parse(&each.launched_at),
+                    ..AbandonedFiring::new(FiringId::new(each.firing), transition)
+                }),
+                None => {
+                    warn!(
+                        "skipped an abandoned firing of {:?}, which is not a transition of the net",
+                        each.transition
+                    );
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Applies what an `enabled` notification told: each transition it
+    /// names takes the degree, the waiting, the firable, what outranks it
+    /// and whether its priority failed as it says, and is enabled while
+    /// either of the first two is said; one it does not name keeps what it
+    /// had. A name the net does not have is passed over. The
+    /// capacity, when it came with them, replaces the one kept.
+    pub(crate) fn apply_enabled(
+        &mut self,
+        changes: &BTreeMap<String, Enabling>,
+        capacity: Option<&wire::Capacity>,
+    ) {
+        if let Some(capacity) = capacity {
+            self.capacity = Some(capacity_of(capacity));
+        }
+        for (name, told) in changes {
+            let Some(&id) = self.transition_ids.get(name) else {
+                debug!("`enabled` names {name:?}, which the net does not have");
+                continue;
+            };
+            if told.enabled() {
+                self.enabled.insert(id);
+            } else {
+                self.enabled.remove(&id);
+            }
+            if let Some(record) = self.transition_mut(id) {
+                record.enabling_degree = told.enabling_degree;
+                record.waiting_for_free_token = told.waiting_for_free_token;
+                record.firable = told.firable;
+                record.waiting_for_thread = told.waiting_for_thread;
+                record.outranked_by = told.outranked_by.as_ref().map(outranker);
+                record.priority_failed = told.priority_failed;
+                record.enabled_since = instant(told.enabled_since.as_deref());
+                record.due = instant(told.due.as_deref());
+                record.timing_failed = told.timing_failed;
+            }
+            let held_back = self.held_back(told.held_back.as_ref());
+            if let Some(record) = self.transition_mut(id) {
+                record.held_back = held_back;
+            }
+        }
+        self.enabled_stamp += 1;
     }
 
     /// Records whether the net process is running.
@@ -1519,19 +2604,40 @@ impl Mirror {
     }
 
     /// Records the last heartbeat.
-    pub(crate) fn set_heartbeat(&mut self, started: Option<String>, transition: Option<String>) {
-        self.last_heartbeat = Some((started, transition));
+    pub(crate) fn set_heartbeat(&mut self, heartbeat: Heartbeat) {
+        self.last_heartbeat = Some(heartbeat);
     }
 
-    /// Counts a completed firing, as the runner's progress does.
-    fn count_firing(&mut self, transition: &str) {
-        self.progress.step_count += 1;
-        self.progress.last_fired = Some(transition.to_string());
-        *self
-            .progress
-            .fired_counts
-            .entry(transition.to_string())
-            .or_default() += 1;
+    /// Whether the last heartbeat's counts disagree with this mirror's, so
+    /// that the state is read again: written at this mirror's version, of
+    /// a loaded net that has no net inside it to count, whose firings in
+    /// flight or abandoned functions number otherwise than the heartbeat
+    /// says. A net with nets inside is not checked: its state lists its
+    /// own firings and functions, and the heartbeat counts the whole tree.
+    pub(crate) fn heartbeat_disagrees(&self) -> bool {
+        let Some(beat) = &self.last_heartbeat else {
+            return false;
+        };
+        let alone = self
+            .places
+            .iter()
+            .all(|place| !place.nested && place.kind != PlaceKind::Subnet);
+        alone
+            && beat.marking_version == self.marking_version
+            && (beat.reserved != self.reserved_count() as u64
+                || beat.in_flight != self.in_flight_count() as u64
+                || beat.between_tries != self.between_tries_count() as u64
+                || beat.abandoned != self.abandoned.len() as u64)
+    }
+
+    /// Counts one moment of a firing of `transition` in its counts and the
+    /// net's, as the runner's progress does: `count` picks the count it
+    /// adds one to.
+    fn count(&mut self, transition: TransitionId, count: fn(&mut Counts) -> &mut u64) {
+        *count(&mut self.progress.counts) += 1;
+        if let Some(record) = self.transition_mut(transition) {
+            *count(&mut record.counts) += 1;
+        }
     }
 
     /// Moves the count inside the subnet of each subnet place one of
@@ -1619,53 +2725,66 @@ impl Mirror {
             };
             let event = match &told.change {
                 Change::Took => {
-                    match self.take(place, token) {
+                    match self.take(place, token, false) {
                         Some(known) => self.release(&known, false),
                         None => unknown.push((place, id)),
                     }
-                    Event::Removed { place, token }
+                    Event::Removed {
+                        place,
+                        token,
+                        firing: None,
+                    }
                 }
-                Change::Put { label, color, keys } => {
+                Change::Put { label, fill, keys } => {
                     let keys = self.keys_of(place, keys.clone());
-                    self.put_back(place, token, label.clone(), color.clone(), keys);
+                    self.put_back(place, token, label.clone(), fill.clone(), keys);
                     self.note_landed(place, token);
-                    Event::Added { place, token }
+                    Event::Added {
+                        place,
+                        token,
+                        firing: None,
+                    }
                 }
                 Change::PutBack { known } => {
                     if self.holds(place, token) {
                         continue;
                     }
-                    let Some((label, color, keys)) = known.clone() else {
-                        // Nothing says what it is: the place is read.
+                    let back = known.clone().is_some_and(|known| {
+                        let keys = self.keys_of(place, known.keys);
+                        let record = RemoteToken {
+                            place,
+                            label: known.label,
+                            fill: known.fill,
+                            nets: None,
+                            keys,
+                        };
+                        self.put_where_it_stood(token, record, Some(known.after))
+                    });
+                    if !back {
+                        // Nothing says what it is, or where it stands
+                        // among the tokens known here: the place is read.
                         if let Some(record) = self.place_mut(place) {
                             record.count += 1;
                         }
                         unknown.push((place, id));
                         continue;
-                    };
-                    let keys = self.keys_of(place, keys);
-                    self.put_front(
-                        token,
-                        RemoteToken {
-                            place,
-                            label,
-                            color,
-                            nets: None,
-                            keys,
-                        },
-                    );
+                    }
                     self.note_landed(place, token);
-                    Event::Added { place, token }
+                    Event::Added {
+                        place,
+                        token,
+                        firing: None,
+                    }
                 }
-                Change::Changed { label, color, keys } => {
+                Change::Changed { label, fill, keys } => {
                     let keys = self.keys_of(place, keys.clone());
                     match self.record_of_mut(place, token) {
                         Some(known) => {
                             if let Some(label) = label {
                                 known.label.clone_from(label);
                             }
-                            if color.is_some() {
-                                known.color.clone_from(color);
+                            if fill.is_some() {
+                                known.fill.clone_from(fill);
                             }
                             if keys.is_some() {
                                 known.keys = keys;
@@ -1673,7 +2792,11 @@ impl Mirror {
                         }
                         None => unknown.push((place, id)),
                     }
-                    Event::Mutated { place, token }
+                    Event::Mutated {
+                        place,
+                        token,
+                        firing: None,
+                    }
                 }
                 Change::Hidden { kind } => {
                     self.hide(place, kind);
@@ -1697,9 +2820,20 @@ impl Mirror {
         }
     }
 
+    /// [`known_token`](Mirror::known_token) for a token that came into
+    /// `place` and does not stand at its back: one a firing passed on back
+    /// to the place it took it from, where it stood. `None` for one at the
+    /// back, the newest, or one this mirror does not list.
+    pub(crate) fn stood_token(&self, place: PlaceId, token: TokenId) -> Option<Known> {
+        let last = self.place(place)?.tokens.back();
+        (last != Some(&token))
+            .then(|| self.known_token(place, token))
+            .flatten()
+    }
+
     /// What this mirror knows of `token` in `place`, as a change of a port
     /// carries it to the mirror on the other side: its label, colour and
-    /// keys by name.
+    /// keys by name, and the token before it in the place's order.
     pub(crate) fn known_token(&self, place: PlaceId, token: TokenId) -> Option<Known> {
         let known = self.record_of(place, token)?;
         let keys = known.keys.as_ref().map(|keys| {
@@ -1707,7 +2841,16 @@ impl Mirror {
                 .map(|(name, value)| (name.to_string(), value.clone()))
                 .collect()
         });
-        Some((known.label.clone(), known.color.clone(), keys))
+        let tokens = &self.place(place)?.tokens;
+        let at = tokens.iter().position(|t| *t == token)?;
+        Some(Known {
+            label: known.label.clone(),
+            fill: known.fill.clone(),
+            keys,
+            after: at
+                .checked_sub(1)
+                .and_then(|before| tokens.get(before).copied()),
+        })
     }
 
     /// Applies one state notification at the next version, queueing the
@@ -1759,117 +2902,295 @@ impl Mirror {
     fn translate(&mut self, notification: Notification) -> Result<Vec<(PlaceId, String)>, Gap> {
         let mut unknown = Vec::new();
         match notification {
-            Notification::Fired {
+            Notification::Reserved {
+                firing,
                 transition,
-                consumed,
-                produced,
+                reserved_at,
+                due_at,
+                tokens,
+                room_reserved,
+                left_behind,
+                times,
                 ..
             } => {
                 let t = self.transition_id(&transition)?;
-                let taken = self.resolve(&consumed)?;
-                let made = self.resolve_produced(&produced)?;
-                self.doubt |=
-                    self.projected && self.short_of_edges(t, Some(taken.len()), Some(made.len()));
-                self.take_all(&taken, &consumed, &mut unknown);
-                let produced = self.put_all(made);
-                self.move_inside(taken.iter().map(|(place, _)| *place), -1);
-                self.move_inside(produced.iter().map(|(place, _)| *place), 1);
-                self.count_firing(&transition);
-                self.events.push(Event::Fired {
+                let tokens = self.resolve_tokens(t, &tokens)?;
+                let limits = self.firing_limits(&room_reserved, &left_behind)?;
+                let firing = FiringId::new(firing);
+                let reserved_at = crate::clock::parse(&reserved_at);
+                let due_at = instant(due_at.as_deref());
+                self.take_for(firing, t, &tokens, Some(reserved_at), &mut unknown);
+                if let Some(flight) = self.flights.get_mut(&firing) {
+                    flight.due_at = due_at;
+                    flight.times = times;
+                }
+                self.hold_limits(firing, limits);
+                self.count(t, |counts| &mut counts.reserved);
+                self.events.push(Event::Reserved {
+                    firing,
                     transition: t,
-                    consumed: taken,
-                    produced,
+                    reserved_at: reserved_at.unwrap_or(LaunchTime::UNIX_EPOCH),
+                    due_at,
+                    tokens: tokens.into_iter().map(|(token, _)| token).collect(),
+                    // The core's entries are its own to make: the flight
+                    // keeps what the wire told.
+                    room_reserved: Vec::new(),
+                    left_behind: Vec::new(),
+                    times,
                 });
             }
             Notification::Launched {
+                firing,
                 transition,
-                consumed,
+                launched_at,
+                due_at,
+                deadline_at,
+                tokens,
+                launch_value,
+                room_reserved,
+                left_behind,
+                times,
                 ..
             } => {
                 let t = self.transition_id(&transition)?;
-                let taken = self.resolve(&consumed)?;
-                self.doubt |= self.projected && self.short_of_edges(t, Some(taken.len()), None);
-                let flying = self.take_all(&taken, &consumed, &mut unknown);
-                self.move_inside(taken.iter().map(|(place, _)| *place), -1);
-                self.airborne.insert(t, flying);
+                let firing = FiringId::new(firing);
+                let launched_at = crate::clock::parse(&launched_at);
+                let due_at = instant(due_at.as_deref());
+                let deadline_at = instant(deadline_at.as_deref());
+                let tokens = match tokens {
+                    // Launched as it was chosen: reserved and launched at
+                    // one moment.
+                    Some(tokens) => {
+                        let tokens = self.resolve_tokens(t, &tokens)?;
+                        let limits = self.firing_limits(&room_reserved, &left_behind)?;
+                        self.take_for(firing, t, &tokens, None, &mut unknown);
+                        self.hold_limits(firing, limits);
+                        self.count(t, |counts| &mut counts.reserved);
+                        Some(tokens.into_iter().map(|(token, _)| token).collect())
+                    }
+                    // Its reservation took its tokens and holds them on,
+                    // in flight now.
+                    None => {
+                        let nested_id = self.nested_id.clone();
+                        self.launch_holder(firing.get(), nested_id.as_deref());
+                        None
+                    }
+                };
+                if let Some(flight) = self.flights.get_mut(&firing) {
+                    flight.reserved = false;
+                    flight.launched_at = launched_at;
+                    flight.due_at = due_at.or(flight.due_at);
+                    flight.deadline_at = deadline_at;
+                    // A firing reserved first was told its times then.
+                    flight.times = times.or(flight.times);
+                }
                 if let Some(record) = self.transition_mut(t) {
                     record.in_flight = true;
                 }
+                self.count(t, |counts| &mut counts.launched);
                 self.events.push(Event::Launched {
+                    firing,
                     transition: t,
-                    consumed: taken,
+                    launched_at: launched_at.unwrap_or(LaunchTime::UNIX_EPOCH),
+                    due_at,
+                    deadline_at,
+                    tokens,
+                    launch_value: launch_value
+                        .as_ref()
+                        .map_or(ControlValue::None, wire::launch_value),
+                    room_reserved: Vec::new(),
+                    left_behind: Vec::new(),
+                    times,
                 });
             }
-            Notification::Distributed {
+            Notification::Landed {
+                firing,
                 transition,
                 produced,
+                note,
                 ..
             } => {
                 let t = self.transition_id(&transition)?;
-                let made = self.resolve_produced(&produced)?;
-                self.doubt |= self.projected && self.short_of_edges(t, None, Some(made.len()));
-                let produced = self.put_all(made);
+                let made = self.resolve_produced(t, &produced)?;
+                self.doubt |= self.projected && self.short_of_arcs(t, None, Some(made.len()));
+                let firing = FiringId::new(firing);
+                let took = self
+                    .land(firing, t)
+                    .map(|flight| flight.took)
+                    .unwrap_or_default();
+                let holder = self.own_holder(firing, t);
+                self.release_holder(holder.firing, holder.nested_id.as_deref());
+                let flown: Vec<(PlaceId, TokenId)> = took
+                    .iter()
+                    .map(|(token, record)| (record.place, *token))
+                    .collect();
+                let arcs: Vec<usize> = made.iter().map(|arrival| arrival.arc).collect();
+                let produced = self.put_all(made, &flown, took);
                 self.move_inside(produced.iter().map(|(place, _)| *place), 1);
-                self.airborne.remove(&t);
-                if let Some(record) = self.transition_mut(t) {
-                    record.in_flight = false;
-                }
-                self.count_firing(&transition);
-                self.events.push(Event::Distributed {
+                self.count(t, |counts| &mut counts.landed);
+                self.progress.last_landed = Some(transition);
+                self.events.push(Event::Landed {
+                    firing,
                     transition: t,
-                    produced,
+                    produced: placed(&arcs, &produced),
+                    note,
                 });
             }
             Notification::Failed {
+                firing,
                 transition,
+                kind,
                 error,
-                restored,
-                consumed,
+                put_back,
+                abandoned,
                 ..
             } => {
                 let t = self.transition_id(&transition)?;
-                let taken = self.resolve(&consumed)?;
+                let put_back = self.resolve_put_back(t, &put_back)?;
+                let taken: Vec<(PlaceId, TokenId)> = put_back
+                    .iter()
+                    .map(|(token, _)| (token.place, token.id))
+                    .collect();
+                let ids: Vec<String> = put_back.iter().map(|(_, id)| id.clone()).collect();
                 // Hidden tokens put back are counted by no list.
-                self.doubt |=
-                    self.projected && restored && self.short_of_edges(t, Some(taken.len()), None);
-                let flying = self.airborne.remove(&t).unwrap_or_default();
-                if restored {
-                    // Back in the ports of subnet places, the tokens a
-                    // launch took out of them.
-                    let back: Vec<PlaceId> = taken
-                        .iter()
-                        .filter(|&&(place, token)| !self.holds(place, token))
-                        .map(|(place, _)| *place)
-                        .collect();
-                    self.restore(&taken, &consumed, flying, &mut unknown);
-                    self.move_inside(back, 1);
+                self.doubt |= self.projected && self.short_of_arcs(t, Some(taken.len()), None);
+                let firing = FiringId::new(firing);
+                let flight = self.land(firing, t);
+                let launched_at = flight.as_ref().and_then(|flight| flight.launched_at);
+                let took = flight.map(|flight| flight.took).unwrap_or_default();
+                // Back in the ports of subnet places, the tokens a launch
+                // took out of them.
+                let back: Vec<PlaceId> = taken
+                    .iter()
+                    .filter(|&&(place, token)| !self.holds(place, token))
+                    .map(|(place, _)| *place)
+                    .collect();
+                self.restore(&taken, &ids, took, &mut unknown);
+                self.move_inside(back, 1);
+                self.count(t, |counts| &mut counts.failed);
+                let kind = failure_kind(&kind);
+                let holder = self.own_holder(firing, t);
+                if abandoned {
+                    // Its function runs on: it keeps what it read, and holds
+                    // what it put back, until its return is told.
+                    for &(place, token) in &taken {
+                        self.hold(place, token, holder.clone());
+                    }
+                    self.abandoned.push(AbandonedFiring {
+                        kind: Some(kind),
+                        launched_at,
+                        ..AbandonedFiring::new(firing, t)
+                    });
                 } else {
-                    // Gone now, those a launch had not already taken.
-                    let gone: Vec<PlaceId> = taken
-                        .iter()
-                        .filter(|(_, token)| !flying.iter().any(|(t, _)| t == token))
-                        .map(|(place, _)| *place)
-                        .collect();
-                    self.discard(&taken, &consumed, &flying, &mut unknown);
-                    self.move_inside(gone, -1);
-                }
-                if let Some(record) = self.transition_mut(t) {
-                    record.in_flight = false;
+                    self.release_holder(holder.firing, holder.nested_id.as_deref());
                 }
                 self.events.push(Event::Failed {
+                    firing,
                     transition: t,
-                    consumed: taken,
-                    restored,
+                    kind,
                     error,
+                    put_back: put_back.into_iter().map(|(token, _)| token).collect(),
+                    abandoned,
                 });
+            }
+            // A try failed and another follows: the firing keeps its tokens
+            // and its room, out of flight, and waits between tries, its
+            // tokens drawn where they stood, held, as a reservation's are.
+            // Its function, timed out and running on, is abandoned until it
+            // returns.
+            Notification::TryFailed {
+                firing,
+                transition,
+                try_number,
+                kind,
+                error,
+                next_try_at,
+                abandoned,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                let firing = FiringId::new(firing);
+                let next_try_at = crate::clock::parse(&next_try_at);
+                let kind = failure_kind(&kind);
+                let mut launched_at = None;
+                if let Some(flight) = self.flights.get_mut(&firing) {
+                    flight.between_tries = true;
+                    flight.try_number = try_number;
+                    flight.next_try_at = next_try_at;
+                    launched_at = flight.launched_at;
+                }
+                self.note_flying(t);
+                let nested_id = self.nested_id.clone();
+                self.stage_holder(firing.get(), nested_id.as_deref(), true);
+                if abandoned {
+                    self.abandoned.push(AbandonedFiring {
+                        kind: Some(kind),
+                        launched_at,
+                        ..AbandonedFiring::new(firing, t)
+                    });
+                }
+                self.events.push(Event::TryFailed {
+                    firing,
+                    transition: t,
+                    try_number,
+                    kind,
+                    error,
+                    next_try_at: next_try_at.unwrap_or(LaunchTime::UNIX_EPOCH),
+                    abandoned,
+                });
+            }
+            // Its next try launched: the firing is in flight again, with the
+            // tokens it kept, which its launch sends in.
+            Notification::TryLaunched {
+                firing,
+                transition,
+                try_number,
+                launched_at,
+                ..
+            } => {
+                let t = self.transition_id(&transition)?;
+                let firing = FiringId::new(firing);
+                if let Some(flight) = self.flights.get_mut(&firing) {
+                    flight.between_tries = false;
+                    flight.try_number = try_number;
+                    flight.next_try_at = None;
+                }
+                self.note_flying(t);
+                let nested_id = self.nested_id.clone();
+                self.stage_holder(firing.get(), nested_id.as_deref(), false);
+                self.events.push(Event::TryLaunched {
+                    firing,
+                    transition: t,
+                    try_number,
+                    launched_at: crate::clock::parse(&launched_at)
+                        .unwrap_or(LaunchTime::UNIX_EPOCH),
+                });
+            }
+            // Its abandoned function returned: the net lists it no more, and
+            // it holds nothing, but what its firing holds while it is
+            // between tries or on a later try. One of an earlier generation
+            // held tokens of a net replaced since, none of them this one's.
+            // The library's `FunctionReturned` names the net by an id only a
+            // net in process has, and nothing here draws it, so none is
+            // queued.
+            Notification::FunctionReturned {
+                firing, generation, ..
+            } => {
+                self.abandoned
+                    .retain(|each| (each.firing.get(), each.generation) != (firing, generation));
+                if generation.is_none() && !self.flights.contains_key(&FiringId::new(firing)) {
+                    let nested_id = self.nested_id.clone();
+                    self.release_holder(firing, nested_id.as_deref());
+                }
             }
             Notification::Added {
                 place,
                 port,
                 id,
                 label,
-                color,
+                fill,
                 keys,
+                firing,
                 ..
             } => {
                 let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
@@ -1878,32 +3199,45 @@ impl Mirror {
                 // Under a projection, an arrival no firing in flight
                 // explains may be a token coming to match, already counted.
                 self.doubt |= self.projected && !self.is_airborne(token);
-                self.put_back(p, token, label, color, keys);
+                self.put_back(p, token, label, fill, keys);
                 self.note_landed(p, token);
                 self.move_inside([p], 1);
-                self.events.push(Event::Added { place: p, token });
+                self.events.push(Event::Added {
+                    place: p,
+                    token,
+                    firing: firing.map(FiringId::new),
+                });
             }
             Notification::Removed {
-                place, port, id, ..
+                place,
+                port,
+                id,
+                firing,
+                ..
             } => {
                 let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
                 let token = token_id(&id)?;
                 // And a departure, one that stopped matching, still there.
                 self.doubt |= self.projected && !self.is_airborne(token);
-                match self.take(p, token) {
+                match self.take(p, token, false) {
                     Some(known) => self.release(&known, true),
                     None => unknown.push((p, id)),
                 }
                 self.move_inside([p], -1);
-                self.events.push(Event::Removed { place: p, token });
+                self.events.push(Event::Removed {
+                    place: p,
+                    token,
+                    firing: firing.map(FiringId::new),
+                });
             }
             Notification::Mutated {
                 place,
                 port,
                 id,
                 label,
-                color,
+                fill,
                 keys,
+                firing,
                 ..
             } => {
                 let p = self.resolve_name(&PlaceName::of(&place, port.as_deref()))?;
@@ -1917,15 +3251,19 @@ impl Mirror {
                     }
                     // A colour, when the line carries one; none said is no
                     // change.
-                    if color.is_some() {
-                        known.color = color;
+                    if fill.is_some() {
+                        known.fill = fill;
                     }
                     // The keys as they stand after the change.
                     if keys.is_some() {
                         known.keys = keys;
                     }
                 }
-                self.events.push(Event::Mutated { place: p, token });
+                self.events.push(Event::Mutated {
+                    place: p,
+                    token,
+                    firing: firing.map(FiringId::new),
+                });
             }
             // A token the connection's filter hides (protocol §13.4): only
             // the count can be kept, and only an arrival or a departure moves
@@ -1941,19 +3279,36 @@ impl Mirror {
                     _ => {}
                 }
             }
-            Notification::Toggled {
+            Notification::Switched {
                 transition,
-                enabled,
+                switched_on,
                 ..
             } => {
                 let t = self.transition_id(&transition)?;
                 if let Some(record) = self.transition_mut(t) {
-                    record.enabled = enabled;
+                    record.switched_on = switched_on;
                 }
-                self.events.push(Event::Toggled {
+                self.events.push(Event::Switched {
                     transition: t,
-                    enabled,
+                    switched_on,
                 });
+            }
+            // Who holds this net, one a token carries directly, and the
+            // room its holder reserved here, as the net's state gives them
+            // (protocol §12.3). Nothing in the net moved, so no event.
+            Notification::Held {
+                held_by, places, ..
+            } => {
+                let room = places
+                    .iter()
+                    .map(|held| Ok((self.place_id(&held.place)?, held.coming)))
+                    .collect::<Result<Vec<(PlaceId, u32)>, Gap>>()?;
+                self.held_by = held_by;
+                for (place, coming) in room {
+                    if let Some(record) = self.place_mut(place) {
+                        record.holding.coming = coming;
+                    }
+                }
             }
             // A wire parameter name cannot become the `&'static str` type
             // name `Event::ParamChanged` holds, and the view ignores it.
@@ -1963,43 +3318,296 @@ impl Mirror {
         Ok(unknown)
     }
 
-    /// Takes every consumed token out, returning what was known of each
-    /// one and noting the ones the mirror did not know.
+    /// Takes every token a launch took out, returning what was known of
+    /// each one and noting the ones the mirror did not know, by their wire
+    /// ids (`ids`).
     fn take_all(
         &mut self,
         taken: &[(PlaceId, TokenId)],
-        wire: &[wire::Consumed],
+        ids: &[String],
+        lent: bool,
         unknown: &mut Vec<(PlaceId, String)>,
     ) -> Vec<(TokenId, RemoteToken)> {
         let mut known = Vec::new();
-        for (&(place, token), entry) in taken.iter().zip(wire) {
-            match self.take(place, token) {
+        for (&(place, token), id) in taken.iter().zip(ids) {
+            match self.take(place, token, lent) {
                 Some(record) => {
                     self.release(&record, false);
                     known.push((token, record));
                 }
-                None => unknown.push((place, entry.id.clone())),
+                None => unknown.push((place, id.clone())),
             }
         }
         known
     }
 
-    /// Appends every produced token, returning them as the core's pairs.
-    fn put_all(&mut self, made: Vec<Arrival>) -> Vec<(PlaceId, TokenId)> {
-        made.into_iter()
+    /// Takes and holds the tokens of the firing `firing` of `t`, as its
+    /// reservation or its launch does: the tokens it takes leave their
+    /// places, each keeping its slot, and those it reads are held until it
+    /// lands or fails. `reserved_at` is `Some` for a reservation, with its
+    /// time as it read; a launch's time is set by its caller.
+    fn take_for(
+        &mut self,
+        firing: FiringId,
+        t: TransitionId,
+        tokens: &[(InputToken, String)],
+        reserved_at: Option<Option<LaunchTime>>,
+        unknown: &mut Vec<(PlaceId, String)>,
+    ) {
+        let (taken, ids) = taken_by(tokens);
+        self.doubt |= self.projected && self.short_of_arcs(t, Some(taken.len()), None);
+        let took = self.take_all(&taken, &ids, true, unknown);
+        self.move_inside(taken.iter().map(|(place, _)| *place), -1);
+        let holder = wire::Holder {
+            reserved: reserved_at.is_some(),
+            ..self.own_holder(firing, t)
+        };
+        for (token, _) in tokens {
+            if token.does == Does::Read {
+                self.hold(token.place, token.id, holder.clone());
+            }
+        }
+        let stage = match reserved_at {
+            Some(_) => Stage::Reserved,
+            None => Stage::InFlight(1),
+        };
+        let out_of = taken.iter().map(|(place, _)| *place).collect();
+        let flight = Flight::listed(t, stage, None, took, FiringLimits::default(), out_of);
+        self.flights.insert(
+            firing,
+            Flight {
+                reserved_at: reserved_at.flatten(),
+                ..flight
+            },
+        );
+    }
+
+    /// Gives the firing `firing`, just reserved or launched, what it holds
+    /// against places' limits, and counts it into this net's places'
+    /// holdings with the tokens it took out of them.
+    fn hold_limits(&mut self, firing: FiringId, limits: FiringLimits) {
+        let Some(flight) = self.flights.get_mut(&firing) else {
+            return;
+        };
+        flight.limits = limits;
+        let (out_of, room) = (flight.out_of.clone(), flight.limits.room_reserved.clone());
+        self.count_holding(&out_of, &room, true);
+    }
+
+    /// Counts what a firing holds into the holdings of this net's places
+    /// with a capacity, or with `adding` false out of them: a token out for
+    /// each place in `out_of`, and the room `room` names in this net. Room
+    /// in a net a token carries is that net's to count.
+    fn count_holding(&mut self, out_of: &[PlaceId], room: &[RoomReservedSummary], adding: bool) {
+        let by = |held: u32, n: u32| {
+            if adding {
+                held.saturating_add(n)
+            } else {
+                held.saturating_sub(n)
+            }
+        };
+        for &place in out_of {
+            if let Some(record) = self.place_mut(place)
+                && record.capacity.is_some()
+            {
+                record.holding.out = by(record.holding.out, 1);
+            }
+        }
+        for entry in room {
+            if let LimitPlace::Own(place) = entry.place
+                && let Some(record) = self.place_mut(place)
+            {
+                record.holding.coming = by(record.holding.coming, entry.room);
+            }
+        }
+    }
+
+    /// A place a limit is told of, as the wire names it: one of this net's,
+    /// by name and port, or one of a net a token carries, by its nested id
+    /// and its name there.
+    fn limit_place(
+        &self,
+        place: &str,
+        port: Option<&str>,
+        nested_id: Option<&str>,
+    ) -> Result<LimitPlace, Gap> {
+        Ok(match nested_id {
+            Some(nested_id) => LimitPlace::Carried {
+                nested_id: nested_id.to_string(),
+                name: place.to_string(),
+            },
+            None => LimitPlace::Own(self.resolve_name(&PlaceName::of(place, port))?),
+        })
+    }
+
+    /// What a firing's state entry, `reserved` or `launched` told it holds
+    /// against places' limits, in this net's ids, or the gap where it names
+    /// a place this net does not have.
+    fn firing_limits(
+        &self,
+        room_reserved: &[wire::RoomReserved],
+        left_behind: &[wire::LeftBehind],
+    ) -> Result<FiringLimits, Gap> {
+        Ok(FiringLimits {
+            room_reserved: room_reserved
+                .iter()
+                .map(|entry| {
+                    let place = self.limit_place(
+                        &entry.place,
+                        entry.port.as_deref(),
+                        entry.nested_id.as_deref(),
+                    )?;
+                    Ok(RoomReservedSummary::new(place, entry.room))
+                })
+                .collect::<Result<_, Gap>>()?,
+            left_behind: left_behind
+                .iter()
+                .map(|entry| {
+                    let place = self.limit_place(
+                        &entry.place,
+                        entry.port.as_deref(),
+                        entry.nested_id.as_deref(),
+                    )?;
+                    Ok(LeftBehindSummary::new(
+                        entry.arc.clone(),
+                        entry.left,
+                        place,
+                        LimitSummary::from_wire(&entry.limit),
+                    ))
+                })
+                .collect::<Result<_, Gap>>()?,
+        })
+    }
+
+    /// What a transition's state or `enabled` entry told holds it back, in
+    /// this net's ids; `None` for none, and, passed over, for a place this
+    /// net does not have.
+    fn held_back(&self, told: Option<&wire::HeldBack>) -> Option<HeldBackSummary> {
+        let told = told?;
+        match self.limit_place(&told.place, told.port.as_deref(), told.nested_id.as_deref()) {
+            Ok(place) => Some(HeldBackSummary::new(
+                LimitSummary::from_wire(&told.limit),
+                told.arc.clone(),
+                place,
+            )),
+            Err(gap) => {
+                debug!("a `held_back` names a place the net does not have: {gap}");
+                None
+            }
+        }
+    }
+
+    /// Puts every produced token in, returning them as the core's pairs: one
+    /// passed on back to the place its firing took it from (`taken`, each
+    /// keeping its slot there) where it stood, and any other at the back,
+    /// the newest. A token passed on under the id it had when the firing
+    /// took it (`took`, what was known of each) is that very token, its
+    /// nets with it, since the libraries refuse a pass-on whose nets
+    /// differ: it keeps them, with what the firing's body wrote into them
+    /// counted, and is not read again. Then what the firing took and did
+    /// not put back gives its slot up.
+    fn put_all(
+        &mut self,
+        made: Vec<Arrival>,
+        taken: &[(PlaceId, TokenId)],
+        mut took: Vec<(TokenId, RemoteToken)>,
+    ) -> Vec<(PlaceId, TokenId)> {
+        let produced: Vec<(PlaceId, TokenId)> = made
+            .into_iter()
             .map(|arrival| {
                 let pair = (arrival.place, arrival.token);
-                self.put_back(
+                self.put_in(
                     arrival.place,
                     arrival.token,
                     arrival.label,
-                    arrival.color,
+                    arrival.fill,
                     arrival.keys,
+                    taken.contains(&pair),
                 );
-                self.note_landed(arrival.place, arrival.token);
+                // Ids are per net: a port's are its subnet's, so only a
+                // token of this net's own places is the one taken.
+                let passed_on = took
+                    .iter()
+                    .position(|(token, record)| {
+                        *token == arrival.token
+                            && self.owner(record.place).is_none()
+                            && self.owner(arrival.place).is_none()
+                    })
+                    .map(|at| took.swap_remove(at).1);
+                match passed_on.and_then(|record| record.nets) {
+                    Some(nets) => self.carry_nets(arrival.place, arrival.token, nets),
+                    None => self.note_landed(arrival.place, arrival.token),
+                }
                 pair
             })
-            .collect()
+            .collect();
+        for &(place, token) in taken {
+            if !produced.contains(&(place, token))
+                && let Some(record) = self.place_mut(place)
+            {
+                record.forget_slot(token);
+            }
+        }
+        produced
+    }
+
+    /// Gives a token passed on under its id into `place` the nets it held
+    /// when its firing took it, each path's last step now naming `place`.
+    /// One whose count could not be told in flight is read again, its nets
+    /// shown meanwhile.
+    fn carry_nets(&mut self, place: PlaceId, token: TokenId, mut nets: Vec<NetRef>) {
+        if let Some(name) = self.place(place).map(|record| record.name.clone()) {
+            for net in &mut nets {
+                if let Some(PathStep::Token { place: at, .. }) = net.path.last_mut() {
+                    at.clone_from(&name);
+                }
+            }
+        }
+        self.set_nets(place, token, Some(nets));
+        if self.recount.remove(&token) && !self.landed_nested.contains(&token) {
+            self.landed_nested.push(token);
+        }
+    }
+
+    /// Counts a `nested` of a net held by a token a launch took, on the
+    /// token in flight, which a landing that passes it on keeps. One whose
+    /// count can no longer be told (`None`, an inner `reloaded`) is read
+    /// again once it lands or is put back.
+    fn count_in_flight(&mut self, nested_id: &str, delta: Option<isize>) {
+        for (token, known) in self
+            .flights
+            .values_mut()
+            .flat_map(|flight| &mut flight.took)
+        {
+            let Some(net) = known
+                .nets
+                .iter_mut()
+                .flatten()
+                .find(|net| net.nested_id == nested_id)
+            else {
+                continue;
+            };
+            match delta {
+                Some(delta) => net.count = net.count.saturating_add_signed(delta),
+                None => {
+                    self.recount.insert(*token);
+                }
+            }
+            return;
+        }
+    }
+
+    /// The path of the inner net `nested_id` as the mirror knows it, from
+    /// the token that holds it, if any does and its listing gave one.
+    pub(crate) fn held_path(&self, nested_id: &str) -> Option<&[PathStep]> {
+        let &(place, token) = self.carriers.get(nested_id)?;
+        self.record_of(place, token)?
+            .nets
+            .iter()
+            .flatten()
+            .find(|net| net.nested_id == nested_id)
+            .map(|net| &net.path[..])
+            .filter(|path| !path.is_empty())
     }
 
     /// Notes a token a notification put into a nested place: a produced or
@@ -2018,57 +3626,49 @@ impl Mirror {
         }
     }
 
-    /// A failure that restored its tokens: each one is at the front of its
-    /// place, in the order it was taken. A token still there (a firing
-    /// reported in one piece never moved it) is left alone; one a launch
-    /// took comes back with its label.
+    /// A failure's tokens: each one is back where it stood in its place,
+    /// in the slot it kept since its launch took it. A token the mirror
+    /// still holds there is left alone; one a launch took comes back as it
+    /// was, its label and its nets. One the mirror cannot put back, which
+    /// no launch it saw took, is counted and the place read, by its wire id
+    /// (`ids`).
     fn restore(
         &mut self,
         taken: &[(PlaceId, TokenId)],
-        wire: &[wire::Consumed],
+        ids: &[String],
         mut flying: Vec<(TokenId, RemoteToken)>,
         unknown: &mut Vec<(PlaceId, String)>,
     ) {
-        // Back to front, so that pushing each to the front leaves them in
-        // the order they were taken.
-        for (&(place, token), entry) in taken.iter().zip(wire).rev() {
+        for (&(place, token), id) in taken.iter().zip(ids) {
             if self.holds(place, token) {
                 continue;
             }
-            match flying.iter().position(|(t, _)| *t == token) {
+            // Nothing is read again: what a body writes into a token's
+            // nets lands with its firing, and a failure leaves them as
+            // they were.
+            let back = match flying.iter().position(|(t, _)| *t == token) {
                 Some(at) => {
                     let (_, record) = flying.swap_remove(at);
-                    // What the failed body did inside it stands, unseen
-                    // while it was taken: its nets are read again.
-                    // A port's is read through its subnet, not here.
-                    let reread = record.nets.is_some() && self.owner(place).is_none();
-                    self.put_front(token, record);
-                    if reread && !self.landed_nested.contains(&token) {
+                    let back = self.put_where_it_stood(token, record, None);
+                    if self.recount.remove(&token) && back {
                         self.landed_nested.push(token);
                     }
+                    back
                 }
-                None => unknown.push((place, entry.id.clone())),
+                None => false,
+            };
+            if !back {
+                if let Some(record) = self.place_mut(place) {
+                    record.count += 1;
+                }
+                unknown.push((place, id.clone()));
             }
         }
-    }
-
-    /// A failure that did not restore its tokens: each one is gone. A
-    /// launch already took the ones it carried; the rest (a firing reported
-    /// in one piece) go now.
-    fn discard(
-        &mut self,
-        taken: &[(PlaceId, TokenId)],
-        wire: &[wire::Consumed],
-        flying: &[(TokenId, RemoteToken)],
-        unknown: &mut Vec<(PlaceId, String)>,
-    ) {
-        for (&(place, token), entry) in taken.iter().zip(wire) {
-            if flying.iter().any(|(t, _)| *t == token) {
-                continue;
-            }
-            match self.take(place, token) {
-                Some(known) => self.release(&known, false),
-                None => unknown.push((place, entry.id.clone())),
+        // A token the launch took that the failure does not name keeps no
+        // slot.
+        for (token, record) in flying {
+            if let Some(place) = self.place_mut(record.place) {
+                place.forget_slot(token);
             }
         }
     }
@@ -2088,7 +3688,7 @@ impl Mirror {
             match token_id(&token.id) {
                 Ok(id) => {
                     let keys = self.keys_of(place, token.keys);
-                    fresh.push((id, token.label, token.color, token.nets, keys));
+                    fresh.push((id, token.label, token.fill, token.nets, keys, token.held_by));
                 }
                 Err(_) => warn!(
                     "skipped token {:?} in a page of {:?}: its id is not a decimal integer",
@@ -2101,27 +3701,33 @@ impl Mirror {
             if let Some(known) = self.remove_known(place, *token) {
                 self.unindex(&known);
             }
+            self.holders.remove(&(place, *token));
             self.events.push(Event::Removed {
                 place,
                 token: *token,
+                firing: None,
             });
         }
         let mut order = VecDeque::with_capacity(fresh.len());
-        for (token, label, color, nets, keys) in fresh {
+        for (token, label, fill, nets, keys, held_by) in fresh {
             order.push_back(token);
             // Whether a token known there changed, or `None` for one not
             // known there.
             let moved = self.record_of_mut(place, token).map(|known| {
-                let moved = known.label != label || known.keys != keys || known.color != color;
+                let moved = known.label != label || known.keys != keys || known.fill != fill;
                 if moved {
                     known.label.clone_from(&label);
                     known.keys.clone_from(&keys);
-                    known.color.clone_from(&color);
+                    known.fill.clone_from(&fill);
                 }
                 moved
             });
             match moved {
-                Some(true) => self.events.push(Event::Mutated { place, token }),
+                Some(true) => self.events.push(Event::Mutated {
+                    place,
+                    token,
+                    firing: None,
+                }),
                 Some(false) => {}
                 None => {
                     let replaced = self.insert_known(
@@ -2129,7 +3735,7 @@ impl Mirror {
                         RemoteToken {
                             place,
                             label,
-                            color,
+                            fill,
                             nets: None,
                             keys,
                         },
@@ -2137,14 +3743,19 @@ impl Mirror {
                     if let Some(replaced) = replaced {
                         self.unindex(&replaced);
                     }
-                    self.events.push(Event::Added { place, token });
+                    self.events.push(Event::Added {
+                        place,
+                        token,
+                        firing: None,
+                    });
                 }
             }
-            // A page lists a token in full, its nets included.
+            // A page lists a token in full, its nets and holders included.
             self.set_nets(place, token, nets);
+            self.set_holders(place, token, held_by);
         }
         if let Some(record) = self.place_mut(place) {
-            record.tokens = order;
+            record.list(order);
             record.count = page.count;
             record.matching = page.matching;
         }
@@ -2153,17 +3764,208 @@ impl Mirror {
         }
     }
 
-    /// The transitions that could fire now, in declaration order.
-    pub(crate) fn fireable(&self) -> Vec<TransitionId> {
+    /// The enabled transitions, in declaration order.
+    pub(crate) fn enabled(&self) -> Vec<TransitionId> {
         (0..self.transitions.len())
             .filter_map(|i| u32::try_from(i).ok().map(TransitionId::new))
-            .filter(|t| self.fireable.contains(t))
+            .filter(|t| self.enabled.contains(t))
             .collect()
     }
 
-    /// How many transitions have a body running.
+    /// The firable transitions, in declaration order, as the state and the
+    /// `enabled` notifications since told them.
+    pub(crate) fn firable(&self) -> Vec<TransitionId> {
+        self.transitions
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.firable)
+            .filter_map(|(i, _)| u32::try_from(i).ok().map(TransitionId::new))
+            .collect()
+    }
+
+    /// How many firings are in flight: launched, neither reserved nor
+    /// between tries.
     pub(crate) fn in_flight_count(&self) -> usize {
-        self.transitions.iter().filter(|t| t.in_flight).count()
+        self.flights
+            .values()
+            .filter(|flight| !flight.waits())
+            .count()
+    }
+
+    /// How many firings are reserved and wait for their launch.
+    pub(crate) fn reserved_count(&self) -> usize {
+        self.flights
+            .values()
+            .filter(|flight| flight.reserved)
+            .count()
+    }
+
+    /// How many firings are between tries.
+    pub(crate) fn between_tries_count(&self) -> usize {
+        self.flights
+            .values()
+            .filter(|flight| flight.between_tries)
+            .count()
+    }
+
+    /// Every firing between tries by its id, in the order of the ids, with
+    /// its transition, the tries made so far and when the next is due: as
+    /// the state's `between_tries` and the `try_failed` notifications since
+    /// told them, less those launched again or ended since.
+    pub(crate) fn firings_between_tries(&self) -> Vec<BetweenTries> {
+        let mut firings: Vec<BetweenTries> = self
+            .flights
+            .iter()
+            .filter(|(_, flight)| flight.between_tries)
+            .map(|(firing, flight)| BetweenTries {
+                firing: *firing,
+                transition: flight.transition,
+                try_number: flight.try_number,
+                next_try_at: flight.next_try_at,
+            })
+            .collect();
+        firings.sort_by_key(|each| each.firing.get());
+        firings
+    }
+
+    /// Every firing reserved by its id, in the order of the ids, the order
+    /// they were reserved, with its transition and when it was reserved:
+    /// as the state's `reserved` and the `reserved` notifications since
+    /// told them, less those launched or ended since.
+    pub(crate) fn firings_reserved(&self) -> Vec<(FiringId, TransitionId, Option<LaunchTime>)> {
+        let mut firings: Vec<(FiringId, TransitionId, Option<LaunchTime>)> = self
+            .flights
+            .iter()
+            .filter(|(_, flight)| flight.reserved)
+            .map(|(firing, flight)| (*firing, flight.transition, flight.reserved_at))
+            .collect();
+        firings.sort_by_key(|(firing, _, _)| firing.get());
+        firings
+    }
+
+    /// The tokens of `place` a firing reserved or between tries took,
+    /// which are drawn in their place until the launch: by their ids.
+    fn reserved_in(&self, place: PlaceId) -> HashSet<TokenId> {
+        self.flights
+            .values()
+            .filter(|flight| flight.waits())
+            .flat_map(|flight| &flight.took)
+            .filter(|(_, known)| known.place == place)
+            .map(|(token, _)| *token)
+            .collect()
+    }
+
+    /// The tokens drawn in `place`, oldest first: its known tokens, and
+    /// those a firing reserved or between tries took, each in the slot it
+    /// keeps there.
+    pub(crate) fn drawn_tokens(&self, place: PlaceId) -> Vec<TokenId> {
+        let reserved = self.reserved_in(place);
+        let Some(record) = self.place(place) else {
+            return Vec::new();
+        };
+        if reserved.is_empty() {
+            return record.tokens.iter().copied().collect();
+        }
+        let listed: HashSet<TokenId> = record.tokens.iter().copied().collect();
+        let mut drawn: Vec<TokenId> = record
+            .slots
+            .iter()
+            .copied()
+            .filter(|token| listed.contains(token) || reserved.contains(token))
+            .collect();
+        // A listed token without a slot, should one be, still drawn.
+        let slotted: HashSet<TokenId> = drawn.iter().copied().collect();
+        drawn.extend(
+            record
+                .tokens
+                .iter()
+                .filter(|token| !slotted.contains(token)),
+        );
+        drawn
+    }
+
+    /// What each firing reserved or between tries took, by its id, oldest
+    /// first: the tokens drawn in their places until its launch.
+    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+        let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = self
+            .flights
+            .iter()
+            .filter(|(_, flight)| flight.waits())
+            .map(|(firing, flight)| {
+                let took = flight
+                    .took
+                    .iter()
+                    .map(|(token, known)| (known.place, *token));
+                (*firing, took.collect())
+            })
+            .collect();
+        takes.sort_by_key(|(firing, _)| firing.get());
+        takes
+    }
+
+    /// What each firing in flight took, by its id, oldest first: the
+    /// tokens a try that fails sends back to be drawn where they stood.
+    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+        let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = self
+            .flights
+            .iter()
+            .filter(|(_, flight)| !flight.waits())
+            .map(|(firing, flight)| {
+                let took = flight
+                    .took
+                    .iter()
+                    .map(|(token, known)| (known.place, *token));
+                (*firing, took.collect())
+            })
+            .collect();
+        takes.sort_by_key(|(firing, _)| firing.get());
+        takes
+    }
+
+    /// The firing reserved or between tries that took the token `token`
+    /// of `place`, with its transition and whether it is between tries;
+    /// `None` for a token no such firing took.
+    pub(crate) fn reservation_of(
+        &self,
+        place: PlaceId,
+        token: TokenId,
+    ) -> Option<(FiringId, TransitionId, bool)> {
+        self.flights
+            .iter()
+            .filter(|(_, flight)| flight.waits())
+            .find(|(_, flight)| {
+                flight
+                    .took
+                    .iter()
+                    .any(|(id, known)| *id == token && known.place == place)
+            })
+            .map(|(firing, flight)| (*firing, flight.transition, flight.between_tries))
+    }
+
+    /// What is known of a token a firing reserved or between tries took
+    /// from `place`.
+    fn reserved_record(&self, place: PlaceId, token: TokenId) -> Option<&RemoteToken> {
+        self.flights
+            .values()
+            .filter(|flight| flight.waits())
+            .flat_map(|flight| &flight.took)
+            .find(|(id, known)| *id == token && known.place == place)
+            .map(|(_, known)| known)
+    }
+
+    /// Every firing in flight by its id, in the order of the ids, the order
+    /// of their launches, with its transition and when it was launched:
+    /// as the state's `in_flight` and the `launched` notifications since
+    /// told them.
+    pub(crate) fn firings_in_flight(&self) -> Vec<(FiringId, TransitionId, Option<LaunchTime>)> {
+        let mut firings: Vec<(FiringId, TransitionId, Option<LaunchTime>)> = self
+            .flights
+            .iter()
+            .filter(|(_, flight)| !flight.waits())
+            .map(|(firing, flight)| (*firing, flight.transition, flight.launched_at))
+            .collect();
+        firings.sort_by_key(|(firing, _, _)| firing.get());
+        firings
     }
 
     /// The known tokens of a place, oldest first.
@@ -2173,26 +3975,35 @@ impl Mirror {
             .unwrap_or_default()
     }
 
-    /// A known token's label, if it is in `place`.
+    /// A known token's label, if it is in `place`, or drawn there while
+    /// a firing reserved holds it.
     pub(crate) fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
         self.record_of(place, token)
+            .or_else(|| self.reserved_record(place, token))
             .map(|known| known.label.clone())
     }
 
-    /// A known token's colour as the wire spells it, if it is in `place`
-    /// and its last listing gave one.
-    pub(crate) fn colour(&self, place: PlaceId, token: TokenId) -> Option<&str> {
+    /// A known token's fill as the wire spells it, if it is in `place`,
+    /// or drawn there while a firing reserved holds it, and its last
+    /// listing gave one.
+    pub(crate) fn fill(&self, place: PlaceId, token: TokenId) -> Option<&str> {
         self.record_of(place, token)
-            .and_then(|known| known.color.as_deref())
+            .or_else(|| self.reserved_record(place, token))
+            .and_then(|known| known.fill.as_deref())
     }
 
     /// Takes every place's count, and under a projection how many match,
-    /// from a state read at this mirror's version with no tokens listed
-    /// (`get_state {token_limit: 0}`): what keeps the counts true under a
-    /// projection when a notification could not (DESIGN §3.6). Returns
-    /// whether a count moved.
-    pub(crate) fn reconcile_counts(&mut self, state: &State) -> bool {
-        let mut moved = false;
+    /// and the net's abandoned functions, from a state read at this
+    /// mirror's version with no tokens listed (`get_state {token_limit:
+    /// 0}`): what keeps the counts true under a projection when a
+    /// notification could not (DESIGN §3.6). Returns whether anything
+    /// moved.
+    pub(crate) fn reconcile(&mut self, state: &State) -> bool {
+        let abandoned = self.abandoned_of(&state.abandoned);
+        let capacity = Some(capacity_of(&state.capacity));
+        let mut moved = abandoned != self.abandoned || capacity != self.capacity;
+        self.capacity = capacity;
+        self.abandoned = abandoned;
         let names: Vec<String> = self
             .places
             .iter()
@@ -2226,10 +4037,10 @@ impl Mirror {
 
     /// Whether a firing of `transition` took or placed tokens its lists do
     /// not name, which under a projection are the hidden ones: fewer
-    /// `consumed` than its consuming input edges take (any count, for a
-    /// `TakeAll` or a `Drain`, which take every token, zero or more), or
-    /// fewer `produced` than its output edges.
-    fn short_of_edges(
+    /// `consumed` than its input arcs that take take, each its count (any
+    /// number, for a reset arc, which takes every token, zero or more), or
+    /// fewer `produced` than its output arcs.
+    fn short_of_arcs(
         &self,
         transition: TransitionId,
         consumed: Option<usize>,
@@ -2238,17 +4049,18 @@ impl Mirror {
         let mut takes = 0;
         let mut outputs = 0;
         let mut takes_all = false;
-        for edge in &self.edges {
-            match *edge {
-                EdgeInfo::Input {
+        for arc in &self.arcs {
+            match *arc {
+                ArcSummary::Input {
                     transition: t,
-                    kind,
+                    does: InputDoes::Take,
+                    count,
                     ..
-                } if t == transition && kind.consumes() => {
-                    takes += 1;
-                    takes_all |= matches!(kind, EdgeKind::TakeAll | EdgeKind::Drain);
-                }
-                EdgeInfo::Output { transition: t, .. } if t == transition => outputs += 1,
+                } if t == transition => match count.weight() {
+                    Some(count) => takes += count as usize,
+                    None => takes_all = true,
+                },
+                ArcSummary::Output { transition: t, .. } if t == transition => outputs += 1,
                 _ => {}
             }
         }
@@ -2258,9 +4070,9 @@ impl Mirror {
 
     /// Whether a token is among those a firing in flight took.
     fn is_airborne(&self, token: TokenId) -> bool {
-        self.airborne
+        self.flights
             .values()
-            .any(|flying| flying.iter().any(|(t, _)| *t == token))
+            .any(|flight| flight.took.iter().any(|(t, _)| *t == token))
     }
 
     /// A known token's keys, if it is in `place` and an entry gave some.
@@ -2306,6 +4118,17 @@ impl Mirror {
         values
     }
 
+    /// Whether some place declares `key` a number with a fraction
+    /// ([`KeyKind::Float`], `"real"` on the wire).
+    pub(crate) fn is_fraction_key(&self, key: &str) -> bool {
+        self.places.iter().any(|record| {
+            record
+                .keys
+                .iter()
+                .any(|declared| declared.name == key && declared.kind == KeyKind::Float)
+        })
+    }
+
     /// Every place as a summary, in topology order.
     pub(crate) fn place_summaries(&self) -> Vec<PlaceSummary> {
         (0..self.places.len())
@@ -2325,10 +4148,13 @@ impl Mirror {
             serializable: record.serializable,
             nested: record.nested,
             stepping: record.stepping,
-            key_names: record.key_names.clone(),
+            keys: record.keys.clone(),
             kind: record.kind,
             port: record.port,
             group: record.group.clone(),
+            capacity: record.capacity,
+            minimum: record.minimum,
+            holding: record.capacity.map(|_| record.holding),
         })
     }
 
@@ -2340,52 +4166,212 @@ impl Mirror {
             .collect()
     }
 
-    /// One transition as a summary: its inputs in edge order, its outputs
-    /// by slot. A remote net does not say `detachable` or `params` outside
-    /// its `detail`, which is shown as rows.
+    /// One transition as a summary: its inputs and its outputs in the
+    /// order the topology lists its arcs, which is declaration order. A
+    /// remote net says `params` only in its `detail`, which is shown as
+    /// rows.
     pub(crate) fn transition_summary(&self, id: TransitionId) -> Option<TransitionSummary> {
         let record = self.transition(id)?;
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
-        for edge in &self.edges {
-            match *edge {
-                EdgeInfo::Input {
-                    place,
-                    transition,
-                    kind,
-                    ..
-                } if transition == id => inputs.push((place, kind)),
-                EdgeInfo::Output {
-                    transition,
-                    place,
-                    slot,
-                } if transition == id => outputs.push((slot, place)),
-                _ => {}
+        for arc in &self.arcs {
+            if arc.transition() != id {
+                continue;
+            }
+            match (arc.input(), arc) {
+                (Some(input), _) => inputs.push((arc.place(), input)),
+                (None, ArcSummary::Output { place, .. }) => outputs.push(*place),
+                (None, ArcSummary::Input { .. }) => {}
             }
         }
-        outputs.sort_by_key(|(slot, _)| *slot);
         Some(TransitionSummary {
             id,
             name: record.name.clone(),
-            enabled: record.enabled,
+            switched_on: record.switched_on,
             in_flight: record.in_flight,
-            detachable: None,
             inputs,
-            outputs: outputs.into_iter().map(|(_, place)| place).collect(),
+            outputs,
             params: None,
             detail: record.detail.clone(),
             group: record.group.clone(),
+            guard: record.guard.clone(),
+            inline: record.inline,
+            waits_for_launch: record.waits_for_launch,
+            real_time_limit: record.real_time_limit,
+            auto_concurrency: record.auto_concurrency,
+            per_thread: record.per_thread,
+            priority: record.declared_priority.clone(),
+            enabling_degree: record.enabling_degree,
+            waiting_for_free_token: record.waiting_for_free_token,
+            reads_external_state: record.reads_external_state.clone(),
+            timing: record.timing.clone(),
+            net_time_deadline: record.net_time_deadline.clone(),
+            tries: record.tries,
+            wait_between_tries: record.wait_between_tries.clone(),
+            switched_off_when_failed: record.switched_off_when_failed,
+            batch: record.batch,
+            held_back: record.held_back.clone(),
         })
+    }
+}
+
+/// An instant as the wire writes it, read: `None` for none, and for one
+/// that does not read, with a warning.
+fn instant(told: Option<&str>) -> Option<LaunchTime> {
+    let told = told?;
+    let read = crate::clock::parse(told);
+    if read.is_none() {
+        warn!("ignored an instant that does not read: {told:?}");
+    }
+    read
+}
+
+/// A state's clock in the viewer's terms, told at `now`, the viewer's own
+/// time: `None`, with a warning, for one whose reading does not read, or a
+/// simulated one with no rate it can have.
+pub(crate) fn net_clock(told: &wire::Clock, now: std::time::SystemTime) -> Option<NetClock> {
+    let rate = match told.kind {
+        wire::ClockKind::Real => None,
+        wire::ClockKind::Simulated => {
+            match told.rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
+                Some(rate) => Some(rate),
+                None => {
+                    warn!(
+                        "ignored a simulated clock with no rate it can have: {:?}",
+                        told.rate
+                    );
+                    return None;
+                }
+            }
+        }
+    };
+    Some(NetClock {
+        rate,
+        told: instant(Some(&told.now))?,
+        at: now,
+        next_due: instant(told.next_due.as_deref()),
+    })
+}
+
+/// The capacity a state or an `enabled` told, in the viewer's terms: a
+/// `per_thread` too large for the viewer is kept at the largest it holds.
+fn capacity_of(told: &wire::Capacity) -> Capacity {
+    Capacity::new(
+        told.threads,
+        told.in_use
+            .iter()
+            .map(|&(per_thread, bodies)| (u32::try_from(per_thread).unwrap_or(u32::MAX), bodies))
+            .collect(),
+    )
+}
+
+/// A transition's `auto_concurrency` or `per_thread`, `field`, as a whole
+/// number, or `None`, with a warning, for one that is not at least 1 or
+/// does not fit.
+fn at_least_one(transition: &str, field: &str, number: u64) -> Option<u32> {
+    let read = u32::try_from(number).ok().filter(|&number| number >= 1);
+    if read.is_none() {
+        warn!(
+            "transition {transition:?} has a {field} of {number}, read as not said: \
+             it is from 1 to {}",
+            u32::MAX
+        );
+    }
+    read
+}
+
+/// A transition's `real_time_limit` in seconds as a duration, or `None`,
+/// with a warning, for one that is no limit: not above zero, or not finite.
+fn real_time_limit(transition: &str, seconds: f64) -> Option<Duration> {
+    let limit = (seconds > 0.0)
+        .then(|| Duration::try_from_secs_f64(seconds).ok())
+        .flatten();
+    if limit.is_none() {
+        warn!("transition {transition:?} has a real_time_limit of {seconds}, which is no limit");
+    }
+    limit
+}
+
+/// A wire guard as every source describes one: `same_key` and `all_of` as
+/// they are, a designer's guard by its name.
+fn guard_summary(guard: &wire::Guard) -> GuardSummary {
+    match guard {
+        wire::Guard::SameKey { arcs } => GuardSummary::SameKey { arcs: arcs.clone() },
+        wire::Guard::AllOf { guards } => GuardSummary::AllOf {
+            guards: guards.iter().map(guard_summary).collect(),
+        },
+        wire::Guard::Function { name } => GuardSummary::Function { name: name.clone() },
+    }
+}
+
+/// The tokens of a `launched` the firing took, not those it read, and
+/// their wire ids.
+fn taken_by(tokens: &[(InputToken, String)]) -> (Vec<(PlaceId, TokenId)>, Vec<String>) {
+    tokens
+        .iter()
+        .filter(|(token, _)| token.does == Does::Take)
+        .map(|(token, id)| ((token.place, token.id), id.clone()))
+        .unzip()
+}
+
+/// Tokens placed, each with the arc at the same position of `arcs`.
+fn placed(arcs: &[usize], tokens: &[(PlaceId, TokenId)]) -> Vec<PlacedToken> {
+    arcs.iter()
+        .zip(tokens)
+        .map(|(&arc, &(place, id))| PlacedToken { arc, place, id })
+        .collect()
+}
+
+/// A transition's `reads_external_state` as the library declares it: an
+/// interval that is no duration is not said.
+fn external_state(told: wire::ExternalState) -> ExternalState {
+    let mut external = ExternalState::new();
+    if let Some(what) = told.what {
+        external = external.what(what);
+    }
+    if let Some(every) = told
+        .recheck_every
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    {
+        external = external.recheck_every(every);
+    }
+    external
+}
+
+/// What outranks a transition, as the wire names it, in the viewer's terms.
+fn outranker(told: &wire::OutrankedBy) -> Outranker {
+    Outranker {
+        name: told.transition.clone(),
+        priority: told.priority,
+        firing: told.firing.map(FiringId::new),
+    }
+}
+
+/// A failure's `kind` as the core's: `"result"` is a result that could not
+/// be placed, `"timed_out"` a firing past its real-time limit,
+/// `"deadline_passed"` one that had not landed when the net's clock read
+/// its net-time deadline, `"cancelled"` a firing cancelled or dropped, and
+/// any other word, `"body"` and those this version does not know, the
+/// body's failing.
+pub(crate) fn failure_kind(kind: &str) -> FailureKind {
+    match kind {
+        "result" => FailureKind::Unplaced,
+        "timed_out" => FailureKind::TimedOut,
+        "deadline_passed" => FailureKind::DeadlinePassed,
+        "cancelled" => FailureKind::Cancelled,
+        _ => FailureKind::Body,
     }
 }
 
 /// A produced token, resolved.
 #[derive(Debug)]
 struct Arrival {
+    /// The output arc it went by, by its index.
+    arc: usize,
     place: PlaceId,
     token: TokenId,
     label: String,
-    color: Option<String>,
+    fill: Option<String>,
     keys: Option<Keys>,
 }
 
@@ -2416,6 +4402,9 @@ fn index(i: usize) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::testing::{no_progress, place, transition, transition_with};
+    use crate::view::InputArc;
+    use petritype::ArcKey;
     use serde_json::json;
 
     #[test]
@@ -2433,233 +4422,620 @@ mod tests {
         assert!(detail_rows(None).is_empty());
     }
 
+    /// An earlier Rust runner's `detail` carried `detachable`: its topology
+    /// still builds a mirror, and the key is a row like any other.
+    #[test]
+    fn an_earlier_rust_runners_detachable_detail_still_reads() {
+        let mirror = mirror_of(
+            "n",
+            0,
+            json!({
+                "places": [place("A")],
+                "tie_break": "first_declared",
+                "transitions": [transition_with("T", json!({"detail": {"params": ["u32"], "detachable": true}}))],
+                "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                          "does": "take"}],
+            }),
+            json!({}),
+        );
+        let summary = mirror
+            .transition_summary(TransitionId::new(0))
+            .expect("T is read");
+        assert_eq!(summary.name, "T");
+        assert_eq!(summary.params, None);
+        let mut detail = summary.detail;
+        detail.sort();
+        assert_eq!(
+            detail,
+            [
+                ("detachable".to_string(), "true".to_string()),
+                ("params".to_string(), r#"["u32"]"#.to_string()),
+            ]
+        );
+    }
+
     /// Two places and a transition between them, `1` and `2` in `A`, at
     /// `version`.
     fn mirror_at(version: u64) -> Mirror {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 2, "runtime": "python", "net": "n", "generation": 1,
+                "protocol_version": 3, "runtime": "python", "net": "n", "generation": 1,
                 "marking_version": version, "running": false,
                 "topology": {
-                    "places": [{"name": "A"}, {"name": "B"}],
-                    "transitions": [{"name": "T"}],
-                    "edges": [{"place": "A", "transition": "T", "direction": "in"},
-                              {"place": "B", "transition": "T", "direction": "out"}],
+                    "places": [place("A"), place("B")],
+                    "tie_break": "first_declared",
+                    "transitions": [transition("T")],
+                    "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                              "does": "take"},
+                              {"name": "b", "place": "B", "transition": "T", "direction": "out", "count": 1}],
                 },
+                "transitions": {},
                 "marking": {"places": {"A": {"count": 2, "tokens": [
                     {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
+                "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
         Mirror::from_state(state).expect("the mirror builds")
+    }
+
+    /// The state of `net` with `topology` and `marking`, at `version`.
+    fn state_of(net: &str, version: u64, topology: Value, marking: Value) -> Value {
+        json!({
+            "protocol_version": 3, "runtime": "rust", "net": net, "generation": 1,
+            "marking_version": version, "running": false,
+            "topology": topology, "transitions": {}, "marking": {"places": marking},
+            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        })
     }
 
     /// A mirror of `net` with `topology` and `marking`, at `version`.
     fn mirror_of(net: &str, version: u64, topology: Value, marking: Value) -> Mirror {
-        let state: State = wire::decode(
-            "get_state",
-            json!({
-                "protocol_version": 2, "runtime": "rust", "net": net, "generation": 1,
-                "marking_version": version, "running": false,
-                "topology": topology, "marking": {"places": marking},
-            }),
-        )
-        .expect("the state reads");
+        let state: State = wire::decode("get_state", state_of(net, version, topology, marking))
+            .expect("the state reads");
         Mirror::from_state(state).expect("the mirror builds")
     }
 
-    /// The wire's `drain` and `survey` (protocol §5.1; transcripts
-    /// `07_empty_place_edges.json`, the shop's survey, and
-    /// `08_traffic_light.json`, the traffic light's drain beside a plain
-    /// snapshot, both `Go`'s) are the core's `Drain` and `Survey`, with no
-    /// filter even when one is sent; a kind this version does not know is
-    /// still a plain edge.
-    #[test]
-    fn drain_and_survey_edges_are_read_as_the_cores_kinds() {
-        let input = |place: u32, transition: u32, kind| EdgeInfo::Input {
+    /// An input arc of the wire as the mirror reads it, `name` from the
+    /// `place`th place to the `transition`th transition, doing `does` with
+    /// `count` tokens, with `filter` and reaching no places.
+    fn input(
+        name: &str,
+        (place, transition): (u32, u32),
+        does: InputDoes,
+        count: Count,
+        filter: Option<Filter>,
+    ) -> ArcSummary {
+        ArcSummary::Input {
+            name: name.to_string(),
             place: PlaceId::new(place),
             transition: TransitionId::new(transition),
-            kind,
-            filter: None,
+            does,
+            count,
+            filter: filter.as_ref().map(FilterSummary::of),
             reaches: Vec::new(),
-        };
-        let shop = mirror_of(
-            "shop",
-            0,
-            json!({
-                "places": [{"name": "Orders"}, {"name": "Promotions"}],
-                "transitions": [{"name": "Price Order"}],
-                "edges": [
-                    {"place": "Orders", "transition": "Price Order", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Promotions", "transition": "Price Order", "direction": "in",
-                     "kind": "survey"},
+            cancels_reserved: false,
+        }
+    }
+
+    /// The wire's input arcs are read as they declare (protocol §5.1;
+    /// transcripts `07_shop.json`, the shop's survey,
+    /// `08_traffic_light.json`, the traffic light's reset arc beside a
+    /// read, and `22_inhibitor_arcs_and_weights.json`, the kitchen's
+    /// weights, leasts and inhibitor arcs): what each does, its count or
+    /// its least, and its filter, on every arc that has one, a reset,
+    /// survey or inhibitor arc's too. An arc that does what this version
+    /// does not know, an older runner's `"snapshot"` among them, keeps that
+    /// as unknown, never a take, with its count and its filter.
+    #[test]
+    fn the_wires_input_arcs_are_read_as_they_declare() {
+        use InputDoes::{Inhibit, Read, Take, Unknown};
+        let all = |at_least| Count::All { at_least };
+        // The shop's survey, and the same arc as an older runner sent it.
+        for (does, read) in [("read", Read), ("snapshot", Unknown)] {
+            let shop = mirror_of(
+                "shop",
+                0,
+                json!({
+                    "places": [place("Orders"), place("Promotions")],
+                    "tie_break": "first_declared",
+                    "transitions": [transition("Price Order")],
+                    "arcs": [
+                        {"name": "order", "place": "Orders", "transition": "Price Order",
+                         "direction": "in", "does": "take"},
+                        {"name": "promotions", "place": "Promotions",
+                         "transition": "Price Order", "direction": "in", "does": does,
+                         "list_of": "all", "at_least": 0},
+                    ],
+                }),
+                json!({}),
+            );
+            assert_eq!(
+                shop.arcs,
+                [
+                    input("order", (0, 0), Take, Count::One, None),
+                    input("promotions", (1, 0), read, all(0), None)
                 ],
-            }),
-            json!({}),
-        );
-        assert_eq!(
-            shop.edges,
-            [input(0, 0, EdgeKind::Take), input(1, 0, EdgeKind::Survey)]
-        );
-        // `Change`'s take of `Light` sent as a kind this version does not
-        // know, and `Go`'s drain with a filter beside its plain snapshot.
+                "{does}"
+            );
+        }
+        // `Go`'s reset arc with a filter beside its read, and `Change`'s
+        // take of `Light` sent as doing what this version does not know.
+        let lorries = Filter::equal("kind", "lorry");
         let light = mirror_of(
             "traffic-light",
             0,
             json!({
-                "places": [{"name": "Light"}, {"name": "Waiting"}],
-                "transitions": [{"name": "Go"}, {"name": "Change"}],
-                "edges": [
-                    {"place": "Waiting", "transition": "Go", "direction": "in",
-                     "kind": "drain",
-                     "filter": {"clauses": [{"key": "kind", "values": ["lorry"]}]}},
-                    {"place": "Light", "transition": "Go", "direction": "in",
-                     "kind": "snapshot"},
-                    {"place": "Light", "transition": "Change", "direction": "in",
-                     "kind": "drain_where"},
+                "places": [place("Light"), place("Waiting")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Go"), transition("Change")],
+                "arcs": [
+                    {"name": "cars", "place": "Waiting", "transition": "Go", "direction": "in",
+                     "does": "take", "list_of": "all", "at_least": 0,
+                     "filter": {"function": "equal", "key": "kind", "value": "lorry"}},
+                    {"name": "light", "place": "Light", "transition": "Go", "direction": "in",
+                     "does": "read"},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "in",
+                     "does": "consume", "list_of": "all", "at_least": 1,
+                     "filter": {"function": "equal", "key": "kind", "value": "red"}},
                 ],
             }),
             json!({}),
         );
         assert_eq!(
-            light.edges,
+            light.arcs,
             [
-                input(1, 0, EdgeKind::Drain),
-                input(0, 0, EdgeKind::Snapshot),
-                input(0, 1, EdgeKind::Take),
+                input("cars", (1, 0), Take, all(0), Some(lorries)),
+                input("light", (0, 0), Read, Count::One, None),
+                input(
+                    "light",
+                    (0, 1),
+                    Unknown,
+                    all(1),
+                    Some(Filter::equal("kind", "red"))
+                ),
+            ]
+        );
+        // The kitchen's (protocol §11): a weight, a read of two, leasts of
+        // 2 and 1 with and without a filter, and two inhibitor arcs, the
+        // second of count 2 with a filter.
+        let kitchen = mirror_of(
+            "kitchen",
+            0,
+            json!({
+                "places": [place("Eggs"), place("Recipes"), place("Crates"),
+                           place("Staff"), place("Closed"),
+                           {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]}],
+                "tie_break": "first_declared",
+                "transitions": [transition("Cook"), transition("Serve Routine")],
+                "arcs": [
+                    {"name": "eggs", "place": "Eggs", "transition": "Cook", "direction": "in",
+                     "does": "take", "list_of": 3},
+                    {"name": "recipes", "place": "Recipes", "transition": "Cook",
+                     "direction": "in", "does": "read", "list_of": 2},
+                    {"name": "crates", "place": "Crates", "transition": "Cook",
+                     "direction": "in", "does": "take", "list_of": "all", "at_least": 2},
+                    {"name": "staff", "place": "Staff", "transition": "Cook",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 1,
+                     "filter": {"function": "equal", "key": "priority", "value": "urgent"}},
+                    {"name": "closed", "place": "Closed", "transition": "Cook",
+                     "direction": "in", "does": "inhibit", "count": 1},
+                    {"name": "order", "place": "Orders", "transition": "Serve Routine",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "equal", "key": "priority", "value": "routine"}},
+                    {"name": "urgent", "place": "Orders", "transition": "Serve Routine",
+                     "direction": "in", "does": "inhibit", "count": 2,
+                     "filter": {"function": "equal", "key": "priority", "value": "urgent"}},
+                ],
+            }),
+            json!({}),
+        );
+        let priority = |value: &str| Some(Filter::equal("priority", value));
+        assert_eq!(
+            kitchen.arcs,
+            [
+                input("eggs", (0, 0), Take, Count::Number(3), None),
+                input("recipes", (1, 0), Read, Count::Number(2), None),
+                input("crates", (2, 0), Take, all(2), None),
+                input("staff", (3, 0), Read, all(1), priority("urgent")),
+                input("closed", (4, 0), Inhibit, Count::Number(1), None),
+                input("order", (5, 1), Take, Count::One, priority("routine")),
+                input(
+                    "urgent",
+                    (5, 1),
+                    Inhibit,
+                    Count::Number(2),
+                    priority("urgent")
+                ),
+            ]
+        );
+        // And the transition's summary lists them so, what each declares.
+        let cook = kitchen
+            .transition_summary(TransitionId::new(0))
+            .expect("Cook");
+        let declared: Vec<InputArc> = cook.inputs.iter().map(|(_, arc)| *arc).collect();
+        assert_eq!(
+            declared,
+            [
+                InputArc::new(Take, Count::Number(3)),
+                InputArc::new(Read, Count::Number(2)),
+                InputArc::new(Take, all(2)),
+                InputArc::new(Read, all(1)).with_filter(),
+                InputArc::new(Inhibit, Count::Number(1)),
             ]
         );
     }
 
-    /// The wire's `read`, `read_where` and `read_all` (protocol §5.1, the
-    /// conformance net `roll-call`) are the core's `Read`, `ReadWhere` and
-    /// `ReadAll`. The read-where keeps its filter as any keyed edge does,
-    /// a clause that chooses by another input among its clauses; a filter
-    /// sent on the other two is dropped. A kind this version does not know
-    /// is still a plain edge, and the edges around it read.
+    /// Protocol §5.1 writes `does` on every input arc, `count` on every
+    /// inhibitor arc, and `at_least` with every list of all: an arc that
+    /// leaves one out refuses the state, naming it, as both runners refuse
+    /// it. An arc that takes or reads with no `list_of` takes or reads one
+    /// token. Given, an arc that does what this version does not know is
+    /// unknown, never a take, its count and filter kept.
     #[test]
-    fn read_edges_are_read_as_the_cores_kinds() {
+    fn an_input_arc_that_leaves_out_what_it_does_or_how_many_is_refused() {
+        let arcs = json!([
+            {"name": "plain", "place": "A", "transition": "T", "direction": "in",
+             "does": "mutate", "count": 1,
+             "filter": {"function": "equal", "key": "k", "value": 1}},
+            {"name": "one", "place": "B", "transition": "T", "direction": "in",
+             "does": "read"},
+            {"name": "every", "place": "A", "transition": "T", "direction": "in",
+             "does": "take", "list_of": "all", "at_least": 0},
+            {"name": "held", "place": "B", "transition": "T", "direction": "in",
+             "does": "inhibit", "count": 2},
+        ]);
+        let topology = |arcs: Value| {
+            json!({"places": [place("A"), place("B")], "transitions": [transition("T")],
+                   "arcs": arcs, "tie_break": "first_declared"})
+        };
+        for (arc, field) in [(0, "does"), (2, "at_least"), (3, "count")] {
+            let mut bare = arcs.clone();
+            bare[arc].as_object_mut().unwrap().remove(field);
+            let refused =
+                wire::decode::<State>("get_state", state_of("n", 0, topology(bare), json!({})))
+                    .expect_err("refused");
+            assert!(refused.contains(&format!("`{field}`")), "{refused}");
+        }
+        let mirror = mirror_of("n", 0, topology(arcs), json!({}));
+        assert_eq!(
+            mirror.arcs,
+            [
+                input(
+                    "plain",
+                    (0, 0),
+                    InputDoes::Unknown,
+                    Count::Number(1),
+                    Some(Filter::equal("k", 1i64))
+                ),
+                input("one", (1, 0), InputDoes::Read, Count::One, None),
+                input(
+                    "every",
+                    (0, 0),
+                    InputDoes::Take,
+                    Count::All { at_least: 0 },
+                    None
+                ),
+                input("held", (1, 0), InputDoes::Inhibit, Count::Number(2), None),
+            ]
+        );
+    }
+
+    /// A designer's filter and a filter over all, which the wire knows by
+    /// their names alone (protocol §13.2, the conformance net `depot`), are
+    /// kept by their names, beside the standard filters and the key that
+    /// may be absent they are asked of; the arcs that carry them are drawn
+    /// as filtered, and one with no filter is a plain take.
+    #[test]
+    fn a_designers_filter_and_a_filter_over_all_are_kept_by_their_names() {
+        let mirror = mirror_of(
+            "depot",
+            0,
+            json!({
+                "places": [
+                    {"name": "Dock", "type_name": null, "serializable": false, "keys": [{"name": "weight", "kind": "real"},
+                                              {"name": "zone", "kind": "whole"},
+                                              {"name": "courier", "kind": "string",
+                                               "optional": true}]},
+                    place("Heavy"), place("Crane"), place("Held"), place("Claimed"),
+                ],
+                "tie_break": "first_declared",
+                "transitions": [transition("weigh_light"), transition("lift"), transition("claim"),
+                                transition("roam")],
+                "arcs": [
+                    {"name": "parcel", "place": "Dock", "transition": "weigh_light",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "all_of", "filters": [
+                         {"function": "at_most", "key": "weight", "parameter": "limit"},
+                         {"function": "present", "key": "courier"}]}},
+                    {"name": "parcels", "place": "Heavy", "transition": "lift", "direction": "in",
+                     "does": "take", "list_of": "all", "at_least": 1,
+                     "filter": {"function": "two_heaviest", "over": "all"}},
+                    {"name": "parcel", "place": "Held", "transition": "claim", "direction": "in",
+                     "does": "take", "filter": {"function": "even_zone"}},
+                    {"name": "parcel", "place": "Dock", "transition": "roam", "direction": "in",
+                     "does": "take"},
+                ],
+            }),
+            json!({}),
+        );
+        let arc = |place: u32, transition: u32, count, filter| ArcSummary::Input {
+            name: if count == Count::One {
+                "parcel".into()
+            } else {
+                "parcels".into()
+            },
+            place: PlaceId::new(place),
+            transition: TransitionId::new(transition),
+            does: InputDoes::Take,
+            count,
+            filter,
+            reaches: Vec::new(),
+            cancels_reserved: false,
+        };
+        let one = Count::One;
+        assert_eq!(
+            mirror.arcs,
+            [
+                arc(
+                    0,
+                    0,
+                    one,
+                    Some(FilterSummary::of(&Filter::all_of([
+                        Filter::at_most("weight", petritype::Parameter::named("limit")),
+                        Filter::present("courier"),
+                    ])))
+                ),
+                arc(
+                    1,
+                    1,
+                    Count::All { at_least: 1 },
+                    Some(FilterSummary::OverAll {
+                        name: "two_heaviest".into()
+                    })
+                ),
+                arc(
+                    3,
+                    2,
+                    one,
+                    Some(FilterSummary::Function {
+                        name: "even_zone".into()
+                    })
+                ),
+                arc(0, 3, one, None),
+            ]
+        );
+        let drawn: Vec<Option<InputArc>> = mirror.arcs.iter().map(ArcSummary::input).collect();
+        let all = InputArc::new(InputDoes::Take, Count::All { at_least: 1 });
+        assert_eq!(
+            drawn,
+            [
+                Some(InputArc::TAKE.with_filter()),
+                Some(all.with_filter()),
+                Some(InputArc::TAKE.with_filter()),
+                Some(InputArc::TAKE)
+            ]
+        );
+        // The place's keys, each with its kind and whether it may be
+        // absent.
+        let dock = mirror.place_summary(PlaceId::new(0)).expect("the dock");
+        assert_eq!(
+            dock.keys,
+            [
+                KeySummary::new("weight", KeyKind::Float, false),
+                KeySummary::new("zone", KeyKind::Int, false),
+                KeySummary::new("courier", KeyKind::Str, true),
+            ]
+        );
+        assert!(mirror.is_fraction_key("weight") && !mirror.is_fraction_key("zone"));
+    }
+
+    /// The wire's read arcs (protocol §5.1, the conformance net
+    /// `roll-call`), of one token, of one with a filter, and of every
+    /// token, are read as they declare. The one with a filter keeps it,
+    /// `all_of` and all, and so does the read of every token. An arc that
+    /// does what this version does not know is kept as unknown, and the
+    /// arcs around it read.
+    #[test]
+    fn read_arcs_are_read_as_they_declare() {
         let mirror = mirror_of(
             "roll-call",
             0,
             json!({
-                "places": [{"name": "Barracks", "nested": true, "key_names": ["leader"]},
-                           {"name": "Calls"}, {"name": "Checks"},
-                           {"name": "Inspections", "key_names": ["leader"]}, {"name": "Roll"}],
-                "transitions": [{"name": "Call the Roll"}, {"name": "Check the Front"},
-                                {"name": "Inspect"}, {"name": "Muster"}],
-                "edges": [
-                    {"place": "Calls", "transition": "Call the Roll", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Barracks", "transition": "Call the Roll", "direction": "in",
-                     "kind": "read_all",
-                     "filter": {"clauses": [{"key": "leader", "values": ["Ada"]}]}},
-                    {"place": "Roll", "transition": "Call the Roll", "direction": "out"},
-                    {"place": "Checks", "transition": "Check the Front", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Barracks", "transition": "Check the Front", "direction": "in",
-                     "kind": "read"},
-                    {"place": "Inspections", "transition": "Inspect", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Barracks", "transition": "Inspect", "direction": "in",
-                     "kind": "read_where",
-                     "filter": {"clauses": [
-                         {"key": "leader", "input": {"place": "Inspections", "key": "leader"}},
-                         {"key": "leader", "values": ["Ada", "Cy"]}],
-                                "places": ["Barracks"]}},
-                    {"place": "Barracks", "transition": "Muster", "direction": "in",
-                     "kind": "read_some"},
-                    {"place": "Roll", "transition": "Muster", "direction": "out"},
+                "places": [{"name": "Barracks", "type_name": null, "serializable": false, "nested": true, "stepping": "inner_first",
+                            "keys": [{"name": "leader", "kind": "string"}]},
+                           place("Calls"), place("Checks"),
+                           {"name": "Inspections", "type_name": null, "serializable": false,
+                            "keys": [{"name": "leader", "kind": "string"}]}, place("Roll")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Call the Roll"), transition("Check the Front"),
+                                transition("Inspect"), transition("Muster")],
+                "arcs": [
+                    {"name": "caller", "place": "Calls", "transition": "Call the Roll",
+                     "direction": "in", "does": "take"},
+                    {"name": "squads", "place": "Barracks", "transition": "Call the Roll",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 0,
+                     "filter": {"function": "equal", "key": "leader", "value": "Ada"}},
+                    {"name": "entry", "place": "Roll", "transition": "Call the Roll",
+                     "direction": "out", "count": 1},
+                    {"name": "checker", "place": "Checks", "transition": "Check the Front",
+                     "direction": "in", "does": "take"},
+                    {"name": "squad", "place": "Barracks", "transition": "Check the Front",
+                     "direction": "in", "does": "read"},
+                    {"name": "inspection", "place": "Inspections", "transition": "Inspect",
+                     "direction": "in", "does": "take"},
+                    {"name": "squad", "place": "Barracks", "transition": "Inspect",
+                     "direction": "in", "does": "read",
+                     "filter": {"function": "all_of", "filters": [
+                         {"function": "present", "key": "leader"},
+                         {"function": "one_of", "key": "leader", "values": ["Ada", "Cy"]}]}},
+                    {"name": "squads", "place": "Barracks", "transition": "Muster",
+                     "direction": "in", "does": "read_some", "count": 1},
+                    {"name": "entry", "place": "Roll", "transition": "Muster", "direction": "out", "count": 1},
                 ],
             }),
             json!({}),
         );
-        let (barracks, inspections, roll) = (PlaceId::new(0), PlaceId::new(3), PlaceId::new(4));
-        let input = |place: u32, transition: u32, kind, filter| EdgeInfo::Input {
-            place: PlaceId::new(place),
-            transition: TransitionId::new(transition),
-            kind,
-            filter,
-            reaches: Vec::new(),
-        };
-        let leaders = Filter {
-            clauses: vec![
-                Clause::IsInput {
-                    key: "leader".into(),
-                    input: InputKey {
-                        place: inspections,
-                        key: "leader".into(),
-                        net: None,
-                    },
-                },
-                Clause::In {
-                    key: "leader".into(),
-                    values: vec!["Ada".into(), "Cy".into()],
-                },
-            ],
-            places: Some(vec![barracks]),
-            ..Filter::new()
-        };
+        let (barracks, roll) = (PlaceId::new(0), PlaceId::new(4));
+        let leaders = Filter::all_of([
+            Filter::present("leader"),
+            Filter::one_of("leader", ["Ada", "Cy"]),
+        ]);
+        let (take, read) = (InputDoes::Take, InputDoes::Read);
+        let one = Count::One;
         assert_eq!(
-            mirror.edges,
+            mirror.arcs,
             [
-                input(1, 0, EdgeKind::Take, None),
-                input(0, 0, EdgeKind::ReadAll, None),
-                EdgeInfo::Output {
+                input("caller", (1, 0), take, one, None),
+                input(
+                    "squads",
+                    (0, 0),
+                    read,
+                    Count::All { at_least: 0 },
+                    Some(Filter::equal("leader", "Ada"))
+                ),
+                ArcSummary::Output {
+                    name: "entry".into(),
                     transition: TransitionId::new(0),
                     place: roll,
-                    slot: 0,
+                    count: OutputCount::ONE,
+                    passes_on: None,
                 },
-                input(2, 1, EdgeKind::Take, None),
-                input(0, 1, EdgeKind::Read, None),
-                input(3, 2, EdgeKind::Take, None),
-                input(0, 2, EdgeKind::ReadWhere, Some(leaders.clone())),
-                input(0, 3, EdgeKind::Take, None),
-                EdgeInfo::Output {
+                input("checker", (2, 1), take, one, None),
+                input("squad", (0, 1), read, one, None),
+                input("inspection", (3, 2), take, one, None),
+                input("squad", (0, 2), read, one, Some(leaders.clone())),
+                input("squads", (0, 3), InputDoes::Unknown, Count::Number(1), None),
+                ArcSummary::Output {
+                    name: "entry".into(),
                     transition: TransitionId::new(3),
                     place: roll,
-                    slot: 0,
+                    count: OutputCount::ONE,
+                    passes_on: None,
                 },
             ]
         );
-        // Written back as the wire has it, for a request that carries it.
+        // Written back as the wire has it, for a request that carries it,
+        // its places beside the filter.
+        let query = Query::new().with_filter(leaders).in_places([barracks]);
         assert_eq!(
-            mirror.filter_json(&leaders),
-            json!({"clauses": [
-                       {"key": "leader", "input": {"place": "Inspections", "key": "leader"}},
-                       {"key": "leader", "values": ["Ada", "Cy"]}],
+            Value::Object(mirror.query_json(&query)),
+            json!({"filter": {"function": "all_of", "filters": [
+                       {"function": "present", "key": "leader"},
+                       {"function": "one_of", "key": "leader", "values": ["Ada", "Cy"]}]},
                    "places": ["Barracks"]})
         );
     }
 
-    /// The ports an input edge says it reaches in its tokens' nets
-    /// (protocol §5.1, since 2026-11-23, the conformance net `trays`) are
-    /// carried on the core's edge as the wire names them, beside its kind
-    /// and filter. An edge that names none, and one whose `reaches` is not
-    /// a list of names, carry none, and the topology reads either way.
+    /// An output arc is read by its name, its transition and its place, and
+    /// a transition's outputs are in the order the topology lists them.
+    /// An older runner also sent `slot`, the index of the result an output
+    /// arc took: a topology carrying it still reads, and the slot orders
+    /// nothing.
     #[test]
-    fn an_input_edge_carries_the_ports_it_reaches() {
+    fn output_arcs_are_read_by_name_in_listed_order_and_an_old_slot_is_ignored() {
+        let mirror = mirror_of(
+            "parcels",
+            0,
+            json!({
+                "places": [place("Staging Area"), place("Dispatched")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Dispatch Truck")],
+                "arcs": [
+                    {"name": "parcels", "place": "Staging Area", "transition": "Dispatch Truck",
+                     "direction": "in", "does": "take", "list_of": "all", "at_least": 2},
+                    {"name": "dispatched", "place": "Dispatched", "transition": "Dispatch Truck",
+                     "direction": "out", "count": 1, "slot": 1},
+                    {"name": "left", "place": "Staging Area", "transition": "Dispatch Truck",
+                     "direction": "out", "count": 1, "slot": 0},
+                ],
+            }),
+            json!({}),
+        );
+        let (staging, dispatched, truck) = (PlaceId::new(0), PlaceId::new(1), TransitionId::new(0));
+        let outputs: Vec<_> = mirror
+            .arcs
+            .iter()
+            .filter(|arc| arc.input().is_none())
+            .cloned()
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                ArcSummary::Output {
+                    name: "dispatched".into(),
+                    transition: truck,
+                    place: dispatched,
+                    count: OutputCount::ONE,
+                    passes_on: None,
+                },
+                ArcSummary::Output {
+                    name: "left".into(),
+                    transition: truck,
+                    place: staging,
+                    count: OutputCount::ONE,
+                    passes_on: None,
+                },
+            ]
+        );
+        assert_eq!(
+            mirror.transition_summary(truck).map(|t| t.outputs),
+            Some(vec![dispatched, staging])
+        );
+    }
+
+    /// The places an input arc says its body changes in its tokens' nets
+    /// (protocol §5.1, the conformance net `trays`) are carried on the arc
+    /// beside what it does and its filter, each with what the body puts
+    /// there, the arc it passes on and what it removes there, as the core
+    /// resolves them. An arc
+    /// that names none carries none. `"mutate"` is a word this version does
+    /// not know: the arc is kept as unknown, its entries with it, and its
+    /// place gets no cells for them, which only an arc that takes gives.
+    /// An output arc carries its
+    /// count, or its range, and the arc it passes on. An arc that cancels
+    /// what is reserved in its tokens' nets says so, and every other arc
+    /// cancels nothing.
+    #[test]
+    fn an_input_arc_carries_the_places_it_reaches_and_an_output_arc_its_count() {
         let mirror = mirror_of(
             "trays",
             0,
             json!({
-                "places": [{"name": "Orders"}, {"name": "Field", "nested": true},
-                           {"name": "Reports"}],
-                "transitions": [{"name": "Hand Over"}, {"name": "Collect"}, {"name": "Check"}],
-                "edges": [
-                    {"place": "Orders", "transition": "Hand Over", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Field", "transition": "Hand Over", "direction": "in",
-                     "kind": "mutate", "reaches": ["Orders In"]},
-                    {"place": "Field", "transition": "Collect", "direction": "in",
-                     "kind": "mutate_where", "reaches": ["Shots Out", "Orders In"],
-                     "filter": {"clauses": [{"key": "size", "values": [0]}]}},
-                    {"place": "Reports", "transition": "Collect", "direction": "out",
-                     "reaches": ["Shots Out"]},
-                    {"place": "Field", "transition": "Check", "direction": "in",
-                     "kind": "read", "reaches": "Shots Out"},
+                "places": [place("Orders"), {"name": "Field", "type_name": null, "serializable": false, "nested": true, "stepping": "inner_first"},
+                           place("Reports")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Hand Over"), transition("Collect"), transition("Check")],
+                "arcs": [
+                    {"name": "order", "place": "Orders", "transition": "Hand Over",
+                     "direction": "in", "does": "take"},
+                    {"name": "unit", "place": "Field", "transition": "Hand Over", "direction": "in",
+                     "does": "take",
+                     "reaches": [{"place": "Orders In", "count": {"as_many_as": "order"},
+                                  "passes_on": "order"}]},
+                    {"name": "unit", "place": "Field", "transition": "Hand Over",
+                     "direction": "out", "count": {"as_many_as": "unit"}, "passes_on": "unit"},
+                    {"name": "unit", "place": "Field", "transition": "Collect", "direction": "in",
+                     "does": "take",
+                     "reaches": [{"place": "Shots Out", "removes_at_least": 1,
+                                  "removes_at_most": "any"},
+                                 {"place": "Orders In"},
+                                 {"place": "Log", "at_least": 0, "at_most": 2,
+                                  "removes": 2}],
+                     "filter": {"function": "equal", "key": "size", "value": 0},
+                     "cancels_reserved": true},
+                    {"name": "shots", "place": "Reports", "transition": "Collect",
+                     "direction": "out", "at_least": 1, "at_most": "any",
+                     "reaches": [{"place": "Shots Out"}]},
+                    {"name": "field", "place": "Field", "transition": "Check", "direction": "in",
+                     "does": "read"},
+                    {"name": "unit", "place": "Field", "transition": "Check", "direction": "in",
+                     "does": "mutate", "count": 1,
+                     "reaches": [{"place": "Orders In", "count": 2, "removes_at_least": 0,
+                                  "removes_at_most": 3}]},
+                    {"name": "report", "place": "Reports", "transition": "Check",
+                     "direction": "out", "at_least": 0, "at_most": {"as_many_as": "unit"}},
                 ],
             }),
             json!({}),
@@ -2670,154 +5046,260 @@ mod tests {
             TransitionId::new(1),
             TransitionId::new(2),
         );
-        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let one = Count::One;
+        let range = |at_least: u32, at_most: AtMost| OutputCount::Range { at_least, at_most };
         assert_eq!(
-            mirror.edges,
+            mirror.arcs,
             [
-                EdgeInfo::Input {
+                ArcSummary::Input {
+                    name: "order".into(),
                     place: orders,
                     transition: hand_over,
-                    kind: EdgeKind::Take,
+                    does: InputDoes::Take,
+                    count: one,
                     filter: None,
                     reaches: Vec::new(),
+                    cancels_reserved: false,
                 },
-                EdgeInfo::Input {
+                ArcSummary::Input {
+                    name: "unit".into(),
                     place: field,
                     transition: hand_over,
-                    kind: EdgeKind::Mutate,
+                    does: InputDoes::Take,
+                    count: one,
                     filter: None,
-                    reaches: names(&["Orders In"]),
+                    reaches: vec![ReachSummary::new(
+                        "Orders In",
+                        Some(OutputCount::AsManyAs("order".into())),
+                        Some("order".into()),
+                        None,
+                    )],
+                    cancels_reserved: false,
                 },
-                EdgeInfo::Input {
+                ArcSummary::Output {
+                    name: "unit".into(),
+                    transition: hand_over,
+                    place: field,
+                    count: OutputCount::AsManyAs("unit".into()),
+                    passes_on: Some("unit".into()),
+                },
+                ArcSummary::Input {
+                    name: "unit".into(),
                     place: field,
                     transition: collect,
-                    kind: EdgeKind::MutateWhere,
-                    filter: Some(Filter::new().key_in("size", [0i64])),
-                    reaches: names(&["Shots Out", "Orders In"]),
+                    does: InputDoes::Take,
+                    count: one,
+                    filter: Some(FilterSummary::of(&Filter::equal("size", 0i64))),
+                    reaches: vec![
+                        ReachSummary::new(
+                            "Shots Out",
+                            None,
+                            None,
+                            Some(Removal::Range {
+                                at_least: 1,
+                                at_most: None,
+                            }),
+                        ),
+                        ReachSummary::new("Orders In", None, None, None),
+                        ReachSummary::new(
+                            "Log",
+                            Some(range(0, AtMost::Number(2))),
+                            None,
+                            Some(Removal::Exactly(2)),
+                        ),
+                    ],
+                    cancels_reserved: true,
                 },
-                // An output edge has no reaches: what one sends is dropped.
-                EdgeInfo::Output {
+                // An output arc has no reaches: what one sends is dropped.
+                ArcSummary::Output {
+                    name: "shots".into(),
                     transition: collect,
                     place: reports,
-                    slot: 0,
+                    count: range(1, AtMost::Any),
+                    passes_on: None,
                 },
-                // A lone name is not a list of names: none.
-                EdgeInfo::Input {
+                ArcSummary::Input {
+                    name: "field".into(),
                     place: field,
                     transition: check,
-                    kind: EdgeKind::Read,
+                    does: InputDoes::Read,
+                    count: one,
                     filter: None,
                     reaches: Vec::new(),
+                    cancels_reserved: false,
+                },
+                ArcSummary::Input {
+                    name: "unit".into(),
+                    place: field,
+                    transition: check,
+                    does: InputDoes::Unknown,
+                    count: Count::Number(1),
+                    filter: None,
+                    reaches: vec![ReachSummary::new(
+                        "Orders In",
+                        Some(OutputCount::Exactly(2)),
+                        None,
+                        Some(Removal::Range {
+                            at_least: 0,
+                            at_most: Some(3),
+                        }),
+                    )],
+                    cancels_reserved: false,
+                },
+                ArcSummary::Output {
+                    name: "report".into(),
+                    transition: check,
+                    place: reports,
+                    count: range(0, AtMost::AsManyAs("unit".into())),
+                    passes_on: None,
                 },
             ]
         );
+        // Each input arc's entries as read, and as the layout is given them
+        // to lay out its place's cells: the two takes' alone, a reach being
+        // allowed on no other arc (DESIGN §3.16), though the inspector
+        // still names the unknown arc's.
+        let entries = |arc: &ArcSummary| match arc {
+            ArcSummary::Input { reaches, .. } => Some(reaches.len()),
+            ArcSummary::Output { .. } => None,
+        };
+        let laid_out = |arc: &ArcSummary| match arc.layout_arc() {
+            petritype::ArcInfo::Input { reaches, .. } => Some(reaches.len()),
+            _ => None,
+        };
+        let read: Vec<usize> = mirror.arcs.iter().filter_map(entries).collect();
+        assert_eq!(read, [0, 1, 3, 0, 1]);
+        let given: Vec<usize> = mirror.arcs.iter().filter_map(laid_out).collect();
+        assert_eq!(given, [0, 1, 3, 0, 0]);
     }
 
-    /// A keyed edge that chooses by another input of the firing (protocol
-    /// §13.5): its source, a place by its name or a port by its pair, is
-    /// read as the core's id and written back by name; a source the net
-    /// does not have drops its own clause and keeps the rest.
+    /// A transition's guard is read as the wire writes it (protocol §5.1,
+    /// §13.5, the conformance net `couriers`): `same_key` with its arcs in
+    /// the order written, `all_of`, and a designer's guard by its name; a
+    /// transition with none, or with a `guard` of `null`, has none.
     #[test]
-    fn a_clause_that_chooses_by_another_input_is_read_by_its_source() {
+    fn a_transitions_guard_is_read_as_the_wire_writes_it() {
         let mirror = mirror_of(
             "couriers",
             0,
             json!({
-                "places": [{"name": "Couriers", "key_names": ["name"]},
-                           {"name": "Orders", "key_names": ["courier"]},
-                           {"name": "Yard", "subnet": true,
-                            "ports": [{"name": "Bay", "key_names": ["name"]}]}],
-                "transitions": [{"name": "Load"}, {"name": "Send"}],
-                "edges": [
-                    {"place": "Orders", "transition": "Load", "direction": "in", "kind": "take"},
-                    {"place": "Couriers", "transition": "Load", "direction": "in",
-                     "kind": "mutate_where",
-                     "filter": {"clauses": [
-                         {"key": "name", "input": {"place": "Orders", "key": "courier"}}]}},
-                    {"place": "Yard", "port": "Bay", "transition": "Send", "direction": "in",
-                     "kind": "snapshot"},
-                    {"place": "Orders", "transition": "Send", "direction": "in",
-                     "kind": "take_where",
-                     "filter": {"clauses": [
-                         {"key": "courier",
-                          "input": {"place": "Yard", "port": "Bay", "key": "name"}},
-                         {"key": "courier", "input": {"place": "Nowhere", "key": "name"}},
-                         {"key": "courier",
-                          "input": {"place": "Yard", "port": "Dock", "key": "name"}},
-                         {"key": "kind", "values": ["urgent"]}]}},
+                "places": [{"name": "Couriers", "type_name": null, "serializable": false, "keys": [{"name": "name", "kind": "string"}]},
+                           {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "courier", "kind": "string"}]},
+                           {"name": "Calls", "type_name": null, "serializable": false, "keys": [{"name": "courier", "kind": "string"}]}],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition_with("Load", json!({"guard": {"function": "same_key", "arcs": [
+                        {"arc": "order", "key": "courier"}, {"arc": "courier", "key": "name"}]}})),
+                    transition_with("Dispatch", json!({"guard": {"function": "all_of", "guards": [
+                        {"function": "same_key", "arcs": [
+                            {"arc": "call", "key": "courier"},
+                            {"arc": "courier", "key": "name"}]},
+                        {"function": "all_of", "guards": [{"function": "has_parcels"}]}]}})),
+                    transition_with("Rest", json!({"guard": null})),
+                    transition("Wait"),
                 ],
+                "arcs": [],
             }),
             json!({}),
         );
-        let (couriers, orders, bay) = (PlaceId::new(0), PlaceId::new(1), PlaceId::new(3));
-        let by_input = |key: &str, place, input_key: &str| Clause::IsInput {
+        let side = |arc: &str, key: &str| ArcKey {
+            arc: arc.into(),
             key: key.into(),
-            input: InputKey {
-                place,
-                key: input_key.into(),
-                net: None,
-            },
         };
-        let filter_of = |place| {
-            mirror
-                .edges
-                .iter()
-                .find_map(|edge| match edge {
-                    EdgeInfo::Input {
-                        place: p,
-                        filter: Some(filter),
-                        ..
-                    } if *p == place => Some(filter.clone()),
-                    _ => None,
-                })
-                .expect("a keyed edge")
+        let named_by = |arc: &str| GuardSummary::SameKey {
+            arcs: [side(arc, "courier"), side("courier", "name")],
         };
-        let load = filter_of(couriers);
-        assert_eq!(load.clauses, [by_input("name", orders, "courier")]);
-        assert_eq!((load.places.as_ref(), load.prefix.as_ref()), (None, None));
-        let send = filter_of(orders);
+        let guards: Vec<Option<GuardSummary>> = mirror
+            .transition_summaries()
+            .into_iter()
+            .map(|transition| transition.guard)
+            .collect();
         assert_eq!(
-            send.clauses,
+            guards,
             [
-                by_input("courier", bay, "name"),
-                Clause::In {
-                    key: "kind".into(),
-                    values: vec!["urgent".into()],
-                },
-            ],
-            "the two sources the net does not have are dropped, with their clauses alone"
-        );
-        // Written back as the wire has it.
-        assert_eq!(
-            mirror.filter_json(&load)["clauses"],
-            json!([{"key": "name", "input": {"place": "Orders", "key": "courier"}}])
-        );
-        assert_eq!(
-            mirror.filter_json(&send)["clauses"],
-            json!([{"key": "courier", "input": {"place": "Yard", "port": "Bay", "key": "name"}},
-                   {"key": "kind", "values": ["urgent"]}])
+                Some(named_by("order")),
+                Some(GuardSummary::AllOf {
+                    guards: vec![
+                        named_by("call"),
+                        GuardSummary::AllOf {
+                            guards: vec![GuardSummary::Function {
+                                name: "has_parcels".into(),
+                            }],
+                        },
+                    ],
+                }),
+                None,
+                None,
+            ]
         );
     }
 
-    /// The traffic light (protocol §11) at `version`, every place, every
-    /// edge, with `marking`: the light one place, `Light`, whose token is
-    /// its colour, `Go` draining `Waiting` and reading `Light`, `Change`
-    /// taking the light and writing it back.
+    /// A query in the protocol's shape (§13.3): every standard filter with
+    /// `"function"`, a fixed value or a parameter by name, a designer's
+    /// filter by its name, and the places and the prefix beside the filter,
+    /// each only when the query has it; a query with none of them is empty.
+    #[test]
+    fn a_query_is_written_with_its_places_and_prefix_beside_its_filter() {
+        let mirror = traffic_light_at(0, json!({}));
+        assert_eq!(mirror.query_json(&Query::new()), serde_json::Map::new());
+        let query = Query::new()
+            .with_filter(Filter::all_of([
+                Filter::greater_than("weight", 20.0),
+                Filter::at_most("weight", petritype::Parameter::named("limit")),
+                Filter::not_equal("zone", 7),
+                Filter::one_of("zone", [7, 9]),
+                Filter::absent("courier"),
+                Filter::present("class"),
+                Filter::equal("flying", true),
+                Filter::function("even_zone", |_: &u32| true),
+            ]))
+            .in_places([PlaceId::new(1), PlaceId::new(9)])
+            .with_prefix("Wa");
+        assert_eq!(
+            Value::Object(mirror.query_json(&query)),
+            json!({
+                "filter": {"function": "all_of", "filters": [
+                    {"function": "greater_than", "key": "weight", "value": 20.0},
+                    {"function": "at_most", "key": "weight", "parameter": "limit"},
+                    {"function": "not_equal", "key": "zone", "value": 7},
+                    {"function": "one_of", "key": "zone", "values": [7, 9]},
+                    {"function": "absent", "key": "courier"},
+                    {"function": "present", "key": "class"},
+                    {"function": "equal", "key": "flying", "value": true},
+                    {"function": "even_zone"}]},
+                "places": ["Waiting"],
+                "prefix": "Wa",
+            }),
+            "the place the net does not have is left out"
+        );
+        assert_eq!(
+            Value::Object(mirror.query_json(&Query::new().with_prefix("Li"))),
+            json!({"prefix": "Li"})
+        );
+    }
+
+    /// The traffic light (protocol §11) at `version`, every place, arc and
+    /// guard, with `marking`: the light one place, `Light`, whose token is
+    /// its colour, `Go` draining `Waiting` and reading `Light` while its
+    /// guard says yes, `Change` taking the light and writing it back.
     fn traffic_light_at(version: u64, marking: Value) -> Mirror {
         mirror_of(
             "traffic-light",
             version,
             json!({
-                "places": [{"name": "Light"}, {"name": "Waiting"}, {"name": "Passed"}],
-                "transitions": [{"name": "Go"}, {"name": "Change"}],
-                "edges": [
-                    {"place": "Waiting", "transition": "Go", "direction": "in",
-                     "kind": "drain"},
-                    {"place": "Light", "transition": "Go", "direction": "in",
-                     "kind": "snapshot"},
-                    {"place": "Passed", "transition": "Go", "direction": "out"},
-                    {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
-                    {"place": "Light", "transition": "Change", "direction": "out"},
+                "places": [place("Light"), place("Waiting"), place("Passed")],
+                "tie_break": "first_declared",
+                "transitions": [transition_with("Go", json!({"guard": {"function": "green_and_waiting"}})),
+                                transition("Change")],
+                "arcs": [
+                    {"name": "cars", "place": "Waiting", "transition": "Go", "direction": "in",
+                     "does": "take", "list_of": "all", "at_least": 0},
+                    {"name": "light", "place": "Light", "transition": "Go", "direction": "in",
+                     "does": "read"},
+                    {"name": "passed", "place": "Passed", "transition": "Go", "direction": "out", "count": 1},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "in",
+                     "does": "take"},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "out", "count": 1},
                 ],
             }),
             marking,
@@ -2825,14 +5307,13 @@ mod tests {
     }
 
     /// The projection's counts (DESIGN §3.6, §3.10), on the traffic light:
-    /// under a projection a firing through a drain leaves the counts in
-    /// doubt however many tokens its `consumed` lists, as a `take_all`'s
-    /// does, since the drain may have taken hidden cars the list leaves
-    /// out, and the snapshot beside it leaves the light in place; a firing
-    /// whose list names its one take does not; and without a projection
-    /// nothing is in doubt.
+    /// under a projection a firing through a reset arc leaves the counts
+    /// in doubt however many tokens its launch lists, since it may have
+    /// taken hidden cars the list leaves out, and the light it lists as
+    /// read stays in place; a firing whose list names its one take does
+    /// not; and without a projection nothing is in doubt.
     #[test]
-    fn a_drain_leaves_the_projected_counts_in_doubt_and_a_snapshot_does_not() {
+    fn a_drain_leaves_the_projected_counts_in_doubt_and_a_listed_take_does_not() {
         let at_green = || {
             traffic_light_at(
                 4,
@@ -2846,7 +5327,9 @@ mod tests {
         let go = || -> Notification {
             serde_json::from_value(json!({
                 "method": "launched",
-                "params": {"transition": "Go", "consumed": [["Waiting", "2"]],
+                "params": {"firing": 1, "transition": "Go",
+                           "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "cars", "place": "Waiting", "id": "2", "does": "take"},
+                                      {"arc": "light", "place": "Light", "id": "1", "does": "read"}],
                            "marking_version": 5, "running": false},
             }))
             .expect("the notification reads")
@@ -2870,7 +5353,8 @@ mod tests {
         changing.projected = true;
         let change: Notification = serde_json::from_value(json!({
             "method": "launched",
-            "params": {"transition": "Change", "consumed": [["Light", "1"]],
+            "params": {"firing": 1, "transition": "Change",
+                       "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "light", "place": "Light", "id": "1", "does": "take"}],
                        "marking_version": 5, "running": false},
         }))
         .expect("the notification reads");
@@ -2881,10 +5365,1415 @@ mod tests {
     fn launched(version: u64, token: &str) -> Notification {
         serde_json::from_value(json!({
             "method": "launched",
-            "params": {"transition": "T", "consumed": [["A", token]],
+            "params": {"firing": version, "transition": "T",
+                       "launched_at": "2026-12-08T10:00:00.000Z",
+                       "tokens": [{"arc": "a", "place": "A", "id": token, "does": "take"}],
                        "marking_version": version, "running": true},
         }))
         .expect("the notification reads")
+    }
+
+    /// A mirror of `A -T-> B` whose place `A` holds `count` tokens, of
+    /// which the state lists `listed`, in that order.
+    fn place_a(listed: &[&str], count: usize) -> Mirror {
+        let tokens: Vec<Value> = listed
+            .iter()
+            .map(|id| json!({"id": id, "label": format!("token {id}")}))
+            .collect();
+        mirror_of(
+            "n",
+            0,
+            json!({
+                "places": [place("A"), place("B")],
+                "tie_break": "first_declared",
+                "transitions": [transition("T")],
+                "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                          "does": "take"},
+                         {"name": "b", "place": "B", "transition": "T", "direction": "out", "count": 1}],
+            }),
+            json!({"A": {"count": count, "tokens": tokens}}),
+        )
+    }
+
+    /// A state notification of `method` at `version` with `params`.
+    fn told(method: &str, version: u64, mut params: Value) -> Notification {
+        params["marking_version"] = json!(version);
+        params["running"] = json!(false);
+        serde_json::from_value(json!({"method": method, "params": params}))
+            .expect("the notification reads")
+    }
+
+    fn ids(mirror: &Mirror, place: u32) -> Vec<u64> {
+        mirror
+            .tokens_of(PlaceId::new(place))
+            .into_iter()
+            .map(TokenId::get)
+            .collect()
+    }
+
+    /// `T`'s launch as firing `firing` taking `taken` from `A`.
+    fn take(firing: u64, taken: &str) -> Value {
+        json!({"firing": firing, "transition": "T", "launched_at": "2026-12-08T10:00:00.000Z",
+               "tokens": [{"arc": "a", "place": "A", "id": taken, "does": "take"}]})
+    }
+
+    /// `T`'s failure as firing `firing`, putting `taken` back into `A`.
+    fn put_back(firing: u64, taken: &str) -> Value {
+        json!({"firing": firing, "transition": "T", "kind": "body", "error": "boom",
+               "put_back": [{"arc": "a", "place": "A", "id": taken}]})
+    }
+
+    /// `T`'s landing as firing `firing`, each of `made` a place and an id.
+    fn land(firing: u64, made: &[(&str, &str)]) -> Value {
+        let produced: Vec<Value> = made
+            .iter()
+            .map(|(place, id)| {
+                json!({"arc": "b", "place": place, "id": id,
+                                      "label": format!("token {id}")})
+            })
+            .collect();
+        json!({"firing": firing, "transition": "T", "produced": produced, "duration_ms": 1.0})
+    }
+
+    /// A depot whose `Lift` takes every parcel from `Pile` (capacity 4,
+    /// minimum 1) into `Crane` (capacity 2), passing them on, and whose
+    /// `Park` takes a car from `Inbox` into the port `Bay` (capacity 3,
+    /// minimum 1) of the subnet place `Garage`, which is full: `Park` is
+    /// held back by its room. `Pile` holds 1, 2 and 3, `Crane` 4.
+    fn depot() -> Mirror {
+        let mut state = state_of(
+            "depot",
+            4,
+            json!({
+                "places": [{"name": "Pile", "type_name": "Parcel", "serializable": true,
+                            "capacity": 4, "minimum": 1},
+                           {"name": "Crane", "type_name": "Parcel", "serializable": true,
+                            "capacity": 2},
+                           place("Inbox"),
+                           {"name": "Garage", "type_name": "Garage", "subnet": true,
+                            "stepping": "inner_first",
+                            "ports": [{"name": "Bay", "type_name": "Car", "serializable": true,
+                                       "port": true, "capacity": 3, "minimum": 1}]}],
+                "tie_break": "first_declared",
+                "transitions": [transition("Lift"), transition("Park")],
+                "arcs": [{"name": "parcels", "place": "Pile", "transition": "Lift",
+                          "direction": "in", "does": "take", "list_of": "all", "at_least": 0},
+                         {"name": "lifted", "place": "Crane", "transition": "Lift",
+                          "direction": "out", "at_least": 0,
+                          "at_most": {"as_many_as": "parcels"}, "passes_on": "parcels"},
+                         {"name": "car", "place": "Inbox", "transition": "Park",
+                          "direction": "in", "does": "take"},
+                         {"name": "parked", "place": "Garage", "port": "Bay",
+                          "transition": "Park", "direction": "out", "count": 1}],
+            }),
+            json!({
+                "Pile": {"count": 3, "out": 0, "coming": 0,
+                         "tokens": [{"id": "1", "label": "p1"}, {"id": "2", "label": "p2"},
+                                    {"id": "3", "label": "p3"}]},
+                "Crane": {"count": 1, "out": 0, "coming": 0,
+                          "tokens": [{"id": "4", "label": "p4"}]},
+                "Inbox": {"count": 1, "tokens": [{"id": "5", "label": "car"}]},
+                "Garage": {"subnet": {"nested_id": "9", "path": [], "count": 3},
+                           "ports": {"Bay": {"count": 3, "out": 0, "coming": 0,
+                                             "tokens": [{"id": "1", "label": "a"},
+                                                        {"id": "2", "label": "b"},
+                                                        {"id": "3", "label": "c"}]}}},
+            }),
+        );
+        state["transitions"] = json!({
+            "Lift": {"switched_on": true, "enabled": true, "reserved": [], "in_flight": [], "between_tries": [],
+                     "enabling_degree": 1, "waiting_for_free_token": false, "firable": true,
+                     "waiting_for_thread": false,
+                     "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
+            "Park": {"switched_on": true, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                     "enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+                     "waiting_for_thread": false,
+                     "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                     "held_back": {"limit": "room", "arc": "parked", "place": "Garage",
+                                   "port": "Bay"}},
+        });
+        Mirror::from_state(wire::decode("get_state", state).expect("the state reads"))
+            .expect("the mirror builds")
+    }
+
+    const PILE: PlaceId = PlaceId::new(0);
+    const CRANE: PlaceId = PlaceId::new(1);
+    const BAY: PlaceId = PlaceId::new(4);
+
+    /// What the mirror holds of each place's limits: its capacity, its
+    /// minimum and its holding.
+    fn limits_of(mirror: &Mirror, place: PlaceId) -> (Option<u32>, u32, Option<HoldingSummary>) {
+        let summary = mirror.place_summary(place).expect("a place");
+        (summary.capacity, summary.minimum, summary.holding)
+    }
+
+    /// A state's places carry their capacity and minimum (protocol §5.1),
+    /// a port's under its subnet place too, and a place with a capacity
+    /// what it holds against it, `out` and `coming` (§5.3); a place with
+    /// none has no holding. A transition's state says why a limit holds it
+    /// back (§5.2), its place in the mirror's ids, a port by the place this
+    /// net has for it.
+    #[test]
+    fn a_state_gives_the_places_limits_and_holdings_and_why_a_transition_is_held_back() {
+        let mirror = depot();
+        assert_eq!(
+            limits_of(&mirror, PILE),
+            (Some(4), 1, Some(HoldingSummary::new(0, 0)))
+        );
+        assert_eq!(
+            limits_of(&mirror, CRANE),
+            (Some(2), 0, Some(HoldingSummary::new(0, 0)))
+        );
+        assert_eq!(limits_of(&mirror, PlaceId::new(2)), (None, 0, None));
+        assert_eq!(
+            mirror.place_summary(BAY).map(|bay| (bay.name, bay.kind)),
+            Some(("Bay".to_string(), PlaceKind::Port(PlaceId::new(3))))
+        );
+        assert_eq!(
+            limits_of(&mirror, BAY),
+            (Some(3), 1, Some(HoldingSummary::new(0, 0)))
+        );
+        let held_back = |mirror: &Mirror, t: u32| {
+            mirror
+                .transition_summary(TransitionId::new(t))
+                .expect("a transition")
+                .held_back
+        };
+        assert_eq!(held_back(&mirror, 0), None);
+        assert_eq!(
+            held_back(&mirror, 1),
+            Some(HeldBackSummary::new(
+                LimitSummary::Room,
+                "parked",
+                LimitPlace::Own(BAY)
+            ))
+        );
+
+        // A state that tells a holding and firings that hold room.
+        let mut state = state_of(
+            "n",
+            4,
+            json!({"places": [{"name": "Crane", "type_name": "Parcel", "serializable": true,
+                               "capacity": 2}],
+                   "tie_break": "first_declared", "transitions": [transition("Lift")],
+                   "arcs": [{"name": "lifted", "place": "Crane", "transition": "Lift",
+                             "direction": "out", "count": 1}]}),
+            json!({"Crane": {"count": 0, "out": 0, "coming": 2, "tokens": []}}),
+        );
+        state["transitions"] = json!({"Lift": {
+            "switched_on": true, "enabled": false, "enabling_degree": 0,
+            "waiting_for_free_token": false, "firable": false, "waiting_for_thread": false,
+            "counts": {"reserved": 2, "launched": 1, "landed": 0, "failed": 0},
+            "reserved": [{"firing": 2, "reserved_at": "2026-12-08T10:00:00.000Z", "tokens": [],
+                          "room_reserved": [{"place": "Crane", "room": 1}]}],
+            "between_tries": [],
+            "in_flight": [{"firing": 1, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [],
+                           "room_reserved": [{"place": "Crane", "room": 1},
+                                             {"place": "Orders In", "nested_id": "17",
+                                              "room": 1}],
+                           "left_behind": [{"arc": "parcels", "left": 2, "place": "Crane",
+                                            "limit": "room"}]}],
+        }});
+        let mirror = Mirror::from_state(wire::decode("get_state", state).expect("it reads"))
+            .expect("the mirror builds");
+        assert_eq!(
+            limits_of(&mirror, PlaceId::new(0)),
+            (Some(2), 0, Some(HoldingSummary::new(0, 2))),
+            "the state's holding, which counts its firings"
+        );
+        let crane = || LimitPlace::Own(PlaceId::new(0));
+        assert_eq!(
+            mirror.flights[&FiringId::new(1)].limits,
+            FiringLimits {
+                room_reserved: vec![
+                    RoomReservedSummary::new(crane(), 1),
+                    RoomReservedSummary::new(
+                        LimitPlace::Carried {
+                            nested_id: "17".into(),
+                            name: "Orders In".into()
+                        },
+                        1
+                    ),
+                ],
+                left_behind: vec![LeftBehindSummary::new(
+                    "parcels",
+                    2,
+                    crane(),
+                    LimitSummary::Room
+                )],
+            }
+        );
+        assert_eq!(
+            mirror.flights[&FiringId::new(2)].limits.room_reserved,
+            [RoomReservedSummary::new(crane(), 1)]
+        );
+    }
+
+    /// A firing's `launched` gives it the room it reserved and what it left
+    /// behind (protocol §7.1), and its places' holdings take them: a token
+    /// out of a place with a capacity, room coming in this net's own place,
+    /// none for a carried net's. Its landing, or its failure, gives them
+    /// back. An `enabled` sets why a transition is held back, or clears it.
+    /// A firing that names a place the net does not have is a gap, and
+    /// changes nothing.
+    #[test]
+    fn a_firings_room_and_left_behind_follow_it_and_enabled_says_why_one_is_held_back() {
+        let mut mirror = depot();
+        let lift = |firing: u64, token: &str| {
+            json!({"firing": firing, "transition": "Lift",
+                   "launched_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "parcels", "place": "Pile", "id": token, "does": "take"}],
+                   "room_reserved": [{"place": "Crane", "room": 1},
+                                     {"place": "Orders In", "nested_id": "17", "room": 1}],
+                   "left_behind": [{"arc": "parcels", "left": 2, "place": "Crane",
+                                    "limit": "room"}]})
+        };
+        let holdings = |mirror: &Mirror| {
+            [PILE, CRANE, BAY].map(|place| limits_of(mirror, place).2.expect("a capacity"))
+        };
+        let none = HoldingSummary::new(0, 0);
+
+        // Naming a place the net does not have: nothing changes.
+        let mut odd = lift(1, "1");
+        odd["room_reserved"] = json!([{"place": "Shelf", "room": 1}]);
+        assert!(matches!(
+            mirror.apply(told("launched", 5, odd)),
+            Err(Gap::UnknownName(_))
+        ));
+        assert_eq!(holdings(&mirror), [none; 3]);
+        assert!(mirror.flights.is_empty());
+
+        mirror
+            .apply(told("launched", 5, lift(1, "1")))
+            .expect("it applies");
+        assert_eq!(
+            holdings(&mirror),
+            [HoldingSummary::new(1, 0), HoldingSummary::new(0, 1), none]
+        );
+        assert_eq!(
+            mirror.flights[&FiringId::new(1)].limits,
+            FiringLimits {
+                room_reserved: vec![
+                    RoomReservedSummary::new(LimitPlace::Own(CRANE), 1),
+                    RoomReservedSummary::new(
+                        LimitPlace::Carried {
+                            nested_id: "17".into(),
+                            name: "Orders In".into()
+                        },
+                        1
+                    ),
+                ],
+                left_behind: vec![LeftBehindSummary::new(
+                    "parcels",
+                    2,
+                    LimitPlace::Own(CRANE),
+                    LimitSummary::Room
+                )],
+            }
+        );
+
+        mirror.apply_enabled(
+            &serde_json::from_value(json!({
+                "Lift": {"enabling_degree": 0, "waiting_for_free_token": false,
+                         "firable": false, "waiting_for_thread": false,
+                         "held_back": {"limit": "minimum", "arc": "parcels", "place": "Pile"}},
+                "Park": {"enabling_degree": 1, "waiting_for_free_token": false,
+                         "firable": true, "waiting_for_thread": false},
+            }))
+            .expect("the entries read"),
+            None,
+        );
+        let held_back = |mirror: &Mirror, t: u32| {
+            mirror
+                .transition_summary(TransitionId::new(t))
+                .expect("a transition")
+                .held_back
+        };
+        assert_eq!(
+            held_back(&mirror, 0),
+            Some(HeldBackSummary::new(
+                LimitSummary::Minimum,
+                "parcels",
+                LimitPlace::Own(PILE)
+            ))
+        );
+        assert_eq!(held_back(&mirror, 1), None, "cleared");
+
+        mirror
+            .apply(told(
+                "landed",
+                6,
+                json!({"firing": 1, "transition": "Lift", "duration_ms": 1.0,
+                       "produced": [{"arc": "lifted", "place": "Crane", "id": "1",
+                                     "label": "p1"}]}),
+            ))
+            .expect("it applies");
+        assert_eq!(holdings(&mirror), [none; 3], "given back as it lands");
+
+        mirror
+            .apply(told("launched", 7, lift(2, "2")))
+            .expect("it applies");
+        mirror
+            .apply(told(
+                "failed",
+                8,
+                json!({"firing": 2, "transition": "Lift", "kind": "body", "error": "boom",
+                       "put_back": [{"arc": "parcels", "place": "Pile", "id": "2"}]}),
+            ))
+            .expect("it applies");
+        assert_eq!(holdings(&mirror), [none; 3], "given back as it fails");
+
+        // Reserved, then launched: the launch tells nothing of its own.
+        let mut reserved = lift(3, "3");
+        reserved["reserved_at"] = reserved["launched_at"].take();
+        mirror
+            .apply(told("reserved", 9, reserved))
+            .expect("it applies");
+        mirror
+            .apply(told(
+                "launched",
+                10,
+                json!({"firing": 3, "transition": "Lift",
+                       "launched_at": "2026-12-08T10:00:00.000Z"}),
+            ))
+            .expect("it applies");
+        assert_eq!(
+            holdings(&mirror),
+            [HoldingSummary::new(1, 0), HoldingSummary::new(0, 1), none]
+        );
+        assert_eq!(
+            mirror.flights[&FiringId::new(3)].limits.left_behind.len(),
+            1
+        );
+    }
+
+    /// A token a launch took keeps its slot among the others of its place,
+    /// whatever their ids, and a failure puts it back there. A token passed
+    /// on back to its place stands where it stood, since it never left;
+    /// one passed on to another place is the newest there under its id, and
+    /// its old slot is given up.
+    #[test]
+    fn a_launch_keeps_a_tokens_slot_until_its_firing_lands_or_fails() {
+        let mut mirror = place_a(&["5", "2", "7"], 3);
+        mirror
+            .apply(told("launched", 1, take(1, "2")))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 0), [5, 7]);
+        let came = json!({"place": "A", "id": "1", "label": "token 1"});
+        mirror.apply(told("added", 2, came)).expect("applies");
+        mirror
+            .apply(told("failed", 3, put_back(1, "2")))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 0), [5, 2, 7, 1], "back in its slot");
+
+        // Passed on back to its place, beside a new token: where it stood,
+        // and the new one the newest.
+        mirror
+            .apply(told("launched", 4, take(2, "2")))
+            .expect("applies");
+        let back = land(2, &[("A", "3"), ("A", "2")]);
+        mirror.apply(told("landed", 5, back)).expect("applies");
+        assert_eq!(ids(&mirror, 0), [5, 2, 7, 1, 3]);
+        mirror
+            .apply(told("launched", 6, take(3, "5")))
+            .expect("applies");
+        mirror
+            .apply(told("landed", 7, land(3, &[("A", "5")])))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 0), [5, 2, 7, 1, 3], "the front slot too");
+
+        // Passed on to another place: the newest there, its slot here gone.
+        mirror
+            .apply(told("launched", 8, take(4, "2")))
+            .expect("applies");
+        mirror
+            .apply(told("landed", 9, land(4, &[("B", "2")])))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 0), [5, 7, 1, 3]);
+        assert_eq!(ids(&mirror, 1), [2]);
+        assert_eq!(mirror.place(PlaceId::new(0)).map(|a| a.count), Some(4));
+        assert_eq!(
+            mirror.place(PlaceId::new(0)).map(|a| a.slots.len()),
+            Some(4),
+            "no slot left over"
+        );
+    }
+
+    /// Two firings of one transition in flight at once: each landing or
+    /// failure is paired with its own launch by the firing's id, so a
+    /// failure puts back what its own launch took, with its label, and the
+    /// transition stays in flight while the other firing is.
+    #[test]
+    fn each_landing_or_failure_is_paired_with_its_launch_by_the_firings_id() {
+        let mut mirror = place_a(&["5", "2", "7"], 3);
+        let t = TransitionId::new(0);
+        let in_flight = |mirror: &Mirror| mirror.transition(t).map(|t| t.in_flight);
+        mirror
+            .apply(told("launched", 1, take(1, "5")))
+            .expect("applies");
+        mirror
+            .apply(told("launched", 2, take(2, "2")))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 0), [7]);
+        assert_eq!(
+            mirror.apply(told("failed", 3, put_back(1, "5"))),
+            Ok(Applied { queued: 1 }),
+            "the first firing's own token, known"
+        );
+        assert_eq!(ids(&mirror, 0), [5, 7], "back in its slot");
+        assert_eq!(
+            mirror
+                .record_of(PlaceId::new(0), TokenId::new(5))
+                .map(|token| token.label.as_str()),
+            Some("token 5"),
+            "with its label"
+        );
+        assert_eq!(in_flight(&mirror), Some(true), "the second is in flight");
+        mirror
+            .apply(told("landed", 4, land(2, &[("B", "2")])))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 1), [2]);
+        assert_eq!(in_flight(&mirror), Some(false));
+        let ended: Vec<(FiringId, TransitionId)> = mirror
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Failed {
+                    firing, transition, ..
+                }
+                | Event::Landed {
+                    firing, transition, ..
+                } => Some((*firing, *transition)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, [(FiringId::new(1), t), (FiringId::new(2), t)]);
+    }
+
+    /// The mirror starts from the counts the state gives and counts on from
+    /// each moment, as the runner's progress does (protocol §5.2, §5.4): a
+    /// launch, a landing and a failure each add one to their own count, on
+    /// the firing's transition and on the net. Only a landing names the last
+    /// landed transition: a failure, a cancelled one too, leaves the name
+    /// the state gave, and reaches the view as cancelled.
+    #[test]
+    fn each_moment_moves_its_count_and_only_a_landing_the_last_landed() {
+        let state: State = wire::decode(
+            "get_state",
+            json!({
+                "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+                "marking_version": 0, "running": false,
+                "topology": {
+                    "places": [place("A"), place("B")],
+                    "tie_break": "first_declared",
+                    "transitions": [transition("T"), transition("U")],
+                    "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                              "does": "take"},
+                             {"name": "b", "place": "B", "transition": "T", "direction": "out", "count": 1},
+                             {"name": "b", "place": "B", "transition": "U", "direction": "in",
+                              "does": "take"}],
+                },
+                "transitions": {
+                    "T": {"switched_on": true, "enabled": true, "reserved": [], "in_flight": [], "between_tries": [],
+                          "enabling_degree": 1, "waiting_for_free_token": false,
+                          "firable": true, "waiting_for_thread": false,
+                          "counts": {"reserved": 3, "launched": 3, "landed": 2, "failed": 1}},
+                    "U": {"switched_on": true, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                          "enabling_degree": 0, "waiting_for_free_token": false,
+                          "firable": false, "waiting_for_thread": false,
+                          "counts": {"reserved": 2, "launched": 2, "landed": 2, "failed": 0}},
+                },
+                "marking": {"places": {"A": {"count": 2, "tokens": [
+                    {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
+                "progress": {"counts": {"reserved": 5, "launched": 5, "landed": 4, "failed": 1},
+                             "last_landed": "U", "last_progress_at": "2026-12-06T10:00:00Z"},
+                "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            }),
+        )
+        .expect("the state reads");
+        let mut mirror = Mirror::from_state(state).expect("the mirror builds");
+        let counts = |launched, landed, failed| Counts {
+            reserved: launched,
+            launched,
+            landed,
+            failed,
+        };
+        let (t, u) = (TransitionId::new(0), TransitionId::new(1));
+        let of = |mirror: &Mirror, transition| mirror.transition(transition).map(|t| t.counts);
+        assert_eq!(mirror.progress.counts, counts(5, 4, 1));
+        assert_eq!(of(&mirror, t), Some(counts(3, 2, 1)));
+        assert_eq!(of(&mirror, u), Some(counts(2, 2, 0)));
+
+        mirror
+            .apply(told("launched", 1, take(7, "1")))
+            .expect("applies");
+        assert_eq!(mirror.progress.counts, counts(6, 4, 1));
+        assert_eq!(of(&mirror, t), Some(counts(4, 2, 1)));
+        let mut cancelled = put_back(7, "1");
+        cancelled["kind"] = json!("cancelled");
+        mirror.apply(told("failed", 2, cancelled)).expect("applies");
+        assert_eq!(mirror.progress.counts, counts(6, 4, 2));
+        assert_eq!(of(&mirror, t), Some(counts(4, 2, 2)));
+        assert_eq!(
+            mirror.progress.last_landed.as_deref(),
+            Some("U"),
+            "a failure moves no landing"
+        );
+        assert_eq!(ids(&mirror, 0), [1, 2], "its token back");
+        assert!(matches!(
+            mirror.events.last(),
+            Some(Event::Failed {
+                kind: FailureKind::Cancelled,
+                ..
+            })
+        ));
+
+        mirror
+            .apply(told("launched", 3, take(8, "2")))
+            .expect("applies");
+        mirror
+            .apply(told("landed", 4, land(8, &[("B", "3")])))
+            .expect("applies");
+        assert_eq!(mirror.progress.counts, counts(7, 5, 2));
+        assert_eq!(of(&mirror, t), Some(counts(5, 3, 2)));
+        assert_eq!(of(&mirror, u), Some(counts(2, 2, 0)), "U's own, unmoved");
+        assert_eq!(mirror.progress.last_landed.as_deref(), Some("T"));
+    }
+
+    /// A transition's inline and real-time limit are kept, a limit that is
+    /// no limit as not said, and a transition that leaves either out is
+    /// refused, naming it; the state's abandoned functions are kept by
+    /// their transitions, with why and when, one of a transition the net
+    /// does not have skipped. A failure out of time is told as the core's;
+    /// one that says its function was abandoned adds it, with why and its
+    /// launch, and no state is read again; `function_returned` drops it
+    /// and moves the version.
+    #[test]
+    fn the_limit_inline_and_the_abandoned_functions_are_kept() {
+        let whole = json!({
+            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("A"), place("B")],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition_with("T", json!({"inline": false, "waits_for_launch": false, "real_time_limit": 0.05, "tries": 1, "switched_off_when_failed": false})),
+                    transition_with("U", json!({"inline": true, "waits_for_launch": false, "real_time_limit": -1.0, "tries": 1, "switched_off_when_failed": false})),
+                    transition("V"),
+                ],
+                "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                          "does": "take"},
+                         {"name": "b", "place": "B", "transition": "T", "direction": "out", "count": 1}],
+            },
+            "transitions": {},
+            "marking": {"places": {"A": {"count": 1, "tokens": [
+                {"id": "1", "label": "one"}]}}},
+            "progress": no_progress(),
+            "abandoned": [{"firing": 2, "transition": "U", "kind": "cancelled",
+                           "launched_at": "2026-12-08T10:00:00.000Z"},
+                          {"firing": 9, "transition": "Gone", "kind": "timed_out",
+                           "launched_at": "2026-12-08T10:00:00.000Z"}],
+            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        });
+        let state: State = wire::decode("get_state", whole.clone()).expect("the state reads");
+        let mut mirror = Mirror::from_state(state).expect("the mirror builds");
+        let (t, u) = (TransitionId::new(0), TransitionId::new(1));
+        let read = |id| {
+            let summary = mirror.transition_summary(id).expect("a transition");
+            (summary.inline, summary.real_time_limit)
+        };
+        assert_eq!(read(t), (Some(false), Some(Duration::from_millis(50))));
+        assert_eq!(read(u), (Some(true), None), "a limit below zero is none");
+        for field in ["inline", "real_time_limit"] {
+            let mut bare = whole.clone();
+            bare["topology"]["transitions"][2]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            let refused = wire::decode::<State>("get_state", bare).expect_err("not said: refused");
+            assert!(refused.contains(&format!("`{field}`")), "{refused}");
+        }
+        let ten = crate::clock::parse("2026-12-08T10:00:00.000Z");
+        let abandoned = |firing: u64, transition, kind| AbandonedFiring {
+            kind: Some(kind),
+            launched_at: ten,
+            ..AbandonedFiring::new(FiringId::new(firing), transition)
+        };
+        assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
+
+        // Out of time, its body returned late: told, and nothing abandoned.
+        mirror
+            .apply(told("launched", 1, take(3, "1")))
+            .expect("applies");
+        let mut late = put_back(3, "1");
+        late["kind"] = json!("timed_out");
+        mirror.apply(told("failed", 2, late)).expect("applies");
+        assert!(matches!(
+            mirror.events.last(),
+            Some(Event::Failed {
+                kind: FailureKind::TimedOut,
+                abandoned: false,
+                ..
+            })
+        ));
+        assert_eq!(ids(&mirror, 0), [1], "its token back");
+        assert_eq!(mirror.abandoned.len(), 1, "nothing abandoned");
+
+        // Out of time, its function still running: listed at once, with
+        // why and its launch, and its token held.
+        let mut launch = take(4, "1");
+        launch["launched_at"] = json!("2026-12-08T10:00:00.000Z");
+        mirror.apply(told("launched", 3, launch)).expect("applies");
+        let mut late = put_back(4, "1");
+        late["kind"] = json!("timed_out");
+        late["abandoned"] = json!(true);
+        mirror.apply(told("failed", 4, late)).expect("applies");
+        assert!(matches!(
+            mirror.events.last(),
+            Some(Event::Failed {
+                kind: FailureKind::TimedOut,
+                abandoned: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            mirror.abandoned,
+            [
+                abandoned(2, u, FailureKind::Cancelled),
+                abandoned(4, t, FailureKind::TimedOut)
+            ],
+            "listed without a read of the state"
+        );
+        let firing_four = wire::Holder {
+            firing: 4,
+            transition: "T".into(),
+            nested_id: None,
+            reserved: false,
+            between_tries: false,
+        };
+        assert_eq!(
+            mirror.holders_of(PlaceId::new(0), TokenId::new(1)),
+            [firing_four],
+            "the token put back is held until its function returns"
+        );
+
+        // A state at the same version lists the same: nothing moves.
+        let again: State = wire::decode(
+            "get_state",
+            json!({
+                "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+                "marking_version": 4, "running": false,
+                "topology": {"places": [], "transitions": [], "arcs": [],
+                             "tie_break": "first_declared"},
+                "transitions": {},
+                "marking": {"places": {"A": {"count": 1, "tokens": []}}},
+                "progress": no_progress(),
+                "abandoned": [{"firing": 2, "transition": "U", "kind": "cancelled",
+                               "launched_at": "2026-12-08T10:00:00.000Z"},
+                              {"firing": 4, "transition": "T", "kind": "timed_out",
+                               "launched_at": "2026-12-08T10:00:00.000Z"}],
+                "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            }),
+        )
+        .expect("the state reads");
+        assert!(!mirror.reconcile(&again), "nothing moved");
+
+        let applied = mirror
+            .apply(told(
+                "function_returned",
+                5,
+                json!({"firing": 4, "transition": "T"}),
+            ))
+            .expect("applies");
+        assert_eq!(applied.queued, 0, "nothing to draw");
+        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
+        assert!(
+            mirror
+                .holders_of(PlaceId::new(0), TokenId::new(1))
+                .is_empty(),
+            "free once it returned"
+        );
+        assert!(matches!(
+            mirror.apply(told(
+                "function_returned",
+                7,
+                json!({"firing": 2, "transition": "U"})
+            )),
+            Err(Gap::Version {
+                expected: 6,
+                got: 7
+            })
+        ));
+        // One of a transition the net does not have is dropped by its
+        // firing, with no gap.
+        mirror
+            .abandoned
+            .push(abandoned(9, u, FailureKind::TimedOut));
+        mirror
+            .apply(told(
+                "function_returned",
+                6,
+                json!({"firing": 9, "transition": "Gone"}),
+            ))
+            .expect("no gap");
+        assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
+    }
+
+    /// A try that fails while tries remain keeps its firing, between tries:
+    /// out of flight, its token taken drawn where it stood and the token it
+    /// reads held by it as between tries. A try out of time whose function
+    /// runs on is listed abandoned until its return, which frees nothing the
+    /// firing still holds; its next try's launch holds them as in flight
+    /// again, and its landing lets them go. Each is told as the core's
+    /// event, and moves the version.
+    #[test]
+    fn a_firing_between_tries_keeps_what_it_holds_through_its_abandoned_try() {
+        let whole = json!({
+            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("A"), place("B"), place("C")],
+                "tie_break": "first_declared",
+                "transitions": [transition_with("T", json!({"tries": 2,
+                    "wait_between_tries": {"function": "after", "length": 0.0}}))],
+                "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                          "does": "take"},
+                         {"name": "b", "place": "B", "transition": "T", "direction": "in",
+                          "does": "read"},
+                         {"name": "c", "place": "C", "transition": "T", "direction": "out",
+                          "count": 1}],
+            },
+            "transitions": {},
+            "marking": {"places": {"A": {"count": 1, "tokens": [{"id": "1", "label": "one"}]},
+                                   "B": {"count": 1, "tokens": [{"id": "2", "label": "two"}]}}},
+            "progress": no_progress(),
+            "abandoned": [],
+            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        });
+        let state: State = wire::decode("get_state", whole).expect("the state reads");
+        let mut mirror = Mirror::from_state(state).expect("the mirror builds");
+        let (t, a, b) = (TransitionId::new(0), PlaceId::new(0), PlaceId::new(1));
+        let holder = |between_tries| wire::Holder {
+            firing: 3,
+            transition: "T".into(),
+            nested_id: None,
+            reserved: false,
+            between_tries,
+        };
+        mirror
+            .apply(told(
+                "launched",
+                1,
+                json!({"firing": 3, "transition": "T", "launched_at": "2026-12-08T10:00:00.000Z",
+                       "tokens": [{"arc": "a", "place": "A", "id": "1", "does": "take"},
+                                  {"arc": "b", "place": "B", "id": "2", "does": "read"}]}),
+            ))
+            .expect("applies");
+        mirror
+            .apply(told(
+                "try_failed",
+                2,
+                json!({"firing": 3, "transition": "T", "try_number": 1, "kind": "timed_out",
+                       "error": "too slow", "next_try_at": "2026-12-08T10:00:00.000Z",
+                       "abandoned": true}),
+            ))
+            .expect("applies");
+        assert!(matches!(
+            mirror.events.last(),
+            Some(Event::TryFailed {
+                kind: FailureKind::TimedOut,
+                try_number: 1,
+                abandoned: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            (
+                mirror.in_flight_count(),
+                mirror.between_tries_count(),
+                mirror.transition(t).map(|record| record.in_flight)
+            ),
+            (0, 1, Some(false))
+        );
+        assert_eq!(
+            mirror.drawn_tokens(a),
+            [TokenId::new(1)],
+            "drawn where it stood"
+        );
+        assert_eq!(
+            mirror.reservation_of(a, TokenId::new(1)),
+            Some((FiringId::new(3), t, true))
+        );
+        assert_eq!(mirror.holders_of(b, TokenId::new(2)), [holder(true)]);
+        assert_eq!(
+            mirror
+                .abandoned
+                .iter()
+                .map(|each| (each.firing.get(), each.kind))
+                .collect::<Vec<_>>(),
+            [(3, Some(FailureKind::TimedOut))]
+        );
+
+        mirror
+            .apply(told(
+                "function_returned",
+                3,
+                json!({"firing": 3, "transition": "T"}),
+            ))
+            .expect("applies");
+        assert!(mirror.abandoned.is_empty());
+        assert_eq!(
+            mirror.holders_of(b, TokenId::new(2)),
+            [holder(true)],
+            "still held by the firing between tries"
+        );
+
+        mirror
+            .apply(told(
+                "try_launched",
+                4,
+                json!({"firing": 3, "transition": "T", "try_number": 2,
+                       "launched_at": "2026-12-08T10:00:01.000Z"}),
+            ))
+            .expect("applies");
+        assert!(matches!(
+            mirror.events.last(),
+            Some(Event::TryLaunched { try_number: 2, .. })
+        ));
+        assert_eq!(
+            (mirror.in_flight_count(), mirror.between_tries_count()),
+            (1, 0)
+        );
+        assert!(mirror.drawn_tokens(a).is_empty(), "in again");
+        assert_eq!(mirror.holders_of(b, TokenId::new(2)), [holder(false)]);
+        assert_eq!(mirror.flights[&FiringId::new(3)].try_number, 2);
+
+        mirror
+            .apply(told(
+                "landed",
+                5,
+                json!({"firing": 3, "transition": "T", "duration_ms": 1.0,
+                       "produced": [{"arc": "c", "place": "C", "id": "1", "label": "one"}]}),
+            ))
+            .expect("applies");
+        assert!(mirror.holders_of(b, TokenId::new(2)).is_empty());
+        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(
+            mirror.transition(t).map(|record| record.counts.launched),
+            Some(1)
+        );
+    }
+
+    /// Each transition's auto-concurrency and priority are kept from the
+    /// topology, an auto-concurrency that is not at least 1 and a priority
+    /// of `null` as not said, and a transition that leaves either out is
+    /// refused, naming it; its enabling degree, waiting and firable are
+    /// kept from the state; each
+    /// `enabled` then sets those of the transitions it names, enabled while
+    /// either of the first two is said, firable while it says so, and
+    /// leaves the others as they were.
+    #[test]
+    fn an_enabled_is_applied_as_changes_onto_the_state() {
+        let whole = json!({
+            "protocol_version": 3, "runtime": "python", "net": "n", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {"places": [], "arcs": [], "transitions": [
+                transition_with("T", json!({"auto_concurrency": 2, "priority": 1.0})),
+                transition_with("U", json!({"auto_concurrency": 1, "priority": "urgency"})),
+                transition_with("V", json!({"auto_concurrency": 0, "priority": null})),
+                transition_with("W", json!({"auto_concurrency": 0, "priority": 0.0})),
+            ], "tie_break": "first_declared"},
+            "transitions": {
+                "T": {"switched_on": true, "enabled": true,
+                      "reserved": [], "between_tries": [], "in_flight": [{"firing": 1, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []}],
+                      "enabling_degree": 1, "waiting_for_free_token": false,
+                      "firable": true, "waiting_for_thread": false, "priority": 1.0,
+                      "counts": {"reserved": 1, "launched": 1, "landed": 0, "failed": 0}},
+                "U": {"switched_on": true, "enabled": true, "reserved": [], "in_flight": [], "between_tries": [],
+                      "enabling_degree": 0, "waiting_for_free_token": true,
+                      "firable": false, "waiting_for_thread": false, "priority": 0.5,
+                      "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
+                "V": {"switched_on": true, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                      "enabling_degree": 0, "waiting_for_free_token": false,
+                      "firable": false, "waiting_for_thread": false, "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
+            },
+            "marking": {"places": {}},
+            "progress": {"counts": {"reserved": 1, "launched": 1, "landed": 0, "failed": 0},
+                         "last_landed": null, "last_progress_at": null},
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        });
+        for field in ["auto_concurrency", "priority"] {
+            let mut bare = whole.clone();
+            bare["topology"]["transitions"][2]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            let refused = wire::decode::<State>("get_state", bare).expect_err("not said: refused");
+            assert!(refused.contains(&format!("`{field}`")), "{refused}");
+        }
+        let state: State = wire::decode("get_state", whole).expect("the state reads");
+        let mut mirror = Mirror::from_state(state).expect("the mirror builds");
+        let [t, u, v, w] = [0, 1, 2, 3].map(TransitionId::new);
+        let read = |mirror: &Mirror, id| {
+            let summary = mirror.transition_summary(id).expect("a transition");
+            (
+                summary.auto_concurrency,
+                summary.enabling_degree,
+                summary.waiting_for_free_token,
+            )
+        };
+        assert_eq!(read(&mirror, t), (Some(2), 1, false));
+        assert_eq!(read(&mirror, u), (Some(1), 0, true));
+        assert_eq!(read(&mirror, v), (None, 0, false), "not said");
+        assert_eq!(read(&mirror, w), (None, 0, false), "0 lets nothing fire");
+        assert_eq!(mirror.enabled(), [t, u]);
+        assert_eq!(mirror.firable(), [t], "U enabled and held back");
+        let declared = |id| {
+            mirror
+                .transition_summary(id)
+                .expect("a transition")
+                .priority
+        };
+        assert_eq!(declared(t), Some(PrioritySummary::Number(1.0)));
+        assert_eq!(
+            declared(u),
+            Some(PrioritySummary::Function {
+                name: "urgency".into()
+            })
+        );
+        assert_eq!(declared(v), None, "not said");
+        assert_eq!(declared(w), Some(PrioritySummary::Number(0.0)));
+
+        let told = |changes: &[(&str, u32, bool, bool)]| -> BTreeMap<String, Enabling> {
+            changes
+                .iter()
+                .map(
+                    |&(name, enabling_degree, waiting_for_free_token, firable)| {
+                        (
+                            name.to_string(),
+                            Enabling {
+                                enabling_degree,
+                                waiting_for_free_token,
+                                firable,
+                                ..Enabling::default()
+                            },
+                        )
+                    },
+                )
+                .collect()
+        };
+        let stamp = mirror.enabled_stamp;
+        mirror.apply_enabled(&told(&[("T", 2, false, true)]), None);
+        assert_eq!(read(&mirror, t), (Some(2), 2, false));
+        assert_eq!(read(&mirror, u), (Some(1), 0, true), "U as it was");
+        assert_eq!(mirror.enabled(), [t, u]);
+        assert_eq!(mirror.firable(), [t]);
+        assert!(mirror.enabled_stamp > stamp, "the enabled set moved");
+
+        let stamp = mirror.enabled_stamp;
+        mirror.apply_enabled(&told(&[("T", 2, false, false), ("U", 0, true, true)]), None);
+        assert_eq!(mirror.enabled(), [t, u], "firable alone changed");
+        assert_eq!(mirror.firable(), [u], "T held back now, U firable");
+        assert!(mirror.enabled_stamp > stamp, "the firable set moved");
+
+        mirror.apply_enabled(
+            &told(&[
+                ("U", 0, false, false),
+                ("V", 1, false, true),
+                ("Gone", 1, false, true),
+            ]),
+            None,
+        );
+        assert_eq!(read(&mirror, u), (Some(1), 0, false));
+        assert_eq!(read(&mirror, v), (None, 1, false));
+        assert_eq!(read(&mirror, t), (Some(2), 2, false), "T as it was");
+        assert_eq!(mirror.enabled(), [t, v]);
+        assert_eq!(mirror.firable(), [v]);
+        assert!(
+            mirror.kept_shape().firable().is_empty(),
+            "a kept shape has nothing firable"
+        );
+    }
+
+    /// A mirror of a net in process keeps each transition's inline and
+    /// limit, and the functions the net abandoned.
+    #[test]
+    fn a_net_in_process_is_read_with_its_limits_and_abandoned_functions() {
+        use petritype::{Lent, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        let dry = b
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (shelf.named("pot").passing_on("pot"),),
+                |pot: Lent<u32>| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    (pot.pass_on(),)
+                },
+            )
+            .real_time_limit(Duration::from_millis(10))
+            .id();
+        let glaze = b
+            .transition(
+                "Glaze",
+                (TakeArc::new(shelf).named("pot"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .inline()
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let fired = net
+            .fire_with(dry, petritype::Launch::WAIT)
+            .expect("Dry launches")
+            .expect("named");
+        assert!(
+            fired
+                .outcome()
+                .and_then(petritype::Outcome::failure)
+                .is_some(),
+            "out of time"
+        );
+        let mirror = Mirror::from_local(&net, "workshop");
+        let read = |id| {
+            let summary = mirror.transition_summary(id).expect("a transition");
+            (summary.inline, summary.real_time_limit)
+        };
+        assert_eq!(read(dry), (Some(false), Some(Duration::from_millis(10))));
+        assert_eq!(
+            read(glaze),
+            (Some(true), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
+        );
+        assert_eq!(
+            mirror.abandoned,
+            [AbandonedFiring {
+                kind: Some(FailureKind::TimedOut),
+                launched_at: net.abandoned()[0].launched_at.into(),
+                ..AbandonedFiring::new(FiringId::new(1), dry)
+            }],
+            "why, and when its firing was launched"
+        );
+    }
+
+    /// `T` taking from `A` and reading from `B` into `C`, and `U` taking
+    /// from `A`, as a state of `n` gives them, with `transitions`' states
+    /// and the marking `marking`.
+    fn reader_state(transitions: Value, marking: Value) -> State {
+        let mut state = state_of(
+            "n",
+            4,
+            json!({
+                "places": [place("A"), place("B"), place("C")],
+                "tie_break": "first_declared",
+                "transitions": [transition("T"), transition("U")],
+                "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                          "does": "take"},
+                         {"name": "r", "place": "B", "transition": "T", "direction": "in",
+                          "does": "read"},
+                         {"name": "c", "place": "C", "transition": "T", "direction": "out", "count": 1},
+                         {"name": "u", "place": "A", "transition": "U", "direction": "in",
+                          "does": "take"}],
+            }),
+            marking,
+        );
+        state["transitions"] = transitions;
+        wire::decode("get_state", state).expect("the state reads")
+    }
+
+    /// A transition's state with `in_flight`, counted launched as many.
+    fn flying(in_flight: Value) -> Value {
+        let launched = in_flight.as_array().map_or(0, Vec::len);
+        json!({"switched_on": true, "enabled": false, "reserved": [], "between_tries": [], "in_flight": in_flight,
+               "enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+               "waiting_for_thread": false,
+               "counts": {"reserved": launched, "launched": launched, "landed": 0, "failed": 0}})
+    }
+
+    /// A transition's state with the firing `firing` reserved, taking
+    /// nothing.
+    fn reserving(firing: u64) -> Value {
+        json!({"switched_on": true, "enabled": false,
+               "reserved": [{"firing": firing, "reserved_at": "2026-12-08T10:00:00.000Z",
+                             "tokens": []}],
+               "in_flight": [], "between_tries": [], "enabling_degree": 0, "waiting_for_free_token": false,
+               "firable": false, "waiting_for_thread": false,
+               "counts": {"reserved": 1, "launched": 0, "landed": 0, "failed": 0}})
+    }
+
+    /// A firing the state lists reserved is reserved in the mirror, not in
+    /// flight, and its transition not in flight; a heartbeat whose count
+    /// of reservations, of firings in flight or of those between tries
+    /// differs from the mirror's disagrees, so that the state is read
+    /// again.
+    #[test]
+    fn a_reservation_from_the_state_is_kept_apart_and_a_heartbeat_that_miscounts_it_disagrees() {
+        let mut mirror = Mirror::from_state(reader_state(json!({"T": reserving(7)}), json!({})))
+            .expect("the mirror builds");
+        assert_eq!((mirror.reserved_count(), mirror.in_flight_count()), (1, 0));
+        let reserved: Vec<(u64, u32)> = mirror
+            .firings_reserved()
+            .iter()
+            .map(|(firing, t, _)| (firing.get(), t.index()))
+            .collect();
+        assert_eq!(reserved, [(7, 0)]);
+        assert!(mirror.firings_in_flight().is_empty());
+        assert!(
+            !mirror
+                .transition(TransitionId::new(0))
+                .expect("T")
+                .in_flight
+        );
+        let beat = |reserved, in_flight, between_tries| {
+            Heartbeat::of((reserved, in_flight, between_tries), 0, None, 4)
+        };
+        mirror.set_heartbeat(beat(1, 0, 0));
+        assert!(!mirror.heartbeat_disagrees(), "the same counts");
+        mirror.set_heartbeat(beat(0, 0, 0));
+        assert!(
+            mirror.heartbeat_disagrees(),
+            "a reservation it does not count"
+        );
+        mirror.set_heartbeat(beat(0, 1, 0));
+        assert!(mirror.heartbeat_disagrees(), "counted in flight instead");
+        mirror.set_heartbeat(beat(0, 0, 1));
+        assert!(
+            mirror.heartbeat_disagrees(),
+            "counted between tries instead"
+        );
+    }
+
+    /// A reader that joins mid-flight has from the state every firing in
+    /// flight: its id, its transition, when it launched, the tokens it took
+    /// with what they look like, and those it reads, held. A failure then
+    /// puts back tokens it never saw launched, with no gap and no read,
+    /// each before the tokens it stood ahead of; a cancelled one counts as
+    /// the library counts it, a failure.
+    #[test]
+    fn a_reader_that_joins_mid_flight_has_every_firing_from_the_state() {
+        let seven = json!({"firing": 7, "transition": "T"});
+        let mirror_state = reader_state(
+            json!({
+                "T": flying(json!([{"firing": 7, "launched_at": "2026-12-08T10:00:00.000Z",
+                    "tokens": [
+                        {"arc": "a", "place": "A", "does": "take", "id": "1", "label": "one"},
+                        {"arc": "r", "place": "B", "does": "read", "id": "3", "label": "three",
+                         "held_by": [seven]}]}])),
+                "U": flying(json!([{"firing": 8, "launched_at": "2026-12-08T10:00:01.000Z",
+                    "tokens": [{"arc": "u", "place": "A", "does": "take", "id": "4",
+                                "label": "four"}]}])),
+            }),
+            json!({"A": {"count": 1, "tokens": [{"id": "2", "label": "two"}]},
+                   "B": {"count": 1, "tokens": [{"id": "3", "label": "three",
+                                                 "held_by": [seven]}]}}),
+        );
+        let mut mirror = Mirror::from_state(mirror_state).expect("the mirror builds");
+        let (t, u) = (TransitionId::new(0), TransitionId::new(1));
+        let (a, b) = (PlaceId::new(0), PlaceId::new(1));
+        assert_eq!(
+            mirror.firings_in_flight(),
+            [
+                (
+                    FiringId::new(7),
+                    t,
+                    crate::clock::parse("2026-12-08T10:00:00.000Z")
+                ),
+                (
+                    FiringId::new(8),
+                    u,
+                    crate::clock::parse("2026-12-08T10:00:01.000Z")
+                ),
+            ]
+        );
+        assert_eq!(mirror.in_flight_count(), 2, "firings, not transitions");
+        let holder = wire::Holder {
+            firing: 7,
+            transition: "T".into(),
+            nested_id: None,
+            reserved: false,
+            between_tries: false,
+        };
+        assert_eq!(mirror.holders_of(b, TokenId::new(3)), [holder]);
+
+        let mut failed = put_back(7, "1");
+        failed["kind"] = json!("body");
+        assert_eq!(
+            mirror.apply(told("failed", 5, failed)),
+            Ok(Applied { queued: 1 }),
+            "no gap"
+        );
+        assert_eq!(ids(&mirror, 0), [1, 2], "back ahead of the token behind it");
+        assert_eq!(mirror.label(a, TokenId::new(1)).as_deref(), Some("one"));
+        assert!(mirror.holders_of(b, TokenId::new(3)).is_empty(), "free");
+        let cancelled = json!({"firing": 8, "transition": "U", "kind": "cancelled",
+                               "error": "cancelled", "put_back": [
+                                   {"arc": "u", "place": "A", "id": "4"}]});
+        assert_eq!(
+            mirror.apply(told("failed", 6, cancelled)),
+            Ok(Applied { queued: 1 })
+        );
+        assert_eq!(ids(&mirror, 0), [1, 4, 2]);
+        assert_eq!(mirror.label(a, TokenId::new(4)).as_deref(), Some("four"));
+        assert!(mirror.firings_in_flight().is_empty());
+
+        // The library counts a cancelled firing as failed, and so does the
+        // mirror: launched once, failed once.
+        let gate = crate::gate::Gate::default();
+        let held = gate.clone();
+        let mut b = petritype::NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(jobs, [1]);
+        b.transition(
+            "U",
+            (petritype::TakeArc::new(jobs).named("u"),),
+            (),
+            move |_: petritype::Lent<u32>| held.wait(),
+        );
+        let mut net = b.build().expect("the net builds");
+        net.fire(TransitionId::new(0))
+            .expect("U launches")
+            .expect("named");
+        net.cancel_in_flight();
+        gate.open();
+        let cancelled_counts = net.transition_counts(TransitionId::new(0));
+        assert_eq!(
+            mirror.transition(u).map(|record| record.counts),
+            Some(cancelled_counts)
+        );
+        assert_eq!(cancelled_counts.failed, 1);
+    }
+
+    /// A token a firing reads is held from its launch to its landing, and
+    /// one an abandoned function keeps, read or put back, until its return
+    /// is told, as the notifications say, with no read of the state.
+    #[test]
+    fn a_token_a_firing_reads_is_held_until_it_lands_or_its_function_returns() {
+        let mut mirror = Mirror::from_state(reader_state(
+            json!({}),
+            json!({"A": {"count": 2, "tokens": [{"id": "1", "label": "one"},
+                                                {"id": "2", "label": "two"}]},
+                   "B": {"count": 1, "tokens": [{"id": "3", "label": "three"}]}}),
+        ))
+        .expect("the mirror builds");
+        let (a, b) = (PlaceId::new(0), PlaceId::new(1));
+        let holder = |firing| {
+            vec![wire::Holder {
+                firing,
+                transition: "T".into(),
+                nested_id: None,
+                reserved: false,
+                between_tries: false,
+            }]
+        };
+        let launch = |firing: u64, taken: &str| {
+            json!({"firing": firing, "transition": "T", "launched_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "a", "place": "A", "id": taken, "does": "take"},
+                              {"arc": "r", "place": "B", "id": "3", "does": "read"}]})
+        };
+        mirror
+            .apply(told("launched", 5, launch(1, "1")))
+            .expect("applies");
+        assert_eq!(mirror.holders_of(b, TokenId::new(3)), holder(1));
+        let landed = json!({"firing": 1, "transition": "T", "produced": [], "duration_ms": 1.0});
+        mirror.apply(told("landed", 6, landed)).expect("applies");
+        assert!(mirror.holders_of(b, TokenId::new(3)).is_empty(), "landed");
+
+        mirror
+            .apply(told("launched", 7, launch(2, "2")))
+            .expect("applies");
+        let mut abandoned = put_back(2, "2");
+        abandoned["kind"] = json!("timed_out");
+        abandoned["abandoned"] = json!(true);
+        mirror.apply(told("failed", 8, abandoned)).expect("applies");
+        assert_eq!(
+            mirror.holders_of(b, TokenId::new(3)),
+            holder(2),
+            "read, kept"
+        );
+        assert_eq!(
+            mirror.holders_of(a, TokenId::new(2)),
+            holder(2),
+            "put back, kept"
+        );
+        mirror
+            .apply(told(
+                "function_returned",
+                9,
+                json!({"firing": 2, "transition": "T"}),
+            ))
+            .expect("applies");
+        assert!(mirror.holders_of(b, TokenId::new(3)).is_empty());
+        assert!(mirror.holders_of(a, TokenId::new(2)).is_empty());
+    }
+
+    /// A heartbeat disagrees with a mirror whose firings in flight or
+    /// abandoned functions number otherwise, at the mirror's version, for a
+    /// net with no net inside it; one at another version, and one of a net
+    /// with a nested place, whose heartbeat counts the nets inside too, do
+    /// not.
+    #[test]
+    fn a_heartbeat_disagrees_only_where_its_counts_can_be_checked() {
+        let mut mirror = Mirror::from_state(reader_state(
+            json!({"T": flying(json!([{"firing": 7, "launched_at": "2026-12-08T10:00:00.000Z",
+                                       "tokens": []}]))}),
+            json!({}),
+        ))
+        .expect("the mirror builds");
+        let beat = |in_flight, abandoned, marking_version| {
+            Heartbeat::of((0, in_flight, 0), abandoned, None, marking_version)
+        };
+        mirror.set_heartbeat(beat(1, 0, 4));
+        assert!(!mirror.heartbeat_disagrees(), "the same counts");
+        for (in_flight, abandoned) in [(0, 0), (2, 0), (1, 1)] {
+            mirror.set_heartbeat(beat(in_flight, abandoned, 4));
+            assert!(mirror.heartbeat_disagrees(), "{in_flight} and {abandoned}");
+        }
+        mirror.set_heartbeat(beat(0, 0, 5));
+        assert!(!mirror.heartbeat_disagrees(), "at another version");
+        mirror.set_heartbeat(beat(0, 0, 4));
+        mirror.places[0].nested = true;
+        assert!(!mirror.heartbeat_disagrees(), "a net that may hold nets");
+    }
+
+    /// A failure's kind is the core's: each word the protocol has to its
+    /// kind, and a word this version does not know to the body's failing.
+    #[test]
+    fn a_failures_kind_reads_as_the_cores() {
+        assert_eq!(failure_kind("body"), FailureKind::Body);
+        assert_eq!(failure_kind("result"), FailureKind::Unplaced);
+        assert_eq!(failure_kind("timed_out"), FailureKind::TimedOut);
+        assert_eq!(failure_kind("cancelled"), FailureKind::Cancelled);
+        assert_eq!(failure_kind("melted"), FailureKind::Body);
+        assert_eq!(failure_kind(""), FailureKind::Body);
+    }
+
+    /// A page lists a place in its order and leaves out a token a launch
+    /// holds: the token keeps a slot right after the last token before it
+    /// that the page lists, and a failure puts it back there.
+    #[test]
+    fn a_page_keeps_the_slot_of_a_token_a_launch_holds() {
+        // `A` holds four, and the state lists three: 9 stands between 2 and
+        // 7, unknown.
+        let mut mirror = place_a(&["5", "2", "7"], 4);
+        mirror
+            .apply(told("launched", 1, take(1, "2")))
+            .expect("applies");
+        let page: PlaceTokens = serde_json::from_value(json!({
+            "place": "A", "marking_version": 1, "count": 3, "offset": 0, "limit": 200,
+            "tokens": [{"id": "5", "label": "token 5"}, {"id": "9", "label": "token 9"},
+                       {"id": "7", "label": "token 7"}],
+            "has_more": false,
+        }))
+        .expect("the page reads");
+        mirror.install_page(PlaceId::new(0), page);
+        assert_eq!(ids(&mirror, 0), [5, 9, 7]);
+        mirror
+            .apply(told("failed", 2, put_back(1, "2")))
+            .expect("applies");
+        assert_eq!(ids(&mirror, 0), [5, 2, 9, 7], "after 5, the last before it");
     }
 
     #[test]
@@ -2915,10 +6804,13 @@ mod tests {
         assert_eq!(mirror.tokens_of(PlaceId::new(0)), [TokenId::new(2)]);
     }
 
-    /// The world of the conformance net `levels` (protocol §11) as a
-    /// remote state gives it at `version`, Ada at the door and Bram in
-    /// level 2's lobby: two tokens of one id, minted by two nets.
-    fn remote_levels(version: u64) -> Mirror {
+    /// `dungeon`, a world written here and served by no runner, as a remote
+    /// state gives it at `version`: shaped as the conformance net `levels`
+    /// (protocol §11), but with no `Leave`, three tokens inside each level
+    /// besides its ports', and labels that are bare names. Ada is at the
+    /// door and Bram in level 2's lobby: two tokens of one id, minted by
+    /// two nets.
+    fn remote_dungeon(version: u64) -> Mirror {
         let hero = |name: &str| json!({"name": name, "type_name": "Hero", "serializable": true});
         let level = |name: &str| {
             json!({"name": name, "type_name": "Level", "subnet": true, "stepping": "inner_first",
@@ -2930,19 +6822,21 @@ mod tests {
                    "ports": {"Lobby": lobby, "Exit Hall": {"count": 0, "tokens": []}}})
         };
         mirror_of(
-            "levels",
+            "dungeon",
             version,
             json!({
                 "places": [hero("Door"), level("Level 1"), level("Level 2"), hero("Outside")],
-                "transitions": [{"name": "Enter"}, {"name": "Climb"}],
-                "edges": [
-                    {"place": "Door", "transition": "Enter", "direction": "in", "kind": "take"},
-                    {"place": "Level 1", "port": "Lobby", "transition": "Enter",
-                     "direction": "out"},
-                    {"place": "Level 1", "port": "Exit Hall", "transition": "Climb",
-                     "direction": "in", "kind": "take"},
-                    {"place": "Level 2", "port": "Lobby", "transition": "Climb",
-                     "direction": "out"},
+                "tie_break": "first_declared",
+                "transitions": [transition("Enter"), transition("Climb")],
+                "arcs": [
+                    {"name": "hero", "place": "Door", "transition": "Enter", "direction": "in",
+                     "does": "take"},
+                    {"name": "hero", "place": "Level 1", "port": "Lobby", "transition": "Enter",
+                     "direction": "out", "count": 1},
+                    {"name": "hero", "place": "Level 1", "port": "Exit Hall", "transition": "Climb",
+                     "direction": "in", "does": "take"},
+                    {"name": "hero", "place": "Level 2", "port": "Lobby", "transition": "Climb",
+                     "direction": "out", "count": 1},
                 ],
             }),
             json!({
@@ -2957,7 +6851,7 @@ mod tests {
 
     #[test]
     fn a_remote_net_numbers_each_port_after_its_box_and_names_it_by_its_pair() {
-        let mirror = remote_levels(4);
+        let mirror = remote_dungeon(4);
         let (door, level_1, lobby_1, exit_1, level_2, lobby_2) = (
             PlaceId::new(0),
             PlaceId::new(1),
@@ -3019,19 +6913,18 @@ mod tests {
         );
         assert_eq!(mirror.subnet_place_of("2"), Some(level_2));
         assert_eq!(
-            mirror.edges[1],
-            EdgeInfo::Output {
+            mirror.arcs[1],
+            ArcSummary::Output {
+                name: "hero".into(),
                 transition: TransitionId::new(0),
                 place: lobby_1,
-                slot: 0
+                count: OutputCount::ONE,
+                passes_on: None,
             }
         );
-        let filter = Filter {
-            places: Some(vec![door, lobby_2]),
-            ..Filter::default()
-        };
+        let query = Query::new().in_places([door, lobby_2]);
         assert_eq!(
-            mirror.filter_json(&filter)["places"],
+            mirror.query_json(&query)["places"],
             json!(["Door", {"place": "Level 2", "port": "Lobby"}])
         );
         let summary = mirror.place_summary(level_1).expect("a summary");
@@ -3043,14 +6936,14 @@ mod tests {
 
     #[test]
     fn a_change_told_across_a_port_moves_the_version_once_by_the_rule() {
-        let mut mirror = remote_levels(4);
+        let mut mirror = remote_dungeon(4);
         let lobby_1 = PlaceId::new(2);
         let put = |id: &str| Told {
             place: lobby_1,
             id: Some(id.to_string()),
             change: Change::Put {
                 label: "Cato".into(),
-                color: None,
+                fill: None,
                 keys: None,
             },
         };
@@ -3109,35 +7002,50 @@ mod tests {
 
     #[test]
     fn the_net_around_a_subnet_counts_what_it_puts_into_its_ports_and_its_events_their_own() {
-        let mut mirror = remote_levels(4);
+        let mut mirror = remote_dungeon(4);
         let inside = |mirror: &Mirror, at: u32| {
             mirror
                 .place(PlaceId::new(at))
                 .and_then(|p| p.subnet.as_ref())
                 .map(|s| s.count)
         };
+        let read = |value: Value| -> Notification { serde_json::from_value(value).expect("reads") };
         // The world's `Enter` into level 1's lobby: one more inside.
-        let enter: Notification = serde_json::from_value(json!({
-            "method": "fired",
-            "params": {"transition": "Enter", "consumed": [["Door", "1"]],
-                       "produced": [[{"place": "Level 1", "port": "Lobby"}, "5", "Ada"]],
-                       "subnet_marking_versions": {"Level 1": 1},
+        let launch = read(json!({
+            "method": "launched",
+            "params": {"firing": 1, "transition": "Enter",
+                       "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Door", "id": "1", "does": "take"}],
                        "marking_version": 5, "running": false},
-        }))
-        .expect("reads");
-        mirror.apply(enter).expect("applied");
+        }));
+        let landing = read(json!({
+            "method": "landed",
+            "params": {"firing": 1, "transition": "Enter",
+                       "produced": [{"arc": "hero", "place": "Level 1", "port": "Lobby",
+                                     "id": "5", "label": "Ada"}],
+                       "subnet_marking_versions": {"Level 1": 1},
+                       "duration_ms": 1.0, "marking_version": 6, "running": false},
+        }));
+        mirror.apply(launch).expect("applied");
+        mirror.apply(landing).expect("applied");
         assert_eq!(inside(&mirror, 1), Some(4));
         assert_eq!(mirror.tokens_of(PlaceId::new(2)), [TokenId::new(5)]);
-        // Level 2's own event: what it puts into its own places counts,
-        // what it puts into a port of a subnet of its own does not.
-        let walk: Notification = serde_json::from_value(json!({
-            "method": "fired",
-            "params": {"transition": "Down", "consumed": [["Lobby", "1"]],
-                       "produced": [[{"place": "Cellar", "port": "Steps"}, "2", "Bram"]],
+        // Level 2's own firing: what it takes from its own places counts,
+        // and what it puts into a port of a subnet of its own does not.
+        let launch = read(json!({
+            "method": "launched",
+            "params": {"firing": 1, "transition": "Down",
+                       "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Lobby", "id": "1", "does": "take"}],
                        "marking_version": 9, "running": false},
-        }))
-        .expect("reads");
-        assert_eq!(mirror.apply_nested("2", &walk), Touch::Nobody);
+        }));
+        let landing = read(json!({
+            "method": "landed",
+            "params": {"firing": 1, "transition": "Down",
+                       "produced": [{"arc": "hero", "place": "Cellar", "port": "Steps",
+                                     "id": "2", "label": "Bram"}],
+                       "duration_ms": 1.0, "marking_version": 10, "running": false},
+        }));
+        assert_eq!(mirror.apply_nested("2", &launch), Touch::Nobody);
+        assert_eq!(mirror.apply_nested("2", &landing), Touch::Nobody);
         assert_eq!(inside(&mirror, 4), Some(2));
     }
 
@@ -3145,14 +7053,19 @@ mod tests {
     /// `Lobby` port, and a token in the world's `Door` and one in each
     /// lobby: three tokens of the same id, minted by three nets.
     fn world() -> Net {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         let level = |hero: &str| {
             let mut b = NetBuilder::new();
             let lobby = b.place::<String>("Lobby");
             let arena = b.place::<String>("Arena");
             b.port(lobby);
             b.seed(lobby, [hero.to_string()]);
-            b.transition("Fight", (TakeEdge(lobby),), (arena,), |h: String| (h,));
+            b.transition(
+                "Fight",
+                (TakeArc::new(lobby).named("hero"),),
+                (arena.named("arena").passing_on("hero"),),
+                |hero: Lent<String>| (hero.pass_on(),),
+            );
             b.build().expect("a level")
         };
         let mut b = NetBuilder::new();
@@ -3162,9 +7075,36 @@ mod tests {
         let two = b.subnet_place("Level 2", level("Cato"));
         let lobby_1 = b.port_of::<String>(one, "Lobby");
         let lobby_2 = b.port_of::<String>(two, "Lobby");
-        b.transition("Enter", (TakeEdge(door),), (lobby_1,), |h: String| (h,));
-        b.transition("Climb", (TakeEdge(lobby_1),), (lobby_2,), |h: String| (h,));
+        b.transition(
+            "Enter",
+            (TakeArc::new(door).named("hero"),),
+            (lobby_1.named("lobby_1").passing_on("hero"),),
+            |hero: Lent<String>| (hero.pass_on(),),
+        );
+        b.transition(
+            "Climb",
+            (TakeArc::new(lobby_1).named("hero"),),
+            (lobby_2.named("lobby_2").passing_on("hero"),),
+            |hero: Lent<String>| (hero.pass_on(),),
+        );
         b.build().expect("a world")
+    }
+
+    /// A mirror of a net in process carries the net's counts and each
+    /// transition's, as the net has them.
+    #[test]
+    fn a_net_in_process_is_read_with_its_counts() {
+        let mut net = world();
+        let (enter, climb) = (TransitionId::new(0), TransitionId::new(1));
+        net.fire_with(enter, petritype::Launch::WAIT)
+            .expect("Enter fires");
+        assert_eq!(net.counts().landed, 1, "the world fired once");
+        let mirror = Mirror::from_local(&net, "world");
+        assert_eq!(mirror.progress.counts, net.counts());
+        let of = |transition| mirror.transition(transition).map(|t| t.counts);
+        assert_eq!(of(enter), Some(net.transition_counts(enter)));
+        assert_eq!(of(enter).map(|counts| counts.landed), Some(1));
+        assert_eq!(of(climb), Some(Counts::default()));
     }
 
     #[test]
@@ -3235,61 +7175,133 @@ mod tests {
         assert!(lobby.port && lobby.kind == PlaceKind::Ordinary);
     }
 
-    /// Whether a net is closed (DESIGN §3.17, protocol §5.1): every net is,
-    /// unless it declares itself open. A mirror of a net in process takes
-    /// the core's answers, `Net::is_closed` and `Net::is_open`: a level,
-    /// which marks its lobby a port, is closed, and so is the world around
-    /// it, which marks none of its own. A mirror of a state takes the
-    /// topology's: no `open` is closed, `open: true` open, and the net
-    /// around a subnet place, whose ports are the subnet's, closed. A kept
-    /// shape keeps both.
+    /// Whether a net is encapsulated (DESIGN §3.17, protocol §5.1): every net
+    /// is, unless it declares itself exposed. A mirror of a net in process
+    /// takes the core's answers, `Net::is_encapsulated` and `Net::is_exposed`:
+    /// a level of `levels`, which marks its lobby and exit hall ports, is
+    /// encapsulated, and so is the world around it, which marks none of its
+    /// own. A mirror of a state takes
+    /// the topology's: no `exposed` is encapsulated, `exposed: true` exposed,
+    /// and the net around a subnet place, whose ports are the subnet's,
+    /// encapsulated. A kept shape keeps both.
     #[test]
-    fn a_mirror_says_whether_its_net_is_closed_or_declared_open() {
-        let net = world();
+    fn a_mirror_says_whether_its_net_is_encapsulated_or_declared_exposed() {
+        let net = crate::levels_net::build_levels().expect("the levels build");
         let around = Mirror::from_local(&net, "world");
-        assert_eq!((around.closed, around.open), (true, false));
+        assert_eq!((around.encapsulated, around.exposed), (true, false));
         let level = net.subnet(PlaceId::new(1)).expect("a subnet");
-        assert!(level.is_closed(), "the core's answer");
+        assert!(level.is_encapsulated(), "the core's answer");
         let inside = Mirror::from_local(level, "Level 1");
-        assert_eq!((inside.closed, inside.open), (true, false));
-        let open_post = {
+        assert_eq!((inside.encapsulated, inside.exposed), (true, false));
+        let exposed_post = {
             let mut b = petritype::NetBuilder::new();
             let inbox = b.place::<String>("Inbox");
             b.place::<String>("Ledger");
             b.port(inbox);
-            b.open();
+            b.exposed();
             b.build().expect("a post")
         };
-        let mirror = Mirror::from_local(&open_post, "");
-        assert_eq!((mirror.closed, mirror.open), (false, true));
+        let mirror = Mirror::from_local(&exposed_post, "");
+        assert_eq!((mirror.encapsulated, mirror.exposed), (false, true));
 
-        let post = |open: Option<bool>| {
+        let post = |exposed: Option<bool>| {
+            let mut inbox = place("Inbox");
+            inbox["port"] = json!(true);
             let mut topology = json!({
-                "places": [{"name": "Inbox", "port": true}, {"name": "Ledger"}],
+                "places": [inbox, place("Ledger")],
+                "transitions": [], "arcs": [], "tie_break": "first_declared",
             });
-            if let Some(open) = open {
-                topology["open"] = json!(open);
+            if let Some(exposed) = exposed {
+                topology["exposed"] = json!(exposed);
             }
             mirror_of("", 0, topology, json!({}))
         };
-        let closed = post(None);
-        assert_eq!((closed.closed, closed.open), (true, false));
+        let encapsulated = post(None);
+        assert_eq!(
+            (encapsulated.encapsulated, encapsulated.exposed),
+            (true, false)
+        );
         let said_false = post(Some(false));
-        assert_eq!((said_false.closed, said_false.open), (true, false));
-        let open = post(Some(true));
-        assert_eq!((open.closed, open.open), (false, true));
-        let kept = closed.kept_shape();
-        assert_eq!((kept.closed, kept.open), (true, false), "kept");
+        assert_eq!((said_false.encapsulated, said_false.exposed), (true, false));
+        let exposed = post(Some(true));
+        assert_eq!((exposed.encapsulated, exposed.exposed), (false, true));
+        let kept = encapsulated.kept_shape();
+        assert_eq!((kept.encapsulated, kept.exposed), (true, false), "kept");
+        let port = |name: &str| {
+            let mut port = place(name);
+            port["port"] = json!(true);
+            port
+        };
+        let level = |name: &str| {
+            json!({"name": name, "type_name": null, "subnet": true, "stepping": "inner_first",
+                   "ports": [port("Lobby"), port("Exit Hall")]})
+        };
         let levels = mirror_of(
             "levels",
             0,
             json!({
-                "places": [{"name": "Door"},
-                           {"name": "Level 1", "subnet": true, "stepping": "inner_first",
-                            "ports": [{"name": "Lobby", "port": true}]}],
+                "places": [place("Door"), level("Level 1"), level("Level 2"), place("Outside")],
+                "transitions": [], "arcs": [], "tie_break": "first_declared",
             }),
             json!({}),
         );
-        assert_eq!((levels.closed, levels.open), (true, false));
+        assert_eq!((levels.encapsulated, levels.exposed), (true, false));
+    }
+
+    /// A `held` line, a state notification of the net it is told of,
+    /// sets who holds the net and the `coming` of each place it names,
+    /// moving the version by one and queuing no event; a place the net
+    /// does not have applies nothing; one that names no place leaves the
+    /// room as it is (protocol §7.1, §12.3).
+    #[test]
+    fn a_held_line_sets_who_holds_the_net_and_the_room_coming() {
+        let mut mirror = depot();
+        let crane = PlaceId::new(1);
+        let coming = |mirror: &Mirror| mirror.place(crane).expect("Crane").holding.coming;
+        let holder = wire::Holder {
+            firing: 7,
+            transition: "Sort".into(),
+            nested_id: None,
+            reserved: true,
+            between_tries: false,
+        };
+        let applied = mirror
+            .apply(told(
+                "held",
+                5,
+                json!({"held_by": [{"firing": 7, "transition": "Sort", "reserved": true}],
+                       "places": [{"place": "Crane", "coming": 1}]}),
+            ))
+            .expect("applies");
+        assert_eq!(applied.queued, 0, "no event");
+        assert_eq!(
+            (mirror.marking_version, &mirror.held_by, coming(&mirror)),
+            (5, &vec![holder.clone()], 1)
+        );
+        assert_eq!(
+            mirror.apply(told(
+                "held",
+                6,
+                json!({"held_by": [], "places": [{"place": "Nowhere", "coming": 0}]}),
+            )),
+            Err(Gap::UnknownName("Nowhere".into()))
+        );
+        assert_eq!(
+            (mirror.marking_version, &mirror.held_by, coming(&mirror)),
+            (5, &vec![holder], 1),
+            "nothing applied"
+        );
+        mirror
+            .apply(told("held", 6, json!({"held_by": []})))
+            .expect("applies");
+        assert_eq!(
+            (
+                mirror.marking_version,
+                mirror.held_by.is_empty(),
+                coming(&mirror)
+            ),
+            (6, true, 1),
+            "let go, its room told by no place"
+        );
     }
 }

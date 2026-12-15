@@ -7,9 +7,11 @@
 //! notification it asks for the net's state once with `get_state
 //! {nested_id}`, keeps what comes for it meanwhile, and from the state's
 //! topology reads every later notification of it into the core's events in
-//! that net's own ids. A change of a subnet's port told by the net around
-//! it is read for the subnet too, as a view of the subnet takes it. Nothing
-//! is sent for a net that never says anything.
+//! that net's own ids. A port is a place of two nets, and a change of it is
+//! told once, by the net it was made through: one told by the net around a
+//! subnet is read for the subnet too, and one told by the subnet for the
+//! net around, as a view of each takes it. Nothing is sent for a net that
+//! never says anything.
 //!
 //! What each line meant for each net goes on the frame's tape
 //! ([`Taped`]), in the order the lines came, which the thumbnail's
@@ -21,7 +23,7 @@
 //! a `nested`'s path tells them ([`Carried`](Taped::Carried)).
 
 use bevy::prelude::*;
-use petritype::{Event, PlaceId, TokenId};
+use petritype::{Event, FiringId, PlaceId, PlacedToken, TokenId};
 use petritype_activity::Standing;
 use serde_json::{Value, json};
 
@@ -30,20 +32,18 @@ use super::mirror::{self, Change, Mirror};
 use super::wire::{self, Notification, PlaceName};
 use super::{PathStep, Pending, RemoteNet, Scope};
 
-/// A token's look as a line gave it: its id, its label, and its colour as
+/// A token's look as a line gave it: its id, its label, and its fill as
 /// the wire spells it.
 pub(crate) type WireLook = (TokenId, String, Option<String>);
-
-/// Tokens put into places, in a net's ids, with their looks.
-type Put = (Vec<(PlaceId, TokenId)>, Vec<WireLook>);
 
 /// The tokens a state lists in each place with their looks, and the nets
 /// each token that holds some holds.
 type Listed = (Vec<(PlaceId, Vec<WireLook>)>, Vec<(TokenId, Vec<String>)>);
 
-/// A change of a port by the port's name: the token's wire id and what
-/// happened to it.
-type PortChange = (String, Option<String>, Change);
+/// A change of a port by the name the net taking it has for the port (its
+/// own name in the subnet, its pair in the net around), the token's wire id
+/// and what happened to it.
+type PortChange = (PlaceName, Option<String>, Change);
 
 /// What one net took from one notification, in its own ids.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -126,10 +126,11 @@ pub(crate) struct Recorded {
 /// One thing that came for a recorded net before its state.
 #[derive(Debug, Clone)]
 enum Early {
-    /// One of its own notifications.
-    Own(Notification),
-    /// Changes of its ports the net around it told, by the port's name, at
-    /// the version given for it.
+    /// One of its own notifications, boxed: a notification is large beside
+    /// the other variant.
+    Own(Box<Notification>),
+    /// Changes of its ports the net on their other side told, at the
+    /// version given for it.
     Told {
         version: u64,
         changes: Vec<PortChange>,
@@ -147,93 +148,173 @@ impl Early {
 
 /// A notification of a net in that net's ids, read by its topology alone,
 /// and the looks of the tokens it put down or changed: `None` for one that
-/// moves no token, or names something the topology does not have.
+/// moves no token and tells of no firing, or names something the topology
+/// does not have. A try failed or launched is told, as a net in process
+/// logs it, and moves no token.
 fn translate(mirror: &Mirror, notification: &Notification) -> Option<(Vec<Event>, Vec<WireLook>)> {
-    let consumed = |entries: &[wire::Consumed]| -> Option<Vec<(PlaceId, TokenId)>> {
-        entries
-            .iter()
-            .map(|entry| {
-                Some((
-                    mirror.resolve_name(&entry.place).ok()?,
-                    mirror::token_id(&entry.id).ok()?,
-                ))
-            })
-            .collect()
-    };
-    let produced = |entries: &[wire::Produced]| -> Option<Put> {
-        let mut put = Vec::new();
-        let mut looks = Vec::new();
-        for entry in entries {
-            let token = mirror::token_id(&entry.id).ok()?;
-            put.push((mirror.resolve_name(&entry.place).ok()?, token));
-            looks.push((token, entry.label.clone(), entry.color.clone()));
-        }
-        Some((put, looks))
-    };
     let place = |place: &str, port: &Option<String>| {
         mirror
             .resolve_name(&PlaceName::of(place, port.as_deref()))
             .ok()
     };
     Some(match notification {
-        Notification::Fired {
+        Notification::Reserved {
+            firing,
             transition,
-            consumed: taken,
-            produced: made,
+            reserved_at,
+            due_at,
+            tokens,
+            times,
             ..
         } => {
-            let (made, looks) = produced(made)?;
-            let event = Event::Fired {
-                transition: mirror.transition_id(transition).ok()?,
-                consumed: consumed(taken)?,
-                produced: made,
+            let transition = mirror.transition_id(transition).ok()?;
+            let tokens = mirror.resolve_tokens(transition, tokens).ok()?;
+            let event = Event::Reserved {
+                firing: FiringId::new(*firing),
+                transition,
+                reserved_at: crate::clock::parse(reserved_at)
+                    .unwrap_or(crate::clock::LaunchTime::UNIX_EPOCH),
+                due_at: due_at.as_deref().and_then(crate::clock::parse),
+                tokens: tokens.into_iter().map(|(token, _)| token).collect(),
+                room_reserved: Vec::new(),
+                left_behind: Vec::new(),
+                times: *times,
             };
-            (vec![event], looks)
+            (vec![event], Vec::new())
         }
         Notification::Launched {
+            firing,
             transition,
-            consumed: taken,
-            ..
-        } => (
-            vec![Event::Launched {
-                transition: mirror.transition_id(transition).ok()?,
-                consumed: consumed(taken)?,
-            }],
-            Vec::new(),
-        ),
-        Notification::Distributed {
-            transition,
-            produced: made,
+            launched_at,
+            due_at,
+            deadline_at,
+            tokens,
+            launch_value,
+            times,
             ..
         } => {
-            let (made, looks) = produced(made)?;
-            let event = Event::Distributed {
-                transition: mirror.transition_id(transition).ok()?,
-                produced: made,
+            let transition = mirror.transition_id(transition).ok()?;
+            let tokens = match tokens {
+                Some(tokens) => Some(
+                    mirror
+                        .resolve_tokens(transition, tokens)
+                        .ok()?
+                        .into_iter()
+                        .map(|(token, _)| token)
+                        .collect(),
+                ),
+                None => None,
+            };
+            let event = Event::Launched {
+                firing: FiringId::new(*firing),
+                transition,
+                launched_at: crate::clock::parse(launched_at)
+                    .unwrap_or(crate::clock::LaunchTime::UNIX_EPOCH),
+                due_at: due_at.as_deref().and_then(crate::clock::parse),
+                deadline_at: deadline_at.as_deref().and_then(crate::clock::parse),
+                tokens,
+                launch_value: launch_value
+                    .as_ref()
+                    .map_or(petritype::control::Value::None, super::wire::launch_value),
+                room_reserved: Vec::new(),
+                left_behind: Vec::new(),
+                times: *times,
+            };
+            (vec![event], Vec::new())
+        }
+        Notification::Landed {
+            firing,
+            transition,
+            produced: made,
+            note,
+            ..
+        } => {
+            let transition = mirror.transition_id(transition).ok()?;
+            let mut produced = Vec::new();
+            let mut looks = Vec::new();
+            for entry in made {
+                let token = mirror::token_id(&entry.id).ok()?;
+                produced.push(PlacedToken {
+                    arc: mirror.arc_index(transition, &entry.arc, true).ok()?,
+                    place: mirror.resolve_name(&entry.place).ok()?,
+                    id: token,
+                });
+                looks.push((token, entry.label.clone(), entry.fill.clone()));
+            }
+            let event = Event::Landed {
+                firing: FiringId::new(*firing),
+                transition,
+                produced,
+                note: note.clone(),
             };
             (vec![event], looks)
         }
         Notification::Failed {
+            firing,
             transition,
+            kind,
             error,
-            restored,
-            consumed: taken,
+            put_back,
+            abandoned,
             ..
-        } => (
-            vec![Event::Failed {
-                transition: mirror.transition_id(transition).ok()?,
-                consumed: consumed(taken)?,
-                restored: *restored,
+        } => {
+            let transition = mirror.transition_id(transition).ok()?;
+            let put_back = mirror.resolve_put_back(transition, put_back).ok()?;
+            let event = Event::Failed {
+                firing: FiringId::new(*firing),
+                transition,
+                kind: mirror::failure_kind(kind),
                 error: error.clone(),
-            }],
-            Vec::new(),
-        ),
+                put_back: put_back.into_iter().map(|(token, _)| token).collect(),
+                abandoned: *abandoned,
+            };
+            (vec![event], Vec::new())
+        }
+        Notification::TryFailed {
+            firing,
+            transition,
+            try_number,
+            kind,
+            error,
+            next_try_at,
+            abandoned,
+            ..
+        } => {
+            let event = Event::TryFailed {
+                firing: FiringId::new(*firing),
+                transition: mirror.transition_id(transition).ok()?,
+                try_number: *try_number,
+                kind: mirror::failure_kind(kind),
+                error: error.clone(),
+                next_try_at: crate::clock::parse(next_try_at)
+                    .unwrap_or(crate::clock::LaunchTime::UNIX_EPOCH),
+                abandoned: *abandoned,
+            };
+            (vec![event], Vec::new())
+        }
+        Notification::TryLaunched {
+            firing,
+            transition,
+            try_number,
+            launched_at,
+            ..
+        } => {
+            let event = Event::TryLaunched {
+                firing: FiringId::new(*firing),
+                transition: mirror.transition_id(transition).ok()?,
+                try_number: *try_number,
+                launched_at: crate::clock::parse(launched_at)
+                    .unwrap_or(crate::clock::LaunchTime::UNIX_EPOCH),
+            };
+            (vec![event], Vec::new())
+        }
         Notification::Added {
             place: at,
             port,
             id,
             label,
-            color,
+            fill,
+            firing,
             ..
         } => {
             let token = mirror::token_id(id).ok()?;
@@ -241,19 +322,22 @@ fn translate(mirror: &Mirror, notification: &Notification) -> Option<(Vec<Event>
                 vec![Event::Added {
                     place: place(at, port)?,
                     token,
+                    firing: firing.map(FiringId::new),
                 }],
-                vec![(token, label.clone(), color.clone())],
+                vec![(token, label.clone(), fill.clone())],
             )
         }
         Notification::Removed {
             place: at,
             port,
             id,
+            firing,
             ..
         } => (
             vec![Event::Removed {
                 place: place(at, port)?,
                 token: mirror::token_id(id).ok()?,
+                firing: firing.map(FiringId::new),
             }],
             Vec::new(),
         ),
@@ -262,19 +346,21 @@ fn translate(mirror: &Mirror, notification: &Notification) -> Option<(Vec<Event>
             port,
             id,
             label,
-            color,
+            fill,
+            firing,
             ..
         } => {
             let token = mirror::token_id(id).ok()?;
             let looks = label
                 .as_ref()
-                .map(|label| (token, label.clone(), color.clone()))
+                .map(|label| (token, label.clone(), fill.clone()))
                 .into_iter()
                 .collect();
             (
                 vec![Event::Mutated {
                     place: place(at, port)?,
                     token,
+                    firing: firing.map(FiringId::new),
                 }],
                 looks,
             )
@@ -283,35 +369,52 @@ fn translate(mirror: &Mirror, notification: &Notification) -> Option<(Vec<Event>
     })
 }
 
-/// Changes of a subnet's ports told by the net around it, by each port's
-/// name, as the subnet's own `Removed`, `Added` and `Mutated`, in its ids,
-/// as a view of the subnet takes them; a change the subnet's topology does
-/// not name is left out.
+/// Changes of ports told by the net on their other side, as the own
+/// `Removed`, `Added` and `Mutated` of the net `mirror` is the topology of,
+/// in its ids, as a view of it takes them; a change its topology does not
+/// name is left out.
 fn translate_told(mirror: &Mirror, changes: &[PortChange]) -> (Vec<Event>, Vec<WireLook>) {
     let mut events = Vec::new();
     let mut looks = Vec::new();
     for (port, id, change) in changes {
-        let (Ok(place), Some(Ok(token))) =
-            (mirror.place_id(port), id.as_deref().map(mirror::token_id))
-        else {
+        let (Ok(place), Some(Ok(token))) = (
+            mirror.resolve_name(port),
+            id.as_deref().map(mirror::token_id),
+        ) else {
             continue;
         };
         match change {
-            Change::Took => events.push(Event::Removed { place, token }),
-            Change::Put { label, color, .. } => {
-                events.push(Event::Added { place, token });
-                looks.push((token, label.clone(), color.clone()));
+            Change::Took => events.push(Event::Removed {
+                place,
+                token,
+                firing: None,
+            }),
+            Change::Put { label, fill, .. } => {
+                events.push(Event::Added {
+                    place,
+                    token,
+                    firing: None,
+                });
+                looks.push((token, label.clone(), fill.clone()));
             }
             Change::PutBack { known } => {
-                events.push(Event::Added { place, token });
-                if let Some((label, color, _)) = known {
-                    looks.push((token, label.clone(), color.clone()));
+                events.push(Event::Added {
+                    place,
+                    token,
+                    firing: None,
+                });
+                if let Some(known) = known {
+                    looks.push((token, known.label.clone(), known.fill.clone()));
                 }
             }
-            Change::Changed { label, color, .. } => {
-                events.push(Event::Mutated { place, token });
+            Change::Changed { label, fill, .. } => {
+                events.push(Event::Mutated {
+                    place,
+                    token,
+                    firing: None,
+                });
                 if let Some(label) = label {
-                    looks.push((token, label.clone(), color.clone()));
+                    looks.push((token, label.clone(), fill.clone()));
                 }
             }
             Change::Hidden { .. } => {}
@@ -353,7 +456,7 @@ fn tokens_of(mirror: &Mirror) -> Listed {
             .iter()
             .filter_map(|&token| {
                 let label = mirror.label(place, token)?;
-                let colour = mirror.colour(place, token).map(str::to_string);
+                let colour = mirror.fill(place, token).map(str::to_string);
                 Some((token, label, colour))
             })
             .collect();
@@ -385,12 +488,12 @@ pub(crate) fn looks_of(mirror: &Mirror, notification: &Notification) -> Vec<Wire
             let token = mirror::token_id(id.as_deref()?).ok()?;
             mirror.resolve_name(&place).ok()?;
             match change {
-                Change::Put { label, color, .. } => Some((token, label, color)),
+                Change::Put { label, fill, .. } => Some((token, label, fill)),
                 Change::Changed {
                     label: Some(label),
-                    color,
+                    fill,
                     ..
-                } => Some((token, label, color)),
+                } => Some((token, label, fill)),
                 _ => None,
             }
         })
@@ -578,6 +681,7 @@ impl RemoteNet {
             self.reread_recorded(nested_id);
             return;
         }
+        self.record_around(path, nested_id, event);
         let Some(version) = event.state_version() else {
             return;
         };
@@ -585,7 +689,7 @@ impl RemoteNet {
             return;
         };
         if !recorded.begun {
-            recorded.early.push(Early::Own(event.clone()));
+            recorded.early.push(Early::Own(Box::new(event.clone())));
             self.note_early(nested_id);
             return;
         }
@@ -640,9 +744,54 @@ impl RemoteNet {
         }
     }
 
-    /// Changes of the ports of the subnet `nested_id` its net around told,
-    /// at the version given for the subnet: kept until its state comes, or
-    /// read into its own events.
+    /// An event of the subnet `nested_id` at `path` that changed its own
+    /// ports, told by the subnet (protocol §12.7), for the net around it,
+    /// whose places they are too, at the version the event gives for that
+    /// net: the loaded net's while its state is in, or a recorded net's,
+    /// known by its topology, or by its path while its state is not in.
+    fn record_around(&mut self, path: &[PathStep], nested_id: &str, event: &Notification) {
+        let Some(version) = event.outer_version() else {
+            return;
+        };
+        let Some((PathStep::Subnet { place: subnet }, above)) = path.split_last() else {
+            return;
+        };
+        let changes: Vec<PortChange> = mirror::changes(event)
+            .into_iter()
+            // A port of one of the subnet's own subnet places is that one's.
+            .filter(|(place, _, _)| place.port.is_none())
+            .map(|(place, id, change)| (PlaceName::port(subnet.clone(), place.place), id, change))
+            .collect();
+        if above.is_empty() {
+            if self.holds_state(Scope::Outer)
+                && !self.outer.is_syncing()
+                && version > self.outer.mirror.marking_version
+            {
+                let (events, looks) = translate_told(&self.outer.mirror, &changes);
+                self.note_change(NetChange {
+                    net: None,
+                    events,
+                    looks,
+                });
+            }
+            return;
+        }
+        let around = self
+            .recorded
+            .iter()
+            .find(|(_, recorded)| match &recorded.mirror {
+                Some(mirror) => mirror.subnet_place_of(nested_id).is_some(),
+                None => recorded.path == above,
+            })
+            .map(|(id, _)| id.clone());
+        if let Some(around) = around {
+            self.record_told(&around, version, changes);
+        }
+    }
+
+    /// Changes of the ports of the inner net `nested_id` the net on their
+    /// other side told, at the version given for it: kept until its state
+    /// comes, or read into its own events.
     fn record_told(&mut self, nested_id: &str, version: u64, changes: Vec<PortChange>) {
         let Some(recorded) = self.recorded_mut(nested_id) else {
             return;
@@ -867,10 +1016,63 @@ fn told_of(mirror: &Mirror, told: &Notification) -> Vec<(String, u64, Vec<PortCh
                 .iter()
                 .filter(|(place, _, _)| place.place == *name)
                 .filter_map(|(place, id, change)| {
-                    Some((place.port.clone()?, id.clone(), change.clone()))
+                    Some((
+                        PlaceName::own(place.port.clone()?),
+                        id.clone(),
+                        change.clone(),
+                    ))
                 })
                 .collect();
             Some((nested_id, version, changes))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use petritype::Event;
+    use serde_json::{Value, json};
+
+    use super::translate;
+    use crate::remote::mirror::Mirror;
+    use crate::remote::testing::kiln_net;
+    use crate::remote::wire::Notification;
+
+    /// The record of a net inside takes a batch firing's times from its
+    /// `reserved`, or its `launched` where it was not reserved first, as a
+    /// net in process logs them; a launch that tells none records none.
+    #[test]
+    fn a_batch_firings_times_are_recorded_as_its_first_moment_told_them() {
+        let mirror = Mirror::from_local(&kiln_net(&[], &[]), "kiln");
+        let recorded = |method: &str, fields: Value| -> Vec<Option<u32>> {
+            let mut params = json!({"firing": 1, "transition": "Throw", "tokens": [],
+                                    "marking_version": 2, "running": false});
+            if let (Some(params), Value::Object(fields)) = (params.as_object_mut(), fields) {
+                params.extend(fields);
+            }
+            let notification: Notification =
+                serde_json::from_value(json!({"method": method, "params": params})).expect("reads");
+            let (events, _) = translate(&mirror, &notification).expect("a firing");
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Reserved { times, .. } | Event::Launched { times, .. } => Some(times),
+                    _ => None,
+                })
+                .collect()
+        };
+        let at = "2026-12-14T08:00:00.000Z";
+        assert_eq!(
+            recorded("reserved", json!({"reserved_at": at, "times": 2})),
+            [Some(2)]
+        );
+        assert_eq!(
+            recorded("launched", json!({"launched_at": at, "times": 3})),
+            [Some(3)]
+        );
+        assert_eq!(
+            recorded("launched", json!({"launched_at": at, "tokens": null})),
+            [None]
+        );
+    }
 }

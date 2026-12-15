@@ -10,7 +10,7 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use petritype::{Nested, Stepping};
+use petritype::{Firing, Launch, Lent, Nested, Outcome, Stepping};
 use petritype_bevy::ViewMode;
 use petritype_runner::HostServer;
 
@@ -48,7 +48,12 @@ fn rules() -> Net {
     let fuel = b.place::<u32>("Fuel");
     let ash = b.place::<u32>("Ash");
     b.seed(fuel, [1, 2, 3]);
-    b.transition("Burn", (TakeEdge(fuel),), (ash,), |n: u32| (n,));
+    b.transition(
+        "Burn",
+        (TakeArc::new(fuel).named("n"),),
+        (ash.named("ash").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     b.build().expect("the rules build")
 }
 
@@ -63,7 +68,12 @@ fn world() -> Net {
     b.seed(ticks, [1, 2]);
     b.seed(machines, [Machine { rules: rules() }]);
     b.stepping(machines, Stepping::OuterFirst);
-    b.transition("Tick", (TakeEdge(ticks),), (done,), |n: u32| (n,));
+    b.transition(
+        "Tick",
+        (TakeArc::new(ticks).named("n"),),
+        (done.named("done").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
     b.build().expect("the world builds")
 }
 
@@ -102,6 +112,11 @@ fn wait_for(app: &mut App, server: &mut HostServer, what: &str, done: impl Fn(&m
         );
         std::thread::sleep(NAP);
     }
+}
+
+/// Whether a firing was made and landed, the call having waited for it.
+fn landed(fired: Option<Firing>) -> bool {
+    fired.is_some_and(|firing| firing.outcome().is_some_and(Outcome::landed))
 }
 
 fn place_named(app: &mut App, name: &'static str) -> PlaceId {
@@ -161,13 +176,17 @@ fn the_view_follows_what_the_program_fires() {
         place_named(&mut app, "Done"),
     );
 
-    let fired = server.change(|net| net.step());
-    assert!(fired.expect("the body does not fail").is_some());
+    let fired = server.change(|net| net.fire_with(None, Launch::WAIT));
+    assert!(
+        landed(fired.expect("it launches")),
+        "the body does not fail"
+    );
     wait_for(&mut app, &mut server, "the first tick", move |app| {
         count_in(app, done) == 1
     });
     assert_eq!(count_in(&mut app, ticks), 1);
-    assert_eq!(remote(&app).marking_version(), 1);
+    // Its launch and its landing, each a version.
+    assert_eq!(remote(&app).marking_version(), 2);
     assert_eq!(phase(&app), Phase::Live, "no gap, so no resync");
 }
 
@@ -175,9 +194,11 @@ fn the_view_follows_what_the_program_fires() {
 fn a_view_attached_late_reads_the_state_as_it_is() {
     let mut server = program();
     for _ in 0..2 {
-        server
-            .change(|net| net.step())
-            .expect("the body does not fail");
+        let fired = server.change(|net| net.fire_with(None, Launch::WAIT));
+        assert!(
+            landed(fired.expect("it launches")),
+            "the body does not fail"
+        );
     }
     let mut app = attached(&server);
     wait_for(&mut app, &mut server, "the view to go live", |app| {
@@ -185,7 +206,7 @@ fn a_view_attached_late_reads_the_state_as_it_is() {
     });
     let done = place_named(&mut app, "Done");
     assert_eq!(count_in(&mut app, done), 2);
-    assert_eq!(remote(&app).marking_version(), 2);
+    assert_eq!(remote(&app).marking_version(), 4, "two versions a firing");
 }
 
 #[test]
@@ -211,8 +232,8 @@ fn the_view_descends_into_a_net_a_token_holds_and_follows_it() {
 
     // The world's own ticks first, then one firing inside the machine.
     for _ in 0..3 {
-        let step = server.change(|net| net.step_deep());
-        assert!(step.expect("the body does not fail").is_some());
+        let step = server.change(|net| net.fire_with(None, Launch::WAIT));
+        assert!(landed(step.expect("it launches")), "the body does not fail");
     }
     wait_for(&mut app, &mut server, "the first burn", move |app| {
         count_in(app, ash) == 1
@@ -228,49 +249,37 @@ fn the_view_descends_into_a_net_a_token_holds_and_follows_it() {
     assert_eq!(count_in(&mut app, done), 2);
 }
 
-/// A level: `Lobby -Walk In-> Arena -Win-> Exit Hall`, the lobby and the
-/// exit hall its ports.
-fn level() -> Net {
-    let mut b = NetBuilder::new();
-    let lobby = b.place::<u32>("Lobby");
-    let arena = b.place::<u32>("Arena");
-    let exit = b.place::<u32>("Exit Hall");
-    b.port(lobby);
-    b.port(exit);
-    b.transition("Walk In", (TakeEdge(lobby),), (arena,), |n: u32| (n,));
-    b.transition("Win", (TakeEdge(arena),), (exit,), |n: u32| (n,));
-    b.build().expect("a level builds")
+/// The firings the view has been told of: the world's own and each open
+/// level's own.
+fn told(app: &mut App, views: [petritype_bevy::InnerViewId; 2]) -> u64 {
+    let world = app
+        .world_mut()
+        .run_system_once(|net: NetReader| net.view().counts().landed)
+        .expect("the reader runs");
+    let remote = remote(app);
+    world
+        + views
+            .iter()
+            .map(|&view| remote.inner_fired(view).expect("a view").0)
+            .sum::<u64>()
 }
 
-/// A world whose `Level 1` is a subnet place (DESIGN §3.12): two heroes at
-/// the `Door` enter its lobby, and leave its exit hall for `Outside`.
-fn levels() -> Net {
-    let mut b = NetBuilder::new();
-    let door = b.place::<u32>("Door");
-    let level_1 = b.subnet_place("Level 1", level());
-    let outside = b.place::<u32>("Outside");
-    let lobby = b.port_of::<u32>(level_1, "Lobby");
-    let exit = b.port_of::<u32>(level_1, "Exit Hall");
-    b.seed(door, [1, 2]);
-    b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
-    b.transition("Leave", (TakeEdge(exit),), (outside,), |n: u32| (n,));
-    b.build().expect("the world builds")
-}
-
-/// A program whose net has a subnet place, fired from its own code by deep
-/// steps: the attached view draws the level as a box whose ports the
-/// world's arrows end at, follows the heroes through it with a view of the
-/// level open, and the two views of each port agree after every firing,
-/// nothing read whole again.
+/// A program whose net has subnet places, the conformance net `levels`,
+/// fired from its own code by deep steps: the attached view draws each
+/// level as a box whose ports the world's arrows end at, follows the heroes
+/// through both with a view of each level open, and after every firing the
+/// heroes are where the stated run says, the two views of each port agree,
+/// and nothing is read whole again.
 #[test]
-fn the_view_follows_a_hosted_net_through_its_subnet_place() {
+fn the_view_follows_a_hosted_net_through_its_subnet_places() {
     use petritype_bevy::PlaceKind;
-    let mut server = HostServer::bind("127.0.0.1:0", "levels", levels()).expect("a free port");
+    let (net, w) = levels();
+    let mut server = HostServer::bind("127.0.0.1:0", "levels", net).expect("a free port");
     let mut app = attached(&server);
     wait_for(&mut app, &mut server, "the view to go live", |app| {
         phase(app) == Phase::Live
     });
-    let level = place_named(&mut app, "Level 1");
+    assert_eq!(place_named(&mut app, "Level 1"), w.level_1);
     let kinds: Vec<PlaceKind> = app
         .world_mut()
         .run_system_once(|net: NetReader| {
@@ -286,52 +295,58 @@ fn the_view_follows_a_hosted_net_through_its_subnet_place() {
         [
             PlaceKind::Ordinary,
             PlaceKind::Subnet,
-            PlaceKind::Port(level),
-            PlaceKind::Port(level),
+            PlaceKind::Port(w.level_1),
+            PlaceKind::Port(w.level_1),
+            PlaceKind::Subnet,
+            PlaceKind::Port(w.level_2),
+            PlaceKind::Port(w.level_2),
             PlaceKind::Ordinary,
         ]
     );
-    let view = app
-        .world_mut()
-        .resource_mut::<RemoteNet>()
-        .open_subnet(None, level)
-        .expect("a host addresses a subnet by its nested id");
-    wait_for(&mut app, &mut server, "the level's view", move |app| {
-        remote(app).inner_status(view) == Some(petritype_bevy::InnerStatus::Live)
+    let views = [w.level_1, w.level_2].map(|level| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .open_subnet(None, level)
+            .expect("a host addresses a subnet by its nested id")
     });
-    let before = epochs(&app, &[view]);
-    let (lobby, exit, outside) = (PlaceId::new(2), PlaceId::new(3), PlaceId::new(4));
-    // Enter, Walk In, Win and Leave for each hero: eight firings, each of
-    // which changes the world or one of the level's ports, and so moves the
-    // world's version, the level's own told with the world's beside its own.
-    for fired in 1..=8 {
-        let was = remote(&app).marking_version();
-        let step = server.change(|net| net.step_deep());
-        assert!(step.expect("no body fails").is_some(), "firing {fired}");
+    wait_for(&mut app, &mut server, "both levels' views", move |app| {
+        views
+            .iter()
+            .all(|&view| remote(app).inner_status(view) == Some(petritype_bevy::InnerStatus::Live))
+    });
+    assert_eq!(whereabouts(&mut app, views), levels_seeded());
+    let before = epochs(&app, &views);
+    // The stated run, 27 firings: each changes the world or a level, and
+    // the net it changes tells it, a port's change told once for both views.
+    for (fired, (firing, expected)) in (1..).zip(levels_story()) {
+        let step = server.change(|net| net.fire_with(None, Launch::WAIT));
+        assert!(
+            landed(step.expect("it launches")),
+            "no body fails: {firing}, firing {fired}"
+        );
         wait_for(&mut app, &mut server, "the firing", move |app| {
-            remote(app).marking_version() > was
+            told(app, views) == fired
         });
-        assert_eq!(assert_ports_agree(&mut app), 1, "after firing {fired}");
-        assert_eq!(epochs(&app, &[view]), before, "nothing read whole again");
+        assert_eq!(
+            whereabouts(&mut app, views),
+            expected,
+            "after {firing}, firing {fired}"
+        );
+        assert_eq!(assert_ports_agree(&mut app), 2, "after firing {fired}");
+        assert_eq!(epochs(&app, &views), before, "nothing read whole again");
     }
     assert!(
         server
-            .change(|net| net.step_deep())
-            .expect("no body fails")
+            .change(|net| net.fire_with(None, Launch::WAIT))
+            .expect("nothing refused")
             .is_none(),
         "at rest"
     );
-    wait_for(&mut app, &mut server, "both heroes outside", move |app| {
-        count_in(app, outside) == 2
-    });
-    assert_eq!(
-        (count_in(&mut app, lobby), count_in(&mut app, exit)),
-        (0, 0)
-    );
-    assert_eq!(assert_ports_agree(&mut app), 1);
+    assert_eq!(whereabouts(&mut app, views), levels_done());
+    assert_eq!(count_in(&mut app, w.outside), 3, "every hero outside");
     let inside = app
         .world_mut()
-        .run_system_once(move |net: NetReader| net.view().subnet(level).map(|net| net.count))
+        .run_system_once(move |net: NetReader| net.view().subnet(w.level_1).map(|net| net.count))
         .expect("the reader runs");
     assert_eq!(inside, Some(0));
 }
@@ -367,8 +382,14 @@ fn a_host_of_another_protocol_version_is_refused() {
         reader.read_line(&mut line).expect("a request");
         let request: Value = serde_json::from_str(&line).expect("JSON");
         assert_eq!(request["method"], json!("get_state"));
-        let state = json!({"protocol_version": 1, "runtime": "rust", "net": "world",
-                           "generation": 1, "marking_version": 0, "running": false});
+        let state = json!({"protocol_version": 2, "runtime": "rust", "net": "world",
+                           "generation": 1, "marking_version": 0, "running": false,
+                           "topology": {"places": [], "transitions": [], "arcs": [],
+                                        "tie_break": "first_declared"},
+                           "transitions": {}, "marking": {"places": {}},
+                           "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                                        "last_landed": null, "last_progress_at": null},
+                           "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"}});
         writeln!(stream, "{}", json!({"id": request["id"], "result": state}))
             .expect("the answer is written");
         // Held open until the view lets go.
@@ -390,7 +411,7 @@ fn a_host_of_another_protocol_version_is_refused() {
     assert_eq!(
         phase(&app),
         Phase::Closed(
-            "the runtime speaks protocol version 1, and this viewer needs version 2".into()
+            "the runtime speaks protocol version 2, and this viewer needs version 3".into()
         )
     );
     drop(app);

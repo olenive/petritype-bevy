@@ -17,10 +17,11 @@
 mod common;
 
 use common::*;
-use petritype::{EdgeInfo, EdgeKind, Filter, KeyValue};
+use petritype::{Count, Filter, KeyKind, KeyValue, Parameter, Query};
 use petritype_bevy::{
-    CanvasClick, EdgeView, EdgeViewKind, Executor, FilterBar, FilteredOut, GroupsAtStart,
-    HiddenTokens, LayoutRes, NetRes, StepPhase, Stepper, ToBevy, TokenFilter, ViewFilter,
+    ArcSummary, ArcView, ArcViewKind, CanvasClick, Executor, FilterBar, FilterSummary, FilteredOut,
+    GroupsAtStart, HiddenTokens, InputArc, InputDoes, KeySummary, LayoutRes, NetRes, Stepper,
+    ToBevy, TokenFilter, ViewFilter,
 };
 
 const FOREST: PlaceId = PlaceId::new(0);
@@ -30,6 +31,7 @@ const REEF: PlaceId = PlaceId::new(3);
 const TUNDRA: PlaceId = PlaceId::new(4);
 const MIGRATING: PlaceId = PlaceId::new(5);
 const MIGRATE: TransitionId = TransitionId::new(0);
+const DECLINE: TransitionId = TransitionId::new(3);
 
 /// The seed's tokens, by id: `(place, species, class, diet)`.
 const SEED: [(&str, &str, &str, &str); 9] = [
@@ -67,7 +69,7 @@ fn species_token(id: usize) -> Value {
 }
 
 fn rust_describe() -> Value {
-    json!({"protocol_version": 2, "runtime": "rust", "runtime_version": "0.1.0",
+    json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.1.0",
            "nets": [{"name": "wildlife", "mode": "manual", "params": []}]})
 }
 
@@ -107,41 +109,56 @@ fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'stati
             node(
                 habitat,
                 json!({"type_name": "wildlife::Species", "serializable": true,
-                       "key_names": ["species", "class", "diet"]}),
+                       "keys": [{"name": "species", "kind": "string"},
+                                {"name": "class", "kind": "string"},
+                                {"name": "diet", "kind": "string"}]}),
             )
         })
         .collect();
     let transitions: Vec<Value> = ["Migrate", "Settle", "Spread", "Decline"]
         .into_iter()
-        .map(|transition| node(transition, json!({})))
+        .map(|transition| node(transition, wire_transition(transition)))
         .collect();
     let mut topology = json!({
         "places": places,
         "transitions": transitions,
-        "edges": [
-            {"place": "Forest", "transition": "Migrate", "direction": "in",
-             "kind": "take_where", "filter": {"clauses": [{"key": "class", "values": ["Bird"]}]}},
-            {"place": "Migrating", "transition": "Migrate", "direction": "out"},
-            {"place": "Migrating", "transition": "Settle", "direction": "in", "kind": "take"},
-            {"place": "Forest", "transition": "Settle", "direction": "out", "slot": 0},
-            {"place": "Wetland", "transition": "Settle", "direction": "out", "slot": 1},
-            {"place": "Savanna", "transition": "Spread", "direction": "in",
-             "kind": "mutate_where", "filter": {"clauses": [{"key": "class", "param": "season"}],
-                                                "places": ["Savanna", "Nowhere"]}},
-            {"place": "Reef", "transition": "Spread", "direction": "out"},
-            {"place": "Forest", "transition": "Decline", "direction": "in", "kind": "mutate"},
+        "arcs": [
+            {"name": "species", "place": "Forest", "transition": "Migrate", "direction": "in",
+             "does": "take",
+             "filter": {"function": "equal", "key": "class", "value": "Bird"}},
+            {"name": "migrating", "place": "Migrating", "transition": "Migrate",
+             "direction": "out", "count": 1},
+            {"name": "species", "place": "Migrating", "transition": "Settle", "direction": "in",
+             "does": "take"},
+            {"name": "forest", "place": "Forest", "transition": "Settle",
+             "direction": "out", "count": 1},
+            {"name": "wetland", "place": "Wetland", "transition": "Settle",
+             "direction": "out", "count": 1},
+            {"name": "species", "place": "Savanna", "transition": "Spread", "direction": "in",
+             "does": "take",
+             "filter": {"function": "equal", "key": "class", "parameter": "season"}},
+            {"name": "reef", "place": "Reef", "transition": "Spread", "direction": "out", "count": 1},
+            {"name": "species", "place": "Savanna", "transition": "Spread",
+             "direction": "out", "count": 1},
+            {"name": "species", "place": "Forest", "transition": "Decline", "direction": "in",
+             "does": "take"},
+            {"name": "species", "place": "Forest", "transition": "Decline",
+             "direction": "out", "count": 1},
         ],
+        "tie_break": "first_declared",
     });
     if !groups.is_empty() {
         topology["groups"] = json!(groups);
     }
     json!({
-        "protocol_version": 2, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "protocol_version": 3, "runtime": "rust", "net": "wildlife", "generation": 1,
         "marking_version": version, "running": false,
         "topology": topology,
         "transitions": {},
         "marking": {"places": marking},
-        "progress": {"step_count": 0, "fired_counts": {}},
+        "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
+                     "last_landed": null, "last_progress_at": null},
+        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -274,7 +291,10 @@ fn core_mammals() -> Vec<(PlaceId, String)> {
 fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
     let (mut app, handle) = live();
     let places = read(&mut app, |view| view.places());
-    assert_eq!(places[0].key_names, ["species", "class", "diet"]);
+    assert_eq!(
+        places[0].keys,
+        ["species", "class", "diet"].map(|name| KeySummary::new(name, KeyKind::Str, false))
+    );
     assert_eq!(
         keys_of(&mut app, FOREST, 0),
         Some(vec![
@@ -286,14 +306,22 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
     );
     assert_eq!(keys_of(&mut app, WETLAND, 0), None, "not in that place");
 
-    // Five elements: the colour `null`, the keys fifth.
+    // A produced token with no fill, and its keys.
     notify(
         &handle,
-        "fired",
-        json!({"transition": "Migrate", "consumed": [["Forest", "0"]],
-               "produced": [["Migrating", "9", label("Robin"), null,
-                             keys_json("Robin", "Bird", "Insectivore")]],
-               "duration_ms": 0.1, "marking_version": 1, "running": false}),
+        "launched",
+        json!({"firing": 1, "transition": "Migrate",
+               "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "species", "place": "Forest", "id": "0", "does": "take"}],
+               "marking_version": 1, "running": false}),
+    );
+    notify(
+        &handle,
+        "landed",
+        json!({"firing": 1, "transition": "Migrate",
+               "produced": [{"arc": "migrating", "place": "Migrating", "id": "9",
+                             "label": label("Robin"),
+                             "keys": keys_json("Robin", "Bird", "Insectivore")}],
+               "duration_ms": 0.1, "marking_version": 2, "running": false}),
     );
     update(&mut app);
     assert_eq!(
@@ -307,7 +335,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "added",
         json!({"place": "Reef", "id": "10", "label": label("Shark"),
                "keys": {"species": "Shark", "class": "Fish", "diet": "Carnivore", "teeth": [1, 2]},
-               "marking_version": 2, "running": false}),
+               "marking_version": 3, "running": false}),
     );
     update(&mut app);
     let shark = keys_of(&mut app, REEF, 10).expect("the shark has keys");
@@ -319,7 +347,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "mutated",
         json!({"place": "Reef", "id": "10", "label": label("Great White"),
                "keys": {"species": "Great White", "class": "Fish", "diet": "Carnivore"},
-               "marking_version": 3, "running": false}),
+               "marking_version": 4, "running": false}),
     );
     update(&mut app);
     assert_eq!(
@@ -327,7 +355,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         Some("Great White".into()),
         "the keys as they stand after the change"
     );
-    assert_eq!(read(&mut app, |view| view.version()), 3);
+    assert_eq!(read(&mut app, |view| view.version()), 4);
 }
 
 #[test]
@@ -364,59 +392,68 @@ fn hidden_moves_the_version_and_the_count_and_nothing_else() {
 }
 
 #[test]
-fn keyed_edges_are_read_with_their_filters_and_drawn() {
+fn keyed_arcs_are_read_with_their_filters_and_drawn() {
     let (mut app, _handle) = live();
-    let edges = read(&mut app, |view| view.edges());
-    let keyed: Vec<&EdgeInfo> = edges
+    let arcs = read(&mut app, |view| view.arcs());
+    let keyed: Vec<&ArcSummary> = arcs
         .iter()
-        .filter(|edge| matches!(edge, EdgeInfo::Input { kind, .. } if kind.is_keyed()))
+        .filter(|arc| arc.input().is_some_and(|input| input.filtered))
         .collect();
     assert_eq!(keyed.len(), 2);
-    let EdgeInfo::Input {
+    let ArcSummary::Input {
         place,
         transition,
-        kind,
+        does,
+        count,
         filter,
         ..
     } = keyed[0]
     else {
-        panic!("an input edge");
+        panic!("an input arc");
     };
     assert_eq!(
-        (*place, *transition, *kind),
-        (FOREST, MIGRATE, EdgeKind::TakeWhere)
+        (*place, *transition, *does, *count),
+        (FOREST, MIGRATE, InputDoes::Take, Count::One)
     );
     assert_eq!(
         filter.as_ref(),
-        Some(&Filter::new().key_in("class", ["Bird"]))
+        Some(&FilterSummary::of(&Filter::equal("class", "Bird")))
     );
-    let EdgeInfo::Input { kind, filter, .. } = keyed[1] else {
-        panic!("an input edge");
+    let ArcSummary::Input {
+        does,
+        count,
+        filter,
+        ..
+    } = keyed[1]
+    else {
+        panic!("an input arc");
     };
-    assert_eq!(*kind, EdgeKind::MutateWhere);
+    assert_eq!((*does, *count), (InputDoes::Take, Count::One));
     assert_eq!(
         filter.as_ref(),
-        Some(
-            &Filter::new()
-                .key_is_param("class", "season")
-                .in_places([SAVANNA])
-        ),
-        "a parameter clause as declared, the unknown place left out"
+        Some(&FilterSummary::of(&Filter::equal(
+            "class",
+            Parameter::named("season")
+        ))),
+        "a comparison with a net parameter, as declared"
     );
-    // A mutate edge carries no filter.
-    assert!(edges.iter().any(|edge| matches!(
-        edge,
-        EdgeInfo::Input {
-            kind: EdgeKind::Mutate,
+    // An arc that has no filter carries none: `Decline`'s take.
+    assert!(arcs.iter().any(|arc| matches!(
+        arc,
+        ArcSummary::Input {
+            place: FOREST,
+            transition,
+            does: InputDoes::Take,
             filter: None,
             ..
-        }
+        } if *transition == DECLINE
     )));
 
-    let mut query = app.world_mut().query::<&EdgeView>();
-    let kinds: Vec<EdgeViewKind> = query.iter(app.world()).map(|edge| edge.kind).collect();
-    assert!(kinds.contains(&EdgeViewKind::Input(EdgeKind::TakeWhere)));
-    assert!(kinds.contains(&EdgeViewKind::Input(EdgeKind::MutateWhere)));
+    let mut query = app.world_mut().query::<&ArcView>();
+    let kinds: Vec<ArcViewKind> = query.iter(app.world()).map(|arc| arc.kind).collect();
+    let one = |does| InputArc::new(does, Count::One).with_filter();
+    let keyed = ArcViewKind::Input(one(InputDoes::Take));
+    assert_eq!(kinds.iter().filter(|&&kind| kind == keyed).count(), 2);
 }
 
 // ----- the token filter --------------------------------------------------------------
@@ -493,7 +530,7 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
     assert!(!drawn(&mut app).contains(&(FOREST, "Trout".into())));
     assert_eq!(counts(&mut app, &[FOREST]), [(2, 4)]);
 
-    // A mutation that changes a key: the heron stops being a bird.
+    // A replace that changes a key: the heron stops being a bird.
     notify(
         &handle,
         "mutated",
@@ -727,17 +764,16 @@ fn a_query_is_sent_with_names_and_read_in_ids() {
     let (mut app, handle) = live();
     take_requests(&handle);
     app.world_mut().resource_mut::<RemoteNet>().query(
-        &Filter::new()
-            .key_in("class", ["Mammal"])
-            .in_places([FOREST, TUNDRA]),
+        &Query::from(Filter::equal("class", "Mammal")).in_places([FOREST, TUNDRA]),
         2,
     );
     let (id, params) = one_request(&handle, "query");
     assert_eq!(
         params,
-        json!({"filter": {"clauses": [{"key": "class", "values": ["Mammal"]}],
-                          "places": ["Forest", "Tundra"]},
-               "token_limit": 2})
+        json!({"filter": {"function": "equal", "key": "class", "value": "Mammal"},
+               "places": ["Forest", "Tundra"],
+               "token_limit": 2}),
+        "the places beside the filter"
     );
     respond(
         &handle,
@@ -780,11 +816,14 @@ fn wildlife(_: &Params) -> Result<Net, LoadError> {
 
 /// One step, run until the stepper is ready again.
 fn step(app: &mut App) {
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     for _ in 0..8 {
         update(app);
     }
-    assert_eq!(app.world().resource::<Stepper>().phase(), StepPhase::Ready);
+    assert_eq!(
+        FirePhase::of(app.world().resource::<Stepper>()),
+        FirePhase::Ready
+    );
 }
 
 /// The spec's done-when, on the runner's own lines: the Mammal tab, the
@@ -834,7 +873,7 @@ fn the_rust_runners_wildlife_through_the_mammal_tab() {
     assert_eq!(
         *app.world().resource::<TokenFilter>(),
         TokenFilter {
-            filter: Filter::new(),
+            query: Query::new(),
             tabs: Some("class".into()),
             tab: Some("Mammal".into()),
             projected: false,
@@ -849,7 +888,7 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
     app.add_plugins(MinimalPlugins)
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .add_plugins(MirrorPlugin)
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -860,7 +899,12 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
         read(&mut app, |view| view.distinct("class")),
         ["Bird", "Mammal", "Fish", "Reptile"].map(KeyValue::from)
     );
-    assert_eq!(read(&mut app, |view| view.places())[4].key_names.len(), 3);
+    let keys: Vec<String> = read(&mut app, |view| view.places())[4]
+        .keys
+        .iter()
+        .map(|key| key.name.clone())
+        .collect();
+    assert_eq!(keys, ["species", "class", "diet", "population"]);
     {
         let mut filter = filter(&mut app);
         filter.set_tabs(Some("class".into()));
@@ -876,9 +920,9 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .set_param(wildlife_net::Season("Autumn".into()))
+        .set_param("season", String::from("Autumn"))
         .expect("the net has a season");
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     for _ in 0..8 {
         app.update();
     }
@@ -910,7 +954,7 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
 
 // ----- the projection ------------------------------------------------------------
 
-/// The seed as a connection projected through `class in {classes}` reads
+/// The seed as a connection projected through `class` one of `classes` reads
 /// it at `version`: only the matching tokens listed, each place with its
 /// true `count` and its `matching` (protocol §13.4).
 fn projected_state(version: u64, classes: &[&str]) -> Value {
@@ -989,7 +1033,7 @@ fn the_projection_sends_set_filter_on_toggle_and_on_every_change() {
         [
             (
                 "set_filter",
-                &json!({"filter": {"clauses": [{"key": "class", "values": ["Mammal"]}]}})
+                &json!({"filter": {"function": "one_of", "key": "class", "values": ["Mammal"]}})
             ),
             ("get_state", &json!({})),
         ],
@@ -1016,7 +1060,8 @@ fn the_projection_sends_set_filter_on_toggle_and_on_every_change() {
         (requests[0].1.as_str(), &requests[0].2),
         (
             "set_filter",
-            &json!({"filter": {"clauses": [{"key": "class", "values": ["Mammal", "Bird"]}]}})
+            &json!({"filter": {"function": "one_of", "key": "class",
+                               "values": ["Mammal", "Bird"]}})
         )
     );
     assert_eq!(requests[1].1, "get_state");
@@ -1158,16 +1203,17 @@ fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     assert_eq!(hidden(&app).total(), 3 + 2 + 2 + 1 + 2);
 
     // A firing that takes and places hidden tokens names none: its lists
-    // fall short of its edges, and the counts are read again.
+    // fall short of its arcs, and the counts are read again.
     notify(
         &handle,
         "launched",
-        json!({"transition": "Migrate", "consumed": [], "marking_version": 3, "running": true}),
+        json!({"firing": 1, "transition": "Migrate", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [], "marking_version": 3,
+               "running": true}),
     );
     notify(
         &handle,
-        "distributed",
-        json!({"transition": "Migrate", "produced": [], "duration_ms": 0.1,
+        "landed",
+        json!({"firing": 1, "transition": "Migrate", "produced": [], "duration_ms": 0.1,
                "marking_version": 4, "running": false}),
     );
     update(&mut app);

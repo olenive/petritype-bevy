@@ -6,12 +6,13 @@
 //! The reads take their parameters from the query: numbers as numbers, the
 //! place, the nested id and a port as text, and `path` as the JSON text of
 //! its list of steps. `GET /place-tokens` needs its `place`. `query`,
-//! `set_filter`, `inject`, `press`, `enable`, `disable` and `POST
-//! /distinct` take theirs from the JSON body; `GET /distinct`, which the
-//! server keeps for plain place names, from the query. `step`, `start`,
-//! `stop` and `reset` take none. `client` is the server's, never the
-//! runner's, and is left out. A field given as `null` is absent, as the
-//! relay leaves it out.
+//! `set_filter`, `inject`, `press`, `switch_on` (`POST /enable`),
+//! `switch_off` (`POST /disable`), `POST /distinct`, `fire` and `step` take
+//! theirs from the JSON body, which `fire` and `step` may leave out; `GET
+//! /distinct`, which the server keeps for plain place names, from the
+//! query. `start`, `stop` and `reset` take none.
+//! `client` is the server's, never the runner's, and is left out. A field
+//! given as `null` is absent, as the relay leaves it out.
 
 use serde_json::{Map, Value, json};
 
@@ -125,14 +126,28 @@ pub fn request(
         }
         ("POST", ["query"]) => Ok(routed(
             "query",
-            fields(body, &["filter", "token_limit", "path", "nested_id"])?,
+            fields(
+                body,
+                &[
+                    "filter",
+                    "places",
+                    "prefix",
+                    "token_limit",
+                    "path",
+                    "nested_id",
+                ],
+            )?,
         )),
         ("POST", ["filter"]) => Ok(routed(
             "set_filter",
-            fields(body, &["filter", "path", "nested_id"])?,
+            fields(body, &["filter", "places", "prefix", "path", "nested_id"])?,
         )),
-        ("POST", ["execution", step @ ("step" | "start" | "stop" | "reset")]) => {
-            Ok(routed(step, Map::new()))
+        ("POST", ["execution", "fire"]) => {
+            Ok(routed("fire", fields(body, &["transition", "wait"])?))
+        }
+        ("POST", ["execution", "step"]) => Ok(routed("step", fields(body, &["wait"])?)),
+        ("POST", ["execution", control @ ("start" | "stop" | "reset")]) => {
+            Ok(routed(control, Map::new()))
         }
         ("POST", ["inject"]) => {
             let mut params = fields(body, &["place", "port", "path", "nested_id"])?;
@@ -142,15 +157,14 @@ pub fn request(
             }
             Ok(routed("inject", params))
         }
-        ("POST", [toggle @ ("enable" | "disable")]) => {
-            Ok(routed(toggle, fields(body, &["transition"])?))
-        }
+        ("POST", ["enable"]) => Ok(routed("switch_on", fields(body, &["transition"])?)),
+        ("POST", ["disable"]) => Ok(routed("switch_off", fields(body, &["transition"])?)),
         ("POST", ["press"]) => Ok(routed("press", fields(body, &["control", "value"])?)),
         (
             _,
             [
                 "execution",
-                "state" | "history" | "step" | "start" | "stop" | "reset",
+                "state" | "history" | "fire" | "step" | "start" | "stop" | "reset",
             ]
             | ["tokens", _]
             | [
@@ -304,7 +318,7 @@ mod tests {
         .expect("a route");
         assert_eq!(
             (routed.method.as_str(), routed.params),
-            ("disable", json!({"transition": "Dispatch Truck"}))
+            ("switch_off", json!({"transition": "Dispatch Truck"}))
         );
         // `distinct` by POST, a port among the places as its pair, and by
         // GET with plain names, as the server keeps it.

@@ -842,7 +842,7 @@ impl Request {
     /// words whichever request the server refused first.
     ///
     /// A refusal is read by its body's `reason`, the protocol's code, and
-    /// not by its status: `closed_net` comes with 409, a code the control
+    /// not by its status: `encapsulated_net` comes with 409, a code the control
     /// plane does not know with 500, and a busy net's `timeout` and
     /// `net_busy` with 504 and 503, each an error line with that code and
     /// the body's `detail` as its message. A refusal whose body carries no
@@ -915,8 +915,15 @@ impl Request {
 }
 
 /// The methods that act on the outer net only (protocol §6.6, §12.3).
-const OUTER_ONLY: [&str; 7] = [
-    "step", "start", "stop", "reset", "enable", "disable", "press",
+const OUTER_ONLY: [&str; 8] = [
+    "fire",
+    "step",
+    "start",
+    "stop",
+    "reset",
+    "switch_on",
+    "switch_off",
+    "press",
 ];
 
 /// The route for `method` with `params`, from the connection whose client
@@ -928,7 +935,8 @@ const OUTER_ONLY: [&str; 7] = [
 ///
 /// These are the routes of the server's version 2 build. No name travels as
 /// a segment of a route: a place is a query value of `GET /place-tokens`,
-/// a transition a field of the body of `POST /enable` and `POST /disable`,
+/// a transition a field of the body of `POST /enable` and `POST /disable`
+/// (the server's names for `switch_on` and `switch_off`),
 /// and `distinct` is always `POST /distinct` with a body. Only ids do: the
 /// net's, and a token's in `GET /tokens/{id}`.
 ///
@@ -1082,25 +1090,44 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
                 false,
             )
         }
-        // A read, though a POST: a filter is a JSON object.
+        // A read, though a POST: a filter is a JSON object, and the places
+        // and the prefix sit beside it.
         "query" => call(
             true,
             with_query("/query", std::slice::from_ref(&client)),
-            Some(body(&["filter", "token_limit", "path", "nested_id"])),
+            Some(body(&[
+                "filter",
+                "places",
+                "prefix",
+                "token_limit",
+                "path",
+                "nested_id",
+            ])),
             false,
         ),
-        // The server keeps the filter for this client; without `filter`
-        // it clears it. It changes only what this client is shown.
+        // The server keeps the projection for this client; with none of
+        // `filter`, `places` and `prefix` it clears it. It changes only
+        // what this client is shown.
         "set_filter" => Call {
             sets_filter: true,
             ..call(
                 true,
                 with_query("/filter", std::slice::from_ref(&client)),
-                Some(body(&["filter", "path", "nested_id"])),
+                Some(body(&["filter", "places", "prefix", "path", "nested_id"])),
                 false,
             )
         },
-        "step" | "stop" => post(&format!("/execution/{method}")),
+        // A launch is answered at launch: `fire` with the transition it
+        // names, if any, and either with `wait` when asked.
+        "fire" | "step" => {
+            let fields = body(&["transition", "wait"]);
+            let empty = fields.as_object().is_none_or(Map::is_empty);
+            Call {
+                body: (!empty).then_some(fields),
+                ..post(&format!("/execution/{method}"))
+            }
+        }
+        "stop" => post("/execution/stop"),
         "start" | "reset" => Call {
             timeout: SLOW_READ_TIMEOUT,
             ..post(&format!("/execution/{method}"))
@@ -1119,12 +1146,16 @@ fn route(method: &str, params: &Value, client: &str) -> Result<Call, (&'static s
             }
         }
         // The transition in the body, not in the route.
-        "enable" | "disable" => Call {
+        "switch_on" | "switch_off" => Call {
             body: Some(json!({ "transition": name("transition")? })),
-            ..post(&format!("/{method}"))
+            ..post(if method == "switch_on" {
+                "/enable"
+            } else {
+                "/disable"
+            })
         },
-        // A press that fires a transition is answered once the firing has
-        // landed, as a step is.
+        // A press that fires a transition is answered at its launch, as a
+        // `fire` is.
         "press" => {
             name("control")?;
             Call {
@@ -1636,18 +1667,18 @@ mod tests {
         let call = route_of("inject", &json!({"place": "A", "token": {"id": 1}}));
         assert_eq!(call.body, Some(json!({"place": "A", "token": {"id": 1}})));
         // The transition in the body, whatever its name holds.
-        let call = route_of("disable", &json!({"transition": "Dispatch/Truck #2"}));
+        let call = route_of("switch_off", &json!({"transition": "Dispatch/Truck #2"}));
         assert_eq!(
             (call.post, call.path.as_str(), call.changes_state),
             (true, "/disable", true)
         );
         assert_eq!(call.body, Some(json!({"transition": "Dispatch/Truck #2"})));
-        let call = route_of("enable", &json!({"transition": "Sort"}));
+        let call = route_of("switch_on", &json!({"transition": "Sort"}));
         assert_eq!(
             (call.path.as_str(), call.body),
             ("/enable", Some(json!({"transition": "Sort"})))
         );
-        let (code, message) = route("enable", &json!({}), CLIENT).expect_err("no transition");
+        let (code, message) = route("switch_on", &json!({}), CLIENT).expect_err("no transition");
         assert_eq!(code, "invalid_params");
         assert!(message.contains("`transition`"), "{message}");
         // A press carries its value when it has one; `null` is none.
@@ -1803,10 +1834,11 @@ mod tests {
 
     #[test]
     fn query_distinct_and_set_filter_have_routes_of_their_own() {
-        let filter = json!({"clauses": [{"key": "class", "values": ["Bird"]}]});
+        let filter = json!({"function": "equal", "key": "class", "value": "Bird"});
         let call = route_of(
             "query",
-            &json!({"filter": filter, "token_limit": 10, "nested_id": "c-17"}),
+            &json!({"filter": filter, "places": ["Forest"], "prefix": "Fo", "token_limit": 10,
+                    "nested_id": "c-17"}),
         );
         assert_eq!(
             (
@@ -1819,7 +1851,11 @@ mod tests {
         );
         assert_eq!(
             call.body,
-            Some(json!({"filter": filter, "token_limit": 10, "nested_id": "c-17"}))
+            Some(
+                json!({"filter": filter, "places": ["Forest"], "prefix": "Fo", "token_limit": 10,
+                        "nested_id": "c-17"})
+            ),
+            "the places and the prefix beside the filter"
         );
         let call = route_of("query", &json!({"filter": null}));
         assert_eq!(call.body, Some(json!({})), "a null filter is absent");
@@ -1854,7 +1890,7 @@ mod tests {
 
         let call = route_of(
             "set_filter",
-            &json!({"filter": filter, "nested_id": "c-17"}),
+            &json!({"filter": filter, "places": ["Forest"], "prefix": "Fo", "nested_id": "c-17"}),
         );
         assert_eq!(
             (
@@ -1867,7 +1903,10 @@ mod tests {
         );
         assert_eq!(
             call.body,
-            Some(json!({"filter": filter, "nested_id": "c-17"}))
+            Some(
+                json!({"filter": filter, "places": ["Forest"], "prefix": "Fo",
+                        "nested_id": "c-17"})
+            )
         );
         assert_eq!(call.net, Addressed::Inner(Some("c-17".into())));
         let call = route_of("set_filter", &json!({}));
@@ -2280,15 +2319,15 @@ mod tests {
 
     #[test]
     fn a_refusal_is_read_by_its_reason_whatever_its_status() {
-        // A closed net's refusal comes with 409 and keeps its code.
+        // An encapsulated net's refusal comes with 409 and keeps its code.
         let detail = "Ledger is not a port of the net posts/#2: write at a port";
         assert_eq!(
             error_of(
                 "inject",
                 409,
-                &json!({"detail": detail, "reason": "closed_net"})
+                &json!({"detail": detail, "reason": "encapsulated_net"})
             ),
-            json!({"code": "closed_net", "message": detail})
+            json!({"code": "encapsulated_net", "message": detail})
         );
         // A code the control plane does not know comes with 500, kept.
         assert_eq!(
@@ -2354,7 +2393,7 @@ mod tests {
         // not marked, and nor is a request that got no answer.
         for (status, reason) in [
             (404, "unknown_control"),
-            (409, "closed_net"),
+            (409, "encapsulated_net"),
             (502, "worker_unreachable"),
             (504, "timeout"),
         ] {

@@ -4,7 +4,7 @@
 //! them on: the canvas, the side panel and an inner window, for a net in
 //! process and for a remote one. Open, a group is a frame titled with its
 //! name; closed, one box with its name and the count of the tokens in its
-//! places, whose arrows stand for its members' edges. Every group is closed
+//! places, whose arrows stand for its members' arcs. Every group is closed
 //! at the start unless [`GroupsAtStart::Open`] asks for all open, and each
 //! view closes and opens its own. The nodes in no group have no frame.
 //!
@@ -24,14 +24,15 @@ mod common;
 use common::*;
 use std::collections::HashMap;
 
-use petritype::{EdgeKind, SnapshotEdge};
+use petritype::{Count, Lent, ReadArc};
 use petritype_activity::Entry;
 use petritype_bevy::{
-    CanvasClick, ClosedGroups, DOUBLE_CLICK, EdgeView, EdgeViewKind, Entering, Executor,
+    ArcView, ArcViewKind, CanvasClick, ClosedGroups, DOUBLE_CLICK, Entering, Executor,
     FLASH_DURATION, GhostBeside, GhostSide, GhostView, Ghosting, GroupFlash, GroupView,
-    GroupsAtStart, History, HistoryDisc, HistoryMode, InFlightDisc, InnerWindows, Inspector,
-    Layout, LayoutNode, LayoutRes, Motion, NetRes, OpenSubnetWindow, Pane, RunMode, SidePanel,
-    Stepper, SubnetFlash, ThumbnailPlugin, ToBevy, Tween, ViewFilter,
+    GroupsAtStart, History, HistoryDisc, HistoryMode, InFlightDisc, InnerWindows, InputArc,
+    InputDoes, Inspector, Layout, LayoutNode, LayoutRes, Motion, NetFactory, NetRes,
+    OpenSubnetWindow, Pane, ResetNet, RunMode, SidePanel, Stepper, SubnetFlash, ThumbnailPlugin,
+    ToBevy, Tween, ViewFilter,
 };
 
 /// The Rust runner's example nets, the conformance net `groups` among them
@@ -76,8 +77,14 @@ fn groups_net() -> Net {
 
 /// A trip: `Home -Leave-> On Road -Arrive-> Out`, with `Leave`, `On Road`
 /// and `Arrive` in the group `Road`, and `Map`, in no group, read by both
-/// transitions through a snapshot. Two travellers at home.
+/// transitions through a read arc. Two travellers at home.
 fn trip() -> Net {
+    trip_gated(&Gate::opened())
+}
+
+/// [`trip`], every body waiting at `gate`.
+fn trip_gated(gate: &Gate) -> Net {
+    let (leaving, arriving) = (gate.clone(), gate.clone());
     let mut b = NetBuilder::new();
     let road = b.group("Road");
     let home = b.place::<u32>("Home");
@@ -89,23 +96,36 @@ fn trip() -> Net {
     b.seed(map, [0]);
     b.transition(
         "Leave",
-        (TakeEdge(home), SnapshotEdge(map)),
-        (on_road,),
-        |n: u32, _: u32| (n,),
+        (
+            TakeArc::new(home).named("n"),
+            ReadArc::new(map).named("map"),
+        ),
+        (on_road.named("on_road").passing_on("n"),),
+        move |n: Lent<u32>, _: &u32| {
+            leaving.wait();
+            (n.pass_on(),)
+        },
     )
     .group(road);
     b.transition(
         "Arrive",
-        (TakeEdge(on_road), SnapshotEdge(map)),
-        (out,),
-        |n: u32, _: u32| (n,),
+        (
+            TakeArc::new(on_road).named("n"),
+            ReadArc::new(map).named("map"),
+        ),
+        (out.named("out").passing_on("n"),),
+        move |n: Lent<u32>, _: &u32| {
+            arriving.wait();
+            (n.pass_on(),)
+        },
     )
     .group(road);
     b.build().expect("the trip builds")
 }
 
 /// An app on `net` in process, its groups as `start` says, laid out with
-/// `layout`, bodies inline and every move taking `tween`.
+/// `layout`, each frame waiting for the bodies it launches, and every move
+/// taking `tween`.
 fn app_on(net: Net, start: GroupsAtStart, layout: Layout, tween: Duration) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -114,7 +134,7 @@ fn app_on(net: Net, start: GroupsAtStart, layout: Layout, tween: Duration) -> Ap
         .insert_resource(NetRes(net))
         .insert_resource(start)
         .insert_resource(LayoutRes(layout))
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: tween,
             activate_tween: tween,
@@ -332,7 +352,7 @@ fn rest(app: &mut App) {
 /// Asserts what a view of the net itself draws with every group open: a
 /// frame for each group in declared order, its members inside it, the box
 /// in its group's frame with its port, `Inbox` outside every frame, and the
-/// edges from `Inbox` and out of `Sorted` crossing a frame.
+/// arcs from `Inbox` and out of `Sorted` crossing a frame.
 #[track_caller]
 fn assert_the_net_is_framed(app: &App) {
     let frames = canvas_frames(app);
@@ -374,13 +394,13 @@ fn assert_the_net_is_framed(app: &App) {
         assert!(corner.x - bounds.min.x < 20.0 && bounds.max.y - corner.y < 20.0);
     }
     // `Inbox -> Sort` and `Sorted -> Pack` cross a frame and are drawn
-    // fainter; the edges inside a frame are not.
+    // fainter; the arcs inside a frame are not.
     let crossing: HashSet<(Entity, Entity)> = index
-        .edges
+        .arcs
         .iter()
-        .map(|&e| *app.world().get::<EdgeView>(e).unwrap())
-        .filter(|edge| edge.cross_group)
-        .map(|edge| (edge.from, edge.to))
+        .map(|&e| *app.world().get::<ArcView>(e).unwrap())
+        .filter(|arc| arc.cross_group)
+        .map(|arc| (arc.from, arc.to))
         .collect();
     assert_eq!(
         crossing,
@@ -589,18 +609,18 @@ fn a_closed_groups_arrows_end_at_its_box_one_per_direction_and_node() {
     let index = app.world().resource::<ViewIndex>();
     let layout = app.world().resource::<LayoutRes>();
     let (sorting, packing) = (group_entity(&app, "Sorting"), group_entity(&app, "Packing"));
-    let arrows: Vec<(Entity, Entity, EdgeViewKind, bool)> = index
-        .edges
+    let arrows: Vec<(Entity, Entity, ArcViewKind, bool)> = index
+        .arcs
         .iter()
         .map(|&entity| {
-            let edge = app.world().get::<EdgeView>(entity).unwrap();
-            (edge.from, edge.to, edge.kind, edge.cross_group)
+            let arc = app.world().get::<ArcView>(entity).unwrap();
+            (arc.from, arc.to, arc.kind, arc.cross_group)
         })
         .collect();
     // `Inbox` into `Sorting`'s box, and one box into the other, each drawn
     // as the take it stands for; `Sort -> Sorted` and `Pack -> Tray` are
     // inside their boxes, and not drawn.
-    let take = EdgeViewKind::Input(EdgeKind::Take);
+    let take = ArcViewKind::Input(InputArc::new(InputDoes::Take, Count::One));
     assert_eq!(
         arrows,
         [
@@ -610,7 +630,7 @@ fn a_closed_groups_arrows_end_at_its_box_one_per_direction_and_node() {
     );
     let merged: Vec<Vec<(LayoutNode, LayoutNode)>> = layout
         .merged_arrows()
-        .map(|arrow| arrow.edges.clone())
+        .map(|arrow| arrow.arcs.clone())
         .collect();
     assert_eq!(
         merged,
@@ -627,13 +647,13 @@ fn a_closed_groups_arrows_end_at_its_box_one_per_direction_and_node() {
 }
 
 #[test]
-fn the_merged_arrows_of_several_edges_and_a_ghost_beside_the_box() {
+fn the_merged_arrows_of_several_arcs_and_a_ghost_beside_the_box() {
     // `Map`, read by both of `Road`'s transitions, ghosted.
     let ghosted = Layout::default().with_ghosting(Ghosting::named(["Map"]));
     let mut app = app_on(trip(), GroupsAtStart::Closed, ghosted, Duration::ZERO);
     let road = group_entity(&app, "Road");
     let index = app.world().resource::<ViewIndex>();
-    // One ghost beside the box, for both edges, and none beside a hidden
+    // One ghost beside the box, for both arcs, and none beside a hidden
     // transition; `Map` keeps its home node.
     assert!(index.ghosts.is_empty());
     let key = (MAP, "Road".to_string(), GhostSide::Input);
@@ -658,14 +678,14 @@ fn the_merged_arrows_of_several_edges_and_a_ghost_beside_the_box() {
             .to_bevy()
     );
     assert!(index.places.contains_key(&MAP));
-    // Three arrows: `Home` in, `Map`'s two snapshots as one from its
-    // ghost, drawn as the snapshots they are, and out to `Out`.
-    let arrows: Vec<(Entity, Entity, EdgeViewKind)> = index
-        .edges
+    // Three arrows: `Home` in, `Map`'s two reads as one from its ghost,
+    // drawn as the reads they are, and out to `Out`.
+    let arrows: Vec<(Entity, Entity, ArcViewKind)> = index
+        .arcs
         .iter()
         .map(|&entity| {
-            let edge = app.world().get::<EdgeView>(entity).unwrap();
-            (edge.from, edge.to, edge.kind)
+            let arc = app.world().get::<ArcView>(entity).unwrap();
+            (arc.from, arc.to, arc.kind)
         })
         .collect();
     assert_eq!(
@@ -674,16 +694,20 @@ fn the_merged_arrows_of_several_edges_and_a_ghost_beside_the_box() {
             (
                 index.places[&HOME],
                 road,
-                EdgeViewKind::Input(EdgeKind::Take)
+                ArcViewKind::Input(InputArc::new(InputDoes::Take, Count::One))
             ),
-            (ghost, road, EdgeViewKind::Input(EdgeKind::Snapshot)),
-            (road, index.places[&OUT], EdgeViewKind::Output { slot: 0 }),
+            (
+                ghost,
+                road,
+                ArcViewKind::Input(InputArc::new(InputDoes::Read, Count::One))
+            ),
+            (road, index.places[&OUT], ArcViewKind::Output),
         ]
     );
     let map_arrow = layout
         .merged_arrow_for(LayoutNode::Place(MAP), LayoutNode::Transition(LEAVE))
         .expect("an arrow");
-    assert_eq!(map_arrow.edges.len(), 2, "both snapshots");
+    assert_eq!(map_arrow.arcs.len(), 2, "both reads");
 
     // Open, a ghost beside each transition and none beside a box.
     app.world_mut().resource_mut::<ClosedGroups>().open("Road");
@@ -699,14 +723,17 @@ fn the_merged_arrows_of_several_edges_and_a_ghost_beside_the_box() {
             (MAP, ARRIVE, GhostSide::Input)
         ]
     );
-    assert_eq!(index.edges.len(), 6, "every edge drawn as itself");
+    assert_eq!(index.arcs.len(), 6, "every arc drawn as itself");
 }
 
 #[test]
 fn a_closed_box_counts_its_tokens_and_they_vanish_at_it_and_start_from_it() {
-    // Moves of a second, so that a token is seen on its way.
+    // Moves of a second, so that a token is seen on its way, and each body
+    // waiting at the gate, so that its firing stays in flight until the
+    // test lands it.
+    let gate = Gate::default();
     let mut app = app_on(
-        trip(),
+        trip_gated(&gate),
         GroupsAtStart::Closed,
         Layout::default(),
         Duration::from_secs(1),
@@ -726,8 +753,9 @@ fn a_closed_box_counts_its_tokens_and_they_vanish_at_it_and_start_from_it() {
         .world_mut()
         .resource_mut::<NetRes>()
         .0
-        .launch(LEAVE)
-        .expect("Leave can fire");
+        .fire(LEAVE)
+        .expect("Leave can fire")
+        .expect("named");
     update(&mut app);
     let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
     let (gone, tween) = departing.single(app.world()).expect("one on its way");
@@ -743,11 +771,11 @@ fn a_closed_box_counts_its_tokens_and_they_vanish_at_it_and_start_from_it() {
         update(&mut app);
     }
     assert_eq!(how_many::<Departing>(&mut app), 0, "vanished at the box");
-    let completed = firing.run();
+    gate.let_through(1);
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .distribute(completed)
+        .wait(&[firing])
         .unwrap();
     update(&mut app);
     assert_eq!(app.world().resource::<NetRes>().0.count(ON_ROAD), 1);
@@ -760,16 +788,17 @@ fn a_closed_box_counts_its_tokens_and_they_vanish_at_it_and_start_from_it() {
         .world_mut()
         .resource_mut::<NetRes>()
         .0
-        .launch(ARRIVE)
-        .expect("Arrive can fire");
+        .fire(ARRIVE)
+        .expect("Arrive can fire")
+        .expect("named");
     update(&mut app);
     assert_eq!(how_many::<Departing>(&mut app), 0, "taken inside the box");
     assert_eq!(count(&mut app, "Road"), 0);
-    let completed = firing.run();
+    gate.let_through(1);
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .distribute(completed)
+        .wait(&[firing])
         .unwrap();
     update(&mut app);
     let index = app.world().resource::<ViewIndex>();
@@ -814,7 +843,7 @@ fn a_closed_box_flashes_when_one_of_its_transitions_fires() {
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .step()
+        .fire_with(None, petritype::Launch::WAIT)
         .expect("Leave fires");
     update(&mut app);
     assert!(app.world().get::<GroupFlash>(road).is_some(), "it flashes");
@@ -829,7 +858,7 @@ fn a_closed_box_flashes_when_one_of_its_transitions_fires() {
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .step()
+        .fire_with(None, petritype::Launch::WAIT)
         .expect("it fires");
     update(&mut app);
     assert_eq!(how_many::<GroupFlash>(&mut app), 0);
@@ -837,13 +866,14 @@ fn a_closed_box_flashes_when_one_of_its_transitions_fires() {
 
 // ----- a firing inside a subnet place hidden in a closed group -----------------------
 
-/// One deep step of the net in process, as the run modes take it, and the
+/// One firing of the net in process, its choice, taking turns with the
+/// nets inside it as the run modes do, landed within the call, and the
 /// frame that shows it.
 fn deep_step(app: &mut App) {
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .step_deep()
+        .fire_with(None, petritype::Launch::WAIT)
         .expect("it steps")
         .expect("something fires");
     update(app);
@@ -936,9 +966,12 @@ fn crate_of_the_box() -> Net {
     let tray = inside.place::<String>("Tray");
     let sealed = inside.place::<String>("Sealed");
     inside.seed(tray, ["Letter 1".to_owned(), "Letter 2".to_owned()]);
-    inside.transition("Seal", (TakeEdge(tray),), (sealed,), |letter: String| {
-        (letter,)
-    });
+    inside.transition(
+        "Seal",
+        (TakeArc::new(tray).named("letter"),),
+        (sealed.named("sealed").passing_on("letter"),),
+        |letter: Lent<String>| (letter.pass_on(),),
+    );
     let the_box = inside.build().expect("the box builds");
     let mut middle = NetBuilder::new();
     let packing = middle.group("Packing");
@@ -1013,7 +1046,7 @@ fn under_the_rust_runner_a_firing_inside_the_hidden_box_flashes_packings_box() {
     // `Packing` flashed on the canvas meanwhile, and whether a subnet place
     // did.
     let step = |app: &mut App| {
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         let (mut boxed, mut own) = (false, false);
         for _ in 0..20 {
             update(app);
@@ -1047,7 +1080,7 @@ fn repeat_step_through_a_closed_box_takes_every_traveller_in_and_out_and_leaves_
         Layout::default(),
         Duration::from_millis(100),
     );
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..2000 {
         update(&mut app);
         if *app.world().resource::<RunMode>() == RunMode::Idle {
@@ -1057,7 +1090,7 @@ fn repeat_step_through_a_closed_box_takes_every_traveller_in_and_out_and_leaves_
     assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
     let net = &app.world().resource::<NetRes>().0;
     assert_eq!(net.count(OUT), 2, "both arrived");
-    assert_eq!(net.fired_count(), 4);
+    assert_eq!(net.counts().landed, 4);
     for _ in 0..20 {
         update(&mut app);
     }
@@ -1069,8 +1102,11 @@ fn repeat_step_through_a_closed_box_takes_every_traveller_in_and_out_and_leaves_
 
 #[test]
 fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
+    // Each body waits at the gate, so that its firing stays in flight until
+    // the test lands it.
+    let gate = Gate::default();
     let mut app = app_on(
-        trip(),
+        trip_gated(&gate),
         GroupsAtStart::Open,
         Layout::default(),
         Duration::from_secs(1),
@@ -1079,8 +1115,9 @@ fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
         .world_mut()
         .resource_mut::<NetRes>()
         .0
-        .launch(LEAVE)
-        .expect("Leave can fire");
+        .fire(LEAVE)
+        .expect("Leave can fire")
+        .expect("named");
     for _ in 0..20 {
         update(&mut app);
     }
@@ -1091,14 +1128,14 @@ fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
     update(&mut app);
     assert_eq!(how_many::<Departing>(&mut app), 0);
     assert_eq!(how_many::<TransitionView>(&mut app), 0);
-    assert_eq!(app.world().resource::<ViewIndex>().edges.len(), 3);
-    assert_eq!(how_many::<EdgeView>(&mut app), 3, "no edge left over");
+    assert_eq!(app.world().resource::<ViewIndex>().arcs.len(), 3);
+    assert_eq!(how_many::<ArcView>(&mut app), 3, "no arc left over");
     // The firing lands inside the box: nothing travels, the count says it.
-    let completed = firing.run();
+    gate.let_through(1);
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .distribute(completed)
+        .wait(&[firing])
         .unwrap();
     update(&mut app);
     assert_eq!(count(&mut app, "Road"), 1);
@@ -1109,14 +1146,15 @@ fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
         .world_mut()
         .resource_mut::<NetRes>()
         .0
-        .launch(ARRIVE)
-        .expect("Arrive can fire");
+        .fire(ARRIVE)
+        .expect("Arrive can fire")
+        .expect("named");
     update(&mut app);
-    let completed = firing.run();
+    gate.let_through(1);
     app.world_mut()
         .resource_mut::<NetRes>()
         .0
-        .distribute(completed)
+        .wait(&[firing])
         .unwrap();
     for _ in 0..10 {
         update(&mut app);
@@ -1126,7 +1164,7 @@ fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
     update(&mut app);
     assert_eq!(how_many::<Tween>(&mut app), 0, "in its slot at once");
     assert_eq!(how_many::<TransitionView>(&mut app), 2);
-    assert_eq!(how_many::<EdgeView>(&mut app), 6);
+    assert_eq!(how_many::<ArcView>(&mut app), 6);
     assert_eq!(how_many::<GroupView>(&mut app), 1);
     for _ in 0..70 {
         update(&mut app);
@@ -1331,9 +1369,9 @@ fn the_filter_draws_the_groups_it_shows_open_and_leaves_the_closed_ones_alone() 
     assert_eq!(canvas_groups(&app), groups(&[("Sorting", true)]));
     let sorting = group_entity(&app, "Sorting");
     let index = app.world().resource::<ViewIndex>();
-    assert!(index.edges.iter().any(|&entity| {
-        let edge = app.world().get::<EdgeView>(entity).unwrap();
-        edge.from == sorting && edge.to == index.transitions[&PACK]
+    assert!(index.arcs.iter().any(|&entity| {
+        let arc = app.world().get::<ArcView>(entity).unwrap();
+        arc.from == sorting && arc.to == index.transitions[&PACK]
     }));
 
     // Both shown: both open, each in its frame.
@@ -1351,7 +1389,7 @@ fn the_filter_draws_the_groups_it_shows_open_and_leaves_the_closed_ones_alone() 
 
 /// An app on `net` in process with the thumbnail's model beside the
 /// mirror, so that the history can be played: its groups as `start` says,
-/// bodies inline and moves instant.
+/// each frame waiting for its bodies and moves instant.
 fn recorded(net: Net, start: GroupsAtStart) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -1360,7 +1398,7 @@ fn recorded(net: Net, start: GroupsAtStart) -> App {
         .add_plugins((MirrorPlugin, ThumbnailPlugin))
         .insert_resource(NetRes(net))
         .insert_resource(start)
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -1437,9 +1475,9 @@ fn assert_history_at_rest(app: &mut App) {
 fn the_history_moves_its_discs_through_a_closed_box_and_leaves_none_behind_when_the_box_opens_or_closes()
  {
     // The trip, `Road` closed, walked to the end under Repeat Step: a launch
-    // and a distribution for each leg of each traveller.
+    // and a landing for each leg of each traveller.
     let mut app = recorded(trip(), GroupsAtStart::Closed);
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
     for _ in 0..400 {
         update(&mut app);
         if *app.world().resource::<RunMode>() == RunMode::Idle {
@@ -1626,7 +1664,7 @@ fn the_rust_runner_starts_closed_counts_a_step_and_opens_as_the_net_in_process_d
 
     // A step: `Sort` takes the letter from `Inbox` into the closed
     // `Sorting`, whose box counts it.
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     for _ in 0..20 {
         update(&mut app);
         if count(&mut app, "Sorting") == 1 {
@@ -1705,13 +1743,32 @@ fn the_remote_examples_open_groups_flag_is_read_in_every_form() {
     assert_eq!(open("--open-groups"), Err(false), "no net to show");
 }
 
-/// The `hike` example, whose net is a walker's energy shared by two groups.
+/// The `hike` example, whose net is a hiker's energy that three groups take
+/// and put back.
 #[path = "../examples/hike.rs"]
 #[allow(dead_code)]
 mod hike;
 
+/// The hike walked to its end: every leg walked, the snack eaten and both
+/// benches rested at.
+fn hike_to_the_end(app: &mut App) {
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+    for _ in 0..200 {
+        update(app);
+        if *app.world().resource::<RunMode>() == RunMode::Idle {
+            break;
+        }
+    }
+    let net = &app.world().resource::<NetRes>().0;
+    let count = |name: &str| net.count(net.place_named(name).unwrap());
+    assert_eq!(
+        (count("Walked"), count("Eaten"), count("Rested At")),
+        (4, 1, 2)
+    );
+}
+
 #[test]
-fn the_hike_example_frames_its_two_groups_round_the_energy_they_share() {
+fn the_hike_example_frames_its_three_groups_round_the_energy_they_share() {
     let mut app = app_on(
         hike::build().expect("the hike builds"),
         GroupsAtStart::Open,
@@ -1719,7 +1776,7 @@ fn the_hike_example_frames_its_two_groups_round_the_energy_they_share() {
         Duration::ZERO,
     );
     let frames = canvas_frames(&app);
-    assert_eq!(names(&frames), ["Walk", "Eat"]);
+    assert_eq!(names(&frames), ["Walk", "Eat", "Rest"]);
     let net = &app.world().resource::<NetRes>().0;
     let energy = net.place_named("Energy").expect("Energy");
     let layout = app.world().resource::<LayoutRes>();
@@ -1728,20 +1785,12 @@ fn the_hike_example_frames_its_two_groups_round_the_energy_they_share() {
     assert!(frames.iter().all(|(_, frame)| !frame.contains(at)));
 
     // Walked to the end, the frames as they were.
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
-    for _ in 0..200 {
-        app.update();
-        if *app.world().resource::<RunMode>() == RunMode::Idle {
-            break;
-        }
-    }
-    let net = &app.world().resource::<NetRes>().0;
-    assert_eq!(net.count(net.place_named("Walked").unwrap()), 4);
+    hike_to_the_end(&mut app);
     assert_eq!(canvas_frames(&app), frames);
 }
 
 #[test]
-fn the_hike_example_starts_as_two_boxes_and_the_energy_they_share() {
+fn the_hike_example_starts_as_three_boxes_and_the_energy_they_share() {
     let mut app = app_on(
         hike::build().expect("the hike builds"),
         GroupsAtStart::Closed,
@@ -1750,37 +1799,60 @@ fn the_hike_example_starts_as_two_boxes_and_the_energy_they_share() {
     );
     assert_eq!(
         canvas_groups(&app),
-        groups(&[("Walk", true), ("Eat", true)])
+        groups(&[("Walk", true), ("Eat", true), ("Rest", true)])
     );
     let net = &app.world().resource::<NetRes>().0;
     let energy = net.place_named("Energy").expect("Energy");
     let index = app.world().resource::<ViewIndex>();
     assert_eq!(index.places.keys().collect::<Vec<_>>(), [&energy]);
-    // An arrow from the energy into each box, the mutations they stand for.
-    let (walk, eat) = (group_entity(&app, "Walk"), group_entity(&app, "Eat"));
-    let arrows: HashSet<(Entity, Entity)> = index
-        .edges
+    // Between the energy and each box an arrow in, drawn as the take with a
+    // filter it stands for, and one out, the new energy put back; and from
+    // `Eat`'s box into `Rest`'s, the inhibitor arc on the pack.
+    let (walk, eat, rest) = (
+        group_entity(&app, "Walk"),
+        group_entity(&app, "Eat"),
+        group_entity(&app, "Rest"),
+    );
+    let at = index.places[&energy];
+    let arrows: HashSet<(Entity, Entity, ArcViewKind)> = index
+        .arcs
         .iter()
         .map(|&entity| {
-            let edge = app.world().get::<EdgeView>(entity).unwrap();
-            assert_eq!(edge.kind, EdgeViewKind::Input(EdgeKind::Mutate));
-            (edge.from, edge.to)
+            let arc = app.world().get::<ArcView>(entity).unwrap();
+            (arc.from, arc.to, arc.kind)
         })
         .collect();
-    let at = index.places[&energy];
-    assert_eq!(arrows, HashSet::from([(at, walk), (at, eat)]));
-    assert_eq!((count(&mut app, "Walk"), count(&mut app, "Eat")), (4, 2));
+    let take = ArcViewKind::Input(InputArc::new(InputDoes::Take, Count::One).with_filter());
+    let inhibitor = ArcViewKind::Input(InputArc::new(InputDoes::Inhibit, Count::Number(1)));
+    assert_eq!(
+        arrows,
+        HashSet::from([
+            (at, walk, take),
+            (at, eat, take),
+            (at, rest, take),
+            (walk, at, ArcViewKind::Output),
+            (eat, at, ArcViewKind::Output),
+            (rest, at, ArcViewKind::Output),
+            (eat, rest, inhibitor),
+        ])
+    );
+    let counts = |app: &mut App| (count(app, "Walk"), count(app, "Eat"), count(app, "Rest"));
+    assert_eq!(counts(&mut app), (4, 1, 2));
 
-    // Walked to the end inside the boxes: the counts hold, every leg and
-    // meal still inside.
-    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatStep;
-    for _ in 0..200 {
-        update(&mut app);
-        if *app.world().resource::<RunMode>() == RunMode::Idle {
-            break;
-        }
-    }
+    // Walked to the end inside the boxes: the counts hold, every leg,
+    // snack and bench still inside.
+    hike_to_the_end(&mut app);
+    assert_eq!(counts(&mut app), (4, 1, 2));
+
+    // Reset builds the hike again from the same function: the trail
+    // walked again from its start.
+    app.insert_resource(NetFactory::new(hike::build));
+    app.world_mut().write_message(ResetNet);
+    update(&mut app);
+    update(&mut app);
     let net = &app.world().resource::<NetRes>().0;
-    assert_eq!(net.count(net.place_named("Walked").unwrap()), 4);
-    assert_eq!((count(&mut app, "Walk"), count(&mut app, "Eat")), (4, 2));
+    assert!(net.is_resettable());
+    assert_eq!(net.count(net.place_named("Walked").unwrap()), 0);
+    assert_eq!(net.count(net.place_named("Trail").unwrap()), 4);
+    assert_eq!(counts(&mut app), (4, 1, 2));
 }

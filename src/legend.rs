@@ -25,15 +25,22 @@
 //! stops typing (a text box keeping what was typed, a slider's box
 //! dropping it).
 //!
-//! A `fire` row is lit while its transition is fireable and dim otherwise,
-//! and a press while dim is still sent (the net says it did nothing); an
-//! `enable` row's toggle shows the transition's enabled flag; every other
-//! row is lit. In a read-only view every row is dim and nothing is sent.
+//! A `fire` row is lit while its transition is firable, a `launch` row
+//! while its transition has a firing reserved and is switched on, a
+//! `cancel` row while it has a firing reserved, each dim otherwise, and a
+//! press while dim is still sent (the net says it did nothing, or refuses
+//! it, `outranked` for one a transition of higher priority holds back),
+//! except while a function the engine abandoned runs: then every `fire`
+//! and `launch` row is dim, sends nothing, and says why on hover, as a dim
+//! Step button does. A `fire` or `launch` row of a transition switched off
+//! says so on hover. A `switch` row's toggle shows the transition's switch; every
+//! other row is lit. In a read-only view every row is dim and nothing is
+//! sent.
 //! Resting on a row lights the node it acts on, on the canvas
 //! ([`Hovered`], and a ring), and resting on a node lights the rows that
 //! act on it. An answer of `nothing`, and an error, is a note on the
 //! status line for a few seconds, with the control's label
-//! (`Change: Change is not fireable`, [`OuterNotes::press_note`]).
+//! (`Change: Change is not enabled`, [`OuterNotes::press_note`]).
 //!
 //! The controls are the outer net's: the legend reads them from
 //! [`NetReader::outer`], and stays while the canvas shows an inner net, as
@@ -47,9 +54,11 @@ use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value};
 
+use crate::abandoned::Abandoned;
 use crate::camera::canvas_left_inset;
 use crate::controls::{
-    BAR_FONT_SIZE, BAR_HEIGHT, ControlButton, button_bundle, label_bundle, truncate,
+    BAR_FONT_SIZE, BAR_HEIGHT, ControlButton, Tooltip, TooltipText, button_bundle, label_bundle,
+    show_tooltip, truncate,
 };
 use crate::convert::ToBevy;
 use crate::filter::FilterBar;
@@ -146,6 +155,9 @@ impl Plugin for LegendPlugin {
                         style_rows,
                     )
                         .chain()
+                        .after(MirrorSystems::Refresh),
+                    dim_row_tip
+                        .after(crate::controls::hover)
                         .after(MirrorSystems::Refresh),
                 ),
             );
@@ -633,6 +645,7 @@ pub(crate) struct LegendActions<'w> {
     draft: ResMut<'w, LegendDraft>,
     notes: ResMut<'w, OuterNotes>,
     view_mode: Res<'w, ViewMode>,
+    abandoned: Res<'w, Abandoned>,
 }
 
 impl LegendActions<'_> {
@@ -640,14 +653,26 @@ impl LegendActions<'_> {
         self.view_mode.is_read_only()
     }
 
+    /// Whether `row` fires a transition or launches its reservation while
+    /// the net launches nothing for a function the engine abandoned, so
+    /// that its press would be refused.
+    fn refused(&self, row: usize) -> bool {
+        self.abandoned.refusing()
+            && self
+                .control(row)
+                .is_some_and(|control| launches(control.action))
+    }
+
     fn control(&self, row: usize) -> Option<&ControlInfo> {
         self.rows.controls.get(row)
     }
 
     /// Asks the net to press the control of `row` with `value`, and notes
-    /// an answer that comes at once. Nothing in a read-only view.
+    /// an answer that comes at once. Nothing in a read-only view, nor for a
+    /// `fire` row while a function the engine abandoned runs, whose press
+    /// would be refused.
     fn send(&mut self, row: usize, value: Value) {
-        if self.read_only() {
+        if self.read_only() || self.refused(row) {
             return;
         }
         let Some(name) = self.control(row).map(|control| control.name.clone()) else {
@@ -659,7 +684,7 @@ impl LegendActions<'_> {
     }
 
     /// Puts an answer of `nothing`, or an error, on the status line, with
-    /// the control's label: `Change: Change is not fireable`.
+    /// the control's label: `Change: Change is not enabled`.
     fn note(&mut self, answer: PressAnswer) {
         if answer.status == PressStatus::Pressed {
             return;
@@ -678,15 +703,15 @@ impl LegendActions<'_> {
         self.notes.note_press(format!("{label}: {reason}"));
     }
 
-    /// Whether a toggle row is on: an `enable` row's transition's switch,
+    /// Whether a toggle row is on: a `switch` row's transition's switch,
     /// read from the net, any other's last value.
     fn toggle_on(&self, row: usize) -> bool {
         match self
             .control(row)
             .and_then(|control| control.action.zip(control.node))
         {
-            Some((Action::Enable, ControlNode::Transition(transition))) => {
-                self.net.outer().is_enabled(transition)
+            Some((Action::Switch, ControlNode::Transition(transition))) => {
+                self.net.outer().is_switched_on(transition)
             }
             _ => self.rows.rows.get(row).map(|state| &state.value) == Some(&Value::Bool(true)),
         }
@@ -997,6 +1022,65 @@ fn hover_rows(
     }
 }
 
+/// Over a dim row the tooltip says why, where the viewer knows: over a
+/// `fire` or `launch` row while a function the engine abandoned runs, in
+/// the words of a dim Step button ([`Abandoned::standing`]), since the net
+/// launches nothing until the function returns; otherwise over a `fire` or
+/// `launch` row whose transition is switched off, that it is
+/// ([`switched_off_tip`]). Moving off hides it:
+/// [`hover`](crate::controls::hover) hides what no system shows.
+fn dim_row_tip(
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    net: NetReader,
+    rows: Res<LegendRows>,
+    abandoned: Res<Abandoned>,
+    parts: Query<(&Interaction, AnyOf<(&LegendRow, &LegendWidget)>)>,
+    mut tooltip: Query<&mut Node, With<Tooltip>>,
+    mut tooltip_text: Query<&mut Text, With<TooltipText>>,
+) {
+    let Some(control) = parts
+        .iter()
+        .filter(|(interaction, _)| **interaction != Interaction::None)
+        .find_map(|(_, (row, widget))| row.map(|row| row.0).or(widget.map(|w| w.row())))
+        .and_then(|row| rows.controls.get(row))
+    else {
+        return;
+    };
+    let text = launches(control.action)
+        .then(|| abandoned.standing(abandoned.now()))
+        .flatten()
+        .or_else(|| switched_off_tip(&net.outer(), control));
+    if let Some(text) = text {
+        show_tooltip(&windows, &mut tooltip, &mut tooltip_text, &text);
+    }
+}
+
+/// What the tooltip says over a `fire` or `launch` row whose transition is
+/// switched off, which keeps it dim, in the words the tooltip and the
+/// inspector name that state with: `Load is switched off`. `None` for any
+/// other row.
+fn switched_off_tip(outer: &NetView, control: &ControlInfo) -> Option<String> {
+    match control.action.zip(control.node) {
+        Some((Action::Fire | Action::Launch, ControlNode::Transition(transition)))
+            if !outer.is_switched_on(transition) =>
+        {
+            let name = outer.transition(transition)?.name;
+            Some(format!(
+                "{name} is {}",
+                crate::controls::state_label(crate::view::TransitionState::SwitchedOff)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a control of `action` launches a firing, which every launch
+/// refusal of the net refuses: a `fire` control's, and a `launch`
+/// control's of a reservation.
+fn launches(action: Option<Action>) -> bool {
+    matches!(action, Some(Action::Fire | Action::Launch))
+}
+
 /// Shows the legend while the net declares a control, under the bar and
 /// right of the filter bar while that is open; its rows while it is
 /// unfolded; and its header: `v Controls (2)`, or `> Controls (2)` folded.
@@ -1048,7 +1132,10 @@ pub(crate) fn header_text(open: bool, count: usize) -> String {
     format!("{} Controls ({count})", if open { "v" } else { ">" })
 }
 
-/// How a row is lit: dim (a `fire` row whose transition cannot fire now, a
+/// How a row is lit: dim (a `fire` row whose transition cannot fire now,
+/// a `launch` row whose transition has no firing reserved or is switched
+/// off, either while the net refuses every launch for a function it
+/// abandoned, a `cancel` row whose transition has no firing reserved, a
 /// toggle that is off, every row of a read-only view), and whether its
 /// toggle is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1057,23 +1144,39 @@ struct RowLight {
     on: bool,
 }
 
-/// How each row is lit, from the outer net and the rows.
-fn row_lights(outer: &NetView, rows: &LegendRows, read_only: bool) -> Vec<RowLight> {
-    let fireable = outer.fireable();
+/// How each row is lit, from the outer net and the rows, `refusing` while
+/// the net launches nothing for a function it abandoned.
+fn row_lights(
+    outer: &NetView,
+    rows: &LegendRows,
+    read_only: bool,
+    refusing: bool,
+) -> Vec<RowLight> {
+    let firable = outer.firable();
     rows.controls
         .iter()
         .zip(&rows.rows)
         .map(|(control, state)| {
             let toggle = Widget::of(&control.kind) == Widget::Toggle;
             let on = match control.action.zip(control.node) {
-                Some((Action::Enable, ControlNode::Transition(transition))) => {
-                    outer.is_enabled(transition)
+                Some((Action::Switch, ControlNode::Transition(transition))) => {
+                    outer.is_switched_on(transition)
                 }
                 _ => state.value == Value::Bool(true),
             };
             let cannot_fire = match control.action.zip(control.node) {
                 Some((Action::Fire, ControlNode::Transition(transition))) => {
-                    !fireable.contains(&transition)
+                    refusing || !firable.contains(&transition)
+                }
+                // Lit while its transition has a firing reserved and is
+                // switched on, so that a launch would start it.
+                Some((Action::Launch, ControlNode::Transition(transition))) => {
+                    refusing || !outer.is_reserved(transition) || !outer.is_switched_on(transition)
+                }
+                // Lit while there is a reservation to cancel, which a
+                // function the engine abandoned does not keep from it.
+                Some((Action::Cancel, ControlNode::Transition(transition))) => {
+                    !outer.is_reserved(transition)
                 }
                 _ => false,
             };
@@ -1096,21 +1199,26 @@ fn style_rows(
     view_mode: Res<ViewMode>,
     hovered: Res<Hovered>,
     theme: Res<Theme>,
+    abandoned: Res<Abandoned>,
     mut row_nodes: Query<(&LegendRow, &Interaction, &mut BackgroundColor), Without<LegendWidget>>,
     mut buttons: Query<(&LegendWidget, &Interaction, &mut BackgroundColor), Without<LegendRow>>,
     mut borders: Query<(&LegendWidget, &Interaction, &mut BorderColor)>,
     mut thumbs: Query<(&LegendThumb, &mut Node)>,
     mut texts: Query<(&LegendBoxText, &mut Text, &mut TextColor)>,
-    mut lit: Local<Option<((u64, u64), Vec<RowLight>)>>,
+    mut lit: Local<Option<(((u64, u64, usize), bool), Vec<RowLight>)>>,
 ) {
     let palette = theme.palette();
     let outer = net.outer();
     // Worked out again only when what they read may have moved: the
-    // fireable set and the switches, the rows, the mode.
-    let key = outer.fireable_key();
+    // firable set and the switches, the refusal, the rows, the mode.
+    let refusing = abandoned.refusing();
+    let key = (outer.enabled_key(), refusing);
     if rows.is_changed() || view_mode.is_changed() || lit.as_ref().is_none_or(|(at, _)| *at != key)
     {
-        *lit = Some((key, row_lights(&outer, &rows, view_mode.is_read_only())));
+        *lit = Some((
+            key,
+            row_lights(&outer, &rows, view_mode.is_read_only(), refusing),
+        ));
     }
     let lights: &[RowLight] = lit.as_ref().map_or(&[], |(_, lights)| lights);
     let shows_outer = net.shows_outer();
@@ -1314,7 +1422,7 @@ mod tests {
     use bevy::time::TimeUpdateStrategy;
     use petritype::control::Control;
     use petritype::style::{PlaceStyle, Rgb, Style};
-    use petritype::{NetBuilder, PlaceId, TakeEdge, TransitionId};
+    use petritype::{Command, Lent, NetBuilder, PlaceId, TakeArc, TransitionId};
     use serde_json::{Value as Json, json};
 
     use super::*;
@@ -1323,19 +1431,19 @@ mod tests {
     use crate::controls::StatusText;
     use crate::filter_bar::FILTER_BAR_WIDTH;
     use crate::mirror::{MirrorPlugin, NetRes};
-    use crate::remote::testing::{answer, live_city, live_on};
+    use crate::remote::testing::{answer, live_city, live_on, no_progress, transition};
     use crate::remote::{RemoteNet, ScriptedHandle};
     use crate::run::{Executor, Pace};
     use crate::selection::Inspector;
 
     /// A traffic light declaring a control of every kind, in this order: a
-    /// `fire` button on `Change`, an `enable` toggle on `Go`, a slider, a
+    /// `fire` button on `Change`, a `switch` toggle on `Go`, a slider, a
     /// select and a text `inject` into `Waiting`; then two this viewer
     /// cannot read, a kind and an action it does not know. `Light` is
-    /// filled with its token's colour, and holds red.
+    /// filled with its token's fill, and holds red.
     fn five_kinds() -> Json {
         json!({
-            "protocol_version": 2, "runtime": "python", "net": "traffic-light",
+            "protocol_version": 3, "runtime": "python", "net": "traffic-light",
             "generation": 1, "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -1344,19 +1452,23 @@ mod tests {
                     {"name": "Waiting", "type_name": "str", "serializable": true},
                     {"name": "Passed", "type_name": "str", "serializable": true},
                 ],
-                "transitions": [{"name": "Go"}, {"name": "Change"}],
-                "edges": [
-                    {"place": "Waiting", "transition": "Go", "direction": "in", "kind": "drain"},
-                    {"place": "Light", "transition": "Go", "direction": "in", "kind": "snapshot"},
-                    {"place": "Passed", "transition": "Go", "direction": "out"},
-                    {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
-                    {"place": "Light", "transition": "Change", "direction": "out"},
+                "tie_break": "first_declared",
+                "transitions": [transition("Go"), transition("Change")],
+                "arcs": [
+                    {"name": "cars", "place": "Waiting", "transition": "Go", "direction": "in",
+                     "does": "take", "list_of": "all", "at_least": 0},
+                    {"name": "light", "place": "Light", "transition": "Go", "direction": "in",
+                     "does": "read"},
+                    {"name": "passed", "place": "Passed", "transition": "Go", "direction": "out", "count": 1},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "in",
+                     "does": "take"},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "out", "count": 1},
                 ],
                 "controls": [
                     {"name": "change", "label": "Change", "kind": "button", "node": "Change",
                      "action": "fire"},
                     {"name": "go", "label": "Go on", "kind": "toggle", "node": "Go",
-                     "action": "enable", "config": {"value": true}},
+                     "action": "switch", "config": {"value": true}},
                     {"name": "speed", "label": "Speed", "kind": "slider",
                      "config": {"start": 0, "stop": 10, "step": 1, "value": 3}},
                     {"name": "mode", "label": "Mode", "kind": "select",
@@ -1368,14 +1480,19 @@ mod tests {
                 ],
             },
             "transitions": {
-                "Go": {"enabled": true, "fireable": false, "in_flight": false},
-                "Change": {"enabled": true, "fireable": true, "in_flight": false},
+                "Go": {"switched_on": true, "enabled": false, "reserved": [], "in_flight": [], "between_tries": [],
+                       "enabling_degree": 0, "waiting_for_free_token": false, "firable": false, "waiting_for_thread": false,
+                       "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
+                "Change": {"switched_on": true, "enabled": true, "reserved": [], "in_flight": [], "between_tries": [],
+                           "enabling_degree": 1, "waiting_for_free_token": false, "firable": true, "waiting_for_thread": false,
+                           "counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}},
             },
             "marking": {"places": {
-                "Light": {"count": 1, "tokens": [{"id": "1", "label": "'red'", "color": "#ff6347"}]},
+                "Light": {"count": 1, "tokens": [{"id": "1", "label": "'red'", "fill": "#ff6347"}]},
                 "Waiting": {"count": 0, "tokens": []},
                 "Passed": {"count": 0, "tokens": []},
             }},
+            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -1393,7 +1510,7 @@ mod tests {
             .add_plugins((MirrorPlugin, crate::thumbnail::ThumbnailPlugin));
         source(&mut app);
         app.insert_resource(view_mode)
-            .insert_resource(Executor::Inline)
+            .insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
@@ -1538,6 +1655,34 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// A window with the pointer in it, so that a tooltip can be shown.
+    fn pointer_window(app: &mut App) {
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(60.0, 120.0)));
+        app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+        app.update();
+    }
+
+    /// What the tooltip says, while it is shown.
+    fn tip(app: &mut App) -> Option<String> {
+        use crate::controls::{Tooltip, TooltipText};
+        let shown = app
+            .world_mut()
+            .query_filtered::<&Node, With<Tooltip>>()
+            .single(app.world())
+            .expect("a tooltip")
+            .display
+            != Display::None;
+        let text = app
+            .world_mut()
+            .query_filtered::<&Text, With<TooltipText>>()
+            .single(app.world())
+            .expect("its text")
+            .0
+            .clone();
+        shown.then_some(text)
+    }
+
     /// The panel's `display` and `left`, the rows' `display`, and the
     /// header.
     fn panel(app: &mut App) -> (Display, Val, Display, String) {
@@ -1565,7 +1710,7 @@ mod tests {
                     view.controls(),
                     view.place_style(LIGHT),
                     view.place_style(WAITING),
-                    view.colour(LIGHT, token),
+                    view.fill(LIGHT, token),
                 )
             })
             .expect("the reader runs");
@@ -1645,7 +1790,7 @@ mod tests {
             [json!({"control": "change"}), json!({"control": "change"})]
         );
 
-        // An `enable` toggle sends the flipped switch of its transition,
+        // A `switch` toggle sends the flipped switch of its transition,
         // as the net says it is, not as it was last sent.
         press(&mut app, LegendWidget::Press(1));
         digit(&mut app, 1);
@@ -1657,7 +1802,7 @@ mod tests {
             ]
         );
         handle.push(
-            json!({"method": "toggled", "params": {"transition": "Go", "enabled": false,
+            json!({"method": "switched", "params": {"transition": "Go", "switched_on": false,
                    "marking_version": 4, "running": false}})
             .to_string(),
         );
@@ -1759,6 +1904,10 @@ mod tests {
         assert!(presses(&handle).is_empty(), "nothing more");
     }
 
+    /// A press of a control that fires and cannot launch is refused with
+    /// the reason's code, and its message is noted with the control's
+    /// label, never `nothing`; a control that chose to do nothing is noted
+    /// with its reason; any other error with its message.
     #[test]
     fn an_answer_of_nothing_and_an_error_are_noted_on_the_status_line_with_the_label() {
         let (mut app, handle) = remote_legend(five_kinds(), ViewMode::Interactive);
@@ -1766,21 +1915,36 @@ mod tests {
             100,
         )));
         press(&mut app, LegendWidget::Press(0));
-        answer(
-            &handle,
-            json!({"status": "nothing", "reason": "Change is not fireable", "marking_version": 3}),
+        let (id, _, params) = handle.sent_requests().pop().expect("a press");
+        assert_eq!(params, json!({"control": "change"}));
+        handle.take_sent();
+        let refused =
+            "press of change is refused: transition \"Change\" is not enabled: no binding";
+        handle.push(
+            json!({"id": id, "error": {"code": "not_enabled", "message": refused}}).to_string(),
         );
         app.update();
-        assert_eq!(
-            note(&app).as_deref(),
-            Some("Change: Change is not fireable")
-        );
+        let said = format!("Change: {refused}");
+        assert_eq!(note(&app).as_deref(), Some(said.as_str()));
         app.update();
         assert!(
-            status(&mut app).starts_with("Change: Change is not fireable   fired: 0"),
+            status(&mut app).starts_with(&format!("{said}   fired: 0")),
             "{}",
             status(&mut app)
         );
+
+        // A control that chose to do nothing, with its reason.
+        digit(&mut app, 4);
+        key(&mut app, KeyCode::Enter, Key::Enter);
+        let (id, _, _) = handle.sent_requests().pop().expect("a press");
+        handle.take_sent();
+        handle.push(
+            json!({"id": id, "result": {"status": "nothing", "reason": "the queue is full",
+                                         "marking_version": 3}})
+            .to_string(),
+        );
+        app.update();
+        assert_eq!(note(&app).as_deref(), Some("+ Car: the queue is full"));
 
         // An error, its message with the control's label; a later
         // `pressed` leaves it.
@@ -1807,6 +1971,22 @@ mod tests {
         assert!(status(&mut app).starts_with("fired: 0"));
     }
 
+    /// While the net refuses every launch for a function it abandoned, a
+    /// `fire` row is dim, its transition enabled or not; every other row
+    /// is lit as ever.
+    #[test]
+    fn a_fire_row_is_dim_while_the_net_refuses_every_launch() {
+        use crate::remote::RemoteNet;
+        let (app, _handle) = remote_legend(five_kinds(), ViewMode::Interactive);
+        let outer = NetView::of_outer(app.world().resource::<RemoteNet>());
+        let rows = app.world().resource::<LegendRows>();
+        let lit = row_lights(&outer, rows, false, false);
+        let refusing = row_lights(&outer, rows, false, true);
+        assert!(!lit[0].dim, "Change can fire");
+        assert!(refusing[0].dim, "nothing launches");
+        assert_eq!(lit[1..], refusing[1..], "the other rows as they were");
+    }
+
     #[test]
     fn a_fire_row_is_lit_while_its_transition_can_fire_and_read_only_dims_and_sends_nothing() {
         let (mut app, handle) = remote_legend(five_kinds(), ViewMode::Interactive);
@@ -1819,7 +1999,7 @@ mod tests {
         assert_eq!(
             colour_of(&mut app, LegendWidget::Press(1)),
             palette.button_active,
-            "the `enable` toggle on, Go being switched on"
+            "the `switch` toggle on, Go being switched on"
         );
         assert_eq!(
             colour_of(&mut app, LegendWidget::Tab(3, 0)),
@@ -1831,7 +2011,11 @@ mod tests {
         );
 
         handle.push(
-            json!({"method": "fireable", "params": {"transitions": ["Go"],
+            json!({"method": "enabled", "params": {"transitions": {
+                       "Go": {"enabling_degree": 1, "waiting_for_free_token": false,
+                              "firable": true, "waiting_for_thread": false},
+                       "Change": {"enabling_degree": 0, "waiting_for_free_token": false,
+                                  "firable": false, "waiting_for_thread": false}},
                    "marking_version": 3, "running": false}})
             .to_string(),
         );
@@ -1852,7 +2036,11 @@ mod tests {
             "a dim row still sends: the net says it did nothing"
         );
         handle.push(
-            json!({"method": "fireable", "params": {"transitions": ["Change"],
+            json!({"method": "enabled", "params": {"transitions": {
+                       "Go": {"enabling_degree": 0, "waiting_for_free_token": false,
+                              "firable": false, "waiting_for_thread": false},
+                       "Change": {"enabling_degree": 1, "waiting_for_free_token": false,
+                                  "firable": true, "waiting_for_thread": false}},
                    "marking_version": 3, "running": false}})
             .to_string(),
         );
@@ -1987,44 +2175,46 @@ mod tests {
         let log = b.place::<String>("Log");
         b.seed(lamp, ["red".to_string()]);
         b.style(lamp, |colour: &String| {
-            Style::default().with_colour(match colour.as_str() {
+            Style::default().with_fill(match colour.as_str() {
                 "red" => Rgb(0xff, 0x63, 0x47),
                 _ => Rgb(0x32, 0xcd, 0x32),
             })
         });
         b.place_style(lamp, PlaceStyle::fill_token());
         let change = b
-            .transition("Change", (TakeEdge(lamp),), (lamp,), |colour: String| {
-                (if colour == "red" { "green" } else { "red" }.to_string(),)
-            })
+            .transition(
+                "Change",
+                (TakeArc::new(lamp).named("colour"),),
+                (lamp.named("lamp"),),
+                |colour: Lent<String>| (if colour == "red" { "green" } else { "red" }.to_string(),),
+            )
             .id();
         let serve = b
-            .transition("Serve", (TakeEdge(queue),), (served,), |car: String| (car,))
+            .transition(
+                "Serve",
+                (TakeArc::new(queue).named("car"),),
+                (served.named("served").passing_on("car"),),
+                |car: Lent<String>| (car.pass_on(),),
+            )
             .id();
         b.control(Control::fire("serve", "Serve", serve));
-        b.control(Control::enable("lamp", "Lamp on", change));
+        b.control(Control::switch("lamp", "Lamp on", change));
         b.control(
-            Control::slider("speed", "Speed", 0.0, 10.0, 1.0, 3.0, move |net, value| {
-                if let Value::Number(n) = value {
-                    net.put(log, format!("speed {n}"));
-                }
-                Ok(petritype::control::Pressed::Applied)
+            Control::slider("speed", "Speed", 0.0, 10.0, 1.0, 3.0, move |value, _| {
+                Ok(match value {
+                    Value::Number(n) => Some(Command::put(log, format!("speed {n}"))),
+                    _ => None,
+                })
             })
             .expect("a slider of finite numbers in order"),
         );
         b.control(
-            Control::select(
-                "mode",
-                "Mode",
-                ["calm", "busy"],
-                "calm",
-                move |net, value| {
-                    if let Value::Text(mode) = value {
-                        net.put(log, format!("mode {mode}"));
-                    }
-                    Ok(petritype::control::Pressed::Applied)
-                },
-            )
+            Control::select("mode", "Mode", ["calm", "busy"], "calm", move |value, _| {
+                Ok(match value {
+                    Value::Text(mode) => Some(Command::put(log, format!("mode {mode}"))),
+                    _ => None,
+                })
+            })
             .expect("a select whose initial option is among its options"),
         );
         b.control(
@@ -2067,12 +2257,12 @@ mod tests {
             .expect("the reader runs")
     }
 
-    fn lamp_colour(app: &mut App) -> Option<Color> {
+    fn lamp_fill(app: &mut App) -> Option<Color> {
         app.world_mut()
             .run_system_once(|net: NetReader| {
                 let view = net.view();
                 let token = *view.tokens(LAMP).first()?;
-                view.colour(LAMP, token)
+                view.fill(LAMP, token)
             })
             .expect("the reader runs")
     }
@@ -2086,20 +2276,974 @@ mod tests {
             .count()
     }
 
+    /// A fire button whose transition would take only a token a firing in
+    /// flight reads: the net refuses the press in the library's words,
+    /// naming the reader, and the status line says them with the button's
+    /// label; once the reader lands, the press serves the car.
+    #[test]
+    fn a_press_refused_because_a_reader_holds_the_token_says_why() {
+        use petritype::ReadArc;
+        let mut b = NetBuilder::new();
+        let queue = b.place::<String>("Queue");
+        let served = b.place::<String>("Served");
+        let looks = b.place::<()>("Looks");
+        b.seed(queue, ["Ada".to_string()]);
+        b.seed(looks, [()]);
+        // Look waits at the gate, so that it stays in flight while the
+        // viewer lands what has returned every frame.
+        let gate = crate::gate::Gate::default();
+        let looking = gate.clone();
+        let look = b
+            .transition(
+                "Look",
+                (
+                    TakeArc::new(looks).named("look"),
+                    ReadArc::new(queue).named("car"),
+                ),
+                (),
+                move |_: Lent<()>, _: &String| looking.wait(),
+            )
+            .id();
+        let serve = b
+            .transition(
+                "Serve",
+                (TakeArc::new(queue).named("car"),),
+                (served.named("served").passing_on("car"),),
+                |car: Lent<String>| (car.pass_on(),),
+            )
+            .id();
+        b.control(Control::fire("serve", "Serve", serve));
+        let net = b.build().expect("the queue builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        let looking = app
+            .world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .fire(look)
+            .expect("Look launches")
+            .expect("named");
+
+        press(&mut app, LegendWidget::Press(0));
+        let said = note(&app).expect("the refusal is noted");
+        assert!(
+            said.starts_with("Serve: transition \"Serve\"")
+                && said.contains("cannot launch now")
+                && said.contains("\"Look\""),
+            "{said}"
+        );
+        app.update();
+        assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
+
+        gate.open();
+        let net = &mut app.world_mut().resource_mut::<NetRes>().into_inner().0;
+        let landed = net.wait(&[looking]).expect("of this net");
+        assert!(landed[0].landed(), "Look lands");
+        press(&mut app, LegendWidget::Press(0));
+        app.update();
+        assert_eq!(labels(&mut app, PlaceId::new(1)), ["\"Ada\""], "served");
+    }
+
+    /// A fire button whose transition's body fails: the press is answered
+    /// at its launch, and once the net has landed the failure the status
+    /// line says so with the button's label, as for a press refused, the
+    /// token back in its place and the mode as it was. Under either
+    /// executor: one waits for the body within the press, the other lands
+    /// it on a later frame.
+    #[test]
+    fn a_press_whose_firing_fails_says_so_on_the_status_line() {
+        use crate::run::RunMode;
+        use petritype::control::Control;
+        for executor in [Executor::Blocking, Executor::Threads] {
+            let mut b = NetBuilder::new();
+            let queue = b.place::<String>("Queue");
+            let served = b.place::<String>("Served");
+            b.seed(queue, ["Ada".to_string()]);
+            let serve = b
+                .transition(
+                    "Serve",
+                    (TakeArc::new(queue).named("car"),),
+                    (served.named("served"),),
+                    |_: Lent<String>| {
+                        Err::<(String,), _>(std::io::Error::other("the till is shut"))
+                    },
+                )
+                .id();
+            b.control(Control::fire("serve", "Serve", serve));
+            let net = b.build().expect("the queue builds");
+            let mut app = legend_app(
+                move |app| {
+                    app.insert_resource(NetRes(net));
+                },
+                ViewMode::Interactive,
+            );
+            app.insert_resource(executor);
+
+            press(&mut app, LegendWidget::Press(0));
+            let started = std::time::Instant::now();
+            while note(&app).is_none() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "{executor:?}: the failure is said"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+                app.update();
+            }
+            let said = note(&app).expect("the failure is noted");
+            assert!(
+                said.starts_with("Serve: transition \"Serve\"")
+                    && said.ends_with("failed: the till is shut"),
+                "{executor:?}: {said}"
+            );
+            assert_eq!(labels(&mut app, PlaceId::new(0)), ["\"Ada\""], "back");
+            assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        }
+    }
+
+    /// A launch control is drawn with the widget of its kind, lit while its
+    /// transition has a firing reserved and dim otherwise. Pressed with
+    /// nothing reserved, the net refuses it in the library's words, said
+    /// with its label; pressed once a fire control reserved, it launches
+    /// the reservation with the value its kind carries, a button none and a
+    /// toggle its boolean, and the press lands it within the frame, as a
+    /// fire control's does under the blocking executor.
+    #[test]
+    fn a_launch_row_is_lit_while_its_transition_has_a_reservation_and_launches_it() {
+        use petritype::control::Control;
+        use petritype::{AskFiring, FiringInfo};
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let shipped = b.place::<String>("Shipped");
+        b.seed(inbox, [7, 8]);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(inbox).named("order"), AskFiring),
+                (shipped.named("shipped"),),
+                |order: Lent<u32>, firing: FiringInfo| {
+                    (format!("{} {:?}", *order, firing.launch_value()),)
+                },
+            )
+            .waits_for_launch()
+            .id();
+        b.control(Control::fire("reserve", "Reserve", ship));
+        b.control(Control::launch("ship", "Ship", ship));
+        b.control(
+            Control::launch("rush", "Rush", ship)
+                .with_kind(ControlKind::Toggle)
+                .expect("a toggle takes no initial value to check"),
+        );
+        let net = b.build().expect("the desk builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        let palette = app.world().resource::<Theme>().palette();
+        let dim = palette.button_idle.with_alpha(DIM);
+        let reserved = |app: &App| app.world().resource::<NetRes>().0.firings_reserved().len();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(1)),
+            dim,
+            "nothing reserved"
+        );
+
+        press(&mut app, LegendWidget::Press(1));
+        let said = note(&app).expect("the press is refused");
+        assert!(
+            said.starts_with("Ship: transition \"Ship\"")
+                && said.contains("has no firing reserved"),
+            "{said}"
+        );
+
+        press(&mut app, LegendWidget::Press(0));
+        app.update();
+        assert_eq!(reserved(&app), 1, "the fire control reserved");
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(1)),
+            palette.button_idle,
+            "a firing reserved"
+        );
+        press(&mut app, LegendWidget::Press(1));
+        assert_eq!(reserved(&app), 0);
+        assert_eq!(
+            labels(&mut app, shipped.id()),
+            ["\"7 None\""],
+            "a button's none"
+        );
+        app.update();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(1)),
+            dim,
+            "launched: nothing reserved"
+        );
+
+        press(&mut app, LegendWidget::Press(0));
+        press(&mut app, LegendWidget::Press(2));
+        assert_eq!(reserved(&app), 0);
+        assert_eq!(
+            labels(&mut app, shipped.id()),
+            ["\"7 None\"", "\"8 Bool(true)\""],
+            "a toggle's boolean"
+        );
+    }
+
+    /// The status line says the note the body of the last landing handed
+    /// back, as text, beside the count of landings: here a press of a
+    /// launch control lands it; a later landing with none says none.
+    #[test]
+    fn the_status_line_says_the_note_of_the_last_landing() {
+        use petritype::control::Control;
+        use petritype::{AskFiring, FiringInfo};
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let shipped = b.place::<u32>("Shipped");
+        b.seed(inbox, [7, 0, 8]);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(inbox).named("order"), AskFiring),
+                (shipped.named("shipped").passing_on("order"),),
+                |order: Lent<u32>, firing: FiringInfo| {
+                    if *order > 0 {
+                        firing.note(&format!("shipped order {}", *order));
+                    }
+                    (order.pass_on(),)
+                },
+            )
+            .waits_for_launch()
+            .id();
+        b.control(Control::fire("reserve", "Reserve", ship));
+        b.control(Control::launch("ship", "Ship", ship));
+        let net = b.build().expect("the desk builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        let ship_one = |app: &mut App| {
+            press(app, LegendWidget::Press(0));
+            press(app, LegendWidget::Press(1));
+            app.update();
+            status(app)
+        };
+        assert!(!status(&mut app).contains("note: "), "{}", status(&mut app));
+        let said = ship_one(&mut app);
+        assert!(
+            said.starts_with("fired: 1   note: shipped order 7   state: "),
+            "{said}"
+        );
+        let said = ship_one(&mut app);
+        assert!(
+            said.starts_with("fired: 2   state: "),
+            "the last landing handed no note: {said}"
+        );
+        let said = ship_one(&mut app);
+        assert!(
+            said.starts_with("fired: 3   note: shipped order 8   state: "),
+            "{said}"
+        );
+    }
+
+    /// While a function the engine abandoned runs, a launch row is dim and
+    /// sends nothing, as a fire row is, though its transition has a firing
+    /// reserved: the net would refuse the launch.
+    #[test]
+    fn while_a_function_runs_on_a_launch_row_is_dim_and_sends_nothing() {
+        use crate::abandoned::Abandoned;
+        use crate::gate::Gate;
+        use petritype::Net;
+        use petritype::control::Control;
+        let (started, held) = (Gate::default(), Gate::default());
+        let (starting, holding) = (started.clone(), held.clone());
+        // A net inside whose Hold's body waits at a gate, abandoned when its
+        // firing is cancelled: the whole tree launches nothing meanwhile.
+        let mut inner = NetBuilder::new();
+        let holds = inner.place::<()>("Holds");
+        inner.seed(holds, [()]);
+        let hold = inner
+            .transition(
+                "Hold",
+                (TakeArc::new(holds).named("hold"),),
+                (),
+                move |_: Lent<()>| {
+                    starting.open();
+                    holding.wait();
+                },
+            )
+            .id();
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(inbox, [7]);
+        b.seed(desk, [inner.build().expect("the inner net builds")]);
+        b.stepping(desk, petritype::Stepping::Passive);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(inbox).named("order"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch()
+            .id();
+        b.control(Control::launch("ship", "Ship", ship));
+        let mut net = b.build().expect("the desk builds");
+        net.fire(ship).expect("Ship reserves").expect("named");
+        let token = net.tokens(desk.id()).next().expect("the desk's net").0;
+        net.nested_scope(desk.id(), token, |nets| {
+            nets[0].1.fire(hold).expect("Hold launches").expect("named");
+            started.wait();
+            nets[0].1.cancel_in_flight();
+        })
+        .expect("the desk's net");
+        let inside = net.nested(desk.id(), token).expect("a nested place")[0]
+            .1
+            .abandoned()
+            .len();
+        assert_eq!(inside, 1, "Hold's function runs on");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        // Lets Hold's function return before the net goes, a failed
+        // assertion included.
+        struct Release(Gate);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+        let _release = Release(held);
+        assert!(app.world().resource::<Abandoned>().refusing());
+        let palette = app.world().resource::<Theme>().palette();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle.with_alpha(DIM),
+            "dim, though Ship has a firing reserved"
+        );
+        press(&mut app, LegendWidget::Press(0));
+        digit(&mut app, 0);
+        assert_eq!(note(&app), None, "nothing sent, so nothing refused");
+        assert_eq!(
+            app.world().resource::<NetRes>().0.firings_reserved().len(),
+            1,
+            "still reserved"
+        );
+    }
+
+    /// In process, a launch row is lit while its transition has a firing
+    /// reserved and is switched on, and a cancel row while it has a firing
+    /// reserved, each dim otherwise. A press while dim is still sent: the
+    /// net refuses a cancel with nothing reserved, and a launch while the
+    /// transition is switched off, the reservation standing, each in the
+    /// library's words with the label. Resting on the launch row of a
+    /// transition switched off says so; the cancel row says nothing. A
+    /// cancel's press fails the oldest reservation, its token back.
+    #[test]
+    fn a_launch_row_is_dim_while_its_transition_is_switched_off_and_a_cancel_row_lit_while_it_has_a_reservation()
+     {
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        b.seed(inbox, [7, 8]);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(inbox).named("order"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch()
+            .auto_concurrency(2)
+            .id();
+        b.control(Control::fire("reserve", "Reserve", ship));
+        b.control(Control::switch("on", "Ship On", ship));
+        b.control(Control::launch("ship", "Ship", ship));
+        b.control(Control::cancel("drop", "Drop", ship));
+        let net = b.build().expect("the desk builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        pointer_window(&mut app);
+        let palette = app.world().resource::<Theme>().palette();
+        let (lit, dim) = (palette.button_idle, palette.button_idle.with_alpha(DIM));
+        let rows = |app: &mut App| {
+            [LegendWidget::Press(2), LegendWidget::Press(3)].map(|row| colour_of(app, row))
+        };
+        let reserved = |app: &App| -> Vec<petritype::FiringId> {
+            let net = &app.world().resource::<NetRes>().0;
+            net.firings_reserved().iter().map(|r| r.firing).collect()
+        };
+        assert_eq!(rows(&mut app), [dim, dim], "nothing reserved");
+
+        press(&mut app, LegendWidget::Press(3));
+        let said = note(&app).expect("the cancel is refused");
+        assert!(
+            said.starts_with("Drop: transition \"Ship\"")
+                && said.contains("has no firing reserved"),
+            "{said}"
+        );
+
+        press(&mut app, LegendWidget::Press(0));
+        press(&mut app, LegendWidget::Press(0));
+        app.update();
+        assert_eq!(reserved(&app).len(), 2, "the fire control reserved twice");
+        assert_eq!(rows(&mut app), [lit, lit], "reserved, switched on");
+
+        press(&mut app, LegendWidget::Press(1));
+        app.update();
+        assert!(!app.world().resource::<NetRes>().0.is_switched_on(ship));
+        assert_eq!(
+            rows(&mut app),
+            [dim, lit],
+            "switched off: no launch, and still a cancel"
+        );
+        set_widget(&mut app, LegendWidget::Press(2), Interaction::Hovered);
+        app.update();
+        assert_eq!(tip(&mut app).as_deref(), Some("Ship is switched off"));
+        set_widget(&mut app, LegendWidget::Press(2), Interaction::None);
+        set_widget(&mut app, LegendWidget::Press(3), Interaction::Hovered);
+        app.update();
+        assert_eq!(tip(&mut app), None, "a cancel row says nothing of it");
+        set_widget(&mut app, LegendWidget::Press(3), Interaction::None);
+
+        let [oldest, younger] = reserved(&app)[..] else {
+            panic!("two reserved");
+        };
+        press(&mut app, LegendWidget::Press(2));
+        assert_eq!(
+            note(&app),
+            Some(format!(
+                "Ship: transition \"Ship\" is not enabled: switched off; its firing {oldest} \
+                 stays reserved"
+            )),
+            "a dim launch row still sends"
+        );
+        assert_eq!(reserved(&app).len(), 2, "the reservation stands");
+
+        press(&mut app, LegendWidget::Press(3));
+        app.update();
+        assert_eq!(reserved(&app), [younger], "the oldest cancelled");
+        let net = &app.world().resource::<NetRes>().0;
+        assert_eq!(net.counts().failed, 1);
+        assert_eq!(net.count(inbox.id()), 1, "its order back");
+        assert_eq!(rows(&mut app), [dim, lit]);
+
+        press(&mut app, LegendWidget::Press(3));
+        press(&mut app, LegendWidget::Press(1));
+        app.update();
+        assert!(reserved(&app).is_empty());
+        assert_eq!(
+            rows(&mut app),
+            [dim, dim],
+            "switched on, with nothing reserved"
+        );
+    }
+
+    /// A fire row of a transition switched off is dim and says so on hover,
+    /// in the words a launch row says it with; a press of it is still
+    /// sent, and the net's refusal noted. Switched on and firable, it is
+    /// lit and says nothing.
+    #[test]
+    fn a_fire_row_of_a_transition_switched_off_says_so_on_hover_as_a_launch_row_does() {
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        b.seed(inbox, [7]);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(inbox).named("order"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        b.control(Control::fire("serve", "Serve", ship));
+        b.control(Control::switch("on", "Ship On", ship));
+        let net = b.build().expect("the desk builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        pointer_window(&mut app);
+        let palette = app.world().resource::<Theme>().palette();
+        let hover = |app: &mut App| {
+            set_widget(app, LegendWidget::Press(0), Interaction::Hovered);
+            app.update();
+            let said = tip(app);
+            set_widget(app, LegendWidget::Press(0), Interaction::None);
+            app.update();
+            said
+        };
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle
+        );
+        assert_eq!(hover(&mut app), None, "lit: nothing to say");
+
+        press(&mut app, LegendWidget::Press(1));
+        app.update();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle.with_alpha(DIM),
+            "switched off"
+        );
+        assert_eq!(hover(&mut app).as_deref(), Some("Ship is switched off"));
+
+        press(&mut app, LegendWidget::Press(0));
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("Serve: transition \"Ship\" is not enabled: switched off"),
+            "a dim fire row still sends"
+        );
+        assert_eq!(app.world().resource::<NetRes>().0.count(inbox.id()), 1);
+    }
+
+    /// `Load` of the conformance net `kiln` as a runner tells it, which
+    /// waits for its launch, switched on, with two firings reserved (4 and
+    /// 5), and its three controls: a `switch` toggle, a `launch` button and
+    /// a `cancel` button, each on `Load`.
+    fn kiln_load() -> Json {
+        use crate::remote::testing::transition_with;
+        json!({
+            "protocol_version": 3, "runtime": "rust", "net": "kiln",
+            "generation": 1, "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Greenware", "type_name": "Pot", "serializable": true},
+                    {"name": "Kiln", "type_name": "Pot", "serializable": true},
+                ],
+                "tie_break": "first_declared",
+                "transitions": [transition_with("Load", json!({"waits_for_launch": true,
+                                                               "auto_concurrency": 2}))],
+                "arcs": [
+                    {"name": "pots", "place": "Greenware", "transition": "Load", "direction": "in",
+                     "does": "take", "list_of": 2},
+                    {"name": "loaded", "place": "Kiln", "transition": "Load", "direction": "out",
+                     "count": 1},
+                ],
+                "controls": [
+                    {"name": "load_switch", "label": "Load On", "kind": "toggle", "node": "Load",
+                     "action": "switch"},
+                    {"name": "launch_load", "label": "Launch Load", "kind": "button",
+                     "node": "Load", "action": "launch"},
+                    {"name": "cancel_load", "label": "Cancel Load", "kind": "button",
+                     "node": "Load", "action": "cancel"},
+                ],
+            },
+            "transitions": {
+                "Load": {"switched_on": true, "enabled": false, "in_flight": [], "between_tries": [],
+                         "reserved": [
+                             {"firing": 4, "reserved_at": "2026-12-08T10:00:00.000Z", "tokens": []},
+                             {"firing": 5, "reserved_at": "2026-12-08T10:00:01.000Z", "tokens": []},
+                         ],
+                         "enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+                         "waiting_for_thread": false,
+                         "counts": {"reserved": 2, "launched": 0, "landed": 0, "failed": 0}},
+            },
+            "marking": {"places": {
+                "Greenware": {"count": 0, "tokens": []},
+                "Kiln": {"count": 0, "tokens": []},
+            }},
+            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "clock": {"kind": "real", "now": "2026-12-08T10:00:02.000Z"},
+        })
+    }
+
+    /// On a runner, a `cancel` control is read with its action and its
+    /// transition, and lit while the transition has a firing reserved, a
+    /// function the engine abandoned leaving it lit; its press is sent as
+    /// any other's, and an answer naming the firing it failed, `cancelled`,
+    /// is a press that did something, noted nowhere. A `launch` row is dim
+    /// once the transition is switched off, says so on hover, and its press
+    /// is still sent, the refusal noted with its label; with nothing
+    /// reserved both rows are dim, and a reservation lights them again.
+    #[test]
+    fn on_a_runner_a_cancel_row_is_read_and_lit_by_a_reservation_and_a_launch_row_by_the_switch_too()
+     {
+        use crate::remote::RemoteNet;
+        const LOAD: TransitionId = TransitionId::new(0);
+        let (mut app, handle) = remote_legend(kiln_load(), ViewMode::Interactive);
+        pointer_window(&mut app);
+        let controls = app
+            .world_mut()
+            .run_system_once(|net: NetReader| net.view().controls())
+            .expect("the reader runs");
+        let read: Vec<(&str, Option<Action>, Option<ControlNode>)> = controls
+            .iter()
+            .map(|control| (control.name.as_str(), control.action, control.node))
+            .collect();
+        let load = Some(ControlNode::Transition(LOAD));
+        assert_eq!(
+            read,
+            [
+                ("load_switch", Some(Action::Switch), load),
+                ("launch_load", Some(Action::Launch), load),
+                ("cancel_load", Some(Action::Cancel), load),
+            ]
+        );
+        let palette = app.world().resource::<Theme>().palette();
+        let (lit, dim) = (palette.button_idle, palette.button_idle.with_alpha(DIM));
+        let rows = |app: &mut App| {
+            [LegendWidget::Press(1), LegendWidget::Press(2)].map(|row| colour_of(app, row))
+        };
+        let reserved = |app: &mut App| {
+            app.world_mut()
+                .run_system_once(|net: NetReader| net.view().firings_reserved().len())
+                .expect("the reader runs")
+        };
+        assert_eq!(rows(&mut app), [lit, lit], "two reserved, switched on");
+        {
+            let outer = NetView::of_outer(app.world().resource::<RemoteNet>());
+            let refusing = row_lights(&outer, app.world().resource::<LegendRows>(), false, true);
+            assert!(refusing[1].dim, "a launch is refused");
+            assert!(!refusing[2].dim, "a cancel is not");
+        }
+
+        press(&mut app, LegendWidget::Press(2));
+        let (id, _, params) = handle.sent_requests().pop().expect("a press");
+        assert_eq!(params, json!({"control": "cancel_load"}));
+        handle.take_sent();
+        handle.push(
+            json!({"method": "failed", "params": {"firing": 4, "transition": "Load",
+                       "kind": "cancelled", "error": "cancelled", "put_back": [],
+                       "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        handle.push(
+            json!({"id": id, "result": {"status": "pressed", "marking_version": 4,
+                       "firings": [{"firing": 4, "transition": "Load", "status": "failed",
+                                    "kind": "cancelled", "error": "cancelled"}]}})
+            .to_string(),
+        );
+        app.update();
+        assert_eq!(note(&app), None, "pressed: nothing to note");
+        assert_eq!(reserved(&mut app), 1, "the oldest cancelled");
+        assert_eq!(rows(&mut app), [lit, lit], "one still reserved");
+
+        handle.push(
+            json!({"method": "switched", "params": {"transition": "Load", "switched_on": false,
+                       "marking_version": 5, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        assert_eq!(rows(&mut app), [dim, lit], "switched off");
+        set_widget(&mut app, LegendWidget::Press(1), Interaction::Hovered);
+        app.update();
+        assert_eq!(tip(&mut app).as_deref(), Some("Load is switched off"));
+        set_widget(&mut app, LegendWidget::Press(1), Interaction::None);
+        app.update();
+        assert_eq!(tip(&mut app), None, "moving off hides it");
+
+        press(&mut app, LegendWidget::Press(1));
+        let (id, _, params) = handle.sent_requests().pop().expect("a press");
+        assert_eq!(
+            params,
+            json!({"control": "launch_load"}),
+            "a dim row still sends"
+        );
+        handle.take_sent();
+        let words = "transition \"Load\" is not enabled: switched off; its firing 5 stays reserved";
+        handle.push(
+            json!({"id": id, "error": {"code": "not_enabled", "message": words}}).to_string(),
+        );
+        app.update();
+        assert_eq!(note(&app), Some(format!("Launch Load: {words}")));
+        assert_eq!(reserved(&mut app), 1, "the reservation stands");
+
+        handle.push(
+            json!({"method": "switched", "params": {"transition": "Load", "switched_on": true,
+                       "marking_version": 6, "running": false}})
+            .to_string(),
+        );
+        handle.push(
+            json!({"method": "failed", "params": {"firing": 5, "transition": "Load",
+                       "kind": "cancelled", "error": "cancelled", "put_back": [],
+                       "marking_version": 7, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        assert_eq!(reserved(&mut app), 0);
+        assert_eq!(rows(&mut app), [dim, dim], "nothing reserved");
+        handle.push(
+            json!({"method": "reserved", "params": {"firing": 6, "transition": "Load",
+                       "reserved_at": "2026-12-08T10:00:03.000Z", "tokens": [],
+                       "marking_version": 8, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        assert_eq!(rows(&mut app), [lit, lit], "reserved again");
+    }
+
+    /// A fire button whose transition's body fails at once, while the token
+    /// it took is still on its way in: the status line says so once the
+    /// token is in at the transition, as it flashes, not before.
+    #[test]
+    fn a_press_whose_firing_fails_at_once_says_so_once_its_token_is_in() {
+        use crate::view::{Departing, TransitionState, TransitionView};
+        const FRAME: Duration = Duration::from_millis(16);
+        let mut b = NetBuilder::new();
+        let queue = b.place::<String>("Queue");
+        let served = b.place::<String>("Served");
+        b.seed(queue, ["Ada".to_string()]);
+        let serve = b
+            .transition(
+                "Serve",
+                (TakeArc::new(queue).named("car"),),
+                (served.named("served"),),
+                |_: Lent<String>| Err::<(String,), _>(std::io::Error::other("the till is shut")),
+            )
+            .id();
+        b.control(Control::fire("serve", "Serve", serve));
+        let net = b.build().expect("the queue builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        app.insert_resource(Pace {
+            step_tween: FRAME * 6,
+            activate_tween: FRAME * 6,
+        })
+        .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME));
+        let going_in = |app: &mut App| {
+            let mut query = app.world_mut().query::<&Departing>();
+            query.iter(app.world()).count()
+        };
+        let failed = |app: &mut App| {
+            let mut query = app.world_mut().query::<&TransitionView>();
+            query
+                .iter(app.world())
+                .any(|view| view.id == serve && view.state == TransitionState::Failed)
+        };
+
+        press(&mut app, LegendWidget::Press(0));
+        let mut frames = 0;
+        for _ in 0..20 {
+            if going_in(&mut app) == 0 {
+                if frames > 0 {
+                    break;
+                }
+            } else {
+                assert_eq!(note(&app), None, "not while the token is on its way in");
+                assert!(!failed(&mut app), "nor drawn failed");
+                frames += 1;
+            }
+            app.update();
+        }
+        assert_eq!(going_in(&mut app), 0, "the token gets in");
+        assert!(frames >= 4, "it took its move to get in: {frames}");
+        assert!(failed(&mut app), "in: Serve flashes");
+        let said = note(&app).expect("and the failure is said then");
+        assert!(said.ends_with("failed: the till is shut"), "{said}");
+    }
+
+    /// A fire button whose transition is enabled and held back by one of
+    /// higher priority: its row is dim, and the net refuses a press in the
+    /// library's words, naming the transition that outranks it, which the
+    /// status line says with the button's label; once that one has fired,
+    /// the row is lit and a press serves the car.
+    #[test]
+    fn a_press_of_an_outranked_transition_is_dim_and_refused_in_the_librarys_words() {
+        let mut b = NetBuilder::new();
+        let queue = b.place::<String>("Queue");
+        let served = b.place::<String>("Served");
+        let alarms = b.place::<()>("Alarms");
+        b.seed(queue, ["Ada".to_string()]);
+        b.seed(alarms, [()]);
+        let serve = b
+            .transition(
+                "Serve",
+                (TakeArc::new(queue).named("car"),),
+                (served.named("served").passing_on("car"),),
+                |car: Lent<String>| (car.pass_on(),),
+            )
+            .id();
+        let sound = b
+            .transition(
+                "Sound",
+                (TakeArc::new(alarms).named("alarm"),),
+                (),
+                |_: Lent<()>| {},
+            )
+            .priority(5.0)
+            .id();
+        b.control(Control::fire("serve", "Serve", serve));
+        let net = b.build().expect("the queue builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        app.update();
+        let palette = app.world().resource::<Theme>().palette();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle.with_alpha(DIM),
+            "Serve is enabled and outranked"
+        );
+
+        press(&mut app, LegendWidget::Press(0));
+        let said = note(&app).expect("the refusal is noted");
+        assert!(
+            said.starts_with("Serve: transition \"Serve\"")
+                && said.contains("is outranked")
+                && said.contains("\"Sound\""),
+            "{said}"
+        );
+        app.update();
+        assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
+        assert_eq!(labels(&mut app, PlaceId::new(1)), Vec::<String>::new());
+
+        let net = &mut app.world_mut().resource_mut::<NetRes>().into_inner().0;
+        net.fire_with(sound, petritype::Launch::WAIT)
+            .expect("Sound fires");
+        app.update();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle,
+            "nothing holds Serve back"
+        );
+        press(&mut app, LegendWidget::Press(0));
+        app.update();
+        assert_eq!(labels(&mut app, PlaceId::new(1)), ["\"Ada\""], "served");
+    }
+
+    /// On a runner, a fire row is dim while its transition is enabled and
+    /// not firable, as the state and each `enabled` say; a press is still
+    /// sent, and the runner's refusal, `outranked`, is said on the status
+    /// line in its own words with the button's label.
+    #[test]
+    fn on_a_runner_an_outranked_fire_row_is_dim_and_its_refusal_is_noted() {
+        let mut state = five_kinds();
+        state["transitions"]["Change"]["firable"] = json!(false);
+        let (mut app, handle) = remote_legend(state, ViewMode::Interactive);
+        let palette = app.world().resource::<Theme>().palette();
+        let dim = palette.button_idle.with_alpha(DIM);
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            dim,
+            "Change is enabled and outranked"
+        );
+
+        press(&mut app, LegendWidget::Press(0));
+        let (id, _, params) = handle.sent_requests().pop().expect("a press");
+        assert_eq!(
+            params,
+            json!({"control": "change"}),
+            "a dim row still sends"
+        );
+        handle.take_sent();
+        let words = "transition \"Change\" is outranked: transition \"Go\", of higher priority, \
+                     is firable";
+        handle
+            .push(json!({"id": id, "error": {"code": "outranked", "message": words}}).to_string());
+        app.update();
+        assert_eq!(note(&app), Some(format!("Change: {words}")));
+
+        handle.push(
+            json!({"method": "enabled", "params": {"transitions": {
+                       "Change": {"enabling_degree": 1, "waiting_for_free_token": false,
+                                  "firable": true, "waiting_for_thread": false}},
+                   "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        app.update();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle,
+            "firable now"
+        );
+    }
+
+    /// While a function the engine abandoned runs, a `fire` row is dim,
+    /// sends nothing by widget or by key, since the net would refuse it,
+    /// and says why on hover in the words of a dim Step button; a row that
+    /// fires nothing still sends, and has no such tooltip. The net's clock
+    /// is simulated and stopped, so that the time the words count since the
+    /// launch is the same whenever they are written.
+    #[test]
+    fn while_a_function_runs_on_a_fire_row_sends_nothing_and_says_why_on_hover() {
+        use crate::abandoned::Abandoned;
+        let mut state = five_kinds();
+        state["abandoned"] = json!([{"firing": 3, "transition": "Change", "kind": "timed_out",
+                                     "launched_at": "2026-12-08T10:00:00.000Z"}]);
+        state["clock"] = json!({"kind": "simulated", "now": "2026-12-08T10:00:03.000Z", "rate": 0});
+        let (mut app, handle) = remote_legend(state, ViewMode::Interactive);
+        pointer_window(&mut app);
+        assert!(app.world().resource::<Abandoned>().refusing());
+        let palette = app.world().resource::<Theme>().palette();
+        assert_eq!(
+            colour_of(&mut app, LegendWidget::Press(0)),
+            palette.button_idle.with_alpha(DIM),
+            "dim, though Change is firable"
+        );
+
+        handle.take_sent();
+        press(&mut app, LegendWidget::Press(0));
+        digit(&mut app, 0);
+        assert_eq!(
+            presses(&handle),
+            Vec::<Json>::new(),
+            "a fire row sends nothing"
+        );
+        press(&mut app, LegendWidget::Press(1));
+        assert_eq!(
+            presses(&handle),
+            [json!({"control": "go", "value": false})],
+            "a switch still sends"
+        );
+
+        // Counted on the net's clock, as the tooltip counts it.
+        let abandoned = app.world().resource::<Abandoned>();
+        let standing = abandoned
+            .standing(abandoned.now())
+            .expect("a function runs");
+        assert!(
+            standing.starts_with("launches refused: Change ran out of time"),
+            "{standing}"
+        );
+        assert!(standing.ends_with(", 3.0 s"), "{standing}");
+        set_widget(&mut app, LegendWidget::Press(0), Interaction::Hovered);
+        app.update();
+        assert_eq!(tip(&mut app), Some(standing));
+        set_widget(&mut app, LegendWidget::Press(0), Interaction::None);
+        set_widget(&mut app, LegendWidget::Press(1), Interaction::Hovered);
+        app.update();
+        assert_eq!(tip(&mut app), None, "a switch row says nothing of it");
+    }
+
     #[test]
     fn a_net_in_process_is_pressed_through_its_legend_by_widget_and_by_key() {
         let mut app = local_legend(ViewMode::Interactive);
         assert_eq!(
-            lamp_colour(&mut app),
+            lamp_fill(&mut app),
             Some(Color::srgb_u8(0xff, 0x63, 0x47)),
-            "a local token coloured by its place's style"
+            "a local token filled by its place's style"
         );
         assert_eq!(panel(&mut app).3, "v Controls (5)");
 
-        // `serve`, a fire button: nothing to serve, so nothing, said on the
-        // status line with its label.
+        // `serve`, a fire button: nothing to serve, so refused with the
+        // reason, said on the status line with its label.
         press(&mut app, LegendWidget::Press(0));
-        assert_eq!(note(&app).as_deref(), Some("Serve: Serve is not fireable"));
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("Serve: transition \"Serve\" is not enabled: no binding")
+        );
 
         // `car`, a text inject: `5`, a name, `Enter`; the queue holds it,
         // and the view draws it.
@@ -2119,22 +3263,22 @@ mod tests {
         assert_eq!(labels(&mut app, QUEUE), ["\"Ada\""]);
         assert_eq!(drawn(&mut app, QUEUE), 1);
 
-        // `lamp`, an enable toggle: `2` switches Change off, and the row
+        // `lamp`, a switch toggle: `2` switches Change off, and the row
         // shows it off; the widget switches it on again.
         digit(&mut app, 1);
-        let enabled = |app: &mut App| {
+        let switched_on = |app: &mut App| {
             app.world_mut()
-                .run_system_once(|net: NetReader| net.view().is_enabled(LAMP_CHANGE))
+                .run_system_once(|net: NetReader| net.view().is_switched_on(LAMP_CHANGE))
                 .expect("the reader runs")
         };
-        assert!(!enabled(&mut app));
+        assert!(!switched_on(&mut app));
         let palette = app.world().resource::<Theme>().palette();
         assert_eq!(
             colour_of(&mut app, LegendWidget::Press(1)),
             palette.button_idle.with_alpha(DIM)
         );
         press(&mut app, LegendWidget::Press(1));
-        assert!(enabled(&mut app));
+        assert!(switched_on(&mut app));
 
         // `speed` and `mode`: the slider's box by `3`, the select by its
         // tab and by `4`.
@@ -2150,18 +3294,15 @@ mod tests {
             ["\"speed 9\"", "\"mode busy\"", "\"mode calm\""]
         );
 
-        // Step fires Change, and the new colour is read on the new token.
+        // Step fires Change, and the new fill is read on the new token.
         app.world_mut()
             .resource_mut::<crate::run::Stepper>()
-            .request_step();
+            .request_fire();
         for _ in 0..6 {
             app.update();
         }
         assert_eq!(labels(&mut app, LAMP), ["\"green\""]);
-        assert_eq!(
-            lamp_colour(&mut app),
-            Some(Color::srgb_u8(0x32, 0xcd, 0x32))
-        );
+        assert_eq!(lamp_fill(&mut app), Some(Color::srgb_u8(0x32, 0xcd, 0x32)));
     }
 
     #[test]
@@ -2696,12 +3837,17 @@ mod tests {
         for (i, pair) in chain.windows(2).enumerate() {
             b.transition(
                 format!("T{i}"),
-                (TakeEdge(pair[0]),),
-                (pair[1],),
-                |n: u32| (n,),
+                (TakeArc::new(pair[0]).named("n"),),
+                (pair[1].named("n").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
             );
         }
-        b.transition("T4", (TakeEdge(chain[4]),), (), |_: u32| {});
+        b.transition(
+            "T4",
+            (TakeArc::new(chain[4]).named("n"),),
+            (),
+            |_: Lent<u32>| {},
+        );
         let net = b.build().expect("the net builds");
         let mut app = legend_app(
             |app| {
@@ -2830,12 +3976,17 @@ mod tests {
         for (i, pair) in chain.windows(2).enumerate() {
             b.transition(
                 format!("T{i}"),
-                (TakeEdge(pair[0]),),
-                (pair[1],),
-                |n: u32| (n,),
+                (TakeArc::new(pair[0]).named("n"),),
+                (pair[1].named("n").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
             );
         }
-        b.transition("T4", (TakeEdge(chain[4]),), (), |_: u32| {});
+        b.transition(
+            "T4",
+            (TakeArc::new(chain[4]).named("n"),),
+            (),
+            |_: Lent<u32>| {},
+        );
         for i in 0..399 {
             let _ = b.place::<u32>(&format!("Lone{i}"));
         }
@@ -3050,7 +4201,7 @@ mod tests {
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             16,
         )));
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         for _ in 0..30 {
             app.update();
         }
@@ -3446,12 +4597,12 @@ mod tests {
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
                 16,
             )));
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         // The step, and the bins after it closed.
         for _ in 0..30 {
             app.update();
         }
-        assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
+        assert_eq!(app.world().resource::<NetRes>().0.counts().landed, 1);
         let (history_button, play, root, picture) = (
             bar_button(&mut app, ControlButton::History),
             bar_button(&mut app, ControlButton::Play),
@@ -3654,11 +4805,11 @@ mod tests {
         e(&mut app);
         assert_eq!(mode(&app), HistoryMode::Bins);
 
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         for _ in 0..30 {
             app.update();
         }
-        assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
+        assert_eq!(app.world().resource::<NetRes>().0.counts().landed, 1);
         h(&mut app);
         assert!(
             app.world()
@@ -3736,21 +4887,21 @@ mod tests {
         use bevy::time::TimeUpdateStrategy;
         use petritype_activity::{Clock, Thumbnail};
 
-        use crate::run::{StepPhase, Stepper};
+        use crate::run::{FiringPhase, Stepper};
         use crate::thumbnail::{Activities, History, HistoryMode, RecordSettings, cell_palette};
         let mut app = local_legend(ViewMode::Interactive);
         app.init_resource::<Assets<Image>>()
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
                 16,
             )));
-        let fired = |app: &App| app.world().resource::<NetRes>().0.fired_count();
+        let fired = |app: &App| app.world().resource::<NetRes>().0.counts().landed;
         // Two steps, the second just over.
         for steps in 1..=2 {
-            app.world_mut().resource_mut::<Stepper>().request_step();
+            app.world_mut().resource_mut::<Stepper>().request_fire();
             for _ in 0..30 {
                 app.update();
                 if fired(&app) == steps
-                    && app.world().resource::<Stepper>().phase() == StepPhase::Ready
+                    && app.world().resource::<Stepper>().phase() == FiringPhase::Ready
                 {
                     break;
                 }
@@ -3766,7 +4917,7 @@ mod tests {
         };
         assert!(
             last >= first + 3,
-            "two launches and their distributes: {first} to {last}"
+            "two launches and their landings: {first} to {last}"
         );
         // From the newest bin to its first entry; the newest entry is the
         // second step's end.
@@ -3988,11 +5139,11 @@ mod tests {
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             16,
         )));
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         for _ in 0..30 {
             app.update();
         }
-        assert_eq!(app.world().resource::<NetRes>().0.fired_count(), 1);
+        assert_eq!(app.world().resource::<NetRes>().0.counts().landed, 1);
         // Time stands still from here, so that the range holds.
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         app.update();
@@ -4234,7 +5385,7 @@ mod tests {
 
         // The first entry: the history at the newest, the thumb on the
         // slider, the line naming it and the buttons lit.
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         for _ in 0..30 {
             app.update();
             if state(&app).3.is_some() {
@@ -4345,7 +5496,7 @@ mod tests {
             );
             // A status line far wider than the bar, as a long breadcrumb and
             // filter make: it runs under the end and is cut at the bar's
-            // edge; `?` stays where it was, whole.
+            // arc; `?` stays where it was, whole.
             app.world_mut()
                 .get_mut::<Node>(status)
                 .expect("the status line")
@@ -4532,7 +5683,10 @@ mod tests {
                     "1 to 9" => {
                         // `1` presses `Serve`, which has nothing to serve.
                         digit(&mut app, 0);
-                        assert_eq!(note(&app).as_deref(), Some("Serve: Serve is not fireable"));
+                        assert_eq!(
+                            note(&app).as_deref(),
+                            Some("Serve: transition \"Serve\" is not enabled: no binding")
+                        );
                         assert_eq!(super::DIGITS.len(), 9);
                     }
                     other => panic!("`{other}` is on the sheet and bound nowhere"),
@@ -5278,11 +6432,14 @@ mod tests {
         cabin["topology"]["places"]
             .as_array_mut()
             .expect("the places")
-            .push(json!({"name": "Ramp"}));
-        cabin["topology"]["edges"]
+            .push(crate::remote::testing::place("Ramp"));
+        cabin["topology"]["arcs"]
             .as_array_mut()
-            .expect("the edges")
-            .push(json!({"place": "Ramp", "transition": "Sit", "direction": "in", "kind": "take"}));
+            .expect("the arcs")
+            .push(
+                json!({"name": "ramp", "place": "Ramp", "transition": "Sit", "direction": "in",
+                       "does": "take"}),
+            );
         cabin
     }
 

@@ -235,14 +235,19 @@ mod tests {
 
     #[test]
     fn a_node_hidden_in_a_closed_box_is_drawn_at_the_box() {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         let mut b = NetBuilder::new();
         let walk = b.group("Walk");
         let trail = b.place::<u32>("Trail");
         let summit = b.place::<u32>("Summit");
         b.in_group(walk, summit);
         let hike = b
-            .transition("Hike", (TakeEdge(trail),), (summit,), |n: u32| (n,))
+            .transition(
+                "Hike",
+                (TakeArc::new(trail).named("n"),),
+                (summit.named("summit").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            )
             .group(walk)
             .id();
         let net = b.build().expect("the net builds");

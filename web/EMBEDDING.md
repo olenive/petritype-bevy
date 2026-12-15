@@ -19,7 +19,7 @@ and a hosting page, version 1.
   ```json
   {
     "contract_version": 1,
-    "protocol_version": 2,
+    "protocol_version": 3,
     "viewer_commit": "<the commit of petritype-bevy, 40 hexadecimal digits>",
     "viewer_tree_dirty": false,
     "files": [
@@ -110,8 +110,8 @@ A start that throws changes nothing.
 
 A start on a running viewer keeps the app, drops the connection it had,
 which ends its event stream and its requests at once, puts the run mode,
-the step in hand and the selection back as they start, and connects to the
-net the options name.
+a Fire or Step under way and the selection back as they start, and
+connects to the net the options name.
 
 ### `stop()`
 
@@ -180,15 +180,16 @@ start:
 | `closed: ` and a reason | The connection has ended and nothing more is asked of the server. The reasons a page meets: `the page stopped the viewer` after `stop()`; `the session has ended: 401 Unauthorized: ...` when the sign-in has lapsed; `the event stream was refused: 429 ...` when the account holds its limit of event streams; `get_state failed: ...` with the server's refusal, for a net the server does not hold for this user, among others. |
 | `failed: ` and a sentence | The viewer cannot run on this page, or stopped on an error: `failed: this browser offers no WebGL2, which the viewer draws with`, or `failed: the viewer stopped on an error: ` and the error's message. |
 
-While the last answer from the server said the net is busy running a
-transition, `syncing` and `live` are followed by `, the net is busy`:
-`live, the net is busy`, `syncing, the net is busy`. The words go with the
-next answer or event of the net, a `heartbeat` aside, which only says that
-the body still runs. An answer of the net is a success or a refusal whose
-body names a `reason`. A refusal with no `reason`, such as the `409` the
-server gives a step while another step of the net is still in progress,
-is the server's own word, and leaves the words and every wait as they
-were. A busy net is no failure: the viewer keeps
+While the last answer from the server said the net is busy, `syncing` and
+`live` are followed by `, the net is busy`: `live, the net is busy`,
+`syncing, the net is busy`. The words go with the next answer or event of
+the net, a `heartbeat` aside, which counts the firings reserved and in
+flight and the abandoned functions, names the firing in flight longest, and
+says nothing of an answer owed. An answer of the net is a success or a
+refusal whose body names a `reason`. A refusal with no `reason`, such as the
+`409` the server gives a `fire` or `step` while another of the net is still
+in progress, is the server's own word, and leaves the words and every wait
+as they were. A busy net is no failure: the viewer keeps
 what it drew and asks for the state again no sooner than five seconds
 later. Meanwhile it begins no read of its own accord beyond those the busy
 net refused, each asked again no sooner than five seconds after its
@@ -322,7 +323,7 @@ What holds meanwhile:
 
 The test page's tests do each of these in Chromium, WebKit and Firefox,
 with the canvas out for three seconds, and find the console clean and a
-step drawn on the canvas afterwards.
+firing, by `Right`, drawn on the canvas afterwards.
 
 ## Drawing
 
@@ -332,16 +333,31 @@ did something on the canvas, the canvas's size or the theme changed, or a
 request waits for its answer. An idle net draws one frame a second. A page
 costs next to nothing while its net is idle.
 
+## Firing
+
+A person's Fire (`Right`) sends `fire`, one firing, the net's choice;
+Step (`S`) sends `step`, a maximal step: every transition of the net's own
+that can fire now, at once; Repeat Fire (`Space`) sends `fire` again once
+each is drawn; Activate sends `start`, and leaving it `stop`. A `fire` or
+`step` is answered at its launch, and its landings come on the event
+stream. A launch control's press sends `press`, which launches its
+transition's oldest reservation with its widget's value. The inspector's Launch sends
+`launch`, which the server has no route for as built: it is answered
+`unsupported` and the status line says so. A body's note, the text a
+landing carries (`landed`'s `note`), is shown as text on the canvas: on the
+status line beside the count of landings, with the transition's last
+landing in the inspector, and in the history's caption.
+
 ## Read-only
 
-In a read-only view nothing that changes the net is sent: no step, start,
-stop, reset, inject, enable, disable or press, from any key, button, row of
-the legend, or anything else. The buttons that would change it are not
-drawn, and the legend's rows are dimmed. What showing the net needs still
-goes: the state, the tokens, the token filter's queries. `set_read_only`
-switches it at any time; a step or a run under way when the view becomes
-read-only stops where it is, and the net itself goes on as the server runs
-it.
+In a read-only view nothing that changes the net is sent: no `fire`,
+`step`, `launch`, start, stop, reset, inject, switch on, switch off or
+press, from any key, button, row of the legend, or anything else. The
+buttons that would change it are not drawn, and the legend's rows are
+dimmed. What showing the net needs still goes: the state, the tokens, the
+token filter's queries. `set_read_only` switches it at any time; a Fire,
+Step or run under way when the view becomes read-only stops where it is,
+and the net itself goes on as the server runs it.
 
 The bundle offers nothing that means nothing in a page: there is no button
 that opens an inner net in a window of the operating system's, and no

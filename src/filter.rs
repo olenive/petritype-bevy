@@ -15,36 +15,40 @@
 //! [`MirrorPlugin`](crate::MirrorPlugin); the filter bar and the banner that
 //! set and show it are drawn by [`RenderPlugin`](crate::RenderPlugin).
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use petritype::{Clause, Filter, KeyValue, PlaceId};
+use petritype::{Comparison, Filter, KeyValue, Keys, Operand, PlaceId};
 
 use crate::mirror::{DirtyPlaces, StaleLabel, Unplaced};
-use crate::reader::{Epoch, NetReader, NetView};
+use crate::reader::{
+    Epoch, FilterSummary, GuardSummary, HeldInPlace, KeySummary, NetReader, NetView,
+};
 use crate::remote::RemoteNet;
 use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 
-/// Which tokens the view draws, by their keys: a core [`Filter`], and a
-/// *tabs* mode in which one key's values are tabs and one of them (or
-/// "all") is chosen.
+/// Which tokens the view draws, by their keys: a core
+/// [`Query`](petritype::Query), and a *tabs* mode in which one key's values
+/// are tabs and one of them (or "all") is chosen.
 ///
-/// The effective filter ([`effective`](TokenFilter::effective)) is the
-/// filter's clauses and, in tabs mode with a tab chosen, `key in {tab}`. A
-/// token of a shown place is drawn when it passes the effective filter, by
-/// [`NetView::matches`]: its keys pass every clause (AND across clauses, OR
-/// within one), and it lies in the filter's [`places`](Filter::places) and
-/// under its [`prefix`](Filter::prefix), when they are set. The filter bar
-/// uses neither; code may. A token whose place declares no keys passes only
-/// a filter without clauses, a
-/// [`Clause::IsParam`] passes nothing, the viewer having no parameter
-/// values to compare with, and a [`Clause::IsInput`] passes nothing outside
-/// a firing.
+/// The filter bar's choices are `one_of` filters, one a key, joined by
+/// `all_of` when there are several. The effective query
+/// ([`effective`](TokenFilter::effective)) is the query with, in tabs mode
+/// with a tab chosen, `one_of(key, [tab])` joined to its filter. A token of
+/// a shown place is drawn when the effective query keeps it, by
+/// [`NetView::matches`]: its place lies in the query's
+/// [`places`](petritype::Query::places) and under its
+/// [`prefix`](petritype::Query::prefix), when they are set (the filter bar
+/// uses neither; code may), and its keys pass the filter. The viewer judges
+/// by the keys alone, so a comparison with a net parameter and a designer's
+/// filter keep nothing.
 ///
 /// The default is inactive and draws every token. Set it from any system,
 /// as the filter bar does:
 ///
 /// ```
+/// use petritype::Filter;
 /// use petritype_bevy::TokenFilter;
 ///
 /// let mut filter = TokenFilter::default();
@@ -53,7 +57,13 @@ use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 /// assert!(filter.is_on("class", &"Mammal".into()));
 /// filter.set_tabs(Some("diet".into()));
 /// filter.select_tab(Some("Omnivore".into()));
-/// assert_eq!(filter.effective().clauses.len(), 2);
+/// assert_eq!(
+///     filter.effective().filter,
+///     Some(Filter::all_of([
+///         Filter::one_of("class", ["Bird", "Mammal"]),
+///         Filter::one_of("diet", ["Omnivore"]),
+///     ]))
+/// );
 /// filter.clear();
 /// assert!(!filter.is_active());
 /// ```
@@ -65,7 +75,7 @@ use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 /// # The projection
 ///
 /// With [`projected`](TokenFilter::projected) on, a remote net is asked to
-/// apply the effective filter itself (`set_filter`, protocol §13.4, DESIGN
+/// apply the effective query itself (`set_filter`, protocol §13.4, DESIGN
 /// §3.6), the net process on a pipe or petritype-server for this client
 /// over HTTP: the far end stops sending what the hidden tokens are, the
 /// mirror knows only the matching ones (a hidden token has no entity at
@@ -75,86 +85,84 @@ use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
 /// nothing; the Project button of the filter bar says which.
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenFilter {
-    /// The clauses, by key and values. Its `places` and `prefix` restrict
-    /// the tokens drawn to those places; the filter bar leaves them unset.
-    pub filter: Filter,
+    /// The filter, the bar's `one_of`s joined by `all_of`, and the places
+    /// and the name prefix the tokens drawn are limited to, which the bar
+    /// leaves unset.
+    pub query: petritype::Query,
     /// The key whose values are tabs, in tabs mode, or `None`.
     pub tabs: Option<String>,
     /// The chosen tab, a value of [`tabs`](TokenFilter::tabs): `None` is
     /// "all". Read only in tabs mode.
     pub tab: Option<KeyValue>,
-    /// Whether a remote net is projected through the effective filter on
+    /// Whether a remote net is projected through the effective query on
     /// its connection, rather than filtered by the view alone (see above).
     /// [`clear`](TokenFilter::clear) leaves it as it is.
     pub projected: bool,
 }
 
 impl TokenFilter {
-    /// The filter the tokens are judged by: the clauses, and in tabs mode
-    /// with a tab chosen, `tabs in {tab}` besides.
-    pub fn effective(&self) -> Filter {
-        let mut filter = self.filter.clone();
+    /// The query the tokens are judged by: the query, and in tabs mode with
+    /// a tab chosen, `one_of(tabs, [tab])` joined to its filter.
+    pub fn effective(&self) -> petritype::Query {
+        let mut parts = parts(self.query.filter.as_ref());
         if let (Some(key), Some(value)) = (&self.tabs, &self.tab) {
-            filter.clauses.push(Clause::In {
-                key: key.clone(),
-                values: vec![value.clone()],
-            });
+            parts.push(Filter::one_of(key.clone(), [value.clone()]));
         }
-        filter
+        petritype::Query {
+            filter: joined(parts),
+            ..self.query.clone()
+        }
     }
 
-    /// Whether it hides anything at all: the effective filter has a clause
+    /// Whether it hides anything at all: the effective query has a filter
     /// or a restriction.
     pub fn is_active(&self) -> bool {
-        let filter = self.effective();
-        !filter.clauses.is_empty() || filter.places.is_some() || filter.prefix.is_some()
+        let query = self.effective();
+        query.filter.is_some() || query.places.is_some() || query.prefix.is_some()
     }
 
-    /// Whether `value` of `key` is on: the clause for `key` accepts it.
+    /// Whether `value` of `key` is on: the `one_of` for `key` accepts it.
     pub fn is_on(&self, key: &str, value: &KeyValue) -> bool {
-        self.filter.clauses.iter().any(|clause| match clause {
-            Clause::In { key: k, values } => k == key && values.contains(value),
-            _ => false,
-        })
+        parts(self.query.filter.as_ref())
+            .iter()
+            .any(|filter| matches!(filter, Filter::OneOf { key: k, values } if k == key && values.contains(value)))
     }
 
-    /// Turns `value` of `key` on or off: the clause for `key` gains or
-    /// loses it, and a clause left with no value goes, so that no value on
-    /// means no clause for the key.
+    /// Turns `value` of `key` on or off: the `one_of` for `key` gains or
+    /// loses it, and one left with no value goes, so that no value on means
+    /// no filter for the key.
     pub fn toggle(&mut self, key: &str, value: KeyValue) {
-        let at = self
-            .filter
-            .clauses
+        let mut parts = parts(self.query.filter.as_ref());
+        let at = parts
             .iter()
-            .position(|clause| matches!(clause, Clause::In { key: k, .. } if k == key));
-        let Some(at) = at else {
-            self.filter.clauses.push(Clause::In {
-                key: key.to_string(),
-                values: vec![value],
-            });
-            return;
-        };
-        if let Clause::In { values, .. } = &mut self.filter.clauses[at] {
-            match values.iter().position(|v| *v == value) {
-                Some(found) => {
-                    values.remove(found);
+            .position(|filter| matches!(filter, Filter::OneOf { key: k, .. } if k == key));
+        match at {
+            None => parts.push(Filter::one_of(key, [value])),
+            Some(at) => {
+                if let Filter::OneOf { values, .. } = &mut parts[at] {
+                    match values.iter().position(|v| *v == value) {
+                        Some(found) => {
+                            values.remove(found);
+                        }
+                        None => values.push(value),
+                    }
+                    if values.is_empty() {
+                        parts.remove(at);
+                    }
                 }
-                None => values.push(value),
-            }
-            if values.is_empty() {
-                self.filter.clauses.remove(at);
             }
         }
+        self.query.filter = joined(parts);
     }
 
     /// Turns tabs mode on for `key`, or off with `None`, with "all" chosen.
-    /// The key's clause, if it had one, goes: its toggles are replaced by
+    /// The key's `one_of`, if it had one, goes: its toggles are replaced by
     /// the tabs.
     pub fn set_tabs(&mut self, key: Option<String>) {
         if let Some(key) = &key {
-            self.filter
-                .clauses
-                .retain(|clause| !matches!(clause, Clause::In { key: k, .. } if k == key));
+            let mut parts = parts(self.query.filter.as_ref());
+            parts.retain(|filter| !matches!(filter, Filter::OneOf { key: k, .. } if k == key));
+            self.query.filter = joined(parts);
         }
         self.tabs = key;
         self.tab = None;
@@ -165,7 +173,7 @@ impl TokenFilter {
         self.tab = value;
     }
 
-    /// Clears the clauses, the restrictions, tabs mode and the tab. Every
+    /// Clears the filter, the places and prefix, tabs mode and the tab. Every
     /// token is drawn again. The [`projected`](TokenFilter::projected)
     /// switch stays: with nothing to project through, a projection ends,
     /// and the next filter is projected again.
@@ -176,10 +184,88 @@ impl TokenFilter {
         };
     }
 
-    /// The filter a remote net is to be projected through, while the
-    /// switch is on and the filter hides something.
-    pub fn projection(&self) -> Option<Filter> {
+    /// The query a remote net is to be projected through, while the switch
+    /// is on and the filter hides something.
+    pub fn projection(&self) -> Option<petritype::Query> {
         (self.projected && self.is_active()).then(|| self.effective())
+    }
+}
+
+/// The filters `filter` joins: an `all_of`'s, the filter alone, or none.
+fn parts(filter: Option<&Filter>) -> Vec<Filter> {
+    match filter {
+        None => Vec::new(),
+        Some(Filter::AllOf { filters }) => filters.clone(),
+        Some(filter) => vec![filter.clone()],
+    }
+}
+
+/// Filters joined: none, the one alone, or `all_of` several.
+fn joined(mut parts: Vec<Filter>) -> Option<Filter> {
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(Filter::all_of(parts)),
+    }
+}
+
+/// Whether a token whose place declares `declared` and whose keys are
+/// `keys` passes `filter`, by protocol §13.2: values compare by kind and
+/// value, a whole number standing for a number with a fraction and strings
+/// by code point; a key the token lacks, and a value of another kind, is
+/// equal to nothing and has no order, so `not_equal` accepts it and
+/// `equal`, `one_of` and the four order comparisons reject it. A filter
+/// that names a key the place does not declare rejects every token, as a
+/// query keeps nothing of such a place. The keys alone cannot answer a
+/// comparison with a net parameter or a designer's filter, which reject
+/// every token here.
+pub(crate) fn accepts(filter: &Filter, declared: &[KeySummary], keys: &Keys) -> bool {
+    let declares = |key: &str| declared.iter().any(|declared| declared.name == key);
+    match filter {
+        Filter::Compare {
+            key,
+            comparison,
+            operand: Operand::Value(against),
+        } => {
+            declares(key)
+                && match keys.get(key).and_then(|have| order(have, against)) {
+                    Some(ordering) => passes(*comparison, ordering),
+                    None => *comparison == Comparison::NotEqual,
+                }
+        }
+        Filter::OneOf { key, values } => {
+            declares(key) && keys.get(key).is_some_and(|have| values.contains(have))
+        }
+        Filter::AllOf { filters } => filters.iter().all(|filter| accepts(filter, declared, keys)),
+        Filter::Absent { key } => declares(key) && keys.get(key).is_none(),
+        Filter::Present { key } => declares(key) && keys.get(key).is_some(),
+        _ => false,
+    }
+}
+
+/// How a key's value compares with a value, as the core compares them: a
+/// whole number and a number with a fraction by their numbers, values of
+/// one kind by their order, and values of two other kinds not at all.
+fn order(have: &KeyValue, against: &KeyValue) -> Option<Ordering> {
+    match (have, against) {
+        (KeyValue::Float(a), KeyValue::Int(b)) => a.partial_cmp(&(*b as f64)),
+        (KeyValue::Int(a), KeyValue::Float(b)) => (*a as f64).partial_cmp(b),
+        _ if have.kind() == against.kind() => Some(have.cmp(against)),
+        _ => None,
+    }
+}
+
+/// Whether a key that compares as `ordering` with the value passes.
+fn passes(comparison: Comparison, ordering: Ordering) -> bool {
+    match comparison {
+        Comparison::Equal => ordering.is_eq(),
+        Comparison::NotEqual => ordering.is_ne(),
+        Comparison::LessThan => ordering.is_lt(),
+        Comparison::AtMost => ordering.is_le(),
+        Comparison::GreaterThan => ordering.is_gt(),
+        Comparison::AtLeast => ordering.is_ge(),
+        // A comparison this version does not know judges nothing.
+        _ => false,
     }
 }
 
@@ -272,19 +358,39 @@ pub(crate) fn count_text(count: usize) -> String {
 
 /// What a place's count says: `3 tokens`, or while a filter is active
 /// `1 / 3 tokens`, matching over all, with `+` after the matching number
-/// when some of the place's tokens are not known to the view.
-pub(crate) fn count_label(hidden: &HiddenTokens, view: &NetView, place: PlaceId) -> String {
-    let count = view.count(place);
+/// when some of the place's tokens are not known to the view. It counts the
+/// tokens drawn there, a token a firing reserved took among them, and says
+/// how many of them a firing holds, `3 tokens (1 held)` ([`with_held`]).
+pub(crate) fn count_label(
+    hidden: &HiddenTokens,
+    view: &NetView,
+    place: PlaceId,
+    held: HeldInPlace,
+) -> String {
+    let count = view.count(place) + held.reserved;
     let noun = if count == 1 { "token" } else { "tokens" };
     if !hidden.is_active() {
-        return count_text(count);
+        return with_held(count_text(count), held);
     }
     let plus = if hidden.is_partial(view, place) {
         "+"
     } else {
         ""
     };
-    format!("{}{plus} / {count} {noun}", hidden.matching(view, place))
+    with_held(
+        format!("{}{plus} / {count} {noun}", hidden.matching(view, place)),
+        held,
+    )
+}
+
+/// A place's count, `count`, followed by how many of the tokens it counts
+/// a firing holds, `2 (1 held)`, when any is: a token a firing reserved
+/// took, or one a firing reads; with none held, the count alone.
+pub(crate) fn with_held(count: String, held: HeldInPlace) -> String {
+    match held.held {
+        0 => count,
+        n => format!("{count} ({n} held)"),
+    }
 }
 
 /// What the banner says: `5 tokens hidden by filter | clear`, with `+` when
@@ -298,33 +404,144 @@ pub(crate) fn banner_text(total: usize, partial: bool, projected: bool) -> Strin
     format!("{total}{plus} {noun} hidden by filter{projected} | clear")
 }
 
-/// A filter as the status line and the inspector write it:
-/// `class in {Bird, Mammal} and diet in {Insectivore}`, a parameter clause
-/// as `class = param season`, and a clause that chooses by another input of
-/// the firing as `name = Orders.courier`, the source place as `place_name`
-/// names it and then its key; then the places it is restricted to, named
-/// by `place_name` too; `everything` for one that restricts nothing.
-pub(crate) fn filter_text(filter: &Filter, place_name: impl Fn(PlaceId) -> String) -> String {
-    let mut parts: Vec<String> = filter
-        .clauses
-        .iter()
-        .map(|clause| match clause {
-            Clause::In { key, values } => {
-                let values: Vec<String> = values.iter().map(ToString::to_string).collect();
-                format!("{key} in {{{}}}", values.join(", "))
+/// A filter as a reader writes it, in the words petritype-dot and the
+/// Python drawing use: a comparison as `weight > 20.5` with the signs `=`,
+/// `!=`, `<`, `<=`, `>` and `>=`, a net parameter as `$limit`, and a fixed
+/// value as JSON writes it ([`value_text`]); `zone in {7, 9}`; `courier
+/// absent` and `courier present`; a designer's filter by its name, and a
+/// filter over all as `two_heaviest over all`; and `all_of` as its filters
+/// joined by `and`, an inner one in brackets.
+pub(crate) fn filter_label(filter: &FilterSummary) -> String {
+    match filter {
+        FilterSummary::Compare {
+            key,
+            comparison,
+            operand,
+        } => {
+            let sign = match comparison {
+                Comparison::Equal => "=",
+                Comparison::NotEqual => "!=",
+                Comparison::LessThan => "<",
+                Comparison::AtMost => "<=",
+                Comparison::GreaterThan => ">",
+                Comparison::AtLeast => ">=",
+                // A comparison this version cannot spell is still one.
+                _ => "?",
+            };
+            let operand = match operand {
+                Operand::Value(value) => value_text(value),
+                Operand::Parameter(name) => format!("${name}"),
+            };
+            format!("{key} {sign} {operand}")
+        }
+        FilterSummary::OneOf { key, values } => {
+            let values: Vec<String> = values.iter().map(value_text).collect();
+            format!("{key} in {{{}}}", values.join(", "))
+        }
+        FilterSummary::AllOf { filters } => filters
+            .iter()
+            .map(|filter| match filter {
+                FilterSummary::AllOf { .. } => format!("({})", filter_label(filter)),
+                _ => filter_label(filter),
+            })
+            .collect::<Vec<_>>()
+            .join(" and "),
+        FilterSummary::Absent { key } => format!("{key} absent"),
+        FilterSummary::Present { key } => format!("{key} present"),
+        FilterSummary::Function { name } => name.clone(),
+        FilterSummary::OverAll { name } => format!("{name} over all"),
+    }
+}
+
+/// A transition's guard as a reader writes it, in the words petritype-dot
+/// and the Python drawing use: `parcel.zone = van.zone` for `same_key`,
+/// its arcs in the order written, a designer's guard by its name, and
+/// `all_of` as its guards joined by `and`, an inner one in brackets, as a
+/// filter's text is written ([`filter_label`]). Never cut short.
+pub(crate) fn guard_label(guard: &GuardSummary) -> String {
+    match guard {
+        GuardSummary::SameKey { arcs: [a, b] } => {
+            format!("{}.{} = {}.{}", a.arc, a.key, b.arc, b.key)
+        }
+        GuardSummary::AllOf { guards } => guards
+            .iter()
+            .map(|guard| match guard {
+                GuardSummary::AllOf { .. } => format!("({})", guard_label(guard)),
+                _ => guard_label(guard),
+            })
+            .collect::<Vec<_>>()
+            .join(" and "),
+        GuardSummary::Function { name } => name.clone(),
+    }
+}
+
+/// A transition's guard as the drawings write it under the transition's
+/// name, as coloured Petri nets draw one: [`guard_label`] in square
+/// brackets, `[parcel.zone = van.zone and fits]`.
+pub(crate) fn guard_line(guard: &GuardSummary) -> String {
+    format!("[{}]", guard_label(guard))
+}
+
+/// A filter's fixed value as JSON writes it, so that the string `class =
+/// "true"` and the value `flying = true` cannot be mistaken, nor `weight >
+/// 20.0` and `zone = 20`: a string in double quotes, escaped as JSON
+/// escapes it, a number with a fraction with its point.
+pub(crate) fn value_text(value: &KeyValue) -> String {
+    match value {
+        KeyValue::Str(text) => {
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('"');
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
+                    ch if u32::from(ch) < 0x20 => {
+                        out.push_str(&format!("\\u{:04x}", u32::from(ch)));
+                    }
+                    ch => out.push(ch),
+                }
             }
-            Clause::IsParam { key, param } => format!("{key} = param {param}"),
-            Clause::IsInput { key, input } => {
-                format!("{key} = {}.{}", place_name(input.place), input.key)
-            }
-            _ => "(a clause this viewer cannot show)".to_string(),
-        })
-        .collect();
-    if let Some(places) = &filter.places {
+            out.push('"');
+            out
+        }
+        KeyValue::Float(number) => format!("{number:?}"),
+        other => other.to_string(),
+    }
+}
+
+/// A token's key value as the inspector writes it on the token's row: a
+/// string as it is, and a number with a fraction with its point, as a
+/// filter's text writes one ([`value_text`]), `20.0` and never `20`, so that
+/// the row and a filter on the key agree.
+pub(crate) fn key_text(value: &KeyValue) -> String {
+    match value {
+        KeyValue::Float(_) => value_text(value),
+        other => other.to_string(),
+    }
+}
+
+/// A query as the status line, the filter bar and the inspector write the
+/// token filter: its filter as a reader writes it ([`filter_label`]), then
+/// the places it is limited to, named by `place_name`, and the name prefix;
+/// `everything` for one that limits nothing.
+pub(crate) fn query_text(
+    query: &petritype::Query,
+    place_name: impl Fn(PlaceId) -> String,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(filter) = &query.filter {
+        parts.push(filter_label(&FilterSummary::of(filter)));
+    }
+    if let Some(places) = &query.places {
         let names: Vec<String> = places.iter().map(|&place| place_name(place)).collect();
         parts.push(format!("in places {{{}}}", names.join(", ")));
     }
-    if let Some(prefix) = &filter.prefix {
+    if let Some(prefix) = &query.prefix {
         parts.push(format!("in places named {prefix}*"));
     }
     if parts.is_empty() {
@@ -334,21 +551,23 @@ pub(crate) fn filter_text(filter: &Filter, place_name: impl Fn(PlaceId) -> Strin
     }
 }
 
-/// The key names the shown places declare, in order of first appearance:
-/// what the filter bar lists.
-pub(crate) fn shown_key_names(view: &NetView, index: &ViewIndex) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+/// The keys the shown places declare, by name, in order of first
+/// appearance: what the filter bar lists. A key one shown place declares
+/// as one a token may lack is listed so.
+pub(crate) fn shown_keys(view: &NetView, index: &ViewIndex) -> Vec<KeySummary> {
+    let mut keys: Vec<KeySummary> = Vec::new();
     for place in view.places() {
         if !index.places.contains_key(&place.id) {
             continue;
         }
-        for name in place.key_names {
-            if !names.contains(&name) {
-                names.push(name);
+        for key in place.keys {
+            match keys.iter_mut().find(|known| known.name == key.name) {
+                Some(known) => known.optional |= key.optional,
+                None => keys.push(key),
             }
         }
     }
-    names
+    keys
 }
 
 /// Adds the token filter, the filter bar's switch and the hidden counts to
@@ -365,7 +584,7 @@ pub(crate) fn build(app: &mut App) {
 ///
 /// Every token is judged again when the filter changes or the view was
 /// rebuilt; otherwise only the tokens that arrived since the last frame and
-/// the ones whose value changed (a mutation may change keys), so that a
+/// the ones whose value changed (a replace may change keys), so that a
 /// frame costs what changed. A place whose tokens were marked or unmarked
 /// is laid out again: the drawn tokens are packed into its slots, and a
 /// token shown again snaps into its slot. After a change of the filter, the
@@ -557,9 +776,9 @@ pub(crate) fn ask_distinct(
     if remote.knows_every_token() {
         return;
     }
-    let keys = shown_key_names(&NetView::of_remote(&remote), &index);
+    let keys = shown_keys(&NetView::of_remote(&remote), &index);
     for key in keys {
-        remote.ask_distinct(&key, by_hand);
+        remote.ask_distinct(&key.name, by_hand);
     }
 }
 
@@ -568,93 +787,305 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggles_make_and_drop_clauses_and_tabs_replace_their_key() {
+    fn toggles_make_and_drop_one_ofs_and_tabs_replace_their_key() {
+        let query = |filter: Option<Filter>| petritype::Query {
+            filter,
+            ..petritype::Query::default()
+        };
         let mut filter = TokenFilter::default();
         assert!(!filter.is_active());
         filter.toggle("class", "Bird".into());
+        assert_eq!(
+            filter.effective(),
+            query(Some(Filter::one_of("class", ["Bird"]))),
+            "one key's values: its one_of alone"
+        );
         filter.toggle("class", "Mammal".into());
         filter.toggle("diet", "Omnivore".into());
         assert_eq!(
             filter.effective(),
-            Filter::new()
-                .key_in("class", ["Bird", "Mammal"])
-                .key_in("diet", ["Omnivore"])
+            query(Some(Filter::all_of([
+                Filter::one_of("class", ["Bird", "Mammal"]),
+                Filter::one_of("diet", ["Omnivore"]),
+            ])))
         );
         filter.toggle("class", "Bird".into());
         filter.toggle("class", "Mammal".into());
         assert_eq!(
             filter.effective(),
-            Filter::new().key_in("diet", ["Omnivore"])
+            query(Some(Filter::one_of("diet", ["Omnivore"])))
         );
 
         filter.set_tabs(Some("diet".into()));
         assert!(
             !filter.is_active(),
-            "tabs on \"all\" replace the diet clause"
+            "tabs on \"all\" replace the diet one_of"
         );
         filter.select_tab(Some("Herbivore".into()));
         assert_eq!(
             filter.effective(),
-            Filter::new().key_in("diet", ["Herbivore"])
+            query(Some(Filter::one_of("diet", ["Herbivore"])))
         );
         filter.toggle("class", "Fish".into());
         assert_eq!(
             filter.effective(),
-            Filter::new()
-                .key_in("class", ["Fish"])
-                .key_in("diet", ["Herbivore"])
+            query(Some(Filter::all_of([
+                Filter::one_of("class", ["Fish"]),
+                Filter::one_of("diet", ["Herbivore"]),
+            ])))
         );
         filter.clear();
         assert_eq!(filter, TokenFilter::default());
+
+        // Places and a prefix set by code stay beside the filter, and alone
+        // they make the filter active.
+        filter.query = petritype::Query::new()
+            .in_places([PlaceId::new(1)])
+            .with_prefix("Fo");
+        assert!(filter.is_active());
+        filter.toggle("class", "Bird".into());
+        assert_eq!(
+            filter.effective(),
+            petritype::Query::new()
+                .with_filter(Filter::one_of("class", ["Bird"]))
+                .in_places([PlaceId::new(1)])
+                .with_prefix("Fo")
+        );
     }
 
+    /// A filter in the words petritype-dot and the Python drawing write it
+    /// in, by the examples their tests use: a value as JSON writes it, a
+    /// net parameter as `$name`, `one_of` as `in {..}`, `absent` and
+    /// `present` after the key, a designer's filter by its name, a filter
+    /// over all with `over all`, and `all_of` joined by `and`, an inner one
+    /// in brackets.
     #[test]
-    fn a_filter_is_written_as_its_clauses_and_places() {
-        let filter = Filter::new()
-            .key_in("class", ["Bird", "Mammal"])
-            .key_is_param("class", "season")
+    fn a_filter_is_written_as_a_reader_writes_it() {
+        let label = |filter: &Filter| filter_label(&FilterSummary::of(filter));
+        let cases = [
+            (Filter::equal("name", "true"), "name = \"true\""),
+            (Filter::equal("class", "Bird"), "class = \"Bird\""),
+            (Filter::equal("odd", true), "odd = true"),
+            (Filter::equal("flying", true), "flying = true"),
+            (Filter::greater_than("half", 20.0), "half > 20.0"),
+            (Filter::greater_than("weight", 20.5), "weight > 20.5"),
+            (Filter::greater_than("half", 20), "half > 20"),
+            (Filter::equal("zone", 20), "zone = 20"),
+            (Filter::not_equal("zone", 5), "zone != 5"),
+            (Filter::less_than("zone", 8), "zone < 8"),
+            (Filter::at_most("zone", 9), "zone <= 9"),
+            (Filter::at_least("zone", 1), "zone >= 1"),
+            (
+                Filter::greater_than("weight", petritype::Parameter::named("limit")),
+                "weight > $limit",
+            ),
+            (Filter::one_of("zone", [7, 9]), "zone in {7, 9}"),
+            (Filter::present("n"), "n present"),
+            (Filter::absent("courier"), "courier absent"),
+            (Filter::present("courier"), "courier present"),
+            (
+                Filter::equal("line", "a \"quote\"\n"),
+                "line = \"a \\\"quote\\\"\\n\"",
+            ),
+            (
+                Filter::function("even", |n: &u32| n.is_multiple_of(2)),
+                "even",
+            ),
+            (
+                Filter::all_of([
+                    Filter::one_of("class", ["Bird", "Bat"]),
+                    Filter::equal("legs", petritype::Parameter::named("legs")),
+                ]),
+                "class in {\"Bird\", \"Bat\"} and legs = $legs",
+            ),
+            (
+                Filter::all_of([
+                    Filter::at_least("n", 1),
+                    Filter::at_most("n", 9),
+                    Filter::all_of([
+                        Filter::not_equal("n", 5),
+                        Filter::less_than("n", 8),
+                        Filter::greater_than("n", 2),
+                    ]),
+                ]),
+                "n >= 1 and n <= 9 and (n != 5 and n < 8 and n > 2)",
+            ),
+        ];
+        for (filter, written) in cases {
+            assert_eq!(label(&filter), written, "{filter:?}");
+        }
+
+        // A filter over all, which only an arc carries, by its name.
+        let over_all = FilterSummary::OverAll {
+            name: "two_heaviest".into(),
+        };
+        assert_eq!(filter_label(&over_all), "two_heaviest over all");
+    }
+
+    /// A guard in the words petritype-dot and the Python drawing write it
+    /// in, by the examples their tests use: `same_key` as `arc.key =
+    /// arc.key` in the order written, a designer's guard by its name, and
+    /// `all_of` joined by `and`, an inner one in brackets; never cut short,
+    /// and drawn in square brackets.
+    #[test]
+    fn a_guard_is_written_as_the_drawings_write_it() {
+        use petritype::ArcKey;
+
+        let same_zone = GuardSummary::SameKey {
+            arcs: [
+                ArcKey {
+                    arc: "parcel".into(),
+                    key: "zone".into(),
+                },
+                ArcKey {
+                    arc: "van".into(),
+                    key: "zone".into(),
+                },
+            ],
+        };
+        let named = |name: &str| GuardSummary::Function { name: name.into() };
+        let all_of = |guards: Vec<GuardSummary>| GuardSummary::AllOf { guards };
+        let long = "a_guard_whose_name_is_long_enough_to_be_cut_short_if_anything_were";
+        let cases = [
+            (same_zone.clone(), "parcel.zone = van.zone"),
+            (named("fits"), "fits"),
+            (
+                all_of(vec![same_zone.clone(), named("fits")]),
+                "parcel.zone = van.zone and fits",
+            ),
+            (
+                all_of(vec![
+                    named("fits"),
+                    all_of(vec![same_zone.clone(), named("ok")]),
+                ]),
+                "fits and (parcel.zone = van.zone and ok)",
+            ),
+        ];
+        for (guard, written) in cases {
+            assert_eq!(guard_label(&guard), written, "{guard:?}");
+        }
+        // petritype-dot's own example: an inner `all_of` and a long name.
+        let guard = all_of(vec![same_zone, all_of(vec![named("fits"), named(long)])]);
+        assert_eq!(
+            guard_line(&guard),
+            format!("[parcel.zone = van.zone and (fits and {long})]")
+        );
+    }
+
+    /// A query as the token filter is written: its filter, then its places
+    /// and its prefix; `everything` for one that limits nothing.
+    #[test]
+    fn a_query_is_written_as_its_filter_places_and_prefix() {
+        let query = petritype::Query::new()
+            .with_filter(Filter::all_of([
+                Filter::one_of("class", ["Bird", "Mammal"]),
+                Filter::equal("class", petritype::Parameter::named("season")),
+            ]))
             .in_places([PlaceId::new(0)])
             .with_prefix("Fo");
         assert_eq!(
-            filter_text(&filter, |_| "Forest".to_string()),
-            "class in {Bird, Mammal} and class = param season and in places {Forest} \
+            query_text(&query, |_| "Forest".to_string()),
+            "class in {\"Bird\", \"Mammal\"} and class = $season and in places {Forest} \
              and in places named Fo*"
         );
-        // A clause that chooses by another input: its source as the caller
-        // names a place, then the source's key.
-        let (orders, bay) = (PlaceId::new(1), PlaceId::new(4));
-        let by_input = |key: &str, place, input_key: &str| Clause::IsInput {
-            key: key.into(),
-            input: petritype::InputKey {
-                place,
-                key: input_key.into(),
-                net: None,
-            },
-        };
-        let filter = Filter {
-            clauses: vec![
-                by_input("name", orders, "courier"),
-                by_input("name", bay, "courier"),
-            ],
-            ..Filter::new()
-        }
-        .key_in("kind", ["Van"]);
-        let name = |place| {
-            if place == orders {
-                "Orders".to_string()
-            } else {
-                "Yard/Bay".to_string()
-            }
-        };
         assert_eq!(
-            filter_text(&filter, name),
-            "name = Orders.courier and name = Yard/Bay.courier and kind in {Van}"
+            query_text(&petritype::Query::new(), |_| String::new()),
+            "everything"
         );
-        assert_eq!(filter_text(&Filter::new(), |_| String::new()), "everything");
         assert_eq!(
-            filter_text(&Filter::new().key_in("legs", [2_i64]), |_| String::new()),
+            query_text(
+                &petritype::Query::from(Filter::one_of("legs", [2_i64])),
+                |_| String::new()
+            ),
             "legs in {2}"
         );
+    }
+
+    /// The keys alone judge a token as protocol §13.2 says: a missing key
+    /// is equal to nothing and has no order, a whole number stands for a
+    /// number with a fraction, values of two other kinds never compare, a
+    /// place that does not declare a key keeps nothing, and what the keys
+    /// cannot answer keeps nothing.
+    #[test]
+    fn the_keys_alone_judge_a_token_as_the_protocol_says() {
+        let declared = [
+            KeySummary::new("weight", petritype::KeyKind::Float, false),
+            KeySummary::new("zone", petritype::KeyKind::Int, false),
+            KeySummary::new("courier", petritype::KeyKind::Str, true),
+        ];
+        let keys = |courier: Option<&str>| -> Keys {
+            let mut keys = vec![
+                ("weight", KeyValue::Float(20.5)),
+                ("zone", KeyValue::Int(7)),
+            ];
+            if let Some(courier) = courier {
+                keys.push(("courier", KeyValue::from(courier)));
+            }
+            keys.into_iter().collect()
+        };
+        let (ada, none) = (keys(Some("Ada")), keys(None));
+        let judged = |filter: &Filter, keys: &Keys| accepts(filter, &declared, keys);
+
+        // A comparison: against a whole number or a fraction alike.
+        assert!(judged(&Filter::greater_than("weight", 20), &ada));
+        assert!(judged(&Filter::greater_than("weight", 20.0), &ada));
+        assert!(!judged(&Filter::greater_than("weight", 20.5), &ada));
+        assert!(judged(&Filter::at_least("weight", 20.5), &ada));
+        assert!(judged(&Filter::less_than("zone", 7.5), &ada));
+        assert!(judged(&Filter::equal("zone", 7), &ada));
+        assert!(!judged(&Filter::not_equal("zone", 7), &ada));
+        // Strings by code point.
+        assert!(judged(&Filter::less_than("courier", "Bo"), &ada));
+        assert!(!judged(&Filter::less_than("courier", "Ab"), &ada));
+
+        // A missing key: `not_equal` and `absent` keep it, nothing else.
+        assert!(judged(&Filter::not_equal("courier", "Ada"), &none));
+        assert!(!judged(&Filter::not_equal("courier", "Ada"), &ada));
+        assert!(!judged(&Filter::equal("courier", "Ada"), &none));
+        assert!(!judged(&Filter::one_of("courier", ["Ada"]), &none));
+        assert!(!judged(&Filter::less_than("courier", "Zed"), &none));
+        assert!(!judged(&Filter::at_least("courier", ""), &none));
+        assert!(judged(&Filter::absent("courier"), &none));
+        assert!(!judged(&Filter::present("courier"), &none));
+        assert!(!judged(&Filter::absent("courier"), &ada));
+        assert!(judged(&Filter::present("courier"), &ada));
+        // A key that always has a value: never absent.
+        assert!(!judged(&Filter::absent("zone"), &ada));
+        assert!(judged(&Filter::present("zone"), &ada));
+
+        // A value of another kind is equal to nothing and has no order.
+        assert!(judged(&Filter::not_equal("zone", "7"), &ada));
+        assert!(!judged(&Filter::equal("zone", "7"), &ada));
+        assert!(!judged(&Filter::one_of("zone", ["7"]), &ada));
+        assert!(!judged(&Filter::greater_than("zone", true), &ada));
+
+        // `one_of` and `all_of`.
+        assert!(judged(&Filter::one_of("zone", [7, 9]), &ada));
+        assert!(!judged(&Filter::one_of("zone", [8, 9]), &ada));
+        let light_and_unclaimed =
+            Filter::all_of([Filter::at_most("weight", 21), Filter::absent("courier")]);
+        assert!(judged(&light_and_unclaimed, &none));
+        assert!(!judged(&light_and_unclaimed, &ada));
+
+        // A key the place does not declare keeps nothing, `not_equal` and
+        // `absent` included, as a query keeps nothing of such a place.
+        for filter in [
+            Filter::not_equal("class", "Bird"),
+            Filter::absent("class"),
+            Filter::all_of([Filter::present("zone"), Filter::absent("class")]),
+        ] {
+            assert!(!judged(&filter, &ada), "{filter:?}");
+        }
+        assert!(!accepts(&Filter::absent("zone"), &[], &Keys::default()));
+
+        // What the keys alone cannot answer keeps nothing.
+        for filter in [
+            Filter::not_equal("zone", petritype::Parameter::named("home")),
+            Filter::equal("zone", petritype::Parameter::named("home")),
+            Filter::function("even_zone", |_: &u32| true),
+        ] {
+            assert!(!judged(&filter, &ada), "{filter:?}");
+        }
     }
 
     #[test]

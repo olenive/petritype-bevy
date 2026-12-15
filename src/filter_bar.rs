@@ -4,12 +4,16 @@
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). Each key is a heading with a
-//! `tabs` switch, and below it the key's values as toggles: a value on is
-//! accepted by the key's clause, and a key with no value on has no clause,
-//! so "all birds" is one click and "birds and mammals" two. With `tabs` on,
+//! `tabs` switch, a key a token may lack marked `(may be absent)`, and below
+//! it the key's values as toggles: a value on is accepted by the key's
+//! `one_of`, and a key with no value on has none, so "all birds" is one
+//! click and "birds and mammals" two. With `tabs` on,
 //! the key's toggles give way to one tab per value and `all`, one of them
 //! chosen. The values come from
-//! [`NetView::distinct`](crate::NetView::distinct). The panel is rebuilt
+//! [`NetView::distinct`](crate::NetView::distinct). A key that is a number
+//! with a fraction ([`NetView::is_fraction_key`](crate::NetView::is_fraction_key))
+//! is compared by order only, so no filter asks it for a value: it is
+//! listed with a line saying so, and no toggles or tabs. The panel is rebuilt
 //! only when what it lists changes (the keys, their values, which key has
 //! tabs), and its buttons are lit from the filter every frame.
 
@@ -18,10 +22,10 @@ use bevy::prelude::*;
 use petritype::KeyValue;
 
 use crate::controls::{BAR_HEIGHT, truncate};
-use crate::filter::{FilterBar, TokenFilter, filter_text, project_blocker, shown_key_names};
+use crate::filter::{FilterBar, TokenFilter, project_blocker, query_text, shown_keys};
 use crate::inspector::scroll_with_wheel;
 use crate::mirror::MirrorSystems;
-use crate::reader::{Epoch, NetReader};
+use crate::reader::{Epoch, KeySummary, NetReader};
 use crate::remote::RemoteNet;
 use crate::theme::{Paint, Palette, Theme};
 use crate::view::ViewIndex;
@@ -34,6 +38,9 @@ const MAX_VALUES: usize = 40;
 const VALUE_CHARS: usize = 24;
 /// How much of a button's colour a button that would do nothing keeps.
 const DIM: f32 = 0.35;
+/// What the bar says under a key that is a number with a fraction, in
+/// place of its values.
+const FRACTION_KEY: &str = "numbers with a fraction: not filtered by value";
 
 /// The bar, its buttons and its scrolling.
 #[derive(Debug, Default, Clone, Copy)]
@@ -93,8 +100,9 @@ impl FilterButton {
 /// What the bar lists, compared to decide whether to rebuild it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Listing {
-    /// Each key with its values, in order.
-    keys: Vec<(String, Vec<KeyValue>)>,
+    /// Each key with its values, in order; `None` for a key that is a
+    /// number with a fraction, which offers none.
+    keys: Vec<(KeySummary, Option<Vec<KeyValue>>)>,
     /// The key in tabs mode.
     tabs: Option<String>,
     /// Whether the filter is active, for the clear button and its text.
@@ -182,10 +190,10 @@ fn rebuild_bar(
     *seen = Some(stamp);
     let keys = match (moved, listed.as_ref()) {
         (false, Some(listing)) => listing.keys.clone(),
-        _ => shown_key_names(&net, &index)
+        _ => shown_keys(&net, &index)
             .into_iter()
             .map(|key| {
-                let values = net.distinct(&key);
+                let values = (!net.is_fraction_key(&key.name)).then(|| net.distinct(&key.name));
                 (key, values)
             })
             .collect(),
@@ -200,7 +208,7 @@ fn rebuild_bar(
         tabs: filter.tabs.clone(),
         filter: filter
             .is_active()
-            .then(|| filter_text(&filter.effective(), names)),
+            .then(|| query_text(&filter.effective(), names)),
     };
     if listed.as_ref() == Some(&listing) {
         return;
@@ -229,7 +237,8 @@ fn spawn_rows(commands: &mut Commands, root: Entity, listing: &Listing, palette:
             ChildOf(root),
         ));
     }
-    for (key, values) in &listing.keys {
+    for (summary, values) in &listing.keys {
+        let key = &summary.name;
         let heading = commands
             .spawn((
                 Node {
@@ -242,7 +251,11 @@ fn spawn_rows(commands: &mut Commands, root: Entity, listing: &Listing, palette:
                 ChildOf(root),
             ))
             .id();
-        commands.spawn((text(key.clone(), 14.0), ChildOf(heading)));
+        commands.spawn((text(summary.text(), 14.0), ChildOf(heading)));
+        let Some(values) = values else {
+            commands.spawn((text(FRACTION_KEY.into(), 12.0), ChildOf(root)));
+            continue;
+        };
         spawn_button(
             commands,
             heading,
@@ -426,16 +439,28 @@ mod tests {
     /// The mirror and the bar, headless, on the small net with keys.
     fn bar_app() -> App {
         let (remote, _handle) = live_zoo();
+        bar_app_on(|app| {
+            app.insert_resource(remote);
+        })
+    }
+
+    /// The mirror and the bar, headless, on the net `source` inserts.
+    fn bar_app_on(source: impl FnOnce(&mut App)) -> App {
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .add_plugins(MirrorPlugin)
-            .insert_resource(remote)
-            .init_resource::<Theme>()
+        app.add_plugins(MinimalPlugins).add_plugins(MirrorPlugin);
+        source(&mut app);
+        app.init_resource::<Theme>()
             .add_message::<MouseWheel>()
             .add_plugins(FilterBarPlugin);
         app.update();
         app.update();
         app
+    }
+
+    /// Every text the bar shows.
+    fn bar_texts(app: &mut App) -> Vec<String> {
+        let mut query = app.world_mut().query::<&Text>();
+        query.iter(app.world()).map(|text| text.0.clone()).collect()
     }
 
     fn filter_buttons(app: &mut App) -> Vec<FilterButton> {
@@ -598,7 +623,7 @@ mod tests {
         assert_eq!(filter(&app).tabs.as_deref(), Some("class"));
         assert!(
             !filter(&app).is_active(),
-            "the class clause went with the toggles"
+            "the class one_of went with the toggles"
         );
         let buttons = filter_buttons(&mut app);
         assert!(buttons.contains(&FilterButton::Tab(None)));
@@ -612,7 +637,7 @@ mod tests {
         press(&mut app, &FilterButton::Tab(Some("Bird".into())));
         assert_eq!(
             filter(&app).effective(),
-            petritype::Filter::new().key_in("class", ["Bird"])
+            petritype::Query::from(petritype::Filter::one_of("class", ["Bird"]))
         );
         press(&mut app, &FilterButton::Clear);
         assert_eq!(filter(&app), TokenFilter::default());
@@ -621,5 +646,146 @@ mod tests {
             buttons.contains(&value("class", "Bird")),
             "tabs mode is off"
         );
+    }
+
+    /// A key a token may lack is listed as one that may be absent, and its
+    /// values are those the tokens have, none made up for the token that
+    /// lacks it: from a remote net (`"optional": true`) as from a net in
+    /// process (a key function returning an `Option`).
+    #[test]
+    fn a_key_that_may_be_absent_is_listed_so_with_only_the_values_there_are() {
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{live_on, zoo};
+        use petritype::NetBuilder;
+        use serde_json::json;
+
+        let check = |app: &mut App| {
+            app.world_mut().resource_mut::<FilterBar>().open = true;
+            app.update();
+            let texts = bar_texts(app);
+            assert!(
+                texts.contains(&"courier (may be absent)".to_string()),
+                "{texts:?}"
+            );
+            assert!(texts.contains(&"class".to_string()), "{texts:?}");
+            let couriers: Vec<KeyValue> = filter_buttons(app)
+                .into_iter()
+                .filter_map(|button| match button {
+                    FilterButton::Value { key, value } if key == "courier" => Some(value),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(couriers, [KeyValue::from("Ada")]);
+        };
+
+        let mut state = zoo();
+        state["topology"]["places"][0]["keys"] = json!([
+            {"name": "species", "kind": "string"}, {"name": "class", "kind": "string"},
+            {"name": "courier", "kind": "string", "optional": true},
+        ]);
+        state["marking"]["places"]["Forest"]["tokens"][0]["keys"]["courier"] = json!("Ada");
+        let (remote, _handle) = live_on(state);
+        let mut app = bar_app_on(|app| {
+            app.insert_resource(remote);
+        });
+        check(&mut app);
+
+        let mut b = NetBuilder::new();
+        let forest = b.place::<(&'static str, Option<&'static str>)>("Forest");
+        b.key(
+            forest,
+            "class",
+            |(class, _): &(&'static str, Option<&'static str>)| *class,
+        );
+        b.key(
+            forest,
+            "courier",
+            |(_, courier): &(&'static str, Option<&'static str>)| courier.map(str::to_string),
+        );
+        b.seed(forest, [("Bird", Some("Ada")), ("Mammal", None)]);
+        let net = b.build().expect("the forest builds");
+        let mut app = bar_app_on(|app| {
+            app.insert_resource(NetRes(net));
+        });
+        check(&mut app);
+    }
+
+    /// A key that is a number with a fraction offers no filter by value,
+    /// neither toggles nor tabs, and the bar says so under it; the other
+    /// keys keep theirs. The kind the place declares says so, from a remote
+    /// net (`"real"`) as from a net in process, before any token has a
+    /// value.
+    #[test]
+    fn a_key_with_a_fraction_offers_no_filter_by_value() {
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{live_on, zoo};
+        use petritype::NetBuilder;
+        use serde_json::json;
+
+        let offers_weight = |buttons: &[FilterButton]| {
+            buttons.iter().any(|button| match button {
+                FilterButton::Value { key, .. } | FilterButton::Tabs(key) => key == "weight",
+                _ => false,
+            })
+        };
+        let open = |app: &mut App| {
+            app.world_mut().resource_mut::<FilterBar>().open = true;
+            app.update();
+        };
+
+        for seeded in [true, false] {
+            let mut state = zoo();
+            state["topology"]["places"][0]["keys"] = json!([
+                {"name": "species", "kind": "string"}, {"name": "class", "kind": "string"},
+                {"name": "weight", "kind": "real"},
+            ]);
+            let forest = &mut state["marking"]["places"]["Forest"];
+            if seeded {
+                forest["tokens"][0]["keys"]["weight"] = json!(0.02);
+                forest["tokens"][1]["keys"]["weight"] = json!(6.5);
+            } else {
+                *forest = json!({"count": 0, "tokens": []});
+            }
+            let (remote, _handle) = live_on(state);
+            let mut app = bar_app_on(|app| {
+                app.insert_resource(remote);
+            });
+            open(&mut app);
+            let buttons = filter_buttons(&mut app);
+            assert!(!offers_weight(&buttons), "{seeded}: {buttons:?}");
+            assert!(buttons.contains(&FilterButton::Tabs("class".into())));
+            assert_eq!(buttons.contains(&value("class", "Bird")), seeded);
+            let texts = bar_texts(&mut app);
+            assert!(texts.contains(&"weight".to_string()), "{seeded}: {texts:?}");
+            assert!(
+                texts.contains(&FRACTION_KEY.to_string()),
+                "{seeded}: {texts:?}"
+            );
+        }
+
+        for seeded in [true, false] {
+            let mut b = NetBuilder::new();
+            let forest = b.place::<(&'static str, f64)>("Forest");
+            b.key(forest, "class", |(class, _): &(&'static str, f64)| *class);
+            b.key(forest, "weight", |(_, weight): &(&'static str, f64)| {
+                *weight
+            });
+            if seeded {
+                b.seed(forest, [("Bird", 0.02), ("Mammal", 6.5)]);
+            }
+            let net = b.build().expect("the forest builds");
+            let mut app = bar_app_on(|app| {
+                app.insert_resource(NetRes(net));
+            });
+            open(&mut app);
+            let buttons = filter_buttons(&mut app);
+            assert!(!offers_weight(&buttons), "{seeded}: {buttons:?}");
+            assert!(buttons.contains(&FilterButton::Tabs("class".into())));
+            assert_eq!(buttons.contains(&value("class", "Bird")), seeded);
+            assert!(
+                bar_texts(&mut app).contains(&FRACTION_KEY.to_string()),
+                "{seeded}"
+            );
+        }
     }
 }

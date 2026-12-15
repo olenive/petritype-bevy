@@ -1,15 +1,15 @@
-//! What the connection asks while the net is busy in a transition body
+//! What the connection asks while the server says the net is busy
 //! (DESIGN §3.4).
 //!
-//! A net on a server's worker answers nothing while a body runs inline, and
-//! the server then answers a read with `timeout` or `net_busy`. A read with
-//! the same method and params as one the net still owes joins it, so asking
-//! the same read again piles nothing up; but each different read waits for
-//! the body as a request of its own, and once enough wait the server
-//! refuses every request to the net, the owner's step among them. So from
-//! such an answer until the busy time is over (the next answer of the net,
-//! or an event of it on the stream other than a `heartbeat`, which only
-//! says that the body still runs, whatever it names):
+//! The server may answer a request to a net on its worker with `timeout`
+//! (the net did not answer in time) or `net_busy`. A read with the same
+//! method and params as one the net still owes joins it, so asking the same
+//! read again piles nothing up; but each different read waits as a request
+//! of its own, and once enough wait the server refuses every request to
+//! the net, the owner's `fire` and `step` among them. So from such an
+//! answer until the busy time is over (the next answer of the net, or an
+//! event of it on the stream other than a `heartbeat`, which counts what is
+//! reserved and in flight, whatever it names):
 //!
 //! - a read the connection made of its own accord and a busy net refused is
 //!   owed, and asked again no sooner than [`BUSY_RETRY`] after that refusal
@@ -19,7 +19,7 @@
 //!   after a gap in the stream, `distinct` for a net shown anew while the
 //!   filter bar is open. The one read that goes at once is the loaded net's
 //!   state after a gap, one read whose params never change, since a gap may
-//!   have taken the event that would have said the body ended;
+//!   have taken the event that would have ended the busy time;
 //! - a read asked for a person goes at once: whatever is asked by hand (a
 //!   request, a query, a descend, a view opened, a filter changed, the
 //!   filter bar opening), and the first ask of the selected token's value
@@ -236,7 +236,7 @@ mod tests {
     use petritype::{PlaceId, TokenId};
     use serde_json::{Value, json};
 
-    use crate::remote::testing::live_on;
+    use crate::remote::testing::{live_on, no_progress, place, transition, transition_state};
     use crate::remote::{RemoteNet, ScriptedHandle};
 
     /// How many buses the garage holds, each with a cabin of its own.
@@ -263,39 +263,49 @@ mod tests {
             })
             .collect();
         json!({
-            "protocol_version": 2, "runtime": "rust", "net": "garage", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "garage", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
-                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true},
+                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true,
+                     "stepping": "inner_first"},
                     {"name": "Gate", "type_name": "String", "serializable": true},
                 ],
-                "transitions": [{"name": "Leave"}],
-                "edges": [{"place": "Depot", "transition": "Leave", "direction": "in", "kind": "take"}],
+                "tie_break": "first_declared",
+                "transitions": [transition("Leave")],
+                "arcs": [{"name": "depot", "place": "Depot", "transition": "Leave",
+                          "direction": "in", "does": "take"}],
             },
-            "transitions": {"Leave": {"enabled": true, "fireable": true, "in_flight": false}},
+            "transitions": {"Leave": transition_state(1)},
             "marking": {"places": {
                 "Depot": {"count": BUSES, "tokens": buses},
                 "Gate": {"count": 1, "tokens": [{"id": "9", "label": "\"open\""}]},
             }},
+            "progress": no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
     /// Bus `n`'s cabin, with one passenger at its door.
     fn cabin(n: usize) -> Value {
         json!({
-            "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
             "path": cabin_path(n), "nested_id": cabin_id(n), "template": "Cabin",
             "topology": {
-                "places": [{"name": "Door"}, {"name": "Seats"}],
-                "transitions": [{"name": "Sit"}],
-                "edges": [
-                    {"place": "Door", "transition": "Sit", "direction": "in", "kind": "take"},
-                    {"place": "Seats", "transition": "Sit", "direction": "out"},
+                "places": [place("Door"), place("Seats")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Sit")],
+                "arcs": [
+                    {"name": "passenger", "place": "Door", "transition": "Sit", "direction": "in",
+                     "does": "take"},
+                    {"name": "seats", "place": "Seats", "transition": "Sit", "direction": "out", "count": 1},
                 ],
             },
+            "transitions": {"Sit": transition_state(1)},
             "marking": {"places": {"Door": {"count": 1, "tokens": [{"id": "1", "label": "\"P\""}]}}},
+            "progress": no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -584,9 +594,14 @@ mod tests {
         // An event of the net: the busy time is over, and every read owed
         // or waiting goes in that frame, not five seconds after the refusal.
         let went = frame_after(&mut rig, |rig| {
-            rig.push(json!({"method": "fireable",
-                            "params": {"transitions": ["Leave"], "marking_version": 3, "running": false}})
-            .to_string());
+            rig.push(
+                json!({"method": "enabled",
+                            "params": {"transitions": {"Leave": {"enabling_degree": 1,
+                                                                 "waiting_for_free_token": false,
+                                                                 "firable": true, "waiting_for_thread": false}},
+                                       "marking_version": 3, "running": false}})
+                .to_string(),
+            );
         });
         assert!(rig.remote.now - refused < Duration::from_secs(5));
         assert_eq!(rig.remote.busy(), None);
@@ -600,14 +615,16 @@ mod tests {
         assert_eq!(went, wanted);
     }
 
-    /// A heartbeat of the loaded net, as the worker sends one while a body
-    /// runs: naming the transition whose body it is, or none.
+    /// A heartbeat of the loaded net, as the worker sends one: naming the
+    /// transition of the firing that has run longest, or none in flight.
     fn heartbeat(transition: Option<&str>) -> String {
-        json!({"method": "heartbeat",
-               "params": {"step_started_at": "2026-11-25T10:00:00Z",
-                          "executing_transition": transition,
-                          "marking_version": 3, "running": false}})
-        .to_string()
+        let mut params = json!({"reserved": 0, "in_flight": u64::from(transition.is_some()), "between_tries": 0, "abandoned": 0,
+                                "marking_version": 3, "running": false});
+        if let Some(transition) = transition {
+            params["longest"] = json!({"firing": 1, "transition": transition,
+                                       "launched_at": "2026-11-25T10:00:00.000Z"});
+        }
+        json!({"method": "heartbeat", "params": params}).to_string()
     }
 
     #[test]
@@ -631,9 +648,12 @@ mod tests {
             assert!(went.is_empty(), "let go by a heartbeat: {went:?}");
             assert_eq!(rig.remote.busy(), Some("the net is busy"));
             assert_eq!(rig.remote.status(), "syncing, the net is busy");
+            let beat = rig.remote.heartbeat().expect("kept");
             assert_eq!(
-                rig.remote.heartbeat(),
-                Some((Some("2026-11-25T10:00:00Z"), transition))
+                beat.longest
+                    .as_ref()
+                    .map(|longest| longest.transition.as_str()),
+                transition
             );
         }
         // So is one wrapped in a `nested`, which no net process sends.
@@ -656,9 +676,14 @@ mod tests {
         // An event of the net ends it: everything owed or waiting goes in
         // that frame.
         let went = frame_after(&mut rig, |rig| {
-            rig.push(json!({"method": "fireable",
-                            "params": {"transitions": ["Leave"], "marking_version": 3, "running": false}})
-            .to_string());
+            rig.push(
+                json!({"method": "enabled",
+                            "params": {"transitions": {"Leave": {"enabling_degree": 1,
+                                                                 "waiting_for_free_token": false,
+                                                                 "firable": true, "waiting_for_thread": false}},
+                                       "marking_version": 3, "running": false}})
+                .to_string(),
+            );
         });
         assert_eq!(rig.remote.busy(), None);
         assert!(
@@ -762,10 +787,7 @@ mod tests {
     fn a_set_filter_answer_is_the_relays_own_and_leaves_the_busy_time_as_it_was() {
         let mut rig = recording();
         begin_busy(&mut rig);
-        let filter = petritype::Filter {
-            places: Some(vec![PlaceId::new(1)]),
-            ..petritype::Filter::default()
-        };
+        let filter = petritype::Query::new().in_places([PlaceId::new(1)]);
         // A change of the filter by hand: `set_filter`, then the state read
         // through it.
         rig.remote.project(Some(&filter));
@@ -804,8 +826,11 @@ mod tests {
         }
         let went = frame_after(&mut rig, |rig| {
             rig.push(
-                json!({"method": "fireable",
-                            "params": {"transitions": [], "marking_version": 3, "running": false}})
+                json!({"method": "enabled",
+                            "params": {"transitions": {"Leave": {"enabling_degree": 0,
+                                                                 "waiting_for_free_token": false,
+                                                                 "firable": false, "waiting_for_thread": false}},
+                                       "marking_version": 3, "running": false}})
                 .to_string(),
             );
         });

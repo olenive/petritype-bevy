@@ -75,7 +75,7 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
   await viewer.firstNet();
   await viewer.untilStatus("live", 20000);
   await nameWorker(context, netId, ids);
-  // From its start, so that its transition is fireable.
+  // From its start, so that its transition is enabled.
   const first = await resetByKey(page, viewer, network, context, netId);
   const before = (await read(context, "/execution/state", netId)).body;
 

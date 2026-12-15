@@ -17,16 +17,17 @@
 //!
 //! By kind:
 //!
-//! - **State notifications** of the net (`fired`, `launched`,
-//!   `distributed`, `failed`, `added`, `removed`, `mutated`, `hidden`,
-//!   `toggled`, `param_changed`), its own or a `nested` one unwrapped for an
+//! - **State notifications** of the net (`launched`, `landed`,
+//!   `failed`, `added`, `removed`, `mutated`, `hidden`,
+//!   `switched`, `param_changed`), its own or a `nested` one unwrapped for an
 //!   inner view: kept, and applied by their marking version.
 //! - **Changes of its ports another net told** (a subnet's view told by the
 //!   net around it, or that net told by the subnet), at the version given
 //!   for this net: kept, and applied by that version.
-//! - **`fireable`**, which moves no version and is applied to the mirror as
-//!   it comes: kept, and set once the state is in only if its version is
-//!   above the state's, which reflects the fireable set of its own version.
+//! - **`enabled`**, which moves no version and is applied to the mirror as
+//!   it comes, each transition it names to what it says: kept, and applied
+//!   once the state is in only if its version is above the state's, which
+//!   reflects the degrees of its own version.
 //! - **`reloaded`** is not kept: as before, it asks for a fresh state at
 //!   once, which supersedes the read on its way, so what was kept before it
 //!   is dropped (the fresh read reflects it), and what comes after it is
@@ -49,11 +50,13 @@
 //! net's notifications take their places on the history's sequence as they
 //! are applied, once each: nothing of them was recorded when they came.
 
+use std::collections::BTreeMap;
+
 use bevy::prelude::*;
 
 use super::mirror::Told;
 use super::record::{self, NetChange};
-use super::wire::Notification;
+use super::wire::{Enabling, Notification};
 use super::{Phase, RemoteNet, Scope};
 
 /// The most kept for one net while its state is on its way, half of what
@@ -65,8 +68,9 @@ pub(crate) const HELD_EVENTS: usize = 10_000;
 /// One thing kept for a net while its whole state is on its way.
 #[derive(Debug, Clone)]
 pub(crate) enum Held {
-    /// A state notification of the net, applied by its marking version.
-    Event(Notification),
+    /// A state notification of the net, applied by its marking version;
+    /// boxed, as the largest by far.
+    Event(Box<Notification>),
     /// Changes of its ports the net on the other side told, at the version
     /// given for this net.
     Told {
@@ -75,10 +79,11 @@ pub(crate) enum Held {
         changes: Vec<Told>,
         tell: bool,
     },
-    /// A fireable set, as of the version it names.
-    Fireable {
+    /// An `enabled`'s changes, as of the version it names.
+    Enabled {
         version: u64,
-        transitions: Vec<String>,
+        transitions: BTreeMap<String, Enabling>,
+        capacity: Option<super::wire::Capacity>,
     },
 }
 
@@ -112,7 +117,7 @@ impl RemoteNet {
 
     /// Applies what was kept for the net `scope` while its whole state, now
     /// installed at `version`, was on its way, in the order it came: state
-    /// notifications and told changes by the version rule, a fireable set
+    /// notifications and told changes by the version rule, an enabled set
     /// only if newer than the state. A gap among them reads the state again
     /// and ends it; so does the net's view closing.
     pub(crate) fn replay_held(&mut self, scope: Scope, held: Vec<Held>, version: u64) {
@@ -130,10 +135,10 @@ impl RemoteNet {
             }
             match item {
                 Held::Event(notification) if scope == Scope::Outer => {
-                    self.replay_outer(notification);
+                    self.replay_outer(*notification);
                 }
                 Held::Event(notification) => {
-                    self.apply_state(scope, notification);
+                    self.apply_state(scope, *notification);
                     self.follow_released_holders(scope);
                 }
                 Held::Told {
@@ -145,14 +150,15 @@ impl RemoteNet {
                     self.apply_told(scope, version, running, &changes, tell);
                     self.follow_released_holders(scope);
                 }
-                Held::Fireable {
+                Held::Enabled {
                     version: at,
                     transitions,
+                    capacity,
                 } => {
                     if at > version
                         && let Some(net) = self.followed_mut(scope)
                     {
-                        net.mirror.set_fireable(&transitions);
+                        net.mirror.apply_enabled(&transitions, capacity.as_ref());
                     }
                 }
             }
@@ -317,12 +323,15 @@ mod tests {
         let id = gap(&mut remote, &handle);
         // Made after the state was read, and here ahead of its answer, as a
         // relay's stream can bring it: one the state reflects, one it does
-        // not, and the fireable set after it.
+        // not, and the enabled set after it.
         handle.push(arrives(9, 4));
         handle.push(arrives(10, 5));
         handle.push(
-            json!({"method": "fireable",
-                   "params": {"transitions": [], "marking_version": 5, "running": false}})
+            json!({"method": "enabled",
+                   "params": {"transitions": {"Board Depot": {"enabling_degree": 0,
+                                                              "waiting_for_free_token": false,
+                                                              "firable": false, "waiting_for_thread": false}},
+                              "marking_version": 5, "running": false}})
             .to_string(),
         );
         respond(&handle, &id, transit(1, 4, &[9]));
@@ -331,8 +340,8 @@ mod tests {
         assert_eq!(remote.outer.mirror.marking_version, 5);
         assert_eq!(platform(&remote), [2, 9, 10]);
         assert!(
-            remote.outer.mirror.fireable().is_empty(),
-            "the fireable set newer than the state"
+            remote.outer.mirror.enabled().is_empty(),
+            "the enabled set newer than the state"
         );
         assert!(handle.sent_requests().is_empty(), "nothing asked again");
         // One arrival, the newer event's, on the history's sequence.
@@ -361,13 +370,13 @@ mod tests {
     fn past_the_bound_what_was_kept_is_dropped_and_the_state_read_afresh() {
         let (mut remote, handle) = live_on(transit(1, 3, &[]));
         let id = gap(&mut remote, &handle);
-        let toggled = |version: u64| {
-            json!({"method": "toggled", "params": {"transition": "Board Depot", "enabled": true,
+        let switched = |version: u64| {
+            json!({"method": "switched", "params": {"transition": "Board Depot", "switched_on": true,
                                                      "marking_version": version, "running": false}})
             .to_string()
         };
         for n in 0..=HELD_EVENTS as u64 {
-            handle.push(toggled(4 + n));
+            handle.push(switched(4 + n));
         }
         remote.pump();
         // One fresh read, and nothing kept for it.

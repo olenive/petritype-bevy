@@ -2,14 +2,18 @@
 //!
 //! Bevy UI, so this needs `DefaultPlugins`; it is added by
 //! [`RenderPlugin`](crate::RenderPlugin). Everything it does goes through
-//! [`RunMode`], [`Stepper::request_step`], [`Theme`], [`ViewCamera`],
+//! [`RunMode`], [`Stepper::request_fire`], [`Stepper::request_step`],
+//! [`Theme`], [`ViewCamera`],
 //! [`Inspector`] and [`Selection`], which the tests can set directly.
 //!
-//! Under [`ViewMode::ReadOnly`] the buttons that fire, step, activate or
-//! reset the net (Step, Repeat Step, Activate, Reset) are not spawned, and
-//! the keys for them (`Space`, `Right`, `R`) do nothing. Theme, Fit, the
-//! inspector button and the status line stay. [`sync_firing_controls`]
-//! spawns or removes the four buttons when the mode changes at run time.
+//! Fire launches one firing, the one the net chooses, and Step every firing
+//! that can start now; Repeat Fire repeats Fire, each once the last is
+//! drawn. Their tooltips say so in plain words. Under [`ViewMode::ReadOnly`]
+//! the buttons that change the net (Fire, Step, Repeat Fire, Activate,
+//! Reset) are not spawned, and the keys for them (`Right`, `S`, `Space`,
+//! `R`) do nothing. Theme, Fit, the inspector button and the status line
+//! stay. [`sync_firing_controls`] spawns or removes the five buttons when
+//! the mode changes at run time.
 //!
 //! `Enter`, a double-click and the Descend button show the selected token's
 //! first inner net on the canvas, one level further down at whatever level
@@ -84,11 +88,14 @@ use bevy::window::PrimaryWindow;
 use petritype::PlaceId;
 use petritype_layout::PlaceKind;
 
+use crate::abandoned::{Abandoned, Within};
 use crate::activity_window::ActivityWindow;
 use crate::camera::{Aim, PaneAim, UiPointer, ViewCamera};
+use crate::clock::NetClock;
+use crate::clock_rate::{self, ClockOffered, ClockRatePanel, RateDraft};
 use crate::filter::{
-    FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, count_text, filter_text,
-    project_blocker,
+    FilterBar, HiddenTokens, TokenFilter, banner_text, count_label, count_text, project_blocker,
+    query_text,
 };
 use crate::filter_bar::FilterButton;
 use crate::groups::{ClosedGroups, group_count, history_group_count};
@@ -103,12 +110,13 @@ use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterNotes, Pane, fired_text};
 use crate::pane_render::IsInnerWindow;
 use crate::player;
-use crate::reader::{InnerNet, NetReader, NetView};
+use crate::reader::{Epoch, HolderSummary, InnerNet, NetReader, NetView, TransitionSummary};
 use crate::remote::{Peek, RemoteNet};
-use crate::render::ViewCameraFilter;
+use crate::render::{self, ViewCameraFilter};
 use crate::reset::{NetFactory, ResetNet, reset_blocker};
-use crate::run::{Pace, RunMode, Stepper, ViewMode};
-use crate::selection::{Inspector, Selection, pick};
+use crate::run::ClockRequest;
+use crate::run::{Action, Pace, RunMode, Stepper, ViewMode};
+use crate::selection::{FiringStats, Inspector, Selection, pick, pick_cell};
 use crate::speed::{self, SpeedDraft, SpeedPanel};
 use crate::theme::{Paint, Palette, Theme};
 use crate::thumbnail::{
@@ -116,15 +124,18 @@ use crate::thumbnail::{
 };
 use crate::thumbnail_panel::{self, ThumbnailPanel, ThumbnailPicture};
 use crate::view::{
-    CountShown, FilteredOut, GhostView, InPane, PlaceView, TokenOverflow, TokenView,
+    CountShown, FilteredOut, GhostView, InPane, PlaceView, ReachCellView, TokenOverflow, TokenView,
     TransitionState, TransitionView, ViewIndex,
 };
+use crate::waiting::WaitReason;
 
 /// The height of the control bar, in logical pixels.
 pub const BAR_HEIGHT: f32 = 40.0;
 /// The longest token label the tooltip shows before it is cut, and the
 /// longest line the history frame's caption shows.
 pub(crate) const TOOLTIP_CHARS: usize = 120;
+/// The longest note of a landing the status line shows before it is cut.
+const NOTE_CHARS: usize = 60;
 /// How much of a button's colour a button that would do nothing keeps.
 pub(crate) const DIM: f32 = 0.35;
 /// How long the pointer rests on a button before its tooltip names the key
@@ -134,12 +145,33 @@ pub(crate) const KEY_TIP_DELAY: Duration = Duration::from_millis(400);
 /// What a button in the bar does.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlButton {
-    /// One animated step, while idle: [`Stepper::request_step`].
+    /// One animated firing, the one the net chooses, while idle:
+    /// [`Stepper::request_fire`].
+    Fire,
+    /// One animated maximal step, every firing that can start now, while
+    /// idle: [`Stepper::request_step`].
     Step,
-    /// Toggles [`RunMode::RepeatStep`].
-    RepeatStep,
+    /// Toggles [`RunMode::RepeatFire`].
+    RepeatFire,
     /// Toggles [`RunMode::Activate`].
     Activate,
+    /// `A`: moves a simulated clock to the next instant something is due
+    /// ([`ClockRequest::Advance`]). In the bar only while the clock's
+    /// controls are offered ([`ClockOffered`]).
+    Advance,
+    /// Opens or closes the clock rate's panel under it
+    /// ([`ClockRatePanel::open`]). In the bar as Advance is.
+    ClockRate,
+    /// In the clock rate's panel, `stand still`: rate 0
+    /// ([`ClockRequest::StandStill`]).
+    StandStill,
+    /// In the clock rate's panel, `slower`: the next rate down.
+    RateSlower,
+    /// In the clock rate's panel, `faster`: the next rate up.
+    RateFaster,
+    /// In the clock rate's panel, the rate, in a box to type it in: a
+    /// press starts the edit ([`RateDraft::begin`]). It has no key.
+    RateBox,
     /// Rebuilds the net: [`ResetNet`]. For a net in process, disabled
     /// without a [`NetFactory`] or for a net not declared resettable; for a
     /// remote net, disabled until the connection is live.
@@ -303,19 +335,26 @@ const fn bind(
 /// one. `Escape`, which clears the selection or closes the key sheet, and
 /// `?`, read as the character typed, have no entry ([`ESCAPE_ROW`],
 /// [`SHEET_ROW`](crate::key_sheet::SHEET_ROW)).
-pub(crate) const KEYS: [KeyBinding; 22] = [
+pub(crate) const KEYS: [KeyBinding; 24] = [
     bind(
-        ControlButton::Step,
+        ControlButton::Fire,
         &[KeyCode::ArrowRight],
         "Right",
-        "one step, while idle",
+        "fire one transition, while idle",
         SheetHeading::Run,
     ),
     bind(
-        ControlButton::RepeatStep,
+        ControlButton::Step,
+        &[KeyCode::KeyS],
+        "S",
+        "all that can fire now, while idle",
+        SheetHeading::Run,
+    ),
+    bind(
+        ControlButton::RepeatFire,
         &[KeyCode::Space],
         "Space",
-        "Repeat Step on or off",
+        "Repeat Fire on or off",
         SheetHeading::Run,
     ),
     bind(
@@ -323,6 +362,13 @@ pub(crate) const KEYS: [KeyBinding; 22] = [
         &[KeyCode::KeyR],
         "R",
         "reset the net",
+        SheetHeading::Run,
+    ),
+    bind(
+        ControlButton::Advance,
+        &[KeyCode::KeyA],
+        "A",
+        "move the clock to what is next due",
         SheetHeading::Run,
     ),
     bind(
@@ -559,14 +605,24 @@ pub(crate) fn build(app: &mut App) {
                 .chain()
                 .after(MirrorSystems::Refresh)
                 .before(style_buttons),
+            sync_clock_controls
+                .after(sync_firing_controls)
+                .after(MirrorSystems::Refresh)
+                .before(style_buttons),
             // The keyboard before the speed control's box, so that the
             // Enter or Escape that ends an edit is not the bar's too; the
             // buttons after it, so that a click elsewhere sets what was
             // typed before the click acts.
             (
-                keyboard.before(speed::edit_number),
-                group_keys.before(speed::edit_number),
-                press_buttons.after(speed::edit_number),
+                keyboard
+                    .before(speed::edit_number)
+                    .before(clock_rate::edit_rate),
+                group_keys
+                    .before(speed::edit_number)
+                    .before(clock_rate::edit_rate),
+                press_buttons
+                    .after(speed::edit_number)
+                    .after(clock_rate::edit_rate),
             )
                 .after(MirrorSystems::Build)
                 .before(MirrorSystems::Step),
@@ -583,6 +639,7 @@ pub(crate) fn build(app: &mut App) {
         ),
     );
     speed::build(app);
+    clock_rate::build(app);
     thumbnail_panel::build(app);
     player::build(app);
     key_sheet::build(app);
@@ -711,7 +768,7 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
 
 /// The size of the bar's text: its buttons' labels and the status line.
 /// Small enough that every button fits the bar's row on a laptop window;
-/// at 15 `Repeat Step` wrapped and bulged out of the bar.
+/// at 15 `Repeat Fire` wrapped and bulged out of the bar.
 pub(crate) const BAR_FONT_SIZE: f32 = 13.0;
 
 /// A button of the bar, unlit.
@@ -743,15 +800,16 @@ pub(crate) fn label_bundle(text: &str, palette: &Palette) -> impl Bundle + use<>
 }
 
 /// The buttons a read-only view does not have, in bar order.
-const FIRING_BUTTONS: [(ControlButton, &str); 4] = [
+const FIRING_BUTTONS: [(ControlButton, &str); 5] = [
+    (ControlButton::Fire, "Fire"),
     (ControlButton::Step, "Step"),
-    (ControlButton::RepeatStep, "Repeat Step"),
+    (ControlButton::RepeatFire, "Repeat Fire"),
     (ControlButton::Activate, "Activate"),
     (ControlButton::Reset, "Reset"),
 ];
 
-/// Spawns Step, Repeat Step, Activate and Reset, in that order, as the
-/// children of the bar being built.
+/// Spawns Fire, Step, Repeat Fire, Activate and Reset, in that order, as
+/// the children of the bar being built.
 fn spawn_firing_buttons(bar: &mut ChildSpawnerCommands, palette: &Palette) {
     for &(kind, text) in &FIRING_BUTTONS {
         bar.spawn((button_bundle(kind, palette), FiringControl))
@@ -761,7 +819,7 @@ fn spawn_firing_buttons(bar: &mut ChildSpawnerCommands, palette: &Palette) {
     }
 }
 
-/// Makes the bar match the [`ViewMode`] when it changes: the four firing
+/// Makes the bar match the [`ViewMode`] when it changes: the five firing
 /// buttons are despawned in [`ReadOnly`](ViewMode::ReadOnly) and put back,
 /// first in the bar, in [`Interactive`](ViewMode::Interactive). Does nothing
 /// when the bar already matches, which is the case at start-up.
@@ -794,6 +852,61 @@ fn sync_firing_controls(
             .collect();
         commands.entity(bar).insert_children(0, &buttons);
     }
+}
+
+/// One of the clock's controls in the bar, Advance and Clock: there only
+/// while they are offered ([`ClockOffered`]).
+#[derive(Component, Debug)]
+struct ClockControl;
+
+/// Spawns Advance and Clock, with the clock rate's panel under Clock,
+/// right after the firing buttons while the clock's controls are offered
+/// ([`ClockOffered`]), and removes them while they are not.
+fn sync_clock_controls(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    offered: Res<ClockOffered>,
+    bar: Query<(Entity, &Children), With<ControlBar>>,
+    firing: Query<(), With<FiringControl>>,
+    shown: Query<Entity, With<ClockControl>>,
+) {
+    let Ok((bar, children)) = bar.single() else {
+        return;
+    };
+    if offered.0 == !shown.is_empty() {
+        return;
+    }
+    if !offered.0 {
+        for entity in &shown {
+            commands.entity(entity).despawn();
+        }
+        return;
+    }
+    let palette = theme.palette();
+    let advance = commands
+        .spawn((
+            button_bundle(ControlButton::Advance, &palette),
+            ClockControl,
+        ))
+        .with_children(|b| {
+            b.spawn(label_bundle("Advance", &palette));
+        })
+        .id();
+    let rate = commands
+        .spawn((
+            button_bundle(ControlButton::ClockRate, &palette),
+            ClockControl,
+        ))
+        .with_children(|b| {
+            b.spawn(label_bundle("Clock", &palette));
+            clock_rate::spawn_panel(b, &palette);
+        })
+        .id();
+    let at = children
+        .iter()
+        .rposition(|child| firing.contains(child))
+        .map_or(0, |last| last + 1);
+    commands.entity(bar).insert_children(at, &[advance, rate]);
 }
 
 /// Spawns or removes the buttons about inner nets to match what is shown:
@@ -1085,6 +1198,17 @@ pub(crate) struct BarActions<'w> {
     record: Option<Res<'w, RecordSettings>>,
     key_sheet: ResMut<'w, KeySheet>,
     aim: Option<Res<'w, crate::camera::PaneAim>>,
+    abandoned: Option<Res<'w, Abandoned>>,
+    clock: ClockActions<'w>,
+}
+
+/// What the controls of a simulated clock act on.
+#[derive(SystemParam)]
+pub(crate) struct ClockActions<'w> {
+    offered: Res<'w, ClockOffered>,
+    panel: ResMut<'w, ClockRatePanel>,
+    draft: ResMut<'w, RateDraft>,
+    requests: MessageWriter<'w, ClockRequest>,
 }
 
 impl BarActions<'_> {
@@ -1095,25 +1219,68 @@ impl BarActions<'_> {
         if self.view_mode.is_read_only()
             && matches!(
                 button,
-                ControlButton::Step
-                    | ControlButton::RepeatStep
+                ControlButton::Fire
+                    | ControlButton::Step
+                    | ControlButton::RepeatFire
                     | ControlButton::Activate
                     | ControlButton::Reset
+                    | ControlButton::Advance
+                    | ControlButton::ClockRate
+                    | ControlButton::StandStill
+                    | ControlButton::RateSlower
+                    | ControlButton::RateFaster
+                    | ControlButton::RateBox
             )
         {
             return;
         }
+        // While a function the engine abandoned runs, the net launches
+        // nothing: Fire, Step, Repeat Fire and Activate are dim and start
+        // nothing a refusal would answer, though a mode on is still turned
+        // off.
+        let refusing = self.abandoned.as_deref().is_some_and(Abandoned::refusing);
         match button {
-            // Only while idle, and a press during a step is dropped rather
-            // than queued (`request_step` ignores it).
-            ControlButton::Step if *self.mode == RunMode::Idle => self.stepper.request_step(),
-            ControlButton::Step => {}
-            ControlButton::RepeatStep => toggle(&mut self.mode, RunMode::RepeatStep),
+            // Only while idle, and a press during a Fire or a Step is
+            // dropped rather than queued (`request_fire` and `request_step`
+            // ignore it).
+            ControlButton::Fire if *self.mode == RunMode::Idle && !refusing => {
+                self.stepper.request_fire()
+            }
+            ControlButton::Step if *self.mode == RunMode::Idle && !refusing => {
+                self.stepper.request_step()
+            }
+            ControlButton::Fire | ControlButton::Step => {}
+            ControlButton::RepeatFire if refusing && *self.mode != RunMode::RepeatFire => {}
+            ControlButton::Activate if refusing && *self.mode != RunMode::Activate => {}
+            ControlButton::RepeatFire => toggle(&mut self.mode, RunMode::RepeatFire),
             ControlButton::Activate => toggle(&mut self.mode, RunMode::Activate),
             // When Reset is off the reset system ignores the request.
             ControlButton::Reset => {
                 self.reset.write(ResetNet);
             }
+            // The clock's controls, and Advance's key, act only while they
+            // are offered: a simulated clock a connection can move.
+            ControlButton::Advance
+            | ControlButton::ClockRate
+            | ControlButton::StandStill
+            | ControlButton::RateSlower
+            | ControlButton::RateFaster
+            | ControlButton::RateBox
+                if !self.clock.offered.0 => {}
+            ControlButton::Advance => {
+                self.clock.requests.write(ClockRequest::Advance);
+            }
+            ControlButton::ClockRate => self.clock.panel.open = !self.clock.panel.open,
+            ControlButton::StandStill => {
+                self.clock.requests.write(ClockRequest::StandStill);
+            }
+            ControlButton::RateSlower => {
+                self.clock.requests.write(ClockRequest::Slower);
+            }
+            ControlButton::RateFaster => {
+                self.clock.requests.write(ClockRequest::Faster);
+            }
+            ControlButton::RateBox => self.clock.draft.begin(),
             ControlButton::Theme => *self.theme = self.theme.toggled(),
             ControlButton::Fit => self.view.fit(),
             ControlButton::Inspector => self.inspector.open = !self.inspector.open,
@@ -1258,8 +1425,9 @@ fn press_buttons(
 /// Every key of [`KEYS`] does what its button does, `?` typed opens and
 /// closes the key sheet, as its button does, read as the character so that
 /// any keyboard layout has it, and `Escape` closes the key sheet while it
-/// is open and clears the selection otherwise: `Space` toggles Repeat Step, `Right` takes one animated
-/// step while idle, `R` resets, `T` toggles the theme, `I` shows or hides
+/// is open and clears the selection otherwise: `Space` toggles Repeat Fire,
+/// `Right` fires one transition and `S` takes one maximal step while idle,
+/// `R` resets, `T` toggles the theme, `I` shows or hides
 /// the inspector, `K` the filter bar, `P` the side panel, `L` folds and
 /// unfolds the legend, `M` hides and shows the thumbnail panel, `G` the
 /// activity settings window, `H` turns the thumbnail's history on and off,
@@ -1290,7 +1458,9 @@ pub(crate) fn keyboard(
             && !input.repeat
             && matches!(&input.logical_key, Key::Character(typed) if typed.as_str() == SHEET_KEY)
     });
-    let typing = act.draft.editing() || legend.is_some_and(|draft| draft.editing());
+    let typing = act.draft.editing()
+        || act.clock.draft.editing()
+        || legend.is_some_and(|draft| draft.editing());
     if typing || inner_windows.iter().any(|window| window.focused) {
         return;
     }
@@ -1326,7 +1496,7 @@ pub(crate) fn keyboard(
 pub(crate) fn group_keys(
     keys: Res<ButtonInput<KeyCode>>,
     aim: Option<Res<PaneAim>>,
-    draft: Option<Res<SpeedDraft>>,
+    (draft, rate): (Option<Res<SpeedDraft>>, Option<Res<RateDraft>>),
     legend: Option<Res<LegendDraft>>,
     selection: Res<Selection>,
     panel: Res<SidePanel>,
@@ -1334,8 +1504,9 @@ pub(crate) fn group_keys(
     mut canvas: ResMut<ClosedGroups>,
     mut panes: Query<&mut Pane>,
 ) {
-    let typing =
-        draft.is_some_and(|draft| draft.editing()) || legend.is_some_and(|draft| draft.editing());
+    let typing = draft.is_some_and(|draft| draft.editing())
+        || rate.is_some_and(|draft| draft.editing())
+        || legend.is_some_and(|draft| draft.editing());
     let pressed = [
         ControlButton::ToggleGroup,
         ControlButton::CloseGroups,
@@ -1395,23 +1566,25 @@ fn style_buttons(
     inspector: Res<Inspector>,
     filter_bar: Res<FilterBar>,
     panel: Res<SidePanel>,
-    (speed, legend, thumbnail, activity_window, history, key_sheet): (
+    (speed, legend, thumbnail, activity_window, history, key_sheet, clock_panel): (
         Res<SpeedPanel>,
         Res<Legend>,
         Res<ThumbnailPanel>,
         Res<ActivityWindow>,
         Res<History>,
         Res<KeySheet>,
+        Res<ClockRatePanel>,
     ),
     selection: Res<Selection>,
     hovered: Res<Hovered>,
     net: NetReader,
     inner: InnerNets,
-    (factory, histories, activities, source): (
+    (factory, histories, activities, source, abandoned): (
         Option<Res<NetFactory>>,
         Option<Res<Histories>>,
         Option<Res<Activities>>,
         DrawingSource,
+        Res<Abandoned>,
     ),
     mut buttons: Query<(&Interaction, &ControlButton, &mut BackgroundColor)>,
     mut theme_label: Query<&mut Text, With<ThemeButtonLabel>>,
@@ -1435,9 +1608,14 @@ fn style_buttons(
     );
     for (interaction, button, mut background) in &mut buttons {
         let on = match button {
-            // Lit while a single step is under way.
-            ControlButton::Step => *mode == RunMode::Idle && stepper.is_busy(),
-            ControlButton::RepeatStep => *mode == RunMode::RepeatStep,
+            // Lit while a single Fire, or a Step, is under way.
+            ControlButton::Fire => {
+                *mode == RunMode::Idle && stepper.under_way() == Some(Action::Fire)
+            }
+            ControlButton::Step => {
+                *mode == RunMode::Idle && stepper.under_way() == Some(Action::Step)
+            }
+            ControlButton::RepeatFire => *mode == RunMode::RepeatFire,
             ControlButton::Activate => *mode == RunMode::Activate,
             // Lit while the camera follows the net by itself.
             ControlButton::Fit => view.auto_fit,
@@ -1445,6 +1623,7 @@ fn style_buttons(
             ControlButton::Filter => filter_bar.open,
             ControlButton::Panel => panel.open,
             ControlButton::Speed => speed.open,
+            ControlButton::ClockRate => clock_panel.open,
             ControlButton::Legend => legend.open,
             ControlButton::Thumbnail => thumbnail.open,
             ControlButton::ActivityWindow => activity_window.open,
@@ -1460,6 +1639,11 @@ fn style_buttons(
             | ControlButton::Faster
             | ControlButton::Slower
             | ControlButton::Millis
+            | ControlButton::Advance
+            | ControlButton::StandStill
+            | ControlButton::RateSlower
+            | ControlButton::RateFaster
+            | ControlButton::RateBox
             | ControlButton::HistoryMode
             | ControlButton::HistoryBack
             | ControlButton::HistoryForward
@@ -1473,6 +1657,11 @@ fn style_buttons(
         };
         let dim = match button {
             ControlButton::Reset => reset_off,
+            // The net launches nothing while a function it abandoned runs.
+            ControlButton::Fire
+            | ControlButton::Step
+            | ControlButton::RepeatFire
+            | ControlButton::Activate => abandoned.refusing(),
             ControlButton::PanelUp => panel.at_root(),
             ControlButton::Descend | ControlButton::Window => !nest_on,
             _ => history_blocker(*button, &history).is_some(),
@@ -1502,14 +1691,23 @@ fn style_buttons(
     }
 }
 
-/// `fired: N   state: M   mode: ...   in flight: k   F: fit`, or for a
+/// `fired: N   state: M   mode: ...   in flight: k   F: fit`, with
+/// `reserved: r` before `in flight` while firings are reserved, and
+/// `between tries: b` while firings are between tries; or for a
 /// remote net that is not live, its connection's phase in place of the
 /// counts: `loading   mode: idle   F: fit`. While the canvas shows an inner
 /// net, the breadcrumb comes first and `Backspace: up` before `F: fit`
 /// (`transit > Depot/#17/cabin   fired: ...`); the canvas's notice, if any,
 /// comes next. While the token filter is active it is named before those
-/// last hints: `filter: class in {Bird, Mammal}`, and `, projected` while
-/// the connection projects the net through it.
+/// last hints: `filter: class in {"Bird", "Mammal"}`, and `, projected` while
+/// the connection projects the net through it. A net in process with
+/// nothing of its own in flight, whose enabled transitions cannot launch,
+/// or whose only firings left are reserved, says what it waits for,
+/// `waiting: ` and the library's words; a remote net says it waits for a
+/// launch once its run stopped for that. While a
+/// function the engine abandoned runs, the line says so first, for as
+/// long as it runs, and for a moment when it returns
+/// ([`Abandoned::standing`], [`Abandoned::returned_note`]).
 #[allow(clippy::too_many_arguments)]
 fn update_status(
     net: NetReader,
@@ -1518,12 +1716,16 @@ fn update_status(
     view_mode: Res<ViewMode>,
     token_filter: Res<TokenFilter>,
     notes: Res<OuterNotes>,
+    abandoned: Res<Abandoned>,
+    stats: Res<FiringStats>,
+    mut waiting: Local<WaitingWords>,
     mut status: Query<&mut Text, With<StatusText>>,
 ) {
+    let waiting = waiting.of(&net.outer());
     let net = net.view();
     let inner = inner.get();
     let filter = token_filter.is_active().then(|| {
-        let text = filter_text(&token_filter.effective(), |place| {
+        let text = query_text(&token_filter.effective(), |place| {
             net.place(place)
                 .map(|info| info.name)
                 .unwrap_or_else(|| "<unknown>".to_string())
@@ -1537,14 +1739,29 @@ fn update_status(
     let outer = inner
         .and_then(Inners::canvas_view)
         .and_then(|view| notes.text(view));
+    let refused = abandoned.standing(abandoned.now());
+    let said: Vec<&str> = [
+        refused.as_deref(),
+        abandoned.returned_note(),
+        outer.as_deref(),
+        notes.press_note(),
+        notes.launch_note(),
+        waiting,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let landed = stats
+        .last_landing()
+        .and_then(|landing| landing.note.as_deref());
     let line = status_line(
         &net,
         inner,
         *mode,
         *view_mode,
         filter.as_deref(),
-        outer.as_deref(),
-        notes.press_note(),
+        &said,
+        landed,
     );
     for mut text in &mut status {
         if text.0 != line {
@@ -1554,19 +1771,25 @@ fn update_status(
 }
 
 /// What the status line says, `filter` the token filter's text while one
-/// is active, `outer` the note of the outer firing that just touched the
-/// inner net the canvas shows, `press` the note of a press of a control
-/// the net did nothing for or refused (`Change: Change is not fireable`,
-/// DESIGN §3.11). While the canvas shows an inner net its firings are
-/// counted inner and outer, `fired: 3 inner | 5 outer`.
+/// is active, and `notes` what it says before the counts, in order: a
+/// function the engine abandoned that still runs, or one that just
+/// returned, the outer firing that just touched the inner net the canvas
+/// shows, a press of a control the net did nothing for or refused
+/// (`Change: Change is not enabled`, DESIGN §3.11) or whose firing failed,
+/// a launch a net in process refused whatever it would launch, and what
+/// such a net waits for (DESIGN §5). While the canvas
+/// shows an inner net its firings are counted inner and outer, `fired: 3
+/// inner | 5 outer`. Beside the count, the note the body of the last
+/// landing handed back, `landed`, as text: `fired: 3   note: held for the
+/// parade`.
 fn status_line(
     net: &NetView,
     inner: Option<Inners>,
     mode: RunMode,
     view_mode: ViewMode,
     filter: Option<&str>,
-    outer: Option<&str>,
-    press: Option<&str>,
+    notes: &[&str],
+    landed: Option<&str>,
 ) -> String {
     // A read-only view has no run mode to report.
     let mode = match view_mode {
@@ -1583,18 +1806,17 @@ fn status_line(
         line.push_str(notice);
         line.push_str("   ");
     }
-    if let Some(outer) = outer {
-        line.push_str(outer);
+    for note in notes {
+        line.push_str(note);
         line.push_str("   ");
     }
-    if let Some(press) = press {
-        line.push_str(press);
-        line.push_str("   ");
-    }
-    let fired = match inner.and_then(|inner| inner.fired(inner.canvas_view()?)) {
+    let mut fired = match inner.and_then(|inner| inner.fired(inner.canvas_view()?)) {
         Some((own, outer)) => fired_text(own, outer),
-        None => format!("fired: {}", net.fired_count()),
+        None => format!("fired: {}", net.counts().landed),
     };
+    if let Some(note) = landed {
+        fired.push_str(&format!("   note: {}", truncate(note, NOTE_CHARS)));
+    }
     let up = if inner.is_some_and(|inner| inner.shown().is_some()) {
         "Backspace: up   "
     } else {
@@ -1613,8 +1835,21 @@ fn status_line(
                 line.push_str(busy);
                 line.push_str("   ");
             }
+            // Firings reserved and between tries, while there are any,
+            // beside those in flight.
+            let mut reserved = match net.reserved_count() {
+                0 => String::new(),
+                count => format!("reserved: {count}   "),
+            };
+            match net.between_tries_count() {
+                0 => {}
+                count => reserved.push_str(&format!("between tries: {count}   ")),
+            }
+            // The net's clock, where there is something to say of it.
+            let clock = clock_words(net.clock(), crate::clock::now())
+                .map_or_else(String::new, |words| format!("{words}   "));
             line.push_str(&format!(
-                "{fired}   state: {}   mode: {}   in flight: {}   {filter}{up}F: fit",
+                "{fired}   state: {}   mode: {}   {reserved}in flight: {}   {clock}{filter}{up}F: fit",
                 net.version(),
                 mode,
                 net.in_flight_count(),
@@ -1622,6 +1857,73 @@ fn status_line(
         }
     }
     line
+}
+
+/// What the status line says of the net's clock at `now`, the viewer's own
+/// time: for a simulated clock its reading and its rate, `clock 06:10
+/// stands still` at rate 0 or `clock 06:10 x60`; for any clock, while
+/// something is due, `next due 06:30`. Nothing for the real clock with
+/// nothing due. `x` stands for the `×` the bundled font does not have.
+pub(crate) fn clock_words(clock: Option<NetClock>, now: std::time::SystemTime) -> Option<String> {
+    let clock = clock?;
+    let reading = clock.reading(now);
+    let mut words = Vec::new();
+    if let Some(rate) = clock.rate {
+        let at = crate::clock::instant_words(reading, reading);
+        words.push(if clock.stands_still() {
+            format!("clock {at} stands still")
+        } else {
+            format!("clock {at} {}{rate}", crate::render::TIMES)
+        });
+    }
+    if let Some(due) = clock.next_due {
+        words.push(format!(
+            "next due {}",
+            crate::clock::instant_words(due, reading)
+        ));
+    }
+    (!words.is_empty()).then(|| words.join("   "))
+}
+
+/// What a net in process waits for ([`Net::waiting`](petritype::Net::waiting))
+/// while nothing of its own is in flight, as the status line says it:
+/// `waiting: ` and the library's words, worked out again only when what is
+/// enabled or due may have changed. A remote net's wire says it only when
+/// its run stops.
+#[derive(Default)]
+struct WaitingWords {
+    key: Option<(Epoch, (u64, u64, usize))>,
+    words: Option<String>,
+}
+
+impl WaitingWords {
+    /// The words for `outer`, the outer net. A remote net's are said only
+    /// when its run stopped to wait for a launch
+    /// ([`RemoteNet::waits_for_launch`]) or for the clock
+    /// ([`RemoteNet::waits_for_clock`]), in the library's words; the
+    /// instant next due is on the status line beside them.
+    fn of(&mut self, outer: &NetView) -> Option<&str> {
+        if let Some(remote) = outer.remote() {
+            self.key = None;
+            self.words = if remote.waits_for_launch() {
+                Some(format!("waiting: {}", petritype::WAITS_FOR_LAUNCH))
+            } else if remote.waits_for_clock() {
+                Some(format!("waiting: {}", petritype::WAITS_FOR_CLOCK))
+            } else {
+                None
+            };
+            return self.words.as_deref();
+        }
+        let key = (outer.epoch(), outer.enabled_key());
+        if self.key != Some(key) {
+            self.words = (outer.in_flight_count() == 0)
+                .then(|| outer.waiting())
+                .flatten()
+                .map(|why| format!("waiting: {why}"));
+            self.key = Some(key);
+        }
+        self.words.as_deref()
+    }
 }
 
 /// The tokens the tooltip can pick: drawn ones, never one past its place's
@@ -1655,6 +1957,30 @@ type DrawnTokens<'w, 's> = Query<
         Without<InPane>,
     ),
 >;
+
+/// Shows the tooltip holding `text` by the pointer, for a system of
+/// another module that says why a piece of UI is dim; nothing without a
+/// window, a pointer or a tooltip.
+pub(crate) fn show_tooltip(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    tooltip: &mut Query<&mut Node, With<Tooltip>>,
+    tooltip_text: &mut Query<&mut Text, With<TooltipText>>,
+    text: &str,
+) {
+    let (Ok(window), Ok(mut node)) = (windows.single(), tooltip.single_mut()) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    node.display = Display::Flex;
+    place_tooltip(&mut node, cursor, window, text);
+    if let Ok(mut shown) = tooltip_text.single_mut()
+        && shown.0 != text
+    {
+        shown.0 = text.to_string();
+    }
+}
 
 /// Puts the tooltip `node` beside the pointer at `cursor`: 14 px right of it
 /// and below it, or left of it when `text` would run off the window's right
@@ -1701,7 +2027,7 @@ fn place_tooltip(node: &mut Node, cursor: Vec2, window: &Window, text: &str) {
 /// Hit-testing is done by hand, the cursor through the camera into the
 /// world and then [`pick`], the same test a click uses, because three
 /// shapes do not need the picking plugins.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn hover(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), ViewCameraFilter>,
@@ -1715,7 +2041,13 @@ pub(crate) fn hover(
     transitions: Query<(&TransitionView, &GlobalTransform), Without<InPane>>,
     places: Query<(&PlaceView, &GlobalTransform), Without<InPane>>,
     ghosts: Query<(&GhostView, &GlobalTransform), Without<InPane>>,
-    (discs, histories, history): (DrawnDiscs, Option<Res<Histories>>, Option<Res<History>>),
+    (discs, histories, history, abandoned, cells): (
+        DrawnDiscs,
+        Option<Res<Histories>>,
+        Option<Res<History>>,
+        Res<Abandoned>,
+        Query<(&ReachCellView, &GlobalTransform), Without<InPane>>,
+    ),
     mut hovered: ResMut<Hovered>,
     mut tooltip: Query<&mut Node, With<Tooltip>>,
     mut tooltip_text: Query<&mut Text, With<TooltipText>>,
@@ -1734,6 +2066,12 @@ pub(crate) fn hover(
         let (camera, camera_transform) = cameras.single().ok()?;
         let world = camera.viewport_to_world_2d(camera_transform, cursor).ok()?;
         let at = |t: &GlobalTransform| t.translation().truncate();
+        // A cell is named as a port is, and stands for the place that
+        // holds it.
+        if let Some(cell) = pick_cell(&layout, world, cells.iter().map(|(c, t)| (c, at(t)))) {
+            over = Selection::Place(cell.place);
+            return Some((cursor, cell_tip(&net, cell)));
+        }
         let picked = pick(
             &layout,
             world,
@@ -1772,6 +2110,12 @@ pub(crate) fn hover(
             });
             return Some((cursor, history_token_tip(named, count, line)));
         }
+        let within = Within::canvas(inner.get());
+        let still = |id| {
+            within
+                .as_ref()
+                .and_then(|within| abandoned.still_running(within, id))
+        };
         Some((
             cursor,
             describe(
@@ -1781,7 +2125,7 @@ pub(crate) fn hover(
                 &tokens,
                 &hidden,
                 source.history(),
-                state,
+                (state, still),
             )?,
         ))
     })();
@@ -1844,10 +2188,16 @@ fn project_tip(
     }
 }
 
+/// What Reset's tooltip adds while a function the engine abandoned runs.
+pub(crate) const RESET_KEEPS_REFUSING: &str = "a reset does not lift this";
+
 /// Over a button of the bar that answers to a key, once the pointer has
 /// rested on it for [`KEY_TIP_DELAY`], the tooltip names the key, and for
 /// a dim Reset, or a dim button of the history player
-/// ([`history_blocker`]), says why it is dim on the next lines. Moving off
+/// ([`history_blocker`]), says why it is dim on the next lines. While a
+/// function the engine abandoned runs, Fire, Step, Repeat Fire and Activate
+/// are dim and say so as the status line does, and Reset says it too, and
+/// that a reset does not lift it. Moving off
 /// the button hides it at once: [`hover`] hides what no system shows.
 #[allow(clippy::too_many_arguments)]
 fn key_tip(
@@ -1856,6 +2206,7 @@ fn key_tip(
     net: NetReader,
     (factory, inner, panel): (Option<Res<NetFactory>>, InnerNets, Option<Res<SidePanel>>),
     history: Option<Res<History>>,
+    abandoned: Res<Abandoned>,
     buttons: Query<(Entity, &Interaction, &ControlButton)>,
     mut rested: ResMut<KeyTipRest>,
     mut tooltip: Query<&mut Node, With<Tooltip>>,
@@ -1876,8 +2227,15 @@ fn key_tip(
     if rest < KEY_TIP_DELAY {
         return;
     }
+    let refused = abandoned.standing(abandoned.now());
     let dim = match button {
-        ControlButton::Reset => reset_blocker(factory.is_some(), &net.view()).map(str::to_string),
+        ControlButton::Reset => reset_blocker(factory.is_some(), &net.view())
+            .map(str::to_string)
+            .or_else(|| refused.map(|line| format!("{line}\n{RESET_KEEPS_REFUSING}"))),
+        ControlButton::Fire
+        | ControlButton::Step
+        | ControlButton::RepeatFire
+        | ControlButton::Activate => refused,
         ControlButton::PanelUp => panel
             .as_deref()
             .is_none_or(SidePanel::at_root)
@@ -1942,7 +2300,9 @@ fn picture_tip(
 
 /// What a button's tooltip says: the key it answers to on the first line
 /// (`slower` and `faster` with what they do, and Speed with both), then, for a dim
-/// button, `dim`, why it is dim. The speed control's box, which has no
+/// button, `dim`, why it is dim (and for Reset, which a function the
+/// engine abandoned does not dim, that the net refuses and a reset does
+/// not lift it). The speed control's box, which has no
 /// key, says how to type in it. The history player's glyph buttons say
 /// what they do with the key in brackets where they have one: `oldest`,
 /// `back one (,)`, `play`, `forward one (.)`, `newest, live`, the mode by
@@ -1975,6 +2335,19 @@ pub(crate) fn button_tip(
             lines.push(format!("{nudge} ms less per move"));
         }
         ControlButton::Millis => lines.push(speed::NUMBER_TIP.to_string()),
+        ControlButton::Advance => {
+            lines.extend(key_name(button).map(str::to_string));
+            lines.push("the clock moves to the next instant something is due".to_string());
+        }
+        ControlButton::ClockRate => {
+            lines.push("the clock's rate: stand still, slower, faster, or typed".to_string());
+        }
+        ControlButton::StandStill => {
+            lines.push("rate 0: the clock moves only by Advance".to_string());
+        }
+        ControlButton::RateSlower => lines.push("the next rate down".to_string()),
+        ControlButton::RateFaster => lines.push("the next rate up".to_string()),
+        ControlButton::RateBox => lines.push(clock_rate::RATE_TIP.to_string()),
         ControlButton::HistoryOldest => lines.push("oldest".to_string()),
         ControlButton::HistoryBack => {
             lines.push(format!("back one ({})", key_name(button)?));
@@ -2010,10 +2383,26 @@ pub(crate) fn button_tip(
             lines.push(format!("settings ({})", key_name(button)?));
         }
         ControlButton::KeySheet => lines.push(format!("keys and the pointer ({SHEET_KEY})")),
+        ControlButton::Fire | ControlButton::Step | ControlButton::RepeatFire => {
+            lines.push(format!("{} ({})", firing_tip(button)?, key_name(button)?));
+        }
         _ => lines.extend(key_name(button).map(str::to_string)),
     }
     lines.extend(dim.map(str::to_string));
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What the Fire, Step and Repeat Fire buttons do, in words for a reader
+/// who does not know the literature, as their tooltips say it.
+pub(crate) fn firing_tip(button: ControlButton) -> Option<&'static str> {
+    match button {
+        ControlButton::Fire => Some("Fire: one transition fires, the one the net chooses"),
+        ControlButton::Step => Some("Step: every transition that can fire now fires, at once"),
+        ControlButton::RepeatFire => {
+            Some("Repeat Fire: Fire again and again, each once the last is drawn")
+        }
+        _ => None,
+    }
 }
 
 /// What the history player's line says over it by event, and its steps
@@ -2068,7 +2457,7 @@ pub(crate) fn history_blocker(button: ControlButton, history: &History) -> Optio
 /// the token filter hides is never picked; a place says how many of its
 /// tokens match and how many are hidden while a filter is active. With the
 /// `history`'s fold, while the drawing follows it, a place says the fold's
-/// count and a transition its name alone.
+/// count and a transition no state ([`transition_tip`]).
 fn describe(
     net: &NetView,
     inner: Option<Inners>,
@@ -2076,7 +2465,10 @@ fn describe(
     tokens: &DrawnTokens,
     hidden: &HiddenTokens,
     history: Option<&petritype_activity::Activity>,
-    state_of: impl Fn(petritype::TransitionId) -> TransitionState,
+    (state_of, still_of): (
+        impl Fn(petritype::TransitionId) -> TransitionState,
+        impl Fn(petritype::TransitionId) -> Option<String>,
+    ),
 ) -> Option<String> {
     match picked {
         Selection::None => None,
@@ -2086,11 +2478,16 @@ fn describe(
             .find(|(view, _, _)| view.id == token)
             .map(|(view, _, _)| token_tip(net, inner, place, token, &view.label)),
         Selection::Transition(id) => {
-            let name = net.transition(id).map(|info| info.name).unwrap_or_default();
-            Some(match history {
-                Some(_) => name,
-                None => format!("{name}\n{}", state_label(state_of(id))),
-            })
+            let state = history.is_none().then(|| state_of(id));
+            let why = state
+                .is_some_and(said_why)
+                .then(|| crate::waiting::reason(net, id))
+                .flatten();
+            Some(transition_tip(
+                net.transition(id).as_ref(),
+                state.map(|state| state_line_of(net, id, state, why.as_ref())),
+                history.is_none().then(|| still_of(id)).flatten().as_deref(),
+            ))
         }
         Selection::Place(id) => Some(match (history, subnet_tip(net, id)) {
             (_, Some(tip)) => tip,
@@ -2196,7 +2593,7 @@ pub(crate) const NET_OUT_OF_SIGHT: &str =
 /// they hold, `3 tokens inside`, the number its badge shows, then the nets
 /// themselves ([`holds_lines`]), with a net's counts when a current peek
 /// knows them.
-fn token_tip(
+pub(crate) fn token_tip(
     net: &NetView,
     inner: Option<Inners>,
     place: PlaceId,
@@ -2204,6 +2601,10 @@ fn token_tip(
     label: &str,
 ) -> String {
     let mut text = truncate(label, TOOLTIP_CHARS);
+    if let Some(holders) = HolderSummary::words(&net.token_holders(place, token)) {
+        text.push_str("\nheld by ");
+        text.push_str(&holders);
+    }
     if let Some(count) = net.inner_count(place, token) {
         text.push('\n');
         text.push_str(&inside_text(count));
@@ -2267,7 +2668,10 @@ fn place_tip(net: &NetView, hidden: &HiddenTokens, place: petritype::PlaceId) ->
         .as_ref()
         .map(|info| info.name.clone())
         .unwrap_or_default();
-    let mut tip = format!("{name}\n{}", count_label(hidden, net, place));
+    let mut tip = format!(
+        "{name}\n{}",
+        count_label(hidden, net, place, net.held_in(place))
+    );
     if let Some(PlaceKind::Port(subnet)) = info.map(|info| info.kind) {
         let of = net.place(subnet).map(|info| info.name).unwrap_or_default();
         tip.push_str(&format!("\nport of {of}"));
@@ -2279,6 +2683,17 @@ fn place_tip(net: &NetView, hidden: &HiddenTokens, place: petritype::PlaceId) ->
         ));
     }
     tip
+}
+
+/// What the tooltip says over a cell of a place that holds nets (DESIGN
+/// §3.16): the place reached, by its name in the nets, and where they are,
+/// `Orders In` and `in the nets Field's tokens hold`.
+pub(crate) fn cell_tip(net: &NetView, cell: &ReachCellView) -> String {
+    let holder = net
+        .place(cell.place)
+        .map(|info| info.name)
+        .unwrap_or_default();
+    format!("{}\nin the nets {holder}'s tokens hold", cell.name)
 }
 
 /// `holds cabin (3 tokens)`: one net a token holds, as the tooltip and the
@@ -2350,15 +2765,100 @@ pub(crate) fn holds_counts(name: &str, peek: &Peek) -> String {
     }
 }
 
+/// What the tooltip says of a transition: its name; its state
+/// ([`state_line`]), unless the drawing follows the history; `still`,
+/// while its abandoned function
+/// runs (`ran out of time (limit 0.05 s) or was cancelled; its function is
+/// still running`); then a
+/// line for each row its box has under
+/// the name, in the box's order, starting with what the row shows and
+/// saying what it is (`x3: auto-concurrency, up to 3 firings in flight at
+/// once`), as petritype-dot's tooltip does.
+pub(crate) fn transition_tip(
+    summary: Option<&TransitionSummary>,
+    state: Option<String>,
+    still: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        summary
+            .map(|summary| summary.name.clone())
+            .unwrap_or_default(),
+    ];
+    lines.extend(state);
+    lines.extend(still.map(str::to_string));
+    if let Some(summary) = summary {
+        lines.extend(
+            render::rows_of(summary)
+                .into_iter()
+                .skip(1)
+                .map(|row| format!("{}: {}", row.text, row.what)),
+        );
+    }
+    lines.join("\n")
+}
+
+/// Whether a transition drawn in `state` may be said by why it does not
+/// launch: one waiting, and one idle whose priority function or timing
+/// failed.
+pub(crate) fn said_why(state: TransitionState) -> bool {
+    matches!(state, TransitionState::Waiting | TransitionState::Idle)
+}
+
+/// What the tooltip and the inspector say of a transition drawn
+/// [`TransitionState::Reserved`].
+pub(crate) const RESERVED_LINE: &str = "a firing reserved, waiting for its launch";
+
+/// What the tooltip and the inspector say of a transition drawn
+/// [`TransitionState::Reserved`] for a firing between tries, none reserved.
+pub(crate) const BETWEEN_TRIES_LINE: &str = "a firing between tries, waiting for its next try";
+
+/// The state of `transition` of `net`, drawn `state`, as the tooltip and
+/// the inspector say it: [`state_line`], but [`BETWEEN_TRIES_LINE`] for one
+/// drawn reserved for a firing between tries, none reserved.
+pub(crate) fn state_line_of(
+    net: &NetView,
+    transition: petritype::TransitionId,
+    state: TransitionState,
+    why: Option<&WaitReason>,
+) -> String {
+    if state == TransitionState::Reserved
+        && !net.is_reserved(transition)
+        && net.is_between_tries(transition)
+    {
+        return BETWEEN_TRIES_LINE.to_string();
+    }
+    state_line(state, why)
+}
+
+/// A transition's state as the tooltip and the inspector say it: for one
+/// that is waiting, why, `outranked by Dismiss (priority 1)`, `waits for the
+/// clock, due 06:30` or `waiting for a free token`, where `why` says; for
+/// one idle whose priority function or timing failed, that; for one with a
+/// firing reserved,
+/// [`RESERVED_LINE`]; otherwise its [`state_label`].
+pub(crate) fn state_line(state: TransitionState, why: Option<&WaitReason>) -> String {
+    match (state, why) {
+        (TransitionState::Waiting, Some(why))
+        | (
+            TransitionState::Idle,
+            Some(why @ (WaitReason::PriorityFailed | WaitReason::TimingFailed)),
+        ) => why.to_string(),
+        (TransitionState::Reserved, _) => RESERVED_LINE.to_string(),
+        (state, _) => state_label(state).to_string(),
+    }
+}
+
 /// A transition state as the tooltip and the inspector name it.
 pub(crate) fn state_label(state: TransitionState) -> &'static str {
     match state {
         TransitionState::Idle => "idle",
-        TransitionState::Fireable => "fireable",
+        TransitionState::Enabled => "enabled",
+        TransitionState::Waiting => "waiting",
         TransitionState::Selected => "selected",
         TransitionState::Running => "running",
+        TransitionState::Reserved => "reserved",
         TransitionState::Failed => "failed",
-        TransitionState::Disabled => "disabled",
+        TransitionState::SwitchedOff => "switched off",
     }
 }
 
@@ -2396,7 +2896,7 @@ mod tests {
                 RunMode::Idle,
                 ViewMode::Interactive,
                 None,
-                None,
+                &[],
                 None
             ),
             "describing   mode: idle   F: fit"
@@ -2408,7 +2908,7 @@ mod tests {
                 RunMode::Idle,
                 ViewMode::ReadOnly,
                 None,
-                None,
+                &[],
                 None
             ),
             "describing   mode: read-only   F: fit"
@@ -2419,20 +2919,269 @@ mod tests {
         );
     }
 
+    /// The status line counts the firings in flight, not the transitions:
+    /// two firings of one transition are two, in process and over the wire,
+    /// a firing launched before the viewer joined among them.
+    #[test]
+    fn the_status_line_counts_the_firings_in_flight() {
+        use crate::remote::testing::{city, live_on};
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        let in_flight = |view: &NetView| {
+            status_line(
+                view,
+                None,
+                RunMode::Idle,
+                ViewMode::Interactive,
+                None,
+                &[],
+                None,
+            )
+            .split("   ")
+            .find(|part| part.starts_with("in flight: "))
+            .map(str::to_string)
+        };
+        let gate = crate::gate::Gate::default();
+        let held = gate.clone();
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(jobs, [1, 2]);
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                move |_: Lent<u32>| held.wait(),
+            )
+            .auto_concurrency(2)
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let first = net.fire(work).expect("launches").expect("named");
+        let second = net.fire(work).expect("launches again").expect("named");
+        assert_eq!(
+            in_flight(&NetView::of_local(&net)).as_deref(),
+            Some("in flight: 2")
+        );
+        gate.open();
+        net.wait(&[first, second]).expect("of this net");
+
+        let mut state = city(2);
+        state["transitions"]["Board Depot"]["in_flight"] = serde_json::json!([
+            {"firing": 7, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []},
+            {"firing": 8, "launched_at": "2026-12-08T10:00:01.000Z", "tokens": []}
+        ]);
+        let (remote, _handle) = live_on(state);
+        assert_eq!(
+            in_flight(&NetView::of_remote(&remote)).as_deref(),
+            Some("in flight: 2")
+        );
+    }
+
+    /// A transition with a firing reserved is said so, on hover and in the
+    /// inspector: `reserved` by name, and as its state a firing reserved,
+    /// waiting for its launch, whatever else is said of it.
+    #[test]
+    fn a_reserved_transition_is_said_to_wait_for_its_launch() {
+        assert_eq!(state_label(TransitionState::Reserved), "reserved");
+        assert_eq!(
+            state_line(TransitionState::Reserved, None),
+            "a firing reserved, waiting for its launch"
+        );
+        assert_eq!(
+            state_line(TransitionState::Reserved, Some(&WaitReason::FreeToken)),
+            RESERVED_LINE,
+            "a reason to wait is said of a waiting transition only"
+        );
+        assert_eq!(
+            transition_tip(
+                None,
+                Some(state_line(TransitionState::Reserved, None)),
+                None
+            ),
+            format!("\n{RESERVED_LINE}")
+        );
+    }
+
+    /// The status line counts the firings between tries apart from those
+    /// reserved and in flight, while there are any; and the hover over a
+    /// transition with a firing between tries says so as its state, then
+    /// its tries and its switch-off in petritype-dot's words: on
+    /// `workshop`, a bowl's first coat failed, over the wire.
+    #[test]
+    fn the_status_line_counts_the_firings_between_tries_and_the_hover_says_one() {
+        use crate::remote::testing::live_workshop;
+        let mut remote = live_workshop();
+        let line = |remote: &RemoteNet| {
+            status_line(
+                &NetView::of_remote(remote),
+                None,
+                RunMode::Idle,
+                ViewMode::Interactive,
+                None,
+                &[],
+                None,
+            )
+        };
+        assert!(
+            !line(&remote).contains("between tries"),
+            "{}",
+            line(&remote)
+        );
+        for (method, params) in [
+            (
+                "inject",
+                serde_json::json!({"place": "Rough", "token": "Bowl"}),
+            ),
+            ("fire", serde_json::json!({"transition": "Polish"})),
+        ] {
+            remote.request(method, params).expect("sent");
+            remote.pump();
+        }
+        assert!(
+            line(&remote).contains("   between tries: 1   in flight: 0   ")
+                && !line(&remote).contains("reserved"),
+            "{}",
+            line(&remote)
+        );
+        let view = NetView::of_remote(&remote);
+        let polish = petritype::TransitionId::new(5);
+        let tip = transition_tip(
+            view.transition(polish).as_ref(),
+            Some(state_line_of(
+                &view,
+                polish,
+                TransitionState::Reserved,
+                None,
+            )),
+            None,
+        );
+        assert_eq!(
+            tip.lines().take(3).collect::<Vec<_>>(),
+            [
+                "Polish",
+                BETWEEN_TRIES_LINE,
+                "tries 2, waits 1s doubling: tries: a firing's function is started up to 2 \
+                 times, each try after one that failed or ran out of its real-time limit once \
+                 the wait is over",
+            ]
+        );
+        assert!(tip.ends_with(
+            "switched off when failed: a firing that fails, a cancel excepted, switches the \
+             transition off"
+        ));
+    }
+
+    /// The status line counts the firings reserved beside those in flight,
+    /// while there are any, and says when what is left waits for a launch:
+    /// for a net in process in the library's words once Activate stops
+    /// with only reservations left; for a remote net once its run stopped
+    /// for it (`execution_stopped`, reason `waiting_for_launch`), until a
+    /// launch.
+    #[test]
+    fn the_status_line_counts_the_reservations_and_says_a_run_waits_for_a_launch() {
+        use crate::remote::testing::{city, live_on};
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(jobs, [1, 2]);
+        b.transition(
+            "Approve",
+            (TakeArc::new(jobs).named("job"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .auto_concurrency(2)
+        .waits_for_launch();
+        let mut app = bar_app_on_net(b.build().expect("a desk"), ViewMode::Interactive);
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(!line.contains("reserved"), "nothing reserved: {line}");
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(
+            line.starts_with(&format!(
+                "waiting: {}   fired: 0   ",
+                petritype::WAITS_FOR_LAUNCH
+            )),
+            "{line}"
+        );
+        assert!(line.contains("   reserved: 2   in flight: 0   "), "{line}");
+
+        let mut state = city(2);
+        state["transitions"]["Board Depot"]["reserved"] = serde_json::json!([
+            {"firing": 4, "reserved_at": "2026-12-08T10:00:00.000Z", "tokens": []}
+        ]);
+        let (mut remote, handle) = live_on(state);
+        let line = |remote: &RemoteNet| {
+            status_line(
+                &NetView::of_remote(remote),
+                None,
+                RunMode::Idle,
+                ViewMode::Interactive,
+                None,
+                &[],
+                None,
+            )
+        };
+        assert!(
+            line(&remote).contains("   reserved: 1   in flight: 0   "),
+            "{}",
+            line(&remote)
+        );
+        let waiting = |remote: &RemoteNet| {
+            WaitingWords::default()
+                .of(&NetView::of_remote(remote))
+                .map(str::to_string)
+        };
+        assert_eq!(waiting(&remote), None, "no run stopped");
+        let tell = |method: &str, params: serde_json::Value| {
+            handle.push(serde_json::json!({"method": method, "params": params}).to_string());
+        };
+        tell(
+            "execution_stopped",
+            serde_json::json!({"reason": "no_enabled_transitions", "marking_version": 3,
+                               "running": false}),
+        );
+        remote.pump();
+        assert_eq!(waiting(&remote), None, "stopped for another reason");
+        tell(
+            "execution_stopped",
+            serde_json::json!({"reason": "waiting_for_launch", "marking_version": 3,
+                               "running": false}),
+        );
+        remote.pump();
+        assert_eq!(
+            waiting(&remote).as_deref(),
+            Some("waiting: waits for a launch")
+        );
+        tell(
+            "launched",
+            serde_json::json!({"firing": 4, "transition": "Board Depot",
+                               "launched_at": "2026-12-08T10:00:05.000Z",
+                               "marking_version": 4, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(waiting(&remote), None, "launched");
+    }
+
     #[test]
     fn the_status_line_says_where_an_inner_view_is_and_why_a_descend_did_nothing() {
         use crate::remote::testing::{answer, cabin, live_city};
         use petritype::{PlaceId, TokenId};
         let (mut remote, handle) = live_city(3);
         let (depot, bus) = (PlaceId::new(0), TokenId::new(1));
-        let line = |remote: &RemoteNet, mode, outer| {
+        let line = |remote: &RemoteNet, mode, outer: Option<&str>| {
             status_line(
                 &NetView::of_remote(remote),
                 Some(Inners::Remote(remote)),
                 RunMode::Idle,
                 mode,
                 None,
-                outer,
+                outer.as_slice(),
                 None,
             )
         };
@@ -2484,7 +3233,7 @@ mod tests {
                 RunMode::Idle,
                 ViewMode::Interactive,
                 None,
-                None,
+                &[],
                 None,
             )
         };
@@ -2503,11 +3252,14 @@ mod tests {
             "the net is busy   fired: 0   state: 3   mode: idle   in flight: 0   F: fit"
         );
         assert_eq!(remote.status(), "live, the net is busy");
-        // An event of the net, `fireable`, ends the words; a heartbeat would
+        // An event of the net, `enabled`, ends the words; a heartbeat would
         // not.
         handle.push(
-            json!({"method": "fireable",
-                   "params": {"transitions": [], "marking_version": 3, "running": false}})
+            json!({"method": "enabled",
+                   "params": {"transitions": {"Board Depot": {"enabling_degree": 0,
+                                                              "waiting_for_free_token": false,
+                                                              "firable": false, "waiting_for_thread": false}},
+                              "marking_version": 3, "running": false}})
             .to_string(),
         );
         remote.pump();
@@ -2533,6 +3285,115 @@ mod tests {
         handle.push(json!({"id": id, "result": {"entries": []}}).to_string());
         remote.pump();
         assert_eq!(line(&remote), "syncing   mode: idle   F: fit");
+    }
+
+    /// A transition's tooltip gives its name and its state, then a line for
+    /// each row its box has under the name, in the box's order, each
+    /// starting with what the row shows, and none for a row it lacks; while
+    /// the drawing follows the history, no state.
+    #[test]
+    fn the_tooltip_says_what_each_row_of_a_transitions_box_is() {
+        use petritype::{Guard, Lent, NetBuilder, Priority, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let orders = b.place::<u32>("Orders");
+        let plates = b.place::<u32>("Plates");
+        let cook = b
+            .transition(
+                "Cook",
+                (TakeArc::new(orders).named("order"),),
+                (plates.named("plate"),),
+                |order: Lent<u32>| (*order,),
+            )
+            .auto_concurrency(3)
+            .priority(5.0)
+            .guard(Guard::function("hot", ("order",), |_: &u32| true))
+            .id();
+        let plate = b
+            .transition(
+                "Plate",
+                (TakeArc::new(plates).named("plate"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .auto_concurrency(2)
+            .per_thread(10)
+            .id();
+        let serve = b
+            .transition(
+                "Serve",
+                (TakeArc::new(orders).named("order"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .priority(Priority::function("urgency", ("order",), |order: &u32| {
+                f64::from(*order)
+            }))
+            .guard(Guard::function("paid", ("order",), |_: &u32| true))
+            .id();
+        let net = b.build().expect("the net builds");
+        let view = NetView::of_local(&net);
+        let tip = |id, state: Option<TransitionState>| {
+            transition_tip(
+                view.transition(id).as_ref(),
+                state.map(|state| state_label(state).to_string()),
+                None,
+            )
+        };
+        assert_eq!(
+            tip(cook, Some(TransitionState::Idle)),
+            "Cook\nidle\n\
+             x3: auto-concurrency, up to 3 firings in flight at once\n\
+             priority 5: holds back transitions of lower priority in this net\n\
+             [hot]: guard, which must pass for the transition to be enabled"
+        );
+        assert_eq!(
+            tip(plate, Some(TransitionState::Running)),
+            "Plate\nrunning\n\
+             x2: auto-concurrency, up to 2 firings in flight at once\n\
+             10 per thread: 10 of its bodies share one of the run's threads"
+        );
+        assert_eq!(
+            tip(serve, None),
+            "Serve\n\
+             priority urgency: holds back transitions of lower priority in this net\n\
+             [paid]: guard, which must pass for the transition to be enabled",
+            "following the history"
+        );
+        assert_eq!(
+            transition_tip(
+                view.transition(cook).as_ref(),
+                Some(state_label(TransitionState::Failed).to_string()),
+                Some(
+                    "ran out of time (limit 0.05 s) or was cancelled; its function is still running"
+                ),
+            ),
+            "Cook\nfailed\n\
+             ran out of time (limit 0.05 s) or was cancelled; its function is still running\n\
+             x3: auto-concurrency, up to 3 firings in flight at once\n\
+             priority 5: holds back transitions of lower priority in this net\n\
+             [hot]: guard, which must pass for the transition to be enabled",
+            "under its state while its abandoned function runs"
+        );
+        let bare = transition_tip(None, Some("idle".to_string()), None);
+        assert_eq!(bare, "\nidle", "a transition the net does not have");
+    }
+
+    /// Over a cell, the tooltip names the place of the nets it stands for
+    /// and the place that holds them, as it names a port and its subnet
+    /// place (DESIGN §3.16): in process and over the wire alike, on
+    /// `trays`.
+    #[test]
+    fn the_tooltip_names_a_cell_and_the_place_that_holds_it() {
+        let (net, remote) = crate::remote::testing::conformance_net("trays");
+        let field = net.place_named("Field").expect("Field");
+        let cell = ReachCellView {
+            place: field,
+            name: "Shots Out".to_string(),
+        };
+        let expected = "Shots Out\nin the nets Field's tokens hold";
+        assert_eq!(cell_tip(&NetView::of_local(&net), &cell), expected);
+        assert_eq!(cell_tip(&NetView::of_remote(&remote), &cell), expected);
     }
 
     #[test]
@@ -2576,9 +3437,9 @@ mod tests {
                 ("Seats".into(), 0),
                 ("Doors Open".into(), 1),
             ],
-            fireable: vec!["Sit".into()],
-            closed: true,
-            open: false,
+            enabled: vec!["Sit".into()],
+            encapsulated: true,
+            exposed: false,
             marks_port: false,
         };
         assert_eq!(
@@ -2886,7 +3747,7 @@ mod tests {
         assert_eq!(
             text_of::<StatusText>(&mut app).as_deref(),
             Some(
-                "fired: 0   state: 3   mode: idle   in flight: 0   filter: class in {Mammal}   \
+                "fired: 0   state: 3   mode: idle   in flight: 0   filter: class in {\"Mammal\"}   \
                  F: fit"
             )
         );
@@ -2942,25 +3803,44 @@ mod tests {
 
     /// `A -> Go -> B`, with one token in `A`: one firing, by hand or by key.
     fn one_step_net() -> petritype::Net {
-        use petritype::{NetBuilder, TakeEdge};
+        one_step_net_gated(&crate::gate::Gate::opened())
+    }
+
+    /// [`one_step_net`], `Go`'s body waiting at `gate`.
+    fn one_step_net_gated(gate: &crate::gate::Gate) -> petritype::Net {
+        use petritype::{Lent, NetBuilder, TakeArc};
+        let going = gate.clone();
         let mut b = NetBuilder::new();
         let a = b.place::<u32>("A");
         let out = b.place::<u32>("B");
         b.seed(a, [1]);
-        b.transition("Go", (TakeEdge(a),), (out,), |n: u32| (n,));
+        b.transition(
+            "Go",
+            (TakeArc::new(a).named("n"),),
+            (out.named("out").passing_on("n"),),
+            move |n: Lent<u32>| {
+                going.wait();
+                (n.pass_on(),)
+            },
+        );
         b.build().expect("the net builds")
     }
 
     /// The bar and the keyboard, headless: no window, no renderer.
     fn bar_app(view_mode: ViewMode) -> App {
+        bar_app_on_net(one_step_net(), view_mode)
+    }
+
+    /// [`bar_app`] on `net`.
+    fn bar_app_on_net(net: petritype::Net, view_mode: ViewMode) -> App {
         use crate::mirror::{MirrorPlugin, NetRes};
         use crate::run::{Executor, Pace};
         use std::time::Duration;
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_plugins(MirrorPlugin)
-            .insert_resource(NetRes(one_step_net()))
-            .insert_resource(Executor::Inline)
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
@@ -2993,7 +3873,664 @@ mod tests {
         app.world()
             .resource::<crate::mirror::NetRes>()
             .0
-            .fired_count()
+            .counts()
+            .landed
+    }
+
+    /// A yard whose one ship's net has a firing in flight that the program
+    /// launched through a scope (petritype's own test of the rule), its
+    /// body held at a gate: `Unload`, which takes the ship, is enabled and
+    /// cannot launch. Activate goes idle, as the core's drivers stop short
+    /// of quiescence, and the status line says what the net waits for in
+    /// the library's words rather than reading as a net at rest; once the
+    /// body returns, the viewer's catch-up, which reaches the nets inside
+    /// as a runner's wake does, lands the inner firing, the words go, and
+    /// Activate unloads the ship.
+    #[test]
+    fn a_run_that_stops_short_of_quiescence_says_what_the_net_waits_for() {
+        use crate::mirror::NetRes;
+        use petritype::{Lent, Net, NetBuilder, ReadArc, Stepping, TakeArc};
+        let gate = crate::gate::Gate::default();
+        let looking = gate.clone();
+        let mut inner = NetBuilder::new();
+        let cargo = inner.place::<u32>("Cargo");
+        let checks = inner.place::<()>("Checks");
+        inner.port(cargo);
+        inner.seed(cargo, [7]);
+        inner.seed(checks, [()]);
+        let inspect = inner
+            .transition(
+                "Inspect",
+                (
+                    TakeArc::new(checks).named("check"),
+                    ReadArc::new(cargo).named("cargo"),
+                ),
+                (),
+                move |_: Lent<()>, _: &u32| looking.wait(),
+            )
+            .id();
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let yard = b.place_nested::<Net>("Yard");
+        let docked = b.place_nested::<Net>("Docked");
+        b.seed(yard, [inner.build().expect("a ship")]);
+        b.stepping(yard, Stepping::Passive);
+        b.stepping(docked, Stepping::Passive);
+        b.transition(
+            "Unload",
+            (TakeArc::new(yard).named("ship"),),
+            (docked.named("docked").passing_on("ship"),),
+            |ship: Lent<Net>| (ship.pass_on(),),
+        );
+        let mut app = bar_app_on_net(b.build().expect("a yard"), ViewMode::Interactive);
+        fn net(app: &mut App) -> &mut petritype::Net {
+            &mut app.world_mut().resource_mut::<NetRes>().into_inner().0
+        }
+        let carrier = net(&mut app).tokens(yard.id()).next().expect("the ship").0;
+        // In flight until its body returns: the yard is passive, so no
+        // choice of the viewer's launches anything in the ship.
+        net(&mut app)
+            .nested_scope(yard.id(), carrier, |nets| nets[0].1.fire(inspect))
+            .expect("the ship")
+            .expect("Inspect launches")
+            .expect("named");
+        let why = net(&mut app).waiting().expect("Unload waits for Inspect");
+
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        app.update();
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert_eq!(fired(&app), 0, "nothing launched");
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(
+            line.starts_with(&format!("waiting: {why}   fired: 0   ")),
+            "{line}"
+        );
+        assert!(
+            why.contains("\"Unload\"") && why.contains("\"Inspect\""),
+            "{why}"
+        );
+
+        gate.let_through(1);
+        let landed = (0..500).any(|_| {
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            net(&mut app).waiting().is_none()
+        });
+        assert!(landed, "Inspect lands");
+        app.update();
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(line.starts_with("fired: 0   "), "nothing waits: {line}");
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(fired(&app), 1, "Unload took the ship");
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+    }
+
+    /// A launch of the net's choice is one call of the net, which chooses
+    /// only what can launch now and launches it whole: a launch refused
+    /// after the choice does not reach the viewer. While `Look`'s body runs
+    /// it is drawn in flight
+    /// and the light it reads stays in its place; Activate launches `Change`
+    /// on the other light, and the status line says nothing of a launch.
+    #[test]
+    fn a_launch_is_the_nets_choice_launched_whole_beside_a_firing_that_reads() {
+        use crate::gate::Gate;
+        use crate::mirror::NetRes;
+        use crate::pane::OuterNotes;
+        use crate::view::{TokenView, TransitionState, TransitionView};
+        use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
+        let gate = Gate::default();
+        let looking = gate.clone();
+        let mut b = NetBuilder::new();
+        let light = b.place::<u32>("Light");
+        let looks = b.place::<()>("Looks");
+        b.seed(light, [1, 2]);
+        b.seed(looks, [()]);
+        let look = b
+            .transition(
+                "Look",
+                (
+                    TakeArc::new(looks).named("look"),
+                    ReadArc::new(light).named("light"),
+                ),
+                (),
+                move |_: Lent<()>, _: &u32| looking.wait(),
+            )
+            .id();
+        b.transition(
+            "Change",
+            (TakeArc::new(light).named("light"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let mut app = bar_app_on_net(b.build().expect("a lamp"), ViewMode::Interactive);
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .fire(look)
+            .expect("Look launches")
+            .expect("named");
+        app.update();
+        let mut transitions = app.world_mut().query::<&TransitionView>();
+        let running: Vec<_> = transitions
+            .iter(app.world())
+            .filter(|view| view.state == TransitionState::Running)
+            .map(|view| view.id)
+            .collect();
+        assert_eq!(running, [look], "Look is drawn in flight");
+        let mut tokens = app.world_mut().query::<&TokenView>();
+        let lit = tokens
+            .iter(app.world())
+            .filter(|token| token.place == light.id())
+            .count();
+        assert_eq!(lit, 2, "the light Look reads is drawn in its place");
+
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        app.world_mut()
+            .run_system_once(crate::run::activate)
+            .expect("Activate runs");
+        assert_eq!(fired(&app), 1, "Change took the light no one reads");
+        assert_eq!(
+            app.world().resource::<OuterNotes>().launch_note(),
+            None,
+            "nothing refused"
+        );
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Activate);
+        app.update();
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(line.starts_with("fired: 1   "), "{line}");
+
+        gate.open();
+        update_until(&mut app, "Look lands", |app| {
+            *app.world().resource::<RunMode>() == RunMode::Idle
+        });
+        assert_eq!(fired(&app), 3, "Look, then Change on the light it read");
+    }
+
+    /// A net of one transition, `Dry`, which takes the pot on `Rack` and
+    /// puts it on `Shelf`; its body sleeps `body` and counts its returns in
+    /// `returned`, and its real-time limit is `limit`. Resettable.
+    fn drying(
+        limit: std::time::Duration,
+        body: std::time::Duration,
+        returned: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> petritype::Net {
+        use petritype::{Lent, NetBuilder, TakeArc};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let returned = Arc::clone(returned);
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        b.transition(
+            "Dry",
+            (TakeArc::new(rack).named("pot"),),
+            (shelf.named("pot").passing_on("pot"),),
+            move |pot: Lent<u32>| {
+                std::thread::sleep(body);
+                returned.fetch_add(1, Ordering::SeqCst);
+                (pot.pass_on(),)
+            },
+        )
+        .real_time_limit(limit);
+        b.build().expect("the net builds")
+    }
+
+    /// Updates `app`, napping a millisecond between frames, until `done`
+    /// holds; fails after two seconds.
+    fn update_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
+        let started = std::time::Instant::now();
+        while !done(app) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{what} did not come"
+            );
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The firings a net in process launched, landed and failed.
+    fn counts_of(app: &App) -> petritype::Counts {
+        app.world().resource::<crate::mirror::NetRes>().0.counts()
+    }
+
+    /// What a net in process lists as abandoned, through the reader.
+    fn abandoned_of(app: &App) -> Vec<crate::reader::AbandonedFiring> {
+        NetView::of_local(&app.world().resource::<crate::mirror::NetRes>().0).abandoned()
+    }
+
+    /// Every event the mirror has emitted, oldest first.
+    #[derive(Resource, Default)]
+    struct Seen(Vec<petritype::Event>);
+
+    /// Keeps what the mirror emits in [`Seen`].
+    fn record(mut events: MessageReader<crate::mirror::PetritypeEvent>, mut seen: ResMut<Seen>) {
+        seen.0.extend(events.read().map(|event| event.0.clone()));
+    }
+
+    /// A step asked for and its frames taken: whatever it launched.
+    fn step_once(app: &mut App) {
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        app.update();
+        app.update();
+    }
+
+    /// Steps a firing of `Dry` that runs out of time, on a thread, as a net
+    /// in process would: the net notices it at its next frame and fails it,
+    /// drawn as any failure is, its pot back on the rack. While its
+    /// abandoned function runs, a step is refused and said on the status
+    /// line, and nothing launches; once it returns, the net says so and a
+    /// step launches again. Run twice, so that a timing it depends on would
+    /// show.
+    #[test]
+    fn a_firing_out_of_time_fails_and_no_step_launches_until_its_function_returns() {
+        use crate::mirror::NetRes;
+        use crate::pane::OuterNotes;
+        use crate::run::Executor;
+        use crate::view::{TransitionState, TransitionView};
+        use petritype::{Event, FailureKind};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        for round in 0..2 {
+            let returned = Arc::new(AtomicUsize::new(0));
+            let net = drying(
+                Duration::from_millis(20),
+                Duration::from_millis(120),
+                &returned,
+            );
+            let dry = net.transition_named("Dry").expect("Dry");
+            let rack = net.place_named("Rack").expect("Rack");
+            let mut app = bar_app_on_net(net, ViewMode::Interactive);
+            app.insert_resource(Executor::Threads);
+            app.init_resource::<Seen>().add_systems(Update, record);
+
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            let mut drawn_failed = false;
+            update_until(&mut app, "the time-out", |app| {
+                let mut views = app.world_mut().query::<&TransitionView>();
+                drawn_failed |= views
+                    .iter(app.world())
+                    .any(|view| view.id == dry && view.state == TransitionState::Failed);
+                counts_of(app).failed == 1
+            });
+            assert_eq!(
+                returned.load(Ordering::SeqCst),
+                0,
+                "round {round}: still drying"
+            );
+            // What the mirror emitted this frame is read the next.
+            app.update();
+            let seen = &app.world().resource::<Seen>().0;
+            assert!(
+                seen.iter().any(|event| matches!(
+                    event,
+                    Event::Failed { transition, kind: FailureKind::TimedOut, .. } if *transition == dry
+                )),
+                "round {round}: the failure is told as out of time: {seen:?}"
+            );
+            update_until(&mut app, "the failure drawn", |app| {
+                let mut views = app.world_mut().query::<&TransitionView>();
+                drawn_failed |= views
+                    .iter(app.world())
+                    .any(|view| view.id == dry && view.state == TransitionState::Failed);
+                drawn_failed
+            });
+            assert_eq!(
+                app.world().resource::<NetRes>().0.count(rack),
+                1,
+                "the pot is back"
+            );
+            let abandoned = abandoned_of(&app);
+            assert_eq!(
+                abandoned.len(),
+                1,
+                "round {round}: its function is abandoned"
+            );
+            assert_eq!(abandoned[0].transition, dry);
+
+            step_once(&mut app);
+            assert_eq!(
+                counts_of(&app).launched,
+                1,
+                "round {round}: the step is refused"
+            );
+            let note = app
+                .world()
+                .resource::<OuterNotes>()
+                .launch_note()
+                .map(str::to_owned);
+            assert!(
+                note.as_deref()
+                    .is_some_and(|note| note.contains("still runs")),
+                "round {round}: the refusal is said: {note:?}"
+            );
+            assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+
+            // Counted just before it returns: the net notices the return
+            // at a frame after it.
+            update_until(&mut app, "the function's return", |app| {
+                returned.load(Ordering::SeqCst) == 1 && abandoned_of(app).is_empty()
+            });
+            app.update();
+            let seen = &app.world().resource::<Seen>().0;
+            assert!(
+                seen.iter().any(|event| matches!(
+                    event,
+                    Event::FunctionReturned { transition, .. } if *transition == dry
+                )),
+                "round {round}: its return is told"
+            );
+            assert_eq!(counts_of(&app).landed, 0, "what it returned went nowhere");
+
+            step_once(&mut app);
+            assert_eq!(
+                counts_of(&app).launched,
+                2,
+                "round {round}: a step launches again"
+            );
+        }
+    }
+
+    /// A reset builds a new net, and a function the old one abandoned
+    /// still keeps it from launching until the function returns; the new
+    /// net's firing ids go on from the old one's.
+    #[test]
+    fn a_reset_keeps_the_refusal_while_an_abandoned_function_runs() {
+        use crate::mirror::NetRes;
+        use crate::pane::OuterNotes;
+        use crate::reset::{NetFactory, ResetNet};
+        use crate::run::Executor;
+        use petritype::FiringId;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        for round in 0..2 {
+            let returned = Arc::new(AtomicUsize::new(0));
+            let (limit, body) = (Duration::from_millis(20), Duration::from_millis(120));
+            let mut app = bar_app_on_net(drying(limit, body, &returned), ViewMode::Interactive);
+            app.insert_resource(Executor::Threads);
+            let builds = Arc::clone(&returned);
+            app.insert_resource(NetFactory::new(move || {
+                Ok::<_, petritype::BuildError>(drying(limit, body, &builds))
+            }));
+
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            update_until(&mut app, "the time-out", |app| counts_of(app).failed == 1);
+            let before = app.world().resource::<NetRes>().0.id();
+            app.world_mut().write_message(ResetNet);
+            app.update();
+            let net = &app.world().resource::<NetRes>().0;
+            assert_ne!(net.id(), before, "round {round}: a new net");
+            assert_eq!(net.next_firing_id(), FiringId::new(2), "its ids go on");
+            assert_eq!(
+                abandoned_of(&app).len(),
+                1,
+                "round {round}: it lists the function"
+            );
+
+            step_once(&mut app);
+            assert_eq!(
+                counts_of(&app).launched,
+                0,
+                "round {round}: the step is refused"
+            );
+            let note = app
+                .world()
+                .resource::<OuterNotes>()
+                .launch_note()
+                .map(str::to_owned);
+            assert!(
+                note.as_deref()
+                    .is_some_and(|note| note.contains("still runs")),
+                "round {round}: the refusal is said: {note:?}"
+            );
+
+            update_until(&mut app, "the function's return", |app| {
+                returned.load(Ordering::SeqCst) == 1 && abandoned_of(app).is_empty()
+            });
+            step_once(&mut app);
+            assert_eq!(
+                counts_of(&app).launched,
+                1,
+                "round {round}: a step launches again"
+            );
+        }
+    }
+
+    /// [`drying`], its body running until `gate` opens rather than for a
+    /// set time, so that a test says when it returns, on a simulated clock
+    /// that stands still, so that the time it says since a launch is
+    /// always `0.0 s` however busy the machine. Its real-time limit is
+    /// counted in real time all the same.
+    fn held_drying(
+        limit: std::time::Duration,
+        gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> petritype::Net {
+        use petritype::{Clock, Lent, NetBuilder, TakeArc};
+        use std::sync::atomic::Ordering;
+        let gate = std::sync::Arc::clone(gate);
+        let mut b = NetBuilder::new();
+        b.resettable();
+        b.clock(Clock::simulated(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+        ));
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        b.transition(
+            "Dry",
+            (TakeArc::new(rack).named("pot"),),
+            (shelf.named("pot").passing_on("pot"),),
+            move |pot: Lent<u32>| {
+                while !gate.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                (pot.pass_on(),)
+            },
+        )
+        .real_time_limit(limit);
+        b.build().expect("the net builds")
+    }
+
+    /// What the status line says first, up to its first gap.
+    fn first_said(app: &mut App) -> String {
+        let line = text_of::<StatusText>(app).expect("the status line");
+        line.split("   ").next().unwrap_or_default().to_string()
+    }
+
+    /// While a function the engine abandoned runs, a press of the dim
+    /// Fire, Repeat Fire or Activate, or of Fire's key, starts nothing the
+    /// net would refuse: no launch is tried, so no refusal is noted, and no
+    /// mode turns on; a mode already on still turns off.
+    #[test]
+    fn a_dim_launch_button_starts_nothing_while_an_abandoned_function_runs() {
+        use crate::pane::OuterNotes;
+        use crate::run::Executor;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut app = bar_app_on_net(held_drying(millis(20), &gate), ViewMode::Interactive);
+        app.insert_resource(Executor::Threads);
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        update_until(&mut app, "the time-out", |app| counts_of(app).failed == 1);
+        app.update();
+        assert!(app.world().resource::<Abandoned>().refusing());
+        let noted = |app: &App| {
+            app.world()
+                .resource::<OuterNotes>()
+                .launch_note()
+                .map(str::to_string)
+        };
+        assert_eq!(noted(&app), None);
+
+        for button in [
+            ControlButton::Fire,
+            ControlButton::RepeatFire,
+            ControlButton::Activate,
+        ] {
+            click(&mut app, button);
+            app.update();
+            assert_eq!(
+                *app.world().resource::<RunMode>(),
+                RunMode::Idle,
+                "{button:?}"
+            );
+            assert_eq!(noted(&app), None, "{button:?}: no step tried");
+        }
+        press(&mut app, KeyCode::ArrowRight);
+        app.update();
+        assert_eq!(noted(&app), None, "Right: no step tried");
+        assert_eq!(counts_of(&app).launched, 1, "nothing launched since");
+
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+        click(&mut app, ControlButton::RepeatFire);
+        assert_eq!(
+            *app.world().resource::<RunMode>(),
+            RunMode::Idle,
+            "turned off"
+        );
+        gate.store(true, Ordering::SeqCst);
+    }
+
+    /// While a function the engine abandoned runs, the status line says
+    /// so first, by why as the net says it, with its time counted from its
+    /// launch; Fire, Step, Repeat Fire and Activate are dim and say why;
+    /// Reset says it too, and that a reset does not lift it; and a reset
+    /// carries the line on, its launch, and so its time, kept. Once the
+    /// function returns, the line says so for a moment, and the buttons are
+    /// lit again. The net's clock is simulated and stands still, so that
+    /// the time said since the launch is the same whenever it is written.
+    /// Run twice, so that a timing it depends on would show.
+    #[test]
+    fn an_abandoned_function_is_said_and_dims_the_launches_while_it_runs_across_a_reset() {
+        use crate::reset::{NetFactory, ResetNet};
+        use crate::run::Executor;
+        use bevy::time::TimeUpdateStrategy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for round in 0..2 {
+            let gate = Arc::new(AtomicBool::new(false));
+            let limit = millis(20);
+            let mut app = bar_app_on_net(held_drying(limit, &gate), ViewMode::Interactive);
+            app.insert_resource(Executor::Threads);
+            let builds = Arc::clone(&gate);
+            app.insert_resource(NetFactory::new(move || {
+                Ok::<_, petritype::BuildError>(held_drying(limit, &builds))
+            }));
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(millis(100)));
+            let mut window = Window::default();
+            window.set_cursor_position(Some(Vec2::new(100.0, 20.0)));
+            app.world_mut().spawn((window, PrimaryWindow));
+            app.update();
+            let dim = app
+                .world()
+                .resource::<Theme>()
+                .palette()
+                .button_idle
+                .with_alpha(DIM);
+            let launches = [
+                ControlButton::Fire,
+                ControlButton::Step,
+                ControlButton::RepeatFire,
+                ControlButton::Activate,
+            ];
+            for button in launches {
+                assert_ne!(colour_of(&mut app, button), dim, "{button:?} lit");
+            }
+
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            update_until(&mut app, "the time-out", |app| counts_of(app).failed == 1);
+            let standing = "launches refused: Dry ran out of time (limit 0.02 s), and its \
+                            function is still running, ";
+            // The net's clock stands still, so its time since the launch
+            // is always nought.
+            assert_eq!(
+                first_said(&mut app),
+                format!("{standing}0.0 s"),
+                "round {round}: said at the frame the net noticed"
+            );
+            let launched_at = abandoned_of(&app)[0].launched_at;
+            assert!(
+                launched_at.is_some(),
+                "its launch, which its time counts from"
+            );
+            for button in launches {
+                assert_eq!(colour_of(&mut app, button), dim, "{button:?} dim");
+            }
+            assert_ne!(colour_of(&mut app, ControlButton::Reset), dim);
+
+            // Each says why as the status line does, Reset that a reset
+            // does not lift it.
+            for (button, key) in [
+                (
+                    ControlButton::Fire,
+                    "Fire: one transition fires, the one the net chooses (Right)\n",
+                ),
+                (
+                    ControlButton::Step,
+                    "Step: every transition that can fire now fires, at once (S)\n",
+                ),
+                (
+                    ControlButton::RepeatFire,
+                    "Repeat Fire: Fire again and again, each once the last is drawn (Space)\n",
+                ),
+                (ControlButton::Activate, ""),
+                (ControlButton::Reset, "R\n"),
+            ] {
+                rest_on(&mut app, Some(button), 5);
+                assert_eq!(first_said(&mut app), format!("{standing}0.0 s"));
+                let mut wanted = format!("{key}{standing}0.0 s");
+                if button == ControlButton::Reset {
+                    wanted.push_str("\na reset does not lift this");
+                }
+                assert_eq!(tip(&mut app), Some(wanted), "{button:?}");
+            }
+            rest_on(&mut app, None, 1);
+
+            app.world_mut().write_message(ResetNet);
+            app.update();
+            let after = first_said(&mut app);
+            assert!(
+                after.starts_with(standing),
+                "round {round}: the new net refuses too: {after}"
+            );
+            assert_eq!(
+                abandoned_of(&app)[0].launched_at,
+                launched_at,
+                "its time goes on from its launch"
+            );
+            for button in launches {
+                assert_eq!(colour_of(&mut app, button), dim, "{button:?} dim still");
+            }
+
+            gate.store(true, Ordering::SeqCst);
+            update_until(&mut app, "the function's return", |app| {
+                abandoned_of(app).is_empty() && !first_said(app).starts_with("launches refused")
+            });
+            let said = first_said(&mut app);
+            assert!(
+                said.starts_with("Dry's function returned after ")
+                    && said.ends_with(" s: the net launches again"),
+                "round {round}: {said}"
+            );
+            for button in launches {
+                assert_ne!(colour_of(&mut app, button), dim, "{button:?} lit again");
+            }
+            for _ in 0..30 {
+                app.update();
+            }
+            assert!(
+                !first_said(&mut app).contains("returned"),
+                "for a moment: {}",
+                first_said(&mut app)
+            );
+        }
     }
 
     /// Presses every key and every button there is, for a few frames.
@@ -3044,7 +4581,7 @@ mod tests {
         app.world_mut()
             .spawn((Button, ControlButton::Activate, Interaction::Pressed));
         app.world_mut()
-            .spawn((Button, ControlButton::Step, Interaction::Pressed));
+            .spawn((Button, ControlButton::Fire, Interaction::Pressed));
         for _ in 0..4 {
             app.update();
         }
@@ -3052,7 +4589,7 @@ mod tests {
         assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
 
         // A request through the API is dropped, not kept for later.
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         app.update();
         *app.world_mut().resource_mut::<ViewMode>() = ViewMode::Interactive;
         for _ in 0..4 {
@@ -3064,7 +4601,7 @@ mod tests {
     #[test]
     fn an_interactive_bar_fires_so_the_read_only_test_means_something() {
         let mut app = bar_app(ViewMode::Interactive);
-        assert_eq!(buttons(&mut app).len(), 9);
+        assert_eq!(buttons(&mut app).len(), 10);
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::ArrowRight);
@@ -3086,8 +4623,9 @@ mod tests {
         assert_eq!(
             buttons(&mut app),
             [
+                ControlButton::Fire,
                 ControlButton::Step,
-                ControlButton::RepeatStep,
+                ControlButton::RepeatFire,
                 ControlButton::Activate,
                 ControlButton::Reset,
                 ControlButton::Speed,
@@ -3147,8 +4685,16 @@ mod tests {
 
     #[test]
     fn speed_opens_its_panel_and_minus_and_plus_change_the_pace_by_100_ms_within_bounds() {
+        use crate::run::Executor;
         use crate::view::{Departing, Tween};
-        let mut app = speed_app(ViewMode::Interactive);
+        // Go waits at the gate, so that its token is still on its way in
+        // while the pace changes: the net lands a body that has returned
+        // in the frame after, and a token passed on then goes on out.
+        let gate = crate::gate::Gate::default();
+        let mut app = bar_app_on_net(one_step_net_gated(&gate), ViewMode::Interactive);
+        app.insert_resource(Executor::Threads)
+            .insert_resource(Pace::default());
+        app.update();
         assert_eq!(speed_shown(&mut app), (false, Display::None));
         click(&mut app, ControlButton::Speed);
         assert_eq!(speed_shown(&mut app), (true, Display::Flex));
@@ -3211,6 +4757,7 @@ mod tests {
         press(&mut app, KeyCode::Minus);
         click(&mut app, ControlButton::Slower);
         assert_eq!(step_tween(&app), millis(5000));
+        gate.open();
 
         // A read-only view drives nothing, and still sets its pace.
         let mut app = speed_app(ViewMode::ReadOnly);
@@ -3643,10 +5190,14 @@ mod tests {
     #[test]
     fn a_button_names_its_key_after_400_ms_and_a_dim_reset_says_why_after_it() {
         let mut app = tip_app(ViewMode::Interactive);
-        rest_on(&mut app, Some(ControlButton::Step), 25);
+        rest_on(&mut app, Some(ControlButton::Fire), 25);
         assert_eq!(tip(&mut app), None, "384 ms: not yet");
-        rest_on(&mut app, Some(ControlButton::Step), 1);
-        assert_eq!(tip(&mut app).as_deref(), Some("Right"), "400 ms");
+        rest_on(&mut app, Some(ControlButton::Fire), 1);
+        assert_eq!(
+            tip(&mut app).as_deref(),
+            Some("Fire: one transition fires, the one the net chooses (Right)"),
+            "400 ms: what it does, for a reader who does not know the literature, and its key"
+        );
         // Off the button: gone at once.
         rest_on(&mut app, None, 1);
         assert_eq!(tip(&mut app), None);
@@ -3715,7 +5266,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct Effects {
         mode: RunMode,
-        phase: crate::run::StepPhase,
+        phase: crate::run::FiringPhase,
         theme: Theme,
         inspector: bool,
         filter_bar: bool,
@@ -3728,6 +5279,7 @@ mod tests {
         history_mode: HistoryMode,
         pace: Pace,
         resets: usize,
+        clock_requests: usize,
     }
 
     fn effects(app: &App) -> Effects {
@@ -3748,6 +5300,9 @@ mod tests {
             pace: *world.resource::<Pace>(),
             resets: world
                 .resource::<bevy::ecs::message::Messages<ResetNet>>()
+                .len(),
+            clock_requests: world
+                .resource::<bevy::ecs::message::Messages<ClockRequest>>()
                 .len(),
         }
     }
@@ -3774,8 +5329,9 @@ mod tests {
             .map(|binding| (binding.button, binding.name))
             .collect();
         for named in [
-            (ControlButton::Step, "Right"),
-            (ControlButton::RepeatStep, "Space"),
+            (ControlButton::Fire, "Right"),
+            (ControlButton::Step, "S"),
+            (ControlButton::RepeatFire, "Space"),
             (ControlButton::Reset, "R"),
             (ControlButton::Theme, "T"),
             (ControlButton::Fit, "F"),
@@ -3796,10 +5352,11 @@ mod tests {
             (ControlButton::ToggleGroup, "O"),
             (ControlButton::CloseGroups, "["),
             (ControlButton::OpenGroups, "]"),
+            (ControlButton::Advance, "A"),
         ] {
             assert!(names.contains(&named), "{named:?}");
         }
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 24);
         for KeyBinding {
             button,
             codes,
@@ -3819,7 +5376,13 @@ mod tests {
             let in_controls = player::BUTTONS
                 .iter()
                 .any(|(control, _)| *control == button);
-            if in_controls {
+            if let Some(does) = firing_tip(button) {
+                assert_eq!(
+                    first,
+                    format!("{does} ({name})"),
+                    "{button:?}: what it does, the key in brackets"
+                );
+            } else if in_controls {
                 assert!(
                     first.ends_with(&format!(" ({name})")),
                     "{button:?}: the key in brackets, {first}"
@@ -3857,9 +5420,14 @@ mod tests {
             by_button.update();
             let before = effects(&speed_app(ViewMode::Interactive));
             let after = effects(&by_button);
-            // Descend and Up want an inner net. The history's mode flips with
-            // it off, and its steps turn it on.
-            if !matches!(button, ControlButton::Descend | ControlButton::Up) {
+            // Descend and Up want an inner net, and Advance a simulated
+            // clock, which `advance_moves_a_simulated_clock_by_its_key_and_its_button`
+            // tries. The history's mode flips with it off, and its steps
+            // turn it on.
+            if !matches!(
+                button,
+                ControlButton::Descend | ControlButton::Up | ControlButton::Advance
+            ) {
                 assert_ne!(before, after, "{button:?} does something here");
             }
             for &code in codes {
@@ -3870,6 +5438,76 @@ mod tests {
         }
     }
 
+    /// E1, E3: Advance and Clock stand right after the firing buttons for
+    /// a net on a simulated clock, and not for the real clock nor in a
+    /// read-only view; Advance's key and its button move the clock to the
+    /// next instant something is due, and Clock opens the panel whose
+    /// buttons set the rate.
+    #[test]
+    fn advance_moves_a_simulated_clock_by_its_key_and_its_button() {
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{bakery_net, six};
+
+        let now = |app: &App| app.world().resource::<NetRes>().0.now();
+        let rate = |app: &App| app.world().resource::<NetRes>().0.clock_rate();
+        let at = |minutes: u64| six() + std::time::Duration::from_secs(60 * minutes);
+        let mut app = bar_app_on_net(bakery_net(0.0), ViewMode::Interactive);
+        app.update();
+        let shown = buttons(&mut app);
+        let reset = shown
+            .iter()
+            .position(|button| *button == ControlButton::Reset)
+            .expect("Reset");
+        assert_eq!(
+            shown[reset + 1..reset + 3],
+            [ControlButton::Advance, ControlButton::ClockRate]
+        );
+        press(&mut app, KeyCode::KeyA);
+        app.update();
+        assert_eq!(now(&app), at(10), "Stir is due at 06:10");
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .fire(None)
+            .expect("Stir");
+        click(&mut app, ControlButton::Advance);
+        app.update();
+        assert_eq!(now(&app), at(30), "Open is due at 06:30");
+        click(&mut app, ControlButton::ClockRate);
+        assert!(app.world().resource::<ClockRatePanel>().open);
+        click(&mut app, ControlButton::RateFaster);
+        app.update();
+        assert_eq!(rate(&app), Some(0.5));
+        click(&mut app, ControlButton::StandStill);
+        app.update();
+        assert_eq!(rate(&app), Some(0.0));
+
+        for (net, mode) in [
+            (one_step_net(), ViewMode::Interactive),
+            (bakery_net(0.0), ViewMode::ReadOnly),
+        ] {
+            let mut app = bar_app_on_net(net, mode);
+            app.update();
+            let shown = buttons(&mut app);
+            assert!(
+                !shown.contains(&ControlButton::Advance)
+                    && !shown.contains(&ControlButton::ClockRate),
+                "{mode:?}: {shown:?}"
+            );
+            let before = app.world().resource::<NetRes>().0.now();
+            press(&mut app, KeyCode::KeyA);
+            app.update();
+            if mode == ViewMode::ReadOnly {
+                assert_eq!(now(&app), before, "a read-only view moves no clock");
+            }
+            assert_eq!(
+                app.world().resource::<OuterNotes>().launch_note(),
+                None,
+                "{mode:?}: nothing asked, nothing refused"
+            );
+        }
+    }
+
     /// The bar, the keyboard and the mirror, headless, on a net in process
     /// with a group, `Walk` (`Trail` and `Hike`), and the subnet place
     /// `Hut`, in none, whose own net has the group `Rest` (its port `Bed`
@@ -3877,7 +5515,7 @@ mod tests {
     fn grouped_bar_app() -> (App, PlaceId) {
         use crate::mirror::{MirrorPlugin, NetRes};
         use crate::run::{Executor, Pace};
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         let mut inside = NetBuilder::new();
         let rest = inside.group("Rest");
         let bed = inside.place::<u32>("Bed");
@@ -3885,7 +5523,12 @@ mod tests {
         inside.port(bed);
         inside.in_group(rest, bed);
         inside
-            .transition("Sleep", (TakeEdge(bed),), (slept,), |n: u32| (n,))
+            .transition(
+                "Sleep",
+                (TakeArc::new(bed).named("n"),),
+                (slept.named("slept").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            )
             .group(rest);
         let inside = inside.build().expect("the hut builds");
         let mut b = NetBuilder::new();
@@ -3895,14 +5538,19 @@ mod tests {
         let bed = b.port_of::<u32>(hut, "Bed");
         b.in_group(walk, trail);
         b.seed(trail, [1]);
-        b.transition("Hike", (TakeEdge(trail),), (bed,), |n: u32| (n,))
-            .group(walk);
+        b.transition(
+            "Hike",
+            (TakeArc::new(trail).named("n"),),
+            (bed.named("bed").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        )
+        .group(walk);
         let net = b.build().expect("the walk builds");
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_plugins(MirrorPlugin)
             .insert_resource(NetRes(net))
-            .insert_resource(Executor::Inline)
+            .insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: std::time::Duration::ZERO,
                 activate_tween: std::time::Duration::ZERO,

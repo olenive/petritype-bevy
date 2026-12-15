@@ -9,7 +9,7 @@
 //! (§3.6). While the canvas's drawing follows the history, a selected place
 //! or token of the canvas is shown as the history has it at the moment
 //! shown: a place's count and the tokens the history names in it with the
-//! labels they had, a token's label and colour then and the nets it held
+//! labels they had, a token's label and fill then and the nets it held
 //! (or, for a token its place did not hold then, where it was by its net's
 //! log: in flight with the transition whose launch took it, taken by a
 //! firing or removed before then, or put there later, [`token_fate`]),
@@ -25,7 +25,8 @@
 //! [`RenderPlugin`](crate::RenderPlugin). The panel is a column of text rows
 //! from a pool that only grows: a refresh rewrites the rows' text and hides
 //! the ones it does not need, and happens only when something it shows
-//! could have changed. It never writes to the net, and never shows a token
+//! could have changed. It writes to the net only through a transition's
+//! Launch, which launches its oldest reservation, and never shows a token
 //! the [`TokenFilter`] hides: a place lists its matching tokens and says how
 //! many are hidden.
 
@@ -33,30 +34,33 @@ use std::collections::HashMap;
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use petritype::{EdgeInfo, EdgeKind, Filter, PlaceId, Stepping, TokenId, TransitionId};
+use petritype::{Count, FiringId, Net, PlaceId, Removal, Stepping, TokenId, TransitionId};
 use petritype_activity::Roster;
 use petritype_layout::PlaceKind;
 
+use crate::abandoned::{Abandoned, Within};
 use crate::camera::{CanvasEdges, INSPECTOR_WIDTH, InspectorRoot, UiPointer};
-use crate::controls::{BAR_HEIGHT, state_label, truncate};
+use crate::clock::LaunchTime;
+use crate::controls::{BAR_HEIGHT, state_line_of, truncate};
 use crate::convert::ToBevy;
-use crate::filter::{TokenFilter, filter_text};
+use crate::filter::{TokenFilter, filter_label, guard_label, key_text, query_text};
 use crate::groups::{group_count, group_members};
 use crate::histories::{Histories, NetHistory};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked, Shield};
 use crate::inner_views::{InnerWindows, SidePanel};
-use crate::mirror::{LayoutRes, MirrorSystems};
-use crate::pane::{Pane, fired_text};
-use crate::reader::{Epoch, NetReader, NetView, PlaceSummary};
+use crate::mirror::{LayoutRes, MirrorSystems, placed, taken};
+use crate::pane::{OuterNotes, Pane, fired_text};
+use crate::reader::{
+    ArcSummary, Capacity, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary,
+    ReachSummary,
+};
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
-use crate::render::{group_outline, place_outline, reach_text};
-use crate::run::{Executor, RunMode};
+use crate::render::{group_outline, place_outline};
+use crate::run::{Executor, RunMode, ViewMode};
 use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Activities, DrawingSource, History, ThumbnailSystems};
-use crate::view::{
-    FilteredOut, GhostView, TokenOverflow, TransitionState, TransitionView, ViewIndex,
-};
+use crate::view::{FilteredOut, GhostView, InputDoes, TokenOverflow, TransitionView, ViewIndex};
 
 /// How many of a place's tokens the panel lists.
 const TOKEN_ROWS: usize = 50;
@@ -79,14 +83,14 @@ impl Plugin for InspectorPlugin {
         app.add_systems(Startup, setup_panel).add_systems(
             Update,
             (
-                press_net_buttons
+                (press_net_buttons, press_launch_buttons)
                     .after(MirrorSystems::Build)
                     .before(MirrorSystems::Step),
                 (
                     (show_panel, refresh_panel, scroll_panel)
                         .chain()
                         .after(ThumbnailSystems),
-                    style_net_buttons.after(refresh_panel),
+                    (style_net_buttons, style_launch_buttons).after(refresh_panel),
                     draw_selection,
                 )
                     .after(MirrorSystems::Refresh),
@@ -104,10 +108,22 @@ struct PanelRow(usize);
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 struct PanelText;
 
-/// The buttons of a row about one net a token holds, which they act on
-/// (DESIGN §3.5).
+/// The buttons of a row, and what they act on: one net a token holds
+/// (DESIGN §3.5), or a transition's oldest reservation.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-struct NetButtons(usize);
+enum RowButtons {
+    /// Descend, Window and Panel, for the net numbered so.
+    Net(usize),
+    /// Launch, for the transition of the net of the inner view, or of the
+    /// loaded net or the net in process for `None`.
+    Launch(Option<InnerViewId>, TransitionId),
+}
+
+/// A transition's Launch button: it launches the oldest reservation of the
+/// transition in the net of the inner view, or of the loaded net or the
+/// net in process for `None`, handing it no value.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+struct LaunchButton(Option<InnerViewId>, TransitionId);
 
 /// What a button of a net's row does, to the net numbered by it (in the
 /// token's own order, from 0) of the token selected on the canvas.
@@ -147,6 +163,9 @@ enum RowKind {
     /// One net a token holds, numbered in the token's own order, with its
     /// buttons when they can act on it.
     Net(usize, bool),
+    /// A transition's reservations, with its Launch button: of the net of
+    /// the inner view, or for `None` of the net the canvas shows.
+    Launch(Option<InnerViewId>, TransitionId),
 }
 
 impl RowKind {
@@ -154,7 +173,7 @@ impl RowKind {
         match self {
             RowKind::Title => 17.0,
             RowKind::Heading => 14.0,
-            RowKind::Live | RowKind::Body | RowKind::Net(..) => 13.0,
+            RowKind::Live | RowKind::Body | RowKind::Net(..) | RowKind::Launch(..) => 13.0,
             RowKind::Block => 12.0,
         }
     }
@@ -163,7 +182,9 @@ impl RowKind {
         match self {
             RowKind::Title => UiRect::bottom(Val::Px(4.0)),
             RowKind::Heading => UiRect::top(Val::Px(8.0)),
-            RowKind::Live | RowKind::Body | RowKind::Net(..) => UiRect::DEFAULT,
+            RowKind::Live | RowKind::Body | RowKind::Net(..) | RowKind::Launch(..) => {
+                UiRect::DEFAULT
+            }
             RowKind::Block => UiRect::left(Val::Px(8.0)),
         }
     }
@@ -177,10 +198,11 @@ impl RowKind {
         }
     }
 
-    /// The net whose buttons the row carries.
-    fn buttons(self) -> Option<usize> {
+    /// The buttons the row carries.
+    fn buttons(self) -> Option<RowButtons> {
         match self {
-            RowKind::Net(net, true) => Some(net),
+            RowKind::Net(net, true) => Some(RowButtons::Net(net)),
+            RowKind::Launch(within, transition) => Some(RowButtons::Launch(within, transition)),
             _ => None,
         }
     }
@@ -212,8 +234,14 @@ struct PanelKey {
     inner: Option<InnerViewId>,
     epoch: Epoch,
     version: u64,
-    fired: u64,
-    view_state: Option<TransitionState>,
+    /// The net's firings reserved, launched, landed and failed.
+    counts: petritype::Counts,
+    /// What the panel says of a selected transition's state, why it waits
+    /// included.
+    state_line: Option<String>,
+    /// What the panel says of a selected transition whose abandoned
+    /// function runs.
+    still: Option<String>,
     mode: RunMode,
     executor: Executor,
     /// The inner views' revision: for a remote net its phase, heartbeat,
@@ -294,7 +322,13 @@ fn refresh_panel(
     selection: Res<Selection>,
     inspector: Res<Inspector>,
     stats: Res<FiringStats>,
-    (mode, executor, theme, source): (Res<RunMode>, Res<Executor>, Res<Theme>, DrawingSource),
+    (mode, executor, theme, source, abandoned): (
+        Res<RunMode>,
+        Res<Executor>,
+        Res<Theme>,
+        DrawingSource,
+        Res<Abandoned>,
+    ),
     (histories, activities, history, folds): (
         Option<Res<Histories>>,
         Option<Res<Activities>>,
@@ -308,7 +342,7 @@ fn refresh_panel(
     roots: Query<Entity, With<InspectorRoot>>,
     mut rows: Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
     mut texts: Query<(&mut Text, &mut TextFont, &mut TextColor, &mut Paint), With<PanelText>>,
-    buttons: Query<&NetButtons>,
+    buttons: Query<&RowButtons>,
     mut shown: Local<Option<PanelKey>>,
 ) {
     if !inspector.open {
@@ -341,8 +375,26 @@ fn refresh_panel(
             .and_then(|&e| views.get(e).ok())
             .map(|view| view.state)
     };
-    let view_state = match selection {
-        Selection::Transition(t) => state_of(t),
+    // A waiting transition's state is why it waits.
+    let state_line = match selection {
+        Selection::Transition(t) => state_of(t).map(|state| {
+            let why = crate::controls::said_why(state)
+                .then(|| crate::waiting::reason(&net, t))
+                .flatten();
+            state_line_of(&net, t, state, why.as_ref())
+        }),
+        _ => None,
+    };
+    // Where the panel's net is: the side panel's inner view's, or the
+    // canvas's.
+    let within = match inner {
+        Some(view) => Within::of(inner_views, Some(view)),
+        None => Within::canvas(inner_views),
+    };
+    let still = match selection {
+        Selection::Transition(t) => within
+            .as_ref()
+            .and_then(|within| abandoned.still_running(within, t)),
         _ => None,
     };
     let chosen = match selection {
@@ -354,8 +406,9 @@ fn refresh_panel(
         inner,
         epoch: net.epoch(),
         version: net.version(),
-        fired: net.fired_count(),
-        view_state,
+        counts: net.counts(),
+        state_line: state_line.clone(),
+        still: still.clone(),
         mode: *mode,
         executor: *executor,
         remote: inner_views.map(Inners::revision),
@@ -456,7 +509,7 @@ fn refresh_panel(
         &net,
         selection,
         &stats,
-        view_state,
+        (state_line.as_deref(), still.as_deref()),
         *mode,
         *executor,
         if inner.is_some() {
@@ -468,6 +521,14 @@ fn refresh_panel(
         inner_views,
         chosen,
     );
+    // A Launch acts on the net shown: the side panel's, else the canvas's,
+    // which may be a net inside.
+    let canvas = inner_views.and_then(Inners::canvas_view);
+    for row in &mut content {
+        if let RowKind::Launch(within @ None, _) = &mut row.kind {
+            *within = canvas;
+        }
+    }
     if follows {
         content.insert(0, Row::new(RowKind::Live, "live"));
     }
@@ -521,8 +582,8 @@ fn kept_rows(net: &NetView, selection: &Selection, shield: Shield) -> Vec<Row> {
             rows.push(Row::new(RowKind::Title, "Inner net"));
             rows.push(body(format!("places: {}", net.places().len())));
             rows.push(body(format!("transitions: {}", net.transitions().len())));
-            rows.push(body(format!("edges: {}", net.edges().len())));
-            rows.push(body(closed_row(net).to_string()));
+            rows.push(body(format!("arcs: {}", net.arcs().len())));
+            rows.push(body(encapsulated_row(net).to_string()));
             rows.extend(shield_row(shield).map(body));
         }
     }
@@ -533,7 +594,7 @@ fn kept_rows(net: &NetView, selection: &Selection, shield: Shield) -> Vec<Row> {
 /// The rows for a place or a token of the canvas as the history has it at
 /// the moment shown: `fold`'s count of the place and the tokens `tokens`
 /// names in it with their labels then, the rest counted as not named; a
-/// token's place, label and colour then, and the nets it held, as
+/// token's place, label and fill then, and the nets it held, as
 /// `held_by`, its net's history, knows them, with how many tokens they held
 /// then where the histories in `at` tell it.
 fn history_rows(
@@ -558,7 +619,7 @@ fn history_rows(
             ));
             let count = fold.place(place).map_or(0, |p| p.count);
             rows.push(body(format!("count: {count}")));
-            let named = tokens.map_or(&[][..], |tokens| tokens.tokens(place));
+            let named = tokens.map_or_else(Vec::new, |tokens| tokens.tokens(place));
             rows.push(Row::new(RowKind::Heading, "Tokens"));
             if count == 0 {
                 rows.push(body("none".to_string()));
@@ -598,8 +659,8 @@ fn history_rows(
                 return rows;
             }
             let look = tokens.and_then(|tokens| tokens.look(token));
-            if let Some(colour) = look.and_then(|look| look.colour) {
-                rows.push(body(format!("colour: {colour}")));
+            if let Some(colour) = look.and_then(|look| look.fill) {
+                rows.push(body(format!("fill: {colour}")));
             }
             let nets = held_by.map_or(&[][..], |history| history.carried(token));
             if !nets.is_empty() {
@@ -644,6 +705,8 @@ pub(crate) const NOT_NAMED: &str = "The history does not name this token at this
 /// shown is then, by its net's log: what the inspector says of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenFate {
+    /// A firing of this transition reserved it, and had not been launched.
+    Reserved(TransitionId),
     /// A launch of this transition took it, and it had not landed.
     InFlight(TransitionId),
     /// A firing of this transition took it, or for `None` it was removed,
@@ -665,6 +728,10 @@ pub(crate) fn fate_text(
     transition: impl Fn(TransitionId) -> String,
 ) -> String {
     match fate {
+        TokenFate::Reserved(id) => format!(
+            "Reserved at this moment by {}: taken from {place}, its firing waiting for its launch.",
+            transition(id)
+        ),
         TokenFate::InFlight(id) => format!(
             "In flight at this moment, with {}: taken from {place} and not yet put down.",
             transition(id)
@@ -683,9 +750,10 @@ pub(crate) fn fate_text(
 
 /// Where `token` stood at `moment` by `log`, the history of its net: each
 /// entry up to the moment that names it, in order, says where it went; a
-/// launch that took it keeps it in flight until that transition lands or
-/// fails; one put down only after the moment is not there yet. A token's
-/// id is never reused within a net, so its place does not matter.
+/// launch that took it, not one that only read it, keeps it in flight
+/// until the landing or failure with that firing's id; one put down only
+/// after the moment is not there yet. A token's id is never reused within
+/// a net, so its place does not matter.
 pub(crate) fn token_fate(
     log: &petritype_activity::EventLog,
     moment: u64,
@@ -694,13 +762,13 @@ pub(crate) fn token_fate(
     use petritype_activity::Entry;
     let has = |tokens: &[(PlaceId, TokenId)]| tokens.iter().any(|(_, t)| *t == token);
     let mut fate: Option<TokenFate> = None;
+    // The firing that has the token in flight, while one does.
+    let mut flying: Option<FiringId> = None;
     let mut present = false;
     for logged in log.iter() {
         if logged.seq > moment {
             let put = match &logged.entry {
-                Entry::Fired { produced, .. } | Entry::Distributed { produced, .. } => {
-                    has(produced)
-                }
+                Entry::Landed { produced, .. } => has(&placed(produced)),
                 Entry::Added { token: t, .. } => *t == token,
                 _ => false,
             };
@@ -710,48 +778,58 @@ pub(crate) fn token_fate(
             continue;
         }
         match &logged.entry {
-            Entry::Launched {
+            Entry::Reserved {
+                firing,
                 transition,
-                consumed,
-            } if has(consumed) => fate = Some(TokenFate::InFlight(*transition)),
-            Entry::Fired {
-                transition,
-                consumed,
-                produced,
-            } => {
-                if has(consumed) {
-                    fate = Some(TokenFate::Taken(Some(*transition)));
-                } else if has(produced) {
-                    (fate, present) = (None, true);
-                }
-            }
-            Entry::Distributed {
-                transition,
-                produced,
-            } => {
-                if fate == Some(TokenFate::InFlight(*transition)) {
-                    fate = Some(TokenFate::Taken(Some(*transition)));
-                } else if has(produced) {
-                    (fate, present) = (None, true);
-                }
-            }
-            Entry::Failed {
-                transition,
-                consumed,
-                restored,
+                tokens,
                 ..
-            } if has(consumed) || fate == Some(TokenFate::InFlight(*transition)) => {
-                if *restored {
-                    (fate, present) = (None, true);
-                } else {
+            } if has(&taken(tokens)) => {
+                fate = Some(TokenFate::Reserved(*transition));
+                flying = Some(*firing);
+            }
+            Entry::Launched {
+                firing,
+                transition,
+                tokens: Some(tokens),
+                ..
+            } if has(&taken(tokens)) => {
+                fate = Some(TokenFate::InFlight(*transition));
+                flying = Some(*firing);
+            }
+            // The launch of a firing reserved: what it reserved is in
+            // flight with it now.
+            Entry::Launched {
+                firing,
+                transition,
+                tokens: None,
+                ..
+            } if flying == Some(*firing) => {
+                fate = Some(TokenFate::InFlight(*transition));
+            }
+            Entry::Landed {
+                firing,
+                transition,
+                produced,
+                ..
+            } => {
+                if flying == Some(*firing) {
                     fate = Some(TokenFate::Taken(Some(*transition)));
+                    flying = None;
+                } else if has(&placed(produced)) {
+                    (fate, present, flying) = (None, true, None);
                 }
+            }
+            // A failed firing puts back what it took.
+            Entry::Failed {
+                firing, put_back, ..
+            } if has(&placed(put_back)) || flying == Some(*firing) => {
+                (fate, present, flying) = (None, true, None);
             }
             Entry::Added { token: t, .. } | Entry::Mutated { token: t, .. } if *t == token => {
-                (fate, present) = (None, true);
+                (fate, present, flying) = (None, true, None);
             }
             Entry::Removed { token: t, .. } if *t == token => {
-                fate = Some(TokenFate::Taken(None));
+                (fate, flying) = (Some(TokenFate::Taken(None)), None);
             }
             _ => {}
         }
@@ -769,7 +847,7 @@ fn write_rows(
     theme: &Theme,
     rows: &mut Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
     texts: &mut Query<(&mut Text, &mut TextFont, &mut TextColor, &mut Paint), With<PanelText>>,
-    buttons: &Query<&NetButtons>,
+    buttons: &Query<&RowButtons>,
 ) {
     let palette = theme.palette();
     let mut used = vec![false; content.len()];
@@ -802,18 +880,18 @@ fn write_rows(
         if node.margin != wanted.kind.margin() {
             node.margin = wanted.kind.margin();
         }
-        // A net's buttons, for the net the row is about now.
+        // A row's buttons, for what the row is about now.
         let held = children
             .iter()
-            .find_map(|child| buttons.get(child).ok().map(|net| (child, net.0)));
+            .find_map(|child| buttons.get(child).ok().map(|had| (child, *had)));
         match (held, wanted.kind.buttons()) {
-            (Some((_, had)), Some(net)) if had == net => {}
+            (Some((_, had)), Some(wanted)) if had == wanted => {}
             (held, wanted) => {
                 if let Some((child, _)) = held {
                     commands.entity(child).despawn();
                 }
-                if let Some(net) = wanted {
-                    spawn_net_buttons(commands, entity, net, &palette);
+                if let Some(wanted) = wanted {
+                    spawn_row_buttons(commands, entity, wanted, &palette);
                 }
             }
         }
@@ -850,22 +928,23 @@ fn write_rows(
             },
             ChildOf(row),
         ));
-        if let Some(net) = wanted.kind.buttons() {
-            spawn_net_buttons(commands, row, net, &palette);
+        if let Some(buttons) = wanted.kind.buttons() {
+            spawn_row_buttons(commands, row, buttons, &palette);
         }
     }
 }
 
-/// The Descend, Window and Panel buttons of a net's row, under its text.
-fn spawn_net_buttons(
+/// The buttons of a row, under its text: a net's Descend, Window and
+/// Panel, or a transition's Launch.
+fn spawn_row_buttons(
     commands: &mut Commands,
     row: Entity,
-    net: usize,
+    buttons: RowButtons,
     palette: &crate::theme::Palette,
 ) {
     let strip = commands
         .spawn((
-            NetButtons(net),
+            buttons,
             Node {
                 flex_direction: FlexDirection::Row,
                 column_gap: Val::Px(4.0),
@@ -875,30 +954,42 @@ fn spawn_net_buttons(
             ChildOf(row),
         ))
         .id();
-    for (button, label) in [
-        (NetButton::Descend(net), "Descend"),
-        (NetButton::Window(net), "Window"),
-        (NetButton::Panel(net), "Panel"),
-    ] {
-        commands
-            .spawn((
-                Button,
-                button,
-                Node {
-                    padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
-                    ..default()
-                },
-                BackgroundColor(palette.button_idle),
-                ChildOf(strip),
-            ))
-            .with_children(|b| {
-                b.spawn((
-                    Text::new(label),
-                    TextFont::from_font_size(12.0),
-                    TextColor(palette.button_text),
-                    Paint::ButtonText,
-                ));
-            });
+    let labels: &[&str] = match buttons {
+        RowButtons::Net(_) => &["Descend", "Window", "Panel"],
+        RowButtons::Launch(..) => &["Launch"],
+    };
+    for (k, label) in labels.iter().enumerate() {
+        let mut button = commands.spawn((
+            Button,
+            Node {
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                ..default()
+            },
+            BackgroundColor(palette.button_idle),
+            ChildOf(strip),
+        ));
+        match buttons {
+            RowButtons::Net(net) => {
+                button.insert(
+                    [
+                        NetButton::Descend(net),
+                        NetButton::Window(net),
+                        NetButton::Panel(net),
+                    ][k],
+                );
+            }
+            RowButtons::Launch(within, transition) => {
+                button.insert(LaunchButton(within, transition));
+            }
+        }
+        button.with_children(|b| {
+            b.spawn((
+                Text::new(*label),
+                TextFont::from_font_size(12.0),
+                TextColor(palette.button_text),
+                Paint::ButtonText,
+            ));
+        });
     }
 }
 
@@ -948,6 +1039,55 @@ fn press_net_buttons(
             }
             NetButton::Window(net) => windows.ask(place, token, net),
             NetButton::Panel(_) => panel.open = true,
+        }
+    }
+}
+
+/// Acts on a transition's Launch: launches its oldest reservation, with no
+/// value, in the net the inspector shows ([`NetEvents::launch`]); nothing in
+/// a read-only view, as for every request that changes the net. A refusal,
+/// at once or with a later answer of a remote net, is said on the status
+/// line in the net's words, as a refused press of a control is.
+fn press_launch_buttons(
+    buttons: Query<(&Interaction, &LaunchButton), Changed<Interaction>>,
+    view_mode: Res<ViewMode>,
+    mut net: NetEvents,
+    mut notes: ResMut<OuterNotes>,
+) {
+    let mut refused = net.launch_refusals();
+    if !view_mode.is_read_only() {
+        for (interaction, button) in &buttons {
+            if *interaction == Interaction::Pressed {
+                refused.extend(net.launch(button.0, button.1));
+            }
+        }
+    }
+    for refusal in refused {
+        info!(
+            "a launch was refused: {}: {}",
+            refusal.code, refusal.message
+        );
+        notes.note_press(refusal.message);
+    }
+}
+
+/// Colours a transition's Launch as the bar's buttons are, dim in a
+/// read-only view, where it sends nothing.
+fn style_launch_buttons(
+    theme: Res<Theme>,
+    view_mode: Res<ViewMode>,
+    mut buttons: Query<(&Interaction, &mut BackgroundColor), With<LaunchButton>>,
+) {
+    let palette = theme.palette();
+    for (interaction, mut background) in &mut buttons {
+        let colour = match interaction {
+            _ if view_mode.is_read_only() => palette.button_idle.with_alpha(0.35),
+            Interaction::Pressed => palette.button_active,
+            Interaction::Hovered => palette.button_hover,
+            Interaction::None => palette.button_idle,
+        };
+        if background.0 != colour {
+            background.0 = colour;
         }
     }
 }
@@ -1151,41 +1291,114 @@ fn token_number(token: TokenId) -> String {
     format!("#{token}")
 }
 
-/// How an input edge reads its place, as the panel says it: its kind's
-/// name (`Take`, `Read`, or `Drain`, `Survey` and `ReadAll` for the three
-/// that accept an empty place), and for a keyed edge its filter too,
-/// `TakeWhere class in {Bird}`, or for one that chooses by another input of
-/// the firing `MutateWhere name = Orders.courier` and `ReadWhere leader =
-/// Inspections.leader`, its places named by `place_name`. Last, after a
-/// comma, the ports of its tokens' nets the edge says it reaches, as the
-/// canvas writes them beside it ([`reach_text`]): `Mutate, reaches Orders
-/// In`.
-fn edge_kind_text(
-    kind: EdgeKind,
-    filter: Option<&Filter>,
-    reaches: &[String],
-    place_name: impl Fn(PlaceId) -> String,
+/// What an input arc does, as the panel says it, in plain words from what
+/// it declares: what it does and how many, `takes one`, `takes a list of
+/// 3`, `reads all` or `inhibits at 2`; its filter as a reader writes it
+/// ([`filter_label`]), `where priority in {"routine"}`; a least above 0,
+/// `at least 2`; the places of its tokens' nets that its body reaches,
+/// each with what the body removes there where its entry states it
+/// ([`reach_text`]), `reaches Orders In, Shots Out (removes 1 or more)`;
+/// and, for an arc that cancels what is reserved in
+/// those nets, the libraries' words for it, `cancels reserved`. An arc that
+/// takes or reads one token without a list is `one`, one that declares a
+/// list of a number `a list of` it, a 1 included, and an inhibitor's count
+/// of 1 `one`.
+fn input_arc_text(
+    does: InputDoes,
+    count: Count,
+    filter: Option<&FilterSummary>,
+    reaches: &[ReachSummary],
+    cancels_reserved: bool,
 ) -> String {
-    let text = match filter {
-        Some(filter) => format!("{kind:?} {}", filter_text(filter, place_name)),
-        None => format!("{kind:?}"),
+    let verb = match does {
+        InputDoes::Take => "takes",
+        InputDoes::Read => "reads",
+        InputDoes::Inhibit => "inhibits at",
+        InputDoes::Unknown => return "does what this viewer does not know".to_string(),
     };
-    match reach_text(reaches) {
-        Some(reach) => format!("{text}, {reach}"),
-        None => text,
+    let (many, least) = match count {
+        Count::One => ("one".to_string(), 0),
+        Count::Number(1) if does == InputDoes::Inhibit => ("one".to_string(), 0),
+        Count::Number(count) if does == InputDoes::Inhibit => (count.to_string(), 0),
+        Count::Number(count) => (format!("a list of {count}"), 0),
+        Count::All { at_least } => ("all".to_string(), at_least),
+    };
+    let mut text = format!("{verb} {many}");
+    if let Some(filter) = filter {
+        text.push_str(&format!(" where {}", filter_label(filter)));
     }
+    if least > 0 {
+        text.push_str(&format!(", at least {least}"));
+    }
+    if !reaches.is_empty() {
+        let places: Vec<String> = reaches.iter().map(reach_text).collect();
+        text.push_str(&format!(", reaches {}", places.join(", ")));
+    }
+    if cancels_reserved {
+        text.push_str(", cancels reserved");
+    }
+    text
+}
+
+/// One entry of an arc's reach as the panel says it: the place's name,
+/// then, where the entry states a removal, what the body removes there, in
+/// the rules' words: an exact number, `Door (removes 1)`; a least and a
+/// most, `Log (removes 0 to 2)`; a least alone, `Shots Out (removes 1 or
+/// more)`; or none needed, `Doors Closed (removes any number)`.
+fn reach_text(reach: &ReachSummary) -> String {
+    let Some(removal) = reach.removes else {
+        return reach.place.clone();
+    };
+    let removes = match removal {
+        Removal::Exactly(count) => count.to_string(),
+        Removal::Range {
+            at_least,
+            at_most: Some(most),
+        } => format!("{at_least} to {most}"),
+        Removal::Range {
+            at_least: 0,
+            at_most: None,
+        } => "any number".to_string(),
+        Removal::Range {
+            at_least,
+            at_most: None,
+        } => format!("{at_least} or more"),
+        // A form a later library adds, in a drawing's words.
+        other => other.to_string(),
+    };
+    format!("{} (removes {removes})", reach.place)
+}
+
+/// What the panel says of a net's capacity in threads: the cap and how
+/// much of it is in use, `threads: 1.5 of 4 in use`, and, while a body is on
+/// a thread, how many at each share of a thread, `bodies on threads: 1 at 1
+/// per thread, 2 at 4 per thread`.
+pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
+    let used = format!("{:.3}", capacity.threads_in_use());
+    let used = used.trim_end_matches('0').trim_end_matches('.');
+    let mut rows = vec![format!("threads: {used} of {} in use", capacity.threads)];
+    if !capacity.in_use.is_empty() {
+        let shares: Vec<String> = capacity
+            .in_use
+            .iter()
+            .map(|(per_thread, bodies)| format!("{bodies} at {per_thread} per thread"))
+            .collect();
+        rows.push(format!("bodies on threads: {}", shares.join(", ")));
+    }
+    rows
 }
 
 /// Everything the panel says, row by row: about the net `net` views, the
-/// canvas's or, with `inner`, the side panel's inner view's. `views` are
-/// the source's inner views, and `chosen` the net of a selected token the
-/// side panel shows.
+/// canvas's or, with `inner`, the side panel's inner view's. A selected
+/// transition's state is said as `state_line`, and `still` under it
+/// while its abandoned function runs. `views` are the source's inner
+/// views, and `chosen` the net of a selected token the side panel shows.
 #[allow(clippy::too_many_arguments)]
 fn panel_rows(
     net: &NetView,
     selection: Selection,
     stats: &FiringStats,
-    view_state: Option<TransitionState>,
+    (state_line, still): (Option<&str>, Option<&str>),
     mode: RunMode,
     executor: Executor,
     token_filter: &TokenFilter,
@@ -1204,17 +1417,6 @@ fn panel_rows(
         .map(|info| (info.id, info.name.as_str()))
         .collect();
     let place_name = |p: PlaceId| place_names.get(&p).copied().unwrap_or("<unknown>");
-    // A place as a keyed edge's filter names it: a port by its pair,
-    // `Yard/Bay`, as petritype-dot writes it, its own name being unique only
-    // among its subnet place's ports.
-    let filter_place_name = |p: PlaceId| match places.iter().find(|info| info.id == p) {
-        Some(PlaceSummary {
-            kind: PlaceKind::Port(subnet),
-            name,
-            ..
-        }) => format!("{}/{name}", place_name(*subnet)),
-        _ => place_name(p).to_string(),
-    };
     let transition_name =
         |t: TransitionId| transition_names.get(&t).copied().unwrap_or("<unknown>");
     let body = |text: String| Row::new(RowKind::Body, text);
@@ -1227,7 +1429,7 @@ fn panel_rows(
             rows.push(Row::new(RowKind::Title, "Inner net"));
             rows.push(body(format!("places: {}", places.len())));
             rows.push(body(format!("transitions: {}", transitions.len())));
-            rows.push(body(closed_row(net).to_string()));
+            rows.push(body(encapsulated_row(net).to_string()));
             if let (Some(views), Some(view)) = (views, inner) {
                 rows.extend(shield_row(views.shield_of(view)).map(body));
                 rows.extend(inner_rows(views, view).into_iter().map(body));
@@ -1241,10 +1443,13 @@ fn panel_rows(
             rows.push(Row::new(RowKind::Title, "Net"));
             rows.push(body(format!("places: {}", places.len())));
             rows.push(body(format!("transitions: {}", transitions.len())));
-            rows.push(body(format!("edges: {}", net.edges().len())));
-            rows.push(body(closed_row(net).to_string()));
+            rows.push(body(format!("arcs: {}", net.arcs().len())));
+            rows.push(body(encapsulated_row(net).to_string()));
             rows.extend(shield_row(canvas_shield(views)).map(body));
-            rows.push(body(format!("fired: {}", net.fired_count())));
+            rows.push(body(format!("fired: {}", net.counts().landed)));
+            if let Some(capacity) = net.capacity() {
+                rows.extend(capacity_rows(&capacity).into_iter().map(body));
+            }
             // What only a net in process can say.
             let local = net.local();
             if let Some(local) = local {
@@ -1252,12 +1457,13 @@ fn panel_rows(
                 rows.push(body(format!("resettable: {}", yes_no(net.is_resettable()))));
             }
             rows.push(body(format!("run mode: {}", mode.label())));
-            if local.is_some() {
+            if let Some(local) = local {
                 let executor = match executor {
                     Executor::Threads => "threads",
-                    Executor::Inline => "inline",
+                    Executor::Blocking => "blocking",
                 };
                 rows.push(body(format!("executor: {executor}")));
+                rows.extend(observer_rows(local).into_iter().map(body));
             }
             // What only a remote net can say.
             if let Some(remote) = net.remote() {
@@ -1271,10 +1477,15 @@ fn panel_rows(
                 rows.extend(inner_rows(views, view).into_iter().map(body));
                 rows.push(body("Backspace: up".to_string()));
             }
+            // An inner net a firing holds, through the token that carries
+            // it: who holds it, until it lands.
+            for holder in net.held_by() {
+                rows.push(body(format!("held by {holder}")));
+            }
             if filtering {
                 rows.push(body(format!(
                     "token filter: {}",
-                    filter_text(&effective, |p| place_name(p).to_string())
+                    query_text(&effective, |p| place_name(p).to_string())
                 )));
             }
             rows.push(Row::new(RowKind::Heading, "Click a place or transition."));
@@ -1356,8 +1567,9 @@ fn panel_rows(
             } else {
                 rows.push(body(format!("count: {}", info.count)));
             }
-            if !info.key_names.is_empty() {
-                rows.push(body(format!("keys: {}", info.key_names.join(", "))));
+            if !info.keys.is_empty() {
+                let keys: Vec<String> = info.keys.iter().map(|key| key.text()).collect();
+                rows.push(body(format!("keys: {}", keys.join(", "))));
             }
             if info.nested || info.stepping.is_some() {
                 rows.push(body("holds nets: yes".to_string()));
@@ -1404,33 +1616,42 @@ fn panel_rows(
 
             let mut takers = Vec::new();
             let mut fillers = Vec::new();
-            for edge in net.edges() {
-                match edge {
-                    EdgeInfo::Input {
+            for arc in net.arcs() {
+                match arc {
+                    ArcSummary::Input {
+                        name,
                         place: p,
                         transition,
-                        kind,
+                        does,
+                        count,
                         filter,
                         reaches,
-                        ..
+                        cancels_reserved,
                     } if p == place => {
                         takers.push(format!(
-                            "{} ({})",
+                            "{name} to {}: {}",
                             transition_name(transition),
-                            edge_kind_text(kind, filter.as_ref(), &reaches, filter_place_name)
+                            input_arc_text(
+                                does,
+                                count,
+                                filter.as_ref(),
+                                &reaches,
+                                cancels_reserved
+                            )
                         ));
                     }
-                    EdgeInfo::Output {
+                    ArcSummary::Output {
+                        name,
                         transition,
                         place: p,
-                        slot,
+                        ..
                     } if p == place => {
-                        fillers.push(format!("{} (output {slot})", transition_name(transition)));
+                        fillers.push(format!("{name} from {}", transition_name(transition)));
                     }
                     _ => {}
                 }
             }
-            rows.push(Row::new(RowKind::Heading, "Read or taken by"));
+            rows.push(Row::new(RowKind::Heading, "Arcs to transitions"));
             if takers.is_empty() {
                 rows.push(body("none".to_string()));
             }
@@ -1451,26 +1672,73 @@ fn panel_rows(
                 RowKind::Title,
                 format!("Transition: {}", info.name),
             ));
-            if let Some(state) = view_state {
-                rows.push(body(format!("state: {}", state_label(state))));
+            // Its guard in the drawing's words, without the brackets the
+            // drawing sets it in under the name.
+            if let Some(guard) = &info.guard {
+                rows.push(body(format!("guard: {}", guard_label(guard))));
             }
+            if let Some(state) = state_line {
+                rows.push(body(format!("state: {state}")));
+            }
+            rows.extend(still.map(|still| body(still.to_string())));
             match net.priority_of(transition) {
                 // No choice ranks a `NaN`, so a step by priority fails.
                 Some(priority) if priority.is_nan() => rows.push(body(
                     "priority: NaN, which ranks nowhere: a step by priority fails while it is \
-                     fireable"
+                     enabled"
+                        .to_string(),
+                )),
+                // A priority is a finite number, so a step fails on an
+                // infinity too; the core does not say which sign it had.
+                Some(priority) if priority.is_infinite() => rows.push(body(
+                    "priority: infinite, which is not a finite number: a step by priority fails \
+                     while it is enabled"
                         .to_string(),
                 )),
                 Some(priority) => rows.push(body(format!("priority: {priority}"))),
                 None => {}
             }
-            rows.push(body(format!("enabled: {}", yes_no(info.enabled))));
-            rows.push(body(format!("in flight: {}", yes_no(info.in_flight))));
-            if let Some(detachable) = info.detachable {
-                rows.push(body(format!("detachable: {}", yes_no(detachable))));
+            rows.push(body(format!("switched on: {}", yes_no(info.switched_on))));
+            // Lengths since an instant of the net are counted on its clock.
+            let now = net.reading();
+            // A timed transition enabled: since when, the start its due
+            // instant is worked out from, and that instant.
+            if let Some(since) = net.enabled_since(transition) {
+                let mut row = format!("enabled since {}", crate::clock::instant_words(since, now));
+                if let Some(due) = net.due(transition) {
+                    row.push_str(&format!(", {}", crate::clock::due_words(due, now)));
+                }
+                rows.push(body(row));
             }
+            // A firing chosen for it is reserved, until a launch starts it.
+            let reserved = reserved_text(net, transition, now);
+            if info.waits_for_launch {
+                rows.push(body(WAITS_FOR_LAUNCH_ROW.to_string()));
+            }
+            match reserved {
+                Some(text) => rows.push(Row::new(RowKind::Launch(inner, transition), text)),
+                None if info.waits_for_launch => rows.push(body("reserved: no".to_string())),
+                None => {}
+            }
+            if let Some(text) = between_tries_text(net, (transition, info.tries), now) {
+                rows.push(body(text));
+            }
+            rows.push(body(in_flight_text(net, (transition, info.tries), now)));
+            // What it reads outside the net, its timing and its net-time
+            // deadline, as its box and its hover say them.
+            rows.extend(
+                crate::render::rows_of(info)
+                    .into_iter()
+                    .filter(|row| crate::render::INSPECTED_ROWS.contains(&row.name))
+                    .map(|row| body(format!("{}: {}", row.text, row.what))),
+            );
+            rows.push(body(counts_text(net.transition_counts(transition))));
             let record = stats.of(transition);
-            rows.push(body(format!("times fired: {}", record.fired)));
+            rows.extend(
+                landing_rows(record.last_landing.as_ref())
+                    .into_iter()
+                    .map(body),
+            );
             rows.push(body(format!(
                 "last failure: {}",
                 record
@@ -1483,30 +1751,28 @@ fn panel_rows(
             if info.inputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            // A keyed edge's filter and the ports an edge reaches, from the
-            // edges: the summary's inputs carry the kind alone.
-            let edges = net.edges();
-            for &(place, kind) in &info.inputs {
-                let (filter, reaches) = edges
-                    .iter()
-                    .find_map(|edge| match edge {
-                        EdgeInfo::Input {
-                            place: p,
-                            transition: t,
-                            filter,
-                            reaches,
-                            ..
-                        } if *p == place && *t == transition => {
-                            Some((filter.as_ref(), reaches.as_slice()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or((None, &[]));
-                rows.push(body(format!(
-                    "{} ({})",
-                    place_name(place),
-                    edge_kind_text(kind, filter, reaches, filter_place_name)
-                )));
+            // Each input arc of the transition, in declaration order, its
+            // inhibitor arcs last, by its name, from its place: two arcs on
+            // one place each show their own.
+            for arc in net.arcs() {
+                if let ArcSummary::Input {
+                    name,
+                    place,
+                    transition: t,
+                    does,
+                    count,
+                    filter,
+                    reaches,
+                    cancels_reserved,
+                } = arc
+                    && t == transition
+                {
+                    rows.push(body(format!(
+                        "{name} from {}: {}",
+                        place_name(place),
+                        input_arc_text(does, count, filter.as_ref(), &reaches, cancels_reserved)
+                    )));
+                }
             }
             rows.push(Row::new(RowKind::Heading, "Outputs"));
             if info.outputs.is_empty() {
@@ -1531,7 +1797,9 @@ fn panel_rows(
                 }
             }
             if inner.is_some() {
-                rows.push(body("times fired counts the canvas's net only".to_string()));
+                rows.push(body(
+                    "last landing and failure are said for the canvas's net only".to_string(),
+                ));
             }
         }
         Selection::Token { place, token } => {
@@ -1554,6 +1822,11 @@ fn panel_rows(
                 ));
                 return rows;
             }
+            // The firings that hold it, which it is in use by: a token a
+            // firing reads, or an abandoned function keeps, is never free.
+            for holder in net.token_holders(place, token) {
+                rows.push(body(format!("held by {holder}")));
+            }
             // The tokens its nets hold between them, which its badge shows,
             // as a subnet place's and a group's are said.
             if let Some(count) = net.inner_count(place, token) {
@@ -1565,15 +1838,15 @@ fn panel_rows(
             if let Some(keys) = net.keys(place, token).filter(|keys| !keys.is_empty()) {
                 rows.push(Row::new(RowKind::Heading, "Keys"));
                 for (name, value) in keys.iter() {
-                    rows.push(body(format!("{name}: {value}")));
+                    rows.push(body(format!("{name}: {}", key_text(value))));
                 }
             }
-            // Its colour, which it is drawn in: a remote runtime's, or the
+            // Its fill, which it is drawn in: a remote runtime's, or the
             // style its place is declared with in process; a token without
             // one keeps the theme's, and says nothing.
-            if let Some(colour) = net.colour(place, token) {
+            if let Some(colour) = net.fill(place, token) {
                 let [r, g, b, _] = colour.to_srgba().to_u8_array();
-                rows.push(body(format!("colour: #{r:02x}{g:02x}{b:02x}")));
+                rows.push(body(format!("fill: #{r:02x}{g:02x}{b:02x}")));
             }
             rows.push(Row::new(RowKind::Heading, "Label"));
             rows.push(Row::new(RowKind::Block, truncate(&label, BLOCK_CHARS)));
@@ -1734,14 +2007,14 @@ fn stepping_text(stepping: Stepping) -> &'static str {
         Stepping::InnerFirst => "inner first: its nets fire until they rest, then this net",
         Stepping::TakeTurns => "take turns: its nets and this net fire in turn",
         Stepping::OuterFirst => "outer first: its nets fire when this net has nothing to fire",
-        Stepping::Passive => "passive: only a body or the program steps its nets",
+        Stepping::Passive => "passive: only the program steps its nets",
         _ => "a rule this viewer does not know",
     }
 }
 
 /// What a peek into the token's net the side panel shows (its first by
 /// default) found, under `Inside cabin`: each place with its count, and the
-/// fireable transitions; `peeking inside...` until a remote answer comes.
+/// enabled transitions; `peeking inside...` until a remote answer comes.
 fn peek_rows(
     views: Inners,
     place: PlaceId,
@@ -1767,15 +2040,15 @@ fn peek_rows(
     }
     rows.push(Row::new(
         RowKind::Body,
-        if peek.fireable.is_empty() {
-            "fireable: none".to_string()
+        if peek.enabled.is_empty() {
+            "enabled: none".to_string()
         } else {
-            format!("fireable: {}", peek.fireable.join(", "))
+            format!("enabled: {}", peek.enabled.join(", "))
         },
     ));
     rows.push(Row::new(
         RowKind::Body,
-        closed_text(peek.closed, peek.marks_port),
+        encapsulated_text(peek.encapsulated, peek.marks_port),
     ));
     // The peeked net is held by the net the canvas shows.
     if let Some(shield) = shield_row(views.shield_within(views.canvas_view())) {
@@ -1785,34 +2058,37 @@ fn peek_rows(
 }
 
 /// The row of a place its net marks a port, which the program, a runner
-/// and a net around it reach from outside, the net closed or open (DESIGN
-/// §3.16, §3.17).
+/// and a net around it reach from outside, the net encapsulated or exposed
+/// (DESIGN §3.16, §3.17).
 const PORT_ROW: &str = "port: yes, reached from outside this net";
 
 /// Whether tokens from outside a net land only at its ports, in plain
-/// words (DESIGN §3.17): the row of a peek, where `closed` is what
-/// [`NetView::is_closed`] says and `marks_port` whether the net marks one
-/// of its own places a port. A net is closed unless it declares itself
-/// open, and a closed net that marks no port takes nothing from outside.
-fn closed_text(closed: bool, marks_port: bool) -> &'static str {
-    match (closed, marks_port) {
-        (true, true) => "closed: writes from outside land only at its ports",
-        (true, false) => "closed: it marks no port, so nothing from outside can be put into it",
-        (false, _) => "open: declared open, writes from outside land at any place",
+/// words (DESIGN §3.17): the row of a peek, where `encapsulated` is what
+/// [`NetView::is_encapsulated`] says and `marks_port` whether the net marks one
+/// of its own places a port. A net is encapsulated unless it declares itself
+/// exposed, and an encapsulated net that marks no port takes nothing from
+/// outside.
+fn encapsulated_text(encapsulated: bool, marks_port: bool) -> &'static str {
+    match (encapsulated, marks_port) {
+        (true, true) => "encapsulated: writes from outside land only at its ports",
+        (true, false) => {
+            "encapsulated: it marks no port, so nothing from outside can be put into it"
+        }
+        (false, _) => "exposed: declared exposed, writes from outside land at any place",
     }
 }
 
-/// The row after a net's own rule when a closed net around it shields it
+/// The row after a net's own rule when an encapsulated net around it shields it
 /// (DESIGN §3.17): the program, its drivers and the runner write nothing
 /// into it, at a port or not, as the library refuses them
-/// (`ClosedRefusal::Around`), naming the nearest closed net around as the
-/// breadcrumb does. `None` when every net around is declared open, or
+/// (`EncapsulatedRefusal::Around`), naming the nearest encapsulated net around
+/// as the breadcrumb does. `None` when every net around is declared exposed, or
 /// none is around.
 fn shield_row(shield: Shield) -> Option<String> {
     match shield {
         Shield::None => None,
         Shield::By(net) => Some(format!(
-            "shielded by {net}, closed: the program and the runner write nothing into it"
+            "shielded by {net}, encapsulated: the program and the runner write nothing into it"
         )),
         Shield::Unknown => Some(SHIELD_UNKNOWN.to_string()),
     }
@@ -1830,10 +2106,33 @@ fn canvas_shield(views: Option<Inners>) -> Shield {
         .unwrap_or(Shield::None)
 }
 
-/// [`closed_text`] for a net shown: the row of the overview, of the side
+/// The overview's rows for a net in process whose observers have failed:
+/// how many times, and the library's words for the last failure, which
+/// name the net, the event and the panic. None while none has failed. The
+/// net carries on, and so does the viewer; what an observer draws may be
+/// wrong from the failure on.
+fn observer_rows(net: &Net) -> Vec<String> {
+    let failures = net.observer_failures();
+    if failures == 0 {
+        return Vec::new();
+    }
+    let mut rows = vec![format!(
+        "observers failed: {failures} (what an observer draws may be wrong)"
+    )];
+    rows.extend(
+        net.last_observer_failure()
+            .map(|last| format!("last observer failure: {last}")),
+    );
+    rows
+}
+
+/// [`encapsulated_text`] for a net shown: the row of the overview, of the side
 /// panel's net and of the net the canvas shows from the history.
-fn closed_row(net: &NetView) -> &'static str {
-    closed_text(net.is_closed(), net.places().iter().any(|place| place.port))
+fn encapsulated_row(net: &NetView) -> &'static str {
+    encapsulated_text(
+        net.is_encapsulated(),
+        net.places().iter().any(|place| place.port),
+    )
 }
 
 /// The overview's rows for an inner view's net: where it is and what has
@@ -1860,6 +2159,172 @@ fn inner_rows(views: Inners, view: InnerViewId) -> Vec<String> {
         rows.push(fired_text(inner, outer));
     }
     rows
+}
+
+/// What the inspector says of a transition that waits for its launch.
+const WAITS_FOR_LAUNCH_ROW: &str =
+    "waits for its launch: yes, a firing chosen is reserved until a launch starts it";
+
+/// A firing reserved, in flight or between tries as the inspector names
+/// it: by its id, and for a batch firing how many times it does its
+/// transition, `firing 7, 3 times`.
+fn firing_words(net: &NetView, firing: FiringId) -> String {
+    match net.times(firing) {
+        Some(times) => format!("firing {}, {times} times", firing.get()),
+        None => format!("firing {}", firing.get()),
+    }
+}
+
+/// What the inspector says of a transition's firings reserved at `now`, the
+/// net's clock's reading, each named ([`firing_words`]), with how long it
+/// has been reserved and its instants ([`firing_times_text`]), oldest
+/// first: `reserved: firing 4, 12 s, due 06:30; firing 6, 3 times, 0.5 s`;
+/// `None` while it has none.
+pub(crate) fn reserved_text(
+    net: &NetView,
+    transition: TransitionId,
+    now: LaunchTime,
+) -> Option<String> {
+    let firings: Vec<String> = net
+        .firings_reserved()
+        .into_iter()
+        .filter(|(_, t, _)| *t == transition)
+        .map(|(firing, _, reserved_at)| {
+            let mut text = firing_words(net, firing);
+            if let Some(reserved_at) = reserved_at {
+                text.push_str(&format!(
+                    ", {}",
+                    crate::abandoned::seconds(crate::clock::between(reserved_at, now))
+                ));
+            }
+            text.push_str(&firing_times_text(net.firing_times(firing), now));
+            text
+        })
+        .collect();
+    (!firings.is_empty()).then(|| format!("reserved: {}", firings.join("; ")))
+}
+
+/// What a firing reserved or in flight tells of time beside how long it has
+/// been so, each part only where it has one: `, due 06:30` for a firing of a
+/// timed transition, with `, late by 15s` where it was chosen after that;
+/// `, lands by 06:35` where it has a net-time deadline. The instants are
+/// written against `now`, the net's clock's reading.
+pub(crate) fn firing_times_text(times: crate::reader::FiringTimes, now: LaunchTime) -> String {
+    let mut text = String::new();
+    if let Some(due_at) = times.due_at {
+        text.push_str(&format!(", {}", crate::clock::due_words(due_at, now)));
+        if let Some(late) = times
+            .chosen_at
+            .and_then(|chosen| chosen.duration_since(due_at).ok())
+            .filter(|late| !late.is_zero())
+        {
+            text.push_str(&format!(
+                ", late by {}",
+                petritype::Timing::length_words(late)
+            ));
+        }
+    }
+    if let Some(deadline_at) = times.deadline_at {
+        text.push_str(&format!(
+            ", lands by {}",
+            crate::clock::instant_words(deadline_at, now)
+        ));
+    }
+    text
+}
+
+/// What the inspector says of a transition's last landing seen: `last
+/// landing: firing 7`, then the note its body handed back, as text, `note:
+/// held for the parade`, when it handed one; `last landing: none` before
+/// any.
+fn landing_rows(landing: Option<&crate::selection::Landing>) -> Vec<String> {
+    let Some(landing) = landing else {
+        return vec!["last landing: none".to_string()];
+    };
+    let mut rows = vec![format!("last landing: firing {}", landing.firing.get())];
+    if let Some(note) = &landing.note {
+        rows.push(format!("note: {}", truncate(note, BLOCK_CHARS)));
+    }
+    rows
+}
+
+/// What the inspector says of a transition's four counts, in the order a
+/// firing passes them: `firings: 3 reserved, 2 launched, 1 landed, 0
+/// failed`. A firing of a transition that does not wait for its launch is
+/// reserved and launched at one moment.
+fn counts_text(counts: petritype::Counts) -> String {
+    format!(
+        "firings: {} reserved, {} launched, {} landed, {} failed",
+        counts.reserved, counts.launched, counts.landed, counts.failed
+    )
+}
+
+/// What the inspector says of a transition's firings in flight at `now`,
+/// the net's clock's reading: `in flight: no`, or each named
+/// ([`firing_words`]), with its try where past its first, `try 2 of 3`,
+/// and its time so far, counted from its first launch, with its instants
+/// ([`firing_times_text`]), `in flight: firing 7, 3.2 s, lands by 06:35;
+/// firing 9, 3 times, try 2 of 3, 0.4 s`.
+pub(crate) fn in_flight_text(
+    net: &NetView,
+    (transition, tries): (TransitionId, u32),
+    now: LaunchTime,
+) -> String {
+    let firings: Vec<String> = net
+        .firings_in_flight()
+        .into_iter()
+        .filter(|(_, t, _)| *t == transition)
+        .map(|(firing, _, launched_at)| {
+            let mut text = firing_words(net, firing);
+            let try_number = net.try_number(firing);
+            if try_number > 1 {
+                text.push_str(&format!(", try {try_number} of {tries}"));
+            }
+            if let Some(launched_at) = launched_at {
+                text.push_str(&format!(
+                    ", {}",
+                    crate::abandoned::seconds(crate::clock::between(launched_at, now))
+                ));
+            }
+            text.push_str(&firing_times_text(net.firing_times(firing), now));
+            text
+        })
+        .collect();
+    if firings.is_empty() {
+        "in flight: no".to_string()
+    } else {
+        format!("in flight: {}", firings.join("; "))
+    }
+}
+
+/// What the inspector says of a transition's firings between tries at
+/// `now`, the net's clock's reading: `None` when it has none, else each
+/// named ([`firing_words`]), with the try that failed and when the next is
+/// due, with its instants ([`firing_times_text`]), `between tries: firing
+/// 7, 3 times, try 1 of 3 failed, next due 06:30:01`.
+pub(crate) fn between_tries_text(
+    net: &NetView,
+    (transition, tries): (TransitionId, u32),
+    now: LaunchTime,
+) -> Option<String> {
+    let firings: Vec<String> = net
+        .firings_between_tries()
+        .into_iter()
+        .filter(|each| each.transition == transition)
+        .map(|each| {
+            let mut text = format!(
+                "{}, try {} of {tries} failed",
+                firing_words(net, each.firing),
+                each.try_number
+            );
+            if let Some(next) = each.next_try_at {
+                text.push_str(&format!(", next {}", crate::clock::due_words(next, now)));
+            }
+            text.push_str(&firing_times_text(net.firing_times(each.firing), now));
+            text
+        })
+        .collect();
+    (!firings.is_empty()).then(|| format!("between tries: {}", firings.join("; ")))
 }
 
 /// The overview's rows for a remote net: where it comes from and how the
@@ -1889,14 +2354,63 @@ fn remote_rows(remote: &RemoteNet) -> Vec<String> {
     rows.push(format!("generation: {}", remote.generation()));
     rows.push(format!("version: {}", remote.marking_version()));
     rows.push(format!("connection: {}", remote.status()));
-    if let Some((started, Some(transition))) = remote.heartbeat() {
-        rows.push(match started {
-            Some(started) => format!("executing: {transition} since {started}"),
-            None => format!("executing: {transition}"),
-        });
+    if let Some(beat) = remote.heartbeat() {
+        let now = NetView::of_outer(remote).reading();
+        rows.extend(heartbeat_rows(beat, now));
     }
     rows
 }
+
+/// What the overview says of a remote net's last heartbeat at `now`, its
+/// clock's reading: the firings reserved, those in flight, those between
+/// tries and the abandoned functions in the whole tree, `reserved: 0, in
+/// flight: 3, between tries: 1, abandoned: 1`, and the firing that has
+/// run longest, `longest: firing 7 of Sort in Depot/#17/cabin, 12 s`, its
+/// time counted from its launch.
+fn heartbeat_rows(beat: &crate::remote::Heartbeat, now: LaunchTime) -> Vec<String> {
+    let mut rows = vec![format!(
+        "reserved: {}, in flight: {}, between tries: {}, abandoned: {}",
+        beat.reserved, beat.in_flight, beat.between_tries, beat.abandoned
+    )];
+    if let Some(longest) = &beat.longest {
+        let mut row = format!(
+            "longest: firing {} of {}",
+            longest.firing.get(),
+            longest.transition
+        );
+        match (&longest.path, &longest.nested_id) {
+            (Some(path), _) if !path.is_empty() => {
+                row.push_str(&format!(" in {}", path_text(path)));
+            }
+            (_, Some(nested_id)) => row.push_str(&format!(" in net {nested_id}")),
+            _ => {}
+        }
+        if let Some(launched_at) = longest.launched_at {
+            row.push_str(&format!(
+                ", {}",
+                crate::abandoned::seconds(crate::clock::between(launched_at, now))
+            ));
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// The shop as petritype-rs defines it, for its runner and the viewer
+/// alike (protocol §11). It belongs to petritype-rs, so `cargo fmt` here
+/// leaves it alone, as it does the traffic light.
+#[cfg(all(test, feature = "serde"))]
+#[path = "../../petritype-rs/petritype/examples/shop/net.rs"]
+#[allow(dead_code, unreachable_pub)]
+#[rustfmt::skip]
+mod shop_net;
+
+/// The traffic light as petritype-rs defines it (protocol §11).
+#[cfg(all(test, feature = "serde"))]
+#[path = "../../petritype-rs/petritype/examples/traffic_light/net.rs"]
+#[allow(dead_code, unreachable_pub)]
+#[rustfmt::skip]
+mod traffic_light_net;
 
 #[cfg(test)]
 mod tests {
@@ -1920,7 +2434,7 @@ mod tests {
             &NetView::of_remote(&remote),
             Selection::None,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -1955,13 +2469,269 @@ mod tests {
             .collect()
     }
 
+    /// A transition's last landing is said with the note its body handed
+    /// back, as text; a later landing whose body handed none says none.
+    /// Before any landing, none.
+    #[test]
+    fn a_transitions_last_landing_is_said_with_its_note() {
+        use std::time::Duration;
+
+        use petritype::{AskFiring, FiringInfo, Launch, Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+
+        let mut b = NetBuilder::new();
+        let reasons = b.place::<String>("Reasons");
+        let held = b.place::<String>("Held");
+        b.seed(reasons, ["parade".to_string(), String::new()]);
+        let hold = b
+            .transition(
+                "Hold",
+                (TakeArc::new(reasons).named("reason"), AskFiring),
+                (held.named("held").passing_on("reason"),),
+                |reason: Lent<String>, firing: FiringInfo| {
+                    if !reason.is_empty() {
+                        firing.note(&format!("held for the {}", *reason));
+                    }
+                    (reason.pass_on(),)
+                },
+            )
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            });
+        app.update();
+        let rows = |app: &App| -> Vec<String> {
+            let rows = panel_rows(
+                &NetView::of_local(&app.world().resource::<NetRes>().0),
+                Selection::Transition(hold),
+                app.world().resource::<FiringStats>(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            texts(&rows)
+                .into_iter()
+                .filter(|row| row.starts_with("last landing: ") || row.starts_with("note: "))
+                .map(str::to_string)
+                .collect()
+        };
+        let land = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .fire_with(hold, Launch::WAIT)
+                .expect("launches")
+                .expect("named");
+            app.update();
+        };
+        assert_eq!(rows(&app), ["last landing: none"]);
+        land(&mut app);
+        assert_eq!(
+            rows(&app),
+            ["last landing: firing 1", "note: held for the parade"]
+        );
+        land(&mut app);
+        assert_eq!(rows(&app), ["last landing: firing 2"], "no note");
+    }
+
+    /// A selected transition that is enabled and not launching says why as
+    /// its state: outranked, by the transition the library would name and
+    /// its priority, or waiting for a free token.
+    #[test]
+    fn a_waiting_transitions_state_says_why_it_waits() {
+        use std::time::Duration;
+
+        use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        let calls = b.place::<u32>("Calls");
+        let light = b.place::<u32>("Light");
+        let looks = b.place::<()>("Looks");
+        b.seed(jobs, [3]);
+        b.seed(calls, [1]);
+        b.seed(light, [1]);
+        b.seed(looks, [()]);
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        b.transition(
+            "Dismiss",
+            (TakeArc::new(calls).named("call"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .priority(1.0);
+        // Look waits at the gate, so that it stays in flight while the
+        // viewer lands what has returned every frame.
+        let gate = crate::gate::Gate::default();
+        let looking = gate.clone();
+        let look = b
+            .transition(
+                "Look",
+                (
+                    TakeArc::new(looks).named("look"),
+                    ReadArc::new(light).named("light"),
+                ),
+                (),
+                move |_: Lent<()>, _: &u32| looking.wait(),
+            )
+            .priority(1.0)
+            .id();
+        let change = b
+            .transition(
+                "Change",
+                (TakeArc::new(light).named("light"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .priority(1.0)
+            .id();
+        let mut net = b.build().expect("it builds");
+        net.fire(look).expect("Look launches").expect("named");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        let state_row = |app: &mut App, transition| {
+            *app.world_mut().resource_mut::<Selection>() = Selection::Transition(transition);
+            app.update();
+            app.update();
+            drawn_rows(app)
+                .into_iter()
+                .find(|row| row.starts_with("state: "))
+        };
+        assert_eq!(
+            state_row(&mut app, work).as_deref(),
+            Some("state: outranked by Dismiss (priority 1)")
+        );
+        assert_eq!(
+            state_row(&mut app, change).as_deref(),
+            Some("state: waiting for a free token")
+        );
+        assert_eq!(state_row(&mut app, look).as_deref(), Some("state: running"));
+        gate.open();
+    }
+
+    /// A transition whose firing timed out says so under its state while
+    /// its abandoned function runs, and no more once it returns.
+    #[test]
+    fn a_transition_says_its_function_still_runs_after_its_time_out() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use bevy::time::TimeUpdateStrategy;
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Pace, Stepper};
+        use crate::thumbnail::ThumbnailPlugin;
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&gate);
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        let dry = b
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (shelf.named("pot").passing_on("pot"),),
+                move |pot: Lent<u32>| {
+                    while !held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    (pot.pass_on(),)
+                },
+            )
+            .real_time_limit(Duration::from_millis(20))
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Threads)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        *app.world_mut().resource_mut::<Selection>() = Selection::Transition(dry);
+        app.update();
+        let said = "ran out of time (limit 0.02 s); its function is still running".to_string();
+        assert!(!drawn_rows(&mut app).contains(&said));
+
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        let started = std::time::Instant::now();
+        while app.world().resource::<NetRes>().0.counts().failed == 0 {
+            assert!(started.elapsed() < Duration::from_secs(2), "no time-out");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.update();
+        let rows = drawn_rows(&mut app);
+        let at = rows
+            .iter()
+            .position(|row| row.starts_with("state: "))
+            .unwrap_or_else(|| panic!("no state: {rows:?}"));
+        assert_eq!(rows.get(at + 1), Some(&said), "{rows:?}");
+
+        gate.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while !app.world().resource::<NetRes>().0.abandoned().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "no return");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.update();
+        assert!(!drawn_rows(&mut app).contains(&said), "returned");
+    }
+
     #[test]
     fn the_inspector_shows_the_historys_tokens_while_the_history_is_on_and_the_live_ones_when_off()
     {
         use std::time::Duration;
 
         use bevy::time::TimeUpdateStrategy;
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
 
         use crate::mirror::{MirrorPlugin, NetRes};
         use crate::run::{Pace, Stepper};
@@ -1971,7 +2741,12 @@ mod tests {
         let door = b.place::<String>("Door");
         let seats = b.place::<String>("Seats");
         b.seed(door, ["ann".to_string(), "bob".to_string()]);
-        b.transition("Sit", (TakeEdge(door),), (seats,), |p: String| (p,));
+        b.transition(
+            "Sit",
+            (TakeArc::new(door).named("p"),),
+            (seats.named("seats").passing_on("p"),),
+            |p: Lent<String>| (p.pass_on(),),
+        );
         let net = b.build().expect("it builds");
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -1980,7 +2755,7 @@ mod tests {
             )))
             .add_plugins((MirrorPlugin, ThumbnailPlugin))
             .insert_resource(NetRes(net))
-            .insert_resource(Executor::Inline)
+            .insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: Duration::ZERO,
                 activate_tween: Duration::ZERO,
@@ -1991,7 +2766,7 @@ mod tests {
         app.insert_resource(Inspector { open: true });
         app.update();
         // Ann sits, and the door holds bob alone.
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         for _ in 0..8 {
             app.update();
         }
@@ -2049,7 +2824,7 @@ mod tests {
                 token: TokenId::new(1),
             },
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2084,7 +2859,7 @@ mod tests {
                 token: TokenId::new(2),
             },
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2148,7 +2923,7 @@ mod tests {
                 token,
             },
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2164,7 +2939,7 @@ mod tests {
         assert!(shown.contains(&"(unnamed): 2 tokens"), "{shown:?}");
         assert!(shown.contains(&"Enter: descend"), "{shown:?}");
         assert!(
-            !shown.iter().any(|row| row.starts_with("colour:")),
+            !shown.iter().any(|row| row.starts_with("fill:")),
             "a token of a place without a style keeps the theme's colour: {shown:?}"
         );
         // A net in process is peeked into on the spot.
@@ -2181,7 +2956,7 @@ mod tests {
             net,
             Selection::Place(place),
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2194,7 +2969,7 @@ mod tests {
 
     #[test]
     fn a_group_shows_its_name_its_places_and_transitions_and_the_tokens_inside() {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         // `Walk`: `Trail`, `Paid` and `Fund`, and the subnet place `Hut`
         // whose port `Bed` holds one token; `Energy` in no group.
         let mut hut = NetBuilder::new();
@@ -2215,15 +2990,20 @@ mod tests {
         b.in_group(walk, hut);
         b.seed(trail, [1, 2]);
         b.seed(energy, [3]);
-        b.transition("Fund", (TakeEdge(trail),), (paid,), |n: u32| (n,))
-            .group(walk);
+        b.transition(
+            "Fund",
+            (TakeArc::new(trail).named("n"),),
+            (paid.named("paid").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        )
+        .group(walk);
         let net = b.build().expect("the walk");
         let view = NetView::of_local(&net);
         let rows = panel_rows(
             &view,
             Selection::Group("Walk".into()),
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2249,7 +3029,7 @@ mod tests {
             &view,
             Selection::Group("Nope".into()),
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2269,14 +3049,19 @@ mod tests {
     /// a last row saying why.
     #[test]
     fn a_net_shown_from_the_history_says_by_name_what_is_selected_and_that_nothing_is_live() {
-        use petritype::{NetBuilder, TakeEdge};
+        use petritype::{Lent, NetBuilder, TakeArc};
         let mut b = NetBuilder::new();
         let hall = b.group("Hall");
         let door = b.place::<u32>("Door");
         let seats = b.place::<u32>("Seats");
         b.in_group(hall, door);
         b.seed(door, [1, 2]);
-        b.transition("Sit", (TakeEdge(door),), (seats,), |n: u32| (n,));
+        b.transition(
+            "Sit",
+            (TakeArc::new(door).named("n"),),
+            (seats.named("seats").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         let net = b.build().expect("a net");
         let view = NetView::of_local(&net);
         let from_history = crate::local_views::FROM_HISTORY;
@@ -2287,8 +3072,8 @@ mod tests {
                 "Inner net",
                 "places: 2",
                 "transitions: 1",
-                "edges: 2",
-                "closed: it marks no port, so nothing from outside can be put into it",
+                "arcs: 2",
+                "encapsulated: it marks no port, so nothing from outside can be put into it",
                 from_history
             ]
         );
@@ -2326,7 +3111,7 @@ mod tests {
 
     #[test]
     fn a_subnet_place_shows_its_rule_template_ports_and_count_inside_and_a_port_whose_it_is() {
-        use petritype::{NetBuilder, Stepping, TakeEdge};
+        use petritype::{Lent, NetBuilder, Stepping, TakeArc};
         let mut level = NetBuilder::new();
         let lobby = level.place::<u32>("Lobby");
         let arena = level.place::<u32>("Arena");
@@ -2338,7 +3123,12 @@ mod tests {
         let level_1 = b.subnet_place("Level 1", level);
         let lobby = b.port_of::<u32>(level_1, "Lobby");
         b.stepping(level_1, Stepping::TakeTurns);
-        b.transition("Enter", (TakeEdge(door),), (lobby,), |n: u32| (n,));
+        b.transition(
+            "Enter",
+            (TakeArc::new(door).named("n"),),
+            (lobby.named("lobby").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         let net = b.build().expect("a world");
         let view = NetView::of_local(&net);
         let rows = place_rows(&view, level_1.id());
@@ -2360,7 +3150,7 @@ mod tests {
             "of: Level 1",
             "its tokens are its subnet's, numbered by the subnet",
             "Filled by",
-            "Enter (output 0)",
+            "lobby from Enter",
         ] {
             assert!(rows.iter().any(|r| r == row), "{row}: {rows:?}");
         }
@@ -2395,7 +3185,7 @@ mod tests {
             ),
             (
                 "passive",
-                "stepping: passive: only a body or the program steps its nets",
+                "stepping: passive: only the program steps its nets",
             ),
         ] {
             let mut state = city(3);
@@ -2440,10 +3230,7 @@ mod tests {
         );
         let rows = place_rows(&view, shelf.id());
         assert!(
-            has(
-                &rows,
-                "stepping: passive: only a body or the program steps its nets"
-            ),
+            has(&rows, "stepping: passive: only the program steps its nets"),
             "{rows:?}"
         );
     }
@@ -2462,7 +3249,7 @@ mod tests {
                 &NetView::of_remote(remote),
                 bus.clone(),
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 &TokenFilter::default(),
@@ -2520,7 +3307,7 @@ mod tests {
             &NetView::of_remote(&remote),
             Selection::Place(PlaceId::new(0)),
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &mammals,
@@ -2544,7 +3331,7 @@ mod tests {
             net,
             selection,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -2558,116 +3345,568 @@ mod tests {
         }
     }
 
+    /// Two input arcs of one transition on one place each show their own
+    /// filter among the transition's inputs: the ballroom's `Dance` takes a
+    /// lady and a gentleman from `Floor`, in process and remote.
     #[test]
-    fn drain_and_survey_edges_are_named_by_their_kinds_with_no_filter() {
-        use crate::remote::testing::live_on;
-        use petritype::{DrainEdge, NetBuilder, SnapshotEdge, SurveyEdge, TakeEdge};
+    fn two_arcs_on_one_place_each_show_their_own_filter() {
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{Filter, Lent, NetBuilder, TakeArc};
 
-        // The shop's reader of `Promotions`, the survey, in process and
-        // remote.
         let mut b = NetBuilder::new();
-        let orders = b.place::<String>("Orders");
-        let promotions = b.place::<String>("Promotions");
-        let priced = b.place::<String>("Priced");
+        let floor = b.place::<(String, String)>("Floor");
+        let couples = b.place::<String>("Couples");
+        b.key(floor, "role", |(_, role): &(String, String)| role.clone());
+        let role = |role: &str| Filter::equal("role", role);
         b.transition(
-            "Price Order",
-            (TakeEdge(orders), SurveyEdge(promotions)),
-            (priced,),
-            |order: String, _: Vec<String>| (order,),
+            "Dance",
+            (
+                TakeArc::new(floor).filter(role("lady")).named("lady"),
+                TakeArc::new(floor)
+                    .filter(role("gentleman"))
+                    .named("gentleman"),
+            ),
+            (couples.named("couple"),),
+            |lady: Lent<(String, String)>, gentleman: Lent<(String, String)>| {
+                (format!("{} and {}", lady.0, gentleman.0),)
+            },
         );
-        let shop = b.build().expect("the shop builds");
+        let ballroom = b.build().expect("the ballroom builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 2, "runtime": "rust", "net": "shop", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 3, "runtime": "rust", "net": "ballroom", "generation": 1,
+            "marking_version": 0, "running": false,
             "topology": {
-                "places": [{"name": "Orders"}, {"name": "Promotions"}, {"name": "Priced"}],
-                "transitions": [{"name": "Price Order"}],
-                "edges": [
-                    {"place": "Orders", "transition": "Price Order", "direction": "in", "kind": "take"},
-                    {"place": "Promotions", "transition": "Price Order", "direction": "in",
-                     "kind": "survey"},
-                    {"place": "Priced", "transition": "Price Order", "direction": "out"},
+                "places": [{"name": "Floor", "type_name": null, "serializable": false,
+                            "keys": [{"name": "role", "kind": "string"}]}, place("Couples")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Dance")],
+                "arcs": [
+                    {"name": "lady", "place": "Floor", "transition": "Dance", "direction": "in",
+                     "does": "take",
+                     "filter": {"function": "equal", "key": "role", "value": "lady"}},
+                    {"name": "gentleman", "place": "Floor", "transition": "Dance",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "equal", "key": "role", "value": "gentleman"}},
+                    {"name": "couple", "place": "Couples", "transition": "Dance",
+                     "direction": "out", "count": 1},
                 ],
             },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
-        for net in [NetView::of_local(&shop), NetView::of_remote(&remote)] {
-            assert_rows(
-                &net,
-                Selection::Place(promotions.id()),
-                &["Price Order (Survey)"],
-            );
+        for net in [NetView::of_local(&ballroom), NetView::of_remote(&remote)] {
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(0)),
-                &["Orders (Take)", "Promotions (Survey)"],
+                &[
+                    "lady from Floor: takes one where role = \"lady\"",
+                    "gentleman from Floor: takes one where role = \"gentleman\"",
+                ],
+            );
+        }
+    }
+
+    /// Each form of arc in plain words from what it declares, its name
+    /// first: from its place among its transition's inputs, to its
+    /// transition among its place's arcs. One token is `one`, a list `a
+    /// list of` its number, a 1 included, an inhibitor arc's count its
+    /// number, every token `all` with a least above 0 after it, a filter
+    /// after `where`; an inhibitor arc is listed
+    /// after the transition's other inputs; and an arc whose `does` this
+    /// viewer does not know says so. The kitchen (protocol §11), in process
+    /// and remote, and an unknown arc remote.
+    #[test]
+    fn each_form_of_arc_is_said_in_plain_words() {
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{
+            Filter, InhibitorArc, Lent, NetBuilder, ReadArc, ResetArc, SurveyArc, TakeArc,
+        };
+
+        let mut b = NetBuilder::new();
+        let eggs = b.place::<String>("Eggs");
+        let recipes = b.place::<String>("Recipes");
+        let closed = b.place::<String>("Closed");
+        let orders = b.place::<(String, String)>("Orders");
+        let crates = b.place::<String>("Crates");
+        let scraps = b.place::<(String, String)>("Scraps");
+        let staff = b.place::<String>("Staff");
+        let log = b.place::<String>("Log");
+        let pans = b.place::<String>("Pans");
+        b.key(orders, "priority", |(_, priority): &(String, String)| {
+            priority.clone()
+        });
+        b.key(scraps, "kind", |(_, kind): &(String, String)| kind.clone());
+        let priority = |value: &str| Filter::equal("priority", value);
+        b.transition(
+            "Cook",
+            (
+                TakeArc::new(eggs).list_of(3).named("eggs"),
+                ReadArc::new(recipes).list_of(2).named("recipes"),
+                TakeArc::new(pans).list_of(1).named("pan"),
+            ),
+            (log.named("omelette"),),
+            |_: Vec<Lent<String>>, _: Vec<&String>, _: Vec<Lent<String>>| (String::new(),),
+        )
+        .inhibitor(InhibitorArc::new(closed).named("closed"));
+        b.transition(
+            "Serve Routine",
+            (TakeArc::new(orders)
+                .filter(priority("routine"))
+                .named("order"),),
+            (log.named("meal"),),
+            |order: Lent<(String, String)>| (order.0.clone(),),
+        )
+        .inhibitor(
+            InhibitorArc::new(orders)
+                .count(2)
+                .filter(priority("urgent"))
+                .named("urgent"),
+        );
+        b.transition(
+            "Clear Crates",
+            (ResetArc::new(crates).at_least(2).named("crates"),),
+            (log.named("stack"),),
+            |_: Vec<Lent<String>>| (String::new(),),
+        );
+        b.transition(
+            "Compost",
+            (ResetArc::new(scraps)
+                .at_least(1)
+                .filter(Filter::equal("kind", "food"))
+                .named("food"),),
+            (log.named("compost"),),
+            |_: Vec<Lent<(String, String)>>| (String::new(),),
+        );
+        b.transition(
+            "Brief Staff",
+            (SurveyArc::new(staff).named("staff"),),
+            (log.named("briefing"),),
+            |_: Vec<&String>| (String::new(),),
+        );
+        let kitchen = b.build().expect("the kitchen builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Eggs"), place("Recipes"), place("Closed"),
+                           {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]},
+                           place("Crates"),
+                           {"name": "Scraps", "type_name": null, "serializable": false, "keys": [{"name": "kind", "kind": "string"}]},
+                           place("Staff"), place("Log"), place("Pans")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Cook"), transition("Serve Routine"),
+                                transition("Clear Crates"), transition("Compost"),
+                                transition("Brief Staff"), transition("Mystery")],
+                "arcs": [
+                    {"name": "eggs", "place": "Eggs", "transition": "Cook", "direction": "in",
+                     "does": "take", "list_of": 3},
+                    {"name": "recipes", "place": "Recipes", "transition": "Cook",
+                     "direction": "in", "does": "read", "list_of": 2},
+                    {"name": "pan", "place": "Pans", "transition": "Cook",
+                     "direction": "in", "does": "take", "list_of": 1},
+                    {"name": "closed", "place": "Closed", "transition": "Cook",
+                     "direction": "in", "does": "inhibit", "count": 1},
+                    {"name": "omelette", "place": "Log", "transition": "Cook",
+                     "direction": "out", "count": 1},
+                    {"name": "order", "place": "Orders", "transition": "Serve Routine",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "equal", "key": "priority", "value": "routine"}},
+                    {"name": "urgent", "place": "Orders", "transition": "Serve Routine",
+                     "direction": "in", "does": "inhibit", "count": 2,
+                     "filter": {"function": "equal", "key": "priority", "value": "urgent"}},
+                    {"name": "crates", "place": "Crates", "transition": "Clear Crates",
+                     "direction": "in", "does": "take", "list_of": "all", "at_least": 2},
+                    {"name": "food", "place": "Scraps", "transition": "Compost",
+                     "direction": "in", "does": "take", "list_of": "all", "at_least": 1,
+                     "filter": {"function": "equal", "key": "kind", "value": "food"}},
+                    {"name": "staff", "place": "Staff", "transition": "Brief Staff",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 0},
+                    {"name": "thing", "place": "Scraps", "transition": "Mystery",
+                     "direction": "in", "does": "consume", "count": 1},
+                ],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let t = TransitionId::new;
+        for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
+            let inputs = |transition| {
+                let rows = panel_rows(
+                    &net,
+                    Selection::Transition(transition),
+                    &FiringStats::default(),
+                    (None, None),
+                    RunMode::Idle,
+                    Executor::Threads,
+                    &TokenFilter::default(),
+                    None,
+                    None,
+                    0,
+                );
+                let shown: Vec<String> = texts(&rows).into_iter().map(str::to_string).collect();
+                let from = shown
+                    .iter()
+                    .position(|row| row == "Inputs")
+                    .expect("Inputs");
+                let to = shown
+                    .iter()
+                    .position(|row| row == "Outputs")
+                    .expect("Outputs");
+                shown[from + 1..to].to_vec()
+            };
+            assert_eq!(
+                inputs(t(0)),
+                [
+                    "eggs from Eggs: takes a list of 3",
+                    "recipes from Recipes: reads a list of 2",
+                    "pan from Pans: takes a list of 1",
+                    "closed from Closed: inhibits at one",
+                ]
+            );
+            assert_eq!(
+                inputs(t(1)),
+                [
+                    "order from Orders: takes one where priority = \"routine\"",
+                    "urgent from Orders: inhibits at 2 where priority = \"urgent\"",
+                ]
+            );
+            assert_eq!(inputs(t(2)), ["crates from Crates: takes all, at least 2"]);
+            assert_eq!(
+                inputs(t(3)),
+                ["food from Scraps: takes all where kind = \"food\", at least 1"]
+            );
+            assert_eq!(inputs(t(4)), ["staff from Staff: reads all"]);
+            assert_rows(
+                &net,
+                Selection::Place(orders.id()),
+                &[
+                    "Arcs to transitions",
+                    "order to Serve Routine: takes one where priority = \"routine\"",
+                    "urgent to Serve Routine: inhibits at 2 where priority = \"urgent\"",
+                ],
+            );
+        }
+        let remote = NetView::of_remote(&remote);
+        assert_rows(
+            &remote,
+            Selection::Transition(t(5)),
+            &["thing from Scraps: does what this viewer does not know"],
+        );
+        assert_rows(
+            &remote,
+            Selection::Place(scraps.id()),
+            &["thing to Mystery: does what this viewer does not know"],
+        );
+    }
+
+    /// Every form of filter in the words a reader writes it, as the
+    /// drawings write it, from what each arc declares: a comparison with a
+    /// fixed value and with a net parameter, `all_of`, `present`, `one_of` on
+    /// an inhibitor arc, a designer's filter by its name and a filter over
+    /// all with `over all`; a place's keys, the one a token may lack marked
+    /// so; and a token that lacks it listing no value for it. A part of the
+    /// conformance net `depot`, in process and remote.
+    #[test]
+    fn every_form_of_filter_is_said_as_a_reader_writes_it() {
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{
+            Filter, InhibitorArc, Lent, NetBuilder, Parameter, PassOnAll, ResetArc, TakeArc,
+        };
+
+        #[derive(Debug, Clone)]
+        struct Parcel {
+            weight: f64,
+            zone: i64,
+            courier: Option<String>,
+        }
+        let mut b = NetBuilder::new();
+        let dock = b.place::<Parcel>("Dock");
+        let heavy = b.place::<Parcel>("Heavy");
+        let held = b.place::<Parcel>("Held");
+        let out = b.place::<Parcel>("Out");
+        for place in [dock, heavy, held] {
+            b.key(place, "weight", |p: &Parcel| p.weight);
+            b.key(place, "zone", |p: &Parcel| p.zone);
+            b.key(place, "courier", |p: &Parcel| p.courier.clone());
+        }
+        b.param("limit", 20.0);
+        b.seed(
+            dock,
+            [Parcel {
+                weight: 12.5,
+                zone: 2,
+                courier: None,
+            }],
+        );
+        b.transition(
+            "weigh_light",
+            (TakeArc::new(dock)
+                .filter(Filter::all_of([
+                    Filter::at_most("weight", Parameter::named("limit")),
+                    Filter::present("courier"),
+                ]))
+                .named("parcel"),),
+            (out.named("light").passing_on("parcel"),),
+            |parcel: Lent<Parcel>| (parcel.pass_on(),),
+        );
+        b.transition(
+            "lift",
+            (ResetArc::new(heavy)
+                .at_least(1)
+                .filter_all("two_heaviest", |parcels: &[&Parcel]| {
+                    parcels.iter().take(2).copied().collect()
+                })
+                .named("parcels"),),
+            (out.named("lifted").passing_on("parcels"),),
+            |parcels: Vec<Lent<Parcel>>| (parcels.pass_on(),),
+        );
+        b.transition(
+            "load_truck",
+            (TakeArc::new(held)
+                .filter(Filter::greater_than("weight", 20.5))
+                .named("parcel"),),
+            (out.named("loaded").passing_on("parcel"),),
+            |parcel: Lent<Parcel>| (parcel.pass_on(),),
+        )
+        .inhibitor(
+            InhibitorArc::new(dock)
+                .filter(Filter::one_of("zone", [7, 9]))
+                .named("rush"),
+        );
+        b.transition(
+            "claim",
+            (TakeArc::new(held)
+                .filter(Filter::function("even_zone", |parcel: &Parcel| {
+                    parcel.zone % 2 == 0
+                }))
+                .named("parcel"),),
+            (out.named("claimed").passing_on("parcel"),),
+            |parcel: Lent<Parcel>| (parcel.pass_on(),),
+        );
+        let depot = b.build().expect("the depot builds");
+        let keys = serde_json::json!([
+            {"name": "weight", "kind": "real"}, {"name": "zone", "kind": "whole"},
+            {"name": "courier", "kind": "string", "optional": true}]);
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "depot", "generation": 1,
+            "marking_version": 1, "running": false,
+            "topology": {
+                "places": [{"name": "Dock", "type_name": null, "serializable": false, "keys": keys}, {"name": "Heavy", "type_name": null, "serializable": false, "keys": keys},
+                           {"name": "Held", "type_name": null, "serializable": false, "keys": keys}, place("Out")],
+                "tie_break": "first_declared",
+                "transitions": [transition("weigh_light"), transition("lift"), transition("load_truck"),
+                                transition("claim")],
+                "arcs": [
+                    {"name": "parcel", "place": "Dock", "transition": "weigh_light",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "all_of", "filters": [
+                         {"function": "at_most", "key": "weight", "parameter": "limit"},
+                         {"function": "present", "key": "courier"}]}},
+                    {"name": "light", "place": "Out", "transition": "weigh_light",
+                     "direction": "out", "count": 1},
+                    {"name": "parcels", "place": "Heavy", "transition": "lift", "direction": "in",
+                     "does": "take", "list_of": "all", "at_least": 1,
+                     "filter": {"function": "two_heaviest", "over": "all"}},
+                    {"name": "lifted", "place": "Out", "transition": "lift", "direction": "out", "count": 1},
+                    {"name": "parcel", "place": "Held", "transition": "load_truck",
+                     "direction": "in", "does": "take",
+                     "filter": {"function": "greater_than", "key": "weight", "value": 20.5}},
+                    {"name": "rush", "place": "Dock", "transition": "load_truck",
+                     "direction": "in", "does": "inhibit", "count": 1,
+                     "filter": {"function": "one_of", "key": "zone", "values": [7, 9]}},
+                    {"name": "loaded", "place": "Out", "transition": "load_truck",
+                     "direction": "out", "count": 1},
+                    {"name": "parcel", "place": "Held", "transition": "claim", "direction": "in",
+                     "does": "take", "filter": {"function": "even_zone"}},
+                    {"name": "claimed", "place": "Out", "transition": "claim", "direction": "out", "count": 1},
+                ],
+            },
+            "marking": {"places": {"Dock": {"count": 1, "tokens": [
+                {"id": "0", "label": "Parcel", "keys": {"weight": 12.5, "zone": 2}}]}}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let t = TransitionId::new;
+        for net in [NetView::of_local(&depot), NetView::of_remote(&remote)] {
+            assert_rows(
+                &net,
+                Selection::Transition(t(0)),
+                &["parcel from Dock: takes one where weight <= $limit and courier present"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(t(1)),
+                &["parcels from Heavy: takes all where two_heaviest over all, at least 1"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(t(2)),
+                &[
+                    "parcel from Held: takes one where weight > 20.5",
+                    "rush from Dock: inhibits at one where zone in {7, 9}",
+                ],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(t(3)),
+                &["parcel from Held: takes one where even_zone"],
+            );
+            assert_rows(
+                &net,
+                Selection::Place(dock.id()),
+                &[
+                    "keys: weight, zone, courier (may be absent)",
+                    "parcel to weigh_light: takes one where weight <= $limit and courier present",
+                    "rush to load_truck: inhibits at one where zone in {7, 9}",
+                ],
+            );
+            // The parcel that has no courier lists none: its keys, then
+            // its label.
+            let rows = panel_rows(
+                &net,
+                Selection::Token {
+                    place: dock.id(),
+                    token: TokenId::new(0),
+                },
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            let shown = texts(&rows);
+            let at = shown.iter().position(|t| *t == "Keys").expect("keys");
+            assert_eq!(
+                shown[at + 1..at + 4],
+                ["weight: 12.5", "zone: 2", "Label"],
+                "{shown:?}"
+            );
+            assert!(
+                !shown.iter().any(|row| row.starts_with("courier")),
+                "{shown:?}"
+            );
+        }
+    }
+
+    /// The shop's survey and the traffic light's reset arc and read, each
+    /// net as the library defines it in process and as its runner sends it:
+    /// what each arc takes or reads, how many, and its filter.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn reset_survey_and_read_arcs_say_what_they_take_or_read_and_their_filter() {
+        use super::{shop_net, traffic_light_net};
+        use crate::remote::testing::{live_on, no_progress, place, transition, transition_with};
+
+        // The shop's reader of `Promotions`, the survey.
+        let shop = shop_net::build_shop().expect("the shop builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "shop", "generation": 1,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [{"name": "Orders", "type_name": null, "serializable": false, "port": true}, {"name": "Promotions", "type_name": null, "serializable": false, "port": true},
+                           place("Priced"), place("Savings")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Price Order")],
+                "arcs": [
+                    {"name": "order", "place": "Orders", "transition": "Price Order",
+                     "direction": "in", "does": "take"},
+                    {"name": "promotions", "place": "Promotions", "transition": "Price Order",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 0},
+                    {"name": "priced", "place": "Priced", "transition": "Price Order",
+                     "direction": "out", "count": 1},
+                    {"name": "savings", "place": "Savings", "transition": "Price Order",
+                     "direction": "out", "count": 1},
+                ],
+            },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        for net in [NetView::of_local(&shop.net), NetView::of_remote(&remote)] {
+            assert_rows(
+                &net,
+                Selection::Place(shop.promotions.id()),
+                &["promotions to Price Order: reads all"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(shop.price_order),
+                &[
+                    "order from Orders: takes one",
+                    "promotions from Promotions: reads all",
+                ],
             );
         }
 
         // The traffic light's readers of `Waiting` and `Light`: `Go`'s
-        // drain, sent with a filter that is not shown, and its plain
-        // snapshot beside it, in process and remote. The light is one place whose
-        // token is its colour, and `Change` takes it and writes it back;
-        // the guard that holds `Go` is not on the wire and plays no part in
-        // the rows.
-        let mut b = NetBuilder::new();
-        let light = b.place::<String>("Light");
-        let waiting = b.place::<String>("Waiting");
-        let passed = b.place::<String>("Passed");
-        b.transition(
-            "Go",
-            (DrainEdge(waiting), SnapshotEdge(light)),
-            (passed,),
-            |cars: Vec<String>, _: String| (cars,),
-        );
-        b.transition("Change", (TakeEdge(light),), (light,), |light: String| {
-            (light,)
-        });
-        let traffic_light = b.build().expect("the traffic light builds");
+        // reset arc, sent over the wire with a filter, which is shown, and
+        // its read of the light. The light is one place whose token is its
+        // colour, and `Change` takes it and writes the next one back; `Go`
+        // says the guard that holds it.
+        let light = traffic_light_net::build_traffic_light().expect("the traffic light builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 2, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "traffic-light", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
-                "places": [{"name": "Light"}, {"name": "Waiting"}, {"name": "Passed"}],
-                "transitions": [{"name": "Go"}, {"name": "Change"}],
-                "edges": [
-                    {"place": "Waiting", "transition": "Go", "direction": "in",
-                     "kind": "drain", "filter": {"clauses": [{"key": "k", "values": ["v"]}]}},
-                    {"place": "Light", "transition": "Go", "direction": "in",
-                     "kind": "snapshot"},
-                    {"place": "Passed", "transition": "Go", "direction": "out"},
-                    {"place": "Light", "transition": "Change", "direction": "in", "kind": "take"},
-                    {"place": "Light", "transition": "Change", "direction": "out"},
+                "places": [place("Light"), {"name": "Waiting", "type_name": null, "serializable": false, "port": true},
+                           place("Passed")],
+                "tie_break": "first_declared",
+                "transitions": [transition_with("Go", serde_json::json!({"guard": {"function": "green_and_waiting"}})),
+                                transition("Change")],
+                "arcs": [
+                    {"name": "cars", "place": "Waiting", "transition": "Go", "direction": "in",
+                     "does": "take", "list_of": "all", "at_least": 0,
+                     "filter": {"function": "equal", "key": "k", "value": "v"}},
+                    {"name": "light", "place": "Light", "transition": "Go", "direction": "in",
+                     "does": "read"},
+                    {"name": "passed", "place": "Passed", "transition": "Go", "direction": "out", "count": 1},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "in",
+                     "does": "take"},
+                    {"name": "light", "place": "Light", "transition": "Change", "direction": "out", "count": 1},
                 ],
             },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
-        for net in [
-            NetView::of_local(&traffic_light),
-            NetView::of_remote(&remote),
+        for (net, cars) in [
+            (NetView::of_local(&light.net), "takes all"),
+            (NetView::of_remote(&remote), "takes all where k = \"v\""),
         ] {
-            assert_rows(&net, Selection::Place(waiting.id()), &["Go (Drain)"]);
+            assert_rows(
+                &net,
+                Selection::Place(light.waiting.id()),
+                &[&format!("cars to Go: {cars}")],
+            );
             // Read by the one transition, taken and filled by the other.
             assert_rows(
                 &net,
-                Selection::Place(light.id()),
-                &["Go (Snapshot)", "Change (Take)", "Change (output 0)"],
+                Selection::Place(light.light.id()),
+                &[
+                    "light to Go: reads one",
+                    "light to Change: takes one",
+                    "light from Change",
+                ],
             );
             assert_rows(
                 &net,
-                Selection::Transition(TransitionId::new(0)),
-                &["Waiting (Drain)", "Light (Snapshot)"],
+                Selection::Transition(light.go),
+                &[
+                    "guard: green_and_waiting",
+                    &format!("cars from Waiting: {cars}"),
+                    "light from Light: reads one",
+                ],
             );
             assert_rows(
                 &net,
-                Selection::Transition(TransitionId::new(1)),
-                &["Light (Take)"],
+                Selection::Transition(light.change),
+                &["light from Light: takes one"],
             );
         }
     }
 
     #[test]
-    fn read_edges_are_named_by_their_kinds_and_a_read_where_with_its_filter() {
-        use crate::remote::testing::live_on;
-        use petritype::{Filter, NetBuilder, ReadAllEdge, ReadEdge, ReadWhereEdge, TakeEdge};
+    fn read_arcs_are_named_by_their_kinds_and_inspect_says_its_guard() {
+        use crate::remote::testing::{live_on, no_progress, place, transition, transition_with};
+        use petritype::{Guard, Lent, NetBuilder, ReadArc, SurveyArc, TakeArc};
 
         // The roll call's readers of `Barracks`, in process and remote: `Call
         // the Roll` reads every squad, `Check the Front` the front one, and
@@ -2678,298 +3917,463 @@ mod tests {
         let checks = b.place::<String>("Checks");
         let inspections = b.place::<String>("Inspections");
         let roll = b.place::<String>("Roll");
-        b.keys(barracks, ["leader"], |leader: &String| {
-            [leader.as_str().into()]
-        });
-        b.keys(inspections, ["leader"], |leader: &String| {
-            [leader.as_str().into()]
-        });
+        b.key(barracks, "leader", |leader: &String| leader.clone());
+        b.key(inspections, "leader", |leader: &String| leader.clone());
         b.transition(
             "Call the Roll",
-            (TakeEdge(calls), ReadAllEdge(barracks)),
-            (roll,),
-            |caller: String, squads: Vec<&String>| (format!("{caller}: {}", squads.len()),),
+            (
+                TakeArc::new(calls).named("caller"),
+                SurveyArc::new(barracks).named("squads"),
+            ),
+            (roll.named("entry"),),
+            |caller: Lent<String>, squads: Vec<&String>| (format!("{caller}: {}", squads.len()),),
         );
         b.transition(
             "Check the Front",
-            (TakeEdge(checks), ReadEdge(barracks)),
-            (roll,),
-            |checker: String, squad: &String| (format!("{checker}: {squad}"),),
+            (
+                TakeArc::new(checks).named("checker"),
+                ReadArc::new(barracks).named("squad"),
+            ),
+            (roll.named("entry"),),
+            |checker: Lent<String>, squad: &String| (format!("{checker}: {squad}"),),
         );
         b.transition(
             "Inspect",
             (
-                TakeEdge(inspections),
-                ReadWhereEdge(
-                    barracks,
-                    Filter::new().key_is_input("leader", inspections, "leader"),
-                ),
+                TakeArc::new(inspections).named("inspection"),
+                ReadArc::new(barracks).named("squad"),
             ),
-            (roll,),
-            |_: String, squad: &String| (squad.clone(),),
-        );
+            (roll.named("entry"),),
+            |_: Lent<String>, squad: &String| (squad.clone(),),
+        )
+        .guard(Guard::same_key(
+            ("inspection", "leader"),
+            ("squad", "leader"),
+        ));
         let roll_call = b.build().expect("the roll call builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 2, "runtime": "rust", "net": "roll-call", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "roll-call", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
-                    {"name": "Barracks", "key_names": ["leader"]},
-                    {"name": "Calls"},
-                    {"name": "Checks"},
-                    {"name": "Inspections", "key_names": ["leader"]},
-                    {"name": "Roll"},
+                    {"name": "Barracks", "type_name": null, "serializable": false, "keys": [{"name": "leader", "kind": "string"}]},
+                    place("Calls"),
+                    place("Checks"),
+                    {"name": "Inspections", "type_name": null, "serializable": false, "keys": [{"name": "leader", "kind": "string"}]},
+                    place("Roll"),
                 ],
-                "transitions": [{"name": "Call the Roll"}, {"name": "Check the Front"},
-                                {"name": "Inspect"}],
-                "edges": [
-                    {"place": "Calls", "transition": "Call the Roll", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Barracks", "transition": "Call the Roll", "direction": "in",
-                     "kind": "read_all"},
-                    {"place": "Roll", "transition": "Call the Roll", "direction": "out"},
-                    {"place": "Checks", "transition": "Check the Front", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Barracks", "transition": "Check the Front", "direction": "in",
-                     "kind": "read"},
-                    {"place": "Roll", "transition": "Check the Front", "direction": "out"},
-                    {"place": "Inspections", "transition": "Inspect", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Barracks", "transition": "Inspect", "direction": "in",
-                     "kind": "read_where",
-                     "filter": {"clauses": [
-                         {"key": "leader", "input": {"place": "Inspections", "key": "leader"}}]}},
-                    {"place": "Roll", "transition": "Inspect", "direction": "out"},
+                "tie_break": "first_declared",
+                "transitions": [transition("Call the Roll"), transition("Check the Front"),
+                                transition_with("Inspect", serde_json::json!({"guard": {"function": "same_key", "arcs": [
+                                    {"arc": "inspection", "key": "leader"},
+                                    {"arc": "squad", "key": "leader"}]}}))],
+                "arcs": [
+                    {"name": "caller", "place": "Calls", "transition": "Call the Roll",
+                     "direction": "in", "does": "take"},
+                    {"name": "squads", "place": "Barracks", "transition": "Call the Roll",
+                     "direction": "in", "does": "read", "list_of": "all", "at_least": 0},
+                    {"name": "entry", "place": "Roll", "transition": "Call the Roll",
+                     "direction": "out", "count": 1},
+                    {"name": "checker", "place": "Checks", "transition": "Check the Front",
+                     "direction": "in", "does": "take"},
+                    {"name": "squad", "place": "Barracks", "transition": "Check the Front",
+                     "direction": "in", "does": "read"},
+                    {"name": "entry", "place": "Roll", "transition": "Check the Front",
+                     "direction": "out", "count": 1},
+                    {"name": "inspection", "place": "Inspections", "transition": "Inspect",
+                     "direction": "in", "does": "take"},
+                    {"name": "squad", "place": "Barracks", "transition": "Inspect",
+                     "direction": "in", "does": "read"},
+                    {"name": "entry", "place": "Roll", "transition": "Inspect", "direction": "out", "count": 1},
                 ],
             },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&roll_call), NetView::of_remote(&remote)] {
             assert_rows(
                 &net,
                 Selection::Place(barracks.id()),
                 &[
-                    "Call the Roll (ReadAll)",
-                    "Check the Front (Read)",
-                    "Inspect (ReadWhere leader = Inspections.leader)",
+                    "squads to Call the Roll: reads all",
+                    "squad to Check the Front: reads one",
+                    "squad to Inspect: reads one",
                 ],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(0)),
-                &["Calls (Take)", "Barracks (ReadAll)"],
+                &[
+                    "caller from Calls: takes one",
+                    "squads from Barracks: reads all",
+                ],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(1)),
-                &["Checks (Take)", "Barracks (Read)"],
+                &[
+                    "checker from Checks: takes one",
+                    "squad from Barracks: reads one",
+                ],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(2)),
                 &[
-                    "Inspections (Take)",
-                    "Barracks (ReadWhere leader = Inspections.leader)",
+                    "guard: inspection.leader = squad.leader",
+                    "inspection from Inspections: takes one",
+                    "squad from Barracks: reads one",
                 ],
             );
         }
     }
 
+    /// A guarded transition says its guard under its title, in the words
+    /// the drawing writes it in without its brackets: `same_key` as
+    /// `arc.key = arc.key` in the order written, `all_of` joined by `and`
+    /// with an inner one in brackets, a designer's guard by its name. One
+    /// without a guard says nothing of one. In process and remote.
     #[test]
-    fn the_ports_an_edge_reaches_follow_its_kind_and_filter() {
-        use crate::remote::testing::live_on;
-        use petritype::{
-            Filter, KeyValue, MutateEdge, MutateWhereEdge, Net, NetBuilder, ReadEdge, TakeEdge,
+    fn a_guarded_transition_says_its_guard_in_the_drawings_words() {
+        use crate::remote::testing::{live_on, no_progress, place, transition, transition_with};
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        // The couriers: `Load` takes an order and the courier it names,
+        // `Dispatch` a call and the courier it names while the courier is
+        // loaded, and `Rest` a courier.
+        let mut b = NetBuilder::new();
+        let couriers = b.place::<String>("Couriers");
+        let orders = b.place::<String>("Orders");
+        let calls = b.place::<String>("Calls");
+        let road = b.place::<String>("On Road");
+        b.key(couriers, "name", |name: &String| name.clone());
+        b.key(orders, "courier", |courier: &String| courier.clone());
+        b.key(calls, "courier", |courier: &String| courier.clone());
+        b.transition(
+            "Load",
+            (
+                TakeArc::new(orders).named("order"),
+                TakeArc::new(couriers).named("courier"),
+            ),
+            (road.named("road").passing_on("courier"),),
+            |_: Lent<String>, courier: Lent<String>| (courier.pass_on(),),
+        )
+        .guard(Guard::same_key(("order", "courier"), ("courier", "name")));
+        b.transition(
+            "Dispatch",
+            (
+                TakeArc::new(calls).named("call"),
+                TakeArc::new(couriers).named("courier"),
+            ),
+            (road.named("road").passing_on("courier"),),
+            |_: Lent<String>, courier: Lent<String>| (courier.pass_on(),),
+        )
+        .guard(Guard::all_of([
+            Guard::same_key(("call", "courier"), ("courier", "name")),
+            Guard::all_of([Guard::function("loaded", ("courier",), |_: &String| true)]),
+        ]));
+        b.transition(
+            "Rest",
+            (TakeArc::new(road).named("courier"),),
+            (couriers.named("courier").passing_on("courier"),),
+            |courier: Lent<String>| (courier.pass_on(),),
+        );
+        let couriers_net = b.build().expect("the couriers build");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 3, "runtime": "rust", "net": "couriers", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Couriers", "type_name": null, "serializable": false, "keys": [{"name": "name", "kind": "string"}]},
+                    {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "courier", "kind": "string"}]},
+                    {"name": "Calls", "type_name": null, "serializable": false, "keys": [{"name": "courier", "kind": "string"}]},
+                    place("On Road"),
+                ],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition_with("Load", serde_json::json!({"guard": {"function": "same_key", "arcs": [
+                        {"arc": "order", "key": "courier"}, {"arc": "courier", "key": "name"}]}})),
+                    transition_with("Dispatch", serde_json::json!({"guard": {"function": "all_of", "guards": [
+                        {"function": "same_key", "arcs": [
+                            {"arc": "call", "key": "courier"},
+                            {"arc": "courier", "key": "name"}]},
+                        {"function": "all_of", "guards": [{"function": "loaded"}]}]}})),
+                    transition("Rest"),
+                ],
+                "arcs": [
+                    {"name": "order", "place": "Orders", "transition": "Load", "direction": "in",
+                     "does": "take"},
+                    {"name": "courier", "place": "Couriers", "transition": "Load",
+                     "direction": "in", "does": "take"},
+                    {"name": "road", "place": "On Road", "transition": "Load", "direction": "out", "count": 1},
+                    {"name": "call", "place": "Calls", "transition": "Dispatch",
+                     "direction": "in", "does": "take"},
+                    {"name": "courier", "place": "Couriers", "transition": "Dispatch",
+                     "direction": "in", "does": "take"},
+                    {"name": "road", "place": "On Road", "transition": "Dispatch",
+                     "direction": "out", "count": 1},
+                    {"name": "courier", "place": "On Road", "transition": "Rest",
+                     "direction": "in", "does": "take"},
+                    {"name": "courier", "place": "Couriers", "transition": "Rest",
+                     "direction": "out", "count": 1},
+                ],
+            },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let guard_rows = |net: &NetView, transition: u32| -> Vec<String> {
+            let rows = panel_rows(
+                net,
+                Selection::Transition(TransitionId::new(transition)),
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            // The guard is the row under the title, when there is one.
+            assert!(
+                texts(&rows)[2..]
+                    .iter()
+                    .all(|row| !row.starts_with("guard:")),
+                "{:?}",
+                texts(&rows)
+            );
+            texts(&rows)[1..2]
+                .iter()
+                .filter(|row| row.starts_with("guard:"))
+                .map(|row| row.to_string())
+                .collect()
         };
+        for net in [
+            NetView::of_local(&couriers_net),
+            NetView::of_remote(&remote),
+        ] {
+            assert_eq!(guard_rows(&net, 0), ["guard: order.courier = courier.name"]);
+            assert_eq!(
+                guard_rows(&net, 1),
+                ["guard: call.courier = courier.name and (loaded)"]
+            );
+            assert!(guard_rows(&net, 2).is_empty(), "Rest has no guard");
+        }
+    }
+
+    #[test]
+    fn the_ports_an_arc_reaches_follow_its_kind_and_filter() {
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{Filter, Lent, Net, NetBuilder, NetError, PassOn, Reach, ReadArc, TakeArc};
 
         // The trays, in process and remote: `Hand Over` hands an order into
-        // a unit's `Orders In`, `Collect` takes the shots of an idle unit
-        // from `Shots Out` and says it may put an order back, and `Count`
-        // reads a unit and names nothing.
+        // a unit's `Orders In`, its reach passing the order on, which is
+        // written as the place's name alone, as the wire sends it; `Collect`
+        // takes the shots of an idle unit from `Shots Out` and says it may
+        // put an order back, each passing the unit on back to `Field`;
+        // `Count` reads a unit and names nothing; and `Scrap` takes a unit
+        // and cancels what is reserved in it, written last.
         let mut b = NetBuilder::new();
         let orders = b.place::<String>("Orders");
         let field = b.place_nested::<Net>("Field");
         let reports = b.place::<String>("Reports");
-        b.keys(field, ["busy"], |_: &Net| [KeyValue::Bool(false)]);
+        b.key(field, "busy", |_: &Net| false);
         b.transition(
             "Hand Over",
-            (TakeEdge(orders), MutateEdge(field).reaching(["Orders In"])),
-            (),
-            |_: String, _: &mut Net| {},
+            (
+                TakeArc::new(orders).named("order"),
+                TakeArc::new(field)
+                    .reaching([Reach::new("Orders In").passing_on("order")])
+                    .named("unit"),
+            ),
+            (field.named("unit").passing_on("unit"),),
+            |order: Lent<String>, unit: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
+                if let Some(tray) = unit.place_ref::<String>("Orders In") {
+                    unit.net().put_lent(tray, order)?;
+                }
+                Ok((unit.pass_on(),))
+            },
         );
         b.transition(
             "Collect",
+            (TakeArc::new(field)
+                .filter(Filter::equal("busy", false))
+                .reaching(["Shots Out", "Orders In"])
+                .named("unit"),),
             (
-                MutateWhereEdge(field, Filter::new().key_in("busy", [false]))
-                    .reaching(["Shots Out", "Orders In"]),
+                reports.named("shots"),
+                field.named("unit").passing_on("unit"),
             ),
-            (reports,),
-            |_: &mut Net| (String::new(),),
+            |unit: Lent<Net>| -> (String, PassOn<Net>) { (String::new(), unit.pass_on()) },
         );
-        b.transition("Count", (ReadEdge(field),), (reports,), |_: &Net| {
-            (String::new(),)
-        });
+        b.transition(
+            "Count",
+            (ReadArc::new(field).named("unit"),),
+            (reports.named("report"),),
+            |_: &Net| (String::new(),),
+        );
+        b.transition(
+            "Scrap",
+            (TakeArc::new(field).cancels_reserved().named("unit"),),
+            (),
+            |_: Lent<Net>| {},
+        );
         let trays = b.build().expect("the trays build");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 2, "runtime": "rust", "net": "trays", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "trays", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [
-                    {"name": "Orders"},
-                    {"name": "Field", "nested": true, "key_names": ["busy"]},
-                    {"name": "Reports"},
+                    place("Orders"),
+                    {"name": "Field", "type_name": null, "serializable": false, "nested": true, "stepping": "inner_first",
+                     "keys": [{"name": "busy", "kind": "boolean"}]},
+                    place("Reports"),
                 ],
-                "transitions": [{"name": "Hand Over"}, {"name": "Collect"}, {"name": "Count"}],
-                "edges": [
-                    {"place": "Orders", "transition": "Hand Over", "direction": "in",
-                     "kind": "take"},
-                    {"place": "Field", "transition": "Hand Over", "direction": "in",
-                     "kind": "mutate", "reaches": ["Orders In"]},
-                    {"place": "Field", "transition": "Collect", "direction": "in",
-                     "kind": "mutate_where", "reaches": ["Shots Out", "Orders In"],
-                     "filter": {"clauses": [{"key": "busy", "values": [false]}]}},
-                    {"place": "Reports", "transition": "Collect", "direction": "out"},
-                    {"place": "Field", "transition": "Count", "direction": "in",
-                     "kind": "read"},
-                    {"place": "Reports", "transition": "Count", "direction": "out"},
+                "tie_break": "first_declared",
+                "transitions": [transition("Hand Over"), transition("Collect"), transition("Count"),
+                                transition("Scrap")],
+                "arcs": [
+                    {"name": "order", "place": "Orders", "transition": "Hand Over",
+                     "direction": "in", "does": "take"},
+                    {"name": "unit", "place": "Field", "transition": "Hand Over", "direction": "in",
+                     "does": "take", "reaches": [{"place": "Orders In"}]},
+                    {"name": "unit", "place": "Field", "transition": "Hand Over",
+                     "direction": "out", "count": 1},
+                    {"name": "unit", "place": "Field", "transition": "Collect", "direction": "in",
+                     "does": "take", "reaches": [{"place": "Shots Out"}, {"place": "Orders In"}],
+                     "filter": {"function": "equal", "key": "busy", "value": false}},
+                    {"name": "shots", "place": "Reports", "transition": "Collect",
+                     "direction": "out", "count": 1},
+                    {"name": "unit", "place": "Field", "transition": "Collect",
+                     "direction": "out", "count": 1},
+                    {"name": "unit", "place": "Field", "transition": "Count", "direction": "in",
+                     "does": "read"},
+                    {"name": "report", "place": "Reports", "transition": "Count",
+                     "direction": "out", "count": 1},
+                    {"name": "unit", "place": "Field", "transition": "Scrap", "direction": "in",
+                     "does": "take", "cancels_reserved": true},
                 ],
             },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
-        let collect = "MutateWhere busy in {false}, reaches Shots Out, Orders In";
+        let collect = "takes one where busy = false, reaches Shots Out, Orders In";
         for net in [NetView::of_local(&trays), NetView::of_remote(&remote)] {
             assert_rows(
                 &net,
                 Selection::Place(field.id()),
                 &[
-                    "Hand Over (Mutate, reaches Orders In)",
-                    &format!("Collect ({collect})"),
-                    "Count (Read)",
+                    "unit to Hand Over: takes one, reaches Orders In",
+                    &format!("unit to Collect: {collect}"),
+                    "unit to Count: reads one",
+                    "unit to Scrap: takes one, cancels reserved",
                 ],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(0)),
-                &["Orders (Take)", "Field (Mutate, reaches Orders In)"],
+                &[
+                    "order from Orders: takes one",
+                    "unit from Field: takes one, reaches Orders In",
+                ],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(1)),
-                &[&format!("Field ({collect})")],
+                &[&format!("unit from Field: {collect}")],
             );
             assert_rows(
                 &net,
                 Selection::Transition(TransitionId::new(2)),
-                &["Field (Read)"],
+                &["unit from Field: reads one"],
+            );
+            assert_rows(
+                &net,
+                Selection::Transition(TransitionId::new(3)),
+                &["unit from Field: takes one, cancels reserved"],
             );
         }
     }
 
+    /// What a body removes in the nets its arc takes is said beside the
+    /// place in the arc's reach, in process and over the Rust runner alike,
+    /// on the conformance nets (protocol §5.1): in `trays`, `Collect`
+    /// removes at least one shot from a unit's `Shots Out`, and `Change
+    /// Order` exactly one order from its `Orders In` as it moves the change
+    /// in; in `transit`, `Alight` removes exactly one passenger at a
+    /// vehicle's `Door`, and `Arrive` any number from `Doors Closed`. An
+    /// entry that states no removal is its place alone, as `Hand Over`'s.
     #[test]
-    fn an_edge_that_chooses_by_another_input_names_its_source_and_its_key() {
-        use crate::remote::testing::live_on;
-        use petritype::{
-            Filter, MutateWhereEdge, NetBuilder, SnapshotEdge, TakeEdge, TakeWhereEdge,
-        };
+    fn a_reach_says_what_its_body_removes_in_process_and_over_the_wire() {
+        use crate::remote::testing::conformance_net;
 
-        // `Load` takes an order and gives its body the courier the order
-        // names; `Send` reads a courier in the yard's bay, a port, and takes
-        // the order that names it. In process and remote.
-        let mut yard = NetBuilder::new();
-        let bay = yard.place::<String>("Bay");
-        yard.keys(bay, ["name"], |name: &String| [name.as_str().into()]);
-        yard.port(bay);
-        let yard = yard.build().expect("a yard");
-        let mut b = NetBuilder::new();
-        let couriers = b.place::<String>("Couriers");
-        let orders = b.place::<(String, String)>("Orders");
-        let done = b.place::<String>("Done");
-        b.keys(couriers, ["name"], |name: &String| [name.as_str().into()]);
-        b.keys(orders, ["courier"], |(_, courier): &(String, String)| {
-            [courier.as_str().into()]
-        });
-        let yard = b.subnet_place("Yard", yard);
-        let bay = b.port_of::<String>(yard, "Bay");
-        b.transition(
-            "Load",
-            (
-                TakeEdge(orders),
-                MutateWhereEdge(
-                    couriers,
-                    Filter::new().key_is_input("name", orders, "courier"),
+        let says = |name: &str, rows: &[(&str, &str)]| {
+            let (built, remote) = conformance_net(name);
+            for net in [NetView::of_local(&built), NetView::of_remote(&remote)] {
+                for (transition, row) in rows {
+                    let id = net
+                        .transitions()
+                        .into_iter()
+                        .find(|summary| summary.name == *transition)
+                        .unwrap_or_else(|| panic!("{name} declares {transition}"))
+                        .id;
+                    assert_rows(&net, Selection::Transition(id), &[row]);
+                }
+            }
+        };
+        says(
+            "trays",
+            &[
+                ("Hand Over", "unit from Field: takes one, reaches Orders In"),
+                (
+                    "Collect",
+                    "unit from Field: takes one, reaches Shots Out (removes 1 or more)",
                 ),
-            ),
-            (done,),
-            |(item, _): (String, String), _: &mut String| (item,),
+                (
+                    "Change Order",
+                    "unit from Field: takes one, reaches Orders In (removes 1)",
+                ),
+            ],
         );
-        b.transition(
-            "Send",
-            (
-                SnapshotEdge(bay),
-                TakeWhereEdge(orders, Filter::new().key_is_input("courier", bay, "name")),
-            ),
-            (done,),
-            |_: String, (item, _): (String, String)| (item,),
+        says(
+            "transit",
+            &[
+                (
+                    "Alight Central",
+                    "vehicle from Central: takes one, reaches Door (removes 1)",
+                ),
+                (
+                    "Arrive",
+                    "vehicle from In Transit: takes one, reaches Doors Closed (removes any \
+                     number), Doors Open, Announcements",
+                ),
+            ],
         );
-        let depot = b.build().expect("the depot builds");
-        let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 2, "runtime": "rust", "net": "depot", "generation": 1,
-            "marking_version": 3, "running": false,
-            "topology": {
-                "places": [
-                    {"name": "Couriers", "key_names": ["name"]},
-                    {"name": "Orders", "key_names": ["courier"]},
-                    {"name": "Done"},
-                    {"name": "Yard", "subnet": true,
-                     "ports": [{"name": "Bay", "key_names": ["name"]}]},
-                ],
-                "transitions": [{"name": "Load"}, {"name": "Send"}],
-                "edges": [
-                    {"place": "Orders", "transition": "Load", "direction": "in", "kind": "take"},
-                    {"place": "Couriers", "transition": "Load", "direction": "in",
-                     "kind": "mutate_where",
-                     "filter": {"clauses": [
-                         {"key": "name", "input": {"place": "Orders", "key": "courier"}}]}},
-                    {"place": "Done", "transition": "Load", "direction": "out"},
-                    {"place": "Yard", "port": "Bay", "transition": "Send", "direction": "in",
-                     "kind": "snapshot"},
-                    {"place": "Orders", "transition": "Send", "direction": "in",
-                     "kind": "take_where",
-                     "filter": {"clauses": [
-                         {"key": "courier",
-                          "input": {"place": "Yard", "port": "Bay", "key": "name"}}]}},
-                    {"place": "Done", "transition": "Send", "direction": "out"},
-                ],
-            },
-        }));
-        for net in [NetView::of_local(&depot), NetView::of_remote(&remote)] {
-            // The source a place of the net's own, by its name; a port by
-            // its pair.
-            assert_rows(
-                &net,
-                Selection::Place(couriers.id()),
-                &["Load (MutateWhere name = Orders.courier)"],
-            );
-            assert_rows(
-                &net,
-                Selection::Place(orders.id()),
-                &["Load (Take)", "Send (TakeWhere courier = Yard/Bay.name)"],
-            );
-            assert_rows(
-                &net,
-                Selection::Transition(TransitionId::new(0)),
-                &[
-                    "Orders (Take)",
-                    "Couriers (MutateWhere name = Orders.courier)",
-                ],
-            );
-            assert_rows(
-                &net,
-                Selection::Transition(TransitionId::new(1)),
-                &[
-                    "Bay (Snapshot)",
-                    "Orders (TakeWhere courier = Yard/Bay.name)",
-                ],
-            );
-        }
+    }
+
+    /// Every form a removal takes, in the panel's words: an exact number, a
+    /// least and a most, a least alone, and none needed.
+    #[test]
+    fn a_removal_is_said_in_the_rules_words() {
+        let entry = |removes| ReachSummary::new("Log", None, None, removes);
+        let range = |at_least, at_most| Some(Removal::Range { at_least, at_most });
+        let said: Vec<String> = [
+            None,
+            Some(Removal::Exactly(2)),
+            range(0, Some(2)),
+            range(1, None),
+            range(0, None),
+        ]
+        .into_iter()
+        .map(|removes| reach_text(&entry(removes)))
+        .collect();
+        assert_eq!(
+            said,
+            [
+                "Log",
+                "Log (removes 2)",
+                "Log (removes 0 to 2)",
+                "Log (removes 1 or more)",
+                "Log (removes any number)",
+            ]
+        );
     }
 
     #[test]
@@ -2984,7 +4388,7 @@ mod tests {
                 &NetView::of_remote(&remote),
                 selection,
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 filter,
@@ -3002,7 +4406,7 @@ mod tests {
             "Tokens",
             "#0 Robin",
             "#1 Fox",
-            "Migrate (TakeWhere class in {Bird})",
+            "species to Migrate: takes one where class = \"Bird\"",
         ] {
             assert!(shown.contains(&row), "no {row:?} in {shown:?}");
         }
@@ -3047,9 +4451,66 @@ mod tests {
         assert!(!shown.contains(&"Robin") && !shown.contains(&"Label"));
 
         let transition = rows(Selection::Transition(TransitionId::new(0)), &mammals);
-        assert!(texts(&transition).contains(&"Forest (TakeWhere class in {Bird})"));
+        assert!(
+            texts(&transition).contains(&"species from Forest: takes one where class = \"Bird\"")
+        );
         let overview = rows(Selection::None, &mammals);
-        assert!(texts(&overview).contains(&"token filter: class in {Mammal}"));
+        assert!(texts(&overview).contains(&"token filter: class in {\"Mammal\"}"));
+    }
+
+    /// A key that is a number with a fraction is shown as a number with
+    /// its point, as a filter's text writes one (`20.0`, never `20`), from
+    /// a remote net as from a net in process.
+    #[test]
+    fn a_key_with_a_fraction_is_shown_as_a_number() {
+        use crate::remote::testing::{live_on, zoo};
+        use petritype::NetBuilder;
+        use serde_json::json;
+
+        let fox = Selection::Token {
+            place: PlaceId::new(0),
+            token: TokenId::new(1),
+        };
+        let rows = |net: &NetView, remote: Option<&RemoteNet>| {
+            let rows = panel_rows(
+                net,
+                fox.clone(),
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                remote.map(Inners::Remote),
+                0,
+            );
+            texts(&rows)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        for (weight, row) in [(6.5, "weight: 6.5"), (20.0, "weight: 20.0")] {
+            let mut state = zoo();
+            state["topology"]["places"][0]["keys"] = json!([
+                {"name": "species", "kind": "string"}, {"name": "class", "kind": "string"},
+                {"name": "weight", "kind": "real"},
+            ]);
+            state["marking"]["places"]["Forest"]["tokens"][1]["keys"]["weight"] = json!(weight);
+            let (remote, _handle) = live_on(state);
+            let shown = rows(&NetView::of_remote(&remote), Some(&remote));
+            assert!(shown.contains(&row.to_string()), "{shown:?}");
+
+            let mut b = NetBuilder::new();
+            let forest = b.place::<(&'static str, f64)>("Forest");
+            b.key(forest, "weight", |(_, weight): &(&'static str, f64)| {
+                *weight
+            });
+            b.seed(forest, [("Robin", 0.02), ("Fox", weight)]);
+            let net = b.build().expect("the forest builds");
+            let shown = rows(&NetView::of_local(&net), None);
+            assert!(shown.contains(&row.to_string()), "{shown:?}");
+        }
     }
 
     #[test]
@@ -3065,7 +4526,7 @@ mod tests {
                 &NetView::of_remote(remote),
                 bus.clone(),
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 &TokenFilter::default(),
@@ -3101,7 +4562,7 @@ mod tests {
             .expect("peek");
         assert_eq!(
             shown[at + 1..at + 4],
-            ["Door: 3", "Seats: 0", "fireable: none"]
+            ["Door: 3", "Seats: 0", "enabled: none"]
         );
     }
 
@@ -3119,7 +4580,7 @@ mod tests {
             &net,
             Selection::None,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -3145,7 +4606,7 @@ mod tests {
                 token: TokenId::new(1),
             },
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -3167,7 +4628,7 @@ mod tests {
             net,
             Selection::None,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -3178,99 +4639,168 @@ mod tests {
         texts(&rows).into_iter().map(str::to_string).collect()
     }
 
-    /// The row that says whether a net is closed (DESIGN §3.17), right
+    /// The overview of a net in process whose observer has failed says so:
+    /// how many times, and the library's words for the last failure. The
+    /// net carries on, and nothing is said while none has failed. Its
+    /// executor is named, `blocking` for one whose frames wait for their
+    /// bodies.
+    #[test]
+    fn the_overview_says_that_an_observer_of_the_net_in_process_failed() {
+        use petritype::{Event, Launch, Lent, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let a = b.place::<u32>("A");
+        let out = b.place::<u32>("B");
+        b.seed(a, [1, 2]);
+        let t = b
+            .transition(
+                "Move",
+                (TakeArc::new(a).named("n"),),
+                (out.named("out").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let said = |net: &Net| -> Vec<String> {
+            overview(&NetView::of_local(net))
+                .into_iter()
+                .filter(|row| row.contains("observer"))
+                .collect()
+        };
+        assert_eq!(said(&net), Vec::<String>::new(), "none has failed");
+
+        net.observe(|event, _, _| {
+            assert!(!matches!(event, Event::Landed { .. }), "the drawing broke");
+        });
+        for _ in 0..2 {
+            net.fire_with(t, Launch::WAIT).expect("Move fires");
+        }
+        assert_eq!(net.count(out.id()), 2, "the net carries on");
+        let rows = said(&net);
+        assert_eq!(
+            rows.first().map(String::as_str),
+            Some("observers failed: 2 (what an observer draws may be wrong)")
+        );
+        assert!(
+            rows.get(1)
+                .is_some_and(|last| last.starts_with("last observer failure: ")
+                    && last.contains("the drawing broke")),
+            "{rows:?}"
+        );
+
+        let rows = panel_rows(
+            &NetView::of_local(&net),
+            Selection::None,
+            &FiringStats::default(),
+            (None, None),
+            RunMode::Idle,
+            Executor::Blocking,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        assert!(texts(&rows).contains(&"executor: blocking"));
+    }
+
+    /// The row that says whether a net is encapsulated (DESIGN §3.17), right
     /// after the counts in the overview: for a net in process from the
     /// core's answers, for a remote one from its topology, `port` and
-    /// `open`. A net is closed unless it declares itself open: a post that
-    /// marks its inbox a port is closed, the same declared open is open,
-    /// and a net that marks no port is closed, nothing from outside put
-    /// into it.
+    /// `exposed`. A net is encapsulated unless it declares itself exposed: a
+    /// post that marks its inbox a port is encapsulated, the same declared
+    /// exposed is exposed, and a net that marks no port is encapsulated,
+    /// nothing from outside put into it.
     #[test]
-    fn the_overview_says_whether_the_net_is_closed_or_open() {
+    fn the_overview_says_whether_the_net_is_encapsulated_or_exposed() {
         use crate::remote::testing::{city, live_on};
         use petritype::NetBuilder;
 
-        const CLOSED: &str = "closed: writes from outside land only at its ports";
-        const OPEN: &str = "open: declared open, writes from outside land at any place";
+        const ENCAPSULATED: &str = "encapsulated: writes from outside land only at its ports";
+        const EXPOSED: &str = "exposed: declared exposed, writes from outside land at any place";
         const NO_PORT: &str =
-            "closed: it marks no port, so nothing from outside can be put into it";
-        let after_edges = |rows: &[String]| -> String {
+            "encapsulated: it marks no port, so nothing from outside can be put into it";
+        let after_arcs = |rows: &[String]| -> String {
             let at = rows
                 .iter()
-                .position(|row| row.starts_with("edges: "))
-                .unwrap_or_else(|| panic!("no edges row: {rows:?}"));
+                .position(|row| row.starts_with("arcs: "))
+                .unwrap_or_else(|| panic!("no arcs row: {rows:?}"));
             rows[at + 1].clone()
         };
 
         // In process.
-        let post = |port: bool, open: bool| {
+        let post = |port: bool, exposed: bool| {
             let mut b = NetBuilder::new();
             let inbox = b.place::<String>("Inbox");
             b.place::<String>("Ledger");
             if port {
                 b.port(inbox);
             }
-            if open {
-                b.open();
+            if exposed {
+                b.exposed();
             }
             b.build().expect("a post")
         };
-        for (port, open, row) in [
-            (true, false, CLOSED),
-            (true, true, OPEN),
+        for (port, exposed, row) in [
+            (true, false, ENCAPSULATED),
+            (true, true, EXPOSED),
             (false, false, NO_PORT),
-            (false, true, OPEN),
+            (false, true, EXPOSED),
         ] {
-            let net = post(port, open);
+            let net = post(port, exposed);
             assert_eq!(
-                after_edges(&overview(&NetView::of_local(&net))),
+                after_arcs(&overview(&NetView::of_local(&net))),
                 row,
-                "port {port}, open {open}"
+                "port {port}, exposed {exposed}"
             );
         }
 
-        // Over a connection: the platform a port, then declared open too,
+        // Over a connection: the platform a port, then declared exposed too,
         // then neither.
         let mut state = city(0);
         state["topology"]["places"][1]["port"] = serde_json::json!(true);
-        let (closed, _handle) = live_on(state.clone());
-        assert_eq!(after_edges(&overview(&NetView::of_remote(&closed))), CLOSED);
-        state["topology"]["open"] = serde_json::json!(true);
-        let (open, _handle) = live_on(state);
-        assert_eq!(after_edges(&overview(&NetView::of_remote(&open))), OPEN);
+        let (encapsulated, _handle) = live_on(state.clone());
+        assert_eq!(
+            after_arcs(&overview(&NetView::of_remote(&encapsulated))),
+            ENCAPSULATED
+        );
+        state["topology"]["exposed"] = serde_json::json!(true);
+        let (exposed, _handle) = live_on(state);
+        assert_eq!(
+            after_arcs(&overview(&NetView::of_remote(&exposed))),
+            EXPOSED
+        );
         let (plain, _handle) = live_on(city(0));
-        assert_eq!(after_edges(&overview(&NetView::of_remote(&plain))), NO_PORT);
+        assert_eq!(after_arcs(&overview(&NetView::of_remote(&plain))), NO_PORT);
 
         // The net the canvas shows from the history says it too, from the
         // kept shape.
         let kept = texts(&kept_rows(
-            &NetView::of_remote(&closed),
+            &NetView::of_remote(&encapsulated),
             &Selection::None,
             Shield::None,
         ))
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-        assert_eq!(after_edges(&kept), CLOSED);
+        assert_eq!(after_arcs(&kept), ENCAPSULATED);
     }
 
     /// The side panel's net and a peek into a token's net say whether that
-    /// net is closed, each from the net's own topology over a connection
+    /// net is encapsulated, each from the net's own topology over a connection
     /// and from the core in process: the bus's cabin, its door a port, is
-    /// closed, and without the port closed with nothing from outside put
-    /// into it; a yard's three posts, one closed, one declared open and one
-    /// that marks no port, peeked into in process.
+    /// encapsulated, and without the port encapsulated with nothing from
+    /// outside put into it; a yard's three posts, one encapsulated, one
+    /// declared exposed and one that marks no port, peeked into in process.
     #[test]
-    fn the_side_panels_net_and_a_peek_say_whether_the_net_inside_is_closed() {
+    fn the_side_panels_net_and_a_peek_say_whether_the_net_inside_is_encapsulated() {
         use crate::local_views::LocalViews;
         use crate::remote::testing::{CABIN, answer, cabin, live_city};
         use petritype::{Net, NetBuilder};
 
-        const CLOSED: &str = "closed: writes from outside land only at its ports";
-        const OPEN: &str = "open: declared open, writes from outside land at any place";
+        const ENCAPSULATED: &str = "encapsulated: writes from outside land only at its ports";
+        const EXPOSED: &str = "exposed: declared exposed, writes from outside land at any place";
         const NO_PORT: &str =
-            "closed: it marks no port, so nothing from outside can be put into it";
-        let closed_cabin = || {
+            "encapsulated: it marks no port, so nothing from outside can be put into it";
+        let encapsulated_cabin = || {
             let mut cabin = cabin(2);
             cabin["topology"]["places"][0]["port"] = serde_json::json!(true);
             cabin
@@ -3281,15 +4811,15 @@ mod tests {
         let view = remote
             .open_inner(PlaceId::new(0), TokenId::new(1))
             .expect("opens");
-        answer(&handle, closed_cabin());
+        answer(&handle, encapsulated_cabin());
         remote.pump();
         let net = remote.inner_net_view(view).expect("live");
-        assert!(net.is_closed() && !net.is_open());
+        assert!(net.is_encapsulated() && !net.is_exposed());
         let rows = panel_rows(
             &net,
             Selection::None,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -3300,13 +4830,13 @@ mod tests {
         let shown = texts(&rows);
         assert_eq!(
             shown[..4],
-            ["Inner net", "places: 2", "transitions: 1", CLOSED],
+            ["Inner net", "places: 2", "transitions: 1", ENCAPSULATED],
             "{shown:?}"
         );
 
         // A peek into the bus's cabin, last after what can fire: with its
         // door a port, and as it comes, marking none.
-        for (state, row) in [(closed_cabin(), CLOSED), (cabin(2), NO_PORT)] {
+        for (state, row) in [(encapsulated_cabin(), ENCAPSULATED), (cabin(2), NO_PORT)] {
             let (mut remote, handle) = live_city(2);
             remote.peek(CABIN);
             answer(&handle, state);
@@ -3318,7 +4848,7 @@ mod tests {
                     token: TokenId::new(1),
                 },
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 &TokenFilter::default(),
@@ -3333,20 +4863,20 @@ mod tests {
                 .unwrap_or_else(|| panic!("no peek: {shown:?}"));
             assert_eq!(
                 shown[at + 1..at + 5],
-                ["Door: 2", "Seats: 0", "fireable: none", row]
+                ["Door: 2", "Seats: 0", "enabled: none", row]
             );
         }
 
         // In process: a yard of three posts, each peeked on the spot.
-        let post = |port: bool, open: bool| {
+        let post = |port: bool, exposed: bool| {
             let mut b = NetBuilder::new();
             let inbox = b.place::<String>("Inbox");
             b.place::<String>("Ledger");
             if port {
                 b.port(inbox);
             }
-            if open {
-                b.open();
+            if exposed {
+                b.exposed();
             }
             b.build().expect("a post")
         };
@@ -3360,7 +4890,7 @@ mod tests {
         let views = LocalViews::default();
         let tokens: Vec<TokenId> = net.tokens(yard.id()).map(|(token, _)| token).collect();
         assert_eq!(tokens.len(), 3);
-        for (token, row) in tokens.into_iter().zip([CLOSED, OPEN, NO_PORT]) {
+        for (token, row) in tokens.into_iter().zip([ENCAPSULATED, EXPOSED, NO_PORT]) {
             let rows = panel_rows(
                 &NetView::of_local(&net),
                 Selection::Token {
@@ -3368,7 +4898,7 @@ mod tests {
                     token,
                 },
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 &TokenFilter::default(),
@@ -3386,7 +4916,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("no peek: {shown:?}"));
             assert_eq!(
                 shown[at + 1..at + 4],
-                ["Inbox: 0", "Ledger: 0", "fireable: none"],
+                ["Inbox: 0", "Ledger: 0", "enabled: none"],
             );
             assert_eq!(shown[at + 4], row, "{token:?}");
         }
@@ -3397,31 +4927,32 @@ mod tests {
         let texts = texts(rows);
         let at = texts
             .iter()
-            .position(|row| row.starts_with("closed: ") || row.starts_with("open: "))
+            .position(|row| row.starts_with("encapsulated: ") || row.starts_with("exposed: "))
             .unwrap_or_else(|| panic!("no rule row: {texts:?}"));
         texts.get(at + 1).map(|row| row.to_string())
     }
 
     /// The shield row naming `net`.
     fn shield_by(net: &str) -> String {
-        format!("shielded by {net}, closed: the program and the runner write nothing into it")
+        format!("shielded by {net}, encapsulated: the program and the runner write nothing into it")
     }
 
     /// How an inner net of the nested test worlds is declared.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Kind {
-        /// Closed, its `Inbox` a port.
+        /// Encapsulated, its `Inbox` a port.
         Port,
-        /// Closed, marking no port.
+        /// Encapsulated, marking no port.
         NoPort,
-        /// Declared open.
-        Open,
+        /// Declared exposed.
+        Exposed,
     }
 
-    /// A world of three levels in process: the net in process, open or
-    /// not, holds in `Yard` a net, open or not, that holds in `Bay` a post
+    /// A world of three levels in process: the net in process, exposed or
+    /// not, holds in `Yard` a net, exposed or not, that holds in `Bay` a post
     /// of `kind`, with an `Inbox` and a `Ledger`.
-    fn three_levels(outer_open: bool, middle_open: bool, kind: Kind) -> petritype::Net {
+    #[cfg(feature = "serde")]
+    fn three_levels(outer_exposed: bool, middle_exposed: bool, kind: Kind) -> petritype::Net {
         use petritype::{Net, NetBuilder};
         let mut post = NetBuilder::new();
         let inbox = post.place::<String>("Inbox");
@@ -3431,22 +4962,22 @@ mod tests {
         if kind == Kind::Port {
             post.port(inbox);
         }
-        if kind == Kind::Open {
-            post.open();
+        if kind == Kind::Exposed {
+            post.exposed();
         }
         let post = post.build().expect("the post builds");
         let mut middle = NetBuilder::new();
         let bay = middle.place_nested::<Net>("Bay");
         middle.seed(bay, [post]);
-        if middle_open {
-            middle.open();
+        if middle_exposed {
+            middle.exposed();
         }
         let middle = middle.build().expect("the middle builds");
         let mut b = NetBuilder::new();
         let yard = b.place_nested::<Net>("Yard");
         b.seed(yard, [middle]);
-        if outer_open {
-            b.open();
+        if outer_exposed {
+            b.exposed();
         }
         b.build().expect("the world builds")
     }
@@ -3455,16 +4986,17 @@ mod tests {
     /// the inspector shows that rule: the canvas descended into the middle
     /// net, the side panel on the post inside it, and a peek into the post
     /// from the canvas; and none for the net in process. Each is the
-    /// nearest closed net around, as the library refuses the program: where
-    /// the row names a net, a write into the post through `nested_scope` is
-    /// `ClosedRefusal::Around` naming the same net, and where there is no
-    /// row the write lands (at its port, or anywhere for an open post), a
-    /// closed post that marks no port refusing it by its own rule.
+    /// nearest encapsulated net around, as the library refuses the program:
+    /// where the row names a net, a write into the post through `nested_scope`
+    /// is `EncapsulatedRefusal::Around` naming the same net, and where there is
+    /// no row the write lands (at its port, or anywhere for an exposed post),
+    /// an encapsulated post that marks no port refusing it by its own rule.
     #[cfg(feature = "serde")]
     #[test]
-    fn the_shield_row_names_the_nearest_closed_net_around_as_the_library_refuses_the_program() {
+    fn the_shield_row_names_the_nearest_encapsulated_net_around_as_the_library_refuses_the_program()
+    {
         use crate::local_views::LocalViews;
-        use petritype::{ClosedRefusal, NetError};
+        use petritype::{EncapsulatedRefusal, NetError};
 
         let (yard, bay) = (PlaceId::new(0), PlaceId::new(0));
         fn rows(
@@ -3477,7 +5009,7 @@ mod tests {
                 net,
                 selection,
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 &TokenFilter::default(),
@@ -3486,12 +5018,13 @@ mod tests {
                 0,
             )
         }
-        for outer_open in [false, true] {
-            for middle_open in [false, true] {
-                for kind in [Kind::Port, Kind::NoPort, Kind::Open] {
-                    let case =
-                        format!("outer open {outer_open}, middle open {middle_open}, {kind:?}");
-                    let mut net = three_levels(outer_open, middle_open, kind);
+        for outer_exposed in [false, true] {
+            for middle_exposed in [false, true] {
+                for kind in [Kind::Port, Kind::NoPort, Kind::Exposed] {
+                    let case = format!(
+                        "outer exposed {outer_exposed}, middle exposed {middle_exposed}, {kind:?}"
+                    );
+                    let mut net = three_levels(outer_exposed, middle_exposed, kind);
                     let middle_token = net.tokens(yard).next().expect("the middle").0;
                     let (middle_id, post_token) = {
                         let middle = &net.nested(yard, middle_token).expect("nets")[0].1;
@@ -3520,20 +5053,20 @@ mod tests {
                         net: &net,
                     };
                     let middle_name = views.breadcrumb(&net, middle_view).expect("a name");
-                    // The canvas on the middle net: shielded by a closed net
-                    // in process.
+                    // The canvas on the middle net: shielded by an encapsulated
+                    // net in process.
                     let canvas = inners.canvas();
-                    let expected = (!outer_open).then(|| shield_by("the net in process"));
+                    let expected = (!outer_exposed).then(|| shield_by("the net in process"));
                     assert_eq!(
                         after_own_rule(&rows(&canvas, Selection::None, None, inners)),
                         Some(expected.clone().unwrap_or_else(|| "fired: 0".to_string())),
                         "the canvas, {case}"
                     );
-                    // The post: shielded by the middle net if it is closed,
-                    // else by the net in process if that is.
-                    let around = if !middle_open {
+                    // The post: shielded by the middle net if it is
+                    // encapsulated, else by the net in process if that is.
+                    let around = if !middle_exposed {
                         Some((middle_name.clone(), format!("{middle_id:?}")))
-                    } else if !outer_open {
+                    } else if !outer_exposed {
                         Some(("the net in process".to_string(), format!("{:?}", net.id())))
                     } else {
                         None
@@ -3565,10 +5098,10 @@ mod tests {
                     // The library agrees. The program's put into the post,
                     // at its port, or at a place of an open one: refused
                     // with `Around` naming the net the row names, or taken.
-                    // A closed post that marks no port refuses every put by
-                    // its own rule first, so its import, which writes every
+                    // An encapsulated post that marks no port refuses every put
+                    // by its own rule first, so its import, which writes every
                     // place, is what the shield refuses there.
-                    let target = if kind == Kind::Open {
+                    let target = if kind == Kind::Exposed {
                         "Ledger"
                     } else {
                         "Inbox"
@@ -3586,8 +5119,8 @@ mod tests {
                         .flatten()
                         .expect("both scopes reach the post");
                     let around_of = |error: &NetError| match error {
-                        NetError::ClosedNet {
-                            why: ClosedRefusal::Around { net },
+                        NetError::EncapsulatedNet {
+                            why: EncapsulatedRefusal::Around { net },
                             ..
                         } => Some(net.clone()),
                         _ => None,
@@ -3601,8 +5134,8 @@ mod tests {
                             assert_eq!(imported, Some(Some(library.clone())), "the import, {case}");
                             match (&put, kind) {
                                 (
-                                    Err(NetError::ClosedNet {
-                                        why: ClosedRefusal::NotAPort,
+                                    Err(NetError::EncapsulatedNet {
+                                        why: EncapsulatedRefusal::NotAPort,
                                         ..
                                     }),
                                     Kind::NoPort,
@@ -3617,13 +5150,13 @@ mod tests {
                             assert_eq!(imported, None, "the import lands, {case}");
                             match (&put, kind) {
                                 (
-                                    Err(NetError::ClosedNet {
-                                        why: ClosedRefusal::NotAPort,
+                                    Err(NetError::EncapsulatedNet {
+                                        why: EncapsulatedRefusal::NotAPort,
                                         ..
                                     }),
                                     Kind::NoPort,
                                 ) => {}
-                                (Ok(_), Kind::Port | Kind::Open) => {}
+                                (Ok(_), Kind::Port | Kind::Exposed) => {}
                                 (got, _) => panic!("{case}: {got:?}"),
                             }
                         }
@@ -3634,71 +5167,78 @@ mod tests {
     }
 
     /// The top of a three-level world over a connection: `transit`,
-    /// declared open or not, holding in `Depot` the bus (token 1) that
+    /// declared exposed or not, holding in `Depot` the bus (token 1) that
     /// carries `cabin` (nested id 7), which holds in `Racks` a bag (token
     /// 3) that carries `luggage` (nested id 9).
-    fn remote_levels(outer_open: bool) -> serde_json::Value {
+    fn remote_levels(outer_exposed: bool) -> serde_json::Value {
         let mut state = crate::remote::testing::city(1);
-        if outer_open {
-            state["topology"]["open"] = serde_json::json!(true);
+        if outer_exposed {
+            state["topology"]["exposed"] = serde_json::json!(true);
         }
         state
     }
 
-    /// The cabin of [`remote_levels`], declared open or not, its bag in
+    /// The cabin of [`remote_levels`], declared exposed or not, its bag in
     /// `Racks` carrying the luggage.
-    fn remote_cabin(open: bool) -> serde_json::Value {
+    fn remote_cabin(exposed: bool) -> serde_json::Value {
+        use crate::remote::testing::no_progress;
         use serde_json::json;
         let mut cabin = json!({
-            "protocol_version": 2, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
             "nested_id": "7", "template": "Cabin",
             "topology": {
-                "places": [{"name": "Racks", "nested": true, "stepping": "inner_first"}],
+                "places": [{"name": "Racks", "type_name": null, "serializable": false,
+                            "nested": true, "stepping": "inner_first"}],
                 "transitions": [],
-                "edges": [],
+                "arcs": [],
+                "tie_break": "first_declared",
             },
             "marking": {"places": {"Racks": {"count": 1, "tokens": [{"id": "3", "label": "Bag",
                 "nets": [{"name": "luggage", "nested_id": "9",
                           "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                                    {"place": "Racks", "token": "3", "net": "luggage"}],
                           "count": 0}]}]}}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
-        if open {
-            cabin["topology"]["open"] = json!(true);
+        if exposed {
+            cabin["topology"]["exposed"] = json!(true);
         }
         cabin
     }
 
     /// The luggage of [`remote_levels`], of `kind`.
     fn remote_luggage(kind: Kind) -> serde_json::Value {
+        use crate::remote::testing::{no_progress, place};
         use serde_json::json;
         let mut luggage = json!({
-            "protocol_version": 2, "runtime": "rust", "net": "luggage", "generation": 1,
+            "protocol_version": 3, "runtime": "rust", "net": "luggage", "generation": 1,
             "marking_version": 2, "running": false,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                      {"place": "Racks", "token": "3", "net": "luggage"}],
             "nested_id": "9",
-            "topology": {"places": [{"name": "Inbox", "port": kind == Kind::Port},
-                                    {"name": "Ledger"}],
-                         "transitions": [], "edges": []},
+            "topology": {"places": [{"name": "Inbox", "type_name": null, "serializable": false,
+                                     "port": kind == Kind::Port},
+                                    place("Ledger")],
+                         "transitions": [], "arcs": [], "tie_break": "first_declared"},
             "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
-        if kind == Kind::Open {
-            luggage["topology"]["open"] = json!(true);
+        if kind == Kind::Exposed {
+            luggage["topology"]["exposed"] = json!(true);
         }
         luggage
     }
 
     /// The shield row over a connection, from each net's own topology: the
     /// canvas descended into the cabin, shielded by `transit` when that is
-    /// closed; the luggage in the side panel and peeked into from the
-    /// cabin, after its own row, shielded by the cabin when it is closed,
-    /// by `transit` two levels up when only the cabin is open, and not at
-    /// all when both are open; and `transit` itself never.
+    /// encapsulated; the luggage in the side panel and peeked into from the
+    /// cabin, after its own row, shielded by the cabin when it is encapsulated,
+    /// by `transit` two levels up when only the cabin is exposed, and not at
+    /// all when both are exposed; and `transit` itself never.
     #[test]
-    fn over_a_connection_the_shield_row_names_the_nearest_closed_net_around() {
+    fn over_a_connection_the_shield_row_names_the_nearest_encapsulated_net_around() {
         use crate::remote::testing::{answer, live_on};
         let (racks, bag) = (PlaceId::new(0), TokenId::new(3));
         let rows = |net: &NetView, selection, inner, remote: &RemoteNet| {
@@ -3706,7 +5246,7 @@ mod tests {
                 net,
                 selection,
                 &FiringStats::default(),
-                None,
+                (None, None),
                 RunMode::Idle,
                 Executor::Threads,
                 &TokenFilter::default(),
@@ -3715,12 +5255,13 @@ mod tests {
                 0,
             )
         };
-        for outer_open in [false, true] {
-            for middle_open in [false, true] {
-                for kind in [Kind::Port, Kind::NoPort, Kind::Open] {
-                    let case =
-                        format!("outer open {outer_open}, middle open {middle_open}, {kind:?}");
-                    let (mut remote, handle) = live_on(remote_levels(outer_open));
+        for outer_exposed in [false, true] {
+            for middle_exposed in [false, true] {
+                for kind in [Kind::Port, Kind::NoPort, Kind::Exposed] {
+                    let case = format!(
+                        "outer exposed {outer_exposed}, middle exposed {middle_exposed}, {kind:?}"
+                    );
+                    let (mut remote, handle) = live_on(remote_levels(outer_exposed));
                     let loaded = after_own_rule(&rows(
                         &NetView::of_remote(&remote),
                         Selection::None,
@@ -3730,7 +5271,7 @@ mod tests {
                     assert_eq!(loaded.as_deref(), Some("fired: 0"), "transit, {case}");
 
                     assert!(remote.descend(PlaceId::new(0), TokenId::new(1)), "{case}");
-                    answer(&handle, remote_cabin(middle_open));
+                    answer(&handle, remote_cabin(middle_exposed));
                     remote.pump();
                     let cabin_view = remote.canvas_net().expect("descended");
                     let canvas = after_own_rule(&rows(
@@ -3739,16 +5280,16 @@ mod tests {
                         None,
                         &remote,
                     ));
-                    let expected = (!outer_open).then(|| shield_by("transit"));
+                    let expected = (!outer_exposed).then(|| shield_by("transit"));
                     assert_eq!(
                         canvas,
                         Some(expected.unwrap_or_else(|| "fired: 0".to_string())),
                         "the canvas, {case}"
                     );
 
-                    let around = if !middle_open {
+                    let around = if !middle_exposed {
                         Some(shield_by("Depot/#1/cabin"))
-                    } else if !outer_open {
+                    } else if !outer_exposed {
                         Some(shield_by("transit"))
                     } else {
                         None
@@ -3814,7 +5355,7 @@ mod tests {
             &net,
             Selection::None,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -3826,12 +5367,13 @@ mod tests {
     }
 
     /// The rows of `selection` on a net in process, as text.
-    fn local_rows(net: &petritype::Net, selection: Selection) -> Vec<String> {
+    /// The rows of the panel for `selection` of `net`, from any source.
+    fn rows_of(net: &NetView, selection: Selection) -> Vec<String> {
         let rows = panel_rows(
-            &NetView::of_local(net),
+            net,
             selection,
             &FiringStats::default(),
-            None,
+            (None, None),
             RunMode::Idle,
             Executor::Threads,
             &TokenFilter::default(),
@@ -3842,33 +5384,688 @@ mod tests {
         texts(&rows).into_iter().map(str::to_string).collect()
     }
 
-    /// A transition's priority as the net in process gives it: a number as
-    /// it is, an infinity too, and a `NaN`, which no choice can rank, with
-    /// what it does to a step.
+    /// What the inspector and the tooltip say of who holds a token.
+    fn held_rows(rows: &[String]) -> Vec<&str> {
+        rows.iter()
+            .map(String::as_str)
+            .filter(|row| row.starts_with("held by "))
+            .collect()
+    }
+
+    /// A token a firing in flight reads is never free: the inspector and the
+    /// tooltip say which firing holds it, until it lands, in process and
+    /// over the wire, a firing of another net named with its net.
     #[test]
-    fn a_nan_priority_says_that_a_step_by_priority_fails() {
-        use petritype::{NetBuilder, TakeEdge};
+    fn a_token_a_firing_holds_says_which_firing_holds_it() {
+        use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
+
+        use crate::controls::token_tip;
+        use crate::remote::testing::{city, live_on};
+
+        // In process: Look reads the light, its body held at a gate.
+        let gate = crate::gate::Gate::default();
+        let looking = gate.clone();
+        let mut b = NetBuilder::new();
+        let light = b.place::<u32>("Light");
+        let looks = b.place::<u32>("Looks");
+        b.seed(light, [1]);
+        b.seed(looks, [2]);
+        let look = b
+            .transition(
+                "Look",
+                (
+                    TakeArc::new(looks).named("look"),
+                    ReadArc::new(light).named("light"),
+                ),
+                (),
+                move |_: Lent<u32>, _: &u32| looking.wait(),
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let token = net.tokens(light.id()).next().expect("the light").0;
+        let selected = Selection::Token {
+            place: light.id(),
+            token,
+        };
+        assert!(
+            held_rows(&local_rows(&net, selected.clone())).is_empty(),
+            "free"
+        );
+        let firing = net.fire(look).expect("Look launches").expect("named");
+        let held = format!("held by firing {} of Look", firing.id().get());
+        assert_eq!(
+            held_rows(&local_rows(&net, selected.clone())),
+            [held.as_str()]
+        );
+        assert_eq!(
+            token_tip(&NetView::of_local(&net), None, light.id(), token, "1"),
+            format!("1\n{held}")
+        );
+        gate.open();
+        net.wait(&[firing]).expect("of this net");
+        assert!(
+            held_rows(&local_rows(&net, selected)).is_empty(),
+            "landed: free"
+        );
+
+        // Over the wire: as the state's token entry names its holders.
+        let mut state = city(2);
+        state["marking"]["places"]["Platform@Depot"]["tokens"][0]["held_by"] = serde_json::json!([{"firing": 4, "transition": "Board Depot"},
+                               {"firing": 2, "transition": "Sit", "nested_id": "7"}]);
+        let (remote, _handle) = live_on(state);
+        let platform = Selection::Token {
+            place: petritype::PlaceId::new(1),
+            token: petritype::TokenId::new(2),
+        };
+        let rows = rows_of(&NetView::of_remote(&remote), platform);
+        assert_eq!(
+            held_rows(&rows),
+            [
+                "held by firing 4 of Board Depot",
+                "held by firing 2 of Sit in net 7"
+            ]
+        );
+        assert_eq!(
+            token_tip(
+                &NetView::of_remote(&remote),
+                None,
+                petritype::PlaceId::new(1),
+                petritype::TokenId::new(2),
+                "\"Dan\""
+            ),
+            "\"Dan\"\nheld by firing 4 of Board Depot (and 1 more)"
+        );
+    }
+
+    /// What the hover and the inspector say a row of reading external state
+    /// means.
+    const READS_OUTSIDE: &str = "its guard, a filter or its priority reads what the net does not \
+                                 hold, so the net asks again rather than keeping the answer";
+
+    /// A transition's firings in flight are said each by its id with its
+    /// time so far, counted from its launch as the state gives it, for a
+    /// firing launched before the viewer joined too; and one that declares
+    /// it reads external state says what and how often, in process and
+    /// over the wire, in the words of its box's row and its hover.
+    #[test]
+    fn a_transition_says_its_firings_in_flight_with_their_time_and_what_external_it_reads() {
+        use std::time::Duration;
+
+        use petritype::{ExternalState, Lent, NetBuilder, TakeArc};
+
+        use crate::remote::testing::{city, live_on};
+
+        let mut state = city(2);
+        state["transitions"]["Board Depot"]["in_flight"] = serde_json::json!([
+            {"firing": 7, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []},
+            {"firing": 9, "launched_at": "2026-12-08T10:00:02.800Z", "tokens": []}
+        ]);
+        state["topology"]["transitions"][0]["reads_external_state"] =
+            serde_json::json!({"what": "the timetable", "recheck_every": 0.25});
+        let (remote, _handle) = live_on(state);
+        let view = NetView::of_remote(&remote);
+        let board = TransitionId::new(0);
+        let now = crate::clock::parse("2026-12-08T10:00:03.200Z").expect("a time");
+        assert_eq!(
+            in_flight_text(&view, (board, 1), now),
+            "in flight: firing 7, 3.2 s; firing 9, 0.4 s"
+        );
+        let rows = rows_of(&view, Selection::Transition(board));
+        assert!(
+            rows.contains(&format!(
+                "reads external state: the timetable, rechecked every 250ms: {READS_OUTSIDE}"
+            )),
+            "{rows:?}"
+        );
+
+        // In process: none in flight, and a declaration alone.
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        let tick = b
+            .transition(
+                "Tick",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .reads_external_state(ExternalState::new())
+            .id();
+        let net = b.build().expect("the net builds");
+        let rows = local_rows(&net, Selection::Transition(tick));
+        assert!(rows.contains(&"in flight: no".into()), "{rows:?}");
+        assert!(
+            rows.contains(&format!("reads external state: {READS_OUTSIDE}")),
+            "{rows:?}"
+        );
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        let tick = b
+            .transition(
+                "Tick",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .reads_external_state(ExternalState::new().recheck_every(Duration::from_secs(2)))
+            .id();
+        let net = b.build().expect("the net builds");
+        assert!(
+            local_rows(&net, Selection::Transition(tick)).contains(&format!(
+                "reads external state, rechecked every 2s: {READS_OUTSIDE}"
+            ))
+        );
+    }
+
+    /// B3, C4: the inspector tells a timed transition since when it has
+    /// been enabled and when it is due, its box's rows of timing and
+    /// net-time deadline with what each means, as the hover does, and a
+    /// firing reserved with the instant it was due, counted on the net's
+    /// clock, which stands still.
+    #[test]
+    fn a_timed_transition_says_since_when_it_is_enabled_when_due_and_its_firings_instants() {
+        use crate::remote::testing::bakery_net;
+
+        let mut net = bakery_net(0.0);
+        let stir = TransitionId::new(2);
+        let rows = local_rows(&net, Selection::Transition(stir));
+        for row in [
+            "enabled since 06:00, due 06:10",
+            "every 30min from 2026-12-12T06:10:00.000Z: timing: due then, counted from the \
+             instant it became enabled, and firable no sooner",
+        ] {
+            assert!(rows.contains(&row.to_string()), "{row}: {rows:?}");
+        }
+        let proof = local_rows(&net, Selection::Transition(TransitionId::new(4)));
+        assert!(
+            proof.contains(
+                &"lands by after <proving>: net-time deadline: each firing must have landed by \
+                  then, counted from its launch, or it fails"
+                    .to_string()
+            ),
+            "{proof:?}"
+        );
+        net.advance().expect("to 06:10");
+        net.fire(None).expect("fires").expect("Stir");
+        net.advance().expect("to 06:30");
+        let open = net.fire(None).expect("fires").expect("Open");
+        let rows = local_rows(&net, Selection::Transition(TransitionId::new(3)));
+        let reserved = format!("reserved: firing {}, 0.0 s, due 06:30", open.id().get());
+        assert!(rows.contains(&reserved), "{reserved}: {rows:?}");
+    }
+
+    /// A heartbeat is said by its four counts and the firing that has run
+    /// longest, with its net when that is a net inside, its time counted
+    /// from its launch.
+    #[test]
+    fn a_heartbeat_is_said_by_its_counts_and_its_longest_firing() {
+        let beat = crate::remote::Heartbeat::of(
+            (2, 3, 1),
+            1,
+            Some(
+                serde_json::from_value(serde_json::json!({
+                    "firing": 7, "transition": "Sort", "launched_at": "2026-12-08T10:00:00.000Z",
+                    "path": [{"place": "Depot", "token": "17", "net": "cabin"}], "nested_id": "3"
+                }))
+                .expect("a longest firing"),
+            ),
+            42,
+        );
+        let now = crate::clock::parse("2026-12-08T10:00:12.000Z").expect("a time");
+        assert_eq!(
+            heartbeat_rows(&beat, now),
+            [
+                "reserved: 2, in flight: 3, between tries: 1, abandoned: 1",
+                "longest: firing 7 of Sort in Depot/#17/cabin, 12 s"
+            ]
+        );
+        let idle = crate::remote::Heartbeat::of((0, 0, 0), 0, None, 42);
+        assert_eq!(
+            heartbeat_rows(&idle, now),
+            ["reserved: 0, in flight: 0, between tries: 0, abandoned: 0"]
+        );
+    }
+
+    /// A transition that waits for its launch says so, and lists its
+    /// firings reserved, each by its id with how long it has been reserved,
+    /// counted from its reservation, as its firings in flight are listed;
+    /// every transition says its four counts in place of the times it
+    /// fired, in process and over the wire.
+    #[test]
+    fn a_transition_says_its_reservations_with_their_time_and_its_four_counts() {
+        use petritype::control::Value;
+        use petritype::{Launch, Lent, NetBuilder, TakeArc};
+
+        use crate::remote::testing::{city, live_on};
+
         let mut b = NetBuilder::new();
         let inbox = b.place::<u32>("Inbox");
+        b.seed(inbox, [1, 2, 3]);
+        let approve = b
+            .transition(
+                "Approve",
+                (TakeArc::new(inbox).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .auto_concurrency(3)
+            .waits_for_launch()
+            .id();
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(inbox).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let rows = local_rows(&net, Selection::Transition(approve));
+        assert!(rows.contains(&WAITS_FOR_LAUNCH_ROW.into()), "{rows:?}");
+        assert!(rows.contains(&"reserved: no".into()), "{rows:?}");
+        let first = net.fire(approve).expect("reserves").expect("named");
+        let second = net.fire(approve).expect("reserves").expect("named");
+        net.launch_with(first.id(), Value::None, Launch::WAIT)
+            .expect("launched");
+        let rows = local_rows(&net, Selection::Transition(approve));
+        let reserved = format!("reserved: firing {}, ", second.id().get());
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with(&reserved) && row.ends_with(" s")),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"in flight: no".into()), "{rows:?}");
+        assert!(
+            rows.contains(&"firings: 2 reserved, 1 launched, 1 landed, 0 failed".into()),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.starts_with("times fired")),
+            "{rows:?}"
+        );
+        let rows = local_rows(&net, Selection::Transition(work));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.starts_with("waits for its launch") || row.starts_with("reserved")),
+            "Work does not wait: {rows:?}"
+        );
+        assert!(
+            rows.contains(&"firings: 0 reserved, 0 launched, 0 landed, 0 failed".into()),
+            "{rows:?}"
+        );
+
+        // Over the wire, as the state lists them and counts them.
+        let mut state = city(2);
+        state["topology"]["transitions"][0]["waits_for_launch"] = serde_json::json!(true);
+        state["transitions"]["Board Depot"]["reserved"] = serde_json::json!([
+            {"firing": 4, "reserved_at": "2026-12-08T10:00:00.000Z", "tokens": []}
+        ]);
+        state["transitions"]["Board Depot"]["counts"] =
+            serde_json::json!({"reserved": 5, "launched": 4, "landed": 3, "failed": 1});
+        let (remote, _handle) = live_on(state);
+        let view = NetView::of_remote(&remote);
+        let board = TransitionId::new(0);
+        let now = crate::clock::parse("2026-12-08T10:00:03.200Z").expect("a time");
+        assert_eq!(
+            reserved_text(&view, board, now).as_deref(),
+            Some("reserved: firing 4, 3.2 s")
+        );
+        let rows = rows_of(&view, Selection::Transition(board));
+        assert!(rows.contains(&WAITS_FOR_LAUNCH_ROW.into()), "{rows:?}");
+        assert!(
+            rows.contains(&"firings: 5 reserved, 4 launched, 3 landed, 1 failed".into()),
+            "{rows:?}"
+        );
+    }
+
+    /// A transition drawn with a firing reserved says so as its state, and
+    /// offers Launch under its reservations, which launches the oldest of
+    /// them with no value, in the net in process; a read-only view sends
+    /// nothing. With nothing reserved there is no Launch, and a launch the
+    /// net refuses is said in the library's words, with the protocol's code.
+    #[test]
+    fn launch_in_the_inspector_launches_the_oldest_reservation_and_a_read_only_view_sends_nothing()
+    {
+        use std::time::Duration;
+
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::Pace;
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let done = b.place::<u32>("Done");
+        b.seed(inbox, [1, 2]);
+        let approve = b
+            .transition(
+                "Approve",
+                (TakeArc::new(inbox).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .auto_concurrency(2)
+            .waits_for_launch()
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let first = net.fire(approve).expect("reserves").expect("named");
+        let second = net.fire(approve).expect("reserves").expect("named");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(ViewMode::ReadOnly)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .init_resource::<OuterNotes>()
+            .add_systems(
+                Update,
+                (press_launch_buttons, refresh_panel.after(ThumbnailSystems)),
+            );
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        *app.world_mut().resource_mut::<Selection>() = Selection::Transition(approve);
+        app.update();
+        app.update();
+        let rows = drawn_rows(&mut app);
+        assert!(
+            rows.contains(&format!("state: {}", crate::controls::RESERVED_LINE)),
+            "{rows:?}"
+        );
+        let reserved = |app: &App| {
+            app.world()
+                .resource::<NetRes>()
+                .0
+                .firings_reserved()
+                .into_iter()
+                .map(|each| each.firing)
+                .collect::<Vec<_>>()
+        };
+        let press = |app: &mut App| {
+            let mut buttons = app
+                .world_mut()
+                .query_filtered::<&mut Interaction, With<LaunchButton>>();
+            let mut pressed = 0;
+            for mut interaction in buttons.iter_mut(app.world_mut()) {
+                *interaction = Interaction::None;
+                *interaction = Interaction::Pressed;
+                pressed += 1;
+            }
+            app.update();
+            app.update();
+            pressed
+        };
+        let buttons = |app: &mut App| {
+            app.world_mut()
+                .query::<&LaunchButton>()
+                .iter(app.world())
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(buttons(&mut app), [LaunchButton(None, approve)]);
+
+        assert_eq!(press(&mut app), 1);
+        assert_eq!(
+            reserved(&app),
+            [first.id(), second.id()],
+            "read-only: nothing sent"
+        );
+
+        app.insert_resource(ViewMode::Interactive);
+        assert_eq!(press(&mut app), 1);
+        assert_eq!(reserved(&app), [second.id()], "the oldest launched");
+        assert_eq!(app.world().resource::<NetRes>().0.count(done.id()), 1);
+        assert_eq!(press(&mut app), 1);
+        assert!(reserved(&app).is_empty());
+        app.update();
+        assert!(buttons(&mut app).is_empty(), "nothing reserved, no Launch");
+        assert!(drawn_rows(&mut app).contains(&"reserved: no".into()));
+
+        let refused = app
+            .world_mut()
+            .run_system_once(move |mut net: NetEvents| net.launch(None, approve))
+            .expect("the system runs")
+            .expect("refused");
+        assert_eq!(refused.code, "not_reserved");
+        assert!(
+            refused.message.contains("transition \"Approve\"")
+                && refused.message.contains("has no firing reserved"),
+            "{}",
+            refused.message
+        );
+    }
+
+    /// The inspector's launch reaches a net inside as the program does: in
+    /// process through the scopes to the net an inner view shows, refused
+    /// `held_by_firing` while a firing holds that net's token; over the
+    /// wire as `launch {transition}` with the view's nested id, a refusal
+    /// handed over with the net's code and words, and nothing sent in a
+    /// read-only view.
+    #[test]
+    fn a_launch_reaches_a_net_inside_through_its_view_in_process_and_over_the_wire() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::{Lent, Net, NetBuilder, TakeArc};
+
+        use crate::local_views::LocalViews;
+        use crate::mirror::NetRes;
+        use crate::remote::testing::{CABIN, answer, cabin, live_city};
+
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        let done = inner.place::<u32>("Done");
+        inner.seed(todo, [1]);
+        let approve = inner
+            .transition(
+                "Approve",
+                (TakeArc::new(todo).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .waits_for_launch()
+            .id();
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let desk = b.place_nested::<Net>("Desk");
+        let shipped = b.place_nested::<Net>("Shipped");
+        b.seed(desk, [inner.build().expect("the inner net builds")]);
+        b.stepping(desk, petritype::Stepping::Passive);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(desk).named("net"),),
+                (shipped.named("shipped").passing_on("net"),),
+                |net: Lent<Net>| (net.pass_on(),),
+            )
+            .waits_for_launch()
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let token = net.tokens(desk.id()).next().expect("the desk's net").0;
+        net.nested_scope(desk.id(), token, |nets| nets[0].1.fire(approve))
+            .expect("the desk's net")
+            .expect("Approve reserves")
+            .expect("named");
+        let mut views = LocalViews::default();
+        let view = views.open(&net, None, desk.id(), token, 0).expect("opens");
+        let mut world = World::new();
+        world.insert_resource(NetRes(net));
+        world.insert_resource(views);
+        world.insert_resource(Executor::Blocking);
+        let launch = move |world: &mut World| {
+            world
+                .run_system_once(move |mut net: NetEvents| net.launch(Some(view), approve))
+                .expect("the system runs")
+        };
+        assert_eq!(launch(&mut world), None, "launched inside");
+        let inside = |world: &World| {
+            let net = &world.resource::<NetRes>().0;
+            let token = net.tokens(desk.id()).next()?.0;
+            let nets = net.nested(desk.id(), token)?;
+            Some((
+                nets[0].1.firings_reserved().len(),
+                nets[0].1.count(done.id()),
+            ))
+        };
+        assert_eq!(inside(&world), Some((0, 1)), "landed inside");
+        world
+            .resource_mut::<NetRes>()
+            .0
+            .fire(ship)
+            .expect("Ship reserves")
+            .expect("named");
+        let refused = launch(&mut world).expect("refused");
+        assert_eq!(refused.code, "held_by_firing", "{}", refused.message);
+
+        // Over the wire: the loaded net's transition by name, and a net
+        // inside by its nested id.
+        let (mut remote, handle) = live_city(2);
+        let view = remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("the cabin opens");
+        answer(&handle, cabin(1));
+        remote.pump();
+        handle.take_sent();
+        let mut world = World::new();
+        world.insert_resource(remote);
+        let launch = |world: &mut World, within: Option<InnerViewId>| {
+            world
+                .run_system_once(move |mut net: NetEvents| net.launch(within, TransitionId::new(0)))
+                .expect("the system runs")
+        };
+        assert_eq!(launch(&mut world, None), None);
+        assert_eq!(launch(&mut world, Some(view)), None);
+        let sent: Vec<(String, serde_json::Value)> = handle
+            .sent_requests()
+            .into_iter()
+            .map(|(_, method, params)| (method, params))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    "launch".to_string(),
+                    serde_json::json!({"transition": "Board Depot"})
+                ),
+                (
+                    "launch".to_string(),
+                    serde_json::json!({"transition": "Sit", "nested_id": CABIN})
+                )
+            ]
+        );
+        let (id, _, _) = handle.sent_requests().pop().expect("the second launch");
+        let words = "launching 'Sit' is refused: transition 'Sit' of net 'cabin' has no firing \
+                     reserved; a launch launches a firing that waits for it";
+        handle.push(
+            serde_json::json!({"id": id, "error": {"code": "not_reserved", "message": words}})
+                .to_string(),
+        );
+        world.resource_mut::<RemoteNet>().pump();
+        let refusals = world
+            .run_system_once(|mut net: NetEvents| net.launch_refusals())
+            .expect("the system runs");
+        assert_eq!(
+            refusals
+                .iter()
+                .map(|refused| (refused.code.as_str(), refused.message.as_str()))
+                .collect::<Vec<_>>(),
+            [("not_reserved", words)]
+        );
+        handle.take_sent();
+        world.insert_resource(ViewMode::ReadOnly);
+        world
+            .run_system_once(crate::remote::pump)
+            .expect("the pump runs");
+        let refused = launch(&mut world, None).expect("not sent");
+        assert!(refused.message.contains("read-only"), "{}", refused.message);
+        assert!(handle.sent_requests().is_empty(), "nothing sent");
+    }
+
+    fn local_rows(net: &petritype::Net, selection: Selection) -> Vec<String> {
+        let rows = panel_rows(
+            &NetView::of_local(net),
+            selection,
+            &FiringStats::default(),
+            (None, None),
+            RunMode::Idle,
+            Executor::Threads,
+            &TokenFilter::default(),
+            None,
+            None,
+            0,
+        );
+        texts(&rows).into_iter().map(str::to_string).collect()
+    }
+
+    /// A transition's priority as the net in process gives it, asked of its
+    /// binding: a number as it is; nothing for a transition with no
+    /// binding; and an infinity and a `NaN`, which are not finite numbers
+    /// and no choice can rank, each with what it does to a step.
+    #[test]
+    fn a_priority_that_is_not_a_finite_number_says_that_a_step_by_priority_fails() {
+        use petritype::{Lent, NetBuilder, Priority, TakeArc};
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let empty = b.place::<u32>("Empty");
         let out = b.place::<u32>("Out");
-        for (name, priority) in [("Two", 2.0), ("Top", f64::INFINITY), ("Odd", f64::NAN)] {
-            b.transition(name, (TakeEdge(inbox),), (out,), |n: u32| (n,))
-                .priority(move |_| priority);
-        }
+        b.seed(inbox, [7]);
+        let take = |from| (TakeArc::new(from).named("n"),);
+        let pass = |n: Lent<u32>| (n.pass_on(),);
+        b.transition(
+            "Two",
+            take(inbox),
+            (out.named("out").passing_on("n"),),
+            pass,
+        )
+        .priority(Priority::function("two", ("n",), |n: &u32| {
+            f64::from(*n) - 5.0
+        }));
+        b.transition(
+            "Top",
+            take(inbox),
+            (out.named("out").passing_on("n"),),
+            pass,
+        )
+        .priority(Priority::function("top", ("n",), |_: &u32| f64::INFINITY));
+        b.transition(
+            "Odd",
+            take(inbox),
+            (out.named("out").passing_on("n"),),
+            pass,
+        )
+        .priority(Priority::function("odd", ("n",), |_: &u32| f64::NAN));
+        b.transition(
+            "Idle",
+            take(empty),
+            (out.named("out").passing_on("n"),),
+            pass,
+        )
+        .priority(3.0);
         let net = b.build().expect("the net builds");
         let priority = |k: u32| {
             local_rows(&net, Selection::Transition(TransitionId::new(k)))
                 .into_iter()
                 .find(|row| row.starts_with("priority: "))
         };
-        assert_eq!(priority(0).as_deref(), Some("priority: 2"));
-        assert_eq!(priority(1).as_deref(), Some("priority: inf"));
+        assert_eq!(priority(0).as_deref(), Some("priority: 2"), "of token 7");
+        assert_eq!(
+            priority(1).as_deref(),
+            Some(
+                "priority: infinite, which is not a finite number: a step by priority fails \
+                 while it is enabled"
+            )
+        );
         assert_eq!(
             priority(2).as_deref(),
             Some(
-                "priority: NaN, which ranks nowhere: a step by priority fails while it is fireable"
+                "priority: NaN, which ranks nowhere: a step by priority fails while it is enabled"
             )
         );
+        assert_eq!(priority(3), None, "Empty is empty: no binding, no priority");
     }
 
     /// A token of a serializable place in process shows its JSON, or, for

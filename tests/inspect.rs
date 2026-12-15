@@ -18,7 +18,7 @@ use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PrimaryWindow, WindowResolution};
-use petritype::{Net, NetBuilder, PlaceRef, TakeEdge, TransitionId};
+use petritype::{Lent, Net, NetBuilder, PlaceRef, TakeArc, TransitionId};
 use petritype_bevy::{
     BAR_HEIGHT, CameraPlugin, CanvasClick, Epoch, Executor, FiringStats, FitMargin, GroupsAtStart,
     INSPECTOR_WIDTH, Inspector, LayoutRes, MirrorPlugin, NetFactory, NetRes, Pace, ResetNet,
@@ -37,8 +37,18 @@ fn chain() -> Result<Net, petritype::BuildError> {
     let bb = b.place::<u32>("B");
     let c = b.place::<u32>("C");
     b.seed(a, [1, 2, 3]);
-    b.transition("Move", (TakeEdge(a),), (bb,), |n: u32| (n,));
-    b.transition("Pass", (TakeEdge(bb),), (c,), |n: u32| (n + 1,));
+    b.transition(
+        "Move",
+        (TakeArc::new(a).named("n"),),
+        (bb.named("bb").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    );
+    b.transition(
+        "Pass",
+        (TakeArc::new(bb).named("n"),),
+        (c.named("c"),),
+        |n: Lent<u32>| (*n + 1,),
+    );
     b.build()
 }
 
@@ -53,23 +63,28 @@ impl fmt::Display for Boom {
 
 impl Error for Boom {}
 
-/// `A -> Flaky -> Out`: the first call fails and puts its token back, the
-/// rest succeed.
+/// `A -> Flaky -> Out`: the first call fails, its token staying where it
+/// was, and the rest succeed.
 fn flaky() -> (Net, TransitionId, PlaceRef<u32>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut b = NetBuilder::new();
     let a = b.place::<u32>("A");
     let out = b.place::<u32>("Out");
     b.seed(a, [1]);
-    let mut t = b.transition("Flaky", (TakeEdge(a),), (out,), move |n: u32| {
-        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Err(Boom)
-        } else {
-            Ok((n,))
-        }
-    });
-    t.restore_tokens_on_failure();
-    let t = t.id();
+    let t = b
+        .transition(
+            "Flaky",
+            (TakeArc::new(a).named("n"),),
+            (out.named("out").passing_on("n"),),
+            move |n: Lent<u32>| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(Boom)
+                } else {
+                    Ok((n.pass_on(),))
+                }
+            },
+        )
+        .id();
     (b.build().expect("the net builds"), t, a)
 }
 
@@ -79,7 +94,7 @@ fn headless(net: Net) -> App {
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .add_plugins(MirrorPlugin)
         .insert_resource(NetRes(net))
-        .insert_resource(Executor::Inline)
+        .insert_resource(Executor::Blocking)
         .insert_resource(Pace {
             step_tween: Duration::ZERO,
             activate_tween: Duration::ZERO,
@@ -289,10 +304,10 @@ fn a_failure_is_kept_until_the_next_success_and_a_reset_forgets_everything() {
     let mut app = headless(net);
     app.update();
 
-    // One firing at a time: the first fails and restores its token.
+    // One firing at a time: the first fails, and its token stays.
     app.world_mut()
         .resource_mut::<petritype_bevy::Stepper>()
-        .request_step();
+        .request_fire();
     for _ in 0..20 {
         app.update();
     }
@@ -528,8 +543,13 @@ fn two_groups() -> Net {
     b.in_group(group_a, a);
     b.in_group(group_b, out);
     b.seed(a, [1]);
-    b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
-        .group(group_a);
+    b.transition(
+        "Go A",
+        (TakeArc::new(a).named("n"),),
+        (out.named("out").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    )
+    .group(group_a);
     b.build().unwrap()
 }
 
@@ -548,8 +568,13 @@ fn the_camera_frames_every_group_and_the_nodes_in_none() {
     let lone = b.place::<u32>("Lone");
     b.in_group(group_a, a);
     b.in_group(group_a, out);
-    b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
-        .group(group_a);
+    b.transition(
+        "Go A",
+        (TakeArc::new(a).named("n"),),
+        (out.named("out").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    )
+    .group(group_a);
     let lone = lone.id();
     // The open drawing: the frame and the place in no group.
     let mut app = with_camera(b.build().unwrap());
@@ -581,8 +606,13 @@ fn the_camera_frames_a_closed_groups_box_and_the_nodes_in_none() {
     let lone = b.place::<u32>("Lone");
     b.in_group(group_a, a);
     b.in_group(group_a, out);
-    b.transition("Go A", (TakeEdge(a),), (out,), |n: u32| (n,))
-        .group(group_a);
+    b.transition(
+        "Go A",
+        (TakeArc::new(a).named("n"),),
+        (out.named("out").passing_on("n"),),
+        |n: Lent<u32>| (n.pass_on(),),
+    )
+    .group(group_a);
     let lone = lone.id();
     let mut app = with_camera(b.build().unwrap());
     app.update();

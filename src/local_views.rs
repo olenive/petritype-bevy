@@ -5,8 +5,8 @@
 //! in process, or a token of a net another view shows. It keeps a mirror of
 //! that inner net, read whole from it ([`Mirror::from_local`]) whenever it
 //! has changed, so that the panes and the canvas draw it exactly as they
-//! draw a remote inner net, and so that it can still be drawn while a body
-//! holds its token and the net cannot be reached. Its events come from the
+//! draw a remote inner net, with who holds it while a firing holds the
+//! token that carries it. Its events come from the
 //! outer log: every [`Event::Nested`] the canvas drains is routed to the
 //! view of the net it names, unwrapped once per level, and kept for the
 //! frame, as a remote view's are. A change inside it that is not one of its
@@ -18,10 +18,10 @@
 //!
 //! The inner net is found by its id, the core's [`NetId`], which stays the
 //! same while its token moves and changes id: where the token was last seen
-//! is tried first, and the nested places of the net above are searched when
-//! it is not there. A view whose net cannot be found while no firing is in
-//! flight above it is gone, and every view below it with it; a reset (a new
-//! net in process) takes every view.
+//! is tried first, then the nested places of the net above, then the tokens
+//! its firings in flight took. A view whose net cannot be found is gone,
+//! and every view below it with it; a reset (a new net in process) takes
+//! every view.
 //!
 //! A view may be opened on the subnet of a subnet place too (DESIGN
 //! §3.12), read with `Net::subnet`: it never moves, and lives as long as
@@ -39,15 +39,13 @@
 use std::collections::BTreeMap;
 
 use bevy::prelude::*;
-use petritype::{Event, Net, NetId, PlaceId, TokenId, TransitionId};
+use petritype::{Does, Event, FiringId, Net, NetId, PlaceId, TokenId, TransitionId};
 use petritype_layout::PlaceKind;
 
+use crate::mirror::{placed, taken};
 use crate::reader::{Epoch, NetView};
 use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch, PathStep, Peek};
 
-/// What a view of a net in process says about a token whose body is
-/// running, which nothing can read inside until it lands.
-pub(crate) const IN_A_BODY: &str = "its token is in a body's hands";
 /// Why a view of a place's subnet would not open: the place holds none.
 pub(crate) const NO_SUBNET: &str = "this place holds no subnet";
 /// Why nothing live opens inside a net the canvas shows from the history
@@ -93,17 +91,22 @@ struct LocalView {
     reachable: bool,
     /// Firings of the net above that touched it since it opened.
     outer_fired: u64,
-    /// The serial of the firing above that last touched it.
-    touched_by: u64,
+    /// The firing above that last touched it, by its id in the net above.
+    touched_by: Option<FiringId>,
     /// The last touch from above.
     touch: Option<OuterTouch>,
     /// The last touch came with no firing above under way.
     pending: bool,
-    /// Its own firing under way, for the views below it.
-    firing: Option<(String, u64)>,
+    /// Its own firings under way, each with its transition's name as its
+    /// launch told it: what names the firing a write below it names.
+    firing: Vec<(String, FiringId)>,
     /// Shown from the history rather than live (DESIGN §3.14): its mirror is
     /// the kept shape, never read again, and nothing is routed to it.
     kept: bool,
+    /// Its mirror is to be read again though its state counter has not
+    /// moved: the firing above that holds it failed, its function
+    /// abandoned, and the room it reserved here came back (protocol §12.3).
+    stale: bool,
 }
 
 /// The inner views of a net in process: what [`RemoteNet`]'s are for a
@@ -127,8 +130,10 @@ pub(crate) struct LocalViews {
     revision: u64,
     /// The net in process the views belong to: another one is a reset.
     outer: Option<NetId>,
-    /// The firing of the net in process under way.
-    outer_firing: Option<(String, u64)>,
+    /// The firings of the net in process under way, each with its
+    /// transition's name as its launch told it: what names the firing a
+    /// write below it names.
+    outer_firing: Vec<(String, FiringId)>,
     /// The events the net in process logged in this frame while the canvas
     /// showed an inner net, which the canvas's drain did not hand on: what
     /// the activity of the net in process, kept while the canvas is inside,
@@ -139,8 +144,6 @@ pub(crate) struct LocalViews {
     /// histories record every net from, each event one position on the
     /// session's sequence.
     tape: Vec<Event>,
-    /// Counts the firings, at every level.
-    serial: u64,
     /// Counts the touches, for their stamps.
     stamp: u64,
 }
@@ -155,9 +158,10 @@ fn net_of(net: &Net, place: PlaceId, token: TokenId, id: u64) -> Option<&Net> {
 
 /// Where the net `id` is in `net`: the subnet of the place it was seen in,
 /// which never moves; or a token's, where it was last seen if it is still
-/// there, otherwise the first token of a nested place that holds it. A
-/// port is a place of its subnet, so a token in a port is found through
-/// the subnet's view, not here.
+/// there, otherwise the first token of a nested place that holds it, or a
+/// token a firing in flight or a firing reserved took, read where the net
+/// keeps it ([`Net::taken_token`]). A port is a place of its subnet, so a
+/// token in a port is found through the subnet's view, not here.
 fn find(net: &Net, id: u64, seen: (PlaceId, Held)) -> Option<(PlaceId, Held, &Net)> {
     let token = match seen.1 {
         Held::Subnet => {
@@ -171,13 +175,33 @@ fn find(net: &Net, id: u64, seen: (PlaceId, Held)) -> Option<(PlaceId, Held, &Ne
     if let Some(inner) = net_of(net, seen.0, token, id) {
         return Some((seen.0, seen.1, inner));
     }
-    net.places()
+    let placed = net
+        .places()
         .filter(|(_, info)| info.nested && info.port_of.is_none())
         .find_map(|(place, _)| {
             net.tokens(place).find_map(|(token, _)| {
                 net_of(net, place, token, id).map(|inner| (place, Held::Token(token), inner))
             })
-        })
+        });
+    placed.or_else(|| {
+        let reserved = net
+            .firings_reserved()
+            .into_iter()
+            .map(|firing| firing.tokens);
+        net.firings_in_flight()
+            .into_iter()
+            .map(|firing| firing.tokens)
+            .chain(reserved)
+            .flatten()
+            .filter(|token| token.does == Does::Take)
+            .find_map(|token| {
+                net.taken_token(token.place, token.id)?
+                    .nested()?
+                    .into_iter()
+                    .find(|(_, inner)| inner.id().get() == id)
+                    .map(|(_, inner)| (token.place, Held::Token(token.id), inner))
+            })
+    })
 }
 
 /// The way down to a net, each level's place and, for a token's net, the
@@ -221,6 +245,31 @@ pub(crate) fn path_to(net: &Net, id: u64) -> Option<Path> {
     None
 }
 
+/// Calls `f` with the net at the end of `path` down from `net`, reached as
+/// a program reaches a net inside: a token's net through
+/// [`Net::nested_scope`], a subnet through [`Net::subnet_scope`], each level
+/// lifting what `f` did into the one above as its call returns. `Ok(None)`
+/// when a token no longer holds the net the path numbers; `Err` with the
+/// library's reason where a level refuses to lend its net.
+pub(crate) fn reach<R>(
+    net: &mut Net,
+    path: &[(PlaceId, Option<(TokenId, usize)>)],
+    f: &mut dyn FnMut(&mut Net) -> R,
+) -> Result<Option<R>, petritype::NetError> {
+    let Some((&(place, held), rest)) = path.split_first() else {
+        return Ok(Some(f(net)));
+    };
+    match held {
+        None => net.subnet_scope(place, |subnet| reach(subnet, rest, f))?,
+        Some((token, index)) => {
+            net.nested_scope(place, token, |nets| match nets.get_mut(index) {
+                Some((_, inner)) => reach(inner, rest, f),
+                None => Ok(None),
+            })?
+        }
+    }
+}
+
 /// How a view's version stands: its net's state counter, and the changes
 /// of its ports the net above told.
 fn version_of(inner: &Net, told: u64) -> u64 {
@@ -249,31 +298,68 @@ pub(crate) fn changes(event: &Event) -> Vec<(PlaceId, TokenId, Change)> {
             .collect::<Vec<_>>()
     };
     match event {
-        Event::Fired {
-            consumed, produced, ..
-        } => [
-            each(consumed, Change::Removed),
-            each(produced, Change::Added),
-        ]
-        .concat(),
-        Event::Launched { consumed, .. } => each(consumed, Change::Removed),
-        Event::Distributed { produced, .. } => each(produced, Change::Added),
-        // Put back with the ids they had, or gone.
-        Event::Failed {
-            consumed, restored, ..
-        } => each(
-            consumed,
-            if *restored {
-                Change::Added
-            } else {
-                Change::Removed
-            },
-        ),
-        Event::Added { place, token } => vec![(*place, *token, Change::Added)],
-        Event::Removed { place, token } => vec![(*place, *token, Change::Removed)],
-        Event::Mutated { place, token } => vec![(*place, *token, Change::Mutated)],
+        // What it took, not what it reads, which stays where it is.
+        // A reservation takes its tokens; its launch tells none.
+        Event::Reserved { tokens, .. }
+        | Event::Launched {
+            tokens: Some(tokens),
+            ..
+        } => each(&taken(tokens), Change::Removed),
+        Event::Landed { produced, .. } => each(&placed(produced), Change::Added),
+        // Put back where they stood, with the ids they had.
+        Event::Failed { put_back, .. } => each(&placed(put_back), Change::Added),
+        Event::Added { place, token, .. } => vec![(*place, *token, Change::Added)],
+        Event::Removed { place, token, .. } => vec![(*place, *token, Change::Removed)],
+        Event::Mutated { place, token, .. } => vec![(*place, *token, Change::Mutated)],
         _ => Vec::new(),
     }
+}
+
+/// The firings that hold the net `id` inside the net in process `outer`,
+/// as the wire names them: the net in process's own with no nested id, as
+/// the outer net is named.
+fn held_by(outer: &Net, id: NetId) -> Vec<crate::remote::WireHolder> {
+    let own = outer.id().to_string();
+    crate::reader::local_holders(outer, outer.net_held_by(id))
+        .into_iter()
+        .map(|holder| crate::remote::WireHolder {
+            nested_id: holder.nested_id.filter(|nested_id| *nested_id != own),
+            ..holder
+        })
+        .collect()
+}
+
+/// The holders of each token in a port of `subnet`, the subnet of the
+/// place `at` of `around`, as `around` names them (the firings of both
+/// sides), by the port's place in the subnet and the token: the net in
+/// process, `outer`, with no nested id, as the outer net is named.
+fn ports_held(
+    outer: &Net,
+    around: &Net,
+    at: PlaceId,
+    subnet: &Net,
+) -> Vec<(PlaceId, TokenId, Vec<crate::remote::WireHolder>)> {
+    let own = outer.id().to_string();
+    let mut held = Vec::new();
+    for (window, info) in around.places() {
+        if info.port_of != Some(at) {
+            continue;
+        }
+        let Some(port) = subnet.place_named(info.name) else {
+            continue;
+        };
+        for (token, _) in around.tokens(window) {
+            let holders = crate::reader::local_holders(around, around.token_held_by(window, token))
+                .into_iter()
+                .map(|holder| crate::remote::WireHolder {
+                    nested_id: holder.nested_id.filter(|nested_id| *nested_id != own),
+                    ..holder
+                })
+                .collect();
+            held.push((port, token, holders));
+        }
+    }
+    held
 }
 
 /// The name of a transition of a net in process.
@@ -283,23 +369,23 @@ fn transition_name(net: &Net, transition: TransitionId) -> Option<String> {
         .map(|(_, info)| info.name.to_string())
 }
 
-/// A peek into a net in process: every place with its count, the fireable
-/// transitions, whether it is closed or declared open, and whether it
+/// A peek into a net in process: every place with its count, the enabled
+/// transitions, whether it is encapsulated or declared exposed, and whether it
 /// marks a port, read straight off it.
 pub(crate) fn peek_of(net: &Net) -> Peek {
-    let fireable = net.fireable();
+    let enabled = net.enabled();
     Peek::new(
         net.state_counter(),
         net.places()
             .map(|(_, info)| (info.name.to_string(), info.count))
             .collect(),
         net.transitions()
-            .filter(|(id, _)| fireable.contains(id))
+            .filter(|(id, _)| enabled.contains(id))
             .map(|(_, info)| info.name.to_string())
             .collect(),
         (
-            net.is_closed(),
-            net.is_open(),
+            net.is_encapsulated(),
+            net.is_exposed(),
             net.places().any(|(_, info)| info.port),
         ),
     )
@@ -405,11 +491,12 @@ impl LocalViews {
                 read_at: 0,
                 reachable: false,
                 outer_fired: 0,
-                touched_by: 0,
+                touched_by: None,
                 touch: None,
                 pending: false,
-                firing: None,
+                firing: Vec::new(),
                 kept: true,
+                stale: false,
             },
         );
         self.revision += 1;
@@ -490,23 +577,19 @@ impl LocalViews {
     }
 
     /// A view of the canvas's view's net, if the canvas shows one.
-    pub(crate) fn canvas_net_view(&self, outer: &Net) -> Option<NetView<'_>> {
+    pub(crate) fn canvas_net_view<'a>(&'a self, outer: &'a Net) -> Option<NetView<'a>> {
         self.net_view(outer, self.canvas_view()?)
     }
 
-    /// A view of an open view's net, read from its mirror.
-    pub(crate) fn net_view(&self, outer: &Net, id: InnerViewId) -> Option<NetView<'_>> {
+    /// A view of an open view's net, read from its mirror and going by
+    /// `outer`'s clock.
+    pub(crate) fn net_view<'a>(&'a self, outer: &'a Net, id: InnerViewId) -> Option<NetView<'a>> {
         let view = self.views.get(&id)?;
-        Some(NetView::of_mirror(
-            &view.net,
-            view.epoch,
-            outer.is_resettable(),
-        ))
+        Some(NetView::of_mirror(&view.net, view.epoch, Some(outer)))
     }
 
-    /// How a view is: live while its mirror stands, its net reachable or
-    /// its token in a body's hands; gone, with why, until its holders let
-    /// go.
+    /// How a view is: live while its net is reached; gone, with why, until
+    /// its holders let go.
     pub(crate) fn status(&self, id: InnerViewId) -> Option<InnerStatus> {
         if self.views.contains_key(&id) {
             return Some(InnerStatus::Live);
@@ -546,11 +629,11 @@ impl LocalViews {
         &self.tape
     }
 
-    /// A view's firings: its net's own, and the firings above that touched
-    /// it since it opened.
+    /// A view's firings: its net's own landed, and the firings above that
+    /// touched it since it opened.
     pub(crate) fn fired(&self, id: InnerViewId) -> Option<(u64, u64)> {
         let view = self.views.get(&id)?;
-        Some((view.net.mirror.progress.step_count, view.outer_fired))
+        Some((view.net.mirror.progress.counts.landed, view.outer_fired))
     }
 
     /// The last touch of a view's net from above.
@@ -653,7 +736,7 @@ impl LocalViews {
                     return Some(FROM_HISTORY.to_string());
                 }
                 if !above.reachable {
-                    return Some(IN_A_BODY.to_string());
+                    return Some(GONE.to_string());
                 }
                 above.net.mirror.inner_nets(place, token).map(<[_]>::len)
             }
@@ -684,7 +767,7 @@ impl LocalViews {
                     return Some(FROM_HISTORY.to_string());
                 }
                 if !above.reachable {
-                    return Some(IN_A_BODY.to_string());
+                    return Some(GONE.to_string());
                 }
                 above
                     .net
@@ -719,7 +802,7 @@ impl LocalViews {
         let (name, inner) = above
             .and_then(|above| above.nested(place, token))
             .and_then(|nets| nets.into_iter().nth(index))
-            .ok_or_else(|| IN_A_BODY.to_string())?;
+            .ok_or_else(|| GONE.to_string())?;
         Ok(self.hold_or_open(within, place, Held::Token(token), name, inner))
     }
 
@@ -739,7 +822,7 @@ impl LocalViews {
             None => Some(outer),
             Some(view) => self.resolve(outer, view),
         };
-        let above = above.ok_or_else(|| IN_A_BODY.to_string())?;
+        let above = above.ok_or_else(|| GONE.to_string())?;
         let inner = above.subnet(place).ok_or_else(|| NO_SUBNET.to_string())?;
         let name = above
             .places()
@@ -791,11 +874,12 @@ impl LocalViews {
                 read_at: inner.state_counter(),
                 reachable: true,
                 outer_fired: 0,
-                touched_by: 0,
+                touched_by: None,
                 touch: None,
                 pending: false,
-                firing: None,
+                firing: Vec::new(),
                 kept: false,
+                stale: false,
             },
         );
         self.revision += 1;
@@ -955,7 +1039,7 @@ impl LocalViews {
             for event in events {
                 self.walk(outer, None, event);
             }
-            self.claim_pending(None, None);
+            self.settle_pending();
         }
         let canvas = canvas?;
         self.outer_events.extend_from_slice(events);
@@ -967,9 +1051,16 @@ impl LocalViews {
     /// One event at `level` (the net in process for `None`): a firing
     /// remembered, and a `Nested` handed to the view of its net and walked
     /// in turn.
+    ///
+    /// What a firing's body wrote into the nets of the tokens it put down
+    /// lands with it, lifted just before its `Landed`, as the wire tells
+    /// it: the firing is under way for those lines since its `Launched`,
+    /// and over at the `Landed` or `Failed` with its id.
     fn walk(&mut self, outer: &Net, level: Option<InnerViewId>, event: &Event) {
         match event {
-            Event::Launched { transition, .. } | Event::Fired { transition, .. } => {
+            Event::Launched {
+                firing, transition, ..
+            } => {
                 let name = match level {
                     None => transition_name(outer, *transition),
                     Some(view) => self
@@ -979,17 +1070,15 @@ impl LocalViews {
                         .map(|record| record.name.clone()),
                 }
                 .unwrap_or_default();
-                self.serial += 1;
-                let firing = Some((name.clone(), self.serial));
+                let firing = (name, *firing);
                 match level {
-                    None => self.outer_firing = firing,
+                    None => self.outer_firing.push(firing),
                     Some(view) => {
                         if let Some(view) = self.views.get_mut(&view) {
-                            view.firing = firing;
+                            view.firing.push(firing);
                         }
                     }
                 }
-                self.claim_pending(level, Some(name));
             }
             // What a token's net, or the subnet of a subnet place, logged:
             // the view of that net takes it, by its id, and walks it in
@@ -1006,26 +1095,67 @@ impl LocalViews {
                     if let Some(open) = self.views.get_mut(&view) {
                         open.net.mirror.events.push((**event).clone());
                     }
-                    self.touch(view, event);
+                    // A write a body made names its firing, of the net at
+                    // this level; one without was made from outside any.
+                    let touched = match &**event {
+                        Event::Added { place, firing, .. }
+                        | Event::Removed { place, firing, .. }
+                        | Event::Mutated { place, firing, .. } => Some((Some(*place), *firing)),
+                        Event::ParamChanged { .. } => Some((None, None)),
+                        _ => None,
+                    };
+                    if let Some((place, firing)) = touched {
+                        let firing =
+                            firing.map(|firing| (self.firing_name(outer, level, firing), firing));
+                        self.touch(view, place, firing);
+                    }
                     self.walk(outer, Some(view), event);
                 }
             }
             _ => {}
         }
         self.tell_ports(outer, level, event);
-        if matches!(
-            event,
-            Event::Fired { .. } | Event::Distributed { .. } | Event::Failed { .. }
-        ) {
-            match level {
-                None => self.outer_firing = None,
-                Some(view) => {
-                    if let Some(view) = self.views.get_mut(&view) {
-                        view.firing = None;
-                    }
+        if let Event::Landed { firing, .. } | Event::Failed { firing, .. } = event {
+            self.end_firing(level, *firing);
+        }
+        // A failed firing whose function runs on still holds the nets its
+        // tokens carry, but the room it reserved in them comes back now:
+        // those it holds are read again, which their own counters do not
+        // say. Its start and its end, and every other change of who holds
+        // a net, [`refresh`](LocalViews::refresh) finds by the holders.
+        if let Event::Failed {
+            firing,
+            abandoned: true,
+            ..
+        } = event
+        {
+            for view in self.views.values_mut() {
+                if view.parent == level
+                    && !view.kept
+                    && view
+                        .net
+                        .mirror
+                        .held_by
+                        .iter()
+                        .any(|holder| holder.firing == firing.get())
+                {
+                    view.stale = true;
                 }
             }
         }
+    }
+
+    /// The firing `firing` of the net at `level` is over, and no longer
+    /// among those under way; the others are.
+    fn end_firing(&mut self, level: Option<InnerViewId>, firing: FiringId) {
+        let under_way = match level {
+            None => &mut self.outer_firing,
+            Some(view) => match self.views.get_mut(&view) {
+                Some(view) => &mut view.firing,
+                None => return,
+            },
+        };
+        under_way.retain(|(_, id)| *id != firing);
     }
 
     /// Hands every change of a port that the net at `level` (the net in
@@ -1040,16 +1170,40 @@ impl LocalViews {
             let Some((view, place)) = self.port_target(outer, level, window) else {
                 continue;
             };
+            // A change of a port the net around made, no body's write into
+            // the subnet.
+            let firing = None;
             let told = match change {
-                Change::Added => Event::Added { place, token },
-                Change::Removed => Event::Removed { place, token },
-                Change::Mutated => Event::Mutated { place, token },
+                Change::Added => Event::Added {
+                    place,
+                    token,
+                    firing,
+                },
+                Change::Removed => Event::Removed {
+                    place,
+                    token,
+                    firing,
+                },
+                Change::Mutated => Event::Mutated {
+                    place,
+                    token,
+                    firing,
+                },
             };
             if let Some(open) = self.views.get_mut(&view) {
                 open.net.mirror.events.push(told.clone());
                 open.told += 1;
             }
-            self.touch(view, &told);
+            // Made by the firing of this level the event tells of.
+            let by = match event {
+                Event::Launched { firing, .. }
+                | Event::Landed { firing, .. }
+                | Event::Failed { firing, .. } => {
+                    Some((self.firing_name(outer, level, *firing), *firing))
+                }
+                _ => None,
+            };
+            self.touch(view, Some(place), by);
         }
     }
 
@@ -1081,30 +1235,54 @@ impl LocalViews {
         Some((self.view_of(subnet)?, place))
     }
 
-    /// Notes a change inside a view's net that is not one of its own
-    /// firings: a touch by the firing of the net above under way, or one
-    /// the next firing above claims.
-    fn touch(&mut self, id: InnerViewId, event: &Event) {
-        let place = match event {
-            Event::Added { place, .. }
-            | Event::Removed { place, .. }
-            | Event::Mutated { place, .. } => Some(*place),
-            Event::ParamChanged { .. } => None,
-            _ => return,
+    /// The name of the transition of the firing `firing` of the net at
+    /// `level` (the net in process for `None`): as its launch told it, or
+    /// for one launched before, as the net says now; empty where neither
+    /// does.
+    fn firing_name(&self, outer: &Net, level: Option<InnerViewId>, firing: FiringId) -> String {
+        let told = match level {
+            None => Some(&self.outer_firing),
+            Some(view) => self.views.get(&view).map(|view| &view.firing),
         };
+        if let Some((name, _)) = told.and_then(|told| told.iter().find(|(_, id)| *id == firing)) {
+            return name.clone();
+        }
+        let transition = match level {
+            None => outer
+                .firings_in_flight()
+                .into_iter()
+                .find(|each| each.firing == firing)
+                .and_then(|each| transition_name(outer, each.transition)),
+            Some(view) => self.views.get(&view).and_then(|view| {
+                let flight = view.net.mirror.flights.get(&firing)?;
+                view.net
+                    .mirror
+                    .transition(flight.transition)
+                    .map(|record| record.name.clone())
+            }),
+        };
+        transition.unwrap_or_default()
+    }
+
+    /// Notes a change inside a view's net, at `place` or at none, that is
+    /// not one of its own firings: a touch by `firing`, the firing of the
+    /// net above that made it, by its transition's name and id, or, for
+    /// `None`, a change from outside any firing.
+    fn touch(
+        &mut self,
+        id: InnerViewId,
+        place: Option<PlaceId>,
+        firing: Option<(String, FiringId)>,
+    ) {
         self.stamp += 1;
         let stamp = self.stamp;
-        let firing = match self.views.get(&id).and_then(|view| view.parent) {
-            None => self.outer_firing.clone(),
-            Some(parent) => self.views.get(&parent).and_then(|view| view.firing.clone()),
-        };
         let Some(view) = self.views.get_mut(&id) else {
             return;
         };
         match firing {
-            Some((transition, serial)) => {
-                if view.touched_by != serial {
-                    view.touched_by = serial;
+            Some((transition, firing)) => {
+                if view.touched_by != Some(firing) {
+                    view.touched_by = Some(firing);
                     view.outer_fired += 1;
                     view.touch = None;
                 }
@@ -1138,30 +1316,11 @@ impl LocalViews {
         self.revision += 1;
     }
 
-    /// A firing of the net above the views whose parent is `parent` began,
-    /// `transition`: the touches no firing was under way for are its, as a
-    /// firing reported in one piece writes what it did inside first. With
-    /// no transition, the batch is over and they were from outside.
-    fn claim_pending(&mut self, parent: Option<InnerViewId>, transition: Option<String>) {
-        let serial = self.serial;
+    /// The batch is over: the touches no firing was under way for were
+    /// made from outside one, and later ones are another touch.
+    fn settle_pending(&mut self) {
         for view in self.views.values_mut() {
-            if !view.pending || (transition.is_some() && view.parent != parent) {
-                continue;
-            }
             view.pending = false;
-            let Some(transition) = &transition else {
-                continue;
-            };
-            if view.touched_by != serial {
-                view.touched_by = serial;
-                view.outer_fired += 1;
-            }
-            if let Some(touch) = view.touch.as_mut() {
-                self.stamp += 1;
-                touch.transition = Some(transition.clone());
-                touch.stamp = self.stamp;
-            }
-            self.revision += 1;
         }
     }
 
@@ -1177,6 +1336,20 @@ impl LocalViews {
             }
             return false;
         };
+        // A subnet's ports are held from the net around it too, which the
+        // subnet does not see: the net around names both sides' firings.
+        let ports = match self.views.get(&id) {
+            Some(view) if view.held == Held::Subnet => {
+                let around = match view.parent {
+                    None => Some(outer),
+                    Some(parent) => self.resolve(outer, parent),
+                };
+                around.map_or_else(Vec::new, |around| {
+                    ports_held(outer, around, view.place, inner)
+                })
+            }
+            _ => Vec::new(),
+        };
         let Some(view) = self.views.get_mut(&id) else {
             return false;
         };
@@ -1186,14 +1359,35 @@ impl LocalViews {
             topology: inner.topology_counter(),
         };
         let version = version_of(inner, view.told);
-        if view.read_at != version || view.epoch != epoch {
+        // Who holds it, which its own state counter does not say: a firing
+        // above that took or reads the token that carries it. While one
+        // does, the room it reserved here is counted coming and taken for
+        // the net's own transitions, so a change of holders, or of the
+        // room alone (`stale`), reads the mirror again.
+        let held_by = held_by(outer, inner.id());
+        if view.read_at != version
+            || view.epoch != epoch
+            || view.stale
+            || view.net.mirror.held_by != held_by
+        {
             let events = std::mem::take(&mut view.net.mirror.events);
             view.net.mirror = Mirror::from_local(inner, &view.name);
             view.net.mirror.marking_version = version;
             view.net.mirror.events = events;
             view.read_at = version;
             view.epoch = epoch;
+            view.stale = false;
             self.revision += 1;
+        }
+        if view.net.mirror.held_by != held_by {
+            view.net.mirror.held_by = held_by;
+            self.revision += 1;
+        }
+        for (place, token, holders) in ports {
+            if view.net.mirror.holders_of(place, token) != holders.as_slice() {
+                view.net.mirror.set_holders(place, token, holders);
+                self.revision += 1;
+            }
         }
         true
     }
@@ -1207,9 +1401,9 @@ impl LocalViews {
     }
 
     /// Once a frame, after the canvas drained the log: every view's net is
-    /// found and its mirror read again if it changed; a view whose net is
-    /// not found while nothing above it is in flight is gone, and the views
-    /// below it with it.
+    /// found and its mirror read again if it changed, a net whose token a
+    /// firing took among them; a view whose net is not found is gone, and
+    /// the views below it with it.
     pub(crate) fn follow(&mut self, outer: &Net) {
         if self.outer != Some(outer.id()) {
             if self.outer.is_some() {
@@ -1222,18 +1416,7 @@ impl LocalViews {
             if !self.views.contains_key(&id) || self.refresh(outer, id) {
                 continue;
             }
-            // A body may hold its token, or the token of a net above it.
-            let parent = self.views.get(&id).and_then(|view| view.parent);
-            let in_flight = match parent {
-                None => !outer.in_flight().is_empty(),
-                Some(parent) => self
-                    .views
-                    .get(&parent)
-                    .is_none_or(|above| !above.reachable || above.net.mirror.in_flight_count() > 0),
-            };
-            if !in_flight {
-                self.gone(id, GONE);
-            }
+            self.gone(id, GONE);
         }
     }
 
@@ -1274,11 +1457,11 @@ pub(crate) fn follow(net: Res<crate::mirror::NetRes>, mut views: ResMut<LocalVie
 #[cfg(test)]
 mod tests {
     use super::*;
-    use petritype::{NetBuilder, TakeEdge};
+    use petritype::{CarryOn, Launch, Lent, NetBuilder, NetError, PassOn, TakeArc};
 
     /// A desk holding a net with `Todo` 1 and 2, its port, and `Ship`
     /// moving it to `Shipped`, both nested places. The office declares
-    /// itself open, so that the program reaches into it from outside.
+    /// itself exposed, so that the program reaches into it from outside.
     fn office() -> (Net, PlaceId, PlaceId) {
         let mut inner = NetBuilder::new();
         let todo = inner.place::<u32>("Todo");
@@ -1286,11 +1469,16 @@ mod tests {
         inner.seed(todo, [1, 2]);
         let inner = inner.build().expect("the inner net builds");
         let mut b = NetBuilder::new();
-        b.open();
+        b.exposed();
         let desk = b.place_nested::<Net>("Desk");
         let shipped = b.place_nested::<Net>("Shipped");
         b.seed(desk, [inner]);
-        b.transition("Ship", (TakeEdge(desk),), (shipped,), |net: Net| (net,));
+        b.transition(
+            "Ship",
+            (TakeArc::new(desk).named("net"),),
+            (shipped.named("shipped").passing_on("net"),),
+            |net: Lent<Net>| (net.pass_on(),),
+        );
         (b.build().expect("the net builds"), desk.id(), shipped.id())
     }
 
@@ -1298,9 +1486,191 @@ mod tests {
         net.tokens(place).next().expect("a token").0
     }
 
+    /// A stop whose `Board` takes a rider and the bus, a net whose `Seats`
+    /// (room for two) seats one, reserving a seat there for the rider, and
+    /// runs `body`, waiting for its launch when `waits`; the bus's own
+    /// `Squeeze` seats its spare rider. The stop, its `Stop`, `Board`, and
+    /// the bus's `Seats` and `Squeeze`.
+    fn bus_stop(
+        waits: bool,
+        body: impl Fn(Lent<String>, Lent<Net>) -> Result<(PassOn<Net>,), NetError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (Net, PlaceId, TransitionId, PlaceId, TransitionId) {
+        use petritype::Reach;
+        let mut b = NetBuilder::new();
+        let seats = b.place::<String>("Seats");
+        let spare = b.place::<String>("Spare");
+        b.port(seats);
+        b.capacity(seats, 2);
+        b.seed(seats, ["Cy".to_owned()]);
+        b.seed(spare, ["Di".to_owned()]);
+        let squeeze = b
+            .transition(
+                "Squeeze",
+                (TakeArc::new(spare).named("rider"),),
+                (seats.named("seat").passing_on("rider"),),
+                |rider: Lent<String>| (rider.pass_on(),),
+            )
+            .id();
+        let bus = b.build().expect("the bus builds");
+        let mut b = NetBuilder::new();
+        let queue = b.place::<String>("Queue");
+        let stop = b.place_nested::<Net>("Stop");
+        b.exposed();
+        b.seed(queue, ["Ada".to_owned()]);
+        b.seed(stop, [bus]);
+        let mut board = b.transition(
+            "Board",
+            (
+                TakeArc::new(queue).named("rider"),
+                TakeArc::new(stop)
+                    .reaching([Reach::new("Seats").passing_on("rider")])
+                    .named("bus"),
+            ),
+            (stop.named("bus").passing_on("bus"),),
+            body,
+        );
+        if waits {
+            board.waits_for_launch();
+        }
+        let board = board.id();
+        let net = b.build().expect("the stop builds");
+        (net, stop.id(), board, seats.id(), squeeze)
+    }
+
+    /// `Board`'s body: the rider takes the seat reserved.
+    fn seat(rider: Lent<String>, bus: Lent<Net>) -> Result<(PassOn<Net>,), NetError> {
+        let seats = bus.place_ref::<String>("Seats").expect("seats");
+        bus.net().put_lent(seats, rider)?;
+        Ok((bus.pass_on(),))
+    }
+
+    /// The view `id` of the bus, after the events of `net` are routed and
+    /// the views follow: what is coming to its `seats`, whether its
+    /// `squeeze` is enabled, and how many firings hold it.
+    fn bus_seen(
+        views: &mut LocalViews,
+        net: &mut Net,
+        id: InnerViewId,
+        (seats, squeeze): (PlaceId, TransitionId),
+    ) -> (u32, bool, usize) {
+        let events: Vec<Event> = net.drain_events().collect();
+        views.route(net, &events);
+        views.follow(net);
+        let view = views.net_view(net, id).expect("its view");
+        let coming = view
+            .places()
+            .into_iter()
+            .find(|place| place.id == seats)
+            .and_then(|place| place.holding)
+            .expect("a capacity")
+            .coming;
+        (
+            coming,
+            view.enabled().contains(&squeeze),
+            view.held_by().len(),
+        )
+    }
+
+    /// A view of a net a firing of the net around takes follows that
+    /// firing, though the net's own counter does not move: the room it
+    /// reserves there is coming to the place, and the net's own transition
+    /// that would put there is held back by it, while it is reserved and
+    /// launched; both come back as it lands, and again as a reservation is
+    /// cancelled. Read whole only at those moments.
     #[test]
-    fn a_view_follows_its_net_as_its_token_moves_and_waits_while_a_body_holds_it() {
+    fn a_view_of_a_net_a_firing_takes_follows_the_room_it_reserves_there() {
+        let (mut net, stop, board, seats, squeeze) = bus_stop(true, seat);
+        net.record_events(true);
+        let mut views = LocalViews::default();
+        let bus = front(&net, stop);
+        let id = views.open(&net, None, stop, bus, 0).expect("opens");
+        let seen =
+            |views: &mut LocalViews, net: &mut Net| bus_seen(views, net, id, (seats, squeeze));
+        assert_eq!(seen(&mut views, &mut net), (0, true, 0), "free");
+        let revision = views.revision();
+        views.follow(&net);
+        assert_eq!(views.revision(), revision, "nothing read again");
+
+        net.fire(board).expect("Board fires").expect("reserved");
+        assert_eq!(seen(&mut views, &mut net), (1, false, 1), "reserved");
+        net.cancel(board).expect("Board's reservation is cancelled");
+        assert_eq!(seen(&mut views, &mut net), (0, true, 0), "cancelled");
+        let revision = views.revision();
+        views.follow(&net);
+        assert_eq!(views.revision(), revision, "nothing read again");
+        let reserved = net.fire(board).expect("Board fires").expect("reserved");
+        assert_eq!(seen(&mut views, &mut net), (1, false, 1), "reserved again");
+        net.launch(reserved.id(), petritype::control::Value::None)
+            .expect("Board launches");
+        assert_eq!(seen(&mut views, &mut net), (1, false, 1), "launched");
+        let landed = net.wait(&[reserved]).expect("of this net");
+        assert!(landed[0].landed(), "Board lands");
+        assert_eq!(
+            seen(&mut views, &mut net),
+            (0, false, 0),
+            "landed: the seat taken, none coming"
+        );
+        assert_eq!(
+            views.net_view(&net, id).map(|view| view.count(seats)),
+            Some(2)
+        );
+    }
+
+    /// A firing of the net around that fails with its function abandoned
+    /// gives back the room it reserved in the net it took as it fails,
+    /// though the function holds the net until it returns: the view reads
+    /// the room back then, neither the net's counter nor its holders having
+    /// moved, and says the net is free once the function has returned.
+    #[test]
+    fn a_view_of_a_net_an_abandoned_function_holds_reads_the_room_back_as_its_firing_fails() {
+        use std::sync::{Arc, Barrier, mpsc};
+        let (started, gate) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (starts, held) = (Arc::clone(&started), Arc::clone(&gate));
+        let (mut net, stop, board, seats, squeeze) = bus_stop(false, move |_, bus| {
+            starts.wait();
+            held.wait();
+            Ok((bus.pass_on(),))
+        });
+        net.record_events(true);
+        let (tell, returned) = mpsc::channel();
+        net.wake_on_return(move || {
+            let _ = tell.send(());
+        });
+        let mut views = LocalViews::default();
+        let id = views
+            .open(&net, None, stop, front(&net, stop), 0)
+            .expect("opens");
+        let seen =
+            |views: &mut LocalViews, net: &mut Net| bus_seen(views, net, id, (seats, squeeze));
+        assert_eq!(seen(&mut views, &mut net), (0, true, 0), "free");
+
+        net.fire(board).expect("Board launches").expect("named");
+        started.wait();
+        assert_eq!(seen(&mut views, &mut net), (1, false, 1), "in flight");
+        assert_eq!(net.cancel_in_flight().len(), 1, "Board cancelled");
+        assert_eq!(net.abandoned().len(), 1, "its function runs on");
+        assert_eq!(
+            seen(&mut views, &mut net),
+            (0, true, 1),
+            "the room back, the net held by the function"
+        );
+        gate.wait();
+        returned.recv().expect("the function returns");
+        net.catch_up();
+        assert!(net.abandoned().is_empty(), "returned");
+        assert_eq!(seen(&mut views, &mut net), (0, true, 0), "free");
+    }
+
+    /// A view follows its net as its token moves; while a firing holds the
+    /// token, the net is read at once where the net keeps it, and the view
+    /// says which firing holds it, until it lands.
+    #[test]
+    fn a_view_follows_its_net_as_its_token_moves_and_is_read_while_a_firing_holds_it() {
         let (mut net, desk, shipped) = office();
+        net.record_events(true);
         let mut views = LocalViews::default();
         let token = front(&net, desk);
         let id = views.open(&net, None, desk, token, 0).expect("opens");
@@ -1318,20 +1688,39 @@ mod tests {
             Err("this token holds 1 net, not 2".to_string())
         );
 
-        // Launched: the token is in a body's hands, and the view stands.
+        // Launched: the token is in a body's hands, and the net is read
+        // where the net keeps the token, held by the firing.
         let ship = net.transitions().next().expect("Ship").0;
-        let firing = net.launch(ship).expect("Ship launches");
+        let firing = net.fire(ship).expect("Ship launches").expect("named");
         views.follow(&net);
         assert_eq!(views.status(id), Some(InnerStatus::Live));
-        assert!(views.resolve(&net, id).is_none(), "out of reach");
-        assert!(views.net_view(&net, id).is_some(), "its mirror stands");
-        // Landed under a new id, in another place: found again.
-        net.distribute(firing.run()).expect("Ship lands");
+        assert!(views.resolve(&net, id).is_some(), "read at once");
+        let held = |views: &LocalViews, net: &Net| {
+            views
+                .net_view(net, id)
+                .expect("its view")
+                .held_by()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            held(&views, &net),
+            [format!(
+                "firing {} of Ship in the outer net",
+                firing.id().get()
+            )]
+        );
+        // Passed on into another place, under the id it had: found again.
+        let landed = net.wait(&[firing]).expect("of this net");
+        assert!(landed[0].landed(), "Ship lands");
+        assert_eq!(front(&net, shipped), token);
         let events: Vec<Event> = net.drain_events().collect();
         views.route(&net, &events);
         views.follow(&net);
         assert_eq!(views.status(id), Some(InnerStatus::Live));
         assert!(views.resolve(&net, id).is_some());
+        assert!(held(&views, &net).is_empty(), "free once it landed");
         assert_eq!(
             views.breadcrumb(&net, id),
             Some(format!("Shipped/#{}/", front(&net, shipped)))
@@ -1345,6 +1734,209 @@ mod tests {
         views.close(id);
         views.close(id);
         assert_eq!(views.status(id), None);
+    }
+
+    /// A net carried by a token a firing reserved took is found where the
+    /// net keeps the token, as one a firing in flight took is: its view
+    /// stays live while the reservation stands. A reservation in a net
+    /// inside is launched through the scopes, level by level, as the
+    /// program reaches it, the launch lifted into the outer log.
+    #[test]
+    fn a_net_a_reservation_holds_stays_in_view_and_a_reservation_inside_is_launched_by_its_path() {
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        let done = inner.place::<u32>("Done");
+        inner.seed(todo, [1]);
+        let approve = inner
+            .transition(
+                "Approve",
+                (TakeArc::new(todo).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .waits_for_launch()
+            .id();
+        let inner = inner.build().expect("the inner net builds");
+        let inner_id = inner.id().get();
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let desk = b.place_nested::<Net>("Desk");
+        let shipped = b.place_nested::<Net>("Shipped");
+        b.seed(desk, [inner]);
+        b.stepping(desk, petritype::Stepping::Passive);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(desk).named("net"),),
+                (shipped.named("shipped").passing_on("net"),),
+                |net: Lent<Net>| (net.pass_on(),),
+            )
+            .waits_for_launch()
+            .id();
+        let mut net = b.build().expect("the net builds");
+        net.record_events(true);
+        let token = front(&net, desk.id());
+
+        // A reservation inside, launched by its path.
+        net.nested_scope(desk.id(), token, |nets| nets[0].1.fire(approve))
+            .expect("the desk's net")
+            .expect("Approve reserves")
+            .expect("named");
+        let path = path_to(&net, inner_id).expect("the desk's net");
+        assert_eq!(path, [(desk.id(), Some((token, 0)))]);
+        net.drain_events().for_each(drop);
+        let launched = reach(&mut net, &path, &mut |inner| {
+            inner.launch_with(approve, petritype::control::Value::None, Launch::WAIT)
+        })
+        .expect("reached")
+        .expect("the net is there")
+        .expect("Approve launches");
+        assert!(launched.outcome().is_some_and(petritype::Outcome::landed));
+        let lifted: Vec<Event> = net.drain_events().collect();
+        assert!(
+            lifted
+                .iter()
+                .any(|event| matches!(event, Event::Nested { event, .. }
+                if matches!(**event, Event::Launched { transition, .. } if transition == approve))),
+            "{lifted:?}"
+        );
+        let held = net.nested(desk.id(), token).expect("a nested place");
+        assert_eq!(held[0].1.count(done.id()), 1, "landed inside");
+
+        // The desk's token reserved: its net is found where the net keeps it.
+        let mut views = LocalViews::default();
+        let id = views.open(&net, None, desk.id(), token, 0).expect("opens");
+        let reserved = net.fire(ship).expect("Ship reserves").expect("named");
+        assert!(reserved.is_reserved());
+        assert_eq!(net.count(desk.id()), 0, "the token is taken");
+        views.follow(&net);
+        assert_eq!(views.status(id), Some(InnerStatus::Live));
+        assert_eq!(
+            views.resolve(&net, id).map(|inner| inner.count(done.id())),
+            Some(1),
+            "read where the net keeps the token"
+        );
+        // Reserved, its nets are held still: a scope does not lend them.
+        assert!(matches!(
+            reach(&mut net, &path, &mut |_| ()),
+            Err(NetError::NoSuchToken { place, .. }) if place == desk.id()
+        ));
+    }
+
+    /// A reservation inside a token's net moves with the token: the view
+    /// opened on the net at `Desk` follows it to `Shipped`, the reservation
+    /// still shown, its token drawn where it stood. `Scrap`, which cancels
+    /// what is reserved, takes the token: the view is handed the
+    /// reservation's failure, cancelled, its token put back, in the frame
+    /// that has the landing after it, and is gone once the views follow.
+    #[test]
+    fn a_reservation_inside_moves_with_its_token_and_a_take_that_cancels_ends_it() {
+        use petritype::FailureKind;
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        let done = inner.place::<u32>("Done");
+        inner.seed(todo, [1]);
+        let approve = inner
+            .transition(
+                "Approve",
+                (TakeArc::new(todo).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .waits_for_launch()
+            .id();
+        let inner = inner.build().expect("the inner net builds");
+        let mut b = NetBuilder::new();
+        let desk = b.place_nested::<Net>("Desk");
+        let shipped = b.place_nested::<Net>("Shipped");
+        b.seed(desk, [inner]);
+        b.stepping(desk, petritype::Stepping::Passive);
+        b.stepping(shipped, petritype::Stepping::Passive);
+        let ship = b
+            .transition(
+                "Ship",
+                (TakeArc::new(desk).named("net"),),
+                (shipped.named("shipped").passing_on("net"),),
+                |net: Lent<Net>| (net.pass_on(),),
+            )
+            .id();
+        let scrap = b
+            .transition(
+                "Scrap",
+                (TakeArc::new(shipped).cancels_reserved().named("net"),),
+                (),
+                |_: Lent<Net>| {},
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        net.record_events(true);
+        let token = front(&net, desk.id());
+        let mut views = LocalViews::default();
+        let id = views.open(&net, None, desk.id(), token, 0).expect("opens");
+        net.nested_scope(desk.id(), token, |nets| nets[0].1.fire(approve))
+            .expect("the desk's net")
+            .expect("Approve reserves")
+            .expect("named");
+        let seen = |views: &mut LocalViews, net: &mut Net| {
+            views.new_frame();
+            let events: Vec<Event> = net.drain_events().collect();
+            views.route(net, &events);
+            views.follow(net);
+            let view = views.net_view(net, id).expect("its view");
+            (
+                view.is_reserved(approve),
+                view.drawn_tokens(todo.id()).len(),
+                view.count(todo.id()),
+            )
+        };
+        assert_eq!(seen(&mut views, &mut net), (true, 1, 0), "reserved");
+
+        // Shipped with the reservation standing.
+        let shipping = net.fire(ship).expect("Ship launches").expect("named");
+        assert!(net.wait(&[shipping]).expect("of this net")[0].landed());
+        assert_eq!(net.count(shipped.id()), 1);
+        assert_eq!(seen(&mut views, &mut net), (true, 1, 0), "still reserved");
+        assert_eq!(views.status(id), Some(InnerStatus::Live));
+        assert_eq!(
+            views
+                .breadcrumb(&net, id)
+                .as_deref()
+                .map(|crumb| crumb.contains("Shipped/")),
+            Some(true),
+            "{:?}",
+            views.breadcrumb(&net, id)
+        );
+
+        // Scrapped: the reservation cancelled, then the net gone.
+        let scrapping = net.fire(scrap).expect("Scrap launches").expect("named");
+        assert!(net.wait(&[scrapping]).expect("of this net")[0].landed());
+        views.new_frame();
+        let events: Vec<Event> = net.drain_events().collect();
+        let cancelled = events.iter().position(|event| {
+            matches!(event, Event::Nested { event, .. }
+                if matches!(**event, Event::Failed { kind: FailureKind::Cancelled, transition, .. }
+                    if transition == approve))
+        });
+        let landed = events.iter().position(
+            |event| matches!(event, Event::Landed { transition, .. } if *transition == scrap),
+        );
+        assert!(
+            cancelled.zip(landed).is_some_and(|(c, l)| c < l),
+            "{events:?}"
+        );
+        views.route(&net, &events);
+        assert!(
+            matches!(views.events(id), [Event::Failed { kind: FailureKind::Cancelled, put_back, .. }]
+                if put_back.len() == 1 && put_back[0].place == todo.id()),
+            "{:?}",
+            views.events(id)
+        );
+        views.follow(&net);
+        assert!(
+            matches!(views.status(id), Some(InnerStatus::Gone(_))),
+            "{:?}",
+            views.status(id)
+        );
     }
 
     #[test]
@@ -1363,9 +1955,353 @@ mod tests {
         assert_eq!(views.status(id), None, "only the canvas held it");
     }
 
+    /// What a body writes into the net of a token it took lands with its
+    /// firing, logged just before the firing's `Landed`, as the wire tells
+    /// it, under the place and the id that landing announces: a touch by
+    /// that firing, whether it is fired in one call or launched and landed
+    /// in two, and for a token carried on under a new id too. The firing is
+    /// over at the `Landed` with its id: a change made inside from outside
+    /// just after it is no firing's, and one made before its launch was
+    /// never its.
+    /// The firing under way is paired with its landing by its id: another
+    /// firing's landing in between leaves it under way, so a write its
+    /// body makes is still its touch; and a change made inside from
+    /// outside before a launch stays no firing's.
+    #[test]
+    fn a_landing_ends_only_the_firing_under_way_with_its_id() {
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        inner.port(todo);
+        inner.seed(todo, [1]);
+        let inner = inner.build().expect("the inner net builds");
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(desk, [inner]);
+        let bell = b.place::<u32>("Bell");
+        b.seed(bell, [1]);
+        // Note waits at the gate, so that it stays in flight while Ring
+        // launches and lands.
+        let gate = crate::gate::Gate::default();
+        let noting = gate.clone();
+        let note = b
+            .transition(
+                "Note",
+                (TakeArc::new(desk).reaching(["Todo"]).named("desk"),),
+                (desk.named("desk").passing_on("desk"),),
+                move |desk: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
+                    noting.wait();
+                    let todo = desk.place_ref::<u32>("Todo").expect("the Todo place");
+                    desk.net().put(todo, 3)?;
+                    Ok((desk.pass_on(),))
+                },
+            )
+            .id();
+        let ring = b
+            .transition(
+                "Ring",
+                (TakeArc::new(bell).named("bell"),),
+                (bell.named("bell").passing_on("bell"),),
+                |bell: Lent<u32>| (bell.pass_on(),),
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        net.record_events(true);
+        let mut views = LocalViews::default();
+        let token = front(&net, desk.id());
+        let id = views.open(&net, None, desk.id(), token, 0).expect("opens");
+        views.new_frame();
+        let touch = |views: &LocalViews| {
+            let touch = views.outer_touch(id).expect("touched from above");
+            (touch.transition.clone(), touch.places.clone())
+        };
+
+        // A change from outside, then a firing that does not touch the
+        // net, in one batch: the change stays from outside.
+        net.nested_scope(desk.id(), token, |nets| nets[0].1.put(todo, 9))
+            .expect("a nested place");
+        net.fire_with(ring, Launch::WAIT).expect("Ring fires");
+        let events: Vec<Event> = net.drain_events().collect();
+        views.route(&net, &events);
+        assert_eq!(touch(&views), (None, vec![todo.id()]), "from outside");
+        assert_eq!(views.fired(id).map(|(_, above)| above), Some(0));
+
+        // Note launched, Ring launched and landed while Note is in flight,
+        // then Note landed with its write: Ring's landing did not end Note.
+        let firing = net.fire(note).expect("Note launches").expect("named");
+        let other = net.fire(ring).expect("Ring launches").expect("named");
+        let landed = net.wait(&[other]).expect("of this net");
+        assert!(landed[0].landed(), "Ring lands");
+        let events: Vec<Event> = net.drain_events().collect();
+        views.route(&net, &events);
+        gate.open();
+        let landed = net.wait(&[firing]).expect("of this net");
+        assert!(landed[0].landed(), "Note lands");
+        let events: Vec<Event> = net.drain_events().collect();
+        assert!(
+            matches!(events[..], [Event::Nested { .. }, Event::Landed { .. }]),
+            "the write comes just before Note's landing: {events:?}"
+        );
+        views.route(&net, &events);
+        assert_eq!(touch(&views), (Some("Note".into()), vec![todo.id()]));
+        assert_eq!(views.fired(id).map(|(_, above)| above), Some(1));
+    }
+
+    #[test]
+    fn a_write_that_lands_with_a_firing_is_that_firings_touch() {
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        inner.port(todo);
+        inner.seed(todo, [1, 2]);
+        let inner = inner.build().expect("the inner net builds");
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let desk = b.place_nested::<Net>("Desk");
+        b.seed(desk, [inner]);
+        let note = b
+            .transition(
+                "Note",
+                (TakeArc::new(desk).reaching(["Todo"]).named("desk"),),
+                (desk.named("desk").passing_on("desk"),),
+                |desk: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
+                    let todo = desk.place_ref::<u32>("Todo").expect("the Todo place");
+                    desk.net().put(todo, 3)?;
+                    Ok((desk.pass_on(),))
+                },
+            )
+            .id();
+        let renew = b
+            .transition(
+                "Renew",
+                (TakeArc::new(desk).reaching(["Todo"]).named("desk"),),
+                (desk.named("desk"),),
+                |desk: Lent<Net>| -> Result<(CarryOn<Net>,), NetError> {
+                    let todo = desk.place_ref::<u32>("Todo").expect("the Todo place");
+                    desk.net().put(todo, 5)?;
+                    Ok((desk.carry_on(Net::stand_in()),))
+                },
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        net.record_events(true);
+        net.switch_off(renew).expect("Renew switched off");
+        net.drain_events().for_each(drop);
+        let mut views = LocalViews::default();
+        let token = front(&net, desk.id());
+        let id = views.open(&net, None, desk.id(), token, 0).expect("opens");
+        views.new_frame();
+        let touched_by = |views: &LocalViews| {
+            let touch = views.outer_touch(id).expect("touched from above");
+            (touch.transition.clone(), touch.places.clone())
+        };
+
+        // Fired in one call: the launch, the write, then the landing.
+        net.fire_with(note, Launch::WAIT).expect("Note fires");
+        let events: Vec<Event> = net.drain_events().collect();
+        assert!(
+            matches!(
+                events[..],
+                [Event::Launched { firing: a, .. }, Event::Nested { .. }, Event::Landed { firing: b, .. }]
+                    if a == b
+            ),
+            "the write comes between the launch and the landing: {events:?}"
+        );
+        views.route(&net, &events);
+        assert_eq!(touched_by(&views), (Some("Note".into()), vec![todo.id()]));
+        assert_eq!(views.fired(id).map(|(_, above)| above), Some(1));
+
+        // Fired again, and a change made inside from outside right after it,
+        // in one batch: the last touch is no firing's.
+        net.fire_with(note, Launch::WAIT).expect("Note fires");
+        net.nested_scope(desk.id(), token, |nets| nets[0].1.put(todo, 4))
+            .expect("a nested place");
+        let events: Vec<Event> = net.drain_events().collect();
+        views.route(&net, &events);
+        assert_eq!(touched_by(&views).0, None, "from outside");
+        assert_eq!(views.fired(id).map(|(_, above)| above), Some(2));
+
+        // Launched, and landed with the write just before the `Landed`.
+        let firing = net.fire(note).expect("Note launches").expect("named");
+        let events: Vec<Event> = net.drain_events().collect();
+        views.route(&net, &events);
+        let landed = net.wait(&[firing]).expect("of this net");
+        assert!(landed[0].landed(), "Note lands");
+        let events: Vec<Event> = net.drain_events().collect();
+        assert!(
+            matches!(events[..], [Event::Nested { .. }, Event::Landed { .. }]),
+            "the write comes just before the landing: {events:?}"
+        );
+        views.route(&net, &events);
+        assert_eq!(touched_by(&views), (Some("Note".into()), vec![todo.id()]));
+        assert_eq!(views.fired(id).map(|(_, above)| above), Some(3));
+
+        // Carried on under a new id: the write names the id the `Landed`
+        // after it announces, and the view follows its net there.
+        net.switch_on(renew).expect("Renew switched on");
+        net.switch_off(note).expect("Note switched off");
+        net.drain_events().for_each(drop);
+        net.fire_with(renew, Launch::WAIT).expect("Renew fires");
+        let events: Vec<Event> = net.drain_events().collect();
+        let renewed = front(&net, desk.id());
+        assert_ne!(renewed, token, "a new id");
+        assert!(
+            matches!(
+                &events[..],
+                [Event::Launched { .. }, Event::Nested { place, token: named, .. }, Event::Landed { produced, .. }]
+                    if (*place, *named) == (desk.id(), renewed)
+                        && placed(produced) == [(desk.id(), renewed)]
+            ),
+            "the write names the new id before the firing announces it: {events:?}"
+        );
+        views.route(&net, &events);
+        assert_eq!(touched_by(&views), (Some("Renew".into()), vec![todo.id()]));
+        assert_eq!(views.fired(id).map(|(_, above)| above), Some(4));
+        views.follow(&net);
+        assert_eq!(views.status(id), Some(InnerStatus::Live));
+        let shown = views.net_view(&net, id).expect("shown");
+        assert_eq!(shown.count(todo.id()), 7, "1, 2, 3, 3, 4, 3 and 5");
+    }
+
+    /// A token at a subnet's port that a firing of the net around reads is
+    /// held in the subnet's view too, which names that firing with its net,
+    /// though the subnet does not see the net around it; and free once the
+    /// firing lands.
+    #[test]
+    fn a_port_the_net_around_reads_is_held_in_the_subnets_view() {
+        let gate = crate::gate::Gate::default();
+        let peeking = gate.clone();
+        let mut b = NetBuilder::new();
+        let tray = b.place::<u32>("Tray");
+        b.port(tray);
+        b.seed(tray, [7]);
+        let oven = b.build().expect("the oven builds");
+        let mut b = NetBuilder::new();
+        let at = b.subnet_place("Oven", oven);
+        let window = b.port_of::<u32>(at, "Tray");
+        let cues = b.place::<u32>("Cues");
+        b.seed(cues, [1]);
+        let peek = b
+            .transition(
+                "Peek",
+                (
+                    TakeArc::new(cues).named("cue"),
+                    petritype::ReadArc::new(window).named("tray"),
+                ),
+                (),
+                move |_: Lent<u32>, _: &u32| peeking.wait(),
+            )
+            .id();
+        let mut net = b.build().expect("the kitchen builds");
+        let mut views = LocalViews::default();
+        let id = views.open_subnet(&net, None, at.id()).expect("opens");
+        let token = net.tokens(window.id()).next().expect("the tray's").0;
+        let in_view = |views: &LocalViews, net: &Net| -> Vec<String> {
+            views
+                .net_view(net, id)
+                .expect("its view")
+                .token_holders(tray.id(), token)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let firing = net.fire(peek).expect("Peek launches").expect("named");
+        views.follow(&net);
+        assert_eq!(
+            in_view(&views, &net),
+            [format!(
+                "firing {} of Peek in the outer net",
+                firing.id().get()
+            )]
+        );
+        let around: Vec<String> = NetView::of_local(&net)
+            .token_holders(window.id(), token)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(around, [format!("firing {} of Peek", firing.id().get())]);
+        gate.open();
+        net.wait(&[firing]).expect("of this net");
+        views.follow(&net);
+        assert!(in_view(&views, &net).is_empty(), "landed: free");
+    }
+
+    /// A write a body makes inside the net its token carries is put down
+    /// to the firing it names, though another firing of the net above
+    /// launched after it is under way when the write is told.
+    #[test]
+    fn a_write_is_put_down_to_the_firing_it_names_whichever_launched_last() {
+        let noting = crate::gate::Gate::default();
+        let tidying = crate::gate::Gate::default();
+        let (note_gate, tidy_gate) = (noting.clone(), tidying.clone());
+        let mut inner = NetBuilder::new();
+        let todo = inner.place::<u32>("Todo");
+        inner.port(todo);
+        let inner = inner.build().expect("the inner net builds");
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let desk = b.place_nested::<Net>("Desk");
+        let bin = b.place::<u32>("Bin");
+        b.seed(desk, [inner]);
+        b.seed(bin, [1]);
+        let note = b
+            .transition(
+                "Note",
+                (TakeArc::new(desk).reaching(["Todo"]).named("desk"),),
+                (desk.named("desk").passing_on("desk"),),
+                move |desk: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
+                    note_gate.wait();
+                    let todo = desk.place_ref::<u32>("Todo").expect("the Todo place");
+                    desk.net().put(todo, 3)?;
+                    Ok((desk.pass_on(),))
+                },
+            )
+            .id();
+        let tidy = b
+            .transition(
+                "Tidy",
+                (TakeArc::new(bin).named("bin"),),
+                (),
+                move |_: Lent<u32>| tidy_gate.wait(),
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        net.record_events(true);
+        net.drain_events().for_each(drop);
+        let mut views = LocalViews::default();
+        let token = front(&net, desk.id());
+        let id = views.open(&net, None, desk.id(), token, 0).expect("opens");
+        views.new_frame();
+
+        let noted = net.fire(note).expect("Note launches").expect("named");
+        let tidied = net.fire(tidy).expect("Tidy launches").expect("named");
+        let events: Vec<Event> = net.drain_events().collect();
+        views.route(&net, &events);
+        let noted_id = noted.id();
+        noting.open();
+        net.wait(&[noted]).expect("of this net");
+        let events: Vec<Event> = net.drain_events().collect();
+        assert!(
+            matches!(
+                events[..],
+                [Event::Nested { .. }, Event::Landed { firing, .. }] if firing == noted_id
+            ),
+            "{events:?}"
+        );
+        views.route(&net, &events);
+        let touch = views.outer_touch(id).expect("touched from above");
+        assert_eq!(
+            (touch.transition.as_deref(), touch.places.as_slice()),
+            (Some("Note"), [todo.id()].as_slice()),
+            "the firing named, not Tidy, launched after it"
+        );
+        tidying.open();
+        net.wait(&[tidied]).expect("of this net");
+    }
+
     #[test]
     fn an_inner_event_is_routed_to_its_view_and_a_change_from_outside_touches_it() {
         let (mut net, desk, _) = office();
+        net.record_events(true);
         let mut views = LocalViews::default();
         let token = front(&net, desk);
         let id = views.open(&net, None, desk, token, 0).expect("opens");
@@ -1411,14 +2347,24 @@ mod tests {
         level.port(hall);
         let up = level.subnet_place("Floor", floor);
         let stairs = level.port_of::<u32>(up, "Stairs");
-        level.transition("Go Up", (TakeEdge(hall),), (stairs,), |n: u32| (n,));
+        level.transition(
+            "Go Up",
+            (TakeArc::new(hall).named("n"),),
+            (stairs.named("stairs").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         let level = level.build().expect("a level");
         let mut b = NetBuilder::new();
         let door = b.place::<u32>("Door");
         let level_1 = b.subnet_place("Level 1", level);
         let hall = b.port_of::<u32>(level_1, "Hall");
         b.seed(door, [7]);
-        b.transition("Enter", (TakeEdge(door),), (hall,), |n: u32| (n,));
+        b.transition(
+            "Enter",
+            (TakeArc::new(door).named("n"),),
+            (hall.named("hall").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         (
             b.build().expect("a world"),
             door.id(),
@@ -1468,6 +2414,7 @@ mod tests {
     #[test]
     fn a_port_change_the_net_around_tells_reaches_the_subnets_view_in_its_own_ids() {
         let (mut net, _, level, hall) = tower();
+        net.record_events(true);
         let mut views = LocalViews::default();
         let id = views.open_subnet(&net, None, level).expect("opens");
         let before = views
@@ -1475,10 +2422,15 @@ mod tests {
             .map(|view| view.version())
             .expect("a view");
         views.new_frame();
-        // `Enter` puts the hero into the hall, told by the world alone.
-        net.step().expect("Enter fires");
+        // `Enter` puts the hero into the hall, told by the world alone: the
+        // one firing anywhere, landed within the call.
+        net.fire_with(None, Launch::WAIT).expect("Enter fires");
         let events: Vec<Event> = net.drain_events().collect();
-        assert!(matches!(&events[..], [Event::Fired { produced, .. }] if produced[0].0 == hall));
+        assert!(
+            matches!(&events[..], [Event::Launched { .. }, Event::Landed { produced, .. }]
+                if produced[0].place == hall),
+            "{events:?}"
+        );
         views.route(&net, &events);
         views.follow(&net);
         let inner_hall = PlaceId::new(0);
@@ -1498,12 +2450,25 @@ mod tests {
         // The level's own firing takes it on: told by the level, lifted
         // into the world's log, routed to the view as the level's own.
         views.new_frame();
-        net.step_deep().expect("Go Up fires");
+        net.fire(None)
+            .expect("Go Up fires")
+            .expect("a firing inside");
         let events: Vec<Event> = net.drain_events().collect();
-        assert!(matches!(&events[..], [Event::Subnet { place, .. }] if *place == level));
+        assert!(
+            matches!(&events[..], [Event::Subnet { place: a, .. }, Event::Subnet { place: b, .. }]
+                if (*a, *b) == (level, level)),
+            "{events:?}"
+        );
         views.route(&net, &events);
         views.follow(&net);
-        assert!(matches!(views.events(id), [Event::Fired { .. }]));
+        assert!(
+            matches!(
+                views.events(id),
+                [Event::Launched { firing: a, .. }, Event::Landed { firing: b, .. }] if a == b
+            ),
+            "{:?}",
+            views.events(id)
+        );
         let view = views.net_view(&net, id).expect("a view");
         assert_eq!(view.count(inner_hall), 0);
         assert_eq!(

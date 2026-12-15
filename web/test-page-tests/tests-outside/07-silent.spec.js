@@ -1,4 +1,4 @@
-// A net that answers nothing while a body runs inline, a Rust net's
+// A Rust net that answers nothing while a body runs within a call
 // (`PETRITYPE_OUTSIDE_SILENT_NET`, skipped without it): the server answers
 // a request that waits behind the body `504 timeout` after 15 seconds, and
 // one that would make the seventeenth waiting `503 net_busy` at once. What

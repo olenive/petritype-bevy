@@ -79,8 +79,8 @@ const ENDED: &str = "the transport has ended";
 /// `path` (protocol §12.1), names it on the route as the server takes it:
 /// as query parameters of `get_state`, `get_place_tokens`, `get_token` and
 /// `get_log`, and as fields of the body of `inject`, `query`, `distinct` and
-/// `set_filter`. `step`, `start`, `stop`, `reset`, `enable` and
-/// `disable` act on the outer net only, and one that names an inner net is
+/// `set_filter`. `step`, `start`, `stop`, `reset`, `switch_on` and
+/// `switch_off` act on the outer net only, and one that names an inner net is
 /// answered `invalid_params` without a request, as a net process answers
 /// it. So [`addresses_inner_nets`](Transport::addresses_inner_nets) is true,
 /// and every inner view works as over a pipe (DESIGN §3.5).
@@ -91,9 +91,9 @@ const ENDED: &str = "the transport has ended";
 /// §13.4). The transport mints a client id at construction, an opaque UUID,
 /// and sends it as `?client=` on the event stream, on the reads the server
 /// projects (`get_state`, `get_place_tokens`, `get_token`, `query`) and on
-/// the filter route that `set_filter` becomes. The server refuses a
-/// `{key, param}` clause, which it cannot evaluate, with `invalid_params`,
-/// and that is the answer `set_filter` gets. A stream opened with the id
+/// the filter route that `set_filter` becomes. The server refuses a filter
+/// that names a net parameter, which it cannot evaluate, with
+/// `invalid_params`, and that is the answer `set_filter` gets. A stream opened with the id
 /// first lists the client's filters that stand, one `projection` line per
 /// net, which this transport hands over as a notification like any other;
 /// [`RemoteNet`](crate::RemoteNet) sets again a projection the server no
@@ -103,11 +103,12 @@ const ENDED: &str = "the transport has ended";
 /// **Order.** A net process writes a request's notifications before its
 /// response (protocol §3), and the mirror and the stepper depend on it
 /// (DESIGN §5). Over HTTP the answer can overtake the stream, so the answer
-/// to `step`, `start`, `stop`, `reset`, `inject`, `enable` or `disable` is
-/// held back when its `marking_version` is above two baselines: the version
-/// of the net's latest event on the stream, and the version of the latest
-/// answer handed over that carried one (a `get_state` answer among them).
-/// Versions are per net (protocol §12.3), so an answer about an inner net,
+/// to `step`, `start`, `stop`, `reset`, `inject`, `switch_on` or
+/// `switch_off` is held back when its `marking_version` is above two
+/// baselines: the version of the net's latest event on the stream, and the
+/// version of the latest answer handed over that carried one (a
+/// `get_state` answer among them). Versions are per net (protocol §12.3),
+/// so an answer about an inner net,
 /// an `inject` into one, is weighed against that net's own: the version of
 /// its latest `nested` event, and of the latest answer about it. It is
 /// handed over, after the notification lines, once the stream reaches its
@@ -540,6 +541,11 @@ impl Transport for HttpTransport {
     /// The answers come on their own connections and the notifications on
     /// the stream, so either can overtake the other.
     fn keeps_order(&self) -> bool {
+        false
+    }
+
+    /// petritype-server has no route for `advance` or `set_clock_rate`.
+    fn moves_clock(&self) -> bool {
         false
     }
 }

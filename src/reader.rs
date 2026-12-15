@@ -6,24 +6,34 @@
 //! protocol, inserted as [`RemoteNet`]. Exactly one of them must be present.
 //! Systems ask their questions of a [`NetView`] and never of the source
 //! itself, so they do not care which one is present. Anything only a net in
-//! process can answer (a typed token, its JSON, the tie-break) goes through
+//! process can answer (a typed token, its JSON) goes through
 //! [`NetView::local`], and is shown only when that answers; what only a
 //! remote net can say goes through [`NetView::remote`].
+
+use std::collections::HashMap;
+use std::time::Duration;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use petritype::control::{Action, ControlKind, Node, Pressed, Value};
 use petritype::style::{PlaceStyle, Rgb};
 use petritype::{
-    EdgeInfo, EdgeKind, Event, Filter, KeyValue, Keys, Net, PlaceId, PlaceInfo, PressError,
-    SelectionFailed, SelectionFault, Stepping, TokenId, TransitionId, TransitionInfo,
+    ArcInfo, ArcKey, ArcKind, Comparison, Count, Counts, Does, Event, FailureKind, Filter,
+    FiringId, GuardInfo, Holder, InputToken, KeyKind, KeyValue, Keys, Net, NetError, NetId,
+    NotEnabledReason, Operand, OutputCount, PlaceId, PlaceInfo, PressError, PriorityInfo, Query,
+    Reach, Removal, SelectionFailed, SelectionFault, Stepping, TokenId, TransitionId,
+    TransitionInfo,
 };
 use petritype_layout::{LayoutPlace, LayoutTransition, PlaceKind};
 use serde_json::json;
 
+use crate::clock::LaunchTime;
 use crate::local_views::LocalViews;
 use crate::mirror::NetRes;
-use crate::remote::{Followed, Outcome, PathStep, RemoteNet, TokenValue};
+use crate::remote::{Followed, InnerViewId, Outcome, PathStep, RemoteNet, TokenValue, WireHolder};
+use crate::run::{Executor, Launches};
+use crate::view::{InputArc, InputDoes};
+use crate::waiting::Outranker;
 
 /// What a system that needs the net but finds no source says.
 const NO_SOURCE: &str = "petritype-bevy has no net to show: insert a NetRes or a RemoteNet \
@@ -36,7 +46,7 @@ const BOTH_SOURCES: &str = "petritype-bevy has two nets to show: insert a NetRes
 /// Which net a set of ids belongs to.
 ///
 /// Ids from one net mean nothing in another, so everything keyed by an id
-/// (the view, the selection, the firing statistics, the fireable cache) is
+/// (the view, the selection, the firing statistics, the enabled cache) is
 /// thrown away when the epoch moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Epoch {
@@ -80,9 +90,10 @@ pub struct PlaceSummary {
     /// process. `None` for a place that holds none, and for a remote place
     /// whose rule this viewer cannot read.
     pub stepping: Option<Stepping>,
-    /// The keys it derives from its tokens, in declaration order; empty for
-    /// a place that declares none (DESIGN §3.6).
-    pub key_names: Vec<String>,
+    /// The keys it derives from its tokens, in declaration order, each with
+    /// its kind and whether a token may lack it; empty for a place that
+    /// declares none (DESIGN §3.6).
+    pub keys: Vec<KeySummary>,
     /// What kind of place it is, as the layout is told (DESIGN §3.12): an
     /// ordinary place, a subnet place, which holds a net of its own and no
     /// tokens, or the place this net has for a port of one of its subnet
@@ -99,6 +110,16 @@ pub struct PlaceSummary {
     /// of one of its subnet places is in none: it is drawn in its subnet
     /// place's box, and goes where the box goes.
     pub group: Option<String>,
+    /// The most tokens it may hold, as the net's definition declares it,
+    /// or `None` for a place with no limit; a port's own, seen from either
+    /// net. Not the net's capacity in threads ([`Capacity`]).
+    pub capacity: Option<u32>,
+    /// The fewest tokens a token leaving it must leave behind, as the net's
+    /// definition declares it: 0 unless declared.
+    pub minimum: u32,
+    /// For a place with a capacity, what it holds against it beside its
+    /// tokens present; `None` for a place with no capacity.
+    pub holding: Option<HoldingSummary>,
 }
 
 impl PlaceSummary {
@@ -116,6 +137,331 @@ impl PlaceSummary {
     /// places: its tokens are the subnet's, under the subnet's ids.
     pub fn is_window(&self) -> bool {
         matches!(self.kind, PlaceKind::Port(_))
+    }
+}
+
+/// One key a place declares, as every source can describe it: a net in
+/// process lists it in `PlaceInfo::keys`, a remote one in the topology's
+/// `{name, kind, optional?}` (protocol §13.1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct KeySummary {
+    /// Its name, unique among the place's keys.
+    pub name: String,
+    /// What its values are: a string, a whole number, true or false, or a
+    /// number with a fraction.
+    pub kind: KeyKind,
+    /// Whether a token may have no value for it; any other key always has
+    /// one.
+    pub optional: bool,
+}
+
+impl KeySummary {
+    /// A key called `name` of `kind`, optional or not.
+    pub fn new(name: impl Into<String>, kind: KeyKind, optional: bool) -> Self {
+        KeySummary {
+            name: name.into(),
+            kind,
+            optional,
+        }
+    }
+
+    /// The key as a place's keys are listed: its name, then `(may be
+    /// absent)` for one a token may lack.
+    pub fn text(&self) -> String {
+        if self.optional {
+            format!("{} (may be absent)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// What a place with a capacity holds against it beside its tokens
+/// present, as every source can describe it: the `out` and `coming` of
+/// [`Net::holding`], or of a remote place's marking (protocol §5.3). The
+/// place's count, `out` and `coming` together are what counts against its
+/// capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct HoldingSummary {
+    /// The tokens firings reserved or in flight took from the place, which
+    /// keep their room until the firing lands or fails.
+    pub out: u32,
+    /// The room firings reserved or in flight hold in the place for the
+    /// tokens they may produce there, beyond their tokens out of it.
+    pub coming: u32,
+}
+
+impl HoldingSummary {
+    /// `out` tokens out with firings, and room for `coming` reserved.
+    pub fn new(out: u32, coming: u32) -> Self {
+        HoldingSummary { out, coming }
+    }
+}
+
+/// One entry of an input arc's reach, as every source can describe it
+/// (protocol §5.1): a place of the nets the arc's tokens carry, by its name
+/// there, what the body puts and removes there for each net taken, and the
+/// input arc whose tokens it moves there. The core's [`Reach`], resolved,
+/// or a remote arc's entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ReachSummary {
+    /// The place, by its name in the nets the arc's tokens carry.
+    pub place: String,
+    /// How many tokens the body puts there, as the core's `Reach` resolves
+    /// it; `None` for an entry that declares no number, which puts any
+    /// number there where it states no removal and none where it states
+    /// one.
+    pub count: Option<OutputCount>,
+    /// The input arc whose tokens the body moves there, or `None`.
+    pub passes_on: Option<String>,
+    /// How many tokens the body removes there; `None` for an entry that
+    /// states no removal, which removes none.
+    pub removes: Option<Removal>,
+}
+
+impl ReachSummary {
+    /// An entry for `place`, with what the body puts there, the arc whose
+    /// tokens it moves there and what it removes there.
+    pub fn new(
+        place: impl Into<String>,
+        count: Option<OutputCount>,
+        passes_on: Option<String>,
+        removes: Option<Removal>,
+    ) -> Self {
+        ReachSummary {
+            place: place.into(),
+            count,
+            passes_on,
+            removes,
+        }
+    }
+
+    /// The core's entry, as the library resolves it.
+    pub fn of(reach: &Reach) -> Self {
+        Self::new(
+            reach.place.clone(),
+            reach.count.clone(),
+            reach.passes_on.clone(),
+            reach.removes,
+        )
+    }
+}
+
+/// Which of a place's limits held a transition back, or held an arc of
+/// every token to fewer tokens than its filter accepted, as every source
+/// can describe it: the core's [`petritype::Limit`], or the wire's `limit`,
+/// a word this version does not know kept as it came (protocol §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LimitSummary {
+    /// The minimum of the place an arc takes from.
+    Minimum,
+    /// The room under a place's capacity.
+    Room,
+    /// A word this version does not know, as it came.
+    Other(String),
+}
+
+impl LimitSummary {
+    /// The core's limit.
+    pub fn of(limit: petritype::Limit) -> Self {
+        match limit {
+            petritype::Limit::Minimum => LimitSummary::Minimum,
+            petritype::Limit::Room => LimitSummary::Room,
+            other => LimitSummary::Other(format!("{other:?}").to_lowercase()),
+        }
+    }
+
+    /// The wire's word.
+    pub fn from_wire(word: &str) -> Self {
+        match word {
+            "minimum" => LimitSummary::Minimum,
+            "room" => LimitSummary::Room,
+            other => LimitSummary::Other(other.to_string()),
+        }
+    }
+}
+
+/// The place a limit is told of, as every source can describe it (protocol
+/// §5.2): one of the net's own, the place it has for a port of one of its
+/// subnet places included, or one of a net a token carries, by that net's
+/// nested id ([`InnerNet::nested_id`]) and the place's name there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LimitPlace {
+    /// A place of the net.
+    Own(PlaceId),
+    /// A place of a net a token carries.
+    Carried {
+        /// That net's nested id: the protocol's for a remote net, the
+        /// inner `NetId` for a net in process.
+        nested_id: String,
+        /// The place's name in that net.
+        name: String,
+    },
+}
+
+impl LimitPlace {
+    /// A place as the library names one: `place` of the net itself where
+    /// `net` is `None`, and otherwise the place called `name` in the net
+    /// `net`.
+    fn of_local(place: PlaceId, net: Option<NetId>, name: &str) -> Self {
+        match net {
+            None => LimitPlace::Own(place),
+            Some(net) => LimitPlace::Carried {
+                nested_id: net.to_string(),
+                name: name.to_string(),
+            },
+        }
+    }
+}
+
+/// Why a transition that has the tokens for a firing is not enabled, when
+/// a place's limit alone keeps it so, as every source can describe it: the
+/// limit-held reasons of [`Net::why_held_back`], or a remote transition's
+/// `held_back` (protocol §5.2). No numbers: the places and their holdings
+/// hold them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct HeldBackSummary {
+    /// Which limit.
+    pub limit: LimitSummary,
+    /// The transition's arc whose limit it is: the input arc for a
+    /// minimum, the output arc for room, the input arc that reaches for
+    /// room in a net its token carries.
+    pub arc: String,
+    /// The place whose limit it is.
+    pub place: LimitPlace,
+}
+
+impl HeldBackSummary {
+    /// Held back by `limit` at `place`, through the arc `arc`.
+    pub fn new(limit: LimitSummary, arc: impl Into<String>, place: LimitPlace) -> Self {
+        HeldBackSummary {
+            limit,
+            arc: arc.into(),
+            place,
+        }
+    }
+
+    /// The core's reason, where a place's limit is what it names; `None`
+    /// for any other reason.
+    pub(crate) fn of_reason(reason: &NotEnabledReason) -> Option<Self> {
+        Some(match reason {
+            NotEnabledReason::KeepsMinimum { arc, place, .. } => {
+                Self::new(LimitSummary::Minimum, arc.clone(), LimitPlace::Own(*place))
+            }
+            NotEnabledReason::NoRoom { arc, place, .. } => {
+                Self::new(LimitSummary::Room, arc.clone(), LimitPlace::Own(*place))
+            }
+            NotEnabledReason::NoRoomInCarriedNet { arc, net, name, .. } => Self::new(
+                LimitSummary::Room,
+                arc.clone(),
+                LimitPlace::Carried {
+                    nested_id: net.to_string(),
+                    name: name.clone(),
+                },
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// The room a firing reserved or in flight holds in one place for the
+/// tokens it may produce there, beyond its tokens out of it, as every
+/// source can describe it: the core's [`petritype::RoomReserved`], or an
+/// entry of a remote firing's `room_reserved` (protocol §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RoomReservedSummary {
+    /// The place.
+    pub place: LimitPlace,
+    /// The room.
+    pub room: u32,
+}
+
+impl RoomReservedSummary {
+    /// `room` reserved at `place`.
+    pub fn new(place: LimitPlace, room: u32) -> Self {
+        RoomReservedSummary { place, room }
+    }
+
+    /// The core's entry.
+    pub fn of(room: &petritype::RoomReserved) -> Self {
+        Self::new(
+            LimitPlace::of_local(room.place, room.net, &room.name),
+            room.room,
+        )
+    }
+}
+
+/// An arc of every token that took fewer tokens than its filter accepted,
+/// held to them by a place's limit, as every source can describe it: the
+/// core's [`petritype::LeftBehind`], or an entry of a remote firing's
+/// `left_behind` (protocol §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct LeftBehindSummary {
+    /// The input arc.
+    pub arc: String,
+    /// How many tokens its filter accepted that it left in its place.
+    pub left: u32,
+    /// The place whose limit it was: the arc's own for a minimum, the
+    /// place it feeds for room.
+    pub place: LimitPlace,
+    /// Which limit.
+    pub limit: LimitSummary,
+}
+
+impl LeftBehindSummary {
+    /// The arc `arc` left `left` tokens, by `limit` at `place`.
+    pub fn new(arc: impl Into<String>, left: u32, place: LimitPlace, limit: LimitSummary) -> Self {
+        LeftBehindSummary {
+            arc: arc.into(),
+            left,
+            place,
+            limit,
+        }
+    }
+
+    /// The core's entry.
+    pub fn of(left: &petritype::LeftBehind) -> Self {
+        Self::new(
+            left.arc.clone(),
+            left.left,
+            LimitPlace::of_local(left.place, left.net, &left.name),
+            LimitSummary::of(left.limit),
+        )
+    }
+}
+
+/// What a firing reserved or in flight holds against places' limits, as
+/// every source can describe it ([`NetView::firing_limits`]); both lists
+/// are empty for most firings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FiringLimits {
+    /// The room it reserved, in the order the source lists it (protocol
+    /// §5.2).
+    pub room_reserved: Vec<RoomReservedSummary>,
+    /// What its arcs of every token left behind, in the order of its input
+    /// arcs.
+    pub left_behind: Vec<LeftBehindSummary>,
+}
+
+impl FiringLimits {
+    /// The core's lists for one firing.
+    pub(crate) fn of_local(
+        room_reserved: &[petritype::RoomReserved],
+        left_behind: &[petritype::LeftBehind],
+    ) -> Self {
+        FiringLimits {
+            room_reserved: room_reserved.iter().map(RoomReservedSummary::of).collect(),
+            left_behind: left_behind.iter().map(LeftBehindSummary::of).collect(),
+        }
     }
 }
 
@@ -213,7 +559,10 @@ pub enum PressStatus {
     /// The control chose to do nothing, and the answer says why.
     Nothing,
     /// The press was refused, with the protocol's error code:
-    /// `unknown_control`, `invalid_params` or `internal`, the same for a
+    /// `unknown_control`, `invalid_params`, `internal`, or for a control
+    /// that fires, launches or cancels, the code of the reason its
+    /// transition could not (`not_enabled`, `outranked`, `not_reserved`,
+    /// `waiting_for_thread` and the others of protocol §3), the same for a
     /// net in process.
     Error(String),
 }
@@ -234,21 +583,43 @@ pub struct PressAnswer {
 impl PressAnswer {
     /// The answer a net in process gave: [`Net::press`]'s result, with
     /// its errors named by the protocol's codes, so that both sources
-    /// answer alike.
-    pub(crate) fn of_local(control: &str, result: Result<Pressed, PressError>) -> Self {
+    /// answer alike. A control that fired or launched is answered at its
+    /// launch, and one that cancelled with the reservation failed; one
+    /// whose transition could not do it is refused with the reason, in the
+    /// library's words, as the protocol runner answers it.
+    pub(crate) fn of_local(control: &str, result: &Result<Pressed, PressError>) -> Self {
         let (status, reason) = match result {
-            Ok(Pressed::Applied) => (PressStatus::Pressed, None),
-            Ok(Pressed::Nothing(reason)) => (PressStatus::Nothing, Some(reason)),
+            Ok(Pressed::Nothing(reason)) => (PressStatus::Nothing, Some(reason.clone())),
+            Ok(_) => (PressStatus::Pressed, None),
             Err(error) => {
                 let code = match error {
                     PressError::UnknownControl { .. } => "unknown_control",
                     PressError::WrongKind { .. } => "invalid_params",
+                    PressError::Fire(error)
+                    | PressError::Launch(error)
+                    | PressError::Cancel(error)
+                    | PressError::Switch(error) => net_code(error),
+                    // A write refused as an `inject` of the token is: a
+                    // token of another type does not decode, one a firing
+                    // reads stays, and so does one whose net has a firing
+                    // reserved or in flight.
+                    PressError::Write(NetError::TypeMismatch { .. }) => "invalid_token",
+                    PressError::Write(NetError::BeingRead { .. }) => "tokens_being_read",
+                    PressError::Write(NetError::InFlight { .. }) => "carrier_busy",
+                    PressError::Write(error) => net_code(error),
+                    // A parameter as `set_param` answers it.
+                    PressError::SetParam(
+                        NetError::NoSuchParam { .. } | NetError::ParamTypeMismatch { .. },
+                    ) => "invalid_params",
+                    PressError::SetParam(error) => net_code(error),
+                    // The control's function refused in its own words.
                     _ => "internal",
                 };
-                (
-                    PressStatus::Error(code.to_string()),
-                    Some(error.to_string()),
-                )
+                let reason = match error {
+                    PressError::Fire(NetError::Outranked(outranked)) => outranked.to_string(),
+                    other => by_name(&other.to_string()),
+                };
+                (PressStatus::Error(code.to_string()), Some(reason))
             }
         };
         Self {
@@ -265,6 +636,84 @@ impl PressAnswer {
             status: PressStatus::Error(code.to_string()),
             reason: Some(reason),
         }
+    }
+}
+
+/// A launch of a reservation the inspector asked for, refused
+/// ([`NetEvents::launch`]): by the net, as protocol §6.3 refuses `launch`,
+/// or by the viewer, which could not send it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchRefused {
+    /// The protocol's code: `not_reserved`, one a `fire` is refused with,
+    /// `unknown_net` for a net inside that is gone, or `internal`.
+    pub(crate) code: String,
+    /// Why, in the net's words.
+    pub(crate) message: String,
+}
+
+/// The library's words with each place and transition named by its name
+/// alone, as a runner tells them on the wire: `transition "Serve"
+/// (TransitionId(1)) is not enabled` becomes `transition "Serve" is not
+/// enabled`.
+pub(crate) fn by_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, kind)) = ["TransitionId(", "PlaceId("]
+        .iter()
+        .filter_map(|kind| rest.find(&format!(" ({kind}")).map(|at| (at, *kind)))
+        .min()
+    {
+        let after = &rest[at + 2 + kind.len()..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with("))") {
+            out.push_str(&rest[..at]);
+            rest = &after[digits + 2..];
+        } else {
+            out.push_str(&rest[..at + 1]);
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The protocol's code for a refusal of the net's (§3, §6.3, §6.6), as the
+/// runners name it: a launch's, a move of the clock's, a write's and a
+/// switch's; `internal` for an error that is no such refusal.
+pub(crate) fn net_code(error: &NetError) -> &'static str {
+    match error {
+        NetError::NotReserved(_) => "not_reserved",
+        NetError::LaunchValueNotFinite { .. } => "invalid_params",
+        NetError::UnknownTransition { .. } => "unknown_transition",
+        NetError::NoSuchPlace { .. } => "unknown_place",
+        NetError::NoSuchToken { .. } => "unknown_token",
+        NetError::NoSuchParam { .. } => "unsupported",
+        NetError::EncapsulatedNet { .. } => "encapsulated_net",
+        NetError::PlaceFull { .. } => "place_full",
+        NetError::BelowMinimum { .. } => "below_minimum",
+        NetError::KeyRefused(_)
+        | NetError::ReachWithoutMost { .. }
+        | NetError::NetsShareName { .. } => "invalid_token",
+        NetError::FilterRefused(_) => "invalid_params",
+        NetError::FunctionStillRunning(_) => "function_still_running",
+        NetError::NetHeld(_) => "net_held",
+        NetError::SubnetHeld { .. } => "held_by_firing",
+        NetError::NotEnabled { .. } => "not_enabled",
+        NetError::Outranked(_) => "outranked",
+        NetError::TokensBeingRead { .. } => "tokens_being_read",
+        NetError::CarrierBusy { .. } => "carrier_busy",
+        NetError::WaitingForThread(_) => "waiting_for_thread",
+        NetError::ThreadUnavailable(_) => "thread_unavailable",
+        NetError::SelectionFailed(_) => "net_function_failed",
+        NetError::NotDue(_) => "not_due",
+        NetError::DueFirst(_) => "due_first",
+        NetError::ClockNotSimulated => "clock_not_simulated",
+        NetError::NothingDue
+        | NetError::BeforeNow { .. }
+        | NetError::PastLastInstant { .. }
+        | NetError::InvalidClockRate { .. }
+        | NetError::InvalidClockStart { .. } => "invalid_params",
+        _ => "internal",
     }
 }
 
@@ -286,11 +735,51 @@ pub(crate) fn value_json(value: &Value) -> Option<serde_json::Value> {
     }
 }
 
+/// What a firing reserved, in flight or between tries tells of time beside
+/// its own instant, on the net's clock: when it was chosen, its reservation
+/// or, for a transition that does not wait for its launch, its launch,
+/// `None` where the source does not say; the due instant a firing of a
+/// timed transition was chosen for; and its net-time deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FiringTimes {
+    pub(crate) chosen_at: Option<LaunchTime>,
+    pub(crate) due_at: Option<LaunchTime>,
+    pub(crate) deadline_at: Option<LaunchTime>,
+}
+
+/// A firing between tries (DESIGN §3.19): a try of its function failed and
+/// the next is to come. It holds its tokens as a firing reserved does,
+/// drawn where they stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BetweenTries {
+    /// The firing's id.
+    pub(crate) firing: FiringId,
+    /// Its transition.
+    pub(crate) transition: TransitionId,
+    /// The tries made so far: 1 after the first failed.
+    pub(crate) try_number: u32,
+    /// When its next try is due, on the net's clock; `None` where the
+    /// source wrote a time that does not read.
+    pub(crate) next_try_at: Option<LaunchTime>,
+}
+
+impl BetweenTries {
+    /// One of a net in process.
+    fn of_local(each: &petritype::FiringBetweenTries) -> Self {
+        BetweenTries {
+            firing: each.firing,
+            transition: each.transition,
+            try_number: each.try_number,
+            next_try_at: Some(each.next_try_at),
+        }
+    }
+}
+
 /// One transition, as every source can describe it.
 ///
-/// `detachable` and `params` are `None` where the source does not know them
-/// (a Python net); `detail` holds a remote runtime's free key and value
-/// rows, and is empty for a net in process.
+/// `params` is `None` for a remote net, which says it only in its `detail`;
+/// `detail` holds a remote runtime's free key and value rows, and is empty
+/// for a net in process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TransitionSummary {
@@ -299,13 +788,12 @@ pub struct TransitionSummary {
     /// Its name, unique within the net.
     pub name: String,
     /// Whether its switch is on.
-    pub enabled: bool,
-    /// Whether its body is running.
+    pub switched_on: bool,
+    /// Whether a firing of it is in flight, however many are.
     pub in_flight: bool,
-    /// Whether it may run off the net, if the source says.
-    pub detachable: Option<bool>,
-    /// Its input places, in declaration order, with how it reads each one.
-    pub inputs: Vec<(PlaceId, EdgeKind)>,
+    /// Its input places, in declaration order, its inhibitor arcs last,
+    /// with what the arc on each declares.
+    pub inputs: Vec<(PlaceId, InputArc)>,
     /// Its output places, in declaration order.
     pub outputs: Vec<PlaceId>,
     /// The types of the parameters it reads, if the source says.
@@ -315,6 +803,57 @@ pub struct TransitionSummary {
     /// The name of the group the net's definition puts it in, or `None` for
     /// a transition in no group (DESIGN §3.13).
     pub group: Option<String>,
+    /// Its guard, as declared; `None` for a transition without one.
+    pub guard: Option<GuardSummary>,
+    /// Whether its body runs on the thread that runs its firing rather than
+    /// on one of its own; `None` when the source does not say.
+    pub inline: Option<bool>,
+    /// Whether a firing chosen for it is reserved, its tokens taken, and
+    /// waits for its launch.
+    pub waits_for_launch: bool,
+    /// The real time one of its firings may take, from its launch until its
+    /// body returns; `None` when the source does not say, or says what no
+    /// duration is.
+    pub real_time_limit: Option<Duration>,
+    /// Its auto-concurrency, the most of its firings that may be in flight
+    /// at once; `None` when the source says what is not at least 1.
+    pub auto_concurrency: Option<u32>,
+    /// How many of its bodies share one of a run's threads; `None` when the
+    /// source says what is not at least 1.
+    pub per_thread: Option<u32>,
+    /// Its priority as declared, a number or a function; `None` when the
+    /// source does not say.
+    pub priority: Option<PrioritySummary>,
+    /// Its enabling degree: how many more of its firings could start now,
+    /// 0 when it is not enabled.
+    pub enabling_degree: u32,
+    /// Whether it is enabled with an enabling degree of 0, waiting for a
+    /// free token: every token it fits is in use.
+    pub waiting_for_free_token: bool,
+    /// What it declares its guard, a filter or its priority reads that the
+    /// net does not hold, a clock for one; `None` for a transition that
+    /// declares nothing.
+    pub reads_external_state: Option<petritype::ExternalState>,
+    /// Its timing, the library's own, which writes the words its box
+    /// draws; `None` for a transition that is not timed.
+    pub timing: Option<petritype::Timing>,
+    /// Its net-time deadline, the library's own; `None` for one that
+    /// declares none.
+    pub net_time_deadline: Option<petritype::Timing>,
+    /// How many times one of its firings' function may be started.
+    pub tries: u32,
+    /// Its wait between tries, the library's own, for a transition of more
+    /// than 1 try; `None` otherwise.
+    pub wait_between_tries: Option<petritype::Timing>,
+    /// Whether a failure of one of its firings, a cancel excepted, switches
+    /// it off.
+    pub switched_off_when_failed: bool,
+    /// Its batch firing, the library's own, which writes the words its box
+    /// draws; `None` for a transition that does not fire in batches.
+    pub batch: Option<petritype::Batch>,
+    /// The place's limit that alone keeps it from being enabled, when it
+    /// has the tokens for a firing; `None` otherwise.
+    pub held_back: Option<HeldBackSummary>,
 }
 
 impl TransitionSummary {
@@ -325,6 +864,507 @@ impl TransitionSummary {
         match &self.group {
             Some(group) => transition.in_group(group.clone()),
             None => transition,
+        }
+    }
+}
+
+/// A firing whose function the engine abandoned when the firing ran out of
+/// time, and which still runs (protocol §5, §6.3): while one does, the net
+/// launches nothing, nor does any net inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct AbandonedFiring {
+    /// The firing's id.
+    pub firing: FiringId,
+    /// Its transition.
+    pub transition: TransitionId,
+    /// For a remote net, the generation the firing belongs to when that is
+    /// an earlier one than the net's: a `reset` or `load` came while its
+    /// function ran. A net counts its firings from 1 again at a `load`, so
+    /// this is what tells two firings with one id apart. `None` otherwise.
+    pub generation: Option<u64>,
+    /// Why its firing ended: [`FailureKind::TimedOut`] past its real-time
+    /// limit, or [`FailureKind::Cancelled`]; `None` where the source does
+    /// not say.
+    pub kind: Option<FailureKind>,
+    /// When its firing was launched, by the wall clock; `None` where the
+    /// source does not say.
+    pub launched_at: Option<LaunchTime>,
+}
+
+impl AbandonedFiring {
+    /// The firing `firing` of `transition`, of the net's own generation,
+    /// with nothing said of why or when.
+    pub fn new(firing: FiringId, transition: TransitionId) -> Self {
+        Self {
+            firing,
+            transition,
+            generation: None,
+            kind: None,
+            launched_at: None,
+        }
+    }
+
+    /// What a net in process lists of a function it abandoned.
+    pub(crate) fn of_local(each: &petritype::Abandoned) -> Self {
+        Self {
+            kind: Some(each.kind),
+            launched_at: Some(each.launched_at),
+            ..Self::new(each.firing, each.transition)
+        }
+    }
+}
+
+/// A net's capacity in threads (protocol §5, §6.3): how many threads the
+/// bodies of its firings may use at once, and what the bodies in flight on
+/// threads use now. A body uses `1 / per_thread` of a thread from its
+/// launch until it lands or fails; an inline body uses none.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Capacity {
+    /// The cap.
+    pub threads: u64,
+    /// What is in use: how many bodies are in flight at each `per_thread`,
+    /// in ascending `per_thread`, none at 0.
+    pub in_use: Vec<(u32, u64)>,
+}
+
+impl Capacity {
+    /// The capacity `threads`, with `in_use` in use.
+    pub fn new(threads: u64, in_use: Vec<(u32, u64)>) -> Self {
+        Self { threads, in_use }
+    }
+
+    /// How many threads are in use: each body counts `1 / per_thread`.
+    pub fn threads_in_use(&self) -> f64 {
+        self.in_use
+            .iter()
+            .map(|&(per_thread, bodies)| bodies as f64 / f64::from(per_thread.max(1)))
+            .fold(0.0, |used, share| used + share)
+    }
+
+    /// The capacity of a net in process: [`Net::threads`] and
+    /// [`Net::threads_in_use`].
+    pub(crate) fn of_net(net: &Net) -> Self {
+        Self {
+            threads: u64::try_from(net.threads().get()).unwrap_or(u64::MAX),
+            in_use: net
+                .threads_in_use()
+                .into_iter()
+                .map(|(per_thread, bodies)| (per_thread.get(), bodies))
+                .collect(),
+        }
+    }
+}
+
+/// An arc's filter, as every source can describe it (protocol §13.2): the
+/// core's [`Filter`], with a designer's filter and a filter over all kept by
+/// their names, which is all a remote net says of them. What the inspector
+/// writes an arc's filter from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FilterSummary {
+    /// The key compared with a fixed value or a net parameter: `equal`,
+    /// `not_equal`, `less_than`, `at_most`, `greater_than` or `at_least`.
+    Compare {
+        /// The key's name.
+        key: String,
+        /// How.
+        comparison: Comparison,
+        /// With what.
+        operand: Operand,
+    },
+    /// `one_of`: the key is one of these fixed values.
+    OneOf {
+        /// The key's name.
+        key: String,
+        /// The values.
+        values: Vec<KeyValue>,
+    },
+    /// `all_of`: every one of these accepts.
+    AllOf {
+        /// The filters.
+        filters: Vec<FilterSummary>,
+    },
+    /// `absent`: the token lacks the key.
+    Absent {
+        /// The key's name.
+        key: String,
+    },
+    /// `present`: the token has the key.
+    Present {
+        /// The key's name.
+        key: String,
+    },
+    /// A designer's filter of one token, by its name.
+    Function {
+        /// Its name.
+        name: String,
+    },
+    /// A designer's filter over all the tokens of an arc whose count is
+    /// all, by its name.
+    OverAll {
+        /// Its name.
+        name: String,
+    },
+}
+
+impl FilterSummary {
+    /// The core's filter. A kind of filter this version does not know is
+    /// kept by its function's name, as a designer's would be.
+    pub fn of(filter: &Filter) -> Self {
+        match filter {
+            Filter::Compare {
+                key,
+                comparison,
+                operand,
+            } => FilterSummary::Compare {
+                key: key.clone(),
+                comparison: *comparison,
+                operand: operand.clone(),
+            },
+            Filter::OneOf { key, values } => FilterSummary::OneOf {
+                key: key.clone(),
+                values: values.clone(),
+            },
+            Filter::AllOf { filters } => FilterSummary::AllOf {
+                filters: filters.iter().map(FilterSummary::of).collect(),
+            },
+            Filter::Absent { key } => FilterSummary::Absent { key: key.clone() },
+            Filter::Present { key } => FilterSummary::Present { key: key.clone() },
+            Filter::OverAll(over_all) => FilterSummary::OverAll {
+                name: over_all.name().to_string(),
+            },
+            other => FilterSummary::Function {
+                name: other.name().to_string(),
+            },
+        }
+    }
+}
+
+/// A transition's guard, as every source can describe it (protocol §13.5):
+/// the core's [`GuardInfo`], with a designer's guard kept by its name,
+/// which is all a remote net says of it. What the drawing and the inspector
+/// write a guard from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GuardSummary {
+    /// `same_key`: the two arcs' tokens have one value for a key of each,
+    /// the arcs in the order the designer wrote them.
+    SameKey {
+        /// The two arcs, each with a key of its place.
+        arcs: [ArcKey; 2],
+    },
+    /// `all_of`: every one of these says yes.
+    AllOf {
+        /// The guards.
+        guards: Vec<GuardSummary>,
+    },
+    /// A designer's guard, by its name.
+    Function {
+        /// Its name.
+        name: String,
+    },
+}
+
+impl GuardSummary {
+    /// The core's guard. A kind of guard this version does not know is
+    /// kept by its function's name, as a designer's would be.
+    pub fn of(guard: &GuardInfo) -> Self {
+        match guard {
+            GuardInfo::SameKey { arcs } => GuardSummary::SameKey { arcs: arcs.clone() },
+            GuardInfo::AllOf { guards } => GuardSummary::AllOf {
+                guards: guards.iter().map(GuardSummary::of).collect(),
+            },
+            other => GuardSummary::Function {
+                name: other.name().to_string(),
+            },
+        }
+    }
+}
+
+/// A transition's priority as declared, as every source can describe it
+/// (protocol §5.1): the core's [`PriorityInfo`], with a designer's
+/// function kept by its name, which is all a remote net says of it. What
+/// the drawing writes a transition's priority row from.
+///
+/// Two are equal when they are the same number, `NaN` equal to itself, or
+/// functions of the same name, as the core's are.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum PrioritySummary {
+    /// A number: 0 for a transition that declares none.
+    Number(f64),
+    /// A designer's priority function, by its name.
+    Function {
+        /// Its name.
+        name: String,
+    },
+}
+
+impl PartialEq for PrioritySummary {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PrioritySummary::Number(a), PrioritySummary::Number(b)) => {
+                a == b || (a.is_nan() && b.is_nan())
+            }
+            (PrioritySummary::Function { name: a }, PrioritySummary::Function { name: b }) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PrioritySummary {}
+
+impl PrioritySummary {
+    /// The core's priority. A kind this version does not know is read as
+    /// the default, 0.
+    pub fn of(priority: &PriorityInfo) -> Self {
+        match (priority.function(), priority.number()) {
+            (Some(function), _) => PrioritySummary::Function {
+                name: function.name().to_string(),
+            },
+            (None, number) => PrioritySummary::Number(number.unwrap_or(0.0)),
+        }
+    }
+}
+
+/// How a net breaks a tie among the transitions it could launch, which
+/// share one priority, when it has no selector (protocol §5.1), as every
+/// source can describe it: the core's [`petritype::TieBreak`], or the
+/// topology's `tie_break`, a word this version does not know kept as it
+/// came.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TieBreakSummary {
+    /// The transition declared first, the default.
+    #[default]
+    FirstDeclared,
+    /// The transition declared last.
+    LastDeclared,
+    /// The first declared after the one the tie-break chose last.
+    RoundRobin,
+    /// A word this version does not know, as the topology wrote it.
+    Other(String),
+}
+
+impl TieBreakSummary {
+    /// The core's tie-break. A kind this version does not know is named
+    /// by the core's own spelling of it.
+    pub fn of(tie_break: petritype::TieBreak) -> Self {
+        match tie_break {
+            petritype::TieBreak::FirstDeclared => TieBreakSummary::FirstDeclared,
+            petritype::TieBreak::LastDeclared => TieBreakSummary::LastDeclared,
+            petritype::TieBreak::RoundRobin => TieBreakSummary::RoundRobin,
+            other => TieBreakSummary::Other(format!("{other:?}")),
+        }
+    }
+
+    /// The topology's `tie_break`, by its word.
+    pub fn from_wire(word: &str) -> Self {
+        match word {
+            "first_declared" => TieBreakSummary::FirstDeclared,
+            "last_declared" => TieBreakSummary::LastDeclared,
+            "round_robin" => TieBreakSummary::RoundRobin,
+            other => TieBreakSummary::Other(other.to_string()),
+        }
+    }
+
+    /// In the drawings' words: `first declared`, `last declared`, `round
+    /// robin`, or a word this version does not know as it came, its
+    /// underscores as spaces.
+    pub fn words(&self) -> String {
+        match self {
+            TieBreakSummary::FirstDeclared => "first declared".to_string(),
+            TieBreakSummary::LastDeclared => "last declared".to_string(),
+            TieBreakSummary::RoundRobin => "round robin".to_string(),
+            TieBreakSummary::Other(word) => word.replace('_', " "),
+        }
+    }
+}
+
+/// One arc, as every source can describe it: the core's [`ArcInfo`], with
+/// what an input arc does read as [`InputDoes`], which can also say a
+/// `does` this version does not know, as a newer runner may send one
+/// (protocol §5.1), its filter as a [`FilterSummary`], and its reach as
+/// [`ReachSummary`] entries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ArcSummary {
+    /// place → transition.
+    Input {
+        /// The arc's name, unique among its transition's inputs.
+        name: String,
+        /// The place it reads.
+        place: PlaceId,
+        /// Its transition.
+        transition: TransitionId,
+        /// What it does with the place's tokens.
+        does: InputDoes,
+        /// How many tokens: a number, the literature's arc weight (for an
+        /// inhibitor arc, the number that holds its transition back), or
+        /// every token with a least.
+        count: Count,
+        /// Its filter, as declared; `None` for an arc without one.
+        filter: Option<FilterSummary>,
+        /// The places of its tokens' nets that its body changes, each with
+        /// what the body puts and removes there, in their declared order;
+        /// empty for an arc that names none.
+        reaches: Vec<ReachSummary>,
+        /// Whether it cancels the firings reserved in the nets of the
+        /// tokens it takes, which it takes then rather than waiting for
+        /// them: declared only on an arc that takes from a place of nets.
+        cancels_reserved: bool,
+    },
+    /// transition → place.
+    Output {
+        /// The arc's name, unique among its transition's outputs.
+        name: String,
+        /// Its transition.
+        transition: TransitionId,
+        /// The place it writes.
+        place: PlaceId,
+        /// How many tokens one firing produces along it:
+        /// [`OutputCount::ONE`] for an arc that declares nothing.
+        count: OutputCount,
+        /// The input arc whose tokens it passes on, or `None` for an arc
+        /// of new tokens.
+        passes_on: Option<String>,
+    },
+}
+
+impl ArcSummary {
+    /// The core's arc, or `None` for a direction this version does not
+    /// know.
+    pub fn of(arc: ArcInfo) -> Option<Self> {
+        match arc {
+            ArcInfo::Input {
+                name,
+                place,
+                transition,
+                kind,
+                filter,
+                reaches,
+                cancels_reserved,
+                ..
+            } => Some(ArcSummary::Input {
+                name,
+                place,
+                transition,
+                does: InputDoes::of(kind.does),
+                count: kind.count,
+                filter: filter.as_ref().map(FilterSummary::of),
+                reaches: reaches.iter().map(ReachSummary::of).collect(),
+                cancels_reserved,
+            }),
+            ArcInfo::Output {
+                name,
+                transition,
+                place,
+                count,
+                passes_on,
+                ..
+            } => Some(ArcSummary::Output {
+                name,
+                transition,
+                place,
+                count,
+                passes_on,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What an input arc declares, as it is drawn; `None` for an output
+    /// arc.
+    pub fn input(&self) -> Option<InputArc> {
+        match self {
+            ArcSummary::Input {
+                does,
+                count,
+                filter,
+                ..
+            } => Some(InputArc {
+                does: *does,
+                count: *count,
+                filtered: filter.is_some(),
+            }),
+            ArcSummary::Output { .. } => None,
+        }
+    }
+
+    /// The arc's name.
+    pub fn name(&self) -> &str {
+        match self {
+            ArcSummary::Input { name, .. } | ArcSummary::Output { name, .. } => name,
+        }
+    }
+
+    /// The place at one end.
+    pub fn place(&self) -> PlaceId {
+        match self {
+            ArcSummary::Input { place, .. } | ArcSummary::Output { place, .. } => *place,
+        }
+    }
+
+    /// The transition at the other.
+    pub fn transition(&self) -> TransitionId {
+        match self {
+            ArcSummary::Input { transition, .. } | ArcSummary::Output { transition, .. } => {
+                *transition
+            }
+        }
+    }
+
+    /// The arc as the layout takes it, which reads its ends alone: an arc
+    /// whose `does` this version does not know goes to it as a read, its
+    /// filter and its reach's numbers are left out, and an output arc goes
+    /// as one that carries one token and passes none on, which changes
+    /// nothing there. Only an arc that takes goes with its reach, the only
+    /// arc a reach is allowed on, so that a wire's reach on any other gives
+    /// its place no cells (DESIGN §3.16).
+    pub fn layout_arc(&self) -> ArcInfo {
+        match self {
+            ArcSummary::Input {
+                name,
+                place,
+                transition,
+                does,
+                count,
+                reaches,
+                cancels_reserved,
+                ..
+            } => ArcInfo::Input {
+                name: name.clone(),
+                place: *place,
+                transition: *transition,
+                kind: ArcKind {
+                    does: does.does().unwrap_or(Does::Read),
+                    count: *count,
+                },
+                filter: None,
+                reaches: match does {
+                    InputDoes::Take => reaches
+                        .iter()
+                        .map(|reach| Reach::from(&reach.place))
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                cancels_reserved: *cancels_reserved,
+            },
+            ArcSummary::Output {
+                name,
+                transition,
+                place,
+                ..
+            } => ArcInfo::Output {
+                name: name.clone(),
+                transition: *transition,
+                place: *place,
+                count: OutputCount::ONE,
+                passes_on: None,
+            },
         }
     }
 }
@@ -341,6 +1381,9 @@ enum Source<'a> {
     Mirror {
         /// The connection, for a remote net.
         remote: Option<&'a RemoteNet>,
+        /// The net in process an inner net is inside, whose clock it goes
+        /// by.
+        outer: Option<&'a Net>,
         net: &'a Followed,
         /// Which net its ids belong to: for a remote net, its generation
         /// and the whole states that net has been given; for an inner net
@@ -386,6 +1429,7 @@ impl<'a> NetView<'a> {
         Self {
             source: Source::Mirror {
                 remote: Some(remote),
+                outer: None,
                 net,
                 epoch: Epoch::Remote {
                     generation: net.mirror.generation,
@@ -396,16 +1440,18 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// A view of the mirror of an inner net of a net in process, its ids
-    /// those of `epoch`, Reset following the outer net's `resettable`
-    /// (DESIGN §3.5).
-    pub(crate) fn of_mirror(net: &'a Followed, epoch: Epoch, resettable: bool) -> Self {
+    /// A view of the mirror of an inner net of `outer`, the net in
+    /// process, its ids those of `epoch`: it goes by `outer`'s clock, and
+    /// Reset follows whether `outer` is resettable (DESIGN §3.5). With no
+    /// `outer`, the mirror alone, not resettable.
+    pub(crate) fn of_mirror(net: &'a Followed, epoch: Epoch, outer: Option<&'a Net>) -> Self {
         Self {
             source: Source::Mirror {
                 remote: None,
+                outer,
                 net,
                 epoch,
-                resettable,
+                resettable: outer.is_some_and(Net::is_resettable),
             },
         }
     }
@@ -439,30 +1485,363 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// A number that moves whenever the fireable set may have: the version
-    /// for a net in process, which recomputes the set from its guards, and
-    /// the version together with the `fireable` notifications for a remote
-    /// one, which is told the set.
-    pub(crate) fn fireable_key(&self) -> (u64, u64) {
+    /// A number that moves whenever the enabled or the firable set may
+    /// have: the version for a net in process, which recomputes the set
+    /// from its guards, and the version together with the `enabled`
+    /// notifications for a remote one, which is told the set; and with
+    /// either, how many timed transitions the clock's reading has brought
+    /// due ([`dues_passed`](NetView::dues_passed)), since one comes due
+    /// with no event.
+    pub(crate) fn enabled_key(&self) -> (u64, u64, usize) {
+        let passed = self.dues_passed(crate::clock::now());
         match self.source {
-            Source::Local(net) => (net.state_counter(), 0),
-            Source::Mirror { net, .. } => (net.mirror.marking_version, net.mirror.fireable_stamp),
+            Source::Local(net) => (net.state_counter(), 0, passed),
+            Source::Mirror { net, .. } => {
+                (net.mirror.marking_version, net.mirror.enabled_stamp, passed)
+            }
         }
     }
 
-    /// How many firings have completed.
-    pub fn fired_count(&self) -> u64 {
+    /// The clock the net goes by, its tree's (DESIGN §5): a net in process
+    /// read now, [`Net::now`], [`Net::clock_rate`] and [`Net::next_due`];
+    /// a remote net's as its connection holds it, a net inside going by
+    /// the loaded net's; a net inside a net in process going by that net's,
+    /// read now; a mirror alone as it was read. `None` before a remote
+    /// net's state.
+    pub(crate) fn clock(&self) -> Option<crate::clock::NetClock> {
+        let now = crate::clock::now();
         match self.source {
-            Source::Local(net) => net.fired_count(),
-            Source::Mirror { net, .. } => net.mirror.progress.step_count,
+            Source::Local(net) => Some(crate::clock::NetClock::of_net(net, now)),
+            Source::Mirror {
+                remote, outer, net, ..
+            } => remote
+                .and_then(RemoteNet::clock)
+                .or_else(|| outer.map(|outer| crate::clock::NetClock::of_net(outer, now)))
+                .or(net.mirror.clock),
         }
     }
 
-    /// How many transitions have a body running.
+    /// The reading of the net's clock at `now`, the viewer's own time
+    /// ([`NetClock::reading`](crate::clock::NetClock::reading)): what every
+    /// length of time since an instant of the net is counted on. Where no
+    /// clock is known yet, the wall clock's.
+    pub(crate) fn reading_at(&self, now: std::time::SystemTime) -> LaunchTime {
+        match self.clock() {
+            Some(clock) => clock.reading(now),
+            None => {
+                LaunchTime::UNIX_EPOCH
+                    + now
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+            }
+        }
+    }
+
+    /// The reading of the net's clock now ([`reading_at`](NetView::reading_at)).
+    pub(crate) fn reading(&self) -> LaunchTime {
+        self.reading_at(crate::clock::now())
+    }
+
+    /// Since when a timed transition has been enabled, the start its due
+    /// instant is worked out from: [`Net::enabled_since`], or the remote
+    /// net's `enabled_since`. `None` for one not enabled or not timed.
+    pub(crate) fn enabled_since(&self, transition: TransitionId) -> Option<LaunchTime> {
+        match self.source {
+            Source::Local(net) => net.enabled_since(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .and_then(|t| t.enabled_since),
+        }
+    }
+
+    /// When a timed transition that is enabled is due, from which it is
+    /// firable, priority allowing: [`Net::due`], or the remote net's `due`.
+    /// `None` for one not enabled, not timed, or whose timing failed.
+    pub(crate) fn due(&self, transition: TransitionId) -> Option<LaunchTime> {
+        match self.source {
+            Source::Local(net) => net.due(transition),
+            Source::Mirror { net, .. } => net.mirror.transition(transition).and_then(|t| t.due),
+        }
+    }
+
+    /// Whether a timed transition's timing failed, which makes it not
+    /// firable and holding nothing back, as a failed priority function
+    /// does: [`Net::timing_failed`], or the remote net's `timing_failed`.
+    pub(crate) fn timing_failed(&self, transition: TransitionId) -> bool {
+        match self.source {
+            Source::Local(net) => net.timing_failed(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .is_some_and(|t| t.timing_failed),
+        }
+    }
+
+    /// The timed transitions that are enabled and not yet due at `now`, the
+    /// viewer's own time, each with its due instant, in declaration order:
+    /// those that wait for the clock.
+    pub(crate) fn waiting_for_clock(
+        &self,
+        now: std::time::SystemTime,
+    ) -> Vec<(TransitionId, LaunchTime)> {
+        let reading = self.reading_at(now);
+        self.enabled()
+            .into_iter()
+            .filter_map(|transition| Some((transition, self.due(transition)?)))
+            .filter(|(_, due)| *due > reading)
+            .collect()
+    }
+
+    /// How many enabled timed transitions the clock's reading at `now`, the
+    /// viewer's own time, has brought due: a number that moves when one
+    /// comes due with no event, which the caches of what is firable are
+    /// keyed by.
+    pub(crate) fn dues_passed(&self, now: std::time::SystemTime) -> usize {
+        let Some(clock) = self.clock() else {
+            return 0;
+        };
+        let reading = clock.reading(now);
+        let dues: Vec<LaunchTime> = match self.source {
+            Source::Local(net) => net
+                .transitions()
+                .filter_map(|(transition, _)| net.due(transition))
+                .collect(),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transitions
+                .iter()
+                .filter_map(|t| t.due)
+                .collect(),
+        };
+        dues.into_iter().filter(|due| *due <= reading).count()
+    }
+
+    /// The instants a firing reserved, in flight or between tries tells
+    /// beside its own ([`FiringTimes`]), or the default for a firing the
+    /// net does not have.
+    pub(crate) fn firing_times(&self, firing: FiringId) -> FiringTimes {
+        let waits_for_launch = |transition: TransitionId| {
+            self.transition(transition)
+                .is_some_and(|summary| summary.waits_for_launch)
+        };
+        match self.source {
+            Source::Local(net) => {
+                if let Some(reserved) = net
+                    .firings_reserved()
+                    .into_iter()
+                    .find(|each| each.firing == firing)
+                {
+                    return FiringTimes {
+                        chosen_at: Some(reserved.reserved_at),
+                        due_at: reserved.due_at,
+                        deadline_at: None,
+                    };
+                }
+                let flight = net
+                    .firings_in_flight()
+                    .into_iter()
+                    .find(|each| each.firing == firing)
+                    .map(|flight| {
+                        (
+                            flight.transition,
+                            flight.launched_at,
+                            flight.due_at,
+                            flight.deadline_at,
+                        )
+                    });
+                let between = || {
+                    net.firings_between_tries()
+                        .into_iter()
+                        .find(|each| each.firing == firing)
+                        .map(|each| {
+                            (
+                                each.transition,
+                                each.launched_at,
+                                each.due_at,
+                                each.deadline_at,
+                            )
+                        })
+                };
+                flight
+                    .or_else(between)
+                    .map(
+                        |(transition, launched_at, due_at, deadline_at)| FiringTimes {
+                            chosen_at: (!waits_for_launch(transition)).then_some(launched_at),
+                            due_at,
+                            deadline_at,
+                        },
+                    )
+                    .unwrap_or_default()
+            }
+            Source::Mirror { net, .. } => net
+                .mirror
+                .flights
+                .get(&firing)
+                .map(|flight| FiringTimes {
+                    chosen_at: flight.reserved_at.or_else(|| {
+                        flight
+                            .launched_at
+                            .filter(|_| !waits_for_launch(flight.transition))
+                    }),
+                    due_at: flight.due_at,
+                    deadline_at: flight.deadline_at,
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// What a firing reserved, in flight or between tries holds against
+    /// places' limits ([`FiringLimits`]): the firing listings of a net in
+    /// process, or what the remote firing's state entry or its `reserved` or
+    /// `launched` told.
+    /// Empty for a firing the net does not have.
+    pub fn firing_limits(&self, firing: FiringId) -> FiringLimits {
+        match self.source {
+            Source::Local(net) => {
+                if let Some(reserved) = net
+                    .firings_reserved()
+                    .into_iter()
+                    .find(|each| each.firing == firing)
+                {
+                    return FiringLimits::of_local(&reserved.room_reserved, &reserved.left_behind);
+                }
+                if let Some(between) = net
+                    .firings_between_tries()
+                    .into_iter()
+                    .find(|each| each.firing == firing)
+                {
+                    return FiringLimits::of_local(&between.room_reserved, &between.left_behind);
+                }
+                net.firings_in_flight()
+                    .into_iter()
+                    .find(|each| each.firing == firing)
+                    .map(|flight| {
+                        FiringLimits::of_local(&flight.room_reserved, &flight.left_behind)
+                    })
+                    .unwrap_or_default()
+            }
+            Source::Mirror { net, .. } => net
+                .mirror
+                .flights
+                .get(&firing)
+                .map(|flight| flight.limits.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The number of the try of a firing in flight, or between tries of the
+    /// last made: 1 for its first, and for a firing the net does not have
+    /// or that is reserved.
+    pub(crate) fn try_number(&self, firing: FiringId) -> u32 {
+        match self.source {
+            Source::Local(net) => net
+                .firings_in_flight()
+                .into_iter()
+                .find(|each| each.firing == firing)
+                .map(|each| each.try_number)
+                .or_else(|| {
+                    net.firings_between_tries()
+                        .into_iter()
+                        .find(|each| each.firing == firing)
+                        .map(|each| each.try_number)
+                })
+                .unwrap_or(1),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .flights
+                .get(&firing)
+                .map_or(1, |flight| flight.try_number),
+        }
+    }
+
+    /// How many times a batch firing reserved, in flight or between tries
+    /// does its transition, as its first moment told it: the library's
+    /// listings, or what the remote firing's state entry or its `reserved`
+    /// or `launched` told. `None` for a firing of a transition that does
+    /// not fire in batches, and for one the net does not have.
+    pub(crate) fn times(&self, firing: FiringId) -> Option<u32> {
+        match self.source {
+            Source::Local(net) => net
+                .firings_reserved()
+                .into_iter()
+                .find(|each| each.firing == firing)
+                .map(|each| each.times)
+                .or_else(|| {
+                    net.firings_in_flight()
+                        .into_iter()
+                        .find(|each| each.firing == firing)
+                        .map(|each| each.times)
+                })
+                .or_else(|| {
+                    net.firings_between_tries()
+                        .into_iter()
+                        .find(|each| each.firing == firing)
+                        .map(|each| each.times)
+                })
+                .flatten(),
+            Source::Mirror { net, .. } => net.mirror.flights.get(&firing)?.times,
+        }
+    }
+
+    /// The net's firings launched, landed and failed since it was loaded
+    /// or reset, its own transitions' added up: [`Net::counts`], or the
+    /// remote net's progress.
+    pub fn counts(&self) -> Counts {
+        match self.source {
+            Source::Local(net) => net.counts(),
+            Source::Mirror { net, .. } => net.mirror.progress.counts,
+        }
+    }
+
+    /// One transition's firings launched, landed and failed:
+    /// [`Net::transition_counts`], or the remote transition's. An unknown
+    /// transition counts zero.
+    pub fn transition_counts(&self, transition: TransitionId) -> Counts {
+        match self.source {
+            Source::Local(net) => net.transition_counts(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .map(|t| t.counts)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// How many firings are in flight.
     pub fn in_flight_count(&self) -> usize {
         match self.source {
-            Source::Local(net) => net.in_flight().len(),
+            Source::Local(net) => net.firings_in_flight().len(),
             Source::Mirror { net, .. } => net.mirror.in_flight_count(),
+        }
+    }
+
+    /// The net's own firings whose functions the engine abandoned and which
+    /// still run, in the order they were abandoned: [`Net::abandoned`], or
+    /// the remote net's `abandoned`, as its last state gave it, less those
+    /// told returned since. A firing told failed out of time is listed once
+    /// a state says it is (the connection reads one after such a failure);
+    /// a net in process lists it once it has noticed.
+    pub fn abandoned(&self) -> Vec<AbandonedFiring> {
+        match self.source {
+            Source::Local(net) => net
+                .abandoned()
+                .iter()
+                .map(AbandonedFiring::of_local)
+                .collect(),
+            Source::Mirror { net, .. } => net.mirror.abandoned.clone(),
+        }
+    }
+
+    /// Why nothing launches, for a net in process whose enabled
+    /// transitions, at any depth, fit only tokens in use: the library's
+    /// words ([`Net::waiting`]), which name the firing in flight that holds
+    /// them. `None` when something can launch or nothing is enabled, and for
+    /// a mirror, whose source does not say it.
+    pub(crate) fn waiting(&self) -> Option<String> {
+        match self.source {
+            Source::Local(net) => net.waiting(),
+            Source::Mirror { .. } => None,
         }
     }
 
@@ -471,7 +1850,7 @@ impl<'a> NetView<'a> {
         match self.source {
             Source::Local(net) => net
                 .places()
-                .map(|(id, info)| place_summary(id, info))
+                .map(|(id, info)| place_summary(net, id, info))
                 .collect(),
             Source::Mirror { net, .. } => net.mirror.place_summaries(),
         }
@@ -483,7 +1862,7 @@ impl<'a> NetView<'a> {
             Source::Local(net) => net
                 .places()
                 .find(|(p, _)| *p == id)
-                .map(|(id, info)| place_summary(id, info)),
+                .map(|(id, info)| place_summary(net, id, info)),
             Source::Mirror { net, .. } => net.mirror.place_summary(id),
         }
     }
@@ -493,7 +1872,7 @@ impl<'a> NetView<'a> {
         match self.source {
             Source::Local(net) => net
                 .transitions()
-                .map(|(id, info)| transition_summary(id, info))
+                .map(|(id, info)| transition_summary(net, id, info))
                 .collect(),
             Source::Mirror { net, .. } => net.mirror.transition_summaries(),
         }
@@ -505,7 +1884,7 @@ impl<'a> NetView<'a> {
             Source::Local(net) => net
                 .transitions()
                 .find(|(t, _)| *t == id)
-                .map(|(id, info)| transition_summary(id, info)),
+                .map(|(id, info)| transition_summary(net, id, info)),
             Source::Mirror { net, .. } => net.mirror.transition_summary(id),
         }
     }
@@ -522,13 +1901,13 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// Every edge: for a net in process, transition by transition in
+    /// Every arc: for a net in process, transition by transition in
     /// declaration order, each one's inputs and then its outputs; for a
     /// remote net, in the order the state listed them.
-    pub fn edges(&self) -> Vec<EdgeInfo> {
+    pub fn arcs(&self) -> Vec<ArcSummary> {
         match self.source {
-            Source::Local(net) => net.edges().collect(),
-            Source::Mirror { net, .. } => net.mirror.edges.clone(),
+            Source::Local(net) => net.arcs().filter_map(ArcSummary::of).collect(),
+            Source::Mirror { net, .. } => net.mirror.arcs.clone(),
         }
     }
 
@@ -558,33 +1937,183 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// A token rendered for display, or `None` if it is not in `place`.
+    /// The tokens drawn in `place`, oldest first: its
+    /// [`tokens`](NetView::tokens), and those a firing reserved or between
+    /// tries took from it, which stay drawn where they stood until the
+    /// launch. Where that was the library does not say: in process such a
+    /// token is drawn among the place's tokens by its id, the order of
+    /// arrival for tokens that arrived new; for a remote net in the slot
+    /// the mirror kept for it, or at the front for one a state listed
+    /// reserved or between tries.
+    pub fn drawn_tokens(&self, place: PlaceId) -> Vec<TokenId> {
+        match self.source {
+            Source::Local(net) => {
+                let mut drawn = self.tokens(place);
+                for (_, took) in local_waiting_takes(net) {
+                    for (from, token) in took {
+                        if from == place {
+                            let at = drawn.iter().position(|t| *t > token);
+                            drawn.insert(at.unwrap_or(drawn.len()), token);
+                        }
+                    }
+                }
+                drawn
+            }
+            Source::Mirror { net, .. } => net.mirror.drawn_tokens(place),
+        }
+    }
+
+    /// What the count beside `place` says of the tokens a firing holds
+    /// there ([`HeldInPlace`]): those a firing reserved or between tries
+    /// took from it, drawn there and held by it, and those in it that a
+    /// firing holds, which [`token_holders`](NetView::token_holders) names.
+    pub(crate) fn held_in(&self, place: PlaceId) -> HeldInPlace {
+        let reserved = self
+            .waiting_takes()
+            .iter()
+            .flat_map(|(_, took)| took)
+            .filter(|(from, _)| *from == place)
+            .count();
+        let held = match self.source {
+            Source::Local(net) => net
+                .tokens(place)
+                .filter(|(token, _)| !net.token_held_by(place, *token).is_empty())
+                .count(),
+            Source::Mirror { net, .. } => net.mirror.held_count(place),
+        };
+        HeldInPlace {
+            reserved,
+            held: reserved + held,
+        }
+    }
+
+    /// For a net in process, what moves whenever anything it holds does,
+    /// a net inside it included: its [`epoch`](NetView::epoch) and its
+    /// `state_counter`. `None` for a mirror, whose readings are at hand.
+    pub(crate) fn in_process_key(&self) -> Option<(Epoch, u64)> {
+        match self.source {
+            Source::Local(net) => Some((self.epoch(), net.state_counter())),
+            Source::Mirror { .. } => None,
+        }
+    }
+
+    /// What each firing reserved or between tries took, by its id, oldest
+    /// first: the tokens drawn in their places until its launch or its next
+    /// try's ([`Net::firings_reserved`] and [`Net::firings_between_tries`],
+    /// or as the mirror keeps them).
+    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+        match self.source {
+            Source::Local(net) => local_waiting_takes(net),
+            Source::Mirror { net, .. } => net.mirror.waiting_takes(),
+        }
+    }
+
+    /// What each firing in flight took, by its id, oldest first: the
+    /// tokens a try that fails sends back to be drawn where they stood
+    /// ([`Net::firings_in_flight`], or as the mirror keeps them).
+    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+        match self.source {
+            Source::Local(net) => net
+                .firings_in_flight()
+                .into_iter()
+                .map(|firing| (firing.firing, crate::mirror::taken(&firing.tokens)))
+                .collect(),
+            Source::Mirror { net, .. } => net.mirror.in_flight_takes(),
+        }
+    }
+
+    /// Every firing between tries, in the order of their ids, the order of
+    /// their first launches: [`Net::firings_between_tries`], or for a
+    /// mirror what its state's `between_tries` and the `try_failed`
+    /// notifications since told, less those launched again or ended.
+    pub(crate) fn firings_between_tries(&self) -> Vec<BetweenTries> {
+        match self.source {
+            Source::Local(net) => net
+                .firings_between_tries()
+                .iter()
+                .map(BetweenTries::of_local)
+                .collect(),
+            Source::Mirror { net, .. } => net.mirror.firings_between_tries(),
+        }
+    }
+
+    /// How many firings are between tries.
+    pub(crate) fn between_tries_count(&self) -> usize {
+        match self.source {
+            Source::Local(net) => net.firings_between_tries().len(),
+            Source::Mirror { net, .. } => net.mirror.between_tries_count(),
+        }
+    }
+
+    /// Whether a firing of `transition` is between tries.
+    pub(crate) fn is_between_tries(&self, transition: TransitionId) -> bool {
+        self.firings_between_tries()
+            .iter()
+            .any(|each| each.transition == transition)
+    }
+
+    /// Every firing reserved, by its id, with its transition and when it
+    /// was reserved, in the order reserved: [`Net::firings_reserved`], or
+    /// for a mirror what its state's `reserved` and the `reserved`
+    /// notifications since told, less those launched or ended.
+    pub fn firings_reserved(&self) -> Vec<(FiringId, TransitionId, Option<LaunchTime>)> {
+        match self.source {
+            Source::Local(net) => net
+                .firings_reserved()
+                .into_iter()
+                .map(|each| (each.firing, each.transition, Some(each.reserved_at)))
+                .collect(),
+            Source::Mirror { net, .. } => net.mirror.firings_reserved(),
+        }
+    }
+
+    /// How many firings are reserved and wait for their launch.
+    pub fn reserved_count(&self) -> usize {
+        match self.source {
+            Source::Local(net) => net.firings_reserved().len(),
+            Source::Mirror { net, .. } => net.mirror.reserved_count(),
+        }
+    }
+
+    /// Whether a firing of `transition` is reserved and waits for its
+    /// launch.
+    pub fn is_reserved(&self, transition: TransitionId) -> bool {
+        self.firings_reserved()
+            .iter()
+            .any(|(_, t, _)| *t == transition)
+    }
+
+    /// A token rendered for display, or `None` if it is not in `place`
+    /// and no firing reserved took it from there.
     pub fn label(&self, place: PlaceId, token: TokenId) -> Option<String> {
         match self.source {
-            Source::Local(net) => net.label(place, token),
+            Source::Local(net) => net
+                .label(place, token)
+                .or_else(|| local_reserved(net, place, token).map(|taken| taken.label())),
             Source::Mirror { net, .. } => net.mirror.label(place, token),
         }
     }
 
-    /// The colour a token's runtime gave it: for a remote net its `color`
+    /// The fill a token's runtime gave it: for a remote net its `fill`
     /// (protocol §5.3), when it is `#rrggbb`; for a net in process the
-    /// colour of the style its place is declared with (`Net::style`,
-    /// DESIGN §3.7). `None` for a token without one, one whose colour
+    /// fill of the style its place is declared with (`Net::style`,
+    /// DESIGN §3.7). `None` for a token without one, one whose fill
     /// cannot be read, and one that is not in `place`, which keeps the
     /// theme's colour.
-    pub fn colour(&self, place: PlaceId, token: TokenId) -> Option<Color> {
+    pub fn fill(&self, place: PlaceId, token: TokenId) -> Option<Color> {
         match self.source {
             Source::Local(net) => net
                 .style(place, token)
-                .and_then(|style| style.colour)
+                .or_else(|| local_reserved(net, place, token).and_then(|taken| taken.style()))
+                .and_then(|style| style.fill)
                 .map(rgb_colour),
-            Source::Mirror { net, .. } => net.mirror.colour(place, token).and_then(parse_colour),
+            Source::Mirror { net, .. } => net.mirror.fill(place, token).and_then(parse_colour),
         }
     }
 
     /// How a place is drawn, as the net declares it (protocol §5.1,
     /// `places[].style`): a rule the viewer evaluates, the one so far
-    /// filling the place with the colour of the one token it holds. `None`
+    /// filling the place with the fill of the one token it holds. `None`
     /// for a place drawn as any other, or one the net does not have.
     pub fn place_style(&self, place: PlaceId) -> Option<PlaceStyle> {
         match self.source {
@@ -664,30 +2193,56 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// Whether a token passes `filter`: it is in a place the filter covers
-    /// ([`places`](Filter::places), [`prefix`](Filter::prefix)) and its keys
-    /// pass every clause, by [`Filter::matches`]. A token whose place
-    /// declares no keys passes only a filter without clauses, and a
-    /// [`Clause::IsParam`](petritype::Clause::IsParam) or a
-    /// [`Clause::IsInput`](petritype::Clause::IsInput) passes nothing: the
-    /// viewer asks with the keys alone, from either source. A token that
-    /// is not in `place` is asked as one without keys would be.
-    pub fn matches(&self, filter: &Filter, place: PlaceId, token: TokenId) -> bool {
-        if filter
+    /// Whether `key` is a number with a fraction, which is compared by
+    /// order only, so that no filter asks it for a value (protocol §13.2):
+    /// whether some place declares it with that kind ([`KeyKind::Float`],
+    /// `"real"` on the wire), before any token has a value.
+    pub fn is_fraction_key(&self, key: &str) -> bool {
+        match self.source {
+            Source::Local(net) => net.places().any(|(_, info)| {
+                info.keys
+                    .iter()
+                    .any(|info| info.name == key && info.kind == KeyKind::Float)
+            }),
+            Source::Mirror { net, .. } => net.mirror.is_fraction_key(key),
+        }
+    }
+
+    /// Whether `query` keeps a token: it is in a place the query covers
+    /// ([`places`](Query::places), [`prefix`](Query::prefix)), and its
+    /// filter, if it has one, accepts the token's keys as protocol §13.2
+    /// says. A place that does not declare a key the filter names keeps
+    /// nothing, as in a query. The viewer asks with the keys alone, from
+    /// either source, so a comparison with a net parameter and a
+    /// designer's filter keep nothing: it knows no parameter's value and no
+    /// function. A token that is not in `place` is asked as one without
+    /// keys would be.
+    pub fn matches(&self, query: &Query, place: PlaceId, token: TokenId) -> bool {
+        if query
             .places
             .as_ref()
             .is_some_and(|places| !places.contains(&place))
         {
             return false;
         }
-        if let Some(prefix) = &filter.prefix
-            && !self
-                .place(place)
-                .is_some_and(|info| info.name.starts_with(prefix.as_str()))
+        if query.prefix.is_none() && query.filter.is_none() {
+            return true;
+        }
+        let Some(info) = self.place(place) else {
+            return false;
+        };
+        if let Some(prefix) = &query.prefix
+            && !info.name.starts_with(prefix.as_str())
         {
             return false;
         }
-        filter.matches(&self.keys(place, token).unwrap_or_default())
+        query.filter.as_ref().is_none_or(|filter| {
+            crate::filter::accepts(
+                filter,
+                &info.keys,
+                &self.keys(place, token).unwrap_or_default(),
+            )
+        })
     }
 
     /// The nets a token holds, in the token's own order, or `None` for a
@@ -820,16 +2375,17 @@ impl<'a> NetView<'a> {
     }
 
     /// Whether the transition's switch is on.
-    pub fn is_enabled(&self, transition: TransitionId) -> bool {
+    pub fn is_switched_on(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net.is_enabled(transition),
-            Source::Mirror { net, .. } => {
-                net.mirror.transition(transition).is_some_and(|t| t.enabled)
-            }
+            Source::Local(net) => net.is_switched_on(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .is_some_and(|t| t.switched_on),
         }
     }
 
-    /// Whether the transition's body is running.
+    /// Whether a firing of the transition is in flight, however many are.
     pub fn is_in_flight(&self, transition: TransitionId) -> bool {
         match self.source {
             Source::Local(net) => net.is_in_flight(transition),
@@ -840,18 +2396,237 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// The transitions that could fire right now, in declaration order.
-    pub fn fireable(&self) -> Vec<TransitionId> {
+    /// Every firing in flight, by its id, with its transition and when it
+    /// was launched, in the order they were launched:
+    /// [`Net::firings_in_flight`], or for a mirror what its state's
+    /// `in_flight` and the `launched` notifications since told.
+    pub(crate) fn firings_in_flight(&self) -> Vec<(FiringId, TransitionId, Option<LaunchTime>)> {
         match self.source {
-            Source::Local(net) => net.fireable(),
-            Source::Mirror { net, .. } => net.mirror.fireable(),
+            Source::Local(net) => net
+                .firings_in_flight()
+                .into_iter()
+                .map(|each| (each.firing, each.transition, Some(each.launched_at)))
+                .collect(),
+            Source::Mirror { net, .. } => net.mirror.firings_in_flight(),
         }
     }
 
-    /// The transition's priority right now, or `None` if the source does
-    /// not know it or the net has no such transition. A net in process
-    /// gives a `NaN` as it is ([`local_priority`]); a runner leaves a `NaN`
-    /// and an infinity out of its state (protocol §5.2), so a remote net's
+    /// The firings that hold the token `token` of `place`, oldest first,
+    /// each with its transition and, when it is a firing of another net
+    /// (the other side of a port), that net: [`Net::token_held_by`], or as
+    /// a mirror keeps them. Empty for a token free.
+    ///
+    /// A token a firing reserved or between tries took is drawn in its
+    /// place until the launch, and is held by that firing: it is named too.
+    /// Each holder says whether its firing is reserved or between tries, as
+    /// the library or the wire tells it, a firing of another net's too.
+    pub(crate) fn token_holders(&self, place: PlaceId, token: TokenId) -> Vec<HolderSummary> {
+        match self.source {
+            Source::Local(net) => {
+                let holders = local_holders(net, net.token_held_by(place, token));
+                let own = Some(net.id().to_string());
+                let mut summaries: Vec<HolderSummary> = holders
+                    .iter()
+                    .map(|holder| HolderSummary::of(holder, |id| local_net_words(net, &own, id)))
+                    .collect();
+                let took =
+                    |tokens: &[InputToken]| crate::mirror::taken(tokens).contains(&(place, token));
+                let reservation = net
+                    .firings_reserved()
+                    .into_iter()
+                    .find(|each| took(&each.tokens))
+                    .map(|each| (each.firing, each.transition, false));
+                let between = || {
+                    net.firings_between_tries()
+                        .into_iter()
+                        .find(|each| took(&each.tokens))
+                        .map(|each| (each.firing, each.transition, true))
+                };
+                if let Some((firing, transition, between_tries)) = reservation.or_else(between) {
+                    summaries.push(HolderSummary {
+                        firing,
+                        transition: net
+                            .transitions()
+                            .find(|(t, _)| *t == transition)
+                            .map(|(_, info)| info.name.to_string())
+                            .unwrap_or_default(),
+                        net: None,
+                        reserved: !between_tries,
+                        between_tries,
+                    });
+                }
+                summaries
+            }
+            Source::Mirror { net, .. } => {
+                let mirror = &net.mirror;
+                let mut summaries: Vec<HolderSummary> = mirror
+                    .holders_of(place, token)
+                    .iter()
+                    .map(|holder| HolderSummary::of(holder, |id| mirror.holder_net_words(id)))
+                    .collect();
+                if let Some((firing, transition, between_tries)) =
+                    mirror.reservation_of(place, token)
+                {
+                    summaries.push(HolderSummary {
+                        firing,
+                        transition: mirror
+                            .transition(transition)
+                            .map(|record| record.name.clone())
+                            .unwrap_or_default(),
+                        net: None,
+                        reserved: !between_tries,
+                        between_tries,
+                    });
+                }
+                summaries
+            }
+        }
+    }
+
+    /// The firings that hold this net, for a net inside another that a
+    /// firing holds through the token that carries it, directly or deeper:
+    /// as its mirror keeps them, and, for a remote view, after those of the
+    /// views above it, the net nearest the loaded net first (protocol
+    /// §12.3). Empty for a net no firing holds, and for a net in process,
+    /// which no firing holds.
+    pub(crate) fn held_by(&self) -> Vec<HolderSummary> {
+        match self.source {
+            Source::Local(_) => Vec::new(),
+            Source::Mirror { remote, net, .. } => {
+                let around = remote.map_or_else(Vec::new, |remote| remote.held_around(net));
+                around
+                    .iter()
+                    .chain(&net.mirror.held_by)
+                    .map(|holder| HolderSummary::of(holder, |id| net.mirror.holder_net_words(id)))
+                    .collect()
+            }
+        }
+    }
+
+    /// Whether the transition is enabled with an enabling degree of 0,
+    /// waiting for a free token: every token it fits is in use.
+    pub fn is_waiting_for_free_token(&self, transition: TransitionId) -> bool {
+        match self.source {
+            Source::Local(net) => net.is_waiting_for_free_token(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .is_some_and(|t| t.waiting_for_free_token),
+        }
+    }
+
+    /// Whether the transition waits for a thread: firable, its tokens
+    /// free, and its body does not fit the capacity in threads
+    /// ([`Net::is_waiting_for_thread`], or the remote net's
+    /// `waiting_for_thread`).
+    pub fn is_waiting_for_thread(&self, transition: TransitionId) -> bool {
+        match self.source {
+            Source::Local(net) => net.is_waiting_for_thread(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .is_some_and(|t| t.waiting_for_thread),
+        }
+    }
+
+    /// The capacity in threads and what of it is in use: a net in process's
+    /// own ([`Capacity::of_net`]), or as the remote net's last state and
+    /// `enabled` said, `None` before a state has said.
+    pub fn capacity(&self) -> Option<Capacity> {
+        match self.source {
+            Source::Local(net) => Some(Capacity::of_net(net)),
+            Source::Mirror { net, .. } => net.mirror.capacity.clone(),
+        }
+    }
+
+    /// The transition's priority as declared, a number or a function, or
+    /// `None` when the source does not say or the net has no such
+    /// transition.
+    pub fn declared_priority(&self, transition: TransitionId) -> Option<PrioritySummary> {
+        match self.source {
+            Source::Local(net) => net
+                .transitions()
+                .find(|(t, _)| *t == transition)
+                .map(|(_, info)| PrioritySummary::of(info.priority)),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .and_then(|t| t.declared_priority.clone()),
+        }
+    }
+
+    /// The enabled transitions, in declaration order: those whose arcs,
+    /// guard and switch would let them fire, whatever their priority.
+    pub fn enabled(&self) -> Vec<TransitionId> {
+        match self.source {
+            Source::Local(net) => net.enabled(),
+            Source::Mirror { net, .. } => net.mirror.enabled(),
+        }
+    }
+
+    /// The firable transitions, in declaration order: enabled, and held
+    /// back by no transition of higher priority in the net that is firable
+    /// or has a firing in flight. A step, a named fire or a press launches
+    /// only a firable transition. A net in process tells it as a reader does
+    /// ([`Net::standing`]), a transition whose priority function fails not
+    /// firable and holding nothing back; a remote net as its state and its
+    /// `enabled` notifications said.
+    pub fn firable(&self) -> Vec<TransitionId> {
+        self.firable_at(crate::clock::now())
+    }
+
+    /// The firable transitions at `now`, the viewer's own time
+    /// ([`firable`](NetView::firable)). A net in process reads its own
+    /// clock. A remote net's are as it told them, and a timed transition
+    /// its clock's reading has brought due since, with no event to say so:
+    /// enabled, due by then, and neither outranked nor failed.
+    pub(crate) fn firable_at(&self, now: std::time::SystemTime) -> Vec<TransitionId> {
+        match self.source {
+            Source::Local(net) => local_firable(net),
+            Source::Mirror { net, .. } => {
+                let reading = self.reading_at(now);
+                let told = net.mirror.firable();
+                self.enabled()
+                    .into_iter()
+                    .filter(|&transition| {
+                        told.contains(&transition)
+                            || net.mirror.transition(transition).is_some_and(|t| {
+                                t.due.is_some_and(|due| due <= reading)
+                                    && t.outranked_by.is_none()
+                                    && !t.priority_failed
+                                    && !t.timing_failed
+                            })
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// How the net breaks a tie among the transitions it could launch when
+    /// it has no selector, fixed when it was built: [`Net::tie_break`], or
+    /// the topology's `tie_break`.
+    pub fn tie_break(&self) -> TieBreakSummary {
+        match self.source {
+            Source::Local(net) => TieBreakSummary::of(net.tie_break()),
+            Source::Mirror { net, .. } => net.mirror.tie_break.clone(),
+        }
+    }
+
+    /// The name of the net's selector, which chooses in the tie-break's
+    /// place, or `None` for a net without one: [`Net::selector_name`], or
+    /// the topology's `selector`.
+    pub fn selector_name(&self) -> Option<String> {
+        match self.source {
+            Source::Local(net) => net.selector_name().map(str::to_string),
+            Source::Mirror { net, .. } => net.mirror.selector.clone(),
+        }
+    }
+
+    /// The priority of the transition's binding right now, or `None` if
+    /// it has no binding, the source does not know it or the net has no
+    /// such transition. A net in process gives a `NaN` or an infinity as
+    /// it is ([`local_priority`]); a runner leaves a priority that is not
+    /// a finite number out of its state (protocol §5.2), so a remote net's
     /// is `None` for both.
     pub fn priority_of(&self, transition: TransitionId) -> Option<f64> {
         match self.source {
@@ -866,6 +2641,34 @@ impl<'a> NetView<'a> {
         }
     }
 
+    /// Whether the transition's priority function failed when the net
+    /// asked it of the binding a launch would take (it panicked, or
+    /// answered what is not a finite number), which makes it not firable,
+    /// holding nothing back and outranked by nothing:
+    /// [`Net::priority_failed`], or the remote net's `priority_failed`.
+    pub(crate) fn priority_failed(&self, transition: TransitionId) -> bool {
+        match self.source {
+            Source::Local(net) => net.priority_failed(transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .is_some_and(|t| t.priority_failed),
+        }
+    }
+
+    /// What holds back an enabled transition by priority, as the library
+    /// names it ([`Net::outranked_by`], or the remote net's
+    /// `outranked_by`): `None` for one nothing outranks.
+    pub(crate) fn outranked_by(&self, transition: TransitionId) -> Option<Outranker> {
+        match self.source {
+            Source::Local(net) => local_outranker(net, transition),
+            Source::Mirror { net, .. } => net
+                .mirror
+                .transition(transition)
+                .and_then(|t| t.outranked_by.clone()),
+        }
+    }
+
     /// Whether Reset may rebuild the net: for a net in process, whether it
     /// was declared resettable; for a remote net, whether the connection is
     /// live, because the net process rebuilds from its own factory.
@@ -876,34 +2679,34 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// Whether the net is **closed**, as every net is unless it declares
-    /// itself open: from outside it (the program, a runner's requests, a
+    /// Whether the net is **encapsulated**, as every net is unless it declares
+    /// itself exposed: from outside it (the program, a runner's requests, a
     /// body of a net around it) tokens are put, taken, removed or replaced
     /// only at its ports, and a net that marks none takes nothing from
     /// outside (petritype DESIGN §6.9, protocol §5.1 and §12.7; DESIGN
-    /// §3.17 here). A net in process answers with [`Net::is_closed`]; a
+    /// §3.17 here). A net in process answers with [`Net::is_encapsulated`]; a
     /// remote net, a token's net and a subnet as their own topology says,
-    /// closed without `open`.
-    pub fn is_closed(&self) -> bool {
+    /// encapsulated without `exposed`.
+    pub fn is_encapsulated(&self) -> bool {
         match self.source {
-            Source::Local(net) => net.is_closed(),
-            Source::Mirror { net, .. } => net.mirror.closed,
+            Source::Local(net) => net.is_encapsulated(),
+            Source::Mirror { net, .. } => net.mirror.encapsulated,
         }
     }
 
-    /// Whether the net's definition declares it open, so that anyone
-    /// outside it may write to any of its places: [`Net::is_open`] in
-    /// process, the topology's `open` over a connection. The opposite of
-    /// [`is_closed`](NetView::is_closed).
-    pub fn is_open(&self) -> bool {
+    /// Whether the net's definition declares it exposed, so that anyone
+    /// outside it may write to any of its places: [`Net::is_exposed`] in
+    /// process, the topology's `exposed` over a connection. The opposite of
+    /// [`is_encapsulated`](NetView::is_encapsulated).
+    pub fn is_exposed(&self) -> bool {
         match self.source {
-            Source::Local(net) => net.is_open(),
-            Source::Mirror { net, .. } => net.mirror.open,
+            Source::Local(net) => net.is_exposed(),
+            Source::Mirror { net, .. } => net.mirror.exposed,
         }
     }
 
     /// The net itself, if it is in process. Anything only such a net can
-    /// answer (`token::<T>`, `json`, `tie_break`) goes through here.
+    /// answer (`token::<T>`, `json`) goes through here.
     pub fn local(&self) -> Option<&'a Net> {
         match self.source {
             Source::Local(net) => Some(net),
@@ -935,7 +2738,7 @@ impl<'a> NetView<'a> {
     }
 }
 
-/// A style's colour as a colour to draw with.
+/// A style's fill as a colour to draw with.
 pub(crate) fn rgb_colour(Rgb(red, green, blue): Rgb) -> Color {
     Color::srgb_u8(red, green, blue)
 }
@@ -982,8 +2785,18 @@ pub(crate) fn check_source(local: Option<Res<NetRes>>, remote: Option<Res<Remote
     }
 }
 
+/// Asks the net in process to keep its record of events, which the mirror
+/// drains every frame, if it does not: a net that nothing observes builds
+/// no event ([`Net::record_events`]). At startup and at the start of every
+/// frame, so that a net an app swaps into [`NetRes`] is shown moving too.
+pub(crate) fn keep_record(mut local: ResMut<NetRes>) {
+    if !local.0.records_events() {
+        local.0.record_events(true);
+    }
+}
+
 /// A place as a [`PlaceSummary`].
-fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
+fn place_summary(net: &Net, id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
     PlaceSummary {
         id,
         name: info.name.to_string(),
@@ -992,11 +2805,43 @@ fn place_summary(id: PlaceId, info: PlaceInfo<'_>) -> PlaceSummary {
         serializable: info.serializable,
         nested: info.nested,
         stepping: info.stepping,
-        key_names: info.key_names.iter().map(|name| name.to_string()).collect(),
+        keys: key_summaries(info.keys),
         kind: kind_of(&info),
         port: info.port,
         group: info.group.map(str::to_string),
+        capacity: info.capacity,
+        minimum: info.minimum,
+        holding: local_holding(net, id, info.capacity),
     }
+}
+
+/// What a place of a net in process holds against its capacity beside its
+/// tokens present, or `None` for a place with no capacity, which the
+/// protocol tells nothing of either.
+pub(crate) fn local_holding(
+    net: &Net,
+    id: PlaceId,
+    capacity: Option<u32>,
+) -> Option<HoldingSummary> {
+    capacity?;
+    let holding = net.holding(id);
+    Some(HoldingSummary::new(holding.out, holding.coming))
+}
+
+/// Why a transition of a net in process is held back by a place's limit
+/// alone ([`Net::why_held_back`]), or `None` where it is enabled or
+/// something else holds it back.
+pub(crate) fn local_held_back(net: &Net, id: TransitionId) -> Option<HeldBackSummary> {
+    net.why_held_back(id)
+        .as_ref()
+        .and_then(HeldBackSummary::of_reason)
+}
+
+/// The keys a net in process says a place declares, as [`KeySummary`]s.
+pub(crate) fn key_summaries(keys: &[petritype::KeyInfo]) -> Vec<KeySummary> {
+    keys.iter()
+        .map(|key| KeySummary::new(key.name, key.kind, key.optional))
+        .collect()
 }
 
 /// What kind of place a net in process says a place is.
@@ -1027,22 +2872,232 @@ pub(crate) fn tokens_in(net: &Net) -> usize {
         .sum()
 }
 
-/// The priority of a transition of a net in process. A priority closure
-/// that returns `NaN` is an error to the core, since no choice can rank it,
-/// and a step that meets it fails; the viewer shows that priority as the
-/// `NaN` it is, for the inspector to say so.
+/// The priority of a transition of a net in process, asked of its binding:
+/// `None` for one with no binding. A priority function that answers `NaN`
+/// or an infinity is an error to the core, since a priority is a finite
+/// number, and a step that meets it fails; the viewer shows that priority
+/// as the number it is, for the inspector to say so.
 pub(crate) fn local_priority(net: &Net, transition: TransitionId) -> Option<f64> {
     match net.priority_of(transition) {
-        Ok(priority) => Some(priority),
+        Ok(priority) => priority,
         Err(SelectionFailed {
             why: SelectionFault::NanPriority { .. },
             ..
         }) => Some(f64::NAN),
+        Err(SelectionFailed {
+            why: SelectionFault::InfinitePriority { .. },
+            ..
+        }) => Some(f64::INFINITY),
         Err(failed) => {
             warn!("the priority of a transition could not be read: {failed}");
             None
         }
     }
+}
+
+/// What the count beside a place says of the tokens a firing holds there
+/// (DESIGN §3.19), which the library and the wire do not count as the
+/// drawing shows them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HeldInPlace {
+    /// The tokens a firing reserved took from the place, drawn there until
+    /// the launch: the place's count leaves them out.
+    pub(crate) reserved: usize,
+    /// The tokens drawn there that a firing holds, those among them.
+    pub(crate) held: usize,
+}
+
+/// What the count beside each place says of its held tokens
+/// ([`NetView::held_in`]), kept for a net in process until it changes,
+/// since asking it of every token every frame would cost; a mirror's are
+/// at hand, and asked afresh.
+#[derive(Debug, Default)]
+pub(crate) struct HeldTally {
+    key: Option<(Epoch, u64)>,
+    places: HashMap<PlaceId, HeldInPlace>,
+}
+
+impl HeldTally {
+    /// The held tokens of `place` of `net`.
+    pub(crate) fn of(&mut self, net: &NetView, place: PlaceId) -> HeldInPlace {
+        let Some(key) = net.in_process_key() else {
+            return net.held_in(place);
+        };
+        if self.key != Some(key) {
+            self.places.clear();
+            self.key = Some(key);
+        }
+        *self
+            .places
+            .entry(place)
+            .or_insert_with(|| net.held_in(place))
+    }
+}
+
+/// A firing that holds a token or a net, as the inspector and the tooltip
+/// say it: `firing 7 of Sort`, with ` in the subnet Kiln` after it for a
+/// firing of another net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HolderSummary {
+    /// The firing's id, in its own net.
+    pub(crate) firing: FiringId,
+    /// Its transition's name.
+    pub(crate) transition: String,
+    /// The net it is a firing of, in words, when that is another net than
+    /// the one asked.
+    pub(crate) net: Option<String>,
+    /// Whether the firing is reserved and waits for its launch, rather
+    /// than in flight, as its holder says.
+    pub(crate) reserved: bool,
+    /// Whether the firing is between tries, rather than in flight, as its
+    /// holder says.
+    pub(crate) between_tries: bool,
+}
+
+impl HolderSummary {
+    /// `holder` as the viewer says it, `net` naming a net by its nested id
+    /// (`None` the outer one), or giving `None` for the net asked.
+    fn of(holder: &WireHolder, net: impl Fn(Option<&str>) -> Option<String>) -> Self {
+        HolderSummary {
+            firing: FiringId::new(holder.firing),
+            transition: holder.transition.clone(),
+            net: net(holder.nested_id.as_deref()),
+            reserved: holder.reserved,
+            between_tries: holder.between_tries,
+        }
+    }
+
+    /// Several holders, the first named and the rest counted:
+    /// `firing 7 of Sort (and 1 more)`.
+    pub(crate) fn words(holders: &[HolderSummary]) -> Option<String> {
+        let first = holders.first()?;
+        let mut words = first.to_string();
+        if holders.len() > 1 {
+            words.push_str(&format!(" (and {} more)", holders.len() - 1));
+        }
+        Some(words)
+    }
+}
+
+impl std::fmt::Display for HolderSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "firing {} of {}", self.firing.get(), self.transition)?;
+        if let Some(net) = &self.net {
+            write!(f, " in {net}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The net whose nested id is `id` in words, seen from the net in process
+/// `net` (`own` its id): `None` for that net itself, and the subnet of a
+/// subnet place by its place's name.
+fn local_net_words(net: &Net, own: &Option<String>, id: Option<&str>) -> Option<String> {
+    if id == own.as_deref() {
+        return None;
+    }
+    let subnet = net.places().find_map(|(place, info)| {
+        let subnet = net.subnet(place)?;
+        (Some(subnet.id().to_string().as_str()) == id).then(|| info.name.to_string())
+    });
+    Some(match (subnet, id) {
+        (Some(place), _) => format!("the subnet {place}"),
+        (None, Some(id)) => format!("net {id}"),
+        (None, None) => "the outer net".to_string(),
+    })
+}
+
+/// What holds back a transition of a net in process by priority, as the
+/// library names it ([`Net::outranked_by`]), with the outranking
+/// transition's name.
+pub(crate) fn local_outranker(net: &Net, transition: TransitionId) -> Option<Outranker> {
+    let by = net.outranked_by(transition)?;
+    Some(Outranker {
+        name: net
+            .transitions()
+            .find(|(t, _)| *t == by.transition)
+            .map(|(_, info)| info.name.to_string())?,
+        priority: by.priority,
+        firing: by.firing,
+    })
+}
+
+/// The firings a net in process names holding a token or a net
+/// ([`Net::token_held_by`], [`Net::net_held_by`]), as the wire names them:
+/// each with its transition's name, in the net it is a firing of, and that
+/// net's id as its nested id.
+pub(crate) fn local_holders(net: &Net, holders: Vec<Holder>) -> Vec<WireHolder> {
+    holders
+        .into_iter()
+        .map(|holder| WireHolder {
+            firing: holder.firing.get(),
+            transition: net_within(net, holder.net)
+                .and_then(|inner| {
+                    inner
+                        .transitions()
+                        .find(|(t, _)| *t == holder.transition)
+                        .map(|(_, info)| info.name.to_string())
+                })
+                .unwrap_or_default(),
+            nested_id: Some(holder.net.to_string()),
+            reserved: holder.reserved,
+            between_tries: holder.between_tries,
+        })
+        .collect()
+}
+
+/// What each firing reserved or between tries in `net` took, by its id,
+/// oldest first.
+fn local_waiting_takes(net: &Net) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+    let reserved = net
+        .firings_reserved()
+        .into_iter()
+        .map(|firing| (firing.firing, crate::mirror::taken(&firing.tokens)));
+    let between = net
+        .firings_between_tries()
+        .into_iter()
+        .map(|firing| (firing.firing, crate::mirror::taken(&firing.tokens)));
+    let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = reserved.chain(between).collect();
+    takes.sort_by_key(|(firing, _)| firing.get());
+    takes
+}
+
+/// A token a firing reserved or between tries in `net` took from `place`,
+/// as the net keeps it until the launch; `None` for any other.
+fn local_reserved(net: &Net, place: PlaceId, token: TokenId) -> Option<petritype::TakenToken<'_>> {
+    let reserved = local_waiting_takes(net)
+        .into_iter()
+        .any(|(_, took)| took.contains(&(place, token)));
+    reserved.then(|| net.taken_token(place, token)).flatten()
+}
+
+/// The net `id`: `net` itself, or a net inside it, at any depth.
+fn net_within(net: &Net, id: NetId) -> Option<&Net> {
+    if net.id() == id {
+        return Some(net);
+    }
+    net.places().find_map(|(place, _)| {
+        let subnet = net.subnet(place).and_then(|subnet| net_within(subnet, id));
+        subnet.or_else(|| {
+            net.tokens(place).find_map(|(token, _)| {
+                net.nested(place, token)?
+                    .into_iter()
+                    .find_map(|(_, inner)| net_within(inner, id))
+            })
+        })
+    })
+}
+
+/// The firable transitions of a net in process, in declaration order, as a
+/// reader tells them ([`Net::standing`]): a transition whose priority
+/// function fails is not firable and holds nothing back.
+pub(crate) fn local_firable(net: &Net) -> Vec<TransitionId> {
+    net.standing()
+        .iter()
+        .enumerate()
+        .filter(|(_, standing)| standing.firable)
+        .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
+        .collect()
 }
 
 /// The template that built a net in process, which the core keeps only
@@ -1058,19 +3113,42 @@ pub(crate) fn local_template(_net: &Net) -> Option<String> {
     None
 }
 
-/// A transition of a net in process as a [`TransitionSummary`].
-fn transition_summary(id: TransitionId, info: TransitionInfo<'_>) -> TransitionSummary {
+/// A transition of a net in process as a [`TransitionSummary`]: its
+/// enabling degree is the net's search for what could launch, made again.
+fn transition_summary(net: &Net, id: TransitionId, info: TransitionInfo<'_>) -> TransitionSummary {
+    let enabling_degree = net.enabling_degree(id);
     TransitionSummary {
         id,
         name: info.name.to_string(),
-        enabled: info.enabled,
+        switched_on: info.switched_on,
         in_flight: info.in_flight,
-        detachable: Some(info.detachable),
-        inputs: info.inputs.to_vec(),
+        inputs: info
+            .inputs
+            .iter()
+            .zip(info.filters)
+            .map(|(&(place, kind), filter)| (place, InputArc::of(kind, filter.is_some())))
+            .collect(),
         outputs: info.outputs.to_vec(),
         params: Some(info.params.iter().map(|p| p.to_string()).collect()),
         detail: Vec::new(),
         group: info.group.map(str::to_string),
+        guard: info.guard.map(GuardSummary::of),
+        inline: Some(info.inline),
+        waits_for_launch: info.waits_for_launch,
+        real_time_limit: Some(info.real_time_limit),
+        auto_concurrency: Some(info.auto_concurrency),
+        per_thread: Some(info.per_thread),
+        priority: Some(PrioritySummary::of(info.priority)),
+        enabling_degree,
+        waiting_for_free_token: enabling_degree == 0 && net.is_waiting_for_free_token(id),
+        reads_external_state: info.reads_external_state.cloned(),
+        timing: info.timing.cloned(),
+        net_time_deadline: info.net_time_deadline.cloned(),
+        tries: info.tries,
+        wait_between_tries: info.wait_between_tries.cloned(),
+        switched_off_when_failed: info.switched_off_when_failed,
+        batch: info.batch,
+        held_back: local_held_back(net, id),
     }
 }
 
@@ -1158,6 +3236,10 @@ pub struct NetEvents<'w> {
     local: Option<ResMut<'w, NetRes>>,
     remote: Option<ResMut<'w, RemoteNet>>,
     views: Option<ResMut<'w, LocalViews>>,
+    /// Where a press of a net in process leaves the firing it launched.
+    launches: Option<ResMut<'w, Launches>>,
+    /// Whether a press of a net in process waits for its firing.
+    executor: Option<Res<'w, Executor>>,
 }
 
 impl NetEvents<'_> {
@@ -1215,6 +3297,13 @@ impl NetEvents<'_> {
     ///
     /// For a net in process this is [`Net::press`], answered at once: the
     /// answer is `Some`, and the events are in the log for the next drain.
+    /// A control that fires, or launches its transition's oldest
+    /// reservation, is answered at its launch, its body running as a
+    /// step's does (under [`Executor::Blocking`] the press waits for it and
+    /// lands it), and should the firing fail, the status line says so with
+    /// the control's label once the net has landed it. A fire control whose
+    /// firing was reserved waits for nothing: the firing waits for its
+    /// launch, and what launches it keeps it.
     /// For a remote net it sends `press {control, value?}` (no `value` for
     /// [`Value::None`], a button's) and returns `None`: the answer comes
     /// with a later pump, and [`press_answers`](NetEvents::press_answers)
@@ -1226,10 +3315,22 @@ impl NetEvents<'_> {
     /// If there is no source, or two.
     pub fn press(&mut self, control: &str, value: Value) -> Option<PressAnswer> {
         match (self.local.as_mut(), self.remote.as_mut()) {
-            (Some(local), None) => Some(PressAnswer::of_local(
-                control,
-                local.0.press(control, value),
-            )),
+            (Some(local), None) => {
+                let pressed = local.0.press(control, value);
+                if let Ok(Pressed::Fired(firing) | Pressed::Launched(firing)) = &pressed
+                    && !firing.is_reserved()
+                {
+                    if self.executor.as_deref() == Some(&Executor::Blocking)
+                        && let Err(error) = local.0.wait(std::slice::from_ref(firing))
+                    {
+                        debug!("{error}");
+                    }
+                    if let Some(launches) = self.launches.as_mut() {
+                        launches.pressed(control, firing.clone());
+                    }
+                }
+                Some(PressAnswer::of_local(control, &pressed))
+            }
             (None, Some(remote)) => {
                 let mut params = json!({ "control": control });
                 if let Some(value) = value_json(&value) {
@@ -1270,6 +3371,119 @@ impl NetEvents<'_> {
             .collect()
     }
 
+    /// Launches the oldest reservation of `transition`, handing it no
+    /// value: in the loaded net, or the net in process, for `within`
+    /// `None`; else in the net that inner view shows. Controls are the
+    /// loaded net's; this is the inspector's launch, which reaches a net
+    /// inside as the program does (DESIGN §3.5).
+    ///
+    /// For a net in process this is [`Net::launch_with`] on the net, or on
+    /// the net inside reached through `nested_scope` and `subnet_scope`
+    /// level by level, answered at once: launched under
+    /// [`Executor::Blocking`] it lands within the call, and a firing of the
+    /// net's own is kept so that its failure is seen ([`Launches`]). For a
+    /// remote net it sends `launch {transition}`, with the view's nested id
+    /// for a net inside ([`RemoteNet::launch`]); a refusal comes with a
+    /// later pump, and [`launch_refusals`](NetEvents::launch_refusals) hands
+    /// it over. `Some` is a refusal at once: the net's, with the protocol's
+    /// code and the net's words, or the viewer's, for a launch it could not
+    /// send.
+    ///
+    /// # Panics
+    ///
+    /// If there is no source, or two.
+    pub(crate) fn launch(
+        &mut self,
+        within: Option<InnerViewId>,
+        transition: TransitionId,
+    ) -> Option<LaunchRefused> {
+        let refused = |code: &str, message: String| LaunchRefused {
+            code: code.to_string(),
+            message,
+        };
+        match (self.local.as_mut(), self.remote.as_mut()) {
+            (Some(local), None) => {
+                let launch = self
+                    .executor
+                    .as_deref()
+                    .copied()
+                    .unwrap_or_default()
+                    .launch();
+                let mut launch_in =
+                    |net: &mut Net| net.launch_with(transition, Value::None, launch);
+                let launched = match within {
+                    None => launch_in(&mut local.0),
+                    Some(view) => {
+                        let views = self.views.as_deref().filter(|views| !views.is_kept(view));
+                        let path = views
+                            .and_then(|views| views.net_id(view))
+                            .and_then(|id| crate::local_views::path_to(&local.0, id));
+                        // Not in a place, yet read: a firing holds its token.
+                        let held = path.is_none()
+                            && views.is_some_and(|views| views.resolve(&local.0, view).is_some());
+                        let reached = path.map(|path| {
+                            crate::local_views::reach(&mut local.0, &path, &mut launch_in)
+                        });
+                        match reached {
+                            Some(Ok(Some(launched))) => launched,
+                            Some(Err(error)) => Err(error),
+                            None if held => {
+                                return Some(refused(
+                                    "held_by_firing",
+                                    "a launch in this net is refused: a firing holds it; the \
+                                     launch can be made once that firing has ended"
+                                        .to_string(),
+                                ));
+                            }
+                            None | Some(Ok(None)) => {
+                                return Some(refused(
+                                    "unknown_net",
+                                    "the net this view shows is no longer in the net".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                };
+                match launched {
+                    Ok(firing) => {
+                        if within.is_none()
+                            && let Some(launches) = self.launches.as_mut()
+                        {
+                            launches.launched(firing);
+                        }
+                        None
+                    }
+                    Err(error) => Some(refused(net_code(&error), by_name(&error.to_string()))),
+                }
+            }
+            (None, Some(remote)) => remote
+                .launch(within, transition)
+                .err()
+                .map(|error| refused("internal", error.0)),
+            (None, None) => panic!("{NO_SOURCE}"),
+            (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
+        }
+    }
+
+    /// The refusals of the remote launches of reservations asked since the
+    /// last call ([`launch`](NetEvents::launch)), oldest first; always
+    /// empty for a net in process, which refuses at once.
+    pub(crate) fn launch_refusals(&mut self) -> Vec<LaunchRefused> {
+        let Some(remote) = self.remote.as_mut() else {
+            return Vec::new();
+        };
+        remote
+            .take_outcomes(|outcome| matches!(outcome, Outcome::ReservedLaunchRefused { .. }))
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::ReservedLaunchRefused { code, message, .. } => {
+                    Some(LaunchRefused { code, message })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The tokens whose counts changed with no event of their own since the
     /// last call: a remote token whose inner net moved, or whose nets a read
     /// brought. A net in process says so with `Event::Nested`, so none.
@@ -1285,6 +3499,514 @@ impl NetEvents<'_> {
 mod tests {
     use super::*;
 
+    /// A transition of a net in process is read with its auto-concurrency,
+    /// its enabling degree, which counts what launches would start up to
+    /// what auto-concurrency still allows, and whether it waits for a free
+    /// token: enabled at degree 0 while the token it would take is read by
+    /// a firing in flight. Both move with the firings, and the summaries one
+    /// at a time and all together agree.
+    #[test]
+    fn a_transition_in_process_is_read_with_its_auto_concurrency_degree_and_waiting() {
+        use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
+
+        // Each look waits at the gate, so that both stay in flight.
+        let gate = crate::gate::Gate::default();
+        let looking = gate.clone();
+        let mut b = NetBuilder::new();
+        let light = b.place::<u32>("Light");
+        let looks = b.place::<u32>("Looks");
+        let changes = b.place::<u32>("Changes");
+        b.seed(light, [1]);
+        b.seed(looks, [1, 2, 3]);
+        b.seed(changes, [1]);
+        let look = b
+            .transition(
+                "Look",
+                (
+                    TakeArc::new(looks).named("look"),
+                    ReadArc::new(light).named("light"),
+                ),
+                (),
+                move |_: Lent<u32>, _: &u32| looking.wait(),
+            )
+            .auto_concurrency(2)
+            .id();
+        let change = b
+            .transition(
+                "Change",
+                (
+                    TakeArc::new(changes).named("change"),
+                    TakeArc::new(light).named("light"),
+                ),
+                (),
+                |_: Lent<u32>, _: Lent<u32>| {},
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let read = |net: &Net, id| {
+            let view = NetView::of_local(net);
+            let one = view.transition(id).expect("a transition");
+            let all = view.transitions();
+            assert_eq!(all.iter().find(|t| t.id == id), Some(&one));
+            (
+                one.auto_concurrency,
+                one.enabling_degree,
+                one.waiting_for_free_token,
+            )
+        };
+        assert_eq!(read(&net, look), (Some(2), 2, false), "two of three looks");
+        assert_eq!(read(&net, change), (Some(1), 1, false));
+
+        let first = net.fire(look).expect("Look launches").expect("named");
+        assert_eq!(read(&net, look), (Some(2), 1, false), "room for one more");
+        assert_eq!(
+            read(&net, change),
+            (Some(1), 0, true),
+            "the light is being read"
+        );
+        let second = net.fire(look).expect("Look launches again").expect("named");
+        assert_eq!(
+            read(&net, look),
+            (Some(2), 0, false),
+            "no room: not enabled"
+        );
+        gate.open();
+        let outcomes = net.wait(&[first, second]).expect("both of this net");
+        assert!(outcomes.iter().all(petritype::Waited::landed), "both land");
+        assert_eq!(read(&net, look), (Some(2), 1, false), "one look left");
+        assert_eq!(read(&net, change), (Some(1), 1, false), "the light is free");
+    }
+
+    /// A press of a launch control launches its transition's oldest
+    /// reservation and is answered as a fire control's press is, at the
+    /// launch, which under [`Executor::Blocking`] lands within the call;
+    /// with nothing reserved it is refused `not_reserved`, in the
+    /// library's words. A fire control on a transition that waits for its
+    /// launch reserves, answered `pressed`. A launch value that is not a
+    /// finite number is `invalid_params`.
+    #[test]
+    fn a_press_that_launches_is_answered_as_one_that_fires() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::control::Control;
+        use petritype::{Lent, NetBuilder, TakeArc};
+        for (executor, landed) in [(Executor::Threads, 0), (Executor::Blocking, 1)] {
+            let mut b = NetBuilder::new();
+            let rack = b.place::<u32>("Rack");
+            let shelf = b.place::<u32>("Shelf");
+            b.seed(rack, [1]);
+            let dry = b
+                .transition(
+                    "Dry",
+                    (TakeArc::new(rack).named("pot"),),
+                    (shelf.named("pot").passing_on("pot"),),
+                    |pot: Lent<u32>| (pot.pass_on(),),
+                )
+                .waits_for_launch()
+                .id();
+            b.control(Control::fire("reserve", "Reserve", dry));
+            b.control(Control::launch("dry", "Dry", dry));
+            let mut world = World::new();
+            world.insert_resource(NetRes(b.build().expect("the net builds")));
+            world.insert_resource(executor);
+            world.init_resource::<Launches>();
+            let press = |world: &mut World, control: &'static str| {
+                world
+                    .run_system_once(move |mut net: NetEvents| net.press(control, Value::None))
+                    .expect("the system runs")
+                    .expect("answered at once")
+            };
+            let counts = |world: &World| {
+                let net = &world.resource::<NetRes>().0;
+                (
+                    net.firings_reserved().len(),
+                    net.counts().launched,
+                    net.counts().landed,
+                )
+            };
+
+            let answer = press(&mut world, "dry");
+            assert_eq!(
+                answer.status,
+                PressStatus::Error("not_reserved".into()),
+                "{executor:?}"
+            );
+            let reason = answer.reason.expect("a reason");
+            assert!(
+                reason.contains("transition \"Dry\"") && reason.contains("has no firing reserved"),
+                "{reason}"
+            );
+            assert_eq!(
+                press(&mut world, "reserve").status,
+                PressStatus::Pressed,
+                "{executor:?}"
+            );
+            assert_eq!(counts(&world), (1, 0, 0), "{executor:?}: reserved");
+            assert_eq!(
+                press(&mut world, "dry").status,
+                PressStatus::Pressed,
+                "{executor:?}"
+            );
+            assert_eq!(counts(&world), (0, 1, landed), "{executor:?}: launched");
+        }
+
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        b.seed(rack, [1]);
+        let dry = b
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch()
+            .id();
+        let mut net = b.build().expect("the net builds");
+        net.fire(dry).expect("reserves").expect("named");
+        let error = net
+            .launch(dry, Value::Number(f64::NAN))
+            .expect_err("not a finite number");
+        assert_eq!(net_code(&error), "invalid_params", "{error}");
+    }
+
+    /// A change into a subnet that a firing of the net around holds at its
+    /// ports, and a token whose nets share a name, take the codes both
+    /// runners give them: `held_by_firing` and `invalid_token`.
+    #[test]
+    fn a_held_subnet_and_nets_that_share_a_name_take_the_runners_codes() {
+        let held = NetError::SubnetHeld {
+            place: "Hold".to_owned(),
+            transition: TransitionId::new(0),
+            name: "Settle".to_owned(),
+            reserved: true,
+        };
+        assert_eq!(net_code(&held), "held_by_firing", "{held}");
+        let twins = NetError::NetsShareName {
+            place: "Pairs".to_owned(),
+            name: "twin".to_owned(),
+        };
+        assert_eq!(net_code(&twins), "invalid_token", "{twins}");
+    }
+
+    /// A press of a cancel control fails its transition's oldest
+    /// reservation as cancelled, its token back, and is answered
+    /// `pressed`, switched on or off; with nothing reserved it is refused
+    /// `not_reserved`, in the library's words. A launch control's press
+    /// while the transition is switched off is refused `not_enabled`, the
+    /// reservation standing.
+    #[test]
+    fn a_press_that_cancels_is_answered_and_refused_as_one_that_launches() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::control::Control;
+        use petritype::{Lent, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        b.seed(rack, [1, 2]);
+        let dry = b
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch()
+            .auto_concurrency(2)
+            .id();
+        b.control(Control::launch("dry", "Dry", dry));
+        b.control(Control::cancel("drop", "Drop", dry));
+        let mut net = b.build().expect("the net builds");
+        let oldest = net.fire(dry).expect("reserves").expect("named").id();
+        net.fire(dry).expect("reserves").expect("named");
+        net.switch_off(dry).expect("switched off");
+        let mut world = World::new();
+        world.insert_resource(NetRes(net));
+        world.insert_resource(Executor::Blocking);
+        world.init_resource::<Launches>();
+        let press = |world: &mut World, control: &'static str| {
+            world
+                .run_system_once(move |mut net: NetEvents| net.press(control, Value::None))
+                .expect("the system runs")
+                .expect("answered at once")
+        };
+        let reserved = |world: &World| world.resource::<NetRes>().0.firings_reserved().len();
+
+        let answer = press(&mut world, "dry");
+        assert_eq!(answer.status, PressStatus::Error("not_enabled".into()));
+        assert_eq!(
+            answer.reason.as_deref(),
+            Some(
+                format!(
+                    "transition \"Dry\" is not enabled: switched off; its firing {oldest} stays \
+                     reserved"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(reserved(&world), 2, "the reservation stands");
+
+        for left in [1, 0] {
+            let answer = press(&mut world, "drop");
+            assert_eq!((answer.status, answer.reason), (PressStatus::Pressed, None));
+            assert_eq!(reserved(&world), left);
+        }
+        let net = &world.resource::<NetRes>().0;
+        assert_eq!(net.counts().failed, 2, "failed as cancelled");
+        assert_eq!(net.count(rack.id()), 2, "the pots back");
+
+        let answer = press(&mut world, "drop");
+        assert_eq!(answer.status, PressStatus::Error("not_reserved".into()));
+        let reason = answer.reason.expect("a reason");
+        assert!(
+            reason.starts_with("transition \"Dry\"") && reason.contains("has no firing reserved"),
+            "{reason}"
+        );
+    }
+
+    /// A press of a control that fires is answered at its launch, the
+    /// firing kept for the viewer to see it end; under
+    /// [`Executor::Blocking`] the press waits for the firing and lands it
+    /// within the call, as a step's launch does. A transition that is not
+    /// enabled is answered `nothing`, as the protocol runner answers it.
+    #[test]
+    fn a_press_that_fires_is_answered_at_launch_and_waits_under_blocking() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::control::Control;
+        use petritype::{Lent, NetBuilder, TakeArc};
+        for (executor, landed) in [(Executor::Threads, 0), (Executor::Blocking, 1)] {
+            let mut b = NetBuilder::new();
+            let rack = b.place::<u32>("Rack");
+            let shelf = b.place::<u32>("Shelf");
+            b.seed(rack, [1]);
+            let dry = b
+                .transition(
+                    "Dry",
+                    (TakeArc::new(rack).named("pot"),),
+                    (shelf.named("pot").passing_on("pot"),),
+                    |pot: Lent<u32>| (pot.pass_on(),),
+                )
+                .id();
+            b.control(Control::fire("dry", "Dry", dry));
+            let mut world = World::new();
+            world.insert_resource(NetRes(b.build().expect("the net builds")));
+            world.insert_resource(executor);
+            world.init_resource::<Launches>();
+            let press = |world: &mut World| {
+                world
+                    .run_system_once(|mut net: NetEvents| net.press("dry", Value::None))
+                    .expect("the system runs")
+                    .expect("answered at once")
+            };
+
+            let answer = press(&mut world);
+            assert_eq!(answer.status, PressStatus::Pressed, "{executor:?}");
+            let net = &world.resource::<NetRes>().0;
+            assert_eq!(net.counts().launched, 1, "{executor:?}");
+            assert_eq!(net.counts().landed, landed, "{executor:?}");
+
+            // Refused with the reason, as a runner refuses it, no longer
+            // answered `nothing`.
+            let answer = press(&mut world);
+            assert_eq!(
+                answer.status,
+                PressStatus::Error("not_enabled".into()),
+                "{executor:?}"
+            );
+            let reason = answer.reason.expect("a reason");
+            assert!(
+                reason.starts_with("transition \"Dry\" is not enabled: "),
+                "named by its name alone: {reason}"
+            );
+        }
+    }
+
+    /// A press refused while a function the engine abandoned still runs is
+    /// answered with the protocol's code, as a remote net answers it, and
+    /// the reader lists the firing as abandoned until the function returns.
+    #[test]
+    fn a_press_refused_while_a_function_runs_is_answered_with_the_protocols_code() {
+        use petritype::control::Control;
+        use petritype::{Lent, NetBuilder, TakeArc};
+        use std::sync::mpsc;
+
+        let (returned, home) = mpsc::channel();
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        let dry = b
+            .transition(
+                "Dry",
+                (TakeArc::new(rack).named("pot"),),
+                (shelf.named("pot").passing_on("pot"),),
+                move |pot: Lent<u32>| {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _ = returned.send(());
+                    (pot.pass_on(),)
+                },
+            )
+            .real_time_limit(Duration::from_millis(10))
+            .id();
+        b.control(Control::fire("dry", "Dry", dry));
+        let mut net = b.build().expect("the net builds");
+        let fired = net
+            .fire_with(dry, petritype::Launch::WAIT)
+            .expect("Dry launches")
+            .expect("named");
+        assert!(
+            fired
+                .outcome()
+                .and_then(petritype::Outcome::failure)
+                .is_some(),
+            "out of time"
+        );
+        let abandoned = NetView::of_local(&net).abandoned();
+        assert_eq!(
+            abandoned
+                .iter()
+                .map(|each| (
+                    each.firing,
+                    each.transition,
+                    each.kind,
+                    each.launched_at.is_some()
+                ))
+                .collect::<Vec<_>>(),
+            [(FiringId::new(1), dry, Some(FailureKind::TimedOut), true)]
+        );
+
+        let answer = PressAnswer::of_local("dry", &net.press("dry", Value::None));
+        assert_eq!(
+            answer.status,
+            PressStatus::Error("function_still_running".into())
+        );
+        assert!(
+            answer
+                .reason
+                .is_some_and(|reason| reason.contains("still runs"))
+        );
+
+        // Told just before it returns: the net notices the return at its
+        // next call after it.
+        home.recv_timeout(Duration::from_secs(2))
+            .expect("the function returns");
+        let started = std::time::Instant::now();
+        while !NetView::of_local(&net).abandoned().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "it returned");
+            std::thread::sleep(Duration::from_millis(1));
+            net.catch_up();
+        }
+    }
+
+    /// A net in process tells its firable transitions as a reader does:
+    /// enabled and held back by nothing of higher priority, firable or in
+    /// flight, while enabled says nothing of priority; a transition whose
+    /// priority function fails is not firable and holds nothing back. Each
+    /// transition's summary carries its priority as declared, and a mirror
+    /// of the net reads the same. A press of an outranked transition is
+    /// answered with the protocol's code, `outranked`, in the library's
+    /// words.
+    #[test]
+    fn a_net_in_process_tells_what_is_firable_and_refuses_an_outranked_press() {
+        use petritype::control::Control;
+        use petritype::{Lent, NetBuilder, Priority, TakeArc};
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        let alarms = b.place::<()>("Alarms");
+        let done = b.place::<u32>("Done");
+        b.seed(jobs, [1]);
+        b.seed(alarms, [()]);
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .id();
+        let sound = b
+            .transition(
+                "Sound",
+                (TakeArc::new(alarms).named("alarm"),),
+                (),
+                |_: Lent<()>| {},
+            )
+            .priority(Priority::function("urgency", ("alarm",), |_: &()| 5.0))
+            .id();
+        b.control(Control::fire("work", "Work", work));
+        let mut net = b.build().expect("the net builds");
+        let view = NetView::of_local(&net);
+        assert_eq!(view.enabled(), [work, sound]);
+        assert_eq!(view.firable(), [sound], "Work outranked");
+        let declared = |id| view.transition(id).expect("a transition").priority;
+        assert_eq!(declared(work), Some(PrioritySummary::Number(0.0)));
+        assert_eq!(
+            declared(sound),
+            Some(PrioritySummary::Function {
+                name: "urgency".into()
+            })
+        );
+        let mirror = crate::remote::Mirror::from_local(&net, "");
+        assert_eq!(mirror.firable(), [sound], "the mirror reads the same");
+        assert_eq!(
+            mirror
+                .transition_summary(sound)
+                .expect("a transition")
+                .priority,
+            declared(sound)
+        );
+
+        let answer = PressAnswer::of_local("work", &net.press("work", Value::None));
+        assert_eq!(answer.status, PressStatus::Error("outranked".into()));
+        assert!(
+            answer.reason.as_deref().is_some_and(
+                |reason| reason.contains("\"Work\"") && reason.contains("is outranked")
+            ),
+            "{:?}",
+            answer.reason
+        );
+
+        // In flight until a call of the net lands it, its body returned or
+        // not.
+        let firing = net.fire(sound).expect("Sound launches").expect("named");
+        assert_eq!(
+            NetView::of_local(&net).firable(),
+            Vec::<TransitionId>::new(),
+            "Sound in flight holds Work back"
+        );
+        let landed = net.wait(&[firing]).expect("of this net");
+        assert!(landed[0].landed(), "Sound lands");
+        assert_eq!(NetView::of_local(&net).firable(), [work]);
+
+        // A priority function that answers `NaN` fails: its transition is
+        // told not firable, and holds back nothing, not even a transition
+        // of priority -1.
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        let done = b.place::<u32>("Done");
+        b.seed(jobs, [1]);
+        let odd = b
+            .transition(
+                "Odd",
+                (TakeArc::new(jobs).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .priority(Priority::function("odd", ("job",), |_: &u32| f64::NAN))
+            .id();
+        let low = b
+            .transition(
+                "Low",
+                (TakeArc::new(jobs).named("job"),),
+                (done.named("done").passing_on("job"),),
+                |job: Lent<u32>| (job.pass_on(),),
+            )
+            .priority(-1.0)
+            .id();
+        let net = b.build().expect("the net builds");
+        let view = NetView::of_local(&net);
+        assert_eq!(view.enabled(), [odd, low]);
+        assert_eq!(view.firable(), [low]);
+    }
+
     #[test]
     fn a_colour_is_read_as_rrggbb_and_anything_else_is_ignored() {
         assert_eq!(
@@ -1299,48 +4021,1145 @@ mod tests {
         }
     }
 
-    /// A net in process says whether it is closed and whether it declares
-    /// itself open through the core's own answers (DESIGN §3.17), and so
+    /// A net in process says whether it is encapsulated and whether it declares
+    /// itself exposed through the core's own answers (DESIGN §3.17), and so
     /// does the mirror of a net in process an inner view draws from: a post
-    /// is closed unless it is declared open, whether it marks its inbox a
-    /// port or not.
+    /// is encapsulated unless it is declared exposed, whether it marks its
+    /// inbox a port or not.
     #[test]
-    fn a_net_in_process_says_whether_it_is_closed_or_declared_open() {
+    fn a_net_in_process_says_whether_it_is_encapsulated_or_declared_exposed() {
         use petritype::NetBuilder;
 
-        let post = |port: bool, open: bool| {
+        let post = |port: bool, exposed: bool| {
             let mut b = NetBuilder::new();
             let inbox = b.place::<String>("Inbox");
             b.place::<String>("Ledger");
             if port {
                 b.port(inbox);
             }
-            if open {
-                b.open();
+            if exposed {
+                b.exposed();
             }
             b.build().expect("a post")
         };
-        for (port, open, closed) in [
+        for (port, exposed, encapsulated) in [
             (true, false, true),
             (true, true, false),
             (false, false, true),
             (false, true, false),
         ] {
-            let net = post(port, open);
+            let net = post(port, exposed);
             let view = NetView::of_local(&net);
             assert_eq!(
-                (view.is_closed(), view.is_open()),
-                (closed, open),
-                "port {port}, open {open}"
+                (view.is_encapsulated(), view.is_exposed()),
+                (encapsulated, exposed),
+                "port {port}, exposed {exposed}"
             );
             let mut followed = Followed::default();
             followed.mirror = crate::remote::Mirror::from_local(&net, "");
-            let mirrored = NetView::of_mirror(&followed, view.epoch(), false);
+            let mirrored = NetView::of_mirror(&followed, view.epoch(), None);
             assert_eq!(
-                (mirrored.is_closed(), mirrored.is_open()),
-                (closed, open),
-                "mirrored: port {port}, open {open}"
+                (mirrored.is_encapsulated(), mirrored.is_exposed()),
+                (encapsulated, exposed),
+                "mirrored: port {port}, exposed {exposed}"
             );
+        }
+    }
+
+    /// A transition's guard reads as declared from a net in process and
+    /// from the mirror of one an inner view draws from: `same_key` with its
+    /// arcs in the order written, `all_of` with an inner one, a designer's
+    /// guard by its name; a transition without one has none.
+    #[test]
+    fn a_transitions_guard_reads_as_declared_from_a_net_in_process() {
+        use petritype::{Guard, Lent, NetBuilder, ReadArc, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let parcels = b.place::<(u32, i64)>("Parcels");
+        let vans = b.place::<(u32, i64)>("Vans");
+        let loaded = b.place::<u32>("Loaded");
+        b.key(parcels, "zone", |parcel: &(u32, i64)| parcel.1);
+        b.key(vans, "zone", |van: &(u32, i64)| van.1);
+        b.transition(
+            "Load",
+            (
+                TakeArc::new(parcels).named("parcel"),
+                ReadArc::new(vans).named("van"),
+            ),
+            (loaded.named("loaded"),),
+            |parcel: Lent<(u32, i64)>, _: &(u32, i64)| (parcel.0,),
+        )
+        .guard(Guard::all_of([
+            Guard::same_key(("van", "zone"), ("parcel", "zone")),
+            Guard::all_of([Guard::function(
+                "fits",
+                ("parcel", "van"),
+                |_: &(u32, i64), _: &(u32, i64)| true,
+            )]),
+        ]));
+        b.transition(
+            "Unload",
+            (TakeArc::new(loaded).named("loaded"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let net = b.build().expect("the net builds");
+        let side = |arc: &str| ArcKey {
+            arc: arc.into(),
+            key: "zone".into(),
+        };
+        let declared = vec![
+            Some(GuardSummary::AllOf {
+                guards: vec![
+                    GuardSummary::SameKey {
+                        arcs: [side("van"), side("parcel")],
+                    },
+                    GuardSummary::AllOf {
+                        guards: vec![GuardSummary::Function {
+                            name: "fits".into(),
+                        }],
+                    },
+                ],
+            }),
+            None,
+        ];
+        let guards = |view: NetView| -> Vec<Option<GuardSummary>> {
+            view.transitions()
+                .into_iter()
+                .map(|transition| transition.guard)
+                .collect()
+        };
+        let view = NetView::of_local(&net);
+        assert_eq!(guards(view), declared, "in process");
+        let mut followed = Followed::default();
+        followed.mirror = crate::remote::Mirror::from_local(&net, "");
+        let mirrored = NetView::of_mirror(&followed, view.epoch(), None);
+        assert_eq!(guards(mirrored), declared, "mirrored");
+    }
+
+    /// A net in process tells its places' capacity, minimum and holding
+    /// ([`Net::holding`]), its output arcs' numbers and the arcs they pass
+    /// on, why a place's limit alone holds a transition back
+    /// ([`Net::why_held_back`]), and a firing's room reserved and what it
+    /// left behind (its listing), as the library reads them; a mirror read
+    /// whole from it ([`Mirror::from_local`](crate::remote::Mirror::from_local))
+    /// tells the same. `Stock` takes every parcel from `Inbox` into `Shelf`,
+    /// which has room for two, and leaves three; `Shelve` is then held back
+    /// by `Shelf`'s room, and `Spend` by `Float`'s minimum.
+    #[test]
+    fn a_net_in_process_tells_its_limits_as_the_library_reads_them() {
+        use petritype::{AtMost, Lent, NetBuilder, ResetArc, TakeArc};
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let shelf = b.place::<u32>("Shelf");
+        let count = b.place::<u32>("Count");
+        let float = b.place::<u32>("Float");
+        b.capacity(inbox, 10);
+        b.capacity(shelf, 3);
+        b.minimum(float, 2);
+        b.seed(inbox, [1, 2, 3, 4, 5]);
+        b.seed(shelf, [9]);
+        b.seed(float, [1, 2]);
+        let stock = b
+            .transition(
+                "Stock",
+                (ResetArc::new(inbox).named("all"),),
+                (
+                    shelf.named("out").passing_on("all").at_least(0),
+                    count.named("count").at_most(1),
+                ),
+                |all: Vec<Lent<u32>>| {
+                    let n = all.len() as u32;
+                    (
+                        all.into_iter().map(Lent::pass_on).collect::<Vec<_>>(),
+                        Some(n),
+                    )
+                },
+            )
+            .waits_for_launch()
+            .id();
+        b.transition(
+            "Shelve",
+            (TakeArc::new(inbox).named("item"),),
+            (shelf.named("put").passing_on("item"),),
+            |item: Lent<u32>| (item.pass_on(),),
+        );
+        b.transition(
+            "Spend",
+            (TakeArc::new(float).named("coin"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let mut net = b.build().expect("the net builds");
+        let reserved = net.fire(stock).expect("Stock fires").expect("reserved");
+        let firing = reserved.id();
+        let (shelf, float) = (shelf.id(), float.id());
+
+        let check = |view: NetView, source: &str| {
+            let limits: Vec<(Option<u32>, u32, Option<HoldingSummary>)> = view
+                .places()
+                .into_iter()
+                .map(|place| (place.capacity, place.minimum, place.holding))
+                .collect();
+            assert_eq!(
+                limits,
+                [
+                    (Some(10), 0, Some(HoldingSummary::new(2, 0))),
+                    (Some(3), 0, Some(HoldingSummary::new(0, 2))),
+                    (None, 0, None),
+                    (None, 2, None),
+                ],
+                "{source}: two parcels out of Inbox, room for two coming in Shelf"
+            );
+            let held_back: Vec<Option<HeldBackSummary>> = view
+                .transitions()
+                .into_iter()
+                .map(|transition| transition.held_back)
+                .collect();
+            assert_eq!(
+                held_back,
+                [
+                    None,
+                    Some(HeldBackSummary::new(
+                        LimitSummary::Room,
+                        "put",
+                        LimitPlace::Own(shelf)
+                    )),
+                    Some(HeldBackSummary::new(
+                        LimitSummary::Minimum,
+                        "coin",
+                        LimitPlace::Own(float)
+                    )),
+                ],
+                "{source}"
+            );
+            let outputs: Vec<(String, OutputCount, Option<String>)> = view
+                .arcs()
+                .into_iter()
+                .filter_map(|arc| match arc {
+                    ArcSummary::Output {
+                        name,
+                        count,
+                        passes_on,
+                        ..
+                    } => Some((name, count, passes_on)),
+                    ArcSummary::Input { .. } => None,
+                })
+                .collect();
+            assert_eq!(
+                outputs,
+                [
+                    (
+                        "out".to_string(),
+                        OutputCount::Range {
+                            at_least: 0,
+                            at_most: AtMost::AsManyAs("all".into())
+                        },
+                        Some("all".to_string())
+                    ),
+                    (
+                        "count".to_string(),
+                        OutputCount::Range {
+                            at_least: 0,
+                            at_most: AtMost::Number(1)
+                        },
+                        None
+                    ),
+                    (
+                        "put".to_string(),
+                        OutputCount::AsManyAs("item".into()),
+                        Some("item".to_string())
+                    ),
+                ],
+                "{source}"
+            );
+            assert_eq!(
+                view.firing_limits(firing),
+                FiringLimits {
+                    room_reserved: vec![RoomReservedSummary::new(LimitPlace::Own(shelf), 2)],
+                    left_behind: vec![LeftBehindSummary::new(
+                        "all",
+                        3,
+                        LimitPlace::Own(shelf),
+                        LimitSummary::Room
+                    )],
+                },
+                "{source}"
+            );
+            assert_eq!(
+                view.firing_limits(FiringId::new(99)),
+                FiringLimits::default(),
+                "{source}: a firing the net does not have"
+            );
+        };
+        check(NetView::of_local(&net), "in process");
+        let mut followed = Followed::default();
+        followed.mirror = crate::remote::Mirror::from_local(&net, "");
+        check(
+            NetView::of_mirror(&followed, NetView::of_local(&net).epoch(), None),
+            "mirrored",
+        );
+    }
+
+    /// A press of an inject control whose place is full is answered
+    /// `place_full`, as a runner answers it, in the library's words.
+    #[test]
+    fn an_inject_a_limit_refuses_is_answered_with_the_protocols_code() {
+        use petritype::NetBuilder;
+        use petritype::control::Control;
+        let mut b = NetBuilder::new();
+        let shelf = b.place::<u32>("Shelf");
+        b.capacity(shelf, 1);
+        b.seed(shelf, [9]);
+        b.control(Control::inject("add", "Add", shelf, |_, _| 1));
+        let mut net = b.build().expect("the net builds");
+        let answer = PressAnswer::of_local("add", &net.press("add", Value::None));
+        assert_eq!(answer.status, PressStatus::Error("place_full".into()));
+        assert!(
+            answer
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.contains("Shelf")),
+            "{answer:?}"
+        );
+    }
+
+    /// A control's command refused is answered by the refusal's own code,
+    /// as a runner answers it (protocol §6.6): a write as an `inject` is, a
+    /// switch as `switch_on` is, a parameter as `set_param` is, a launch
+    /// or a cancel as `launch` and `cancel` are; and a control that gives no
+    /// command answers `nothing`, saying so.
+    #[test]
+    fn a_controls_command_refused_is_answered_by_the_refusals_own_code() {
+        use std::any::Any;
+        use std::sync::{Arc, Barrier};
+
+        use petritype::control::Control;
+        use petritype::{Command, Lent, NetBuilder, PlaceRef, ReadArc, TakeArc};
+
+        let (started, gate) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (starts, held) = (Arc::clone(&started), Arc::clone(&gate));
+        let mut elsewhere = NetBuilder::new();
+        let foreign = elsewhere.place::<u32>("Shelf");
+        let other = {
+            let p = elsewhere.place::<u32>("P");
+            elsewhere.transition("A", (TakeArc::new(p).named("p"),), (), |_: Lent<u32>| ());
+            elsewhere
+                .transition("B", (TakeArc::new(p).named("p"),), (), |_: Lent<u32>| ())
+                .id()
+        };
+        let mut b = NetBuilder::new();
+        let shelf = b.place::<u32>("Shelf");
+        let full = b.place::<u32>("Full");
+        let held_back = b.place::<u32>("Held Back");
+        b.seed(shelf, [1]);
+        b.seed(full, [2]);
+        b.seed(held_back, [3]);
+        b.capacity(full, 1);
+        b.minimum(held_back, 1);
+        b.param("speed", 1_u32);
+        let look = b
+            .transition(
+                "Look",
+                (ReadArc::new(shelf).named("shelf"),),
+                (),
+                move |_: &u32| {
+                    starts.wait();
+                    held.wait();
+                },
+            )
+            .waits_for_launch()
+            .id();
+        let first = |net: &petritype::Net, place: PlaceRef<u32>| {
+            net.tokens(place.id()).next().expect("a token").0
+        };
+        let cases: Vec<(Control, &str)> = vec![
+            (
+                Control::button("foreign", "", move |_, _| {
+                    Ok(Some(Command::put(foreign, 1)))
+                }),
+                "unknown_place",
+            ),
+            (
+                Control::button("mistyped", "", move |_, _| {
+                    let tokens: Vec<Box<dyn Any + Send + Sync>> = vec![Box::new("one")];
+                    Ok(Some(Command::Extend {
+                        place: shelf.id(),
+                        tokens,
+                        net: None,
+                    }))
+                }),
+                "invalid_token",
+            ),
+            (
+                Control::button("overfull", "", move |_, _| Ok(Some(Command::put(full, 9)))),
+                "place_full",
+            ),
+            (
+                Control::button("below", "", move |_, net| {
+                    Ok(Some(Command::remove(held_back, first(net, held_back))))
+                }),
+                "below_minimum",
+            ),
+            (
+                Control::button("gone", "", move |_, net| {
+                    Ok(Some(Command::remove(full, first(net, shelf))))
+                }),
+                "unknown_token",
+            ),
+            (
+                Control::button("switch", "", move |_, _| {
+                    Ok(Some(Command::switch_off(other)))
+                }),
+                "unknown_transition",
+            ),
+            (
+                Control::button("no_param", "", |_, _| {
+                    Ok(Some(Command::set_param("slow", 1_u32)))
+                }),
+                "invalid_params",
+            ),
+            (
+                Control::button("param_type", "", |_, _| {
+                    Ok(Some(Command::set_param("speed", 1_i64)))
+                }),
+                "invalid_params",
+            ),
+            (
+                Control::button("words", "", |_, _| Err("not today".to_string())),
+                "internal",
+            ),
+            (
+                Control::button("read", "", move |_, net| {
+                    Ok(Some(Command::remove(shelf, first(net, shelf))))
+                }),
+                "tokens_being_read",
+            ),
+            (
+                Control::button("cancel", "", move |_, _| Ok(Some(Command::cancel(look)))),
+                // Launched at "read", so reserved no longer.
+                "not_reserved",
+            ),
+        ];
+        for (control, _) in &cases {
+            b.control(control.clone());
+        }
+        b.control(Control::button("idle", "", |_, _| Ok(None)));
+        let mut net = b.build().expect("the net builds");
+        let answer = PressAnswer::of_local("idle", &net.press("idle", Value::None));
+        assert_eq!(
+            (answer.status, answer.reason.as_deref()),
+            (PressStatus::Nothing, Some("idle has nothing to do"))
+        );
+        // `Look` reads the shelf's token, reserved then launched, until the
+        // test lets it go.
+        let reading = net.fire(look).expect("Look fires").expect("named");
+        for (control, code) in &cases {
+            if control.name() == "read" {
+                net.launch(reading.id(), Value::None)
+                    .expect("Look launches");
+                started.wait();
+            }
+            let name = control.name();
+            let answer = PressAnswer::of_local(name, &net.press(name, Value::None));
+            assert_eq!(answer.status, PressStatus::Error((*code).into()), "{name}");
+            assert!(answer.reason.is_some(), "{answer:?}");
+        }
+        gate.wait();
+        assert!(net.wait(&[reading]).expect("Look lands")[0].landed());
+        let counts: Vec<usize> = [shelf, full, held_back]
+            .iter()
+            .map(|place| net.count(place.id()))
+            .collect();
+        assert_eq!(counts, [1, 1, 1], "nothing changed");
+    }
+
+    /// A control's command that would send away a token whose net has a
+    /// firing reserved, a removal, a replacement or a set of its place's
+    /// tokens, is answered `carrier_busy`, as a runner answers it, in the
+    /// library's words: the token stays.
+    #[test]
+    fn a_controls_command_that_would_send_a_busy_carrier_away_is_answered_carrier_busy() {
+        use petritype::control::Control;
+        use petritype::{Command, Lent, Net, NetBuilder, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("In");
+        b.seed(inbox, [1]);
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(inbox).named("job"),),
+                (),
+                |_: Lent<u32>| (),
+            )
+            .waits_for_launch()
+            .id();
+        let worker = b.build().expect("the worker builds");
+        let mut b = NetBuilder::new();
+        let dock = b.place_nested::<Net>("Dock");
+        b.seed(dock, [worker]);
+        let first = move |net: &Net| net.tokens(dock.id()).next().expect("the worker").0;
+        let cases = [
+            Control::button("remove", "", move |_, net| {
+                Ok(Some(Command::remove(dock, first(net))))
+            }),
+            Control::button("replace", "", move |_, net| {
+                let other = NetBuilder::new().build().map_err(|e| e.to_string())?;
+                Ok(Some(Command::replace(dock, first(net), other)))
+            }),
+            Control::button("set", "", move |_, _| {
+                Ok(Some(Command::set_tokens(dock, Vec::<Net>::new())))
+            }),
+        ];
+        for control in &cases {
+            b.control(control.clone());
+        }
+        let mut net = b.build().expect("the dock builds");
+        let token = first(&net);
+        net.nested_scope(dock.id(), token, |nets| {
+            nets[0].1.fire(work).expect("Work reserves").expect("named")
+        })
+        .expect("the worker's net");
+        for control in &cases {
+            let name = control.name();
+            let answer = PressAnswer::of_local(name, &net.press(name, Value::None));
+            assert_eq!(
+                answer.status,
+                PressStatus::Error("carrier_busy".into()),
+                "{name}"
+            );
+            assert!(
+                answer
+                    .reason
+                    .as_deref()
+                    .is_some_and(|why| why.contains("transition \"Work\" is reserved")),
+                "{answer:?}"
+            );
+        }
+        assert_eq!(
+            net.tokens(dock.id()).next().map(|(id, _)| id),
+            Some(token),
+            "the worker stays"
+        );
+    }
+
+    /// Every refusal the library can give, each variant of `NetError` and
+    /// of `PressError`, answered in process as the Rust runner answers it.
+    #[cfg(feature = "serde")]
+    mod every_refusal {
+        use std::num::NonZeroUsize;
+        use std::sync::{Arc, Barrier};
+
+        use petritype::{
+            Clock, EncapsulatedRefusal, FilterRefusal, Launch, Lent, NetBuilder, Priority,
+            SystemTime, TakeArc, Timing,
+        };
+
+        use super::*;
+
+        /// The library's errors as the viewer builds against them. Both
+        /// enums are `#[non_exhaustive]`, so no match outside the library
+        /// can be exhaustive: their variants are read from where they are
+        /// declared instead.
+        const LIBRARY_ERRORS: &str = include_str!("../../petritype-rs/petritype/src/error.rs");
+
+        /// Variants by name, each with a word: a code, or why.
+        type Codes = &'static [(&'static str, &'static str)];
+
+        /// A press's command refused, by the net's error.
+        type Command = fn(NetError) -> PressError;
+
+        /// Every variant of `NetError`, in the library's order, with the
+        /// code the Rust runner answers a refusal of the net with
+        /// (`petritype-runner`'s `code_of`): `internal` for one that is no
+        /// refusal the protocol names.
+        const RUNNER_CODES: Codes = &[
+            ("NoSuchPlace", "unknown_place"),
+            ("UnknownTransition", "unknown_transition"),
+            ("NotEnabled", "not_enabled"),
+            ("NoSuchToken", "unknown_token"),
+            ("RemovedAlready", "internal"),
+            ("TypeMismatch", "internal"),
+            ("ForeignFiring", "internal"),
+            ("NotInFlight", "internal"),
+            ("NoSuchParam", "unsupported"),
+            ("ParamTypeMismatch", "internal"),
+            ("NoClonePlace", "internal"),
+            ("NotNested", "internal"),
+            ("NotSubnet", "internal"),
+            ("CannotSaveSubnet", "internal"),
+            ("NotSerializable", "internal"),
+            ("CannotSerialize", "internal"),
+            ("NoTemplate", "internal"),
+            ("InFlight", "internal"),
+            ("NotDuplicable", "internal"),
+            ("CannotDuplicate", "internal"),
+            ("RebuildFailed", "internal"),
+            ("EncapsulatedNet", "encapsulated_net"),
+            ("PlaceFull", "place_full"),
+            ("TooFewTokens", "internal"),
+            ("BelowMinimum", "below_minimum"),
+            ("ReachWithoutMost", "invalid_token"),
+            ("NetsShareName", "invalid_token"),
+            ("BeyondReach", "internal"),
+            ("RemovalBeyondReach", "internal"),
+            ("BeingRead", "internal"),
+            ("TokensBeingRead", "tokens_being_read"),
+            ("CarrierBusy", "carrier_busy"),
+            ("Outranked", "outranked"),
+            ("NotDue", "not_due"),
+            ("SubnetHeld", "held_by_firing"),
+            ("NetHeld", "net_held"),
+            ("WaitingForThread", "waiting_for_thread"),
+            ("FiringFailed", "internal"),
+            ("SelectionFailed", "net_function_failed"),
+            ("KeyRefused", "invalid_token"),
+            ("FilterRefused", "invalid_params"),
+            ("FunctionStillRunning", "function_still_running"),
+            ("ThreadUnavailable", "thread_unavailable"),
+            ("FiringAbandoned", "internal"),
+            ("NotReserved", "not_reserved"),
+            ("LaunchValueNotFinite", "invalid_params"),
+            ("ClockNotSimulated", "clock_not_simulated"),
+            ("NotOutermost", "internal"),
+            ("DueFirst", "due_first"),
+            ("BeforeNow", "invalid_params"),
+            ("NothingDue", "invalid_params"),
+            ("InvalidClockRate", "invalid_params"),
+            ("InvalidClockStart", "invalid_params"),
+            ("PastLastInstant", "invalid_params"),
+        ];
+
+        /// The variants the library builds alone and no test here meets,
+        /// each with why.
+        const NOT_BUILT: Codes = &[(
+            "ThreadUnavailable",
+            "met only where no thread can be had: a system that refuses one, or a browser",
+        )];
+
+        /// Where a press's write of tokens is answered otherwise, as an
+        /// `inject` is.
+        const WRITE_CODES: Codes = &[
+            ("TypeMismatch", "invalid_token"),
+            ("BeingRead", "tokens_being_read"),
+            ("InFlight", "carrier_busy"),
+        ];
+
+        /// Where a press's parameter is answered otherwise, as `set_param`
+        /// is.
+        const SET_PARAM_CODES: Codes = &[
+            ("NoSuchParam", "invalid_params"),
+            ("ParamTypeMismatch", "invalid_params"),
+        ];
+
+        /// The variants the library declares for the enum `name`, in order:
+        /// each line of its body indented once that starts with a name.
+        fn declared(name: &str) -> Vec<String> {
+            let (_, body) = LIBRARY_ERRORS
+                .split_once(&format!("pub enum {name} {{\n"))
+                .unwrap_or_else(|| panic!("the library declares {name}"));
+            let (body, _) = body.split_once("\n}\n").expect("the enum ends");
+            body.lines()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("    ")?;
+                    let variant: String = rest
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    let after = &rest[variant.len()..];
+                    (variant.starts_with(|c: char| c.is_ascii_uppercase())
+                        && (after.starts_with(" {") || after.starts_with('(') || after == ","))
+                        .then_some(variant)
+                })
+                .collect()
+        }
+
+        /// The variant of an error, by its name.
+        fn variant(error: &NetError) -> String {
+            format!("{error:?}")
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        }
+
+        /// The runner's code for a refusal of the net of the variant `name`.
+        fn runner_code(name: &str) -> &'static str {
+            RUNNER_CODES
+                .iter()
+                .find(|(listed, _)| *listed == name)
+                .map(|(_, code)| *code)
+                .unwrap_or_else(|| panic!("{name} is listed"))
+        }
+
+        /// One refusal of every variant of `NetError` but those
+        /// [`NOT_BUILT`]: built where the library lets a program build it,
+        /// met on a small net where it does not.
+        fn every_net_error() -> Vec<NetError> {
+            let (place, transition, token) =
+                (PlaceId::new(0), TransitionId::new(0), TokenId::new(1));
+            let name = || "Shelf".to_string();
+            let net = NetBuilder::new().build().expect("an empty net builds").id();
+            let epoch = SystemTime::UNIX_EPOCH;
+            let mut every = vec![
+                NetError::NoSuchPlace { place },
+                NetError::UnknownTransition { transition },
+                NetError::NotEnabled {
+                    transition,
+                    name: name(),
+                    reason: Box::new(NotEnabledReason::NoBinding),
+                },
+                NetError::NoSuchToken {
+                    place,
+                    name: name(),
+                    token,
+                },
+                NetError::RemovedAlready {
+                    place,
+                    name: name(),
+                    token,
+                },
+                NetError::TypeMismatch {
+                    place,
+                    name: name(),
+                    expected: "u32",
+                    found: "&str",
+                },
+                NetError::ForeignFiring {
+                    transition,
+                    from: net,
+                },
+                NetError::NotInFlight {
+                    transition,
+                    name: name(),
+                },
+                NetError::NoSuchParam { name: name() },
+                NetError::ParamTypeMismatch {
+                    name: name(),
+                    expected: "u32",
+                    found: "i64",
+                },
+                NetError::NoClonePlace {
+                    place,
+                    name: name(),
+                },
+                NetError::NotNested {
+                    place,
+                    name: name(),
+                },
+                NetError::NotSubnet {
+                    place,
+                    name: name(),
+                },
+                NetError::CannotSaveSubnet {
+                    place,
+                    name: name(),
+                    source: "no".into(),
+                },
+                NetError::NotSerializable {
+                    place,
+                    name: name(),
+                },
+                NetError::CannotSerialize {
+                    place,
+                    name: name(),
+                    token,
+                    source: serde_json::from_str::<u32>("no").expect_err("not a number"),
+                },
+                NetError::NoTemplate,
+                NetError::InFlight {
+                    transition,
+                    name: name(),
+                    path: Vec::new(),
+                    reserved: true,
+                    names: None,
+                },
+                NetError::NotDuplicable { type_name: "Crate" },
+                NetError::CannotDuplicate {
+                    place,
+                    name: name(),
+                    token,
+                    source: Box::new(NetError::NoTemplate),
+                },
+                NetError::RebuildFailed {
+                    template: name(),
+                    source: "no".into(),
+                },
+                NetError::EncapsulatedNet {
+                    net: name(),
+                    place: None,
+                    act: "inject",
+                    why: EncapsulatedRefusal::NotAPort,
+                },
+                NetError::PlaceFull {
+                    place,
+                    name: name(),
+                    capacity: 1,
+                    held: 1,
+                    adding: 1,
+                },
+                NetError::TooFewTokens {
+                    place,
+                    name: name(),
+                    holds: 0,
+                    count: 1,
+                },
+                NetError::BelowMinimum {
+                    place,
+                    name: name(),
+                    minimum: 1,
+                    present: 1,
+                    left: 0,
+                    landing: None,
+                },
+                NetError::ReachWithoutMost {
+                    arriving: None,
+                    transition: name(),
+                    arc: name(),
+                    reached: name(),
+                    capacity: 1,
+                },
+                NetError::NetsShareName {
+                    place: name(),
+                    name: name(),
+                },
+                NetError::BeyondReach {
+                    net: name(),
+                    place: name(),
+                    transition: name(),
+                    arc: name(),
+                    most: 1,
+                    put: 2,
+                },
+                NetError::RemovalBeyondReach {
+                    net: name(),
+                    place: name(),
+                    transition: name(),
+                    arc: name(),
+                    most: 1,
+                    removed: 1,
+                },
+                NetError::BeingRead {
+                    place,
+                    name: name(),
+                    token,
+                    act: "remove",
+                    reader: None,
+                    path: Vec::new(),
+                    names: None,
+                },
+                NetError::TokensBeingRead {
+                    transition,
+                    name: name(),
+                    reader: None,
+                    path: Vec::new(),
+                    names: None,
+                },
+                NetError::SubnetHeld {
+                    place: name(),
+                    transition,
+                    name: name(),
+                    reserved: true,
+                },
+                NetError::FilterRefused(Box::new(FilterRefusal::KeyNotDeclared {
+                    place: name(),
+                    key: name(),
+                })),
+                NetError::FiringAbandoned {
+                    firing: FiringId::new(1),
+                },
+                NetError::LaunchValueNotFinite { value: f64::NAN },
+                NetError::ClockNotSimulated,
+                NetError::NotOutermost { net },
+                NetError::BeforeNow {
+                    to: epoch,
+                    now: epoch,
+                },
+                NetError::NothingDue,
+                NetError::InvalidClockRate { rate: -1.0 },
+                NetError::InvalidClockStart { start: epoch },
+                NetError::PastLastInstant { to: epoch },
+            ];
+            every.extend(met_on_nets());
+            every
+        }
+
+        /// The refusals only the library builds, each met on a small net:
+        /// `NotReserved`, `Outranked`, `KeyRefused`, `SelectionFailed`,
+        /// `FiringFailed`, `FunctionStillRunning`, `NotDue`, `DueFirst`,
+        /// `WaitingForThread`, `CarrierBusy` and `NetHeld`.
+        fn met_on_nets() -> Vec<NetError> {
+            let mut met = Vec::new();
+
+            // Dry waits for its launch, and Sort outranks it on the same
+            // rack; a weight is its key, and the net takes tokens from
+            // outside.
+            let mut b = NetBuilder::new();
+            b.exposed();
+            let rack = b.place::<u32>("Rack");
+            let weights = b.place::<f64>("Weights");
+            b.key(weights, "weight", |weight: &f64| *weight);
+            b.seed(rack, [1]);
+            let take = || (TakeArc::new(rack).named("pot"),);
+            let dry = b
+                .transition("Dry", take(), (), |_: Lent<u32>| ())
+                .waits_for_launch()
+                .id();
+            b.transition("Sort", take(), (), |_: Lent<u32>| ())
+                .priority(5.0);
+            let mut net = b.build().expect("the rack builds");
+            met.push(net.launch(dry, Value::None).expect_err("nothing reserved"));
+            met.push(net.fire(dry).expect_err("Sort outranks Dry"));
+            met.push(net.try_put(weights, f64::NAN).expect_err("no key"));
+
+            // Odd's priority is no number.
+            let mut b = NetBuilder::new();
+            let jars = b.place::<u32>("Jars");
+            b.seed(jars, [1]);
+            let odd = b
+                .transition(
+                    "Odd",
+                    (TakeArc::new(jars).named("jar"),),
+                    (),
+                    |_: Lent<u32>| (),
+                )
+                .priority(Priority::function("odd", ("jar",), |_: &u32| f64::NAN))
+                .id();
+            let net = b.build().expect("the jars build");
+            met.push(NetError::from(net.priority_of(odd).expect_err("no number")));
+
+            // Jam's function fails; Dawdle's outlives its time limit, and
+            // goes on running.
+            let mut b = NetBuilder::new();
+            let jams = b.place::<u32>("Jams");
+            let pots = b.place::<u32>("Pots");
+            b.seed(jams, [1]);
+            b.seed(pots, [1]);
+            let jam = b
+                .transition(
+                    "Jam",
+                    (TakeArc::new(jams).named("jam"),),
+                    (),
+                    |_: Lent<u32>| -> Result<(), std::fmt::Error> { Err(std::fmt::Error) },
+                )
+                .id();
+            let dawdle = b
+                .transition(
+                    "Dawdle",
+                    (TakeArc::new(pots).named("pot"),),
+                    (),
+                    |_: Lent<u32>| std::thread::sleep(Duration::from_millis(300)),
+                )
+                .real_time_limit(Duration::from_millis(5))
+                .id();
+            let mut net = b.build().expect("the jams build");
+            let failed = |net: &mut Net, transition| {
+                let fired = net
+                    .fire_with(transition, Launch::WAIT)
+                    .expect("launches")
+                    .expect("named");
+                fired
+                    .outcome()
+                    .and_then(petritype::Outcome::failure)
+                    .cloned()
+                    .expect("fails")
+            };
+            met.push(NetError::FiringFailed(failed(&mut net, jam)));
+            failed(&mut net, dawdle);
+            met.push(net.fire(dawdle).expect_err("Dawdle's function still runs"));
+
+            // Rise is due 300 seconds after it is enabled, on a clock that
+            // stands still.
+            let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+            let mut b = NetBuilder::new();
+            b.clock(Clock::simulated(start));
+            let dough = b.place::<u32>("Dough");
+            b.seed(dough, [1]);
+            let rise = b
+                .transition(
+                    "Rise",
+                    (TakeArc::new(dough).named("dough"),),
+                    (),
+                    |_: Lent<u32>| (),
+                )
+                .timing(Timing::after(Duration::from_secs(300)))
+                .id();
+            let mut net = b.build().expect("the dough builds");
+            met.push(net.fire(rise).expect_err("Rise is not due"));
+            met.push(
+                net.advance_to(start + Duration::from_secs(301))
+                    .expect_err("Rise is due first"),
+            );
+
+            // A desk's net works, its function held until the end: File
+            // finds the one thread it may have in use, Ship waits for the
+            // desk's token, and once a step of the net around has found it
+            // waiting, the desk's net is held still.
+            let gate = Arc::new(Barrier::new(2));
+            let held = Arc::clone(&gate);
+            let mut inner = NetBuilder::new();
+            let todo = inner.place::<u32>("Todo");
+            let spare = inner.place::<u32>("Spare");
+            inner.seed(todo, [1]);
+            inner.seed(spare, [2, 3]);
+            let work = inner
+                .transition(
+                    "Work",
+                    (TakeArc::new(todo).named("job"),),
+                    (),
+                    move |_: Lent<u32>| {
+                        held.wait();
+                    },
+                )
+                .id();
+            let rest = inner
+                .transition(
+                    "Rest",
+                    (TakeArc::new(spare).named("job"),),
+                    (),
+                    |_: Lent<u32>| (),
+                )
+                .inline()
+                .id();
+            let file = inner
+                .transition(
+                    "File",
+                    (TakeArc::new(spare).named("job"),),
+                    (),
+                    |_: Lent<u32>| (),
+                )
+                .id();
+            let mut b = NetBuilder::new();
+            let desk = b.place_nested::<Net>("Desk");
+            b.stepping(desk, Stepping::Passive);
+            let pots = b.place::<u32>("Pots");
+            b.seed(desk, [inner.build().expect("the desk's net builds")]);
+            b.seed(pots, [1]);
+            let ship = b
+                .transition(
+                    "Ship",
+                    (TakeArc::new(desk).named("desk"),),
+                    (),
+                    |_: Lent<Net>| (),
+                )
+                .id();
+            b.transition(
+                "Paint",
+                (TakeArc::new(pots).named("pot"),),
+                (),
+                |_: Lent<u32>| (),
+            )
+            .inline();
+            let mut net = b.build().expect("the yard builds");
+            let token = net.tokens(desk.id()).next().expect("the desk's net").0;
+            let inside = |net: &mut Net, transition: TransitionId, threads| {
+                let launch = Launch {
+                    threads,
+                    wait: false,
+                };
+                net.nested_scope(desk.id(), token, |nets| {
+                    nets[0].1.fire_with(transition, launch)
+                })
+                .expect("the desk's net")
+            };
+            let _working = inside(&mut net, work, None)
+                .expect("Work launches")
+                .expect("named");
+            met.push(
+                inside(&mut net, file, Some(NonZeroUsize::MIN))
+                    .expect_err("Work has the one thread"),
+            );
+            met.push(net.fire(ship).expect_err("Ship waits for Work to land"));
+            net.step().expect("Paint fires");
+            met.push(inside(&mut net, rest, None).expect_err("held still"));
+            gate.wait();
+            met
+        }
+
+        /// Every variant of `NetError` the library declares is listed with
+        /// the runner's code, in its order, so that one added there fails
+        /// here until its code is written down; and a refusal of each is
+        /// answered with it: as a refusal of the net (`net_code`), and as a
+        /// press's under each command, a write's and a parameter's where
+        /// they differ. Each variant of `PressError` is answered as the
+        /// runner answers it too.
+        #[test]
+        fn every_refusal_is_answered_with_the_runners_code() {
+            let listed: Vec<&str> = RUNNER_CODES.iter().map(|(name, _)| *name).collect();
+            assert_eq!(declared("NetError"), listed, "the library's NetError");
+            let mut built: Vec<String> = every_net_error()
+                .iter()
+                .map(|error| {
+                    let name = variant(error);
+                    assert_eq!(net_code(error), runner_code(&name), "{name}: {error}");
+                    name
+                })
+                .collect();
+            built.extend(NOT_BUILT.iter().map(|(name, _)| name.to_string()));
+            built.sort();
+            let mut all: Vec<String> = listed.iter().map(ToString::to_string).collect();
+            all.sort();
+            assert_eq!(
+                built, all,
+                "one refusal of every variant but those not built"
+            );
+
+            assert_eq!(
+                declared("PressError"),
+                [
+                    "UnknownControl",
+                    "WrongKind",
+                    "Refused",
+                    "Fire",
+                    "Launch",
+                    "Cancel",
+                    "Write",
+                    "Switch",
+                    "SetParam"
+                ],
+                "the library's PressError"
+            );
+            let answered = |error: PressError| match PressAnswer::of_local("c", &Err(error)).status
+            {
+                PressStatus::Error(code) => code,
+                other => panic!("refused, not {other:?}"),
+            };
+            let commands: [(&str, Command, Codes); 6] = [
+                ("Fire", PressError::Fire, &[]),
+                ("Launch", PressError::Launch, &[]),
+                ("Cancel", PressError::Cancel, &[]),
+                ("Switch", PressError::Switch, &[]),
+                ("Write", PressError::Write, WRITE_CODES),
+                ("SetParam", PressError::SetParam, SET_PARAM_CODES),
+            ];
+            for (command, wrap, otherwise) in commands {
+                for error in every_net_error() {
+                    let name = variant(&error);
+                    let code = otherwise
+                        .iter()
+                        .find(|(listed, _)| *listed == name)
+                        .map_or_else(|| runner_code(&name), |(_, code)| *code);
+                    assert_eq!(answered(wrap(error)), code, "{command}({name})");
+                }
+            }
+            let own = [
+                (
+                    PressError::UnknownControl { name: "c".into() },
+                    "unknown_control",
+                ),
+                (
+                    PressError::WrongKind {
+                        control: "c".into(),
+                        reason: "a number".into(),
+                    },
+                    "invalid_params",
+                ),
+                (PressError::Refused("not today".into()), "internal"),
+            ];
+            for (error, code) in own {
+                let said = error.to_string();
+                assert_eq!(answered(error), code, "{said}");
+            }
         }
     }
 }

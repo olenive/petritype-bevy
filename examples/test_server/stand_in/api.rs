@@ -34,9 +34,10 @@
 //! discarded and its notifications on the stream. `count=0` ends it, and
 //! `GET /busy` says how many are left.
 //!
-//! **A step while a step is in progress.** As the control plane does, the
-//! stand-in refuses a step while a step of the net is in progress, from the
-//! moment it takes one until its runner has answered it: `409` with
+//! **A step while a step is in progress.** As the control plane does for a
+//! step, the stand-in refuses a `fire` or a `step` while one of the net is
+//! in progress, from the moment it takes one until its runner has answered
+//! it, which it does at launch: `409` with
 //! `{"detail": "A step is already in progress for this net"}` and no
 //! `reason`, before any hook, counted by none and sent to no runner. A step
 //! the hook answers `timeout` is in progress until the runner has answered
@@ -697,7 +698,7 @@ fn patience(method: &str) -> Duration {
 fn status_of(code: &str) -> u16 {
     match code {
         "invalid_params" | "invalid_token" => 422,
-        "not_loaded" | "not_serializable" | "closed_net" => 409,
+        "not_loaded" | "not_serializable" | "encapsulated_net" => 409,
         "unsupported" => 501,
         code if code.starts_with("unknown_") => 404,
         _ => 500,
@@ -749,15 +750,15 @@ fn route(api: &Arc<Api>, request: &Recorded, path: &str) -> Reply {
         Err(refused) => return Reply::json(refused.status, &refused.body()),
     };
     let stepping = match routed.method.as_str() {
-        "step" => match Api::begin_step(api) {
+        "fire" | "step" => match Api::begin_step(api) {
             Some(stepping) => Some(stepping),
             None => return Reply::json(409, &json!({"detail": STEP_IN_PROGRESS_WORDS})),
         },
         _ => None,
     };
     if routed.method == "set_filter" {
-        // The server's own refusals: no client, or a clause it cannot
-        // evaluate.
+        // The server's own refusals: no client, or a filter it cannot
+        // evaluate, one that names a net parameter.
         let answer = filter_route(request, 0);
         if answer.status != 200 {
             return Reply::json(answer.status, &answer.body);

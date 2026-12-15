@@ -9,7 +9,10 @@
 //! viewer's own animations and waits, which keep the frames coming while
 //! they run and one frame after ([`DrawOnChange::reasons`] names them). A
 //! slow glow asks for a frame a quarter of a second at a time, and an idle
-//! net is drawn once a second, a safety tick, and no more.
+//! net is drawn once a second, a safety tick, and no more. A net whose
+//! clock moves is drawn again when its reading reaches the next instant
+//! something is due, a timed transition coming due with no event to say so,
+//! and not before for that.
 //!
 //! [`Transport::set_wake`]: crate::Transport::set_wake
 
@@ -22,13 +25,15 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy::winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
 
+use crate::abandoned::Abandoned;
 use crate::activity_window::save_note_showing;
 use crate::controls::KeyTipRest;
 use crate::history_view::Motion;
 use crate::mirror::{DirtyPlaces, NetRes, Unplaced};
 use crate::pane::{OuterFlash, OuterNotes};
+use crate::reader::NetView;
 use crate::remote::{RemoteNet, Wake};
-use crate::run::{RunMode, Stepper, ViewMode};
+use crate::run::{ClockSleep, RunMode, Stepper, ViewMode};
 use crate::theme::Theme;
 use crate::thumbnail::{Activities, History, HistoryMode, LastSave, RecordSettings};
 use crate::thumbnail_panel::ThumbnailPanel;
@@ -168,6 +173,8 @@ pub struct DrawOnChange {
     eased: Duration,
     /// How many frames asked for the next at once.
     frames_asked: u64,
+    /// How long the loop may wait for the next frame.
+    wait: Duration,
     wake: Option<Wake>,
 }
 
@@ -180,6 +187,7 @@ impl DrawOnChange {
             moved: false,
             eased: Duration::ZERO,
             frames_asked: 0,
+            wait: safety_tick,
             wake: None,
         }
     }
@@ -212,6 +220,13 @@ impl DrawOnChange {
     /// The longest wait between two frames.
     pub fn safety_tick(&self) -> Duration {
         self.safety_tick
+    }
+
+    /// How long the loop may wait for the next frame, as the last frame
+    /// decided: the safety tick, a slow frame, or less, until the net's
+    /// clock reaches the next instant something is due.
+    pub fn wait(&self) -> Duration {
+        self.wait
     }
 
     /// What wakes the windowing library's event loop, once its plugin is
@@ -279,12 +294,14 @@ struct Moving<'w, 's> {
     motions: Query<'w, 's, (), With<Motion>>,
     dirty: Option<Res<'w, DirtyPlaces>>,
     mode: Option<Res<'w, RunMode>>,
+    sleep: Option<Res<'w, ClockSleep>>,
     stepper: Option<Res<'w, Stepper>>,
     net: Option<Res<'w, NetRes>>,
     remote: Option<Res<'w, RemoteNet>>,
     history: Option<Res<'w, History>>,
     record: Option<Res<'w, RecordSettings>>,
     notes: Option<Res<'w, OuterNotes>>,
+    abandoned: Option<Res<'w, Abandoned>>,
     key_tip: Option<Res<'w, KeyTipRest>>,
     last_save: Option<Res<'w, LastSave>>,
     activities: Option<Res<'w, Activities>>,
@@ -314,10 +331,12 @@ impl Moving<'_, '_> {
         );
         note(!self.flashes.is_empty(), EveryFrame, "flash");
         note(!self.motions.is_empty(), EveryFrame, "motion");
+        // Activate asleep until the clock's next due instant asks for none.
+        let asleep = self.sleep.as_ref().is_some_and(|sleep| sleep.0);
         note(
             self.mode
                 .as_ref()
-                .is_some_and(|mode| **mode != RunMode::Idle)
+                .is_some_and(|mode| **mode != RunMode::Idle && !asleep)
                 || self
                     .stepper
                     .as_ref()
@@ -362,9 +381,23 @@ impl Moving<'_, '_> {
             "newest bin",
         );
         note(
-            self.notes.as_ref().is_some_and(|notes| notes.is_running()),
+            self.notes.as_ref().is_some_and(|notes| notes.is_running())
+                || self
+                    .abandoned
+                    .as_ref()
+                    .is_some_and(|abandoned| abandoned.note_running()),
             EveryFrame,
             "note",
+        );
+        // While a function the engine abandoned runs, the status line
+        // counts its time, and a net in process notices its return only at
+        // a frame.
+        note(
+            self.abandoned
+                .as_ref()
+                .is_some_and(|abandoned| abandoned.refusing()),
+            Slowly,
+            "abandoned function",
         );
         note(
             self.key_tip.as_ref().is_some_and(|tip| tip.waiting()),
@@ -393,6 +426,28 @@ impl Moving<'_, '_> {
             "setting",
         );
         moving
+    }
+
+    /// How long, by the viewer's own time `now`, until the clock of the
+    /// net shown reaches the next instant after its reading that something
+    /// is due: a timed transition's due instant, or the earliest the net
+    /// tells. `None` on a clock that stands still, or with nothing due
+    /// ahead.
+    fn until_due(&self, now: std::time::SystemTime) -> Option<Duration> {
+        let view = match (&self.net, &self.remote) {
+            (Some(net), _) => NetView::of_local(&net.0),
+            (None, Some(remote)) => NetView::of_remote(remote),
+            (None, None) => return None,
+        };
+        let clock = view.clock()?;
+        let reading = clock.reading(now);
+        let next = view
+            .waiting_for_clock(now)
+            .into_iter()
+            .map(|(_, due)| due)
+            .chain(clock.next_due.filter(|due| *due > reading))
+            .min()?;
+        clock.until(next, now)
     }
 }
 
@@ -438,6 +493,12 @@ fn ask_for_frames(
     } else {
         state.safety_tick
     };
+    // Drawn again when the net's clock reaches what is next due.
+    let wait = match moving.until_due(crate::clock::now()) {
+        Some(until) => wait.min(until),
+        None => wait,
+    };
+    state.wait = wait;
     if let Some(mut settings) = settings
         && settings.focused_mode != reactive(wait)
     {
@@ -453,7 +514,7 @@ mod tests {
 
     use bevy::ecs::system::RunSystemOnce;
     use bevy::time::TimeUpdateStrategy;
-    use petritype::{NetBuilder, TakeEdge};
+    use petritype::{Lent, NetBuilder, TakeArc};
     use serde_json::json;
 
     use super::*;
@@ -471,7 +532,12 @@ mod tests {
         let inbox = b.place::<u32>("Inbox");
         let out = b.place::<u32>("Out");
         b.seed(inbox, [1, 2, 3]);
-        b.transition("Move", (TakeEdge(inbox),), (out,), |n: u32| (n,));
+        b.transition(
+            "Move",
+            (TakeArc::new(inbox).named("n"),),
+            (out.named("out").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         b.build().expect("the net builds")
     }
 
@@ -483,7 +549,7 @@ mod tests {
             .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
             .add_plugins((MirrorPlugin, ThumbnailPlugin));
         source(&mut app);
-        app.insert_resource(Executor::Inline)
+        app.insert_resource(Executor::Blocking)
             .insert_resource(Pace {
                 step_tween: Duration::from_millis(160),
                 activate_tween: Duration::from_millis(160),
@@ -499,7 +565,12 @@ mod tests {
         let mut b = NetBuilder::new();
         let wheel = b.place::<u32>("Wheel");
         b.seed(wheel, [1]);
-        b.transition("Spin", (TakeEdge(wheel),), (wheel,), |n: u32| (n,));
+        b.transition(
+            "Spin",
+            (TakeArc::new(wheel).named("n"),),
+            (wheel.named("wheel").passing_on("n"),),
+            |n: Lent<u32>| (n.pass_on(),),
+        );
         b.build().expect("the net builds")
     }
 
@@ -543,6 +614,60 @@ mod tests {
         seen.iter().any(|(_, reasons)| reasons.contains(&reason))
     }
 
+    /// C5, D5, D6: a net whose clock moves is drawn again when its reading
+    /// reaches what is next due, and the loop waits for nothing else
+    /// meanwhile: no frame is asked, and Activate asleep until then asks
+    /// for none. A clock that stands still sets no wait. The viewer's own
+    /// time, which its animations go by, does not jump when the net's
+    /// clock does.
+    #[test]
+    fn a_moving_clock_draws_again_at_what_is_next_due_and_asks_no_frame_meanwhile() {
+        use petritype::{Clock, ManualTime};
+
+        use crate::remote::testing::{bakery_net, six};
+        use crate::run::ClockSleep;
+
+        // At 3600 the net's ten minutes to 06:10 are a sixth of a second.
+        let mut net = bakery_net(0.0);
+        net.set_clock(
+            Clock::simulated(six())
+                .rate(3_600.0)
+                .source(ManualTime::new(six())),
+        )
+        .expect("a clock that moves");
+        let mut app = app_on(|app| {
+            app.insert_resource(NetRes(net));
+        });
+        until_idle(&mut app, 30);
+        let wait = state(&app).wait();
+        assert!(
+            wait > Duration::from_millis(160) && wait <= Duration::from_millis(167),
+            "{wait:?}"
+        );
+        assert_eq!(
+            app.world().resource::<WinitSettings>().focused_mode,
+            reactive(wait)
+        );
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        app.world_mut().resource_mut::<ClockSleep>().0 = true;
+        let seen = watch(&mut app, 3);
+        assert!(!asked_for(&seen, "run"), "asleep: {seen:?}");
+
+        let mut app = app_on(|app| {
+            app.insert_resource(NetRes(bakery_net(0.0)));
+        });
+        until_idle(&mut app, 30);
+        assert_eq!(state(&app).wait(), Duration::from_secs(1), "stands still");
+        let before = app.world().resource::<Time>().elapsed();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .advance()
+            .expect("ten minutes on, to 06:10");
+        app.update();
+        assert_eq!(app.world().resource::<Time>().elapsed(), before + FRAME);
+    }
+
     #[test]
     fn an_idle_net_asks_for_no_frame_and_the_frame_after_a_wait_is_eased() {
         let mut app = local();
@@ -579,7 +704,7 @@ mod tests {
         // The thumbnail's glow, which outlasts the move, is another test's.
         app.world_mut().resource_mut::<ThumbnailPanel>().open = false;
         until_idle(&mut app, 30);
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         let mut seen = Vec::new();
         let mut tween_frames = 0;
         for _ in 0..120 {
@@ -619,7 +744,7 @@ mod tests {
     fn the_glow_of_a_firing_asks_for_every_frame_then_slowly_then_for_none() {
         let mut app = local();
         until_idle(&mut app, 30);
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         let mut order: Vec<Redraw> = Vec::new();
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             100,
@@ -642,14 +767,14 @@ mod tests {
         );
         // Closed, the thumbnail shows no glow, and nothing is asked for it.
         app.world_mut().resource_mut::<ThumbnailPanel>().open = false;
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         let seen = watch(&mut app, 60);
         assert!(!asked_for(&seen, "glow"), "{seen:?}");
     }
 
     #[test]
     fn repeat_step_and_activate_ask_for_every_frame_until_they_end() {
-        for mode in [RunMode::RepeatStep, RunMode::Activate] {
+        for mode in [RunMode::RepeatFire, RunMode::Activate] {
             let mut app = app_on(|app| {
                 app.insert_resource(NetRes(cycle()));
             });
@@ -678,7 +803,7 @@ mod tests {
         )));
         app.world_mut()
             .resource_mut::<OuterNotes>()
-            .note_press("Change: Change is not fireable".into());
+            .note_press("Change: Change is not enabled".into());
         let frames = until_idle(&mut app, 100);
         // Three seconds of notes at a tenth of a second a frame, and the
         // frame after.
@@ -686,12 +811,75 @@ mod tests {
         assert_eq!(app.world().resource::<OuterNotes>().press_note(), None);
     }
 
+    /// While a function the engine abandoned runs, the status line counts
+    /// its time and the net must notice its return: slow frames, and
+    /// none once it has returned and the note of its return has gone.
+    #[test]
+    fn an_abandoned_function_asks_for_slow_frames_until_it_returns() {
+        use crate::abandoned::Abandoned;
+        use crate::run::Stepper;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&gate);
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        let shelf = b.place::<u32>("Shelf");
+        b.seed(rack, [1]);
+        b.transition(
+            "Dry",
+            (TakeArc::new(rack).named("pot"),),
+            (shelf.named("pot").passing_on("pot"),),
+            move |pot: Lent<u32>| {
+                while !held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                (pot.pass_on(),)
+            },
+        )
+        .real_time_limit(Duration::from_millis(20));
+        let net = b.build().expect("the net builds");
+        let mut app = app_on(|app| {
+            app.insert_resource(NetRes(net));
+        });
+        app.insert_resource(Executor::Threads);
+        app.world_mut().resource_mut::<ThumbnailPanel>().open = false;
+        until_idle(&mut app, 30);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            100,
+        )));
+        let refusing = |app: &App| app.world().resource::<Abandoned>().refusing();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        let started = std::time::Instant::now();
+        while !refusing(&app) {
+            assert!(started.elapsed() < Duration::from_secs(2), "no time-out");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let seen = watch(&mut app, 20);
+        assert_eq!(
+            seen.last(),
+            Some(&(Redraw::Slowly, vec!["abandoned function"])),
+            "{seen:?}"
+        );
+
+        gate.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while refusing(&app) {
+            assert!(started.elapsed() < Duration::from_secs(2), "no return");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(asked_for(&watch(&mut app, 1), "note"), "its return said");
+        until_idle(&mut app, 40);
+    }
+
     #[test]
     fn the_history_playing_asks_for_every_frame_until_it_stops() {
         let mut app = local();
         app.world_mut().resource_mut::<ThumbnailPanel>().open = false;
         for _ in 0..2 {
-            app.world_mut().resource_mut::<Stepper>().request_step();
+            app.world_mut().resource_mut::<Stepper>().request_fire();
             until_idle(&mut app, 120);
         }
         app.world_mut()

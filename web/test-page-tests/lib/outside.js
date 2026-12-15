@@ -34,7 +34,7 @@ const settings = {
   /** A net whose step outlasts the server's bound, or empty to skip that test. */
   slowNet: process.env.PETRITYPE_OUTSIDE_SLOW_NET ?? "",
   /**
-   * A net that answers nothing while a body runs inline, a Rust net's
+   * A Rust net that answers nothing while a body runs within a call
    * (`07-silent`), or empty to skip those tests.
    */
   silentNet: process.env.PETRITYPE_OUTSIDE_SILENT_NET ?? "",

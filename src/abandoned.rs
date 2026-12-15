@@ -1,0 +1,1006 @@
+//! The functions the engine abandoned that still run, which the viewer
+//! says for as long as they run (DESIGN §5). A firing past its transition's
+//! real-time limit fails, and one cancelled, and a body still running then
+//! is abandoned: until it returns, the net and every net inside it launch
+//! nothing, and a reset does not lift that.
+//!
+//! [`Abandoned`] keeps them, read each frame from the outer net and the
+//! nets inside it ([`track`]), each with why its firing ended and when it
+//! was launched, as the net says, and what the status line says for a
+//! moment when one returns. The status line, the bar, the legend, the
+//! tooltip, the inspector and the canvas read it.
+
+use std::time::Duration;
+
+use bevy::prelude::*;
+use petritype::{FailureKind, FiringId, Net, TransitionId};
+
+use crate::clock::LaunchTime;
+
+use crate::inner_nets::Inners;
+use crate::pane::OUTER_NOTE_DURATION;
+use crate::reader::{Epoch, NetReader, NetView};
+use crate::remote::{InnerStatus, InnerViewId, PathStep, path_text};
+
+/// Where the firing of an abandoned function was, seen from the outer net.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Within {
+    /// The outer net: the loaded net, or the net in process.
+    Outer,
+    /// A net inside it, by its path, `Depot/#17/cabin > Door/#3/luggage`.
+    Inner(String),
+    /// A net inside a net the net in process replaced at a reset, which
+    /// the net names by its transition's name alone.
+    Replaced,
+}
+
+impl Within {
+    /// Where the net of `view` is, or the outer net for `None`: the
+    /// canvas's net, or an inner view's. `None` for a view closed.
+    pub(crate) fn of(inner: Option<Inners>, view: Option<InnerViewId>) -> Option<Self> {
+        let Some(view) = view else {
+            return Some(Within::Outer);
+        };
+        let path = match inner? {
+            Inners::Remote(remote) => remote
+                .inner_address(view)
+                .map(|address| path_text(&address.path)),
+            Inners::Local { views, net } => views.breadcrumb(net, view),
+        };
+        path.map(Within::Inner)
+    }
+
+    /// Where the canvas's net is.
+    pub(crate) fn canvas(inner: Option<Inners>) -> Option<Self> {
+        Self::of(inner, inner.and_then(Inners::canvas_view))
+    }
+
+    /// What follows a transition's name to say where it is: nothing for
+    /// the outer net, ` in Depot/#17/cabin` for a net inside it.
+    fn words(&self) -> String {
+        match self {
+            Within::Outer => String::new(),
+            Within::Inner(path) => format!(" in {path}"),
+            Within::Replaced => " in a net a reset replaced".to_string(),
+        }
+    }
+}
+
+/// A function the engine abandoned that still runs, as the viewer says it.
+#[derive(Debug, Clone, PartialEq)]
+struct Running {
+    within: Within,
+    firing: FiringId,
+    /// Its transition in its own net; none for one in a net replaced.
+    transition: Option<TransitionId>,
+    name: String,
+    /// Its transition's real-time limit, where the net says it.
+    limit: Option<Duration>,
+    /// Why its firing ended, where the net says it.
+    kind: Option<FailureKind>,
+    /// When its firing was launched, by the wall clock, where the net
+    /// says it: what its time so far counts from.
+    launched_at: Option<LaunchTime>,
+}
+
+impl Running {
+    /// Whether `listed` is this function.
+    fn is(&self, listed: &Listed) -> bool {
+        self.within == listed.within && self.firing == listed.firing && self.name == listed.name
+    }
+}
+
+/// An abandoned function one read found.
+#[derive(Debug, Clone, PartialEq)]
+struct Listed {
+    within: Within,
+    firing: FiringId,
+    transition: Option<TransitionId>,
+    name: String,
+    limit: Option<Duration>,
+    kind: Option<FailureKind>,
+    launched_at: Option<LaunchTime>,
+}
+
+/// What one frame read of the abandoned functions.
+#[derive(Debug, Default)]
+struct Read {
+    /// Every abandoned function found, the one the net names first, first.
+    listed: Vec<Listed>,
+    /// For a net in process: the firing and transition's name of the
+    /// function its refusal names, when it is in a net it replaced at a
+    /// reset, which no list holds. Every function kept from before that is
+    /// in a net inside, and not listed, is kept: the net names only that
+    /// one.
+    replaced: Option<(FiringId, String)>,
+    /// Whether the read is of a net in process.
+    local: bool,
+    /// For a remote net: the inner nets read, by path. A function kept from
+    /// one not read is forgotten, its view closed, rather than returned.
+    inner_read: Option<Vec<String>>,
+}
+
+/// What becomes of a function kept from before that a read does not list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unlisted {
+    /// It returned.
+    Returned,
+    /// It may run still, where the read did not look.
+    Kept,
+    /// Its net is no longer read.
+    Forgotten,
+}
+
+impl Read {
+    /// What becomes of a function in `within` this read does not list.
+    fn unlisted(&self, within: &Within) -> Unlisted {
+        match within {
+            Within::Outer => Unlisted::Returned,
+            _ if self.replaced.is_some() => Unlisted::Kept,
+            Within::Inner(path) => match &self.inner_read {
+                Some(read) if !read.contains(path) => Unlisted::Forgotten,
+                _ => Unlisted::Returned,
+            },
+            Within::Replaced if self.local => Unlisted::Returned,
+            Within::Replaced => Unlisted::Forgotten,
+        }
+    }
+}
+
+/// The functions the engine abandoned that still run, and what the status
+/// line says for a moment when one returns.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct Abandoned {
+    /// The one the net names first, first.
+    running: Vec<Running>,
+    /// What the status line says of the functions that returned last,
+    /// while it lasts.
+    returned: Option<(String, Timer)>,
+    /// The clock of the net, its tree's, as last read: what the time since
+    /// a launch is counted on.
+    clock: Option<crate::clock::NetClock>,
+}
+
+impl Abandoned {
+    /// The net's clock's reading now, which the time since a launch is
+    /// counted on (DESIGN §5); the wall clock's before the net is read.
+    pub(crate) fn now(&self) -> LaunchTime {
+        match self.clock {
+            Some(clock) => clock.reading(crate::clock::now()),
+            None => crate::clock::launch_now(),
+        }
+    }
+
+    /// Whether the net refuses every launch while a function it abandoned
+    /// runs, as far as the viewer knows.
+    pub(crate) fn refusing(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    /// What the status line says while a function the engine abandoned
+    /// runs, `now` the net's clock's reading: `launches refused: Dry ran out of
+    /// time (limit 0.05 s), and its function is still running, 12 s`, or
+    /// `... Dry was cancelled, ...`, the time counted from its launch;
+    /// ` in Depot/#17/cabin` after the name for one in a net inside;
+    /// ` (and 2 more)` with several. Where the net does not say why or
+    /// when, the words are true either way and no time is said.
+    pub(crate) fn standing(&self, now: LaunchTime) -> Option<String> {
+        let first = self.running.first()?;
+        let mut line = format!(
+            "launches refused: {}{} {}, and its function is still running",
+            first.name,
+            first.within.words(),
+            ended_words(first.kind, first.limit)
+        );
+        if let Some(launched_at) = first.launched_at {
+            line.push_str(&format!(
+                ", {}",
+                seconds(crate::clock::between(launched_at, now))
+            ));
+        }
+        if self.running.len() > 1 {
+            line.push_str(&format!(" (and {} more)", self.running.len() - 1));
+        }
+        Some(line)
+    }
+
+    /// What the status line says for [`OUTER_NOTE_DURATION`] after an
+    /// abandoned function returned: `Dry's function returned after 0.6 s:
+    /// the net launches again`.
+    pub(crate) fn returned_note(&self) -> Option<&str> {
+        self.returned
+            .as_ref()
+            .filter(|(_, left)| !left.is_finished())
+            .map(|(text, _)| text.as_str())
+    }
+
+    /// Whether the note of a return is still shown: one frame is needed
+    /// when it goes.
+    pub(crate) fn note_running(&self) -> bool {
+        self.returned_note().is_some()
+    }
+
+    /// What the tooltip and the inspector say of `transition` of the net
+    /// in `within` while its abandoned function runs: `ran out of time
+    /// (limit 0.05 s); its function is still running`, or `was cancelled;
+    /// ...`.
+    pub(crate) fn still_running(
+        &self,
+        within: &Within,
+        transition: TransitionId,
+    ) -> Option<String> {
+        let running = self
+            .running
+            .iter()
+            .find(|each| each.within == *within && each.transition == Some(transition))?;
+        Some(format!(
+            "{}; its function is still running",
+            ended_words(running.kind, running.limit)
+        ))
+    }
+
+    /// The transitions of the net in `within` whose abandoned functions
+    /// run.
+    pub(crate) fn transitions(&self, within: &Within) -> Vec<TransitionId> {
+        self.running
+            .iter()
+            .filter(|each| each.within == *within)
+            .filter_map(|each| each.transition)
+            .collect()
+    }
+
+    /// Takes in what a frame read at `now`, by the wall clock: a function
+    /// kept and listed again stays, under the id its transition has now;
+    /// one newly listed is kept, with why and when as the net says; one no
+    /// longer listed has returned, unless the read could not see it.
+    fn update(&mut self, now: LaunchTime, read: Read) {
+        let named = |each: &Running| {
+            read.replaced
+                .as_ref()
+                .is_some_and(|(firing, name)| each.firing == *firing && each.name == *name)
+        };
+        let mut running = Vec::new();
+        let mut returned = Vec::new();
+        for each in std::mem::take(&mut self.running) {
+            if let Some(listed) = read.listed.iter().find(|listed| each.is(listed)) {
+                running.push(Running {
+                    transition: listed.transition,
+                    limit: listed.limit.or(each.limit),
+                    kind: listed.kind.or(each.kind),
+                    launched_at: listed.launched_at.or(each.launched_at),
+                    ..each
+                });
+            } else if named(&each) {
+                running.push(each);
+            } else {
+                match read.unlisted(&each.within) {
+                    Unlisted::Returned => returned.push(each),
+                    Unlisted::Kept => running.push(each),
+                    Unlisted::Forgotten => {}
+                }
+            }
+        }
+        for listed in &read.listed {
+            if running.iter().any(|each| each.is(listed)) {
+                continue;
+            }
+            running.push(Running {
+                within: listed.within.clone(),
+                firing: listed.firing,
+                transition: listed.transition,
+                name: listed.name.clone(),
+                limit: listed.limit,
+                kind: listed.kind,
+                launched_at: listed.launched_at,
+            });
+        }
+        if let Some((firing, name)) = &read.replaced
+            && !running.iter().any(named)
+        {
+            running.push(Running {
+                within: Within::Replaced,
+                firing: *firing,
+                transition: None,
+                name: name.clone(),
+                limit: None,
+                kind: None,
+                launched_at: None,
+            });
+        }
+        let first = match &read.replaced {
+            Some(_) => running.iter().position(named),
+            None => read
+                .listed
+                .first()
+                .and_then(|first| running.iter().position(|each| each.is(first))),
+        };
+        if let Some(at) = first {
+            let first = running.remove(at);
+            running.insert(0, first);
+        }
+        self.running = running;
+        if let Some(text) = returned_text(&returned, now, self.running.is_empty()) {
+            self.returned = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
+        }
+    }
+}
+
+/// What the status line says when `returned` returned at `now`, by the
+/// wall clock, the first named and the rest counted, and whether the net
+/// launches again: `Dry's function returned after 0.6 s: the net launches
+/// again`, the time counted from its launch.
+fn returned_text(returned: &[Running], now: LaunchTime, free: bool) -> Option<String> {
+    let first = returned.first()?;
+    let mut text = format!("{}'s function{} returned", first.name, first.within.words());
+    if let Some(launched_at) = first.launched_at {
+        text.push_str(&format!(
+            " after {}",
+            seconds(crate::clock::between(launched_at, now))
+        ));
+    }
+    if returned.len() > 1 {
+        text.push_str(&format!(" (and {} more)", returned.len() - 1));
+    }
+    if free {
+        text.push_str(": the net launches again");
+    }
+    Some(text)
+}
+
+/// How the firing of an abandoned function ended, as the net says, `ran
+/// out of time (limit 0.05 s)` or `was cancelled`; where it does not say,
+/// in words true either way, `ran out of time (limit 0.05 s) or was
+/// cancelled`. Without the limit where it is not known.
+fn ended_words(kind: Option<FailureKind>, limit: Option<Duration>) -> String {
+    let out_of_time = match limit {
+        Some(limit) => format!("ran out of time (limit {})", limit_text(limit)),
+        None => "ran out of time".to_string(),
+    };
+    match kind {
+        Some(FailureKind::TimedOut) => out_of_time,
+        Some(FailureKind::DeadlinePassed) => DEADLINE_PASSED.to_string(),
+        Some(FailureKind::Cancelled) => "was cancelled".to_string(),
+        _ => format!("{out_of_time} or was cancelled"),
+    }
+}
+
+/// How a firing that had not landed when the net's clock read its
+/// net-time deadline ended, as the words of a failure say it.
+pub(crate) const DEADLINE_PASSED: &str = "ran past its net-time deadline";
+
+/// A time as the status line says it: tenths of a second below ten
+/// seconds, `0.6 s`, and whole seconds from there, `12 s`, each cut short
+/// rather than rounded.
+pub(crate) fn seconds(span: Duration) -> String {
+    let tenths = span.as_millis() / 100;
+    if tenths < 100 {
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    } else {
+        format!("{} s", span.as_secs())
+    }
+}
+
+/// A real-time limit in seconds, with no trailing zeros: `0.05 s`, `300 s`.
+pub(crate) fn limit_text(limit: Duration) -> String {
+    let text = format!("{:.6}", limit.as_secs_f64());
+    format!("{} s", text.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// Reads the abandoned functions each frame and keeps them in
+/// [`Abandoned`], ticking the note of a return. A net in process is read
+/// when it changes, and every frame while a function is kept, so that a
+/// return shows at the frame the net notices it; a remote net, every frame
+/// while its connection is live, and not while it reloads, when its
+/// mirror lists nothing yet.
+pub(crate) fn track(
+    time: Res<Time>,
+    net: NetReader,
+    mut abandoned: ResMut<Abandoned>,
+    mut seen: Local<Option<(Epoch, u64)>>,
+) {
+    if let Some((_, left)) = &mut abandoned.returned {
+        left.tick(time.delta());
+    }
+    let outer = net.outer();
+    abandoned.clock = outer.clock();
+    let read = match outer.local() {
+        Some(local) => {
+            let key = Some((outer.epoch(), outer.version()));
+            if *seen == key && !abandoned.refusing() {
+                return;
+            }
+            *seen = key;
+            read_local(local)
+        }
+        None => match read_remote(&outer) {
+            Some(read) => read,
+            None => return,
+        },
+    };
+    let now = abandoned.now();
+    abandoned.update(now, read);
+}
+
+/// Reads a net in process: nothing when it launches, since nothing then
+/// still runs; otherwise every function abandoned in it and in every net
+/// inside it, the one its refusal names first, and that one alone of a
+/// net it replaced, which no list holds.
+fn read_local(net: &Net) -> Read {
+    let mut read = Read {
+        local: true,
+        ..Read::default()
+    };
+    let Some(refusal) = net.function_still_running() else {
+        return read;
+    };
+    walk(net, &mut Vec::new(), &mut read.listed);
+    if refusal.around {
+        read.replaced = Some((refusal.firing, refusal.name));
+        return read;
+    }
+    let within = if refusal.path.is_empty() {
+        Within::Outer
+    } else {
+        match core_path_text(net, &refusal.path) {
+            Some(path) => Within::Inner(path),
+            None => Within::Replaced,
+        }
+    };
+    let at = read
+        .listed
+        .iter()
+        .position(|each| each.within == within && each.firing == refusal.firing);
+    let first = match at {
+        Some(at) => read.listed.remove(at),
+        // In a net the walk does not reach: a token a firing in flight
+        // took.
+        None => Listed {
+            within,
+            firing: refusal.firing,
+            transition: Some(refusal.transition),
+            name: refusal.name,
+            limit: None,
+            kind: None,
+            launched_at: None,
+        },
+    };
+    read.listed.insert(0, first);
+    read
+}
+
+/// Every abandoned function of `net`, at `path` from the outer net, and of
+/// every net inside it at rest: the nets of the tokens of its nested
+/// places, and its subnets.
+fn walk(net: &Net, path: &mut Vec<PathStep>, out: &mut Vec<Listed>) {
+    let within = if path.is_empty() {
+        Within::Outer
+    } else {
+        Within::Inner(path_text(path))
+    };
+    for each in net.abandoned() {
+        let info = net.transitions().find(|(id, _)| *id == each.transition);
+        out.push(Listed {
+            within: within.clone(),
+            firing: each.firing,
+            transition: Some(each.transition),
+            name: info
+                .map(|(_, info)| info.name.to_string())
+                .unwrap_or_default(),
+            limit: info.map(|(_, info)| info.real_time_limit),
+            kind: Some(each.kind),
+            launched_at: Some(each.launched_at),
+        });
+    }
+    for (place, info) in net.places() {
+        if let Some(subnet) = net.subnet(place) {
+            path.push(PathStep::subnet(info.name));
+            walk(subnet, path, out);
+            path.pop();
+            continue;
+        }
+        if !info.nested {
+            continue;
+        }
+        for (token, _) in net.tokens(place) {
+            for (name, inner) in net.nested(place, token).unwrap_or_default() {
+                path.push(PathStep::token(info.name, token.to_string(), name));
+                walk(inner, path, out);
+                path.pop();
+            }
+        }
+    }
+}
+
+/// A path the core gives, from `net` down, as the viewer writes it:
+/// `Depot/#17/cabin > Door/#3/luggage`. `None` where a step leads nowhere.
+fn core_path_text(net: &Net, path: &[petritype::PathStep]) -> Option<String> {
+    let mut net = net;
+    let mut steps = Vec::new();
+    for step in path {
+        let place = step.place();
+        let name = net
+            .places()
+            .find(|(id, _)| *id == place)
+            .map(|(_, info)| info.name.to_string())?;
+        match step {
+            petritype::PathStep::Token {
+                token, net: inner, ..
+            } => {
+                net = net
+                    .nested(place, *token)?
+                    .into_iter()
+                    .find(|(name, _)| name == inner)?
+                    .1;
+                steps.push(PathStep::token(name, token.to_string(), inner.clone()));
+            }
+            petritype::PathStep::Subnet { .. } => {
+                net = net.subnet(place)?;
+                steps.push(PathStep::subnet(name));
+            }
+            _ => return None,
+        }
+    }
+    Some(path_text(&steps))
+}
+
+/// Reads a remote net: the loaded net's abandoned functions and those of
+/// every inner view live. `None` while the connection is not live, when it
+/// reads nothing.
+fn read_remote(outer: &NetView) -> Option<Read> {
+    let remote = outer.remote()?;
+    if !remote.is_live() {
+        return None;
+    }
+    let mut read = Read {
+        inner_read: Some(Vec::new()),
+        ..Read::default()
+    };
+    list(outer, Within::Outer, &mut read);
+    for view in remote.inner_views() {
+        if remote.inner_status(view) != Some(InnerStatus::Live) || remote.is_kept(view) {
+            continue;
+        }
+        let (Some(address), Some(net)) = (remote.inner_address(view), remote.inner_net_view(view))
+        else {
+            continue;
+        };
+        let path = path_text(&address.path);
+        let paths = read.inner_read.get_or_insert_default();
+        // Two views of one net read it once.
+        if paths.contains(&path) {
+            continue;
+        }
+        paths.push(path.clone());
+        list(&net, Within::Inner(path), &mut read);
+    }
+    Some(read)
+}
+
+/// Lists the abandoned functions of a mirror's net, `within` from the
+/// outer net.
+fn list(net: &NetView, within: Within, read: &mut Read) {
+    for each in net.abandoned() {
+        let summary = net.transition(each.transition);
+        read.listed.push(Listed {
+            within: within.clone(),
+            firing: each.firing,
+            transition: Some(each.transition),
+            name: summary
+                .as_ref()
+                .map(|summary| summary.name.clone())
+                .unwrap_or_default(),
+            limit: summary.and_then(|summary| summary.real_time_limit),
+            kind: each.kind,
+            launched_at: each.launched_at,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// The moment `n` milliseconds after the epoch, by the wall clock.
+    fn at(n: u64) -> LaunchTime {
+        LaunchTime::UNIX_EPOCH + ms(n)
+    }
+
+    /// `Dry`'s firing `firing`, in `within`, its limit 50 ms, run out of
+    /// time, launched at `launched` ms.
+    fn dry(within: Within, firing: u64, launched: u64) -> Listed {
+        Listed {
+            within,
+            firing: FiringId::new(firing),
+            transition: Some(TransitionId::new(0)),
+            name: "Dry".to_string(),
+            limit: Some(ms(50)),
+            kind: Some(FailureKind::TimedOut),
+            launched_at: Some(at(launched)),
+        }
+    }
+
+    /// A read of a net in process listing `listed`.
+    fn local(listed: Vec<Listed>) -> Read {
+        Read {
+            listed,
+            local: true,
+            ..Read::default()
+        }
+    }
+
+    /// A read of a remote net listing `listed`.
+    fn remote(listed: Vec<Listed>) -> Read {
+        Read {
+            listed,
+            inner_read: Some(Vec::new()),
+            ..Read::default()
+        }
+    }
+
+    /// C4: a firing that ran past its net-time deadline is told so, in
+    /// the words a failure is told with, not as one out of its real-time
+    /// limit nor as a failing body.
+    #[test]
+    fn a_firing_past_its_net_time_deadline_says_so() {
+        assert_eq!(
+            ended_words(
+                Some(FailureKind::DeadlinePassed),
+                Some(Duration::from_secs(300))
+            ),
+            "ran past its net-time deadline"
+        );
+        assert_eq!(
+            ended_words(Some(FailureKind::TimedOut), Some(Duration::from_secs(300))),
+            "ran out of time (limit 300 s)"
+        );
+    }
+
+    #[test]
+    fn a_time_is_said_in_tenths_below_ten_seconds_and_a_limit_without_trailing_zeros() {
+        assert_eq!(seconds(ms(0)), "0.0 s");
+        assert_eq!(seconds(ms(650)), "0.6 s", "cut short, not rounded");
+        assert_eq!(seconds(ms(9_999)), "9.9 s");
+        assert_eq!(seconds(ms(12_700)), "12 s");
+        assert_eq!(limit_text(ms(50)), "0.05 s");
+        assert_eq!(limit_text(Duration::from_secs(300)), "300 s");
+        assert_eq!(limit_text(ms(1_500)), "1.5 s");
+    }
+
+    /// A function is said by why its firing ended, as the net says it:
+    /// out of time, with the limit, or cancelled; and with its time so
+    /// far, counted from its launch, whether or not the viewer saw it end.
+    /// Several are said by the first and a count; a return is said for a
+    /// moment, with the time from its launch, and the net launches again
+    /// once none runs.
+    #[test]
+    fn a_function_is_said_by_why_with_its_time_from_its_launch_and_when_it_returns() {
+        let mut abandoned = Abandoned::default();
+        abandoned.update(at(0), local(vec![dry(Within::Outer, 1, 0)]));
+        assert_eq!(
+            abandoned.standing(at(5_000)).as_deref(),
+            Some(
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
+                 running, 5.0 s"
+            ),
+            "counted from its launch, at the first read too"
+        );
+        abandoned.update(at(5_600), local(vec![]));
+        assert_eq!(
+            abandoned.returned_note(),
+            Some("Dry's function returned after 5.6 s: the net launches again")
+        );
+        assert!(!abandoned.refusing());
+
+        abandoned.update(at(1_000), local(vec![dry(Within::Outer, 2, 1_000)]));
+        assert!(abandoned.refusing());
+        assert_eq!(
+            abandoned.standing(at(13_500)).as_deref(),
+            Some(
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
+                 running, 12 s"
+            )
+        );
+        let mut glaze = dry(Within::Inner("Kiln".to_string()), 7, 1_100);
+        glaze.name = "Glaze".to_string();
+        glaze.limit = None;
+        glaze.kind = Some(FailureKind::Cancelled);
+        abandoned.update(
+            at(1_100),
+            local(vec![glaze.clone(), dry(Within::Outer, 2, 1_000)]),
+        );
+        assert_eq!(
+            abandoned.standing(at(1_600)).as_deref(),
+            Some(
+                "launches refused: Glaze in Kiln was cancelled, and its function is still \
+                 running, 0.5 s (and 1 more)"
+            ),
+            "the one the net names first, first"
+        );
+        assert_eq!(
+            abandoned
+                .still_running(&Within::Outer, TransitionId::new(0))
+                .as_deref(),
+            Some("ran out of time (limit 0.05 s); its function is still running")
+        );
+        assert_eq!(
+            abandoned
+                .still_running(&Within::Inner("Kiln".to_string()), TransitionId::new(0))
+                .as_deref(),
+            Some("was cancelled; its function is still running")
+        );
+        assert_eq!(
+            abandoned.transitions(&Within::Outer),
+            [TransitionId::new(0)]
+        );
+
+        abandoned.update(at(1_600), local(vec![glaze]));
+        assert_eq!(
+            abandoned.returned_note(),
+            Some("Dry's function returned after 0.6 s"),
+            "Glaze still runs: the net does not launch yet"
+        );
+        abandoned.update(at(2_000), local(vec![]));
+        assert_eq!(
+            abandoned.returned_note(),
+            Some("Glaze's function in Kiln returned after 0.9 s: the net launches again")
+        );
+        assert_eq!(abandoned.standing(at(2_000)), None);
+        let mut left = abandoned.returned.take().expect("the note");
+        left.1.tick(OUTER_NOTE_DURATION);
+        abandoned.returned = Some(left);
+        assert_eq!(abandoned.returned_note(), None, "for a moment");
+
+        // Where the net does not say why or when, the words are true
+        // either way, and no time is said.
+        let mut unsaid = dry(Within::Outer, 3, 0);
+        unsaid.kind = None;
+        unsaid.launched_at = None;
+        abandoned.update(at(3_000), local(vec![unsaid]));
+        assert_eq!(
+            abandoned.standing(at(9_000)).as_deref(),
+            Some(
+                "launches refused: Dry ran out of time (limit 0.05 s) or was cancelled, and its \
+                 function is still running"
+            )
+        );
+    }
+
+    /// A reset in process lists the old net's own functions under the new
+    /// net's ids, and names one of a net inside the old net by its name
+    /// alone: each keeps its place, why and its time, and every function
+    /// kept in a net inside is kept while the net names one it cannot list.
+    #[test]
+    fn a_function_carried_over_a_reset_keeps_its_time() {
+        let kiln = Within::Inner("Kiln".to_string());
+        let mut abandoned = Abandoned::default();
+        abandoned.update(at(0), local(vec![]));
+        abandoned.update(
+            at(100),
+            local(vec![
+                dry(kiln.clone(), 3, 100),
+                dry(kiln.clone(), 4, 100),
+                dry(Within::Outer, 1, 100),
+            ]),
+        );
+        let mut moved = dry(Within::Outer, 1, 100);
+        moved.transition = Some(TransitionId::new(5));
+        let mut read = local(vec![moved]);
+        read.replaced = Some((FiringId::new(4), "Dry".to_string()));
+        abandoned.update(at(300), read);
+        assert_eq!(abandoned.returned_note(), None, "nothing returned");
+        assert_eq!(
+            abandoned.standing(at(300)).as_deref(),
+            Some(
+                "launches refused: Dry in Kiln ran out of time (limit 0.05 s), and its function \
+                 is still running, 0.2 s (and 2 more)"
+            ),
+            "the one the net names first"
+        );
+        assert_eq!(
+            abandoned.transitions(&Within::Outer),
+            [TransitionId::new(5)]
+        );
+
+        // One the viewer did not see, of a net a reset replaced, which the
+        // net names by its refusal alone.
+        let mut fresh = Abandoned::default();
+        let mut read = local(vec![]);
+        read.replaced = Some((FiringId::new(9), "Fire".to_string()));
+        fresh.update(at(0), read);
+        assert_eq!(
+            fresh.standing(at(500)).as_deref(),
+            Some(
+                "launches refused: Fire in a net a reset replaced ran out of time or was \
+                 cancelled, and its function is still running"
+            )
+        );
+        assert!(fresh.transitions(&Within::Outer).is_empty());
+    }
+
+    /// A remote net: a function a state lists, whose end the viewer never
+    /// saw, says why and its time from its launch as the state gives them.
+    /// A function of an inner view closed is forgotten, not returned.
+    #[test]
+    fn a_remote_function_a_state_lists_says_why_and_counts_from_its_launch() {
+        let cabin = Within::Inner("Depot/#1/cabin".to_string());
+        let mut abandoned = Abandoned::default();
+        let mut cancelled = dry(Within::Outer, 2, 200);
+        cancelled.kind = Some(FailureKind::Cancelled);
+        abandoned.update(
+            at(300),
+            remote(vec![dry(Within::Outer, 1, 100), cancelled.clone()]),
+        );
+        assert_eq!(
+            abandoned.standing(at(1_000)).as_deref(),
+            Some(
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
+                 running, 0.9 s (and 1 more)"
+            ),
+            "learned of from a state, counted from its launch"
+        );
+        let mut read = remote(vec![cancelled, dry(cabin.clone(), 1, 300)]);
+        read.inner_read = Some(vec!["Depot/#1/cabin".to_string()]);
+        abandoned.update(at(400), read);
+        assert_eq!(
+            abandoned.returned_note(),
+            Some("Dry's function returned after 0.3 s"),
+            "and others still run"
+        );
+        assert_eq!(
+            abandoned.standing(at(1_200)).as_deref(),
+            Some(
+                "launches refused: Dry was cancelled, and its function is still running, 1.0 s \
+                 (and 1 more)"
+            )
+        );
+        abandoned.returned = None;
+        let mut cancelled = dry(Within::Outer, 2, 200);
+        cancelled.kind = Some(FailureKind::Cancelled);
+        abandoned.update(at(500), remote(vec![cancelled]));
+        assert_eq!(abandoned.returned_note(), None, "the cabin's view closed");
+        assert_eq!(abandoned.transitions(&cabin), []);
+    }
+
+    /// The command that runs `workshop` under `runtime`, from the
+    /// environment `just test` gives the suite: the Rust runner's binary,
+    /// or the Python runner's command line with its module replaced.
+    fn workshop_runner(runtime: &str) -> Option<std::process::Command> {
+        let argv: Vec<String> = match runtime {
+            "rust" => vec![std::env::var("PETRITYPE_RUNNER_BIN").ok()?],
+            _ => {
+                let line = std::env::var("PETRITYPE_PYTHON_RUNNER").ok()?;
+                let mut argv: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+                let at = argv.iter().position(|arg| arg == "--module")?;
+                *argv.get_mut(at + 1)? = "tests.protocol_nets.workshop".to_string();
+                argv
+            }
+        };
+        let (program, args) = argv
+            .split_first()
+            .filter(|(program, _)| !program.is_empty())?;
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        Some(command)
+    }
+
+    /// Updates `app`, napping between frames, until `done` holds; fails
+    /// after half a minute.
+    fn wait_for(app: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
+        let started = std::time::Instant::now();
+        while !done(app) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{what} did not come"
+            );
+            app.update();
+            std::thread::sleep(ms(5));
+        }
+    }
+
+    /// `workshop`'s `Dry` under a runner, whose body runs far past its
+    /// limit: once it times out, the viewer says so, by why as the net
+    /// says it, counting from its launch, for as long as its function
+    /// runs, a reset carrying it on, and that it returned once it has.
+    fn says_dry_out_of_time(runtime: &str) {
+        use crate::mirror::MirrorPlugin;
+        use crate::remote::RemoteNet;
+        use crate::run::{Pace, Stepper};
+        let Some(command) = workshop_runner(runtime) else {
+            eprintln!("skipping: no {runtime} runner in the environment");
+            return;
+        };
+        let remote = RemoteNet::spawn(command, Some("workshop"), serde_json::json!({}))
+            .expect("the runner starts");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(remote)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            });
+        fn connection(app: &App) -> &RemoteNet {
+            app.world().resource::<RemoteNet>()
+        }
+        wait_for(&mut app, "the net", |app| connection(app).is_live());
+        let rack = NetView::of_outer(connection(&app))
+            .places()
+            .into_iter()
+            .find(|place| place.name == "Rack")
+            .expect("Rack")
+            .id;
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(
+                "inject",
+                serde_json::json!({"place": "Rack", "token": "pot"}),
+            )
+            .expect("sent");
+        wait_for(&mut app, "the pot on the rack", |app| {
+            NetView::of_outer(connection(app)).count(rack) == 1
+        });
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        wait_for(&mut app, "Dry out of time", |app| {
+            app.world().resource::<Abandoned>().refusing()
+        });
+        let line = app
+            .world()
+            .resource::<Abandoned>()
+            .standing(crate::clock::launch_now())
+            .expect("said");
+        assert!(
+            line.starts_with(
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
+                 running, "
+            ) && line.ends_with(" s"),
+            "{runtime}: why, as the net says, and its time from its launch: {line}"
+        );
+        // A reset does not lift it: the line goes on, with its time.
+        let since = app.world().resource::<Abandoned>().running[0].launched_at;
+        assert!(since.is_some(), "{runtime}: its launch said");
+        let generation = connection(&app).generation();
+        app.world_mut().write_message(crate::reset::ResetNet);
+        wait_for(&mut app, "the reset", |app| {
+            connection(app).is_live() && connection(app).generation() > generation
+        });
+        let abandoned = app.world().resource::<Abandoned>();
+        assert_eq!(
+            (
+                abandoned.running.len(),
+                abandoned.running[0].launched_at,
+                abandoned.running[0].kind
+            ),
+            (1, since, Some(FailureKind::TimedOut)),
+            "{runtime}: carried over the reset"
+        );
+        assert_eq!(abandoned.returned_note(), None, "{runtime}: not returned");
+        wait_for(&mut app, "its return", |app| {
+            !app.world().resource::<Abandoned>().refusing()
+        });
+        let note = app
+            .world()
+            .resource::<Abandoned>()
+            .returned_note()
+            .map(str::to_string)
+            .expect("its return said");
+        assert!(
+            note.starts_with("Dry's function returned after ")
+                && note.ends_with(" s: the net launches again"),
+            "{runtime}: {note}"
+        );
+    }
+
+    #[test]
+    fn rust_says_dry_out_of_time() {
+        says_dry_out_of_time("rust");
+    }
+
+    #[test]
+    fn python_says_dry_out_of_time() {
+        says_dry_out_of_time("python");
+    }
+}

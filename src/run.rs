@@ -1,63 +1,65 @@
-//! The two run modes, and the systems that launch, run and distribute
-//! firings for them.
+//! The two run modes, and the systems that launch firings for them and
+//! land what has returned.
 //!
-//! Both modes use the net's staged API — [`Net::launch`], [`Firing::run`],
-//! [`Net::distribute`] — and never [`Net::step`]: the body of a firing runs
-//! off the main thread (unless [`Executor::Inline`] says otherwise) and its
-//! [`Completed`] comes back over a channel that a system polls every frame,
-//! so a slow body never freezes the window.
+//! Both modes launch with the net's own calls, which return at launch
+//! ([`Net::fire`], [`Net::step`]): a firing's body starts then, on a thread
+//! of its own unless its transition is inline, and its result waits with
+//! the net, so a slow body never freezes the window. Every frame the net
+//! lands what has returned and fails what is out of time
+//! ([`Net::catch_up`]), and the mirror draws the events, as it does for a
+//! net on a runner. [`Executor::Blocking`] waits for each body within the
+//! frame instead.
 //!
-//! - **Repeat Step** ([`RunMode::RepeatStep`]) is for watching. One firing at
-//!   a time, chosen by one deep step of the net (`Net::step_deep_staged`),
-//!   and the net waits for the animation: when the turn falls to the net's
-//!   own selector, the [`Stepper`] launches its choice, waits for the
-//!   consumed tokens to reach the transition, runs the body, distributes,
-//!   waits for the produced tokens to land, and only then chooses again.
+//! - **Fire** ([`Stepper::request_fire`]) launches one firing, the net's
+//!   choice ([`Net::fire`] given no transition), which takes turns with the
+//!   nets inside it by each place's stepping rule, as the core's sequential
+//!   driver and the protocol runner do: a firing inside is launched and
+//!   landed in that one call, its events lifted into the outer log.
+//!   **Step** ([`Stepper::request_step`]) launches a maximal step of the
+//!   net's own transitions ([`Net::step`]): every firing that can start now.
+//!   The [`Stepper`] follows what either launched of the net's own: it
+//!   waits for the consumed tokens to reach their transitions, for every
+//!   firing to land or fail, and for the produced tokens to arrive. The
+//!   limit counts from the launch until the body returns, so the animation
+//!   does not use it.
+//! - **Repeat Fire** ([`RunMode::RepeatFire`]) is for watching: Fire, again
+//!   and again, each once the last is drawn.
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
-//!   takes one deep step's turns, and when the turn falls to the net itself
-//!   it launches what the net chooses, choosing again after each launch,
-//!   as the core's concurrent driver does, and distributes completions as
-//!   they arrive. Animation is cosmetic and nothing waits for it.
-//!
-//! The deep step is the core's, so a net whose places hold nets (the nets
-//! its tokens carry, the subnet of a subnet place) fires them by each
-//! place's stepping rule, inner first unless the place says otherwise, as
-//! the core's sequential driver and the protocol runner do; the viewer has
-//! no order of its own. A firing inside is made inline, in one piece, one a
-//! frame, its events lifted into the outer log, under Activate too, where
-//! the core's concurrent driver launches the inner nets' firings beside the
-//! net's own (DESIGN §5).
+//!   fires the net's choice as a step does, and when that is a firing of
+//!   the net's own, launches a maximal step of the net's own transitions
+//!   beside it ([`Net::step`]), within the capacity in threads.
+//!   Animation is cosmetic and nothing waits for it.
 //!
 //! The systems here drive a net in process. A remote net is driven by
 //! their counterparts in `remote::drive`, which ask the net process to do
 //! the same through the protocol and move the same [`Stepper`] through the
 //! same phases from what it reports.
 
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{Completed, Firing, StagedStep, StepError, TransitionId};
+use petritype::{FailureKind, Firing, FiringFailed, FiringId, Launch, Net, NetError, TransitionId};
 
 use crate::mirror::NetRes;
-use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, Tween};
+use crate::pane::OuterNotes;
+use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, TakenBy, Tween};
 
 /// What the app is doing with the net.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RunMode {
-    /// Nothing is launched. Firings already in flight are still distributed
-    /// when their bodies finish, and a single step can still be requested
-    /// with [`Stepper::request_step`].
+    /// Nothing is launched. Firings already in flight are still landed
+    /// when their bodies finish, and a Fire or a Step can still be asked
+    /// for with [`Stepper::request_fire`] or [`Stepper::request_step`].
     #[default]
     Idle,
-    /// One firing at a time, each waiting for its animation. Goes back to
-    /// [`Idle`](RunMode::Idle) by itself when nothing is fireable and
-    /// nothing is in flight.
-    RepeatStep,
-    /// Everything fireable, every frame, as fast as the net allows. Goes back
-    /// to [`Idle`](RunMode::Idle) by itself when nothing is fireable and
-    /// nothing is in flight.
+    /// Fire, one firing at a time, each waiting for its animation. Goes
+    /// back to [`Idle`](RunMode::Idle) by itself when nothing can launch
+    /// and nothing is in flight, or when a firing fails, once the failure
+    /// is drawn.
+    RepeatFire,
+    /// Everything firable, every frame, as fast as the net allows. Goes back
+    /// to [`Idle`](RunMode::Idle) by itself when nothing can launch and
+    /// nothing is in flight, or when a firing fails.
     Activate,
 }
 
@@ -66,7 +68,7 @@ impl RunMode {
     pub fn label(self) -> &'static str {
         match self {
             RunMode::Idle => "idle",
-            RunMode::RepeatStep => "repeat step",
+            RunMode::RepeatFire => "repeat fire",
             RunMode::Activate => "activate",
         }
     }
@@ -78,27 +80,28 @@ impl RunMode {
 /// [`ReadOnly`](ViewMode::ReadOnly) the view only shows the net, whoever
 /// runs it: the net is another process's, or the app's own code fires it.
 ///
-/// - The Step, Repeat Step, Activate and Reset buttons are not spawned, and
-///   `Space`, `Right` and `R` do nothing. Speed, Theme, Fit, Inspector (and
+/// - The Fire, Step, Repeat Fire, Activate and Reset buttons are not
+///   spawned, and `Right`, `S`, `Space` and `R` do nothing. Speed, Theme, Fit, Inspector (and
 ///   the keys `-`, `+`, `T`, `F`, `I`, `Escape`) stay, and so does the status
 ///   line, which reads `mode: read-only`.
 /// - [`RunMode`] is never changed by the view. An app that sets it anyway is
 ///   ignored: nothing launches, and for a remote net nothing is sent.
-/// - [`Stepper::request_step`] is dropped, not kept for later, so a request
-///   made while read-only does not fire when the mode changes back.
+/// - [`Stepper::request_fire`] and [`Stepper::request_step`] are dropped,
+///   not kept for later, so a request made while read-only does not fire
+///   when the mode changes back.
 /// - A [`ResetNet`](crate::ResetNet) does nothing, locally and remotely.
 /// - For a [`RemoteNet`](crate::RemoteNet) the drive systems never send
-///   `step`, `start`, `stop` or `reset`; `describe`, `load`, `get_state`
-///   and `get_token` (what showing the net takes) still go out. Completions
-///   of firings already launched are still distributed. The connection
-///   itself refuses to send `step`, `start`, `stop`, `reset`, `inject`,
-///   `enable`, `disable`, `press` and `set_param`, whoever asks
+///   `fire`, `step`, `start`, `stop` or `reset`; `describe`, `load`,
+///   `get_state` and `get_token` (what showing the net takes) still go out.
+///   Firings already launched still land. The connection itself refuses to
+///   send `fire`, `step`, `start`, `stop`, `reset`, `inject`,
+///   `switch_on`, `switch_off`, `press` and `set_param`, whoever asks
 ///   ([`RemoteNet::is_read_only`](crate::RemoteNet::is_read_only)); the
 ///   reads, `query`, `distinct` and `set_filter` among them, still go.
 ///
-/// The mode may change while the app runs: the bar's four buttons are
+/// The mode may change while the app runs: the bar's five buttons are
 /// removed or put back to match. Driving is *paused* by switching to
-/// `ReadOnly`, not undone: a step or Activate under way stops where it is
+/// `ReadOnly`, not undone: a Fire, a Step or Activate under way stops where it is
 /// and a remote `start` is not followed by `stop`, so choose the mode before
 /// the first frame for a viewer that must never drive, and do not rely on
 /// switching to stop a run.
@@ -128,10 +131,15 @@ pub(crate) fn read_only(mode: Res<ViewMode>) -> bool {
     mode.is_read_only()
 }
 
-/// In a read-only view, forgets a single step that was asked for, so it is
-/// ignored rather than waiting to fire.
-pub(crate) fn discard_step_requests(mut stepper: ResMut<Stepper>) {
-    stepper.take_single();
+/// In a read-only view, forgets a Fire or a Step that was asked for, so it
+/// is ignored rather than waiting to launch, and a move of the clock, so
+/// that it is never sent.
+pub(crate) fn discard_requests(
+    mut stepper: ResMut<Stepper>,
+    mut clock: MessageReader<ClockRequest>,
+) {
+    stepper.take_asked();
+    clock.clear();
 }
 
 /// How long a token takes to travel, in each mode: one move, from a place
@@ -144,15 +152,15 @@ pub(crate) fn discard_step_requests(mut stepper: ResMut<Stepper>) {
 /// moves started after it; a move under way keeps its time.
 ///
 /// Set both to [`Duration::ZERO`] and every move completes on the frame it
-/// starts, which is how the tests run a whole Repeat Step in a handful of
+/// starts, which is how the tests run a whole Repeat Fire in a handful of
 /// updates.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pace {
-    /// A move under Repeat Step, or while idle: slow enough to follow.
-    /// 700 ms by default (1400 until 2026-10-16).
+    /// A move under Fire, Step and Repeat Fire, or while idle: slow enough
+    /// to follow. 700 ms by default.
     pub step_tween: Duration,
     /// A move under Activate: quick, because nothing waits for it. 200 ms
-    /// by default (400 until 2026-10-16).
+    /// by default.
     pub activate_tween: Duration,
 }
 
@@ -185,7 +193,7 @@ impl Pace {
     pub fn tween_for(&self, mode: RunMode) -> Duration {
         match mode {
             RunMode::Activate => self.activate_tween,
-            RunMode::Idle | RunMode::RepeatStep => self.step_tween,
+            RunMode::Idle | RunMode::RepeatFire => self.step_tween,
         }
     }
 
@@ -206,147 +214,226 @@ impl Pace {
     }
 }
 
-/// Where a firing's body runs.
+/// Whether the frame that launches a firing waits for its body. Where the
+/// body runs is the library's choice, not the viewer's: on a thread its
+/// launch starts or, for a transition declared inline, within the launch.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Executor {
-    /// On a thread of its own, so a slow body never stalls a frame. The
-    /// result arrives over a channel on some later frame.
+    /// The launch returns at once and the frame goes on, so a slow body
+    /// never stalls a frame. The net keeps the body's result until a later
+    /// frame lands it ([`Net::catch_up`]).
     #[default]
     Threads,
-    /// Right there in the system that launched it. The result still goes
-    /// through the channel, and is distributed on the next frame, so the
-    /// frame-by-frame sequence is the same as with threads — only exactly
-    /// reproducible, which is what a test wants.
-    Inline,
+    /// The system that launches a firing, a press of a control that fires
+    /// among them, waits for its body and lands it within the frame
+    /// ([`Launch::WAIT`]), until it returns or its time is up, so the
+    /// frame-by-frame sequence is exactly reproducible, which is what a
+    /// test wants.
+    Blocking,
 }
 
-/// Where the Repeat Step state machine is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum StepPhase {
-    /// Waiting to choose the next transition.
-    #[default]
-    Ready,
-    /// A remote net only: a `step` has been asked of the net process and
-    /// it has not yet said which transition it chose.
-    Requested,
-    /// The transition was launched; its consumed tokens are travelling to
-    /// it, and its body has not been run yet.
-    Absorbing(TransitionId),
-    /// The body is running.
-    Running(TransitionId),
-    /// The firing was distributed (or failed); its produced (or restored)
-    /// tokens are travelling to their places.
-    Settling(TransitionId),
-}
-
-impl StepPhase {
-    /// The transition the step is about, unless it is
-    /// [`Ready`](StepPhase::Ready) or no transition has been chosen yet
-    /// ([`Requested`](StepPhase::Requested)).
-    pub fn transition(self) -> Option<TransitionId> {
+impl Executor {
+    /// How this executor launches.
+    pub(crate) fn launch(self) -> Launch {
         match self {
-            StepPhase::Ready | StepPhase::Requested => None,
-            StepPhase::Absorbing(t) | StepPhase::Running(t) | StepPhase::Settling(t) => Some(t),
+            Executor::Threads => Launch::default(),
+            Executor::Blocking => Launch::WAIT,
         }
     }
 }
 
-/// The Repeat Step state machine: one firing at a time, paced by its
-/// animation.
+/// What the [`Stepper`] launches: one firing, the net's choice, or a
+/// maximal step of the net's own transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Action {
+    /// [`Net::fire`] given no transition, or `fire` sent.
+    Fire,
+    /// [`Net::step`], or `step` sent.
+    Step,
+}
+
+/// Where the firings the [`Stepper`] follows are: the ones the last Fire or
+/// Step launched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FiringPhase {
+    /// Waiting for the next Fire or Step.
+    #[default]
+    Ready,
+    /// A remote net only: `fire` or `step` has been asked of the net
+    /// process, and the firings it launched have not yet all been read.
+    Requested,
+    /// The firings were launched and their bodies started; their consumed
+    /// tokens are travelling to them. A firing may land or fail meanwhile,
+    /// and its tokens then wait to travel out until these have arrived.
+    Absorbing,
+    /// The tokens have arrived; a firing has yet to land or fail.
+    Running,
+    /// Every firing landed (or failed); the produced tokens (or the
+    /// consumed ones, given back) are travelling to their places.
+    Settling,
+}
+
+/// The machine behind Fire, Step and Repeat Fire: it launches one Fire or
+/// one Step, follows the firings of the net's own it launched through
+/// their animation ([`FiringPhase`]), and launches nothing more until they
+/// are drawn.
 ///
-/// It also does single steps: [`request_step`](Stepper::request_step) runs
-/// the same machine once and leaves the mode alone.
+/// [`request_fire`](Stepper::request_fire) and
+/// [`request_step`](Stepper::request_step) run it once and leave the mode
+/// alone; [`RunMode::RepeatFire`] runs Fire again each time it is ready.
 #[derive(Resource, Debug, Default)]
 pub struct Stepper {
-    phase: StepPhase,
-    /// The launched firing, held here between launch and run so that its
-    /// body does not start until its inputs have arrived. A `Mutex` only
-    /// because a resource must be `Sync` and a `Firing` is merely `Send`;
-    /// nothing ever contends for it.
-    firing: Mutex<Option<Firing>>,
-    single: bool,
-    /// A remote step only: the firing has already been reported complete,
-    /// as a one-piece `fired`, or a `distributed` or `failed` that came
-    /// while its inputs were still travelling. Cleared whenever the phase
-    /// returns to [`Ready`](StepPhase::Ready).
-    landed: bool,
-    /// How long Repeat Step rests after a firing inside an inner net, which
-    /// happens in one piece and may have nothing on the canvas to wait for.
+    phase: FiringPhase,
+    /// A Fire or a Step asked for and not yet taken.
+    asked: Option<Action>,
+    /// The Fire or Step under way. Cleared whenever the phase returns to
+    /// [`Ready`](FiringPhase::Ready).
+    under_way: Option<Action>,
+    /// A net in process only: the firings launched, which say when each has
+    /// landed or failed. Cleared whenever the phase returns to
+    /// [`Ready`](FiringPhase::Ready).
+    firings: Vec<Firing>,
+    /// The ids and transitions of the firings launched: of several firings
+    /// of a transition in flight at once, the ones followed. Cleared
+    /// whenever the phase returns to [`Ready`](FiringPhase::Ready).
+    launched: Vec<(FiringId, TransitionId)>,
+    /// A remote net only: the firings among them reported ended, by a
+    /// `landed` or `failed` or by the answer itself. Cleared whenever the
+    /// phase returns to [`Ready`](FiringPhase::Ready).
+    ended: Vec<FiringId>,
+    /// How long Repeat Fire rests after a firing inside an inner net, which
+    /// is made in one call and may have nothing on the canvas to wait for.
     rest: Duration,
 }
 
 impl Stepper {
     /// Where the machine is.
-    pub fn phase(&self) -> StepPhase {
+    pub fn phase(&self) -> FiringPhase {
         self.phase
     }
 
-    /// Whether a step is under way.
+    /// Whether a Fire or a Step is under way.
     pub fn is_busy(&self) -> bool {
-        self.phase != StepPhase::Ready
+        self.phase != FiringPhase::Ready
     }
 
-    /// Back to [`Ready`](StepPhase::Ready), dropping any launched firing it
-    /// was holding. Only for a reset, where the net that firing belongs to
-    /// is being thrown away with it.
+    /// The transitions of the firings the Fire or Step under way launched,
+    /// in the order they were launched, one for each firing; empty while
+    /// [`Ready`](FiringPhase::Ready) or
+    /// [`Requested`](FiringPhase::Requested).
+    pub fn transitions(&self) -> Vec<TransitionId> {
+        self.launched
+            .iter()
+            .map(|&(_, transition)| transition)
+            .collect()
+    }
+
+    /// Back to [`Ready`](FiringPhase::Ready), forgetting the firings it
+    /// followed. Only for a reset, where the net those firings belong to is
+    /// being thrown away with them.
     pub(crate) fn reset(&mut self) {
-        self.phase = StepPhase::Ready;
-        self.single = false;
-        self.landed = false;
+        self.set_phase(FiringPhase::Ready);
+        self.asked = None;
         self.rest = Duration::ZERO;
-        *self
-            .firing
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Asks for one animated step, as the Step button and the `Right` key
-    /// do. Ignored, not queued, while a step is under way: a second click
-    /// during an animation would otherwise fire a transition the user has
-    /// not seen chosen yet. Does nothing if nothing is fireable.
-    pub fn request_step(&mut self) {
+    /// Whether every firing launched in a net in process is over: each has
+    /// landed or failed, or its net is no longer `net`, an app having put
+    /// another in [`NetRes`].
+    fn firings_over(&self, net: &petritype::Net) -> bool {
+        self.firings
+            .iter()
+            .all(|firing| firing.outcome().is_some() || firing.net() != net.id())
+    }
+
+    /// Asks for one animated firing, the one the net chooses, as the Fire
+    /// button and the `Right` key do. Ignored, not queued, while a Fire or
+    /// a Step is under way: a second click during an animation would
+    /// otherwise fire a transition the user has not seen chosen yet. Does
+    /// nothing if nothing can launch.
+    pub fn request_fire(&mut self) {
         if !self.is_busy() {
-            self.single = true;
+            self.asked = Some(Action::Fire);
         }
     }
 
-    /// Moves the machine to `phase`; back at [`Ready`](StepPhase::Ready),
-    /// it forgets that the last firing had landed.
-    pub(crate) fn set_phase(&mut self, phase: StepPhase) {
-        if phase == StepPhase::Ready {
-            self.landed = false;
+    /// Asks for one animated maximal step, every firing that can start now,
+    /// as the Step button and the `S` key do. Ignored, not queued, while a
+    /// Fire or a Step is under way. Does nothing if nothing can launch.
+    pub fn request_step(&mut self) {
+        if !self.is_busy() {
+            self.asked = Some(Action::Step);
+        }
+    }
+
+    /// Moves the machine to `phase`; back at [`Ready`](FiringPhase::Ready),
+    /// it forgets the firings it followed.
+    pub(crate) fn set_phase(&mut self, phase: FiringPhase) {
+        if phase == FiringPhase::Ready {
+            self.under_way = None;
+            self.launched.clear();
+            self.ended.clear();
+            self.firings.clear();
         }
         self.phase = phase;
     }
 
-    /// Whether a single step has been asked for and not yet taken.
-    pub(crate) fn wants_step(&self) -> bool {
-        self.single
+    /// The Fire or Step asked for and not yet taken, if any.
+    pub(crate) fn asked(&self) -> Option<Action> {
+        self.asked
     }
 
-    /// Takes the single step asked for, if any.
-    pub(crate) fn take_single(&mut self) -> bool {
-        std::mem::take(&mut self.single)
+    /// Takes the Fire or Step asked for, if any.
+    pub(crate) fn take_asked(&mut self) -> Option<Action> {
+        self.asked.take()
     }
 
-    /// Whether the current remote firing has been reported complete.
-    pub(crate) fn landed(&self) -> bool {
-        self.landed
+    /// Records that `action` is launching.
+    pub(crate) fn begin(&mut self, action: Action) {
+        self.under_way = Some(action);
     }
 
-    /// Records that the current remote firing has been reported complete.
-    pub(crate) fn set_landed(&mut self) {
-        self.landed = true;
+    /// The Fire or Step under way, if any.
+    pub(crate) fn under_way(&self) -> Option<Action> {
+        self.under_way
+    }
+
+    /// The ids and transitions of the firings followed.
+    pub(crate) fn launched(&self) -> &[(FiringId, TransitionId)] {
+        &self.launched
+    }
+
+    /// Follows a firing launched, of `transition`, which its landing or
+    /// failure names by `firing`.
+    pub(crate) fn follow(&mut self, firing: FiringId, transition: TransitionId) {
+        self.launched.push((firing, transition));
+    }
+
+    /// Whether `firing` is one the machine follows.
+    pub(crate) fn follows(&self, firing: FiringId) -> bool {
+        self.launched.iter().any(|&(id, _)| id == firing)
+    }
+
+    /// Records that a remote firing followed has been reported ended.
+    pub(crate) fn set_ended(&mut self, firing: FiringId) {
+        if self.follows(firing) && !self.ended.contains(&firing) {
+            self.ended.push(firing);
+        }
+    }
+
+    /// Whether every remote firing followed has been reported ended.
+    pub(crate) fn all_ended(&self) -> bool {
+        self.launched.iter().all(|(id, _)| self.ended.contains(id))
     }
 }
 
-/// Which net a firing was launched on, counted in resets.
+/// How many resets there have been, and how many firings the nets they
+/// threw away still had in flight.
 ///
-/// A body running on a thread cannot be cancelled, so after a reset it still
-/// finishes and posts its result — for a net that no longer exists. Every
-/// launch is tagged with the generation current at the time, a reset bumps
-/// it, and a completion from an older generation is discarded instead of
-/// being handed to the new net.
+/// A body running on a thread cannot be cancelled, so after a reset it
+/// still runs, and hands its result to the net it was launched on, which
+/// the reset threw away: nothing of it lands in the new net, which launches
+/// nothing until it returns.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Generation {
     current: u64,
@@ -354,179 +441,339 @@ pub struct Generation {
 }
 
 impl Generation {
-    /// The generation launches are tagged with now: how many resets there
-    /// have been.
+    /// How many resets there have been.
     pub fn current(&self) -> u64 {
         self.current
     }
 
-    /// How many completions from an earlier generation have been thrown
-    /// away.
+    /// How many firings were in flight in a net a reset threw away, their
+    /// results never landed in the new one, counted at the reset.
     pub fn discarded(&self) -> u64 {
         self.discarded
     }
 
-    /// Starts a new generation, orphaning everything still in flight.
+    /// Starts a new generation.
     pub(crate) fn bump(&mut self) {
         self.current += 1;
     }
-}
 
-/// The channel completed firings come home on, each tagged with the
-/// [`Generation`] it was launched in.
-#[derive(Resource, Debug)]
-pub(crate) struct Completions {
-    tx: Sender<(u64, Completed)>,
-    /// A `Mutex` only because a `Receiver` is not `Sync`.
-    rx: Mutex<Receiver<(u64, Completed)>>,
-}
-
-impl Default for Completions {
-    fn default() -> Self {
-        let (tx, rx) = mpsc::channel();
-        Self {
-            tx,
-            rx: Mutex::new(rx),
-        }
+    /// Counts `firings` thrown away at a reset with the net they were in.
+    pub(crate) fn discard(&mut self, firings: usize) {
+        self.discarded += u64::try_from(firings).unwrap_or(u64::MAX);
     }
 }
 
-/// Runs a launched firing's body where the [`Executor`] says, and posts the
-/// result to the channel.
-fn start(executor: Executor, completions: &Completions, generation: u64, firing: Firing) {
-    let tx = completions.tx.clone();
-    match executor {
-        // The receiver lives in the same resource as this sender, so a send
-        // can only fail while the app is being torn down, and then nothing
-        // is left to distribute to.
-        Executor::Inline => drop(tx.send((generation, firing.run()))),
-        Executor::Threads => {
-            std::thread::spawn(move || drop(tx.send((generation, firing.run()))));
-        }
-    }
-}
-
-/// Distributes every firing whose body has finished, whatever the mode:
-/// stopping a mode stops launches, never homecomings.
-pub(crate) fn collect_completions(
-    completions: Res<Completions>,
-    mut generation: ResMut<Generation>,
-    mut net: ResMut<NetRes>,
-) {
-    let rx = completions
-        .rx
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    for (launched_in, completed) in rx.try_iter() {
-        if launched_in != generation.current {
-            // Launched on a net a reset threw away. Dropping it strands that
-            // transition in flight, but the net it is stranded in is gone.
-            generation.discarded += 1;
-            debug!("discarded a completion from before a reset");
-            continue;
-        }
-        // A failure is already in the event log, where the mirror shows it.
-        if let Err(error) = net.0.distribute(completed) {
-            debug!("{error}");
-        }
-    }
-}
-
-/// Activate: one deep step's turns a frame; when the turn falls to the net
-/// itself, a launch sweep, as the core's concurrent driver makes one; go
-/// idle at quiescence.
+/// What the viewer launched in a net in process and has not yet seen end:
+/// the firings of Fire, Step, Repeat Fire and Activate, and of a launch
+/// the inspector asked for, and those of a press of a control that fires
+/// or launches, by the control's name. A firing reserved is kept by what
+/// launches it, never by what reserved it: it may never be launched.
 ///
-/// The turns are the core's (`Net::step_deep_staged`): the nets of the
-/// places whose rule puts them ahead of the net fire first, one firing a
-/// frame, inline; then the net's own turn; then, when the net has nothing
-/// to launch, the nets whose turn comes after it. The net's own turn is a
-/// sweep of launches, each the net's own choice: the deep step's choice
-/// first, then `Net::choose` again after each launch, among what is
-/// fireable now (a transition in flight is not), until it chooses nothing.
-/// A choice that cannot be made stops the mode.
+/// [`Net::catch_up`] hands back what it ends, but a launching call lands
+/// what has returned before it launches and hands back none of it, so the
+/// viewer keeps its own firings to see every failure. Emptied at a reset;
+/// a firing of a net an app has taken out of [`NetRes`] is forgotten.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct Launches {
+    own: Vec<Firing>,
+    pressed: Vec<(String, Firing)>,
+}
+
+impl Launches {
+    /// Keeps the firing a press of the control `control` launched.
+    pub(crate) fn pressed(&mut self, control: &str, firing: Firing) {
+        self.pressed.push((control.to_string(), firing));
+    }
+
+    /// Keeps the firing a launch of a reservation the inspector asked for
+    /// launched, as Fire's are kept.
+    pub(crate) fn launched(&mut self, firing: Firing) {
+        self.own.push(firing);
+    }
+
+    /// Forgets every firing kept: they belong to a net a reset throws away.
+    pub(crate) fn clear(&mut self) {
+        self.own.clear();
+        self.pressed.clear();
+    }
+}
+
+/// What a failed firing does to Repeat Fire and the status line, held
+/// until the tokens it took are in at its transition on the canvas, as its
+/// flash is (DESIGN §4.4): a failure is drawn in, then back, and said once
+/// it is in. For either source.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct HeldFailures(Vec<HeldFailure>);
+
+/// One failure held: its firing, its transition on the canvas (`None` for
+/// one not drawn there, which nothing holds), and what it does.
+#[derive(Debug)]
+struct HeldFailure {
+    firing: FiringId,
+    transition: Option<TransitionId>,
+    then: Then,
+}
+
+/// What a failure does once its tokens are in.
+#[derive(Debug)]
+enum Then {
+    /// Repeat Fire stops, if it is still on, saying why in the log.
+    StopRepeatFire(String),
+    /// The status line says this, of a press.
+    NotePress(String),
+}
+
+impl HeldFailures {
+    /// Repeat Fire stops on the failure of `firing`, of `transition` on the
+    /// canvas, once its tokens are in.
+    pub(crate) fn stop_repeat_fire(
+        &mut self,
+        firing: FiringId,
+        transition: Option<TransitionId>,
+        why: String,
+    ) {
+        self.0.push(HeldFailure {
+            firing,
+            transition,
+            then: Then::StopRepeatFire(why),
+        });
+    }
+
+    /// The status line says `text` of a press whose firing `firing`, of
+    /// `transition`, failed, once its tokens are in.
+    fn note_press(&mut self, firing: FiringId, transition: TransitionId, text: String) {
+        self.0.push(HeldFailure {
+            firing,
+            transition: Some(transition),
+            then: Then::NotePress(text),
+        });
+    }
+}
+
+/// Does what each failure held does once no token its firing took is still
+/// on its way in on the canvas: the frame its flash starts.
+pub(crate) fn release_failures(
+    mut held: ResMut<HeldFailures>,
+    mut mode: ResMut<RunMode>,
+    mut notes: ResMut<OuterNotes>,
+    departing: Query<(&Departing, Option<&TakenBy>), Without<InPane>>,
+) {
+    held.0.retain(|each| {
+        if let Some(transition) = each.transition
+            && absorbing(departing.iter(), &[(each.firing, transition)])
+        {
+            return true;
+        }
+        match &each.then {
+            Then::StopRepeatFire(why) if *mode == RunMode::RepeatFire => {
+                info!("Repeat Fire stopped: {why}");
+                *mode = RunMode::Idle;
+            }
+            Then::StopRepeatFire(why) => debug!("{why}"),
+            Then::NotePress(text) => notes.note_press(text.clone()),
+        }
+        false
+    });
+}
+
+/// The failure a firing ended with, if it has ended so, of its own: one
+/// cancelled is none.
+fn failure(firing: &Firing) -> Option<FiringFailed> {
+    firing
+        .outcome()?
+        .failure()
+        .filter(|failed| failed.kind != FailureKind::Cancelled)
+        .cloned()
+}
+
+/// The [`failure`] of a firing that stops a mode, as one ends the core's
+/// runs: one that switched its transition off does not, the net carrying
+/// on without it.
+fn stopping(firing: &Firing) -> Option<FiringFailed> {
+    failure(firing).filter(|failed| !failed.switched_off)
+}
+
+/// Lands every firing whose body has returned and fails every one out of
+/// its time, and launches every try that is due, in the net and in every
+/// net inside it ([`Net::catch_up_deep`]), whatever the mode: stopping a
+/// mode stops launches, never homecomings. A function the net abandoned
+/// that has returned is logged. A firing that fails stops the mode, as a
+/// failure stops the core's drivers: its tokens are back where they were,
+/// and the net would choose it again; but not one whose failure switched
+/// its transition off. A press's firing that fails leaves the mode
+/// as it is and says so on the status line, with the control's label, as
+/// a press refused does. The note, and Repeat Fire's stop, wait until the
+/// failure is drawn, once the tokens its firing took are in
+/// ([`HeldFailures`]); Activate stops at once.
+pub(crate) fn catch_up(
+    mut mode: ResMut<RunMode>,
+    mut net: ResMut<NetRes>,
+    mut launches: ResMut<Launches>,
+    mut held: ResMut<HeldFailures>,
+) {
+    // A failure is already in the event log, where the mirror shows it.
+    let ended = net.0.catch_up_deep();
+    let here = net.0.id();
+    let launches = &mut *launches;
+    let mut pressed = Vec::new();
+    launches.pressed.retain(|(control, firing)| {
+        if firing.net() != here {
+            return false;
+        }
+        if firing.outcome().is_none() {
+            return true;
+        }
+        pressed.push(firing.clone());
+        if let Some(failed) = failure(firing) {
+            let label = net
+                .0
+                .controls()
+                .iter()
+                .find(|known| known.name() == control)
+                .map_or(control.as_str(), |known| known.label());
+            held.note_press(
+                firing.id(),
+                firing.transition(),
+                format!("{label}: {failed}"),
+            );
+        }
+        false
+    });
+    let mut failed: Vec<(Firing, FiringFailed)> = ended
+        .iter()
+        .filter(|firing| !pressed.contains(firing))
+        .filter_map(|firing| Some((firing.clone(), stopping(firing)?)))
+        .collect();
+    // Ended by a call that launched, which hands back none of it.
+    launches.own.retain(|firing| {
+        if firing.net() != here {
+            return false;
+        }
+        let Some(outcome) = firing.outcome() else {
+            return true;
+        };
+        if !ended.contains(firing)
+            && outcome.failure().is_some()
+            && let Some(failure) = stopping(firing)
+        {
+            failed.push((firing.clone(), failure));
+        }
+        false
+    });
+    for (firing, failure) in failed {
+        if *mode == RunMode::RepeatFire && firing.path().is_empty() {
+            held.stop_repeat_fire(firing.id(), Some(firing.transition()), failure.to_string());
+        } else {
+            stop_on_failure(&mut mode, &failure);
+        }
+    }
+}
+
+/// Whether Activate, on a net in process, sleeps until the next instant
+/// something is due: the net waits for a clock that moves, and nothing
+/// else can launch or is in flight. Meanwhile no frame is asked for it
+/// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) wakes at that
+/// instant).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClockSleep(pub(crate) bool);
+
+/// Activate: every frame, the net's choice, which takes turns with the
+/// nets inside it as a step does; when that is a firing of the net's own,
+/// a maximal step of its own transitions beside it, as one step of the
+/// core's concurrent run launches. Both are held to the capacity in
+/// threads ([`Launch`]). It goes idle when nothing can launch and nothing
+/// is in flight, at quiescence or short of it, where the status line says
+/// what the net waits for; but a net that waits for a clock that moves is
+/// not at rest, and Activate sleeps until its next due instant
+/// ([`ClockSleep`]), as a runner's run does.
+///
+/// A firing inside is launched and landed in the one call, and is that
+/// frame's. The maximal step's members are those firable when it starts,
+/// which share one priority, and a launch in it lets no other in. A
+/// refusal of every launch is said on the status line and stops the mode
+/// ([`refuses_every_launch`]), and so does, with a warning, a choice the
+/// net cannot make (a priority that is not a finite number, a selector
+/// that declines or answers what it was not offered).
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     executor: Res<Executor>,
-    completions: Res<Completions>,
-    generation: Res<Generation>,
     mut net: ResMut<NetRes>,
+    mut launches: ResMut<Launches>,
+    mut notes: ResMut<OuterNotes>,
+    mut sleep: ResMut<ClockSleep>,
 ) {
     if *mode != RunMode::Activate {
+        sleep.0 = false;
         return;
     }
-    let mut chosen = match net.0.step_deep_staged() {
-        // The net's own turn: its choice, counted, launched below.
-        Ok(Some(StagedStep::Chosen(transition))) => transition,
-        // A firing inside, inline: this frame's.
-        Ok(Some(_)) => return,
-        // A failure is already in the event log, where the mirror shows it.
-        Err(StepError::FiringFailed(failed)) => {
-            debug!("{failed}");
-            return;
+    let launch = executor.launch();
+    let firing = match net.0.fire_with(None, launch) {
+        Ok(Some(firing)) => {
+            sleep.0 = false;
+            firing
         }
-        // A choice the net cannot make (a `NaN` priority, a selector's
-        // answer it was not offered) fires nothing, and would fire nothing
-        // again next frame: the run stops, as the core's drivers and a
-        // runner's running net stop on it.
-        Err(error) => {
-            warn!("Activate stopped: {error}");
-            *mode = RunMode::Idle;
-            return;
-        }
-        // Nothing to choose anywhere the deep step looks, or the selector
-        // declined: the mode goes idle once nothing is in the air either.
+        // Nothing that can launch anywhere: the mode goes idle once nothing
+        // is in the air either, unless the net waits for a clock that
+        // moves, when it sleeps until the next due instant. What is firable
+        // may wait for a firing in flight elsewhere, or for a thread, as
+        // the core's drivers stop short of quiescence; the status line says
+        // so.
         Ok(None) => {
             if net.0.in_flight().is_empty() {
-                *mode = RunMode::Idle;
+                sleep.0 = waits_for_moving_clock(&net.0);
+                if !sleep.0 {
+                    *mode = RunMode::Idle;
+                }
             }
+            return;
+        }
+        Err(error) => {
+            refused(&mut mode, &mut notes, &error, "Activate stopped");
             return;
         }
     };
-    loop {
-        match net.0.launch(chosen) {
-            Ok(firing) => start(*executor, &completions, generation.current, firing),
-            // Fireable when chosen and not when launched: a guard that
-            // answers otherwise when asked again. The sweep ends here,
-            // since the net may choose it again; the next frame's goes on.
-            Err(error) => {
-                debug!("{error}");
-                return;
-            }
+    if !firing.path().is_empty() {
+        // A firing inside, launched and landed in the call: this frame's.
+        if let Some(failed) = stopping(&firing) {
+            stop_on_failure(&mut mode, &failed);
         }
-        chosen = match net.0.choose() {
-            Ok(Some(transition)) => transition,
-            Ok(None) => return,
-            Err(error) => {
-                warn!("Activate stopped: {error}");
-                *mode = RunMode::Idle;
-                return;
-            }
-        };
+        return;
     }
+    // A firing reserved waits for its launch, and is kept by what launches
+    // it.
+    let launched = std::iter::once(firing).chain(match net.0.step_with(launch) {
+        Ok(firings) => firings,
+        Err(error) => {
+            refused(&mut mode, &mut notes, &error, "Activate stopped");
+            Vec::new()
+        }
+    });
+    launches
+        .own
+        .extend(launched.filter(|firing| !firing.is_reserved()));
 }
 
-/// Repeat Step, and single steps: one phase of the state machine per frame
-/// at most.
+/// Fire, Step and Repeat Fire: one phase of the [`Stepper`] per frame at
+/// most.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     mut commands: Commands,
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
     (executor, pace, time): (Res<Executor>, Res<Pace>, Res<Time>),
-    completions: Res<Completions>,
-    generation: Res<Generation>,
     mut net: ResMut<NetRes>,
+    (mut launches, mut notes): (ResMut<Launches>, ResMut<OuterNotes>),
     animating: Query<(), With<Tween>>,
-    departing: Query<&Departing>,
+    departing: Query<(&Departing, Option<&TakenBy>)>,
     mut places: Query<(Entity, &mut PlaceView), Without<InPane>>,
 ) {
     match stepper.phase {
-        StepPhase::Ready => {
-            if *mode != RunMode::RepeatStep && !stepper.single {
+        FiringPhase::Ready => {
+            let Some(action) = next_action(*mode, &stepper) else {
                 return;
-            }
-            // One firing at a time: wait out the animation, and anything
-            // Activate left in the air.
+            };
+            // One Fire or Step at a time: wait out the animation, and
+            // anything Activate left in the air.
             if !animating.is_empty() || !net.0.in_flight().is_empty() {
                 return;
             }
@@ -534,88 +781,245 @@ pub(crate) fn step(
                 stepper.rest = stepper.rest.saturating_sub(time.delta());
                 return;
             }
-            stepper.take_single();
-            // One deep step, the firing `Net::step_deep` would make: the
-            // places' stepping rules say whether a net inside fires first,
-            // in turn with this net, or after it (DESIGN §5). A firing
-            // inside is made at once, in one piece; this net's own turn is
-            // its selector's choice, handed back to be launched and
-            // animated here. With nothing to fire anywhere, there is
-            // nothing to do.
-            let transition = match net.0.step_deep_staged() {
-                Ok(Some(StagedStep::Chosen(transition))) => transition,
-                Ok(Some(_)) => {
-                    stepper.rest = pace.step_tween;
-                    return;
-                }
-                // A failure is already in the event log, where the mirror
-                // shows it.
-                Err(StepError::FiringFailed(failed)) => {
-                    debug!("{failed}");
-                    stepper.rest = pace.step_tween;
-                    return;
-                }
-                // A choice the net cannot make fires nothing, now or at the
-                // next step: Repeat Step stops, as a runner's `step`
-                // answered with an error stops it.
+            stepper.take_asked();
+            stepper.begin(action);
+            let launch = executor.launch();
+            let firings = match action {
+                // One firing, the net's choice, which takes turns with the
+                // nets inside it by its places' stepping rules (DESIGN §5).
+                Action::Fire => net
+                    .0
+                    .fire_with(None, launch)
+                    .map(|fired| fired.into_iter().collect()),
+                // Every firing of the net's own that can start now.
+                Action::Step => net.0.step_with(launch),
+            };
+            let firings: Vec<Firing> = match firings {
+                Ok(firings) => firings,
+                // Refused whatever it would launch, or a choice the net
+                // cannot make: Repeat Fire stops, as a runner's `fire`
+                // refused or answered with an error stops it.
                 Err(error) => {
-                    warn!("Step fired nothing: {error}");
-                    *mode = RunMode::Idle;
-                    return;
-                }
-                Ok(None) => {
-                    if *mode == RunMode::RepeatStep {
-                        *mode = RunMode::Idle;
-                    }
+                    let what = match action {
+                        Action::Fire => "Fire fired nothing",
+                        Action::Step => "Step fired nothing",
+                    };
+                    refused(&mut mode, &mut notes, &error, what);
                     return;
                 }
             };
-            match net.0.launch(transition) {
-                Ok(firing) => {
-                    *stepper
-                        .firing
-                        .get_mut()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(firing);
-                    stepper.set_phase(StepPhase::Absorbing(transition));
+            // With nothing that can launch anywhere, there is nothing to
+            // do; what is firable may wait for a firing in flight
+            // elsewhere, or for a thread, which the status line says.
+            if firings.is_empty() {
+                if *mode == RunMode::RepeatFire {
+                    *mode = RunMode::Idle;
                 }
-                Err(error) => warn!("{error}"),
-            }
-        }
-        // Only the remote step asks a net process and waits to hear which
-        // transition it chose; a net in process chooses on the spot.
-        StepPhase::Requested => {}
-        StepPhase::Absorbing(transition) => {
-            if departing.iter().any(|d| d.transition == transition) {
                 return;
             }
-            let firing = stepper
-                .firing
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(firing) = firing {
-                start(*executor, &completions, generation.current, firing);
+            for firing in firings {
+                // A firing inside, launched and landed in the call, which
+                // may have nothing on the canvas to wait for: Repeat Fire
+                // rests a step's move before the next. A failure there is in
+                // the event log, where the mirror shows it, and stops Repeat
+                // Fire.
+                if !firing.path().is_empty() {
+                    if let Some(failed) = stopping(&firing) {
+                        stop_on_failure(&mut mode, &failed);
+                    }
+                    stepper.rest = pace.step_tween;
+                    continue;
+                }
+                // A firing reserved is no quiescence, and nothing to follow:
+                // its tokens stay drawn where they stood until its launch,
+                // which may never come. Repeat Fire fires again.
+                if firing.is_reserved() {
+                    continue;
+                }
+                stepper.follow(firing.id(), firing.transition());
+                stepper.firings.push(firing.clone());
+                launches.own.push(firing);
             }
-            stepper.set_phase(StepPhase::Running(transition));
-        }
-        StepPhase::Running(transition) => {
-            if !net.0.is_in_flight(transition) {
-                stepper.set_phase(StepPhase::Settling(transition));
+            if stepper.launched.is_empty() {
+                stepper.set_phase(FiringPhase::Ready);
+            } else {
+                stepper.set_phase(FiringPhase::Absorbing);
             }
         }
-        StepPhase::Settling(_) => {
+        // Only the remote machine asks a net process and waits to hear what
+        // it launched; a net in process launches on the spot.
+        FiringPhase::Requested => {}
+        FiringPhase::Absorbing => {
+            if absorbing(departing.iter(), stepper.launched()) {
+                return;
+            }
+            let next = if stepper.firings_over(&net.0) {
+                FiringPhase::Settling
+            } else {
+                FiringPhase::Running
+            };
+            stepper.set_phase(next);
+        }
+        // A firing ends when the net lands it or fails it, in this frame's
+        // catch-up or any call of the net, or goes with its net when an app
+        // puts another in its place. Another firing of the same transition,
+        // which Activate may have launched beside it, is not waited for.
+        FiringPhase::Running => {
+            if stepper.firings_over(&net.0) {
+                stepper.set_phase(FiringPhase::Settling);
+            }
+        }
+        FiringPhase::Settling => {
             if !animating.is_empty() {
                 return;
             }
             clear_highlights(&mut commands, &mut places);
-            stepper.set_phase(StepPhase::Ready);
+            stepper.set_phase(FiringPhase::Ready);
         }
     }
 }
 
+/// What the [`Stepper`] launches next while it is ready: Fire under Repeat
+/// Fire, else the Fire or Step asked for, if any.
+pub(crate) fn next_action(mode: RunMode, stepper: &Stepper) -> Option<Action> {
+    if mode == RunMode::RepeatFire {
+        Some(Action::Fire)
+    } else {
+        stepper.asked()
+    }
+}
+
+/// Whether a token one of the firings `firings` took is still on its way
+/// to its transition, which [`FiringPhase::Absorbing`] waits for. A token
+/// another firing of the same transition took, which its auto-concurrency
+/// lets be in flight beside them, does not hold it.
+pub(crate) fn absorbing<'a>(
+    departing: impl IntoIterator<Item = (&'a Departing, Option<&'a TakenBy>)>,
+    firings: &[(FiringId, TransitionId)],
+) -> bool {
+    departing.into_iter().any(|(token, taken_by)| {
+        firings.iter().any(|&(firing, transition)| {
+            token.transition == transition && taken_by.is_none_or(|by| by.0 == firing)
+        })
+    })
+}
+
+/// What the controls of a simulated clock ask of it (DESIGN §5): Advance,
+/// to the next instant something is due; the clock rate's `slower` and
+/// `faster`, the next rate of [`CLOCK_RATES`] down or up; `stand still`,
+/// rate 0; and a rate typed. A net in process does it at once
+/// ([`move_clock`]), a remote net is sent `advance` or `set_clock_rate`
+/// ([`drive::move_clock`](crate::remote::drive::move_clock)); a read-only
+/// view does neither.
+#[derive(Message, Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClockRequest {
+    Advance,
+    Slower,
+    Faster,
+    StandStill,
+    Rate(f64),
+}
+
+/// The rates the clock rate's `slower` and `faster` step through: 0, a
+/// clock that stands still, then from half of real time to an hour a
+/// second. A rate typed may be any other.
+pub(crate) const CLOCK_RATES: [f64; 12] = [
+    0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 3600.0,
+];
+
+/// The rate a request asks for, given the clock's rate now, `None` for
+/// the real clock: `None` for Advance, and for `slower` or `faster` on the
+/// real clock or past either end of [`CLOCK_RATES`].
+pub(crate) fn wanted_rate(request: ClockRequest, rate: Option<f64>) -> Option<f64> {
+    match request {
+        ClockRequest::Advance => None,
+        ClockRequest::StandStill => Some(0.0),
+        ClockRequest::Rate(rate) => Some(rate),
+        ClockRequest::Faster => {
+            let rate = rate?;
+            CLOCK_RATES.into_iter().find(|step| *step > rate)
+        }
+        ClockRequest::Slower => {
+            let rate = rate?;
+            CLOCK_RATES.into_iter().rev().find(|step| *step < rate)
+        }
+    }
+}
+
+/// Does what the controls of a simulated clock ask of a net in process:
+/// [`Net::advance`], or [`Net::set_clock_rate`]. A refusal is said on the
+/// status line in the library's words, `due_first` and
+/// `clock_not_simulated` among them, as a launch refused is.
+pub(crate) fn move_clock(
+    mut requests: MessageReader<ClockRequest>,
+    mut net: ResMut<NetRes>,
+    mut notes: ResMut<OuterNotes>,
+) {
+    for &request in requests.read() {
+        let done = match request {
+            ClockRequest::Advance => net.0.advance().map(|_| ()),
+            other => match wanted_rate(other, net.0.clock_rate()) {
+                Some(rate) => net.0.set_clock_rate(rate),
+                None => Ok(()),
+            },
+        };
+        if let Err(error) = done {
+            info!("{error}");
+            notes.note_launch(crate::reader::by_name(&error.to_string()));
+        }
+    }
+}
+
+/// Whether the net waits for a clock that moves ([`Net::waiting`] says
+/// [`petritype::WAITS_FOR_CLOCK`], on the real clock or a simulated one at
+/// a rate above 0): not at rest, since what it waits for comes by itself.
+pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
+    net.clock_rate() != Some(0.0) && net.waiting().as_deref() == Some(petritype::WAITS_FOR_CLOCK)
+}
+
+/// A launch of the net's choice that the net refused, which it would
+/// refuse again next frame, so the mode stops, as a runner's running net
+/// stops. Every refusal is said on the status line in the library's words,
+/// each place and transition by its name ([`by_name`](crate::reader::by_name)),
+/// and logged after `what`: one that refuses every launch
+/// ([`refuses_every_launch`]) as news, any other, a choice the net cannot
+/// make (`NetError::SelectionFailed`) among them, as a warning.
+fn refused(mode: &mut RunMode, notes: &mut OuterNotes, error: &NetError, what: &str) {
+    if refuses_every_launch(error) {
+        info!("{error}");
+    } else {
+        warn!("{what}: {error}");
+    }
+    notes.note_launch(crate::reader::by_name(&error.to_string()));
+    *mode = RunMode::Idle;
+}
+
+/// Whether the net refuses every launch, whatever would be chosen: while a
+/// function the engine abandoned still runs, in the net or a net inside
+/// it, or a net it replaced at a reset (`NetError::FunctionStillRunning`),
+/// or when no thread can be had for a body (`NetError::ThreadUnavailable`).
+fn refuses_every_launch(error: &NetError) -> bool {
+    matches!(
+        error,
+        NetError::FunctionStillRunning(_) | NetError::ThreadUnavailable(_)
+    )
+}
+
+/// Stops Repeat Fire or Activate on a failed firing, as a failure stops
+/// the core's drivers and a runner's running net; a single Fire or Step
+/// leaves the mode as it was.
+fn stop_on_failure(mode: &mut RunMode, failure: &dyn std::fmt::Display) {
+    if *mode == RunMode::Idle {
+        debug!("{failure}");
+    } else {
+        info!("{mode:?} stopped: {failure}");
+        *mode = RunMode::Idle;
+    }
+}
+
 /// Puts every place back to [`PlaceState::Idle`] and drops its
-/// [`PlaceFlash`]: what a Repeat Step firing does when its animation is
-/// over, for either source.
+/// [`PlaceFlash`]: what a Fire or a Step does when its animation is over,
+/// for either source.
 pub(crate) fn clear_highlights(
     commands: &mut Commands,
     places: &mut Query<(Entity, &mut PlaceView), Without<InPane>>,
@@ -631,6 +1035,220 @@ pub(crate) fn clear_highlights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The firings the viewer keeps go when they end, and so do those of a
+    /// net an app has taken out of `NetRes`, which nothing will end.
+    #[test]
+    fn the_firings_kept_go_with_a_net_taken_away() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::{Lent, Net, NetBuilder, TakeArc};
+
+        use crate::gate::Gate;
+        let net = |gate: &Gate| -> (Net, TransitionId) {
+            let moving = gate.clone();
+            let mut b = NetBuilder::new();
+            let a = b.place::<u32>("A");
+            let out = b.place::<u32>("B");
+            b.seed(a, [1]);
+            let t = b
+                .transition(
+                    "Move",
+                    (TakeArc::new(a).named("n"),),
+                    (out.named("out").passing_on("n"),),
+                    move |n: Lent<u32>| {
+                        moving.wait();
+                        (n.pass_on(),)
+                    },
+                )
+                .id();
+            (b.build().expect("the net builds"), t)
+        };
+        let gate = Gate::default();
+        let (mut first, t) = net(&gate);
+        let firing = first.fire(t).expect("Move launches").expect("named");
+        let mut world = World::new();
+        world.insert_resource(NetRes(first));
+        world.init_resource::<RunMode>();
+        world.init_resource::<HeldFailures>();
+        world.init_resource::<Launches>();
+        world.resource_mut::<Launches>().own.push(firing);
+        world.run_system_once(catch_up).expect("the system runs");
+        assert_eq!(world.resource::<Launches>().own.len(), 1, "in flight");
+
+        world.insert_resource(NetRes(net(&Gate::opened()).0));
+        world.run_system_once(catch_up).expect("the system runs");
+        assert!(world.resource::<Launches>().own.is_empty(), "gone with it");
+        gate.open();
+    }
+
+    /// A Fire or a Step whose firing was reserved follows nothing: the
+    /// firing waits for its launch, which may never come, so the stepper is
+    /// ready again at once. Under Repeat Fire a reservation is no
+    /// quiescence: Fire goes on, reserving the new job, and stops only when
+    /// nothing can be fired. Activate keeps no reservation among the
+    /// firings it launched, and goes idle with only reservations left.
+    #[test]
+    fn a_fire_or_a_step_that_only_reserved_leaves_the_stepper_ready() {
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::MirrorPlugin;
+        use bevy::time::TimeUpdateStrategy;
+
+        let mut b = NetBuilder::new();
+        // Exposed, so that the test puts a new job in from outside.
+        b.exposed();
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(jobs, [1, 2, 3]);
+        let approve = b
+            .transition(
+                "Approve",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .auto_concurrency(3)
+            .waits_for_launch()
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                16,
+            )))
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(b.build().expect("the net builds")))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            });
+        app.update();
+        let reserved = |app: &App| app.world().resource::<NetRes>().0.firings_reserved().len();
+
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(reserved(&app), 1, "Fire reserved one");
+        assert!(
+            !app.world().resource::<Stepper>().is_busy(),
+            "Fire follows no reservation"
+        );
+        app.world_mut().resource_mut::<Stepper>().request_step();
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(reserved(&app), 3, "Step reserved the other two");
+        assert!(
+            !app.world().resource::<Stepper>().is_busy(),
+            "Step follows no reservation"
+        );
+
+        // Two launched and landed: their jobs are gone, and one is reserved.
+        let world = app.world_mut();
+        for _ in 0..2 {
+            let firing = world
+                .resource_mut::<NetRes>()
+                .0
+                .launch_with(approve, petritype::control::Value::None, Launch::WAIT)
+                .expect("launched");
+            assert!(firing.outcome().is_some_and(petritype::Outcome::landed));
+        }
+        world.resource_mut::<NetRes>().0.put(jobs, 4);
+        *world.resource_mut::<RunMode>() = RunMode::RepeatFire;
+        for _ in 0..6 {
+            app.update();
+        }
+        assert_eq!(reserved(&app), 2, "Repeat Fire reserved the new job");
+        assert_eq!(
+            *app.world().resource::<RunMode>(),
+            RunMode::Idle,
+            "and stopped with nothing left to fire"
+        );
+        assert!(!app.world().resource::<Stepper>().is_busy());
+        assert!(
+            app.world().resource::<Launches>().own.is_empty(),
+            "a reservation is kept by what launches it"
+        );
+
+        // Activate reserves the last job, keeps nothing, and goes idle.
+        let world = app.world_mut();
+        for _ in 0..2 {
+            world
+                .resource_mut::<NetRes>()
+                .0
+                .launch_with(approve, petritype::control::Value::None, Launch::WAIT)
+                .expect("launched");
+        }
+        world.resource_mut::<NetRes>().0.put(jobs, 5);
+        *world.resource_mut::<RunMode>() = RunMode::Activate;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(reserved(&app), 1, "Activate reserved the new job");
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert!(
+            app.world().resource::<Launches>().own.is_empty(),
+            "Activate keeps no reservation"
+        );
+    }
+
+    /// A launch the inspector asked for is kept as Fire's firings are: under
+    /// the blocking executor it fails within the launch call, which hands
+    /// back none of it to the next catch-up, and its failure still stops
+    /// Activate, as any firing's does. The press of the fire control that
+    /// reserved it keeps nothing: its failure is not said as that press's.
+    #[test]
+    fn a_launch_from_the_inspector_is_kept_and_its_failure_stops_activate() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::control::{Control, Value};
+        use petritype::{Lent, NetBuilder, TakeArc};
+
+        use crate::reader::NetEvents;
+
+        let mut b = NetBuilder::new();
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(jobs, [1]);
+        let approve = b
+            .transition(
+                "Approve",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| Err::<(), _>(std::io::Error::other("the desk is shut")),
+            )
+            .waits_for_launch()
+            .id();
+        b.control(Control::fire("reserve", "Reserve", approve));
+        let mut world = World::new();
+        world.insert_resource(NetRes(b.build().expect("the net builds")));
+        world.insert_resource(Executor::Blocking);
+        world.insert_resource(RunMode::Activate);
+        world.init_resource::<HeldFailures>();
+        world.init_resource::<Launches>();
+        world.init_resource::<OuterNotes>();
+        world
+            .run_system_once(|mut net: NetEvents| net.press("reserve", Value::None))
+            .expect("the system runs");
+        assert_eq!(world.resource::<NetRes>().0.firings_reserved().len(), 1);
+        let refused = world
+            .run_system_once(move |mut net: NetEvents| net.launch(None, approve))
+            .expect("the system runs");
+        assert_eq!(refused, None, "launched");
+        assert_eq!(
+            world.resource::<NetRes>().0.counts().failed,
+            1,
+            "failed in the call"
+        );
+        world.run_system_once(catch_up).expect("the system runs");
+        world
+            .run_system_once(release_failures)
+            .expect("the system runs");
+        assert_eq!(*world.resource::<RunMode>(), RunMode::Idle);
+        assert_eq!(
+            world.resource::<OuterNotes>().press_note(),
+            None,
+            "not said as the press that reserved it"
+        );
+    }
 
     #[test]
     fn setting_the_step_move_keeps_activates_at_the_default_ratio_and_clamps() {
@@ -657,6 +1275,6 @@ mod tests {
         assert_eq!(pace.step_tween, Pace::MAX_STEP_TWEEN);
         assert_eq!(pace.activate_tween, Duration::from_nanos(1_428_571_428));
         assert_eq!(pace.tween_for(RunMode::Activate), pace.activate_tween);
-        assert_eq!(pace.tween_for(RunMode::RepeatStep), pace.step_tween);
+        assert_eq!(pace.tween_for(RunMode::RepeatFire), pace.step_tween);
     }
 }

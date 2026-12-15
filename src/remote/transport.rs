@@ -92,6 +92,18 @@ pub trait Transport: Send + Sync + 'static {
         true
     }
 
+    /// Whether the far end takes `advance` and `set_clock_rate` (protocol
+    /// §6.3), which the controls of a simulated clock send
+    /// ([`RemoteNet::moves_clock`](crate::RemoteNet::moves_clock)): true
+    /// for a net process on pipes; false for `HttpTransport` and
+    /// `BrowserTransport`, since petritype-server has no route for them.
+    /// True by default; a transport that cannot says false, and the
+    /// controls are not drawn; a transport that wraps another says what the
+    /// inner one says.
+    fn moves_clock(&self) -> bool {
+        true
+    }
+
     /// Whether the order the lines arrive in is the order the net process
     /// wrote them in, answers and notifications alike, as on a pipe or a
     /// socket to it: then every line's word on whether the net runs is

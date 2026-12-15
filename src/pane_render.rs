@@ -1,14 +1,14 @@
 //! Drawing the panes (DESIGN §3.5): the side panel's frame, status line and
 //! camera beside the canvas, and each inner window with its camera and
-//! status line; the panes' place and transition visuals, their edges and
+//! status line; the panes' place and transition visuals, their arcs and
 //! outlines, the ring around what is selected in the panel, and the
 //! flashes of the places an outer firing touched.
 //!
 //! Every entity of a pane's drawing is a child of its root, which carries
 //! `Propagate(RenderLayers::layer(PANE_LAYER))`: the whole drawing, labels,
 //! rings and badges included, is on [`PANE_LAYER`], which only the panes'
-//! cameras see, and its edges are drawn with [`PaneEdgeGizmos`] on
-//! [`PANE_EDGE_LAYER`] for the panes' edge cameras. Each pane sits far from
+//! cameras see, and its arcs are drawn with [`PaneArcGizmos`] on
+//! [`PANE_ARC_LAYER`] for the panes' arc cameras. Each pane sits far from
 //! the canvas and from the other panes ([`PANE_SPACING`](crate::PANE_SPACING)),
 //! so a pane's camera, framing its own drawing, sees no other.
 //!
@@ -35,6 +35,7 @@ use petritype_layout::PlaceKind;
 use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::MouseWheel;
 
+use crate::arcs::mark_visuals;
 use crate::camera::{
     Aim, CLICK_SLOP, CanvasEdges, Edges, PaneAim, ViewCamera, fit_view, framed_bounds, pan,
     screen_to_world, wheel_factor, zoom_pane,
@@ -51,25 +52,26 @@ use crate::pane::{OuterFlash, OuterNotes, Pane, inner_status_line};
 use crate::pane_history::PaneFolds;
 use crate::remote::InnerViewId;
 use crate::render::{
-    ArrowNodes, GlowFill, PlaceCountText, ViewAssets, ViewCameraFilter, draw_net, drawn_arrow,
-    glow_fill, group_outline, history_count, outer_ring, place_count, place_outline, place_visuals,
-    reach_visuals, transition_visuals,
+    ABANDONED_GROW, ArrowNodes, GlowFill, PlaceCountText, ViewAssets, ViewCameraFilter,
+    abandoned_outline, cell_radius, draw_net, drawn_arrow, glow_fill, group_outline, held_colour,
+    held_ring, held_ring_radius, history_count, holder_outline, outer_ring, place_count,
+    place_outline, place_visuals, transition_visuals, waiting_colour, waiting_outline,
 };
 use crate::selection::{Selection, pick};
 use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Drawing, drawing_palette};
 use crate::view::{
-    CountShown, EdgeReach, EdgeView, GroupFlash, GroupView, InPane, PlaceLine, PlaceView,
-    SubnetFlash, TokenOverflow, TokenView, TransitionView,
+    ArcView, CountShown, GroupFlash, GroupView, HeldMark, InPane, PlaceLine, PlaceView, ReachArrow,
+    ReachCellView, SubnetFlash, TokenOverflow, TokenView, TransitionState, TransitionView,
 };
 
 /// The render layer a pane's drawing is on, which only the panes' cameras
 /// see. Keep it free of anything else.
 pub const PANE_LAYER: usize = 29;
-/// The render layer the panes' edges are on, which only the panes' edge
+/// The render layer the panes' arcs are on, which only the panes' arc
 /// cameras see.
-pub const PANE_EDGE_LAYER: usize = 30;
+pub const PANE_ARC_LAYER: usize = 30;
 /// The side panel's width by default, in logical pixels: the line at its
 /// left edge drags it wider or narrower
 /// ([`PanelWidths`](crate::PanelWidths)).
@@ -92,9 +94,9 @@ const WINDOW_SIZE: (u32, u32) = (720, 540);
 #[derive(Debug, Default, Reflect, GizmoConfigGroup)]
 pub struct PaneGizmos;
 
-/// The gizmos a pane's edges are drawn with, on [`PANE_EDGE_LAYER`].
+/// The gizmos a pane's arcs are drawn with, on [`PANE_ARC_LAYER`].
 #[derive(Debug, Default, Reflect, GizmoConfigGroup)]
-pub struct PaneEdgeGizmos;
+pub struct PaneArcGizmos;
 
 /// A camera that looks at one pane, which it names: the side panel's, in a
 /// viewport beside the canvas, or an inner window's. Filter it out
@@ -158,8 +160,9 @@ impl Plugin for PaneRenderPlugin {
             PropagateSet::<RenderLayers>::default().before(VisibilitySystems::CheckVisibility),
         );
         app.init_gizmo_group::<PaneGizmos>()
-            .init_gizmo_group::<PaneEdgeGizmos>()
+            .init_gizmo_group::<PaneArcGizmos>()
             .init_resource::<PaneHover>()
+            .init_resource::<PaneHoldersLit>()
             .add_systems(Startup, setup_panes)
             .add_systems(
                 Update,
@@ -182,6 +185,9 @@ impl Plugin for PaneRenderPlugin {
                         .chain(),
                     (pan_zoom_panes, fit_pane_cameras).chain(),
                     draw_panes,
+                    (light_pane_holders, draw_pane_held_marks)
+                        .chain()
+                        .after(hover_panes),
                 )
                     .after(MirrorSystems::Refresh),
             )
@@ -207,8 +213,8 @@ fn setup_panes(
 ) {
     let (outlines, _) = gizmo_store.config_mut::<PaneGizmos>();
     outlines.render_layers = RenderLayers::layer(PANE_LAYER);
-    let (edges, _) = gizmo_store.config_mut::<PaneEdgeGizmos>();
-    edges.render_layers = RenderLayers::layer(PANE_EDGE_LAYER);
+    let (arcs, _) = gizmo_store.config_mut::<PaneArcGizmos>();
+    arcs.render_layers = RenderLayers::layer(PANE_ARC_LAYER);
     let palette = theme.palette();
     commands
         .spawn((
@@ -282,30 +288,45 @@ fn layer_panes(mut commands: Commands, panes: Query<Entity, Added<Pane>>) {
 
 /// A pane's places and transitions get their circles, boxes, names and
 /// counts as the canvas's do, read from the pane's view and laid out by
-/// its layout, and its edges the ports they reach written beside them.
+/// its layout, and its arcs and reach arrows their filled shapes and text
+/// ([`mark_visuals`]).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn attach_pane_visuals(
+pub(crate) fn attach_pane_visuals(
     mut commands: Commands,
-    assets: Res<ViewAssets>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    mut assets: ResMut<ViewAssets>,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<ColorMaterial>>),
     theme: Res<Theme>,
     inner: InnerNets,
     panes: Query<&Pane>,
     places: Query<(Entity, &PlaceView, &InPane), Added<PlaceView>>,
     transitions: Query<(Entity, &TransitionView, &InPane), Added<TransitionView>>,
-    (edges, nodes): (
-        Query<(Entity, &EdgeView, &EdgeReach, &InPane), Added<EdgeReach>>,
+    (arcs, reaches, nodes): (
+        Query<(Entity, &ArcView, &InPane), Added<ArcView>>,
+        Query<(Entity, &ReachArrow, &InPane), Added<ReachArrow>>,
         ArrowNodes,
     ),
 ) {
     let palette = theme.palette();
-    // An edge carries its reach, so it is written whatever the source.
-    for (entity, edge, reach, in_pane) in &edges {
+    // An arc carries what it declares, so it is drawn whatever the source;
+    // so does a reach's arrow.
+    let arrows = reaches
+        .iter()
+        .map(|(entity, reach, in_pane)| (entity, &reach.arrow, in_pane));
+    for (entity, arc, in_pane) in arcs.iter().chain(arrows) {
         let Ok(pane) = panes.get(in_pane.0) else {
             continue;
         };
-        if let Some(points) = drawn_arrow(pane.layout(), edge, &nodes) {
-            reach_visuals(&mut commands, palette.label, entity, reach, &points);
+        if let Some(points) = drawn_arrow(pane.layout(), arc, &nodes) {
+            mark_visuals(
+                &mut commands,
+                &mut assets,
+                &mut meshes,
+                &mut materials,
+                &palette,
+                entity,
+                arc,
+                &points,
+            );
         }
     }
     let Some(remote) = inner.get() else {
@@ -319,7 +340,12 @@ fn attach_pane_visuals(
             continue;
         };
         let name = net.place(view.id).map(|info| info.name).unwrap_or_default();
-        let count = place_count(&HiddenTokens::default(), &net, view.id);
+        let count = place_count(
+            &HiddenTokens::default(),
+            &net,
+            view.id,
+            net.held_in(view.id),
+        );
         let kind = net
             .place(view.id)
             .map_or(PlaceKind::Ordinary, |info| info.kind);
@@ -342,19 +368,24 @@ fn attach_pane_visuals(
         let Some(net) = pane.built().and_then(|id| remote.net_view(id)) else {
             continue;
         };
-        let name = net
-            .transition(view.id)
-            .map(|info| info.name)
-            .unwrap_or_default();
-        transition_visuals(&mut commands, pane.layout(), &palette, entity, view, name);
+        let summary = net.transition(view.id);
+        transition_visuals(
+            &mut commands,
+            pane.layout(),
+            &palette,
+            entity,
+            view,
+            summary,
+        );
     }
 }
 
-/// Keeps the count beside each pane place equal to what its net holds. The
+/// Keeps the count beside each pane place equal to what its net holds, and
+/// how many of those tokens a firing holds, as the canvas's does. The
 /// token filter is the canvas's: a pane counts every token. While the pane
 /// follows the history, its fold's count at the moment, as the canvas's
 /// count reads its own (DESIGN §3.14).
-fn update_pane_counts(
+pub(crate) fn update_pane_counts(
     inner: InnerNets,
     folds: Res<PaneFolds>,
     panes: Query<&Pane>,
@@ -378,7 +409,12 @@ fn update_pane_counts(
         };
         let count = match folds.of_view(id) {
             Some(fold) => history_count(&net, &fold.activity, view.id),
-            None => place_count(&HiddenTokens::default(), &net, view.id),
+            None => place_count(
+                &HiddenTokens::default(),
+                &net,
+                view.id,
+                net.held_in(view.id),
+            ),
         };
         if text.0 != count {
             text.0 = count;
@@ -752,7 +788,8 @@ pub(crate) fn fit_pane_cameras(
         let Ok(pane) = panes.get(pane.0) else {
             continue;
         };
-        let Some(bounds) = framed_bounds(pane.layout()) else {
+        let Some(bounds) = framed_bounds(pane.layout(), pane.index().place_order.iter().copied())
+        else {
             continue;
         };
         let Some(window) =
@@ -782,17 +819,21 @@ pub(crate) fn fit_pane_cameras(
     }
 }
 
-/// Draws every pane's outlines and edges, the ring around what is selected
+/// Draws every pane's outlines and arcs, the ring around what is selected
 /// in the side panel, the flashes of the places an outer firing touched,
 /// and those of the closed groups' boxes one of whose transitions fired.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw_panes(
     mut gizmos: Gizmos<PaneGizmos>,
-    mut edge_gizmos: Gizmos<PaneEdgeGizmos>,
+    mut arc_gizmos: Gizmos<PaneArcGizmos>,
     theme: Res<Theme>,
     panel: Res<SidePanel>,
     panes: Query<(Entity, &Pane)>,
-    edges: Query<(&EdgeView, &InPane)>,
+    (arcs, reaches, cells): (
+        Query<(&ArcView, &InPane)>,
+        Query<(&ReachArrow, &InPane)>,
+        Query<(&GlobalTransform, &ReachCellView, &InPane)>,
+    ),
     nodes: ArrowNodes,
     places: Query<(
         &GlobalTransform,
@@ -804,19 +845,96 @@ fn draw_panes(
     )>,
     flashed: Query<(&GroupView, &InPane), With<GroupFlash>>,
     drawn: Query<&GlobalTransform>,
+    (transitions, folds, abandoned, inner): (
+        Query<(&GlobalTransform, &TransitionView, &InPane)>,
+        Option<Res<crate::pane_history::PaneFolds>>,
+        Option<Res<crate::abandoned::Abandoned>>,
+        InnerNets,
+    ),
 ) {
     let palette = theme.palette();
     for (root, pane) in &panes {
         let mine = |in_pane: &InPane| in_pane.0 == root;
+        // A waiting transition as on the canvas, unless the pane follows
+        // its net's history, which draws no enabled colour either.
+        let follows = pane
+            .built()
+            .zip(folds.as_deref())
+            .and_then(|(id, folds)| folds.of_view(id))
+            .is_some();
+        for (at, view, in_pane) in &transitions {
+            if !follows && view.state == TransitionState::Waiting && mine(in_pane) {
+                waiting_outline(
+                    &mut gizmos,
+                    at.translation().truncate(),
+                    pane.layout().transition_size.to_bevy(),
+                    waiting_colour(&palette),
+                );
+            }
+            // A transition with a reservation, outlined in dashes as on
+            // the canvas.
+            if !follows && view.state == TransitionState::Reserved && mine(in_pane) {
+                crate::render::dashed_outline(
+                    &mut gizmos,
+                    at.translation().truncate(),
+                    pane.layout().transition_size.to_bevy(),
+                    palette.held_reserved,
+                );
+            }
+        }
+        // A transition whose abandoned function runs, outlined as on the
+        // canvas, round its closed group's box where it is hidden in one.
+        let running = match (
+            pane.built()
+                .and_then(|view| crate::abandoned::Within::of(inner.get(), Some(view))),
+            abandoned.as_deref(),
+        ) {
+            (Some(within), Some(abandoned)) if !follows => abandoned.transitions(&within),
+            _ => Vec::new(),
+        };
+        for transition in running {
+            let node = crate::LayoutNode::Transition(transition);
+            if let Some(group) = pane.layout().hidden_in(node) {
+                for k in 0..2 {
+                    group_outline(
+                        &mut gizmos,
+                        pane.layout(),
+                        group,
+                        pane.origin(),
+                        ABANDONED_GROW + k as f32,
+                        palette.transition_failed,
+                    );
+                }
+                continue;
+            }
+            if let Some(at) = pane
+                .index()
+                .transitions
+                .get(&transition)
+                .and_then(|&entity| drawn.get(entity).ok())
+            {
+                abandoned_outline(
+                    &mut gizmos,
+                    at.translation().truncate(),
+                    pane.layout().transition_size.to_bevy(),
+                    palette.transition_failed,
+                );
+            }
+        }
         draw_net(
             &mut gizmos,
-            &mut edge_gizmos,
+            &mut arc_gizmos,
             pane.layout(),
             &palette,
-            edges
-                .iter()
+            arcs.iter()
                 .filter(|(_, in_pane)| mine(in_pane))
-                .map(|(edge, _)| edge),
+                .map(|(arc, _)| arc)
+                .chain(
+                    reaches
+                        .iter()
+                        .filter(|(_, in_pane)| mine(in_pane))
+                        .map(|(reach, _)| &reach.arrow),
+                ),
             &nodes,
             places
                 .iter()
@@ -826,6 +944,15 @@ fn draw_panes(
                         view.id,
                         at.translation().truncate(),
                         line.copied().unwrap_or_default(),
+                    )
+                }),
+            cells
+                .iter()
+                .filter(|(_, _, in_pane)| mine(in_pane))
+                .map(|(at, cell, _)| {
+                    (
+                        at.translation().truncate(),
+                        cell_radius(pane.layout(), cell),
                     )
                 }),
             pane.origin(),
@@ -906,6 +1033,93 @@ fn draw_panes(
                     .resolution(32);
             }
             Selection::None | Selection::Group(_) => {}
+        }
+    }
+}
+
+/// The pane and the transitions of its drawing lit because the token under
+/// the pointer in it is held by their firings ([`HeldMark::transitions`]),
+/// as [`HoldersLit`](crate::HoldersLit) lights the canvas's; `None`
+/// otherwise.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PaneHoldersLit(pub(crate) Option<(Entity, Vec<petritype::TransitionId>)>);
+
+/// Lights the transitions of a pane that hold the token under the pointer
+/// in it, when a firing holds it ([`PaneHoldersLit`]).
+pub(crate) fn light_pane_holders(
+    hover: Res<PaneHover>,
+    tokens: Query<(&TokenView, &HeldMark, &InPane)>,
+    mut lit: ResMut<PaneHoldersLit>,
+) {
+    let wanted = hover.0.and_then(|(pane, token)| {
+        tokens
+            .iter()
+            .find(|(view, _, in_pane)| in_pane.0 == pane && view.id == token)
+            .map(|(_, mark, _)| (pane, mark.transitions.clone()))
+    });
+    lit.set_if_neq(PaneHoldersLit(wanted));
+}
+
+/// Rings every pane token a firing holds ([`HeldMark`]), as the canvas
+/// rings its own ([`held_ring`]), by its pane's layout; and outlines the
+/// transitions [`PaneHoldersLit`] names in the colour of the hovered
+/// token's ring, as the canvas lights a hovered token's holders. A token
+/// not drawn is not ringed.
+fn draw_pane_held_marks(
+    mut gizmos: Gizmos<PaneGizmos>,
+    theme: Res<Theme>,
+    hover: Res<PaneHover>,
+    lit: Res<PaneHoldersLit>,
+    panes: Query<&Pane>,
+    tokens: Query<(
+        &TokenView,
+        &HeldMark,
+        &GlobalTransform,
+        &InheritedVisibility,
+        &InPane,
+    )>,
+    drawn: Query<&GlobalTransform>,
+) {
+    let palette = theme.palette();
+    let mut hovered_ring = None;
+    for (view, mark, at, visible, in_pane) in &tokens {
+        let Ok(pane) = panes.get(in_pane.0) else {
+            continue;
+        };
+        if !visible.get() {
+            continue;
+        }
+        let colour = held_colour(&palette, mark.reserved);
+        if hover.0 == Some((in_pane.0, view.id)) {
+            hovered_ring = Some(colour);
+        }
+        held_ring(
+            &mut gizmos,
+            at.translation().truncate(),
+            held_ring_radius(pane.layout()),
+            colour,
+            mark.reserved,
+        );
+    }
+    let (Some((root, transitions)), Some(colour)) = (&lit.0, hovered_ring) else {
+        return;
+    };
+    let Ok(pane) = panes.get(*root) else {
+        return;
+    };
+    for transition in transitions {
+        if let Some(at) = pane
+            .index()
+            .transitions
+            .get(transition)
+            .and_then(|&entity| drawn.get(entity).ok())
+        {
+            holder_outline(
+                &mut gizmos,
+                at.translation().truncate(),
+                pane.layout().transition_size.to_bevy(),
+                colour,
+            );
         }
     }
 }

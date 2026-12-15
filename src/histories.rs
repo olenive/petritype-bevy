@@ -213,7 +213,7 @@ pub struct Histories {
 
 /// What the history keeps of an inner net's shape, to draw it from when it
 /// is shown from the history rather than live: its places, transitions,
-/// edges, groups and subnets, and its counts as it was read, with no token
+/// arcs, groups and subnets, and its counts as it was read, with no token
 /// and no control ([`Mirror::kept_shape`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Shape {
@@ -458,7 +458,7 @@ fn standing_of_view(view: &NetView) -> (Standing, Vec<PlaceId>) {
 /// How a token of a net in process looks now, its label cut to `cap`.
 fn look_in(net: &Net, place: PlaceId, token: TokenId, cap: usize) -> Option<Look> {
     let label = net.label(place, token)?;
-    let colour = net.style(place, token).and_then(|style| style.colour);
+    let colour = net.style(place, token).and_then(|style| style.fill);
     Some(Look::new(&label, colour, cap))
 }
 
@@ -529,7 +529,7 @@ fn find_deep(net: &Net, id: u64) -> Option<&Net> {
 /// it carries.
 fn put_by(entry: &Entry) -> Vec<(PlaceId, TokenId)> {
     match entry {
-        Entry::Fired { produced, .. } | Entry::Distributed { produced, .. } => produced.clone(),
+        Entry::Landed { produced, .. } => crate::mirror::placed(produced),
         Entry::Added { place, token } | Entry::Mutated { place, token } => vec![(*place, *token)],
         _ => Vec::new(),
     }
@@ -572,14 +572,14 @@ impl Histories {
         }
     }
 
-    /// The subnet and its own place for the port `window` of the net at
-    /// `level`, if `window` is one; read once per net.
-    fn port_of(
+    /// The ports of the subnet places of the net at `level`, each by the
+    /// place the net has for it, with its subnet and the port's own place
+    /// there; read once per net.
+    fn ports_of(
         &mut self,
         outer: &Net,
         level: Option<u64>,
-        window: PlaceId,
-    ) -> Option<(u64, PlaceId)> {
+    ) -> Option<&HashMap<PlaceId, (u64, PlaceId)>> {
         let id = level.unwrap_or_else(|| outer.id().get());
         if !self.ports.contains_key(&id) {
             let net = self.level(outer, level)?;
@@ -594,14 +594,16 @@ impl Histories {
             }
             self.ports.insert(id, ports);
         }
-        self.ports.get(&id)?.get(&window).copied()
+        self.ports.get(&id)
     }
 
     /// One event of the net at `level` (`None` the net in process), at
     /// position `seq`: an inner net's is walked into, its holder noted; the
-    /// net's own is an entry of its, and a change of a port of one of its
-    /// subnet places an entry of that subnet's, as its own `Added`,
-    /// `Removed` or `Mutated`, the way a view of the subnet takes it.
+    /// net's own is an entry of its. A port is a place of two nets, so a
+    /// change of one is an entry of both, as its own `Added`, `Removed` or
+    /// `Mutated`, the way a view of each takes it: of a port of one of the
+    /// net's subnet places, the subnet's too, and of a port of the net's
+    /// own, when it is a subnet, the net around's.
     #[allow(clippy::too_many_arguments)]
     fn walk_local(
         &mut self,
@@ -660,16 +662,34 @@ impl Histories {
                 if let Some(entry) = Entry::from_event(own) {
                     items.push((level, seq, entry));
                 }
-                for (window, token, change) in changes(own) {
-                    let Some((subnet, place)) = self.port_of(outer, level, window) else {
-                        continue;
-                    };
-                    let entry = match change {
+                let around = level.and_then(|id| {
+                    let seen = self.seen.get(&id).filter(|seen| seen.token.is_none())?;
+                    Some((seen.above, id))
+                });
+                for (place, token, change) in changes(own) {
+                    let entry = |place| match change {
                         Change::Added => Entry::Added { place, token },
                         Change::Removed => Entry::Removed { place, token },
                         Change::Mutated => Entry::Mutated { place, token },
                     };
-                    items.push((Some(subnet), seq, entry));
+                    if let Some(&(subnet, inside)) = self
+                        .ports_of(outer, level)
+                        .and_then(|ports| ports.get(&place))
+                    {
+                        items.push((Some(subnet), seq, entry(inside)));
+                    }
+                    let Some((above, id)) = around else {
+                        continue;
+                    };
+                    let window = self.ports_of(outer, above).and_then(|ports| {
+                        ports
+                            .iter()
+                            .find(|(_, port)| **port == (id, place))
+                            .map(|(window, _)| *window)
+                    });
+                    if let Some(window) = window {
+                        items.push((above, seq, entry(window)));
+                    }
                 }
             }
         }
@@ -815,7 +835,7 @@ impl Histories {
                     .into_iter()
                     .map(|token| {
                         let look = view.label(place.id, token).map(|label| {
-                            let colour = remote_colour(&view, place.id, token);
+                            let colour = remote_fill(&view, place.id, token);
                             Look::new(&label, colour, cap)
                         });
                         (token, look)
@@ -974,10 +994,10 @@ impl Histories {
     }
 }
 
-/// The colour of a remote token as the history keeps it, read from the
+/// The fill of a remote token as the history keeps it, read from the
 /// view as the wire spells it.
-fn remote_colour(view: &NetView, place: PlaceId, token: TokenId) -> Option<petritype::style::Rgb> {
-    view.colour(place, token).map(|colour| {
+fn remote_fill(view: &NetView, place: PlaceId, token: TokenId) -> Option<petritype::style::Rgb> {
+    view.fill(place, token).map(|colour| {
         let [red, green, blue, _] = colour.to_srgba().to_u8_array();
         petritype::style::Rgb(red, green, blue)
     })

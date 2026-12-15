@@ -27,6 +27,7 @@ use bevy::input::gestures::PinchGesture;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use petritype::PlaceId;
 use petritype_layout::{Direction, Layout};
 
 use crate::controls::{BAR_HEIGHT, ControlButton, key_pressed};
@@ -43,7 +44,7 @@ use crate::render::ViewCameraFilter;
 use crate::reset::ResetNet;
 use crate::selection::{CanvasClick, Inspector};
 use crate::speed::SpeedDraft;
-use crate::view::ViewFilter;
+use crate::view::{ViewFilter, ViewIndex};
 
 /// The inspector panel's width by default, in logical pixels: the line at
 /// its left edge drags it wider or narrower ([`PanelWidths`]).
@@ -692,11 +693,16 @@ fn drag(
 }
 
 /// The drawing's extent with room for what is drawn outside the nodes:
-/// the place names, and the back-edges curving out to one side, and the
-/// frame of every open group, which holds its own labels, curves and title.
-pub(crate) fn framed_bounds(layout: &Layout) -> Option<Rect> {
+/// the place names, the back-arcs curving out to one side, the frame of
+/// every open group, which holds its own labels, curves and title, and the
+/// names of the cells of `places` (DESIGN §3.16), which a cell beside its
+/// place can put past the nodes.
+pub(crate) fn framed_bounds(
+    layout: &Layout,
+    places: impl IntoIterator<Item = PlaceId>,
+) -> Option<Rect> {
     let mut bounds = layout.bounds()?.to_bevy();
-    let curves = layout.back_edges().next().is_some();
+    let curves = layout.back_arcs().next().is_some();
     match layout.direction {
         Direction::TopDown => {
             bounds.min.x -= LABEL_ROOM;
@@ -718,7 +724,13 @@ pub(crate) fn framed_bounds(layout: &Layout) -> Option<Rect> {
         .filter_map(|name| layout.group_bounds(name))
         .map(ToBevy::to_bevy)
         .fold(bounds, |all, frame| all.union(frame));
-    Some(frames.inflate(FRAME_MARGIN))
+    let names = places
+        .into_iter()
+        .flat_map(|place| layout.reach_cells(place))
+        .filter_map(|cell| cell.label)
+        .map(ToBevy::to_bevy)
+        .fold(frames, |all, name| all.union(name));
+    Some(names.inflate(FRAME_MARGIN))
 }
 
 /// Frames the net again when the [`ViewFilter`] changes: what is shown is
@@ -776,7 +788,7 @@ fn refit_on_address(
 /// hang off it. The open filter bar comes off the left of the room, as the
 /// app's own left margin does, and the unfolded side panel off the right.
 fn fit_camera(
-    layout: Res<LayoutRes>,
+    (layout, index): (Res<LayoutRes>, Res<ViewIndex>),
     edges: CanvasEdges,
     margin: Res<FitMargin>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -787,7 +799,7 @@ fn fit_camera(
     let Ok(window) = windows.single() else {
         return;
     };
-    let Some(bounds) = framed_bounds(&layout) else {
+    let Some(bounds) = framed_bounds(&layout, index.place_order.iter().copied()) else {
         return;
     };
     let size = Vec2::new(window.width(), window.height());
@@ -921,5 +933,55 @@ mod tests {
         };
         assert!(fits(false), "F frames the net");
         assert!(!fits(true), "not while the speed box is typed in");
+    }
+
+    /// The frame holds the name of every cell of the places given, though
+    /// the layout's bounds leave names out (DESIGN §3.16): here a cell
+    /// named from both sides of `Lot`, the only node of its rank, sits
+    /// beside its circle and its long name to its right, past the nodes
+    /// and the margin, top down; left to right it is under the count.
+    #[test]
+    fn the_frame_holds_the_cells_names() {
+        use petritype::{Lent, Net, NetBuilder, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let orders = b.place::<u32>("Orders");
+        let lot = b.place_nested::<Net>("Lot");
+        let done = b.place::<u32>("Done");
+        let tank = "The Tank With A Long Name Indeed";
+        b.transition(
+            "Fill",
+            (
+                TakeArc::new(orders).named("n"),
+                TakeArc::new(lot).reaching([tank]).named("bus"),
+            ),
+            (lot.named("bus").passing_on("bus"),),
+            |_: Lent<u32>, bus: Lent<Net>| (bus.pass_on(),),
+        );
+        b.transition(
+            "Drain",
+            (TakeArc::new(lot).reaching([tank]).named("bus"),),
+            (
+                lot.named("bus").passing_on("bus"),
+                done.named("done").at_most_any(),
+            ),
+            |bus: Lent<Net>| (bus.pass_on(), Vec::<u32>::new()),
+        );
+        let net = b.build().expect("the net builds");
+        for direction in [Direction::TopDown, Direction::LeftRight] {
+            let mut layout = Layout::default().with_direction(direction);
+            layout.compute(&net);
+            let cell = layout.reach_cell(lot.id(), tank).expect("a cell");
+            let name = cell.label.expect("room for its name").to_bevy();
+            let framed = framed_bounds(&layout, [lot.id()]).expect("laid out");
+            assert!(
+                framed.contains(name.min) && framed.contains(name.max),
+                "{direction:?}: {name:?} in {framed:?}"
+            );
+            if direction == Direction::TopDown {
+                let nodes = framed_bounds(&layout, []).expect("laid out");
+                assert!(!nodes.contains(name.max), "past the nodes: {nodes:?}");
+            }
+        }
     }
 }

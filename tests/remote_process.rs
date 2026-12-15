@@ -24,26 +24,25 @@
 //! both skip with a message when the example binary predates the keys and
 //! has no `wildlife`. One more looks for a token of a cabin that holds a
 //! net, to descend a second level, and says there is none in `transit`.
-//! Two more run under both runners on the conformance nets of the edges
-//! that accept an empty place (protocol §11, split so on 2026-10-16): one
-//! loads `shop`, whose one transition surveys a place that may be empty,
-//! and the other `traffic-light`, whose `Go` drains the cars waiting and
-//! reads the light through a plain snapshot; each drives its transcript's
-//! script through `inject` and Step. Under the Python runner their command
-//! line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
-//! `tests.protocol_nets.shop` or `tests.protocol_nets.traffic_light`. Each
-//! skips with a message when its runner predates the split: an example
-//! binary or a Python checkout with no `traffic-light`, or one whose `shop`
-//! still has `Close Day`.
+//! Two more run under both runners on the conformance nets of the arcs
+//! that accept an empty place (protocol §11): one loads `shop`, whose one
+//! transition surveys a place that may be empty, and the other
+//! `traffic-light`, whose `Go` drains the cars waiting and reads the light;
+//! each drives its transcript's script through `inject` and Step. Under the
+//! Python runner their command line is `PETRITYPE_PYTHON_RUNNER` with the
+//! module swapped for `tests.protocol_nets.shop` or
+//! `tests.protocol_nets.traffic_light`. Each skips with a message when its
+//! runner predates its net: an example binary or a Python checkout with no
+//! `traffic-light`, or one whose `shop` is not yet the priced shop.
 //! Two more, under both runners, press the traffic light's controls
 //! over the pipe (protocol §6.6): `change` and `car`, the marking and the
 //! light's colour read through the view, and refusals answered with their
 //! codes; each skips with a message under a runner whose traffic light
 //! declares no controls.
 //! One more runs under both runners on the conformance net of subnet
-//! places, `levels` (protocol §11, §12.7): a hero through both levels and
-//! out, both levels' views open, the two views of each port agreeing after
-//! every step. Under the Python runner its command line is
+//! places, `levels` (protocol §11, §12.7): three heroes through both levels
+//! and out, both levels' views open, the two views of each port agreeing
+//! after every step. Under the Python runner its command line is
 //! `PETRITYPE_PYTHON_RUNNER` with the module swapped for
 //! `tests.protocol_nets.levels`; under the Rust runner the example binary
 //! carries the net.
@@ -61,37 +60,53 @@
 //! One more runs under both runners on the conformance net `harbour`
 //! (protocol §11, §12.7), whose ship is scrapped: the ship and its hold
 //! opened from the history after both are gone, and the history turned off
-//! inside them taking the canvas up to the harbour. Under the Python runner
+//! inside them taking the canvas up to the harbour. Another follows
+//! transcript 14's second voyage (§12.6): a reservation in the hold goes
+//! to sea with the ship, and `Scrap` cancels it. Under the Python runner
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
 //! `tests.protocol_nets.harbour`.
 //! One more runs only under the Rust runner, on the conformance net
-//! `couriers` (protocol §11, §13.5): its keyed edges, which choose their
+//! `couriers` (protocol §11, §13.5): its keyed arcs, which choose their
 //! courier by the order or the call the same firing takes, read with their
 //! filters as the net in process has them.
 //! One more runs only under the Rust runner, on the conformance net
-//! `roll-call` (protocol §11, §5.1): its three read edges, which lend the
+//! `roll-call` (protocol §11, §5.1): its three read arcs, which lend the
 //! squads in `Barracks` to look at, read and drawn with their kinds as the
 //! net in process has them, and a roll called over the pipe that names no
 //! squad.
-//! One more runs only under the Rust runner, on the conformance net
-//! `trays` (protocol §11, §5.1): its two mutate edges, which name the port
-//! of the unit's net each reaches, read and drawn with them as the net in
-//! process has them; the unit's net, on the canvas and in the side panel,
+//! One more runs under both runners on the conformance net `trays`
+//! (protocol §11, §5.1): its three arcs that take the unit and name the
+//! port of its net each reaches, with what each body puts and removes there,
+//! read and drawn with them as the net in process has them; the unit's net,
+//! on the canvas and in the side panel,
 //! with its two ports dotted; and an order handed over, shot inside the unit
 //! and collected over the pipe.
 //! One more runs under both runners on the conformance net `post-office`
-//! (protocol §11, §5.1, §6.4): a closed post and an open one, each shown
-//! closed or open on the canvas, in a peek and in the side panel as the
-//! net in process has them; a host's `inject` by path landing at the
-//! closed post's port, refused at its other place and landing there in the
-//! open post; and a forgery that fails. Under the Python runner its command
-//! line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
+//! (protocol §11, §5.1, §6.4): an encapsulated post and an exposed one, each
+//! shown encapsulated or exposed on the canvas, in a peek and in the side panel
+//! as the net in process has them; a host's `inject` by path landing at the
+//! encapsulated post's port, refused at its other place and landing there in
+//! the exposed post; and a forgery that fails. Under the Python runner its
+//! command line is `PETRITYPE_PYTHON_RUNNER` with the module swapped for
 //! `tests.protocol_nets.post_office`.
 //! One more runs under both runners on the conformance net `ballroom`
-//! (protocol §11, §5.1): `Dance`'s two keyed edges on one place become two
+//! (protocol §11, §5.1): `Dance`'s two keyed arcs on one place become two
 //! arrows in their order, and each dancer a dance takes flies along the
-//! arrow of the edge that took them. Under the Python runner the module is
+//! arrow of the arc that took them. Under the Python runner the module is
 //! `tests.protocol_nets.ballroom`.
+//! One more runs under both runners on the conformance net `depot`
+//! (protocol §11, §13): every arc's filter read as the net in process
+//! declares it, a designer's filter and a filter over all by their names;
+//! the keys with their kinds, one that may be absent; a parcel with no
+//! courier, whose keys leave it off, judged, queried and projected through
+//! `absent` and `present`. Under the Python runner the module is
+//! `tests.protocol_nets.depot`.
+//! One more runs under both runners on the conformance net `workshop`
+//! loaded on a clock standing still (protocol §5.1, §6.3): `Polish`'s tries
+//! read off the topology, a bowl held between tries until the clock moves
+//! and a step launches its second try, and a cracked bowl's last try
+//! switching `Polish` off. Under the Python runner the module is
+//! `tests.protocol_nets.workshop`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -104,12 +119,12 @@ use petritype::control::{Action, ControlKind, Node as ControlNode, Value as Cont
 use petritype::style::PlaceStyle;
 use petritype_activity::{Entry, Logged, Standing};
 use petritype_bevy::{
-    Activities, CanvasClick, ChildTransport, ClosedGroups, FilteredOut, GroupFlash, GroupView,
-    GroupsAtStart, HiddenTokens, Histories, History, HistoryDisc, HistoryMode, HistoryToken,
-    InPane, InnerStatus, InnerViewId, InnerWindows, Layout, LayoutNode, LayoutRes, NetEvents,
-    OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer, PressStatus, RecordSettings,
-    ResetNet, RunMode, SidePanel, StepPhase, Stepper, SubnetFlash, ThumbnailPlugin, ToBevy,
-    TokenFilter,
+    Activities, ArcViewKind, CanvasClick, ChildTransport, ClosedGroups, Fan, FilteredOut,
+    FiringStats, GroupFlash, GroupView, GroupsAtStart, HeldMark, HiddenTokens, Histories, History,
+    HistoryDisc, HistoryMode, HistoryToken, InPane, InnerStatus, InnerViewId, InnerWindows, Layout,
+    LayoutNode, LayoutRes, NetEvents, OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer,
+    PressStatus, RecordSettings, ResetNet, RunMode, SidePanel, Stepper, SubnetFlash,
+    ThumbnailPlugin, ToBevy, TokenFilter,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -136,8 +151,18 @@ const GROUPS_MODULE: &str = "tests.protocol_nets.groups";
 const HARBOUR_MODULE: &str = "tests.protocol_nets.harbour";
 /// The Python module carrying the conformance net `post-office` alone.
 const POST_OFFICE_MODULE: &str = "tests.protocol_nets.post_office";
+/// The Python module carrying the conformance net `trays` alone.
+const TRAYS_MODULE: &str = "tests.protocol_nets.trays";
 /// The Python module carrying the conformance net `ballroom` alone.
 const BALLROOM_MODULE: &str = "tests.protocol_nets.ballroom";
+/// The Python module carrying the conformance net `kitchen` alone.
+const KITCHEN_MODULE: &str = "tests.protocol_nets.kitchen";
+/// The Python module carrying the conformance net `kiln` alone.
+const KILN_MODULE: &str = "tests.protocol_nets.kiln";
+/// The Python module carrying the conformance net `depot` alone.
+const DEPOT_MODULE: &str = "tests.protocol_nets.depot";
+/// The Python module carrying the conformance net `workshop` alone.
+const WORKSHOP_MODULE: &str = "tests.protocol_nets.workshop";
 
 /// The Rust runner's example nets, the conformance net `groups` among them,
 /// included by path to build the net in process and lay it out, as the
@@ -391,9 +416,8 @@ fn python_surveys_the_shop() {
     );
 }
 
-/// On `traffic-light`, which both runners carry since the split: a drain
-/// and a snapshot read over the wire, and transcript 08's script driven
-/// through them.
+/// On `traffic-light`, which both runners carry: a reset arc and a read
+/// over the wire, and transcript 08's script driven through them.
 #[test]
 fn rust_drains_the_traffic_light() {
     run(
@@ -437,7 +461,8 @@ fn python_presses_the_traffic_light() {
 }
 
 /// On `levels`, the conformance net of subnet places (protocol §11,
-/// §12.7): a hero through both levels and out, both levels' views open.
+/// §12.7): three heroes through both levels and out, both levels' views
+/// open.
 /// Under the Rust runner's example binary; `tests/remote_subnets.rs` drives
 /// the same net under the Rust runner's state machine in process.
 #[test]
@@ -520,6 +545,28 @@ fn python_opens_a_scrapped_ship_and_its_hold_from_the_history() {
     );
 }
 
+/// On `harbour`, the second voyage of transcript 14 (protocol §11, §12.6):
+/// a reservation in the ship's hold moves with the ship and is cancelled
+/// when `Scrap` takes it.
+#[test]
+fn rust_a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped() {
+    run(
+        rust_runner(),
+        "a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped",
+        a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.harbour`.
+#[test]
+fn python_a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped() {
+    run(
+        python_runner_for(HARBOUR_MODULE),
+        "a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped",
+        a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped,
+    );
+}
+
 /// On `groups`, the conformance net of groups (protocol §11, §5.1): the
 /// net's boxes and frames on the canvas and the box's in the side panel, as
 /// a net in process has them. `tests/groups.rs` draws the same net in
@@ -560,35 +607,102 @@ fn python_flashes_the_box_for_a_firing_inside() {
     );
 }
 
-/// Rust only, on `couriers`, the conformance net of keyed edges that choose
-/// by another input of the firing (protocol §11, §13.5): its keyed edges
-/// read with their filters as the net in process has them.
+/// Rust only, on `couriers`, the conformance net of transitions that pair
+/// two inputs by a key of each (protocol §11, §13.5): its `same_key`
+/// guards read as the net in process has them.
 #[test]
-fn rust_reads_the_couriers_keyed_edges() {
+fn rust_reads_the_couriers_guards() {
     run(
         rust_runner(),
-        "reads_the_couriers_keyed_edges",
-        reads_the_couriers_keyed_edges,
+        "reads_the_couriers_guards",
+        reads_the_couriers_guards,
     );
 }
 
-/// Rust only, on `roll-call`, the conformance net of the read edges
-/// (protocol §11, §5.1): its edges read and drawn as the net in process
+/// Rust only, on `roll-call`, the conformance net of the read arcs
+/// (protocol §11, §5.1): its arcs read and drawn as the net in process
 /// has them, and a roll called over the pipe that names no squad.
 #[test]
-fn rust_reads_the_roll_calls_read_edges() {
+fn rust_reads_the_roll_calls_read_arcs() {
     run(
         rust_runner(),
-        "reads_the_roll_calls_read_edges",
-        reads_the_roll_calls_read_edges,
+        "reads_the_roll_calls_read_arcs",
+        reads_the_roll_calls_read_arcs,
     );
 }
 
-/// Rust only, on `trays`, the conformance net of a token's net with ports
-/// and of an edge that names the ports it reaches (protocol §11, §5.1):
-/// its edges read and drawn with their reaches as the net in process has
-/// them, the unit's ports dotted, and an order handed over, shot and
-/// collected over the pipe.
+/// On `kitchen`, the conformance net of inhibitor arcs, weights and
+/// leasts (protocol §11, §5.1): its arcs read as the net in process
+/// declares them, and each drawn as it declares.
+#[test]
+fn rust_reads_the_kitchens_arcs() {
+    run(
+        rust_runner(),
+        "reads_the_kitchens_arcs",
+        reads_the_kitchens_arcs,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.kitchen`.
+#[test]
+fn python_reads_the_kitchens_arcs() {
+    run(
+        python_runner_for(KITCHEN_MODULE),
+        "reads_the_kitchens_arcs",
+        reads_the_kitchens_arcs,
+    );
+}
+
+/// On `kiln` (protocol §11), `Pack` takes its `pot` as a list of 1 and its
+/// `crate` as one token: each read as the net in process declares it, the
+/// two told apart, and each drawn as it declares.
+#[test]
+fn rust_tells_the_kilns_list_of_1_from_one_token() {
+    run(
+        rust_runner(),
+        "tells_the_kilns_list_of_1_from_one_token",
+        tells_the_kilns_list_of_1_from_one_token,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.kiln`.
+#[test]
+fn python_tells_the_kilns_list_of_1_from_one_token() {
+    run(
+        python_runner_for(KILN_MODULE),
+        "tells_the_kilns_list_of_1_from_one_token",
+        tells_the_kilns_list_of_1_from_one_token,
+    );
+}
+
+/// On `depot`, the conformance net of filters as functions and of a key
+/// that may be absent (protocol §11, §13): its filters and keys read as the
+/// net in process declares them, and a parcel with no courier judged,
+/// queried and projected by the key it lacks.
+#[test]
+fn rust_reads_the_depots_filters_and_keys() {
+    run(
+        rust_runner(),
+        "reads_the_depots_filters_and_keys",
+        reads_the_depots_filters_and_keys,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.depot`.
+#[test]
+fn python_reads_the_depots_filters_and_keys() {
+    run(
+        python_runner_for(DEPOT_MODULE),
+        "reads_the_depots_filters_and_keys",
+        reads_the_depots_filters_and_keys,
+    );
+}
+
+/// On `trays`, the conformance net of a token's net with ports and of an
+/// arc that names the ports it reaches (protocol §11, §5.1): its arcs read
+/// and drawn with their reaches as the net in process has them, what each
+/// body removes included, the unit's ports dotted, and an order handed
+/// over, shot and collected over the pipe.
 #[test]
 fn rust_reads_the_trays_reaches_and_dots_the_units_ports() {
     run(
@@ -598,49 +712,109 @@ fn rust_reads_the_trays_reaches_and_dots_the_units_ports() {
     );
 }
 
-/// On `post-office`, the conformance net of closed nets (protocol §11,
-/// §5.1, §6.4): a closed post and an open one, each shown as such, and a
-/// host's `inject` landing at a closed post's port and refused elsewhere.
+/// The same under the Python runner, on its `tests.protocol_nets.trays`.
 #[test]
-fn rust_shows_the_closed_post_and_the_open_one() {
+fn python_reads_the_trays_reaches_and_dots_the_units_ports() {
+    run(
+        python_runner_for(TRAYS_MODULE),
+        "reads_the_trays_reaches_and_dots_the_units_ports",
+        reads_the_trays_reaches_and_dots_the_units_ports,
+    );
+}
+
+/// On `post-office`, the conformance net of encapsulated nets (protocol §11,
+/// §5.1, §6.4): an encapsulated post and an exposed one, each shown as such,
+/// and a host's `inject` landing at an encapsulated post's port and refused
+/// elsewhere.
+#[test]
+fn rust_shows_the_encapsulated_post_and_the_exposed_one() {
     run(
         rust_runner(),
-        "shows_the_closed_post_and_the_open_one",
-        shows_the_closed_post_and_the_open_one,
+        "shows_the_encapsulated_post_and_the_exposed_one",
+        shows_the_encapsulated_post_and_the_exposed_one,
     );
 }
 
 /// The same under the Python runner, on its
 /// `tests.protocol_nets.post_office`.
 #[test]
-fn python_shows_the_closed_post_and_the_open_one() {
+fn python_shows_the_encapsulated_post_and_the_exposed_one() {
     run(
         python_runner_for(POST_OFFICE_MODULE),
-        "shows_the_closed_post_and_the_open_one",
-        shows_the_closed_post_and_the_open_one,
+        "shows_the_encapsulated_post_and_the_exposed_one",
+        shows_the_encapsulated_post_and_the_exposed_one,
     );
 }
 
-/// On `ballroom`, the conformance net of the order of a topology's edges
-/// (protocol §11, §5.1): `Dance`'s two keyed edges on `Floor` become two
+/// On `ballroom`, the conformance net of the order of a topology's arcs
+/// (protocol §11, §5.1): `Dance`'s two keyed arcs on `Floor` become two
 /// arrows in their order, and each dancer flies along the arrow of the
-/// edge that took them.
+/// arc that took them.
 #[test]
-fn rust_flies_each_dancer_along_the_arrow_of_the_edge_that_took_them() {
+fn rust_flies_each_dancer_along_the_arrow_of_the_arc_that_took_them() {
     run(
         rust_runner(),
-        "flies_each_dancer_along_the_arrow_of_the_edge_that_took_them",
-        flies_each_dancer_along_the_arrow_of_the_edge_that_took_them,
+        "flies_each_dancer_along_the_arrow_of_the_arc_that_took_them",
+        flies_each_dancer_along_the_arrow_of_the_arc_that_took_them,
     );
 }
 
 /// The same under the Python runner, on its `tests.protocol_nets.ballroom`.
 #[test]
-fn python_flies_each_dancer_along_the_arrow_of_the_edge_that_took_them() {
+fn python_flies_each_dancer_along_the_arrow_of_the_arc_that_took_them() {
     run(
         python_runner_for(BALLROOM_MODULE),
-        "flies_each_dancer_along_the_arrow_of_the_edge_that_took_them",
-        flies_each_dancer_along_the_arrow_of_the_edge_that_took_them,
+        "flies_each_dancer_along_the_arrow_of_the_arc_that_took_them",
+        flies_each_dancer_along_the_arrow_of_the_arc_that_took_them,
+    );
+}
+
+/// On `workshop`, whose `Dry` takes far longer than its real-time limit
+/// (protocol §6.3): its limit and inline read off the topology, its firing
+/// failed out of time and its function abandoned, a step refused while the
+/// function runs, and its return.
+#[test]
+fn rust_dries_a_pot_out_of_time() {
+    run(
+        rust_runner(),
+        "dries_a_pot_out_of_time",
+        dries_a_pot_out_of_time,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.workshop`.
+#[test]
+fn python_dries_a_pot_out_of_time() {
+    run(
+        python_runner_for(WORKSHOP_MODULE),
+        "dries_a_pot_out_of_time",
+        dries_a_pot_out_of_time,
+    );
+}
+
+/// On `workshop`, loaded on a clock standing still, whose `Polish` has 2
+/// tries and is switched off when a firing of it fails (protocol §5.1,
+/// §6.3): its tries read off the topology, a bowl's failed first try held
+/// between tries until the clock is advanced and a step launches its
+/// second, and a cracked bowl's last try switching Polish off.
+#[test]
+fn rust_polishes_a_bowl_on_its_second_try() {
+    run(
+        rust_runner(),
+        "polishes_a_bowl_on_its_second_try",
+        polishes_a_bowl_on_its_second_try,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.workshop`.
+#[test]
+fn python_polishes_a_bowl_on_its_second_try() {
+    run(
+        python_runner_for(WORKSHOP_MODULE),
+        "polishes_a_bowl_on_its_second_try",
+        polishes_a_bowl_on_its_second_try,
     );
 }
 
@@ -674,6 +848,44 @@ fn spawn(runner: &Runner) -> App {
     spawn_net(runner, NET, json!({}))
 }
 
+/// A net process whose `load` is sent with a simulated clock standing
+/// still at `start`.
+struct Simulated(ChildTransport, &'static str);
+
+impl Transport for Simulated {
+    fn send(&mut self, line: &str) -> Result<(), TransportError> {
+        let mut value: Value =
+            serde_json::from_str(line).map_err(|error| TransportError(error.to_string()))?;
+        if value["method"] == "load" {
+            value["params"]["clock"] = json!({"kind": "simulated", "start": self.1});
+        }
+        self.0.send(&value.to_string())
+    }
+
+    fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+        self.0.receive()
+    }
+
+    fn stderr(&mut self) -> Vec<String> {
+        self.0.stderr()
+    }
+
+    fn set_wake(&mut self, wake: petritype_bevy::Wake) {
+        self.0.set_wake(wake);
+    }
+}
+
+/// An app with the mirror and a freshly spawned process loading `net` on
+/// a simulated clock standing still at `start`, in real time.
+fn spawn_simulated(runner: &Runner, net: &str, start: &'static str) -> App {
+    let child = ChildTransport::spawn(runner.command())
+        .unwrap_or_else(|error| panic!("could not start {:?}: {error}", runner.argv));
+    let remote = RemoteNet::connect(Simulated(child, start), Some(net), json!({}));
+    let mut app = headless(remote);
+    app.insert_resource(TimeUpdateStrategy::Automatic);
+    app
+}
+
 /// An app with the mirror and a freshly spawned process loading `net`.
 fn spawn_net(runner: &Runner, net: &str, params: Value) -> App {
     let remote = RemoteNet::spawn(runner.command(), Some(net), params)
@@ -693,8 +905,8 @@ fn mode(app: &App) -> RunMode {
     *app.world().resource::<RunMode>()
 }
 
-fn step_phase(app: &App) -> StepPhase {
-    app.world().resource::<Stepper>().phase()
+fn step_phase(app: &App) -> FirePhase {
+    FirePhase::of(app.world().resource::<Stepper>())
 }
 
 /// Updates the app, napping between updates, until `done` holds; fails
@@ -732,16 +944,16 @@ fn wait_live(app: &mut App) {
     });
 }
 
-/// The conformance net's end: all eight parcels dispatched, every other
+/// The conformance net's end: all seven parcels dispatched, every other
 /// place empty.
 #[track_caller]
 fn assert_finished(app: &mut App) {
-    assert_eq!(read(app, |view| view.count(DISPATCHED)), 8);
+    assert_eq!(read(app, |view| view.count(DISPATCHED)), 7);
     for place in [RECEIVING, SORTING, STAGING] {
         assert_eq!(read_count(app, place), 0, "{place:?} is empty");
         assert!(tokens_of(app, place).is_empty(), "{place:?} lists no token");
     }
-    assert!(read(app, |view| view.fired_count()) > 0);
+    assert!(read(app, |view| view.counts().landed) > 0);
     assert_mirror_exact(app);
 }
 
@@ -757,9 +969,9 @@ fn read_count(app: &mut App, place: PlaceId) -> usize {
 /// Repeat Step until the mode drops back to idle by itself.
 #[track_caller]
 fn repeat_step_to_the_end(app: &mut App) {
-    set_mode(app, RunMode::RepeatStep);
+    set_mode(app, RunMode::RepeatFire);
     wait_for(app, "Repeat Step to finish", |app| {
-        mode(app) == RunMode::Idle && step_phase(app) == StepPhase::Ready
+        mode(app) == RunMode::Idle && step_phase(app) == FirePhase::Ready
     });
 }
 
@@ -771,10 +983,10 @@ fn goes_live(runner: &Runner) {
     assert_eq!(remote(&app).runtime(), Some(runner.runtime));
     assert_eq!(remote(&app).net_name(), Some(NET));
     assert_eq!(read(&mut app, |view| view.places().len()), 4);
-    assert_eq!(read(&mut app, |view| view.transitions().len()), 3);
-    assert_eq!(read(&mut app, |view| view.edges().len()), 7);
-    assert_eq!(token_entities(&mut app).len(), 8);
-    assert_eq!(tokens_of(&mut app, RECEIVING).len(), 8);
+    assert_eq!(read(&mut app, |view| view.transitions().len()), 4);
+    assert_eq!(read(&mut app, |view| view.arcs().len()), 12);
+    assert_eq!(token_entities(&mut app).len(), 7);
+    assert_eq!(tokens_of(&mut app, RECEIVING).len(), 7);
     assert_mirror_exact(&mut app);
 
     // Dropping the app closes the process's stdin and it exits; a second
@@ -788,7 +1000,7 @@ fn goes_live(runner: &Runner) {
     );
     let mut app = spawn(runner);
     wait_live(&mut app);
-    assert_eq!(token_entities(&mut app).len(), 8);
+    assert_eq!(token_entities(&mut app).len(), 7);
 }
 
 fn repeat_step_runs_to_the_end(runner: &Runner) {
@@ -821,29 +1033,37 @@ fn reset_starts_again(runner: &Runner) {
                 generation: 2,
                 sync: 1,
             })
-            && tokens_of(app, RECEIVING).len() == 8
+            && tokens_of(app, RECEIVING).len() == 7
     });
     assert_eq!(phase(&app), Phase::Live);
-    assert_eq!(token_entities(&mut app).len(), 8);
+    assert_eq!(token_entities(&mut app).len(), 7);
     assert_eq!(read(&mut app, |view| view.count(DISPATCHED)), 0);
-    assert_eq!(read(&mut app, |view| view.fired_count()), 0);
+    assert_eq!(read(&mut app, |view| view.counts().landed), 0);
 }
 
 fn single_steps(runner: &Runner) {
     let mut app = spawn(runner);
     wait_live(&mut app);
+    // The first step is `Sort`'s, which passes the front parcel on: it is
+    // in Sorting under the id it had, drawn as one disc every frame.
+    let parcel = tokens_of(&mut app, RECEIVING)[0];
     for fired in 1..=2 {
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         wait_for(&mut app, "the step", move |app| {
-            step_phase(app) == StepPhase::Ready && read(app, |view| view.fired_count()) == fired
+            assert!(discs_of(app, parcel).len() <= 1, "one disc for the parcel");
+            step_phase(app) == FirePhase::Ready && read(app, |view| view.counts().landed) == fired
         });
+        if fired == 1 {
+            assert_eq!(tokens_of(&mut app, SORTING), [parcel], "under its id");
+            assert_eq!(discs_of(&mut app, parcel).len(), 1);
+        }
     }
     // Nothing more is asked for, so nothing more fires.
     for _ in 0..20 {
         update(&mut app);
         std::thread::sleep(NAP);
     }
-    assert_eq!(read(&mut app, |view| view.fired_count()), 2);
+    assert_eq!(read(&mut app, |view| view.counts().landed), 2);
     assert_eq!(mode(&app), RunMode::Idle);
 }
 
@@ -851,7 +1071,7 @@ fn single_steps(runner: &Runner) {
 #[derive(Debug)]
 struct Sample {
     at: Duration,
-    phase: StepPhase,
+    phase: FirePhase,
     in_flight: usize,
     /// Tokens in `In` and in `Out`.
     counts: (usize, usize),
@@ -875,8 +1095,8 @@ fn in_and_out(app: &mut App) -> (usize, usize) {
 /// The Python runner reports a firing in two pieces (since 2026-10-04):
 /// `launched` goes out as soon as the step is taken, so within a few frames,
 /// long before the body's second is up, the view shows `Work` in flight,
-/// the consumed token gone from `In`, nothing yet in `Out`, and the stepper
-/// past `Requested`; `distributed` lands when the body returns. The Rust
+/// the taken token gone from `In`, nothing yet in `Out`, and the stepper
+/// past `Requested`; `landed` comes when the body returns. The Rust
 /// side of the same shape is covered in process by `tests/remote_drive.rs`.
 fn slow_body_is_in_flight_at_once(runner: &Runner) {
     let mut app = spawn_net(
@@ -888,7 +1108,7 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
     assert_eq!(in_and_out(&mut app), (2, 0));
 
     let asked = Instant::now();
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     let mut samples = Vec::new();
     let landed = loop {
         update(&mut app);
@@ -899,7 +1119,7 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
             in_flight: read(&mut app, |view| view.in_flight_count()),
             counts: in_and_out(&mut app),
         });
-        if read(&mut app, |view| view.fired_count()) == 1 {
+        if read(&mut app, |view| view.counts().landed) == 1 {
             break at;
         }
         assert!(
@@ -916,7 +1136,7 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
             && sample.counts == (1, 0)
             && matches!(
                 sample.phase,
-                StepPhase::Absorbing(_) | StepPhase::Running(_)
+                FirePhase::Absorbing(_) | FirePhase::Running(_)
             )
     });
     eprintln!(
@@ -938,10 +1158,10 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
     );
 
     wait_for(&mut app, "the stepper to be ready", |app| {
-        step_phase(app) == StepPhase::Ready
+        step_phase(app) == FirePhase::Ready
     });
     assert_eq!(in_and_out(&mut app), (1, 1));
-    assert_eq!(read(&mut app, |view| view.fired_count()), 1);
+    assert_eq!(read(&mut app, |view| view.counts().landed), 1);
 }
 
 /// A place of the net shown, by name.
@@ -984,9 +1204,9 @@ fn inner_count(app: &mut App, place: PlaceId, token: TokenId) -> Option<usize> {
 /// One step, until the stepper is ready again and `done` holds.
 #[track_caller]
 fn step_until(app: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
-    app.world_mut().resource_mut::<Stepper>().request_step();
+    app.world_mut().resource_mut::<Stepper>().request_fire();
     wait_for(app, what, |app| {
-        step_phase(app) == StepPhase::Ready && done(app)
+        step_phase(app) == FirePhase::Ready && done(app)
     });
 }
 
@@ -1007,18 +1227,18 @@ const HOLDS: [&str; 10] = [
     "Board Harbour",
 ];
 
-/// Disables [`HOLDS`] and waits until the mirror says so.
+/// Switches off [`HOLDS`] and waits until the mirror says so.
 #[track_caller]
 fn hold_the_city(app: &mut App) {
     for transition in HOLDS {
         app.world_mut()
             .resource_mut::<RemoteNet>()
-            .request("disable", json!({ "transition": transition }))
+            .request("switch_off", json!({ "transition": transition }))
             .expect("the request is sent");
     }
     wait_for(app, "the holds", |app| {
         read(app, |view| {
-            view.transitions().iter().filter(|t| !t.enabled).count()
+            view.transitions().iter().filter(|t| !t.switched_on).count()
         }) == HOLDS.len()
     });
 }
@@ -1206,7 +1426,7 @@ fn keeps_the_citys_history_through_a_trip_inside_the_bus(runner: &Runner) {
     assert!(
         after[before.len()..].iter().any(|(_, logged)| matches!(
             logged.entry,
-            Entry::Fired { .. } | Entry::Launched { .. } | Entry::Distributed { .. }
+            Entry::Launched { .. } | Entry::Landed { .. }
         )),
         "the boarding while inside: {after:?}"
     );
@@ -1405,7 +1625,8 @@ fn folded_total(app: &mut App) -> usize {
 
 /// Transcript 05's opening over `transit` with the thumbnail's histories,
 /// the city held: two boardings, then the history by event rewound to the
-/// city's last entry before the second boarding reached the cabin. The
+/// city's entry where the first boarding landed, the bus passed on back to
+/// `Depot` before the second boarding takes it. The
 /// bus's disc at `Depot` stands for the bus: named, its label then, and
 /// ringed for the cabin it held. A double-click on it opens the cabin at
 /// the same moment, drawn from what the history kept of it (its shape from
@@ -1441,12 +1662,20 @@ fn opens_the_buses_cabin_from_the_history_at_its_moment(runner: &Runner) {
         .iter()
         .map(|logged| logged.seq)
         .collect();
-    let at = app
+    // The bus stands in `Depot` once the first boarding has landed, and
+    // the second takes it until it lands too.
+    let city = app
         .world()
         .resource::<Histories>()
         .log(None)
-        .and_then(|city| city.index_at(cabin_seqs[1] - 1))
-        .expect("a city entry before the second boarding reached the cabin");
+        .expect("the city's");
+    let landed = city
+        .iter()
+        .filter(|logged| logged.seq < cabin_seqs[1] && matches!(logged.entry, Entry::Landed { .. }))
+        .map(|logged| logged.seq)
+        .next_back()
+        .expect("the first boarding landed before the second reached the cabin");
+    let at = city.index_at(landed).expect("the city's entry");
     // The side panel open on the bus's cabin, live, before the history is
     // on: no disc of the history in it.
     let (_, pane) = panel_on(
@@ -1711,9 +1940,9 @@ fn peeks_into_the_bus(runner: &Runner) {
         ]
     );
     assert!(
-        peek.fireable.contains(&"Close Doors".to_string()),
+        peek.enabled.contains(&"Close Doors".to_string()),
         "nobody aboard: the doors may close; {:?}",
-        peek.fireable
+        peek.enabled
     );
 }
 
@@ -2035,11 +2264,11 @@ fn live_or_skip(app: &mut App, net: &str) -> bool {
     }
 }
 
-/// Whether the live `shop` is the one reduced to the survey (protocol §11,
-/// 2026-10-16), which the script expects. A runner carrying the shop from
-/// before, with `Day End`, `Expired` and `Close Day`, says so and `false`
-/// comes back, so a main checkout from before the split still passes.
-fn shop_reduced(app: &mut App) -> bool {
+/// Whether the live `shop` is the priced shop (protocol §11, one shop
+/// since stage 2, round 6c), which the script expects. A runner carrying a
+/// shop from before, of plain strings with `Discounts Applied`, says so and
+/// `false` comes back, so a main checkout from before still passes.
+fn shop_priced(app: &mut App) -> bool {
     let names: Vec<String> = read(app, |view| {
         view.places().into_iter().map(|place| place.name).collect()
     });
@@ -2047,16 +2276,25 @@ fn shop_reduced(app: &mut App) -> bool {
         return true;
     }
     eprintln!(
-        "skipping: the runner carries the shop from before the traffic light took its drain \
-         (places {names:?}); rebuild it from petritype-rs, or point PETRITYPE_PYTHON_RUNNER at \
-         petritype, at or after the split"
+        "skipping: the runner carries a shop from before the priced shop (places {names:?}); \
+         rebuild it from petritype-rs, or point PETRITYPE_PYTHON_RUNNER at petritype, at or \
+         after stage 2, round 6c"
     );
     false
 }
 
-/// `inject` over the pipe, the place named from `places`, waiting until
-/// the view lists the token.
+/// `inject` over the pipe of a string token, the place named from
+/// `places`, waiting until the view lists the token.
 fn inject_over_the_pipe(places: &'static [&'static str]) -> impl FnMut(&mut App, PlaceId, &str) {
+    let mut inject = inject_json_over_the_pipe(places);
+    move |app, place, value| inject(app, place, json!(value))
+}
+
+/// `inject` over the pipe of a token given as JSON, the place named from
+/// `places`, waiting until the view lists the token.
+fn inject_json_over_the_pipe(
+    places: &'static [&'static str],
+) -> impl FnMut(&mut App, PlaceId, Value) {
     move |app, place, value| {
         let before = count_in(app, place);
         app.world_mut()
@@ -2074,13 +2312,14 @@ fn inject_over_the_pipe(places: &'static [&'static str]) -> impl FnMut(&mut App,
 
 /// The conformance net `levels` against the real process (protocol §11,
 /// §12.7): a view of each level opened beside the world, as the side
-/// panel and a window open them, then the story one step at a time, the
-/// hero entering level 1 through its lobby, walking in, fighting and
-/// winning, climbing into level 2, the same again, and leaving. After every
-/// step the world's counts, the boxes' counts inside and the levels' own
-/// places are where the story says, the two views of each port agree, and
-/// no net was read whole again: each was told every change, at the version
-/// given for it. Then a step fires nothing.
+/// panel and a window open them, then the stated run one step at a time:
+/// each hero in turn entering level 1 through its lobby, walking in,
+/// fighting and winning; each climbing into level 2 and the same again;
+/// and all three leaving. After every step the world's counts, the boxes'
+/// counts inside and the levels' own places are where the run says, the
+/// two views of each port agree, and no net was read whole again: each was
+/// told every change, at the version given for it. Then a step fires
+/// nothing.
 fn climbs_the_levels(runner: &Runner) {
     let mut app = spawn_net(runner, "levels", json!({}));
     if !live_or_skip(&mut app, "levels") {
@@ -2113,18 +2352,19 @@ fn climbs_the_levels(runner: &Runner) {
             "nothing read whole again, after {firing}"
         );
     }
-    let fired = read(&mut app, |view| view.fired_count());
+    let fired = read(&mut app, |view| view.counts().landed);
     step_until(&mut app, "a step that fires nothing", |_| true);
-    assert_eq!(read(&mut app, |view| view.fired_count()), fired);
-    assert_eq!(whereabouts(&mut app, views), levels_story()[8].1);
+    assert_eq!(read(&mut app, |view| view.counts().landed), fired);
+    assert_eq!(whereabouts(&mut app, views), levels_done());
 }
 
-/// On `levels` with the thumbnail's histories and no view opened: the hero
-/// enters `Level 1` and fights inside. The level has a history from the
-/// arrival its world told, begun on its empty lobby, and its own firing
-/// after it, by the one sequence. The world's history rewound to the
-/// moment the hero stood in the lobby, the level's box opens the level
-/// there: the hero in the lobby, none in the arena.
+/// On `levels` with the thumbnail's histories and no view opened: Ada
+/// enters `Level 1` and walks in. The level has a history from the arrival
+/// its world told, begun on its empty lobby, and its own firing after it,
+/// by the one sequence; the world's has her leaving the lobby, its port, at
+/// that firing's position. The world's history rewound to the moment she
+/// stood in the lobby, the level's box opens the level there: one hero in
+/// the lobby, none in the arena.
 fn opens_a_level_from_the_history_at_its_moment(runner: &Runner) {
     let mut app = spawn_net(runner, "levels", json!({}));
     app.add_plugins(ThumbnailPlugin);
@@ -2139,19 +2379,15 @@ fn opens_a_level_from_the_history_at_its_moment(runner: &Runner) {
         .expect("the reader runs")
         .expect("level 1 holds its subnet");
     let door = place_named(&mut app, "Door");
-    step_until(&mut app, "Enter", move |app| count_in(app, door) == 0);
-    wait_for(&mut app, "the level's history, a fight inside", |app| {
+    step_until(&mut app, "Enter", move |app| count_in(app, door) == 2);
+    wait_for(&mut app, "the level's history, a firing inside", |app| {
         step_requested(app);
         app.world()
             .resource::<Histories>()
             .log(Some(&level_id))
             .is_some_and(|log| {
-                log.iter().any(|logged| {
-                    matches!(
-                        logged.entry,
-                        Entry::Fired { .. } | Entry::Distributed { .. }
-                    )
-                })
+                log.iter()
+                    .any(|logged| matches!(logged.entry, Entry::Landed { .. }))
             })
     });
     assert!(remote(&app).inner_views().is_empty(), "no view opened");
@@ -2173,17 +2409,39 @@ fn opens_a_level_from_the_history_at_its_moment(runner: &Runner) {
         .get(level_log.first())
         .map(|logged| logged.seq)
         .expect("the arrival");
-    let fought = level_log
+    let walked_in = level_log
         .iter()
         .find(|logged| !matches!(logged.entry, Entry::Added { .. }))
         .map(|logged| logged.seq)
-        .expect("the fight");
+        .expect("the walk in");
+    // The walk in took her from the lobby, a port and so a place of the
+    // world's too: the world's log has it at the same position, and no
+    // correction of a count.
+    let world_log = app
+        .world()
+        .resource::<Histories>()
+        .log(None)
+        .expect("the world's");
+    assert!(
+        world_log
+            .iter()
+            .any(|logged| logged.seq == walked_in && matches!(logged.entry, Entry::Removed { .. })),
+        "{:?}",
+        world_log.iter().collect::<Vec<_>>()
+    );
+    assert!(
+        !world_log
+            .iter()
+            .any(|logged| matches!(logged.entry, Entry::Count { .. })),
+        "{:?}",
+        world_log.iter().collect::<Vec<_>>()
+    );
     let at = app
         .world()
         .resource::<Histories>()
         .log(None)
-        .and_then(|world| world.index_at(fought - 1))
-        .expect("a world entry between the arrival and the fight");
+        .and_then(|world| world.index_at(walked_in - 1))
+        .expect("a world entry between the arrival and the walk in");
     history_by_event(&mut app);
     app.world_mut().resource_mut::<History>().seek(at);
     update(&mut app);
@@ -2194,8 +2452,8 @@ fn opens_a_level_from_the_history_at_its_moment(runner: &Runner) {
         .moment()
         .expect("a moment");
     assert!(
-        arrived <= moment && moment < fought,
-        "{arrived} <= {moment} < {fought}"
+        arrived <= moment && moment < walked_in,
+        "{arrived} <= {moment} < {walked_in}"
     );
     // The side panel on the level, opened from the history: the hero in
     // its lobby then (DESIGN §3.14).
@@ -2395,21 +2653,35 @@ fn opens_a_scrapped_ship_and_its_hold_from_the_history(runner: &Runner) {
         .nets()
         .find_map(|(net, _)| net.filter(|net| *net != ship).map(str::to_string))
         .expect("the hold's history, from the crate its ship stowed");
-    let hold_id = hold.clone();
-    let settled = move |app: &App| {
-        app.world()
-            .resource::<Histories>()
-            .log(Some(&hold_id))
-            .is_some_and(|log| {
-                log.iter().any(|logged| {
-                    matches!(
-                        logged.entry,
-                        Entry::Fired { .. } | Entry::Distributed { .. }
-                    )
-                })
-            })
+    let logged = |hold: String, entry: fn(&Entry) -> bool| {
+        move |app: &mut App| {
+            app.world()
+                .resource::<Histories>()
+                .log(Some(&hold))
+                .is_some_and(|log| log.iter().any(|logged| entry(&logged.entry)))
+        }
     };
-    step_until(&mut app, "Settle", move |app| settled(app));
+    // Settle waits for its launch: a step reserves it, and a launch
+    // addressed to the hold lands it.
+    step_until(
+        &mut app,
+        "Settle reserved",
+        logged(hold.clone(), |entry| {
+            matches!(entry, Entry::Reserved { .. })
+        }),
+    );
+    app.world_mut()
+        .resource_mut::<RemoteNet>()
+        .request(
+            "launch",
+            json!({"transition": "Settle", "nested_id": hold.clone()}),
+        )
+        .expect("sent");
+    wait_for(
+        &mut app,
+        "Settle",
+        logged(hold.clone(), |entry| matches!(entry, Entry::Landed { .. })),
+    );
     step_until(&mut app, "Sail", move |app| count_in(app, sea) == 1);
     step_until(&mut app, "Scrap", move |app| count_in(app, sea) == 0);
     assert_eq!(count_in(&mut app, quay), 0, "the ship is gone");
@@ -2500,8 +2772,8 @@ fn opens_a_scrapped_ship_and_its_hold_from_the_history(runner: &Runner) {
         (folded_count(&mut app, hatch), folded_count(&mut app, bay)),
         (0, 1)
     );
-    // A step back inside: the hold as its own log has it then, whatever
-    // the runner's steps were (a body landing in one piece or two).
+    // A step back inside, to the moment before: the hold as its own log
+    // has it then.
     let before = app.world().resource::<History>().moment();
     app.world_mut().resource_mut::<History>().step_back();
     update(&mut app);
@@ -2547,6 +2819,224 @@ fn opens_a_scrapped_ship_and_its_hold_from_the_history(runner: &Runner) {
         remote(&app).notice(),
         Some("inner net gone: up to the nearest net that lives")
     );
+}
+
+/// `harbour`'s second voyage, as transcript 14 ends (protocol §11, §12.6),
+/// after a reset, with the thumbnail's histories and the views of the ship
+/// and of its hold open. The ship stows its crate, and a step reserves
+/// `Settle` in the hold: the hold shows it reserved, its crate drawn at the
+/// hatch, held. `Sail` passes the ship on to sea with the reservation
+/// standing, and both views follow it there, the hold still reserved and
+/// its crate still at the hatch, its path now through `Sea`. `Scrap`, which
+/// cancels what is reserved, takes the ship: the hold's log has its
+/// reservation cancelled, the crate put back at the hatch, before the
+/// harbour's log has Scrap's landing, and neither the ship's log nor the
+/// hold's has anything after it or any correction; both views are gone.
+/// The hold's history, and the ship's, whose place for the hatch is the
+/// hold's port, have the crate out of the hatch from the reservation and
+/// back at the cancel, so at Scrap's landing; and the history by event,
+/// stepped back from the newest entry, draws the ship gone and then at sea.
+fn a_reservation_moves_with_its_ship_and_is_cancelled_when_it_is_scrapped(runner: &Runner) {
+    let mut app = spawn_net(runner, "harbour", json!({}));
+    app.add_plugins(ThumbnailPlugin);
+    app.world_mut().resource_mut::<RecordSettings>().motion = false;
+    if !live_or_skip(&mut app, "harbour") {
+        return;
+    }
+    app.world_mut().write_message(ResetNet);
+    wait_for(&mut app, "the reset harbour", |app| {
+        remote(app).generation() == 2 && phase(app) == Phase::Live
+    });
+    let (quay, sea) = (place_named(&mut app, "Quay"), place_named(&mut app, "Sea"));
+    wait_for(&mut app, "the ship at the quay", move |app| {
+        count_in(app, quay) == 1
+    });
+    let ship_token = listed(&mut app, quay)[0];
+    let ship = app
+        .world_mut()
+        .resource_mut::<RemoteNet>()
+        .open_inner(quay, ship_token)
+        .expect("the ship opens");
+    wait_for(&mut app, "the ship's view", move |app| {
+        remote(app).inner_status(ship) == Some(InnerStatus::Live)
+    });
+    let place_in = |app: &App, view: InnerViewId, name: &str| {
+        remote(app)
+            .inner_net_view(view)
+            .and_then(|net| net.places().into_iter().find(|p| p.name == name))
+            .map(|p| p.id)
+            .unwrap_or_else(|| panic!("{name} in {view:?}"))
+    };
+    let hold_place = place_in(&app, ship, "Hold");
+    let hold = app
+        .world_mut()
+        .resource_mut::<RemoteNet>()
+        .open_subnet(Some(ship), hold_place)
+        .expect("the hold opens");
+    wait_for(&mut app, "the hold's view", move |app| {
+        remote(app).inner_status(hold) == Some(InnerStatus::Live)
+    });
+    let hatch = place_in(&app, hold, "Hatch");
+    let settle = remote(&app)
+        .inner_net_view(hold)
+        .and_then(|net| {
+            net.transitions()
+                .into_iter()
+                .find(|t| t.name == "Settle")
+                .map(|t| t.id)
+        })
+        .expect("Settle");
+    // What the hold's view shows: whether Settle is reserved, how many
+    // firings are, the tokens drawn at the hatch, and how many are in it,
+    // which a token a reservation took is not.
+    let shown = move |app: &App| {
+        let net = remote(app).inner_net_view(hold).expect("the hold is live");
+        (
+            net.is_reserved(settle),
+            net.reserved_count(),
+            net.drawn_tokens(hatch).len(),
+            net.count(hatch),
+        )
+    };
+    let nested = |app: &mut App, place: PlaceId| {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| {
+                let view = net.view();
+                let token = view.tokens(place)[0];
+                view.inner_nets(place, token)
+                    .expect("the token holds a net")[0]
+                    .nested_id
+                    .clone()
+            })
+            .expect("the reader runs")
+    };
+    let ship_id = nested(&mut app, quay);
+    let log_len = |app: &App, net: &str| {
+        app.world()
+            .resource::<Histories>()
+            .log(Some(net))
+            .map_or(0, |log| log.len())
+    };
+    let stowed = ship_id.clone();
+    step_until(&mut app, "Stow", move |app| log_len(app, &stowed) >= 1);
+    step_until(&mut app, "Settle reserved", move |app| shown(app).1 == 1);
+    assert_eq!(shown(&app), (true, 1, 1, 0), "reserved, its crate drawn");
+    let hold_id = remote(&app)
+        .inner_address(hold)
+        .map(|address| address.nested_id.clone())
+        .expect("the hold's nested id");
+
+    // The ship sails with the reservation standing: the views follow it.
+    step_until(&mut app, "Sail", move |app| count_in(app, sea) == 1);
+    assert_eq!(count_in(&mut app, quay), 0);
+    assert_eq!(nested(&mut app, sea), ship_id, "the ship keeps its net");
+    for view in [ship, hold] {
+        assert_eq!(
+            remote(&app).inner_status(view),
+            Some(InnerStatus::Live),
+            "{view:?}"
+        );
+    }
+    wait_for(&mut app, "the hold's path through the sea", move |app| {
+        remote(app)
+            .inner_breadcrumb(hold)
+            .is_some_and(|crumb| crumb.contains("Sea/#"))
+    });
+    assert_eq!(shown(&app), (true, 1, 1, 0), "still reserved, at the hatch");
+
+    // Scrap takes the ship and cancels the reservation in its hold.
+    step_until(&mut app, "Scrap", move |app| count_in(app, sea) == 0);
+    wait_for(&mut app, "both views gone", move |app| {
+        [ship, hold].iter().all(|&view| {
+            matches!(
+                remote(app).inner_status(view),
+                Some(InnerStatus::Gone(_)) | None
+            )
+        })
+    });
+    let histories = app.world().resource::<Histories>();
+    let hold_log = histories.log(Some(&hold_id)).expect("the hold's log");
+    let cancelled = hold_log
+        .iter()
+        .find(|logged| matches!(logged.entry, Entry::Failed { .. }))
+        .expect("the reservation cancelled");
+    let Entry::Failed {
+        kind,
+        transition,
+        put_back,
+        ..
+    } = &cancelled.entry
+    else {
+        unreachable!("found as a failure");
+    };
+    assert_eq!(
+        (*kind, *transition),
+        (petritype::FailureKind::Cancelled, settle)
+    );
+    assert_eq!(
+        put_back.iter().map(|token| token.place).collect::<Vec<_>>(),
+        [hatch],
+        "the crate back at the hatch"
+    );
+    let harbour_log = histories.log(None).expect("the harbour's log");
+    let scrapped = harbour_log
+        .iter()
+        .rfind(|logged| matches!(logged.entry, Entry::Landed { .. }))
+        .expect("Scrap's landing");
+    assert!(
+        cancelled.seq < scrapped.seq,
+        "the cancel ({}) is told before the landing ({})",
+        cancelled.seq,
+        scrapped.seq
+    );
+    // Nothing of either net comes after the landing, not even a
+    // correction of a count: the logs led to every count.
+    for net in [&ship_id, &hold_id] {
+        let log = histories.log(Some(net)).expect("a log");
+        let after: Vec<&Entry> = log
+            .iter()
+            .filter(|logged| {
+                logged.seq > scrapped.seq || matches!(logged.entry, Entry::Count { .. })
+            })
+            .map(|logged| &logged.entry)
+            .collect();
+        assert!(after.is_empty(), "{net}: {after:?}");
+    }
+    let reserved_at = hold_log
+        .iter()
+        .find(|logged| matches!(logged.entry, Entry::Reserved { .. }))
+        .map(|logged| logged.seq)
+        .expect("the reservation");
+    // The hold's history and the ship's, whose place for the hatch is the
+    // hold's port: the crate out of the hatch from the reservation, back at
+    // the cancel, and still there at Scrap's landing.
+    let crates = |net: &str, seq: u64| histories.count_at(net, seq).expect("a history");
+    for net in [&hold_id, &ship_id] {
+        assert_eq!(
+            [reserved_at, cancelled.seq, scrapped.seq].map(|seq| crates(net, seq)),
+            [0, 1, 1],
+            "{net}: {:?}",
+            histories.log(Some(net))
+        );
+    }
+
+    // The history by event, at the newest entry and stepped back from it:
+    // the ship gone, then at sea before Scrap took it, the canvas drawing
+    // each.
+    history_by_event(&mut app);
+    update(&mut app);
+    assert_eq!(
+        (folded_count(&mut app, quay), folded_count(&mut app, sea)),
+        (0, 0)
+    );
+    let mut stepped = 0;
+    while folded_count(&mut app, sea) == 0 {
+        assert!(stepped < 8, "the ship at sea within the voyage's entries");
+        app.world_mut().resource_mut::<History>().step_back();
+        update(&mut app);
+        stepped += 1;
+    }
+    assert_eq!(folded_count(&mut app, quay), 0, "at sea, not at the quay");
 }
 
 /// `harbour` live, the ship at the quay (DESIGN §3.5): the side panel on
@@ -2627,8 +3117,8 @@ fn the_side_panel_goes_down_into_the_ships_hold_and_back(runner: &Runner) {
 /// Asks for one more step whenever the stepper is ready: for waiting on
 /// what several steps make.
 fn step_requested(app: &mut App) {
-    if step_phase(app) == StepPhase::Ready {
-        app.world_mut().resource_mut::<Stepper>().request_step();
+    if step_phase(app) == FirePhase::Ready {
+        app.world_mut().resource_mut::<Stepper>().request_fire();
     }
 }
 
@@ -2747,74 +3237,489 @@ fn draws_the_groups(runner: &Runner) {
 }
 
 /// The conformance net `couriers` against the real process (protocol §11,
-/// §13.5): `Load` mutates the courier the order it takes names, and
-/// `Dispatch` takes the courier the call it takes names. Both keyed edges
-/// are read with their clauses, each source by the id the net in process
-/// gives it.
-fn reads_the_couriers_keyed_edges(runner: &Runner) {
-    use petritype::{Clause, EdgeInfo, Filter, InputKey};
+/// §13.5): `Load` takes the courier the order it takes names and puts a
+/// new one back, and
+/// `Dispatch` takes the courier the call it takes names, each paired by a
+/// `same_key` guard. Both guards read as the net in process declares them,
+/// each pair in the order written; no arc has a filter, and every arc reads
+/// as the net in process has it.
+fn reads_the_couriers_guards(runner: &Runner) {
+    use petritype::ArcKey;
+    use petritype_bevy::{ArcSummary, GuardSummary};
 
     let mut app = spawn_net(runner, "couriers", json!({}));
     if !live_or_skip(&mut app, "couriers") {
         return;
     }
     let net = nets::couriers::couriers(&Params::new()).expect("the net builds");
-    let keyed = |edges: Vec<EdgeInfo>| -> Vec<EdgeInfo> {
-        edges
-            .into_iter()
-            .filter(|edge| matches!(edge, EdgeInfo::Input { kind, .. } if kind.is_keyed()))
-            .collect()
+    let side = |arc: &str, key: &str| ArcKey {
+        arc: arc.into(),
+        key: key.into(),
     };
-    let here = keyed(net.edges().collect());
-    let there = keyed(read(&mut app, |view| view.edges()));
-    let place = |name: &str| net.place_named(name).expect("a place of the net");
-    let by_input = |key: &str, source: &str, source_key: &str| Filter {
-        clauses: vec![Clause::IsInput {
-            key: key.into(),
-            input: InputKey {
-                place: place(source),
-                key: source_key.into(),
-                net: None,
-            },
-        }],
-        ..Filter::new()
+    let named_by = |arc: &str| GuardSummary::SameKey {
+        arcs: [side(arc, "courier"), side("courier", "name")],
     };
-    let filters: Vec<Option<&Filter>> = here
-        .iter()
-        .map(|edge| match edge {
-            EdgeInfo::Input { filter, .. } => filter.as_ref(),
-            _ => None,
-        })
+    let declared = vec![
+        ("Load".to_string(), Some(named_by("order"))),
+        ("Dispatch".to_string(), Some(named_by("call"))),
+    ];
+    let here: Vec<(String, Option<GuardSummary>)> = net
+        .transitions()
+        .map(|(_, info)| (info.name.to_string(), info.guard.map(GuardSummary::of)))
         .collect();
     assert_eq!(
-        filters,
-        [
-            Some(&by_input("name", "Orders", "courier")),
-            Some(&by_input("name", "Calls", "courier")),
-        ],
+        here, declared,
         "the net in process, as the conformance net declares it"
     );
+    let there: Vec<(String, Option<GuardSummary>)> = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|transition| (transition.name, transition.guard))
+            .collect()
+    });
+    assert_eq!(there, declared, "the same guards over the wire");
+
+    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    assert!(
+        here.iter()
+            .all(|arc| arc.input().is_none_or(|input| !input.filtered)),
+        "{here:?}"
+    );
+    let there = read(&mut app, |view| view.arcs());
     assert_eq!(there.len(), here.len(), "{there:?}");
-    for edge in &here {
-        assert!(there.contains(edge), "{edge:?} is not among {there:?}");
+    for arc in &here {
+        assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
+}
+
+/// The conformance net `kitchen` against the real process (protocol §11,
+/// §5.1): a weight of 3, a read of 2, a least of 2 and one of 1 with a
+/// filter, and two inhibitor arcs, the second of count 2 with a filter,
+/// read as the net in process declares them, names, filters and all, and
+/// each drawn as it declares.
+fn reads_the_kitchens_arcs(runner: &Runner) {
+    use petritype::Count;
+    use petritype_bevy::{ArcSummary, ArcView, ArcViewKind, InputArc, InputDoes};
+
+    let mut app = spawn_net(runner, "kitchen", json!({}));
+    if !live_or_skip(&mut app, "kitchen") {
+        return;
+    }
+    let net = nets::kitchen::kitchen(&Params::new()).expect("the net builds");
+    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let declared: Vec<(String, InputArc)> = here
+        .iter()
+        .filter_map(|arc| Some((arc.name().to_string(), arc.input()?)))
+        .collect();
+    let arc = |does, count| InputArc::new(does, count);
+    let (take, reads, inhibit) = (InputDoes::Take, InputDoes::Read, InputDoes::Inhibit);
+    let one = Count::One;
+    let expected = [
+        ("sign", arc(take, one)),
+        ("eggs", arc(take, Count::Number(3))),
+        ("recipes", arc(reads, Count::Number(2))),
+        ("closed", arc(inhibit, Count::Number(1))),
+        ("order", arc(take, one).with_filter()),
+        ("urgent", arc(inhibit, Count::Number(2)).with_filter()),
+        ("order", arc(take, one).with_filter()),
+        ("crates", arc(take, Count::All { at_least: 2 })),
+        ("food", arc(take, Count::All { at_least: 1 }).with_filter()),
+        ("notice", arc(take, one)),
+        ("staff", arc(reads, Count::All { at_least: 1 })),
+    ]
+    .map(|(name, arc)| (name.to_string(), arc));
+    assert_eq!(
+        declared, expected,
+        "the net in process, as the conformance net declares it"
+    );
+    // The same arcs over the wire, names, counts, leasts and filters all.
+    let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
+    assert_eq!(there.len(), here.len(), "{there:?}");
+    for arc in &here {
+        assert!(there.contains(arc), "{arc:?} is not among {there:?}");
+    }
+    // Each drawn as it declares.
+    let drawn: Vec<ArcViewKind> = expected
+        .iter()
+        .map(|(_, arc)| ArcViewKind::Input(*arc))
+        .collect();
+    wait_for(&mut app, "the kitchen's arcs drawn", move |app| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&ArcView, Without<InPane>>();
+        let kinds: Vec<ArcViewKind> = query.iter(app.world()).map(|arc| arc.kind).collect();
+        drawn.iter().all(|kind| kinds.contains(kind))
+    });
+}
+
+/// The kiln's input arcs, read as the net in process declares them and
+/// over the wire: `Load` takes a list of 2, `Fire` and `Sell` every pot
+/// with a least of 1, `Pack` a list of 1, its `pot`, beside one crate,
+/// which reaches and is drawn as any take of one, and `Throw` a list of 2
+/// lumps, for one time of its batch, and reads the wheel; drawn so, the
+/// list of 1 and the take of one token each as it declares.
+fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
+    use petritype::Count;
+    use petritype_bevy::{ArcSummary, ArcView, ArcViewKind, InputArc, InputDoes};
+
+    let mut app = spawn_net(runner, "kiln", json!({}));
+    if !live_or_skip(&mut app, "kiln") {
+        return;
+    }
+    let inputs = |arcs: &[ArcSummary]| -> Vec<(String, InputArc)> {
+        arcs.iter()
+            .filter_map(|arc| Some((arc.name().to_string(), arc.input()?)))
+            .collect()
+    };
+    let take = |count| InputArc::new(InputDoes::Take, count);
+    let (listed, one) = (take(Count::Number(1)), take(Count::One));
+    let every = take(Count::All { at_least: 1 });
+    let expected = [
+        ("pots", take(Count::Number(2))),
+        ("pots", every),
+        ("pot", listed),
+        ("crate", one),
+        ("pots", every),
+        ("lumps", take(Count::Number(2))),
+        ("wheel", InputArc::new(InputDoes::Read, Count::One)),
+    ]
+    .map(|(name, arc)| (name.to_string(), arc));
+    let net = nets::kiln::kiln(&Params::new()).expect("the net builds");
+    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    assert_eq!(inputs(&here), expected, "the net in process");
+    let there = inputs(&read(&mut app, |view| view.arcs()));
+    assert_eq!(there.len(), expected.len(), "{there:?}");
+    for arc in &expected {
+        assert!(there.contains(arc), "{arc:?} is not among {there:?}");
+    }
+    wait_for(&mut app, "the kiln's arcs drawn", move |app| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&ArcView, Without<InPane>>();
+        let kinds: Vec<ArcViewKind> = query.iter(app.world()).map(|arc| arc.kind).collect();
+        [listed, one]
+            .iter()
+            .all(|arc| kinds.contains(&ArcViewKind::Input(*arc)))
+    });
+}
+
+/// What a process loaded tells of each place's limits, its capacity, its
+/// minimum and, for a place with a capacity, its holding (protocol §5.1,
+/// §5.3), and of each transition held back by a limit (§5.2), as the same
+/// net built in process tells them before anything has happened; and the
+/// place `named` has the capacity `capacity`.
+fn assert_limits_as_in_process(app: &mut App, net: &Net, named: &str, capacity: Option<u32>) {
+    use petritype::NotEnabledReason;
+    use petritype_bevy::HoldingSummary;
+    let places = read(app, |view| view.places());
+    assert_eq!(places.len(), net.places().count(), "{places:?}");
+    for place in &places {
+        let (_, info) = net
+            .places()
+            .find(|(id, _)| *id == place.id)
+            .expect("a place of the net");
+        let holding = net.holding(place.id);
+        assert_eq!(
+            (place.capacity, place.minimum, place.holding),
+            (
+                info.capacity,
+                info.minimum,
+                info.capacity
+                    .map(|_| HoldingSummary::new(holding.out, holding.coming))
+            ),
+            "{}",
+            place.name
+        );
+    }
+    assert!(
+        places
+            .iter()
+            .any(|place| place.name == named && place.capacity == capacity),
+        "{places:?}"
+    );
+    for transition in read(app, |view| view.transitions()) {
+        let by_a_limit = matches!(
+            net.why_held_back(transition.id),
+            Some(
+                NotEnabledReason::KeepsMinimum { .. }
+                    | NotEnabledReason::NoRoom { .. }
+                    | NotEnabledReason::NoRoomInCarriedNet { .. }
+            )
+        );
+        assert_eq!(
+            transition.held_back.is_some(),
+            by_a_limit,
+            "{}",
+            transition.name
+        );
+    }
+}
+
+/// The conformance net `depot` against the real process (protocol §11,
+/// §13): every arc read as the net in process declares it, filters and
+/// all, among them a comparison with a net parameter, `all_of`, `one_of` on
+/// an inhibitor arc, a designer's filter by its name and a filter over all;
+/// `Dock`'s keys with their kinds, `courier` one that may be absent. Then a
+/// parcel injected with no courier and one with a courier: the first's keys
+/// leave `courier` off, `absent` keeps it and `present` does not, here, in a
+/// query the process answers and in a projection; and stepped to `Held`,
+/// its keys, told by the firing, still leave it off.
+fn reads_the_depots_filters_and_keys(runner: &Runner) {
+    use petritype::{Filter, KeyKind, KeyValue, Parameter, Query};
+    use petritype_bevy::{ArcSummary, FilterSummary, KeySummary};
+
+    let mut app = spawn_net(runner, "depot", json!({}));
+    if !live_or_skip(&mut app, "depot") {
+        return;
+    }
+    let net = nets::depot::depot(&Params::new()).expect("the net builds");
+    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
+    assert_eq!(there.len(), here.len(), "{there:?}");
+    for arc in &here {
+        assert!(there.contains(arc), "{arc:?} is not among {there:?}");
+    }
+    assert_limits_as_in_process(&mut app, &net, "Crane", Some(5));
+    // The filters as the conformance net declares them, read from the wire.
+    let filter_of = |transition: &str, arc: &str| -> Option<FilterSummary> {
+        let transition = net
+            .transitions()
+            .find(|(_, info)| info.name == transition)
+            .map(|(id, _)| id)
+            .expect("a transition of the net");
+        there.iter().find_map(|summary| match summary {
+            ArcSummary::Input {
+                name,
+                transition: t,
+                filter,
+                ..
+            } if *t == transition && name == arc => Some(filter.clone()),
+            _ => None,
+        })?
+    };
+    let limit = || Parameter::named("limit");
+    for (transition, arc, filter) in [
+        (
+            "weigh_heavy",
+            "parcel",
+            FilterSummary::of(&Filter::greater_than("weight", limit())),
+        ),
+        (
+            "weigh_light",
+            "parcel",
+            FilterSummary::of(&Filter::all_of([
+                Filter::at_most("weight", limit()),
+                Filter::present("courier"),
+            ])),
+        ),
+        (
+            "lift",
+            "parcels",
+            FilterSummary::OverAll {
+                name: "two_heaviest".into(),
+            },
+        ),
+        (
+            "load_truck",
+            "rush",
+            FilterSummary::of(&Filter::one_of("zone", [7, 9])),
+        ),
+        (
+            "claim",
+            "parcel",
+            FilterSummary::Function {
+                name: "even_zone".into(),
+            },
+        ),
+    ] {
+        assert_eq!(
+            filter_of(transition, arc),
+            Some(filter),
+            "{transition} {arc}"
+        );
+    }
+
+    // The keys with their kinds, as the net in process declares them.
+    let dock = place_named(&mut app, "Dock");
+    let held = place_named(&mut app, "Held");
+    let keys = app
+        .world_mut()
+        .run_system_once(move |net: NetReader| net.view().place(dock).map(|place| place.keys))
+        .expect("the reader runs");
+    let declared = [
+        KeySummary::new("weight", KeyKind::Float, false),
+        KeySummary::new("zone", KeyKind::Int, false),
+        KeySummary::new("courier", KeyKind::Str, true),
+    ];
+    assert_eq!(keys.as_deref(), Some(&declared[..]));
+    let in_process: Vec<KeySummary> = net
+        .places()
+        .find(|(id, _)| *id == dock)
+        .map(|(_, info)| {
+            info.keys
+                .iter()
+                .map(|key| KeySummary::new(key.name, key.kind, key.optional))
+                .collect()
+        })
+        .expect("the dock");
+    assert_eq!(in_process, declared);
+
+    // Two parcels at the dock, the first with no courier.
+    let parcel = |id: &str, courier: Option<&str>| json!({"id": id, "weight": 12.5, "zone": 2, "courier": courier});
+    for (n, token) in [parcel("p1", None), parcel("p2", Some("Ada"))]
+        .into_iter()
+        .enumerate()
+    {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request("inject", json!({"place": "Dock", "token": token}))
+            .expect("sent");
+        wait_for(&mut app, "the parcel at the dock", move |app| {
+            count_in(app, dock) == n + 1
+        });
+    }
+    let parcels = listed(&mut app, dock);
+    let keys_of = |app: &mut App, place: PlaceId, token: TokenId| {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| {
+                net.view().keys(place, token).map(|keys| {
+                    keys.iter()
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .expect("the reader runs")
+    };
+    let unclaimed = keys_of(&mut app, dock, parcels[0]).expect("keys");
+    assert_eq!(
+        unclaimed,
+        [
+            ("weight".to_string(), KeyValue::Float(12.5)),
+            ("zone".to_string(), KeyValue::Int(2)),
+        ],
+        "the courier left off"
+    );
+    assert_eq!(
+        keys_of(&mut app, dock, parcels[1])
+            .expect("keys")
+            .last()
+            .cloned(),
+        Some(("courier".to_string(), KeyValue::from("Ada")))
+    );
+    let judged = |app: &mut App, query: Query| {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| {
+                let view = net.view();
+                view.tokens(dock)
+                    .into_iter()
+                    .map(|token| view.matches(&query, dock, token))
+                    .collect::<Vec<bool>>()
+            })
+            .expect("the reader runs")
+    };
+    assert_eq!(
+        judged(&mut app, Query::from(Filter::absent("courier"))),
+        [true, false]
+    );
+    assert_eq!(
+        judged(&mut app, Query::from(Filter::present("courier"))),
+        [false, true]
+    );
+    assert_eq!(
+        judged(&mut app, Query::from(Filter::not_equal("courier", "Ada"))),
+        [true, false],
+        "a missing key is equal to nothing"
+    );
+
+    // A query the process answers: the unclaimed parcel alone.
+    app.world_mut().resource_mut::<RemoteNet>().query(
+        &Query::from(Filter::absent("courier")).in_places([dock]),
+        10,
+    );
+    wait_for(&mut app, "the query's answer", |app| {
+        remote(app).query_answer().is_some()
+    });
+    let answer = remote(&app).query_answer().expect("an answer").clone();
+    assert_eq!(answer.count, 1);
+    assert_eq!(
+        (answer.matches[0].place, answer.matches[0].token),
+        (dock, parcels[0])
+    );
+    assert_eq!(answer.matches[0].keys.get("courier"), None);
+
+    // Projected through `present`: the process tells of the parcel with a
+    // courier alone, and counts both.
+    {
+        let mut filter = app.world_mut().resource_mut::<TokenFilter>();
+        filter.query = Query::from(Filter::present("courier"));
+        filter.projected = true;
+    }
+    let claimed = parcels[1];
+    wait_for(&mut app, "the projection", move |app| {
+        remote(app).is_projected()
+            && listed(app, dock) == [claimed]
+            && read(app, |view| view.projected_matching(PlaceId::new(0))) == Some(1)
+    });
+    assert_eq!(count_in(&mut app, dock), 2);
+    {
+        let mut filter = app.world_mut().resource_mut::<TokenFilter>();
+        filter.clear();
+        filter.projected = false;
+    }
+    let both = parcels.clone();
+    wait_for(&mut app, "both parcels again", move |app| {
+        !remote(app).is_projected() && listed(app, dock) == both
+    });
+
+    // Stepped until `hold` takes the parcel with no courier to `Held`
+    // (each runner chooses among what is enabled in its own order): its
+    // keys there, as the firing tells them, still leave the courier off.
+    let mut step = step_over_the_pipe();
+    for _ in 0..4 {
+        if count_in(&mut app, held) == 1 {
+            break;
+        }
+        step(&mut app);
+    }
+    let in_held = listed(&mut app, held);
+    assert_eq!(in_held.len(), 1, "the unclaimed parcel held");
+    let keys = keys_of(&mut app, held, in_held[0]).expect("keys");
+    assert!(keys.iter().all(|(name, _)| name != "courier"), "{keys:?}");
+    assert_eq!(keys.len(), 2, "{keys:?}");
 }
 
 /// The places of the conformance net `roll-call` (protocol §11), in
 /// declaration order, which is the order of their ids.
-const ROLL_CALL_PLACES: [&str; 5] = ["Barracks", "Calls", "Checks", "Inspections", "Roll"];
+const ROLL_CALL_PLACES: [&str; 6] = [
+    "Barracks",
+    "Calls",
+    "Checks",
+    "Inspections",
+    "Dismissals",
+    "Roll",
+];
 
 /// The conformance net `roll-call` against the real process (protocol §11,
-/// §5.1): `Call the Roll` reads every squad in `Barracks`, `Check the
+/// §5.1, §5.2): `Call the Roll` reads every squad in `Barracks`, `Check the
 /// Front` the front one, and `Inspect` the one led by the leader the
-/// inspection it takes names. Every edge reads as the net in process has
-/// it, each read edge drawn with its kind. Then a call, `"Sarge"`,
+/// inspection it takes names, which its `same_key` guard says; `Dismiss`
+/// takes one. Every arc reads as the net in process has it, each read arc
+/// drawn with its kind, and so does the guard, and each transition's
+/// auto-concurrency, 2 for `Check the Front`, and priority, 1 for
+/// `Dismiss`. Then a call, `"Sarge"`,
 /// injected and one step: `Call the Roll` fires, taking the call alone and
-/// writing the roll line of both squads; the squads stay in `Barracks`, ids
-/// and all, and no event names one.
-fn reads_the_roll_calls_read_edges(runner: &Runner) {
-    use petritype::{Clause, EdgeInfo, EdgeKind, Filter, InputKey};
-    use petritype_bevy::{EdgeView, EdgeViewKind};
+/// writing the roll line of both squads; its launch lists the squads as
+/// read, they stay in `Barracks`, ids and all, and no event moves one.
+/// Two checks injected give `Check the Front` an enabling degree of 2 over
+/// the wire, as in process; last, a dismissal makes `Dismiss` firable, and
+/// the check, enabled still, is held back and drawn as one that cannot
+/// fire now.
+fn reads_the_roll_calls_read_arcs(runner: &Runner) {
+    use petritype::{ArcKey, Count};
+    use petritype_bevy::{
+        ArcSummary, ArcView, ArcViewKind, FilterSummary, GuardSummary, InputArc, InputDoes,
+        PrioritySummary, TransitionState, TransitionView,
+    };
 
     let mut app = spawn_net(runner, "roll-call", json!({}));
     if !live_or_skip(&mut app, "roll-call") {
@@ -2824,55 +3729,132 @@ fn reads_the_roll_calls_read_edges(runner: &Runner) {
     let place = |name: &str| net.place_named(name).expect("a place of the net");
     let (barracks, calls, roll) = (place("Barracks"), place("Calls"), place("Roll"));
 
-    // The read edges of the net in process, as the conformance net
-    // declares them, and every edge read from the process as they are.
-    let here: Vec<EdgeInfo> = net.edges().collect();
-    let readers: Vec<(EdgeKind, Option<&Filter>)> = here
+    // The read arcs of the net in process, as the conformance net
+    // declares them, and every arc read from the process as they are.
+    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let readers: Vec<(InputArc, Option<&FilterSummary>)> = here
         .iter()
-        .filter_map(|edge| match edge {
-            EdgeInfo::Input {
-                place,
-                kind,
-                filter,
-                ..
-            } if *place == barracks => Some((*kind, filter.as_ref())),
+        .filter_map(|arc| match arc {
+            ArcSummary::Input { place, filter, .. } if *place == barracks => {
+                Some((arc.input()?, filter.as_ref()))
+            }
             _ => None,
         })
         .collect();
-    let by_leader = Filter {
-        clauses: vec![Clause::IsInput {
-            key: "leader".into(),
-            input: InputKey {
-                place: place("Inspections"),
-                key: "leader".into(),
-                net: None,
-            },
-        }],
-        ..Filter::new()
-    };
+    let read_one = InputArc::new(InputDoes::Read, Count::One);
+    let read_all = InputArc::new(InputDoes::Read, Count::All { at_least: 0 });
+    let take_one = InputArc::new(InputDoes::Take, Count::One);
     assert_eq!(
         readers,
         [
-            (EdgeKind::ReadAll, None),
-            (EdgeKind::Read, None),
-            (EdgeKind::ReadWhere, Some(&by_leader)),
+            (read_all, None),
+            (read_one, None),
+            (read_one, None),
+            (take_one, None)
         ],
         "the net in process, as the conformance net declares it"
     );
-    let there = read(&mut app, |view| view.edges());
+    // The same arcs over the wire, names and all.
+    let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
     assert_eq!(there.len(), here.len(), "{there:?}");
-    for edge in &here {
-        assert!(there.contains(edge), "{edge:?} is not among {there:?}");
+    for arc in &here {
+        assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
-    // Each drawn with its kind.
-    let reads = [EdgeKind::Read, EdgeKind::ReadWhere, EdgeKind::ReadAll].map(EdgeViewKind::Input);
-    wait_for(&mut app, "the read edges drawn", move |app| {
+    // `Inspect`'s guard, in process and over the wire, its arcs in the
+    // order written.
+    let side = |arc: &str| ArcKey {
+        arc: arc.into(),
+        key: "leader".into(),
+    };
+    let by_leader = Some(GuardSummary::SameKey {
+        arcs: [side("inspection"), side("squad")],
+    });
+    let guard = net
+        .transitions()
+        .find(|(_, info)| info.name == "Inspect")
+        .and_then(|(_, info)| info.guard.map(GuardSummary::of));
+    assert_eq!(guard, by_leader, "the net in process");
+    let guard = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .find(|transition| transition.name == "Inspect")
+            .and_then(|transition| transition.guard)
+    });
+    assert_eq!(guard, by_leader, "the same guard over the wire");
+    // Each transition's auto-concurrency, in process and over the wire.
+    let declared = [
+        ("Call the Roll", Some(1)),
+        ("Check the Front", Some(2)),
+        ("Inspect", Some(1)),
+        ("Dismiss", Some(1)),
+        ("Muster", Some(1)),
+    ];
+    let here: Vec<(String, Option<u32>)> = net
+        .transitions()
+        .map(|(_, info)| (info.name.to_string(), Some(info.auto_concurrency)))
+        .collect();
+    let there: Vec<(String, Option<u32>)> = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|t| (t.name, t.auto_concurrency))
+            .collect()
+    });
+    let declared = declared.map(|(name, n)| (name.to_string(), n));
+    assert_eq!(here, declared, "the net in process");
+    assert_eq!(there, declared, "over the wire");
+    // Each transition's priority as declared, 1 for `Dismiss`, the
+    // default for the readers, and `Muster`'s function, in process and
+    // over the wire.
+    let declared: Vec<(String, Option<PrioritySummary>)> = [
+        ("Call the Roll", 0.0),
+        ("Check the Front", 0.0),
+        ("Inspect", 0.0),
+        ("Dismiss", 1.0),
+    ]
+    .map(|(name, n)| (name.to_string(), Some(PrioritySummary::Number(n))))
+    .into_iter()
+    .chain([(
+        "Muster".to_string(),
+        Some(PrioritySummary::Function {
+            name: "rank".into(),
+        }),
+    )])
+    .collect();
+    let here: Vec<(String, Option<PrioritySummary>)> = net
+        .transitions()
+        .map(|(_, info)| {
+            (
+                info.name.to_string(),
+                Some(PrioritySummary::of(info.priority)),
+            )
+        })
+        .collect();
+    let there: Vec<(String, Option<PrioritySummary>)> = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|t| (t.name, t.priority))
+            .collect()
+    });
+    assert_eq!(here, declared, "the net in process");
+    assert_eq!(there, declared, "over the wire");
+    // Each drawn as it declares, `Inspect`'s plain: its guard pairs it,
+    // and no filter dashes it.
+    let reads = [read_one, read_all].map(ArcViewKind::Input);
+    wait_for(&mut app, "the read arcs drawn", move |app| {
         let mut query = app
             .world_mut()
-            .query_filtered::<&EdgeView, Without<InPane>>();
-        let drawn: Vec<EdgeViewKind> = query.iter(app.world()).map(|edge| edge.kind).collect();
+            .query_filtered::<&ArcView, Without<InPane>>();
+        let drawn: Vec<ArcViewKind> = query.iter(app.world()).map(|arc| arc.kind).collect();
         reads.iter().all(|kind| drawn.contains(kind))
     });
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&ArcView, Without<InPane>>();
+    let dashed = query
+        .iter(app.world())
+        .filter(|arc| matches!(arc.kind, ArcViewKind::Input(input) if input.filtered))
+        .count();
+    assert_eq!(dashed, 0, "no arc of the roll call has a filter");
 
     // A roll called: the call taken, the squads read where they are.
     let squads = listed(&mut app, barracks);
@@ -2884,7 +3866,7 @@ fn reads_the_roll_calls_read_edges(runner: &Runner) {
     let mut step = step_over_the_pipe();
     step(&mut app);
     wait_for(&mut app, "the roll line", move |app| {
-        step_phase(app) == StepPhase::Ready && count_in(app, roll) == 1
+        step_phase(app) == FirePhase::Ready && count_in(app, roll) == 1
     });
     assert_eq!(values(&mut app, roll), ["Sarge: Ada 2, Cy 1"]);
     assert_eq!(
@@ -2892,27 +3874,63 @@ fn reads_the_roll_calls_read_edges(runner: &Runner) {
         squads,
         "the squads, ids and all"
     );
-    // The firing, in one piece or in two, took the call alone.
+    // The firing, launched and landed as every firing is, took the call
+    // alone and read the squads where they lie.
     let events = &app.world().resource::<Seen>().0[seen..];
-    let taken: Vec<&[(PlaceId, TokenId)]> = events
+    let launched: Vec<&[petritype::InputToken]> = events
         .iter()
         .filter_map(|event| match event {
-            Event::Fired { consumed, .. } | Event::Launched { consumed, .. } => Some(&consumed[..]),
+            Event::Launched {
+                tokens: Some(tokens),
+                ..
+            } => Some(&tokens[..]),
             _ => None,
         })
         .collect();
-    assert_eq!(taken, [&[(calls, call[0])][..]], "the call alone taken");
-    let names_a_squad = |event: &Event| match event {
-        Event::Fired {
-            consumed, produced, ..
-        } => consumed
+    assert_eq!(launched.len(), 1, "one launch: {events:?}");
+    let doing = |does: petritype::Does| -> Vec<(PlaceId, TokenId)> {
+        launched[0]
             .iter()
-            .chain(produced)
-            .any(|(place, _)| *place == barracks),
-        Event::Launched { consumed, .. } | Event::Failed { consumed, .. } => {
-            consumed.iter().any(|(place, _)| *place == barracks)
+            .filter(|token| token.does == does)
+            .map(|token| (token.place, token.id))
+            .collect()
+    };
+    assert_eq!(
+        doing(petritype::Does::Take),
+        [(calls, call[0])],
+        "the call alone taken"
+    );
+    assert_eq!(
+        doing(petritype::Does::Read),
+        squads
+            .iter()
+            .map(|squad| (barracks, *squad))
+            .collect::<Vec<_>>(),
+        "every squad read"
+    );
+    let told: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Launched { .. } => Some("launched"),
+            Event::Landed { .. } => Some("landed"),
+            Event::Failed { .. } => Some("failed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, ["launched", "landed"], "{events:?}");
+    let moves_a_squad = |event: &Event| match event {
+        Event::Launched {
+            tokens: Some(tokens),
+            ..
+        } => tokens
+            .iter()
+            .any(|token| token.place == barracks && token.does != petritype::Does::Read),
+        Event::Landed {
+            produced: placed, ..
         }
-        Event::Distributed { produced, .. } => produced.iter().any(|(place, _)| *place == barracks),
+        | Event::Failed {
+            put_back: placed, ..
+        } => placed.iter().any(|token| token.place == barracks),
         Event::Added { place, .. }
         | Event::Removed { place, .. }
         | Event::Mutated { place, .. }
@@ -2920,9 +3938,75 @@ fn reads_the_roll_calls_read_edges(runner: &Runner) {
         _ => false,
     };
     assert!(
-        !events.iter().any(names_a_squad),
-        "no event names a squad: {events:?}"
+        !events.iter().any(moves_a_squad),
+        "no event moves a squad: {events:?}"
     );
+
+    // Two checks waiting: `Check the Front` could start both at once, as
+    // the net in process says, and `enabled` tells it so.
+    let checks = place("Checks");
+    let check = net
+        .transitions()
+        .find(|(_, info)| info.name == "Check the Front")
+        .map(|(id, _)| id)
+        .expect("Check the Front");
+    inject(&mut app, checks, "Ada");
+    inject(&mut app, checks, "Cy");
+    let mut here = net;
+    let to_checks = here
+        .place_ref::<String>("Checks")
+        .expect("Checks holds strings");
+    here.put(to_checks, "Ada".to_string());
+    here.put(to_checks, "Cy".to_string());
+    assert_eq!(here.enabling_degree(check), 2, "in process");
+    let told = |app: &mut App| {
+        read(app, |view| {
+            let check = view
+                .transitions()
+                .into_iter()
+                .find(|t| t.name == "Check the Front")?;
+            Some((
+                check.enabling_degree,
+                check.waiting_for_free_token,
+                view.enabled().contains(&check.id),
+            ))
+        })
+    };
+    wait_for(&mut app, "Check the Front at degree 2", move |app| {
+        told(app) == Some((2, false, true))
+    });
+
+    // A dismissal waiting: `Dismiss`, of priority 1, is firable and holds
+    // `Check the Front` back, still enabled at degree 2, as in process; the
+    // check is drawn waiting, enabled and not launching.
+    let dismiss = here
+        .transitions()
+        .find(|(_, info)| info.name == "Dismiss")
+        .map(|(id, _)| id)
+        .expect("Dismiss");
+    let dismissals = here.place_named("Dismissals").expect("Dismissals");
+    inject(&mut app, dismissals, "Sarge");
+    let to_dismissals = here
+        .place_ref::<String>("Dismissals")
+        .expect("Dismissals holds strings");
+    here.put(to_dismissals, "Sarge".to_string());
+    assert_eq!(here.firable(), Ok(vec![dismiss]), "in process");
+    assert!(here.is_enabled(check), "in process, enabled all the same");
+    wait_for(&mut app, "Dismiss firable over the wire", move |app| {
+        read(app, |view| view.firable()) == [dismiss]
+    });
+    assert_eq!(told(&mut app), Some((2, false, true)), "still enabled");
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&TransitionView, Without<InPane>>();
+    let mut drawn = |id| {
+        query
+            .iter(app.world())
+            .find(|view| view.id == id)
+            .map(|view| view.state)
+    };
+    assert_eq!(drawn(check), Some(TransitionState::Waiting), "outranked");
+    assert_eq!(drawn(dismiss), Some(TransitionState::Enabled));
 }
 
 /// The places of the conformance net `trays` (protocol §11), in
@@ -2946,21 +4030,88 @@ fn dotted(app: &mut App, pane: Option<Entity>) -> HashSet<PlaceId> {
         .collect()
 }
 
+/// One arrow of a reach as the canvas draws it: its transition, its cell,
+/// how it is drawn, whether it goes into the cell, and its fan.
+type ReachDrawn = (TransitionId, String, ArcViewKind, bool, Fan);
+
+/// The canvas's cells of `place`, in the order spawned, which is the
+/// layout's, each at the layout's centre for it, and every arrow of a
+/// reach drawn on the canvas, in order, each checked to join its own
+/// transition's entity and its cell's.
+fn reaches_drawn(app: &mut App, place: PlaceId) -> (Vec<String>, Vec<ReachDrawn>) {
+    use petritype_bevy::{ReachArrow, ReachCellView, ViewIndex};
+
+    let world = app.world_mut();
+    let index = world.resource::<ViewIndex>();
+    let (cells, reaches, transitions) = (
+        index.cells.clone(),
+        index.reaches.clone(),
+        index.transitions.clone(),
+    );
+    let layout = &world.resource::<LayoutRes>().0;
+    let mut named: Vec<String> = Vec::new();
+    for drawn in layout.reach_cells(place) {
+        let Some(&entity) = cells.get(&(place, drawn.name.clone())) else {
+            continue;
+        };
+        let at = world.get::<Transform>(entity).expect("placed").translation;
+        let view = world.get::<ReachCellView>(entity).expect("a cell");
+        assert_eq!(
+            (view.place, view.name.as_str()),
+            (place, drawn.name.as_str())
+        );
+        assert_eq!(
+            (at.x, at.y),
+            (drawn.centre.x, drawn.centre.y),
+            "{}",
+            drawn.name
+        );
+        named.push(drawn.name.clone());
+    }
+    let arrows = reaches
+        .iter()
+        .map(|&entity| {
+            let reach = world.get::<ReachArrow>(entity).expect("an arrow");
+            let cell = cells[&(reach.place, reach.cell.clone())];
+            let at = transitions[&reach.transition];
+            let into = reach.arrow.to == cell;
+            assert_eq!(
+                (reach.arrow.from, reach.arrow.to),
+                if into { (at, cell) } else { (cell, at) },
+                "{reach:?}"
+            );
+            (
+                reach.transition,
+                reach.cell.clone(),
+                reach.arrow.kind,
+                into,
+                reach.arrow.fan,
+            )
+        })
+        .collect();
+    (named, arrows)
+}
+
 /// The conformance net `trays` against the real process (protocol §11,
 /// §5.1): `Hand Over` takes an order and hands it into the front unit's
-/// `Orders In`, and `Collect` takes the unit's shots from `Shots Out` into
-/// `Reports`, each a mutate edge on `Field` that names the port it
-/// reaches. Every edge reads as the net in process has it, the two reaches
-/// among them, and each is drawn with them. `Orders`, where the order is
-/// injected, is the trays' one port. The unit's net, read by its nested id
+/// `Orders In`, `Collect` takes the unit's shots from `Shots Out` into
+/// `Reports`, and `Change Order` removes the order in `Orders In` as it
+/// moves a change in, each taking the unit from `Field` through an arc
+/// that names the port it reaches and passing it on back. Every arc reads
+/// as the Rust net in process has it, the three reaches among them with
+/// what each body puts and removes, and each is drawn at `Field`'s cells,
+/// an arrow into a cell for each put and one out of it for each removal,
+/// the taking arcs drawn as any take. `Orders`,
+/// where the order is injected, and `Changes` are the trays' ports. The
+/// unit's net, read by its nested id
 /// on the canvas and in the side panel, has its two ports dotted. Then an
 /// order, `"Hold the bridge"`, injected and three steps, the
 /// panel showing the unit: `Hand Over` puts it in the unit's `Orders In`,
 /// the unit's `Fire` shoots it into `Shots Out`, inner first, and
 /// `Collect` writes the shot to `Reports`.
 fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
-    use petritype::{EdgeInfo, EdgeKind};
-    use petritype_bevy::{EdgeReach, EdgeView};
+    use petritype::{Count, OutputCount, Removal};
+    use petritype_bevy::{ArcSummary, ArcView, InputArc, InputDoes, ReachSummary};
 
     let mut app = spawn_net(runner, "trays", json!({}));
     if !live_or_skip(&mut app, "trays") {
@@ -2971,54 +4122,145 @@ fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
     let (orders, field, reports) = (place("Orders"), place("Field"), place("Reports"));
     let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
 
-    // The edges on `Field` of the net in process, as the conformance net
-    // declares them, and every edge read from the process as they are.
-    let here: Vec<EdgeInfo> = net.edges().collect();
-    let on_field: Vec<(EdgeKind, Vec<String>)> = here
+    // The arcs on `Field` of the net in process, as the conformance net
+    // declares them, and every arc read from the process as they are.
+    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let reaching = InputArc::new(InputDoes::Take, Count::One);
+    let on_field: Vec<(InputArc, Vec<ReachSummary>)> = here
         .iter()
-        .filter_map(|edge| match edge {
-            EdgeInfo::Input {
-                place,
-                kind,
-                reaches,
-                ..
-            } if *place == field => Some((*kind, reaches.clone())),
+        .filter_map(|arc| match arc {
+            ArcSummary::Input { place, reaches, .. } if *place == field => {
+                Some((arc.input()?, reaches.clone()))
+            }
             _ => None,
         })
         .collect();
     assert_eq!(
         on_field,
         [
-            (EdgeKind::Mutate, names(&["Orders In"])),
-            (EdgeKind::Mutate, names(&["Shots Out"])),
+            (
+                reaching,
+                vec![ReachSummary::new(
+                    "Orders In",
+                    Some(OutputCount::AsManyAs("order".into())),
+                    Some("order".into()),
+                    None
+                )]
+            ),
+            (
+                reaching,
+                vec![ReachSummary::new(
+                    "Shots Out",
+                    None,
+                    None,
+                    Some(Removal::Range {
+                        at_least: 1,
+                        at_most: None
+                    })
+                )]
+            ),
+            (
+                reaching,
+                vec![ReachSummary::new(
+                    "Orders In",
+                    Some(OutputCount::AsManyAs("change".into())),
+                    Some("change".into()),
+                    Some(Removal::Exactly(1))
+                )]
+            ),
         ],
-        "the net in process, as the conformance net declares it"
+        "the net in process, as the conformance net declares it: Hand Over passes the order \
+         on into the unit's net and removes none there, Collect removes at least one shot and \
+         puts none, and Change Order removes one order as it passes the change on"
     );
-    let there = read(&mut app, |view| view.edges());
+    // The same arcs over the wire, names, numbers and removals and all.
+    let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
     assert_eq!(there.len(), here.len(), "{there:?}");
-    for edge in &here {
-        assert!(there.contains(edge), "{edge:?} is not among {there:?}");
+    for arc in &here {
+        assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
-    // Each drawn with its reach, and no other edge with one.
-    let drawn = names(&["Orders In", "Shots Out"]);
+    assert_limits_as_in_process(&mut app, &net, "Orders", Some(1));
+    // Drawn at `Field`'s two cells, `Orders In` and `Shots Out`, where the
+    // layout puts them: an arrow from `Hand Over` into `Orders In` for the
+    // order it puts there; one out of `Shots Out` to `Collect`, a filled
+    // square at the cell for its one or more; and from `Change Order` one
+    // into `Orders In` and one out of it for the one it removes, fanned
+    // apart. Each taking arc is drawn as a take of one.
+    let transition = |name: &str| net.transition_named(name).expect("a transition");
+    let (hand_over, collect, change) = (
+        transition("Hand Over"),
+        transition("Collect"),
+        transition("Change Order"),
+    );
+    let put = ArcViewKind::Output;
+    let removes = |count| ArcViewKind::Input(InputArc::new(InputDoes::Take, count));
+    let fan = |nth, count| Fan { nth, count };
+    let expected = vec![
+        (hand_over, "Orders In".to_string(), put, true, Fan::LONE),
+        (
+            collect,
+            "Shots Out".to_string(),
+            removes(Count::All { at_least: 1 }),
+            false,
+            Fan::LONE,
+        ),
+        (change, "Orders In".to_string(), put, true, fan(0, 2)),
+        (
+            change,
+            "Orders In".to_string(),
+            removes(Count::One),
+            false,
+            fan(0, 2),
+        ),
+    ];
     wait_for(&mut app, "the reaches drawn", move |app| {
-        let mut query = app
-            .world_mut()
-            .query_filtered::<&EdgeReach, (With<EdgeView>, Without<InPane>)>();
-        let mut reaches: Vec<String> = query
-            .iter(app.world())
-            .flat_map(|reach| reach.0.clone())
-            .collect();
-        reaches.sort();
-        reaches == drawn
+        reaches_drawn(app, field) == (names(&["Orders In", "Shots Out"]), expected.clone())
     });
+    // `Orders In`, named by `Hand Over` before `Field` and by `Change
+    // Order` after it, beside its circle, to its right top down; `Shots
+    // Out`, named by `Collect` alone, after it, under it. Each has room for
+    // its name, where the canvas draws it.
+    {
+        let layout = &app.world().resource::<LayoutRes>().0;
+        let (at, r) = (
+            layout.position_of_place(field).expect("placed"),
+            layout.place_radius,
+        );
+        let cell = |name: &str| layout.reach_cell(field, name).expect("a cell");
+        let (orders_in, shots_out) = (cell("Orders In"), cell("Shots Out"));
+        assert!(
+            orders_in.centre.x - orders_in.radius > at.x + r
+                && (orders_in.centre.y - at.y).abs() < r,
+            "Orders In beside Field: {orders_in:?}, Field at {at:?}"
+        );
+        assert!(
+            shots_out.centre.y + shots_out.radius < at.y - r
+                && (shots_out.centre.x - at.x).abs() < r,
+            "Shots Out under Field: {shots_out:?}, Field at {at:?}"
+        );
+        assert!(
+            orders_in.label.is_some() && shots_out.label.is_some(),
+            "each named"
+        );
+    }
+    let mut query = app
+        .world_mut()
+        .query_filtered::<&ArcView, Without<InPane>>();
+    let takes = query
+        .iter(app.world())
+        .filter(|arc| arc.kind == ArcViewKind::Input(reaching))
+        .count();
+    assert_eq!(
+        takes, 5,
+        "Orders', Changes' and Field's three, the reaching arcs drawn as any take of one"
+    );
     let outer = read(&mut app, |view| view.places());
     let ports: Vec<&str> = outer
         .iter()
         .filter(|place| place.port)
         .map(|place| place.name.as_str())
         .collect();
-    assert_eq!(ports, ["Orders"], "the trays' one port: {outer:?}");
+    assert_eq!(ports, ["Orders", "Changes"], "the trays' ports: {outer:?}");
 
     // The unit's net on the canvas, its two ports dotted, and back up.
     let unit = listed(&mut app, field)[0];
@@ -3085,8 +4327,8 @@ fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
     );
     assert_eq!(
         dotted(&mut app, None),
-        HashSet::from([orders]),
-        "the trays' one port"
+        HashSet::from([orders, place("Changes")]),
+        "the trays' two ports"
     );
 
     // An order handed over, shot inside the unit, and collected.
@@ -3110,14 +4352,14 @@ fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
     );
 }
 
-/// What the reader says of a net that is closed, and of one declared
-/// open: `(is_closed, is_open)`.
-const CLOSED: (bool, bool) = (true, false);
-const OPEN: (bool, bool) = (false, true);
+/// What the reader says of a net that is encapsulated, and of one declared
+/// exposed: `(is_encapsulated, is_exposed)`.
+const ENCAPSULATED: (bool, bool) = (true, false);
+const EXPOSED: (bool, bool) = (false, true);
 
-/// `(is_closed, is_open)` of the net the canvas shows.
-fn closed_and_open(app: &mut App) -> (bool, bool) {
-    read(app, |view| (view.is_closed(), view.is_open()))
+/// `(is_encapsulated, is_exposed)` of the net the canvas shows.
+fn encapsulated_and_exposed(app: &mut App) -> (bool, bool) {
+    read(app, |view| (view.is_encapsulated(), view.is_exposed()))
 }
 
 /// An `inject` of the string `value` into `place` of the net `path` names,
@@ -3135,17 +4377,18 @@ fn inject_by_path(app: &mut App, path: &Value, place: &str, value: &str) {
 
 /// The conformance net `post-office` against the real process (protocol
 /// §11, §5.1, §6.4, §12.7): `Posts` holds a `Post`, which marks its `Inbox`
-/// a port and so is closed, and an `Open Post`, the same declared open; the
-/// office itself marks no port and declares itself open, so that a host's
-/// `inject` reaches the posts inside it. Each post's
-/// net, read by its nested id as the viewer reads every token's net, says
-/// so on the canvas, in a peek and, for the closed one, in the side panel,
+/// a port and so is encapsulated, and an `Exposed Post`, the same declared
+/// exposed; the office itself marks no port and declares itself exposed,
+/// so that a host's `inject` reaches the posts inside it. Each post's net,
+/// read by its nested id as the viewer reads every token's net, says so on
+/// the canvas, in a peek and, for the encapsulated one, in the side panel,
 /// as the net in process has them. Then `Deliver` puts the letter into the
-/// closed post's `Inbox`; a host's `inject` by the post's path lands at
+/// encapsulated post's `Inbox`; a host's `inject` by the post's path lands at
 /// that port, is refused at its `Ledger` with nothing told, and lands at
-/// the open post's `Ledger`; and `Forge`, which writes a forgery into the
-/// closed post's `Ledger`, fails and, restoring nothing, loses the post.
-fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
+/// the exposed post's `Ledger`; and `Forge`, which writes a forgery into the
+/// encapsulated post's `Ledger`, fails, and the forgery and the post are back
+/// where they were, the post's net as it stood.
+fn shows_the_encapsulated_post_and_the_exposed_one(runner: &Runner) {
     let mut app = spawn_net(runner, "post-office", json!({}));
     if !live_or_skip(&mut app, "post-office") {
         return;
@@ -3156,23 +4399,23 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
     let here: Vec<(bool, bool)> = net
         .tokens(posts_here)
         .flat_map(|(token, _)| net.nested(posts_here, token).expect("a post"))
-        .map(|(_, post)| (post.is_closed(), post.is_open()))
+        .map(|(_, post)| (post.is_encapsulated(), post.is_exposed()))
         .collect();
-    assert_eq!(here, [CLOSED, OPEN], "the posts in process");
-    assert_eq!((net.is_closed(), net.is_open()), OPEN);
+    assert_eq!(here, [ENCAPSULATED, EXPOSED], "the posts in process");
+    assert_eq!((net.is_encapsulated(), net.is_exposed()), EXPOSED);
 
-    // Over the pipe, the office first: declared open, marking no port of
+    // Over the pipe, the office first: declared exposed, marking no port of
     // its own.
-    assert_eq!(closed_and_open(&mut app), OPEN, "the office");
+    assert_eq!(encapsulated_and_exposed(&mut app), EXPOSED, "the office");
     let letters = place_named(&mut app, "Letters");
     let forgeries = place_named(&mut app, "Forgeries");
     let posts = place_named(&mut app, "Posts");
     let both = listed(&mut app, posts);
     assert_eq!(both.len(), 2, "two posts: {both:?}");
-    let (closed_post, open_post) = (both[0], both[1]);
+    let (encapsulated_post, exposed_post) = (both[0], both[1]);
 
     // Each post's net on the canvas, and back up.
-    for (post, fact) in [(closed_post, CLOSED), (open_post, OPEN)] {
+    for (post, fact) in [(encapsulated_post, ENCAPSULATED), (exposed_post, EXPOSED)] {
         assert!(
             app.world_mut()
                 .resource_mut::<RemoteNet>()
@@ -3184,7 +4427,7 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
                     .iter()
                     .any(|place| place.name == "Ledger")
         });
-        assert_eq!(closed_and_open(&mut app), fact, "post {post:?}");
+        assert_eq!(encapsulated_and_exposed(&mut app), fact, "post {post:?}");
         let ports: Vec<String> = read(&mut app, |view| {
             view.places()
                 .into_iter()
@@ -3203,7 +4446,7 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
     }
 
     // A peek into each, from the post's own topology.
-    for (post, fact) in [(closed_post, CLOSED), (open_post, OPEN)] {
+    for (post, fact) in [(encapsulated_post, ENCAPSULATED), (exposed_post, EXPOSED)] {
         let nested_id = app
             .world_mut()
             .run_system_once(move |net: NetReader| {
@@ -3224,42 +4467,52 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
             .peek_answer(&nested_id)
             .cloned()
             .expect("answered");
-        assert_eq!((peek.closed, peek.open), fact, "the peek of {post:?}");
+        assert_eq!(
+            (peek.encapsulated, peek.exposed),
+            fact,
+            "the peek of {post:?}"
+        );
     }
 
-    // The side panel on the closed post.
+    // The side panel on the encapsulated post.
     let (view, _pane) = panel_on(
         &mut app,
         Selection::Token {
             place: posts,
-            token: closed_post,
+            token: encapsulated_post,
         },
     );
     let inner = remote(&app).inner_net_view(view).expect("live");
-    assert_eq!((inner.is_closed(), inner.is_open()), CLOSED, "the panel's");
+    assert_eq!(
+        (inner.is_encapsulated(), inner.is_exposed()),
+        ENCAPSULATED,
+        "the panel's"
+    );
 
-    // `Deliver` puts the letter into the closed post's `Inbox`, its port.
+    // `Deliver` puts the letter into the encapsulated post's `Inbox`, its port.
     step_until(&mut app, "Deliver", move |app| {
         count_in(app, letters) == 0 && inner_count_in(app, view, "Inbox") == Some(1)
     });
 
-    // A host's `inject` by path: at the closed post's port it lands; at
-    // its `Ledger` the runner answers `closed_net` and tells nothing; at
-    // the open post's `Ledger` it lands. The answers come in order, so
+    // A host's `inject` by path: at the encapsulated post's port it lands; at
+    // its `Ledger` the runner answers `encapsulated_net` and tells nothing; at
+    // the exposed post's `Ledger` it lands. The answers come in order, so
     // once the last has landed the refusal has been answered.
     let path =
         |post: TokenId| json!([{"place": "Posts", "token": post.get().to_string(), "net": ""}]);
-    inject_by_path(&mut app, &path(closed_post), "Inbox", "Note");
+    inject_by_path(&mut app, &path(encapsulated_post), "Inbox", "Note");
     wait_for(
         &mut app,
-        "the note in the closed post's inbox",
+        "the note in the encapsulated post's inbox",
         move |app| inner_count_in(app, view, "Inbox") == Some(2),
     );
-    inject_by_path(&mut app, &path(closed_post), "Ledger", "Note");
-    inject_by_path(&mut app, &path(open_post), "Ledger", "Note");
-    wait_for(&mut app, "the note in the open post's ledger", move |app| {
-        inner_count(app, posts, open_post) == Some(1)
-    });
+    inject_by_path(&mut app, &path(encapsulated_post), "Ledger", "Note");
+    inject_by_path(&mut app, &path(exposed_post), "Ledger", "Note");
+    wait_for(
+        &mut app,
+        "the note in the exposed post's ledger",
+        move |app| inner_count(app, posts, exposed_post) == Some(1),
+    );
     assert_eq!(
         inner_count_in(&app, view, "Ledger"),
         Some(0),
@@ -3267,19 +4520,41 @@ fn shows_the_closed_post_and_the_open_one(runner: &Runner) {
     );
     assert_eq!(inner_count_in(&app, view, "Inbox"), Some(2));
     assert_eq!(
-        inner_count(&mut app, posts, closed_post),
+        inner_count(&mut app, posts, encapsulated_post),
         Some(2),
         "the letter and the note"
     );
 
-    // `Forge` takes the forgery and the closed post and writes into its
-    // `Ledger`, which the post refuses: the firing fails and, restoring
-    // nothing, loses both. The open post stays, its note in it.
+    // `Forge` takes the forgery and the encapsulated post and writes into its
+    // `Ledger`, which the post refuses: the firing fails, and both are back
+    // where they were, the post with its letter and note and no forgery.
+    // The exposed post stays, its note in it.
     panel_off(&mut app);
-    step_until(&mut app, "Forge", move |app| {
-        count_in(app, forgeries) == 0 && listed(app, posts) == [open_post]
+    let forge = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .find(|transition| transition.name == "Forge")
+            .expect("a transition of the net")
+            .id
     });
-    assert_eq!(inner_count(&mut app, posts, open_post), Some(1));
+    step_until(&mut app, "Forge", move |app| {
+        app.world()
+            .resource::<petritype_bevy::FiringStats>()
+            .last_failure(forge)
+            .is_some()
+    });
+    assert_eq!(count_in(&mut app, forgeries), 1, "the forgery is back");
+    assert_eq!(
+        listed(&mut app, posts),
+        both,
+        "and the post, where it stood"
+    );
+    assert_eq!(
+        inner_count(&mut app, posts, encapsulated_post),
+        Some(2),
+        "as it stood"
+    );
+    assert_eq!(inner_count(&mut app, posts, exposed_post), Some(1));
 }
 
 /// The tokens `transition` is taking now on the canvas, each with the path
@@ -3298,14 +4573,16 @@ fn departing(app: &mut App, transition: TransitionId) -> Vec<(TokenId, Vec<Vec2>
 
 /// The conformance net `ballroom` against the real process (protocol §11,
 /// §5.1): `Dance` takes a lady and then a gentleman from `Floor` through
-/// two keyed edges, read in that order as the net in process has them and
+/// two keyed arcs, read in that order as the net in process has them and
 /// drawn as two arrows bowing to either side. In each of two dances a
 /// gentleman stands before the lady, and the lady flies along the first
 /// arrow and the gentleman along the second, which a pairing by age would
 /// swap.
-fn flies_each_dancer_along_the_arrow_of_the_edge_that_took_them(runner: &Runner) {
-    use petritype::{EdgeInfo, EdgeKind, Filter};
-    use petritype_bevy::{EdgeView, EdgeViewKind, Fan};
+fn flies_each_dancer_along_the_arrow_of_the_arc_that_took_them(runner: &Runner) {
+    use petritype::{Count, Filter};
+    use petritype_bevy::{
+        ArcSummary, ArcView, ArcViewKind, Fan, FilterSummary, InputArc, InputDoes,
+    };
 
     let mut app = spawn_net(runner, "ballroom", json!({}));
     // Moves long enough that the dancers are seen on their way.
@@ -3325,17 +4602,17 @@ fn flies_each_dancer_along_the_arrow_of_the_edge_that_took_them(runner: &Runner)
 
     // `Dance`'s two entries in their order, the lady's first, as the net
     // in process declares them, and two arrows from `Floor`.
-    let filters = |edges: Vec<EdgeInfo>| -> Vec<(EdgeKind, Option<Filter>)> {
-        edges
-            .into_iter()
-            .filter_map(|edge| match edge {
-                EdgeInfo::Input {
+    let filters = |arcs: Vec<ArcSummary>| -> Vec<(InputArc, Option<FilterSummary>)> {
+        arcs.into_iter()
+            .filter_map(|arc| match &arc {
+                ArcSummary::Input {
                     place,
                     transition,
-                    kind,
                     filter,
                     ..
-                } if place == floor && transition == dance => Some((kind, filter)),
+                } if *place == floor && *transition == dance => {
+                    Some((arc.input()?, filter.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -3343,31 +4620,30 @@ fn flies_each_dancer_along_the_arrow_of_the_edge_that_took_them(runner: &Runner)
     let here = filters(
         nets::ballroom::ballroom(&Params::new())
             .expect("the net builds")
-            .edges()
+            .arcs()
+            .filter_map(ArcSummary::of)
             .collect(),
     );
-    let role = |name: &str| Some(Filter::new().key_in("role", [name]));
+    let role = |name: &str| Some(FilterSummary::of(&Filter::equal("role", name)));
+    let take_where = InputArc::new(InputDoes::Take, Count::One).with_filter();
     assert_eq!(
         here,
-        [
-            (EdgeKind::TakeWhere, role("lady")),
-            (EdgeKind::TakeWhere, role("gentleman"))
-        ]
+        [(take_where, role("lady")), (take_where, role("gentleman"))]
     );
-    assert_eq!(filters(read(&mut app, |view| view.edges())), here);
+    assert_eq!(filters(read(&mut app, |view| view.arcs())), here);
     let mut arrows = app
         .world_mut()
-        .query_filtered::<&EdgeView, Without<InPane>>();
+        .query_filtered::<&ArcView, Without<InPane>>();
     let mut fans: Vec<Fan> = arrows
         .iter(app.world())
-        .filter(|edge| edge.kind == EdgeViewKind::Input(EdgeKind::TakeWhere))
-        .map(|edge| edge.fan)
+        .filter(|arc| arc.kind == ArcViewKind::Input(take_where))
+        .map(|arc| arc.fan)
         .collect();
     fans.sort_by_key(|fan| fan.nth);
     assert_eq!(fans, [Fan { nth: 0, count: 2 }, Fan { nth: 1, count: 2 }]);
 
     // Which side of the chord from `Floor` to `Dance` a path bows to, and
-    // the side of the arrow of the `nth` edge, through its control point.
+    // the side of the arrow of the `nth` arc, through its control point.
     let layout = &app.world().resource::<LayoutRes>().0;
     let (a, b) = (
         layout.position_of_place(floor).expect("Floor is laid out"),
@@ -3405,7 +4681,7 @@ fn flies_each_dancer_along_the_arrow_of_the_edge_that_took_them(runner: &Runner)
             (named(&mut app, lady), lady),
             (named(&mut app, gentleman), gentleman),
         ];
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         wait_for(&mut app, "the dancers on their way", move |app| {
             departing(app, dance).len() == 2
         });
@@ -3418,11 +4694,11 @@ fn flies_each_dancer_along_the_arrow_of_the_edge_that_took_them(runner: &Runner)
             assert_eq!(
                 bows(path),
                 arrow_side[nth],
-                "{name} along edge {nth}'s arrow"
+                "{name} along arc {nth}'s arrow"
             );
         }
         wait_for(&mut app, "the couple", move |app| {
-            step_phase(app) == StepPhase::Ready && read(app, |view| view.fired_count()) == fired
+            step_phase(app) == FirePhase::Ready && read(app, |view| view.counts().landed) == fired
         });
     }
 }
@@ -3479,13 +4755,13 @@ fn flashes_the_box_for_a_firing_inside(runner: &Runner) {
             on_the_tray(app) == 1
         });
         clear(&mut app);
-        app.world_mut().resource_mut::<Stepper>().request_step();
+        app.world_mut().resource_mut::<Stepper>().request_fire();
         wait_for(&mut app, "the flash for the sealing", |app| {
             flashes(app) != (false, false)
         });
         assert_eq!(flashes(&mut app), expected, "{start:?}");
         wait_for(&mut app, "the letter sealed", |app| {
-            step_phase(app) == StepPhase::Ready && on_the_tray(app) == 0
+            step_phase(app) == FirePhase::Ready && on_the_tray(app) == 0
         });
     }
 }
@@ -3497,25 +4773,26 @@ fn step_over_the_pipe() -> impl FnMut(&mut App) {
         fired += 1;
         let fired = fired;
         step_until(app, "the step", move |app| {
-            read(app, |view| view.fired_count()) == fired
+            read(app, |view| view.counts().landed) == fired
         });
     }
 }
 
 /// The survey against the real process (protocol §11, transcript
-/// `07_empty_place_edges.json`): `Price Order` surveys `Promotions`, read as
-/// the core's kind, and the transcript's script, injected and stepped over
-/// the pipe, leaves the shop's table after every step: an order priced with
-/// no promotion running, nothing fireable without an order, and the survey
-/// leaving `Promotions` as it was.
+/// `07_shop.json`): `Price Order` surveys `Promotions`, read as
+/// the core's kind, and the transcript's orders and promotions, injected
+/// and stepped over the pipe, leave the shop's table after every step: an
+/// order priced with no promotion running, nothing enabled without an
+/// order, a saving per promotion that applies, and the survey leaving
+/// `Promotions` as it was.
 fn surveys_the_shop(runner: &Runner) {
     let mut app = spawn_net(runner, "shop", json!({}));
-    if !live_or_skip(&mut app, "shop") || !shop_reduced(&mut app) {
+    if !live_or_skip(&mut app, "shop") || !shop_priced(&mut app) {
         return;
     }
     the_shop_script(
         &mut app,
-        inject_over_the_pipe(&SHOP_PLACES),
+        inject_json_over_the_pipe(&SHOP_PLACES),
         step_over_the_pipe(),
         |app, what, holds| wait_for(app, what, holds),
     );
@@ -3524,9 +4801,9 @@ fn surveys_the_shop(runner: &Runner) {
 
 /// The drain against the real process (protocol §11, transcript
 /// `08_traffic_light.json`): `Go` drains `Waiting` and reads `Light`
-/// through a snapshot, both read as the core's kinds, and the transcript's
+/// through a read arc, both read as the core's kinds, and the transcript's
 /// script leaves every place, the light's colour among them, and what is
-/// fireable as it pins them after every step: `Change` alone fireable
+/// enabled as it pins them after every step: `Change` alone enabled
 /// round the colours with nobody waiting and with two cars waiting at
 /// amber and red, `Go` beside it once the light is green with cars
 /// waiting, the drain taking both and then a third car alone, the light
@@ -3538,7 +4815,7 @@ fn drains_the_traffic_light(runner: &Runner) {
     }
     the_traffic_light_script(
         &mut app,
-        inject_over_the_pipe(&TRAFFIC_LIGHT_PLACES),
+        inject_json_over_the_pipe(&TRAFFIC_LIGHT_PLACES),
         step_over_the_pipe(),
         |app, what, holds| wait_for(app, what, holds),
     );
@@ -3589,21 +4866,205 @@ fn press_over_the_pipe(app: &mut App, control: &'static str, value: ControlValue
 }
 
 /// The light's colour, as the view reads it from its one token.
-fn light_colour(app: &mut App) -> Option<Color> {
+fn light_fill(app: &mut App) -> Option<Color> {
     read(app, |view| {
         let token = *view.tokens(LIGHT).first()?;
-        view.colour(LIGHT, token)
+        view.fill(LIGHT, token)
     })
 }
 
+fn polishes_a_bowl_on_its_second_try(runner: &Runner) {
+    let mut app = spawn_simulated(runner, "workshop", "2026-12-14T08:00:00.000Z");
+    if !live_or_skip(&mut app, "workshop") {
+        return;
+    }
+    let polish = read(&mut app, |view| view.transitions())
+        .into_iter()
+        .find(|t| t.name == "Polish")
+        .expect("Polish");
+    assert_eq!(
+        (
+            polish.tries,
+            polish.switched_off_when_failed,
+            polish
+                .wait_between_tries
+                .as_ref()
+                .map(petritype::Timing::wait_words)
+        ),
+        (2, true, Some("waits 1s doubling".to_string()))
+    );
+    let polish = polish.id;
+    let (rough, shelf) = (
+        place_named(&mut app, "Rough"),
+        place_named(&mut app, "Shelf"),
+    );
+    let ask = |app: &mut App, method: &str, params: Value| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(method, params)
+            .expect("sent");
+    };
+    let drawn = |app: &mut App, place: PlaceId| {
+        app.world_mut()
+            .run_system_once(move |net: NetReader| net.view().drawn_tokens(place).len())
+            .expect("the reader runs")
+    };
+
+    // Its first coat fails: between tries, the bowl out of Rough but drawn
+    // there, held, nothing in flight or reserved.
+    ask(
+        &mut app,
+        "inject",
+        json!({"place": "Rough", "token": "Bowl"}),
+    );
+    wait_for(&mut app, "the bowl in Rough", move |app| {
+        count_in(app, rough) == 1
+    });
+    ask(&mut app, "fire", json!({"transition": "Polish"}));
+    wait_for(&mut app, "the bowl between tries", move |app| {
+        count_in(app, rough) == 0
+            && drawn(app, rough) == 1
+            && transition_state(app, polish) == TransitionState::Reserved
+    });
+    assert_eq!(
+        (
+            read(&mut app, |view| view.in_flight_count()),
+            read(&mut app, |view| view.reserved_count())
+        ),
+        (0, 0),
+        "between tries, neither in flight nor reserved"
+    );
+    let marks: Vec<HeldMark> = {
+        let mut query = app.world_mut().query::<&HeldMark>();
+        query.iter(app.world()).cloned().collect()
+    };
+    assert_eq!(
+        marks,
+        [HeldMark {
+            reserved: true,
+            holders: 1,
+            transitions: vec![polish],
+        }],
+        "ringed as a reservation's token"
+    );
+
+    // Its second, once due, lands it on the shelf.
+    ask(&mut app, "advance", json!({}));
+    ask(&mut app, "step", json!({}));
+    wait_for(&mut app, "the bowl on the shelf", move |app| {
+        drawn(app, rough) == 0 && drawn(app, shelf) == 1
+    });
+    assert_eq!(read(&mut app, |view| view.counts().landed), 1);
+
+    // A cracked bowl fails both: back in Rough, free, and Polish off.
+    ask(
+        &mut app,
+        "inject",
+        json!({"place": "Rough", "token": "Cracked bowl"}),
+    );
+    wait_for(&mut app, "the cracked bowl in Rough", move |app| {
+        count_in(app, rough) == 1
+    });
+    ask(&mut app, "fire", json!({"transition": "Polish"}));
+    wait_for(&mut app, "the cracked bowl between tries", move |app| {
+        count_in(app, rough) == 0 && transition_state(app, polish) == TransitionState::Reserved
+    });
+    ask(&mut app, "advance", json!({}));
+    ask(&mut app, "step", json!({}));
+    wait_for(&mut app, "Polish switched off", move |app| {
+        count_in(app, rough) == 1 && transition_state(app, polish) == TransitionState::SwitchedOff
+    });
+    assert_eq!(read(&mut app, |view| view.counts().failed), 1);
+}
+
+fn dries_a_pot_out_of_time(runner: &Runner) {
+    use petritype_bevy::AbandonedFiring;
+    let mut app = spawn_net(runner, "workshop", json!({}));
+    if !live_or_skip(&mut app, "workshop") {
+        return;
+    }
+    let transitions = read(&mut app, |view| view.transitions());
+    let dry = transitions
+        .iter()
+        .find(|t| t.name == "Dry")
+        .expect("Dry")
+        .clone();
+    assert_eq!(
+        (dry.inline, dry.real_time_limit),
+        (Some(false), Some(Duration::from_millis(50)))
+    );
+    for transition in &transitions {
+        assert!(
+            transition.inline.is_some(),
+            "{} says inline",
+            transition.name
+        );
+        assert!(
+            transition.real_time_limit.is_some(),
+            "{} says its limit",
+            transition.name
+        );
+    }
+    let rack = read(&mut app, |view| view.places())
+        .into_iter()
+        .find(|place| place.name == "Rack")
+        .expect("Rack")
+        .id;
+    app.world_mut()
+        .resource_mut::<RemoteNet>()
+        .request("inject", json!({"place": "Rack", "token": "pot"}))
+        .expect("sent");
+    wait_for(&mut app, "the pot on the rack", move |app| {
+        count_in(app, rack) == 1
+    });
+
+    // Dry is declared first: the step fires it, and it runs out of time.
+    app.world_mut().resource_mut::<Stepper>().request_fire();
+    wait_for(&mut app, "Dry out of time", |app| {
+        read(app, |view| view.counts().failed) == 1 && step_phase(app) == FirePhase::Ready
+    });
+    assert_eq!(count_in(&mut app, rack), 1, "the pot is back");
+    let dry_id = dry.id;
+    wait_for(&mut app, "its function listed as abandoned", move |app| {
+        read(app, |view| view.abandoned())
+            .iter()
+            .any(|each| each.transition == dry_id)
+    });
+    let abandoned: Vec<AbandonedFiring> = read(&mut app, |view| view.abandoned());
+
+    // Refused while the function dries the pot: nothing launches.
+    app.world_mut().resource_mut::<Stepper>().request_fire();
+    update(&mut app);
+    wait_for(&mut app, "the step refused", |app| {
+        step_phase(app) == FirePhase::Ready
+    });
+    assert_eq!(read(&mut app, |view| view.counts().launched), 1, "refused");
+    assert_eq!(
+        read(&mut app, |view| view.abandoned()),
+        abandoned,
+        "answered before the pot dried"
+    );
+
+    wait_for(&mut app, "the function's return", |app| {
+        read(app, |view| view.abandoned()).is_empty()
+    });
+    app.world_mut().resource_mut::<Stepper>().request_fire();
+    wait_for(&mut app, "Dry launched again", |app| {
+        read(app, |view| view.counts().launched) == 2
+    });
+}
+
 /// The traffic light's controls against the real process (protocol §6.6,
-/// the end of transcript `08_traffic_light.json`): both read as declared,
-/// `Light` filled by its token, and the light's colour read from its
-/// token; `change` fires `Change`, red to green, and the view follows;
+/// the end of transcript `08_traffic_light.json`): all four read as
+/// declared, `Light` filled by its token, and the light's fill read from
+/// its token; `change` fires `Change`, red to green, and the view follows;
 /// `car` with nothing typed adds `Car 1`, and with `"Taxi"` adds `Taxi`;
 /// `change` again, with both waiting at green, fires `Change` and not `Go`,
 /// green to amber; a control the net does not declare is `unknown_control`,
-/// and values of the wrong kind `invalid_params`, nothing run.
+/// and values of the wrong kind `invalid_params`, nothing run. Then `hold`
+/// reserves `Hold`, the light ringed as a reservation's, and `release`
+/// launches it with a reason: it lands with its note, which the viewer
+/// keeps with the landing, and the hold is noted in `Holds`.
 fn presses_the_traffic_light(runner: &Runner) {
     let mut app = spawn_net(runner, "traffic-light", json!({}));
     if !live_or_skip(&mut app, "traffic-light") || !declares_controls(&mut app) {
@@ -3614,7 +5075,23 @@ fn presses_the_traffic_light(runner: &Runner) {
         .iter()
         .map(|c| (c.name.as_str(), c.label.as_str()))
         .collect();
-    assert_eq!(names, [("car", "+ Car"), ("change", "Change")]);
+    assert_eq!(
+        names,
+        [
+            ("car", "+ Car"),
+            ("change", "Change"),
+            ("hold", "Hold"),
+            ("release", "Release")
+        ]
+    );
+    assert_eq!(
+        (controls[2].node, controls[2].action),
+        (Some(ControlNode::Transition(HOLD)), Some(Action::Fire))
+    );
+    assert_eq!(
+        (controls[3].node, controls[3].action),
+        (Some(ControlNode::Transition(HOLD)), Some(Action::Launch))
+    );
     assert_eq!(
         (&controls[0].kind, controls[0].node, controls[0].action),
         (
@@ -3644,10 +5121,7 @@ fn presses_the_traffic_light(runner: &Runner) {
         wait_for(app, what, |app| traffic_light_table(app) == expected);
     };
     row(&mut app, "the seed", [&["red"], &[], &[]]);
-    assert_eq!(
-        light_colour(&mut app),
-        Some(Color::srgb_u8(0xff, 0x63, 0x47))
-    );
+    assert_eq!(light_fill(&mut app), Some(Color::srgb_u8(0xff, 0x63, 0x47)));
 
     let pressed = |answer: PressAnswer| (answer.status, answer.reason);
     assert_eq!(
@@ -3655,10 +5129,7 @@ fn presses_the_traffic_light(runner: &Runner) {
         (PressStatus::Pressed, None)
     );
     row(&mut app, "Change pressed", [&["green"], &[], &[]]);
-    assert_eq!(
-        light_colour(&mut app),
-        Some(Color::srgb_u8(0x32, 0xcd, 0x32))
-    );
+    assert_eq!(light_fill(&mut app), Some(Color::srgb_u8(0x32, 0xcd, 0x32)));
 
     assert_eq!(
         pressed(press_over_the_pipe(
@@ -3682,8 +5153,8 @@ fn presses_the_traffic_light(runner: &Runner) {
         (PressStatus::Pressed, None)
     );
     row(&mut app, "the taxi", [&["green"], &["Car 1", "Taxi"], &[]]);
-    wait_for(&mut app, "Go and Change fireable", |app| {
-        read(app, |view| view.fireable()) == [GO, CHANGE]
+    wait_for(&mut app, "Go, Change and Hold enabled", |app| {
+        read(app, |view| view.enabled()) == [GO, CHANGE, HOLD]
     });
 
     // `change` fires Change, whatever the net's own choice would be.
@@ -3696,10 +5167,7 @@ fn presses_the_traffic_light(runner: &Runner) {
         "Change pressed with two waiting",
         [&["amber"], &["Car 1", "Taxi"], &[]],
     );
-    assert_eq!(
-        light_colour(&mut app),
-        Some(Color::srgb_u8(0xff, 0xa5, 0x00))
-    );
+    assert_eq!(light_fill(&mut app), Some(Color::srgb_u8(0xff, 0xa5, 0x00)));
 
     // Refused, and nothing run.
     let refused = |answer: PressAnswer| match answer.status {
@@ -3734,7 +5202,58 @@ fn presses_the_traffic_light(runner: &Runner) {
             vec![]
         ]
     );
+
+    // `hold` reserves Hold, which reads the light: the light is held by a
+    // reservation, and stays where it is.
+    assert_eq!(
+        pressed(press_over_the_pipe(&mut app, "hold", ControlValue::None)),
+        (PressStatus::Pressed, None)
+    );
+    let light = tokens_in(&mut app, LIGHT)[0];
+    wait_for(&mut app, "the light held by Hold's reservation", |app| {
+        held_mark(app, light)
+            == Some(HeldMark {
+                reserved: true,
+                holders: 1,
+                transitions: vec![HOLD],
+            })
+    });
+    // `release` launches it with a reason: it lands with its note.
+    assert_eq!(
+        pressed(press_over_the_pipe(
+            &mut app,
+            "release",
+            ControlValue::Text("parade".into())
+        )),
+        (PressStatus::Pressed, None)
+    );
+    wait_for(&mut app, "Hold landed, with its note", |app| {
+        let stats = app.world().resource::<FiringStats>();
+        stats.of(HOLD).last_landing.and_then(|landing| landing.note)
+            == Some("held for the parade".to_string())
+    });
+    assert_eq!(
+        app.world()
+            .resource::<FiringStats>()
+            .last_landing()
+            .map(|landing| landing.transition),
+        Some(HOLD)
+    );
+    wait_for(&mut app, "the hold noted, the light free", |app| {
+        read(app, |view| view.count(common::HOLDS)) == 1 && held_mark(app, light).is_none()
+    });
     assert_mirror_exact(&mut app);
+}
+
+/// The mark of the canvas's token `token`, when a firing holds it.
+fn held_mark(app: &mut App, token: TokenId) -> Option<HeldMark> {
+    let mut query = app
+        .world_mut()
+        .query_filtered::<(&TokenView, Option<&HeldMark>), Without<InPane>>();
+    query
+        .iter(app.world())
+        .find(|(view, _)| view.id == token)
+        .and_then(|(_, mark)| mark.cloned())
 }
 
 /// A second level against the real process: into the bus's cabin, then
