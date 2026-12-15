@@ -2,6 +2,7 @@
 - The viewer shows what a net does and decides nothing: code and drawing cannot disagree.
 - The page's contract (`web/EMBEDDING.md`) and `manifest.json` are read by other programs: a change to either is agreed before it is built.
 - Commit messages: a short plain subject and a concise bulleted body in plain English. No attribution trailers.
+- Mind the disk. Rust build output and Linux containers run to hundreds of GB: check free space before heavy or parallel runs (`just housekeeping`), hold subagents to the same, and remove the containers, images, worktrees and scratch copies you made as soon as you are done.
 
 # Code
 - The petritype-rs crates are read by path, so `../petritype-rs` must be checked out; the tests also run the Python runner from `../petritype`.
