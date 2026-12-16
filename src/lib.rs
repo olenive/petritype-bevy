@@ -469,6 +469,8 @@ mod waiting;
 
 #[cfg(test)]
 mod gate;
+#[cfg(test)]
+mod prop;
 
 /// The conformance net `levels` as petritype-rs defines it (protocol §11),
 /// for the unit tests: a test build has petritype's `serde`, which it

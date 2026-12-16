@@ -1107,4 +1107,476 @@ mod tests {
             "3 tokens hidden by filter, projected | clear"
         );
     }
+
+    mod prop_tests {
+        use petritype::{KeyKind, NetBuilder};
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        struct ProbeToken {
+            s_req: String,
+            s_opt: Option<String>,
+            i_req: i64,
+            i_opt: Option<i64>,
+            b_req: bool,
+            b_opt: Option<bool>,
+            f_req: f64,
+            f_opt: Option<f64>,
+        }
+
+        const PROBE_KEYS: [(&str, KeyKind, bool); 8] = [
+            ("s_req", KeyKind::Str, false),
+            ("s_opt", KeyKind::Str, true),
+            ("i_req", KeyKind::Int, false),
+            ("i_opt", KeyKind::Int, true),
+            ("b_req", KeyKind::Bool, false),
+            ("b_opt", KeyKind::Bool, true),
+            ("f_req", KeyKind::Float, false),
+            ("f_opt", KeyKind::Float, true),
+        ];
+
+        const FILTER_KEYS: [&str; 4] = ["class", "diet", "zone", "active"];
+
+        #[derive(Debug, Clone)]
+        enum FilterOp {
+            Toggle(&'static str, KeyValue),
+            SetTabs(Option<&'static str>),
+            SelectTab(Option<KeyValue>),
+            Clear,
+            SetProjected(bool),
+        }
+
+        fn str_val_strategy() -> BoxedStrategy<String> {
+            prop_oneof![
+                4 => prop::sample::select(vec![
+                    String::new(),
+                    "Ada".to_string(),
+                    "Bo".to_string(),
+                    "Zoë".to_string(),
+                    "Zoe".to_string(),
+                    "true".to_string(),
+                    "7".to_string(),
+                ]),
+                2 => prop::collection::vec(any::<char>(), 0..=8)
+                    .prop_map(|chars| chars.into_iter().collect()),
+            ]
+            .boxed()
+        }
+
+        fn int_val_strategy() -> BoxedStrategy<i64> {
+            prop_oneof![
+                4 => -10i64..=10,
+                3 => prop::sample::select(vec![
+                    i64::MIN,
+                    i64::MAX,
+                    -(1i64 << 53),
+                    (1i64 << 53) - 1,
+                    1i64 << 53,
+                    (1i64 << 53) + 1,
+                ]),
+                2 => any::<i64>(),
+            ]
+            .boxed()
+        }
+
+        fn finite_float_val_strategy() -> BoxedStrategy<f64> {
+            prop_oneof![
+                4 => prop::sample::select(vec![
+                    -0.0_f64,
+                    0.0,
+                    -10.0,
+                    -0.5,
+                    0.5,
+                    7.0,
+                    7.5,
+                    20.0,
+                    20.5,
+                    f64::MIN_POSITIVE,
+                    (1i64 << 53) as f64,
+                    -((1i64 << 53) as f64),
+                    1e100,
+                    -1e100,
+                ]),
+                3 => -1000.0_f64..=1000.0,
+            ]
+            .boxed()
+        }
+
+        fn operand_float_val_strategy() -> BoxedStrategy<f64> {
+            prop_oneof![
+                6 => finite_float_val_strategy(),
+                2 => prop::sample::select(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+            ]
+            .boxed()
+        }
+
+        fn any_key_value_strategy() -> BoxedStrategy<KeyValue> {
+            prop_oneof![
+                str_val_strategy().prop_map(KeyValue::Str),
+                int_val_strategy().prop_map(KeyValue::Int),
+                any::<bool>().prop_map(KeyValue::Bool),
+                operand_float_val_strategy().prop_map(KeyValue::Float),
+            ]
+            .boxed()
+        }
+
+        fn all_comparison_strategy() -> BoxedStrategy<Comparison> {
+            prop::sample::select(Comparison::ALL.to_vec()).boxed()
+        }
+
+        fn order_comparison_strategy() -> BoxedStrategy<Comparison> {
+            prop::sample::select(vec![
+                Comparison::LessThan,
+                Comparison::AtMost,
+                Comparison::GreaterThan,
+                Comparison::AtLeast,
+            ])
+            .boxed()
+        }
+
+        fn eq_comparison_strategy() -> BoxedStrategy<Comparison> {
+            prop::sample::select(vec![Comparison::Equal, Comparison::NotEqual]).boxed()
+        }
+
+        fn probe_token_strategy() -> BoxedStrategy<ProbeToken> {
+            (
+                str_val_strategy(),
+                prop::option::of(str_val_strategy()),
+                int_val_strategy(),
+                prop::option::of(int_val_strategy()),
+                any::<bool>(),
+                prop::option::of(any::<bool>()),
+                finite_float_val_strategy(),
+                prop::option::of(finite_float_val_strategy()),
+            )
+                .prop_map(
+                    |(s_req, s_opt, i_req, i_opt, b_req, b_opt, f_req, f_opt)| ProbeToken {
+                        s_req,
+                        s_opt,
+                        i_req,
+                        i_opt,
+                        b_req,
+                        b_opt,
+                        f_req,
+                        f_opt,
+                    },
+                )
+                .boxed()
+        }
+
+        fn leaf_filter_for_key(name: &'static str, kind: Option<KeyKind>) -> BoxedStrategy<Filter> {
+            let make_compare = move |comparison: Comparison, value: KeyValue| Filter::Compare {
+                key: name.to_owned(),
+                comparison,
+                operand: Operand::Value(value),
+            };
+            match kind {
+                Some(KeyKind::Str) => prop_oneof![
+                    4 => (all_comparison_strategy(), str_val_strategy())
+                        .prop_map(move |(c, v)| make_compare(c, KeyValue::Str(v))),
+                    3 => prop::collection::vec(str_val_strategy(), 1..=4)
+                        .prop_map(move |vals| Filter::one_of(name, vals)),
+                    1 => Just(Filter::absent(name)),
+                    1 => Just(Filter::present(name)),
+                ]
+                .boxed(),
+                Some(KeyKind::Int) => prop_oneof![
+                    4 => (all_comparison_strategy(), int_val_strategy())
+                        .prop_map(move |(c, v)| make_compare(c, KeyValue::Int(v))),
+                    3 => prop::collection::vec(int_val_strategy(), 1..=4)
+                        .prop_map(move |vals| Filter::one_of(name, vals)),
+                    1 => Just(Filter::absent(name)),
+                    1 => Just(Filter::present(name)),
+                ]
+                .boxed(),
+                Some(KeyKind::Bool) => prop_oneof![
+                    4 => (eq_comparison_strategy(), any::<bool>())
+                        .prop_map(move |(c, v)| make_compare(c, KeyValue::Bool(v))),
+                    3 => prop::collection::vec(any::<bool>(), 1..=2)
+                        .prop_map(move |vals| Filter::one_of(name, vals)),
+                    1 => Just(Filter::absent(name)),
+                    1 => Just(Filter::present(name)),
+                ]
+                .boxed(),
+                Some(KeyKind::Float) => {
+                    let numeric = prop_oneof![
+                        operand_float_val_strategy().prop_map(KeyValue::Float),
+                        int_val_strategy().prop_map(KeyValue::Int),
+                    ];
+                    prop_oneof![
+                        5 => (order_comparison_strategy(), numeric)
+                            .prop_map(move |(c, v)| make_compare(c, v)),
+                        1 => Just(Filter::absent(name)),
+                        1 => Just(Filter::present(name)),
+                    ]
+                    .boxed()
+                }
+                None => prop_oneof![
+                    4 => (all_comparison_strategy(), any_key_value_strategy())
+                        .prop_map(move |(c, v)| make_compare(c, v)),
+                    2 => prop::collection::vec(any_key_value_strategy(), 1..=3)
+                        .prop_map(move |vals| Filter::one_of(name, vals)),
+                    1 => Just(Filter::absent(name)),
+                    1 => Just(Filter::present(name)),
+                ]
+                .boxed(),
+            }
+        }
+
+        fn filter_tree_strategy(mask: [bool; 8]) -> BoxedStrategy<Filter> {
+            let declared_slots: Vec<usize> = (0..8).filter(|&i| mask[i]).collect();
+            let undeclared_slots: Vec<usize> = (0..8)
+                .filter(|&i| !mask[i])
+                .chain(std::iter::once(8))
+                .collect();
+            let slot_strategy = if declared_slots.is_empty() {
+                prop::sample::select(undeclared_slots).boxed()
+            } else {
+                prop_oneof![
+                    4 => prop::sample::select(declared_slots),
+                    1 => prop::sample::select(undeclared_slots),
+                ]
+                .boxed()
+            };
+            let leaf = slot_strategy.prop_flat_map(move |slot| {
+                if slot < 8 && mask[slot] {
+                    let (name, kind, _) = PROBE_KEYS[slot];
+                    leaf_filter_for_key(name, Some(kind))
+                } else if slot < 8 {
+                    let (name, _, _) = PROBE_KEYS[slot];
+                    leaf_filter_for_key(name, None)
+                } else {
+                    leaf_filter_for_key("undeclared", None)
+                }
+            });
+            leaf.prop_recursive(3, 16, 4, |inner| {
+                prop::collection::vec(inner, 1..=4).prop_map(Filter::all_of)
+            })
+            .boxed()
+        }
+
+        fn token_filter_values() -> Vec<KeyValue> {
+            vec![
+                KeyValue::from("Bird"),
+                KeyValue::from("Mammal"),
+                KeyValue::from("Omnivore"),
+                KeyValue::Int(1),
+                KeyValue::Int(2),
+                KeyValue::Bool(true),
+                KeyValue::Bool(false),
+            ]
+        }
+
+        fn filter_op_strategy() -> BoxedStrategy<FilterOp> {
+            let key_strat = prop::sample::select(FILTER_KEYS.to_vec());
+            let val_strat = prop::sample::select(token_filter_values());
+            prop_oneof![
+                6 => (key_strat.clone(), val_strat.clone())
+                    .prop_map(|(k, v)| FilterOp::Toggle(k, v)),
+                2 => prop::option::of(key_strat).prop_map(FilterOp::SetTabs),
+                2 => prop::option::of(val_strat).prop_map(FilterOp::SelectTab),
+                1 => Just(FilterOp::Clear),
+                2 => any::<bool>().prop_map(FilterOp::SetProjected),
+            ]
+            .boxed()
+        }
+
+        fn has_valid_shape(filter: &Filter) -> bool {
+            match filter {
+                Filter::OneOf { values, .. } => !values.is_empty(),
+                Filter::AllOf { filters } => {
+                    filters.len() >= 2 && filters.iter().all(has_valid_shape)
+                }
+                _ => true,
+            }
+        }
+
+        fn json_tricky_string_strategy() -> BoxedStrategy<String> {
+            let special: Vec<char> = (0u32..=0x20)
+                .filter_map(char::from_u32)
+                .chain(['"', '\\', '\'', '/', '\u{7f}', 'ë', '€', '🦊'])
+                .collect();
+            prop::collection::vec(prop::sample::select(special), 0..=32)
+                .prop_map(|chars| chars.into_iter().collect())
+                .boxed()
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(64))]
+
+            #[test]
+            fn accepts_agrees_with_net_query(
+                (mask, filter) in any::<[bool; 8]>()
+                    .prop_flat_map(|mask| (Just(mask), filter_tree_strategy(mask))),
+                token in probe_token_strategy(),
+            ) {
+                let mut b = NetBuilder::new();
+                let place = b.place::<ProbeToken>("Probe");
+                let mut declared = Vec::new();
+                for (slot, &(name, kind, optional)) in PROBE_KEYS.iter().enumerate() {
+                    if !mask[slot] {
+                        continue;
+                    }
+                    declared.push(KeySummary::new(name, kind, optional));
+                    match slot {
+                        0 => {
+                            b.key(place, name, |t: &ProbeToken| t.s_req.clone());
+                        }
+                        1 => {
+                            b.key(place, name, |t: &ProbeToken| t.s_opt.clone());
+                        }
+                        2 => {
+                            b.key(place, name, |t: &ProbeToken| t.i_req);
+                        }
+                        3 => {
+                            b.key(place, name, |t: &ProbeToken| t.i_opt);
+                        }
+                        4 => {
+                            b.key(place, name, |t: &ProbeToken| t.b_req);
+                        }
+                        5 => {
+                            b.key(place, name, |t: &ProbeToken| t.b_opt);
+                        }
+                        6 => {
+                            b.key(place, name, |t: &ProbeToken| t.f_req);
+                        }
+                        7 => {
+                            b.key(place, name, |t: &ProbeToken| t.f_opt);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                b.seed(place, [token]);
+                let net = b.build().expect("probe net builds");
+                let token_id = net.tokens(place.id()).next().expect("seeded token").0;
+                let keys = net.keys(place.id(), token_id).unwrap_or_default();
+
+                let query = petritype::Query::new().with_filter(filter.clone());
+                let core_result = net.query(&query);
+                let is_ok = core_result.is_ok();
+                prop_assert!(is_ok, "core refused valid query: {:?}", core_result);
+                let core_accepts = !core_result.unwrap().is_empty();
+                let core_matches = net.matches(&query, place.id(), token_id).unwrap();
+                let viewer_accepts = accepts(&filter, &declared, &keys);
+
+                prop_assert_eq!(core_accepts, core_matches);
+                prop_assert_eq!(viewer_accepts, core_accepts);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn token_filter_state_machine_invariants(
+                ops in prop::collection::vec(filter_op_strategy(), 0..=40),
+            ) {
+                let all_values = token_filter_values();
+                let mut tf = TokenFilter::default();
+
+                for op in ops {
+                    match op {
+                        FilterOp::Toggle(key, value) => {
+                            let was_on = tf.is_on(key, &value);
+                            let mut probe = tf.clone();
+                            probe.toggle(key, value.clone());
+                            prop_assert_eq!(probe.is_on(key, &value), !was_on);
+                            probe.toggle(key, value.clone());
+                            prop_assert_eq!(probe.is_on(key, &value), was_on);
+                            for &k2 in &FILTER_KEYS {
+                                for v2 in &all_values {
+                                    prop_assert_eq!(probe.is_on(k2, v2), tf.is_on(k2, v2));
+                                }
+                            }
+                            if !was_on {
+                                prop_assert_eq!(&probe, &tf);
+                            }
+
+                            tf.toggle(key, value.clone());
+                            prop_assert_eq!(tf.is_on(key, &value), !was_on);
+                        }
+                        FilterOp::SetTabs(maybe_key) => {
+                            let mut before =
+                                Vec::with_capacity(FILTER_KEYS.len() * all_values.len());
+                            for &k in &FILTER_KEYS {
+                                for v in &all_values {
+                                    before.push((k, v, tf.is_on(k, v)));
+                                }
+                            }
+                            tf.set_tabs(maybe_key.map(str::to_owned));
+                            prop_assert_eq!(tf.tabs.as_deref(), maybe_key);
+                            prop_assert_eq!(&tf.tab, &None);
+                            for (k, v, was_on) in before {
+                                if Some(k) == maybe_key {
+                                    prop_assert!(!tf.is_on(k, v));
+                                } else {
+                                    prop_assert_eq!(tf.is_on(k, v), was_on);
+                                }
+                            }
+                        }
+                        FilterOp::SelectTab(maybe_val) => {
+                            tf.select_tab(maybe_val.clone());
+                            prop_assert_eq!(&tf.tab, &maybe_val);
+                        }
+                        FilterOp::Clear => {
+                            let was_projected = tf.projected;
+                            tf.clear();
+                            prop_assert_eq!(tf.projected, was_projected);
+                            prop_assert!(!tf.is_active());
+                            prop_assert_eq!(&tf.tabs, &None);
+                            prop_assert_eq!(&tf.tab, &None);
+                            prop_assert_eq!(&tf.query, &petritype::Query::default());
+                        }
+                        FilterOp::SetProjected(projected) => {
+                            tf.projected = projected;
+                        }
+                    }
+
+                    if let Some(filter) = &tf.query.filter {
+                        let valid = has_valid_shape(filter);
+                        prop_assert!(valid);
+                    }
+                    let effective = tf.effective();
+                    if let Some(filter) = &effective.filter {
+                        let valid = has_valid_shape(filter);
+                        prop_assert!(valid);
+                    }
+                    prop_assert_eq!(tf.projection().is_some(), tf.projected && tf.is_active());
+                    if let Some(projection) = tf.projection() {
+                        prop_assert_eq!(projection, effective);
+                    }
+                }
+            }
+
+            #[test]
+            fn value_text_round_trips_through_json(
+                s in any::<String>(),
+                tricky in json_tricky_string_strategy(),
+                n in any::<i64>(),
+                flag in any::<bool>(),
+                real in finite_float_val_strategy(),
+            ) {
+                for text in [s, tricky] {
+                    let encoded = value_text(&KeyValue::Str(text.clone()));
+                    let decoded: Result<String, _> = serde_json::from_str(&encoded);
+                    prop_assert_eq!(decoded.ok(), Some(text));
+                }
+
+                let int_encoded = value_text(&KeyValue::Int(n));
+                let int_decoded: Result<i64, _> = serde_json::from_str(&int_encoded);
+                prop_assert_eq!(int_decoded.ok(), Some(n));
+
+                let bool_encoded = value_text(&KeyValue::Bool(flag));
+                let bool_decoded: Result<bool, _> = serde_json::from_str(&bool_encoded);
+                prop_assert_eq!(bool_decoded.ok(), Some(flag));
+
+                let float_encoded = value_text(&KeyValue::Float(real));
+                prop_assert_eq!(float_encoded.parse::<f64>().ok(), Some(real));
+                let float_json: Result<f64, _> = serde_json::from_str(&float_encoded);
+                prop_assert!(float_json.is_ok());
+            }
+        }
+    }
 }

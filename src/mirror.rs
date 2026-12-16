@@ -2581,4 +2581,525 @@ mod tests {
         );
         assert_eq!(merged_kind([].iter()), ArcViewKind::Merged);
     }
+
+    mod props {
+        use super::*;
+        use petritype::{Lent, NetBuilder, OutputCount, TakeArc};
+        use proptest::prelude::*;
+
+        use crate::waiting::WaitReason;
+
+        const GROUPS: [&str; 4] = ["G0", "G1", "G2", "G3"];
+        const FILTER_NAMES: [&str; 5] = ["G0", "G1", "G2", "G3", "Missing"];
+
+        #[derive(Debug, Clone)]
+        enum PlaceSpec {
+            Ordinary(Option<usize>),
+            Subnet { group: Option<usize>, ports: usize },
+        }
+
+        #[derive(Debug, Clone)]
+        struct ArcSpec {
+            is_output: bool,
+            place_idx: usize,
+            trans_idx: usize,
+            does: InputDoes,
+        }
+
+        fn make_place(
+            id: u32,
+            name: String,
+            kind: PlaceKind,
+            group: Option<String>,
+        ) -> PlaceSummary {
+            PlaceSummary {
+                id: PlaceId::new(id),
+                name,
+                type_name: "u32".to_string(),
+                count: 0,
+                serializable: false,
+                nested: false,
+                stepping: None,
+                keys: Vec::new(),
+                kind,
+                port: false,
+                group,
+                capacity: None,
+                minimum: 0,
+                holding: None,
+            }
+        }
+
+        fn group_opt_strategy() -> BoxedStrategy<Option<usize>> {
+            prop::option::of(0usize..GROUPS.len()).boxed()
+        }
+
+        fn place_spec_strategy() -> BoxedStrategy<PlaceSpec> {
+            prop_oneof![
+                3 => group_opt_strategy().prop_map(PlaceSpec::Ordinary),
+                2 => (group_opt_strategy(), 0usize..=3)
+                    .prop_map(|(group, ports)| PlaceSpec::Subnet { group, ports }),
+            ]
+            .boxed()
+        }
+
+        fn input_does_strategy() -> BoxedStrategy<InputDoes> {
+            prop_oneof![
+                Just(InputDoes::Take),
+                Just(InputDoes::Read),
+                Just(InputDoes::Inhibit),
+                Just(InputDoes::Unknown),
+            ]
+            .boxed()
+        }
+
+        fn count_strategy() -> BoxedStrategy<Count> {
+            prop_oneof![
+                Just(Count::One),
+                (0u32..=5).prop_map(Count::Number),
+                (0u32..=5).prop_map(|at_least| Count::All { at_least }),
+            ]
+            .boxed()
+        }
+
+        fn arc_view_kind_strategy() -> BoxedStrategy<ArcViewKind> {
+            prop_oneof![
+                4 => (input_does_strategy(), count_strategy(), any::<bool>())
+                    .prop_map(|(does, count, filtered)| {
+                        ArcViewKind::Input(InputArc {
+                            does,
+                            count,
+                            filtered,
+                        })
+                    }),
+                2 => Just(ArcViewKind::Output),
+                1 => Just(ArcViewKind::Merged),
+            ]
+            .boxed()
+        }
+
+        fn arc_spec_strategy() -> BoxedStrategy<ArcSpec> {
+            (any::<bool>(), 0usize..24, 0usize..8, input_does_strategy())
+                .prop_map(|(is_output, place_idx, trans_idx, does)| ArcSpec {
+                    is_output,
+                    place_idx,
+                    trans_idx,
+                    does,
+                })
+                .boxed()
+        }
+
+        fn view_filter_strategy() -> BoxedStrategy<ViewFilter> {
+            prop_oneof![
+                2 => Just(ViewFilter::All),
+                3 => (0usize..FILTER_NAMES.len())
+                    .prop_map(|i| ViewFilter::Group(FILTER_NAMES[i].to_string())),
+                4 => prop::collection::btree_set(0usize..FILTER_NAMES.len(), 0..=4)
+                    .prop_map(|set| {
+                        ViewFilter::Groups(
+                            set.into_iter()
+                                .map(|i| FILTER_NAMES[i].to_string())
+                                .collect(),
+                        )
+                    }),
+            ]
+            .boxed()
+        }
+
+        fn effective_group<'a>(
+            places: &'a [PlaceSummary],
+            place: &'a PlaceSummary,
+        ) -> Option<&'a str> {
+            match place.kind {
+                PlaceKind::Port(subnet) => places
+                    .iter()
+                    .find(|other| other.id == subnet)
+                    .and_then(|other| other.group.as_deref()),
+                _ => place.group.as_deref(),
+            }
+        }
+
+        fn template_reserved_mirror() -> (crate::remote::Mirror, TransitionId) {
+            let mut b = NetBuilder::new();
+            let p = b.place::<u32>("P");
+            b.seed(p, [1]);
+            let t = b
+                .transition("T", (TakeArc::new(p).named("x"),), (), |_: Lent<u32>| {})
+                .waits_for_launch()
+                .id();
+            let mut net = b.build().expect("template net builds");
+            net.fire(t).expect("fires").expect("reserved");
+            (crate::remote::Mirror::from_local(&net, "n"), t)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn eval_transition_state(
+            base: &crate::remote::Mirror,
+            t: TransitionId,
+            failed: bool,
+            chosen_flag: bool,
+            in_flight: bool,
+            reserved: bool,
+            between_tries: bool,
+            switched_on: bool,
+            waiting: bool,
+            firable: bool,
+            extra_chosen: &[TransitionId],
+            extra_waiting: &[TransitionId],
+            extra_firable: &[TransitionId],
+        ) -> (TransitionState, TransitionState) {
+            let mut mirror = base.clone();
+            let sample = mirror
+                .flights
+                .values()
+                .next()
+                .expect("sample flight")
+                .clone();
+            mirror.transitions[0].in_flight = in_flight;
+            mirror.transitions[0].switched_on = switched_on;
+            mirror.flights.clear();
+            if reserved {
+                let mut f = sample.clone();
+                f.reserved = true;
+                f.between_tries = false;
+                mirror.flights.insert(FiringId::new(1), f);
+            }
+            if between_tries {
+                let mut f = sample;
+                f.reserved = false;
+                f.between_tries = true;
+                mirror.flights.insert(FiringId::new(2), f);
+            }
+            #[allow(clippy::field_reassign_with_default)]
+            let followed = {
+                let mut f = crate::remote::Followed::default();
+                f.mirror = mirror;
+                f
+            };
+            let view = NetView::of_mirror(
+                &followed,
+                Epoch::Remote {
+                    generation: 1,
+                    sync: 1,
+                },
+                None,
+            );
+            let mut chosen: Vec<TransitionId> = extra_chosen
+                .iter()
+                .copied()
+                .filter(|&other| other != t)
+                .collect();
+            if chosen_flag {
+                chosen.push(t);
+            }
+            let mut ready = Ready::default();
+            for &other in extra_waiting {
+                if other != t {
+                    ready.waiting.insert(other, WaitReason::FreeToken);
+                }
+            }
+            if waiting {
+                ready.waiting.insert(t, WaitReason::FreeToken);
+            }
+            for &other in extra_firable {
+                if other != t {
+                    ready.firable.insert(other);
+                }
+            }
+            if firable {
+                ready.firable.insert(t);
+            }
+            let actual = transition_state(&view, t, failed, &chosen, &ready);
+            let expected = if failed {
+                TransitionState::Failed
+            } else if chosen_flag {
+                TransitionState::Selected
+            } else if in_flight {
+                TransitionState::Running
+            } else if reserved || between_tries {
+                TransitionState::Reserved
+            } else if !switched_on {
+                TransitionState::SwitchedOff
+            } else if waiting {
+                TransitionState::Waiting
+            } else if firable {
+                TransitionState::Enabled
+            } else {
+                TransitionState::Idle
+            };
+            (actual, expected)
+        }
+
+        #[test]
+        fn transition_state_precedence_is_exhaustive_over_all_256_flag_combinations() {
+            let (base, t) = template_reserved_mirror();
+            for mask in 0u16..256 {
+                let failed = (mask & 1) != 0;
+                let chosen = (mask & 2) != 0;
+                let in_flight = (mask & 4) != 0;
+                let reserved = (mask & 8) != 0;
+                let between_tries = (mask & 16) != 0;
+                let switched_on = (mask & 32) != 0;
+                let waiting = (mask & 64) != 0;
+                let firable = (mask & 128) != 0;
+                let (actual, expected) = eval_transition_state(
+                    &base,
+                    t,
+                    failed,
+                    chosen,
+                    in_flight,
+                    reserved,
+                    between_tries,
+                    switched_on,
+                    waiting,
+                    firable,
+                    &[],
+                    &[],
+                    &[],
+                );
+                assert_eq!(actual, expected, "mask={mask:#010b}");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn shown_subgraph_projection_invariants(
+                place_specs in prop::collection::vec(place_spec_strategy(), 0..=6),
+                trans_groups in prop::collection::vec(group_opt_strategy(), 0..=6),
+                arc_specs in prop::collection::vec(arc_spec_strategy(), 0..=14),
+                filter in view_filter_strategy(),
+            ) {
+                let mut places = Vec::new();
+                let mut next_pid = 0u32;
+                for spec in place_specs {
+                    match spec {
+                        PlaceSpec::Ordinary(g) => {
+                            let id = next_pid;
+                            next_pid += 1;
+                            places.push(make_place(
+                                id,
+                                format!("P{id}"),
+                                PlaceKind::Ordinary,
+                                g.map(|i| GROUPS[i].to_string()),
+                            ));
+                        }
+                        PlaceSpec::Subnet { group, ports } => {
+                            let subnet_id = next_pid;
+                            next_pid += 1;
+                            places.push(make_place(
+                                subnet_id,
+                                format!("S{subnet_id}"),
+                                PlaceKind::Subnet,
+                                group.map(|i| GROUPS[i].to_string()),
+                            ));
+                            for k in 0..ports {
+                                let port_id = next_pid;
+                                next_pid += 1;
+                                places.push(make_place(
+                                    port_id,
+                                    format!("Port{subnet_id}_{k}"),
+                                    PlaceKind::Port(PlaceId::new(subnet_id)),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let transitions: Vec<LayoutTransition> = trans_groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let t = LayoutTransition::new(TransitionId::new(i as u32), format!("T{i}"));
+                        match g {
+                            Some(gi) => t.in_group(GROUPS[gi]),
+                            None => t,
+                        }
+                    })
+                    .collect();
+
+                let mut arcs = Vec::new();
+                if !places.is_empty() && !transitions.is_empty() {
+                    for (i, spec) in arc_specs.into_iter().enumerate() {
+                        let place = places[spec.place_idx % places.len()].id;
+                        let transition = transitions[spec.trans_idx % transitions.len()].id;
+                        if spec.is_output {
+                            arcs.push(ArcSummary::Output {
+                                name: format!("out{i}"),
+                                transition,
+                                place,
+                                count: OutputCount::ONE,
+                                passes_on: None,
+                            });
+                        } else {
+                            arcs.push(ArcSummary::Input {
+                                name: format!("in{i}"),
+                                place,
+                                transition,
+                                does: spec.does,
+                                count: Count::One,
+                                filter: None,
+                                reaches: Vec::new(),
+                                cancels_reserved: false,
+                            });
+                        }
+                    }
+                }
+
+                let filter_active = filter.group_names().is_some_and(|names| !names.is_empty());
+                let selects_any_transition = transitions.iter().any(|t| {
+                    t.group
+                        .as_deref()
+                        .is_some_and(|g| filter.includes(g))
+                });
+                let selects_any_place = places.iter().any(|p| {
+                    effective_group(&places, p).is_some_and(|g| filter.includes(g))
+                });
+                let should_return_some =
+                    filter_active && (selects_any_transition || selects_any_place);
+
+                let result = shown(&filter, &places, &transitions, &arcs);
+                prop_assert_eq!(result.is_some(), should_return_some);
+
+                if let Some((out_places, out_transitions, out_arcs)) = result {
+                    let out_place_ids: HashSet<PlaceId> =
+                        out_places.iter().map(|p| p.id).collect();
+                    let out_trans_ids: HashSet<TransitionId> =
+                        out_transitions.iter().map(|t| t.id).collect();
+
+                    // Every returned arc's endpoints are present.
+                    for arc in &out_arcs {
+                        let has_place = out_place_ids.contains(&arc.place());
+                        let has_trans = out_trans_ids.contains(&arc.transition());
+                        prop_assert!(has_place);
+                        prop_assert!(has_trans);
+                    }
+
+                    // Every input arc touching a returned transition is included.
+                    let expected_arc_count = arcs
+                        .iter()
+                        .filter(|a| out_trans_ids.contains(&a.transition()))
+                        .count();
+                    prop_assert_eq!(out_arcs.len(), expected_arc_count);
+
+                    // Subnet/port closure: a port is in out_places iff its subnet place is.
+                    for place in &places {
+                        if let PlaceKind::Port(subnet) = place.kind {
+                            prop_assert_eq!(
+                                out_place_ids.contains(&place.id),
+                                out_place_ids.contains(&subnet)
+                            );
+                        }
+                    }
+
+                    // Declaration order preserved for places, transitions, and arcs.
+                    let mut last_p: Option<usize> = None;
+                    for p in &out_places {
+                        let pos = places.iter().position(|orig| orig.id == p.id);
+                        prop_assert!(pos.is_some());
+                        let pos = pos.unwrap();
+                        if let Some(prev) = last_p {
+                            prop_assert!(pos > prev);
+                        }
+                        last_p = Some(pos);
+                    }
+                    let mut last_t: Option<usize> = None;
+                    for t in &out_transitions {
+                        let pos = transitions.iter().position(|orig| orig.id == t.id);
+                        prop_assert!(pos.is_some());
+                        let pos = pos.unwrap();
+                        if let Some(prev) = last_t {
+                            prop_assert!(pos > prev);
+                        }
+                        last_t = Some(pos);
+                    }
+                    let mut cursor = 0usize;
+                    for a in &out_arcs {
+                        let rel = arcs[cursor..].iter().position(|orig| orig == a);
+                        prop_assert!(rel.is_some());
+                        cursor += rel.unwrap() + 1;
+                    }
+                }
+            }
+
+            #[test]
+            fn merged_kind_algebraic_properties(
+                a in arc_view_kind_strategy(),
+                b in arc_view_kind_strategy(),
+                c in arc_view_kind_strategy(),
+                xs in prop::collection::vec(arc_view_kind_strategy(), 0..=10),
+                repeat in 1usize..=6,
+            ) {
+                let merge2 = |x: ArcViewKind, y: ArcViewKind| merged_kind([x, y].iter());
+
+                // Idempotence, commutativity, associativity, and Merged absorbing.
+                prop_assert_eq!(merge2(a, a), a);
+                prop_assert_eq!(merge2(a, b), merge2(b, a));
+                prop_assert_eq!(merge2(merge2(a, b), c), merge2(a, merge2(b, c)));
+                prop_assert_eq!(merge2(a, ArcViewKind::Merged), ArcViewKind::Merged);
+                prop_assert_eq!(merge2(ArcViewKind::Merged, a), ArcViewKind::Merged);
+
+                // Uniform preservation for Input(k), Output, and Merged.
+                let uniform = vec![a; repeat];
+                prop_assert_eq!(merged_kind(uniform.iter()), a);
+
+                // Fold equivalence and order independence over arbitrary slices.
+                let whole = merged_kind(xs.iter());
+                if xs.is_empty() {
+                    prop_assert_eq!(whole, ArcViewKind::Merged);
+                } else {
+                    let folded = xs.iter().copied().reduce(merge2).unwrap();
+                    prop_assert_eq!(whole, folded);
+                    let reversed: Vec<ArcViewKind> = xs.iter().copied().rev().collect();
+                    prop_assert_eq!(merged_kind(reversed.iter()), whole);
+                    let has_merged = xs.contains(&ArcViewKind::Merged);
+                    let all_equal = xs.iter().all(|k| *k == xs[0]);
+                    if has_merged || !all_equal {
+                        prop_assert_eq!(whole, ArcViewKind::Merged);
+                    } else {
+                        prop_assert_eq!(whole, xs[0]);
+                    }
+                }
+            }
+
+            #[test]
+            fn transition_state_precedence_with_decoy_transitions(
+                failed in any::<bool>(),
+                chosen_flag in any::<bool>(),
+                in_flight in any::<bool>(),
+                reserved in any::<bool>(),
+                between_tries in any::<bool>(),
+                switched_on in any::<bool>(),
+                waiting in any::<bool>(),
+                firable in any::<bool>(),
+                decoy_chosen in prop::collection::vec(1u32..=6, 0..=4),
+                decoy_waiting in prop::collection::vec(1u32..=6, 0..=4),
+                decoy_firable in prop::collection::vec(1u32..=6, 0..=4),
+            ) {
+                let (base, t) = template_reserved_mirror();
+                let to_ids = |v: Vec<u32>| v.into_iter().map(TransitionId::new).collect::<Vec<_>>();
+                let dc = to_ids(decoy_chosen);
+                let dw = to_ids(decoy_waiting);
+                let df = to_ids(decoy_firable);
+                let (actual, expected) = eval_transition_state(
+                    &base,
+                    t,
+                    failed,
+                    chosen_flag,
+                    in_flight,
+                    reserved,
+                    between_tries,
+                    switched_on,
+                    waiting,
+                    firable,
+                    &dc,
+                    &dw,
+                    &df,
+                );
+                prop_assert_eq!(actual, expected);
+            }
+        }
+    }
 }

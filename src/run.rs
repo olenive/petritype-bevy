@@ -782,7 +782,6 @@ pub(crate) fn step(
                 return;
             }
             stepper.take_asked();
-            stepper.begin(action);
             let launch = executor.launch();
             let firings = match action {
                 // One firing, the net's choice, which takes turns with the
@@ -843,6 +842,7 @@ pub(crate) fn step(
             if stepper.launched.is_empty() {
                 stepper.set_phase(FiringPhase::Ready);
             } else {
+                stepper.begin(action);
                 stepper.set_phase(FiringPhase::Absorbing);
             }
         }
@@ -1276,5 +1276,416 @@ mod tests {
         assert_eq!(pace.activate_tween, Duration::from_nanos(1_428_571_428));
         assert_eq!(pace.tween_for(RunMode::Activate), pace.activate_tween);
         assert_eq!(pace.tween_for(RunMode::RepeatFire), pace.step_tween);
+    }
+
+    mod props {
+        use super::*;
+        use petritype::TokenId;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum StepperOp {
+            RequestFire,
+            RequestStep,
+            TakeAsked,
+            Begin { action: Action, phase: FiringPhase },
+            Follow { firing: u64, transition: u32 },
+            SetEnded { firing: u64 },
+            SetPhase(FiringPhase),
+            Reset,
+        }
+
+        fn action_strategy() -> BoxedStrategy<Action> {
+            prop_oneof![Just(Action::Fire), Just(Action::Step)].boxed()
+        }
+
+        fn busy_phase_strategy() -> BoxedStrategy<FiringPhase> {
+            prop_oneof![
+                Just(FiringPhase::Requested),
+                Just(FiringPhase::Absorbing),
+                Just(FiringPhase::Running),
+                Just(FiringPhase::Settling),
+            ]
+            .boxed()
+        }
+
+        fn any_phase_strategy() -> BoxedStrategy<FiringPhase> {
+            prop_oneof![
+                Just(FiringPhase::Ready),
+                Just(FiringPhase::Requested),
+                Just(FiringPhase::Absorbing),
+                Just(FiringPhase::Running),
+                Just(FiringPhase::Settling),
+            ]
+            .boxed()
+        }
+
+        fn stepper_op_strategy() -> BoxedStrategy<StepperOp> {
+            prop_oneof![
+                2 => Just(StepperOp::RequestFire),
+                2 => Just(StepperOp::RequestStep),
+                2 => Just(StepperOp::TakeAsked),
+                2 => (action_strategy(), busy_phase_strategy())
+                    .prop_map(|(action, phase)| StepperOp::Begin { action, phase }),
+                3 => (1u64..=6, 0u32..=4)
+                    .prop_map(|(firing, transition)| StepperOp::Follow { firing, transition }),
+                3 => (1u64..=8).prop_map(|firing| StepperOp::SetEnded { firing }),
+                2 => any_phase_strategy().prop_map(StepperOp::SetPhase),
+                1 => Just(StepperOp::Reset),
+            ]
+            .boxed()
+        }
+
+        fn duration_strategy() -> BoxedStrategy<Duration> {
+            prop_oneof![
+                1 => Just(Duration::ZERO),
+                1 => Just(Duration::MAX),
+                1 => Just(Pace::MIN_STEP_TWEEN),
+                1 => Just(Pace::MAX_STEP_TWEEN),
+                1 => Just(Duration::from_nanos(1)),
+                4 => (0u64..=10_000).prop_map(Duration::from_millis),
+                3 => (any::<u64>(), 0u32..1_000_000_000)
+                    .prop_map(|(secs, nanos)| Duration::new(secs, nanos)),
+            ]
+            .boxed()
+        }
+
+        fn rate_opt_strategy() -> BoxedStrategy<Option<f64>> {
+            prop_oneof![
+                2 => Just(None),
+                2 => prop::sample::select(CLOCK_RATES.to_vec()).prop_map(Some),
+                2 => prop::sample::select(vec![
+                    -0.0,
+                    f64::NAN,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    -1.0,
+                    -1e9,
+                    3600.001,
+                    1e9,
+                ])
+                .prop_map(Some),
+                3 => (0.0f64..=3600.0).prop_map(Some),
+                2 => (-1000.0f64..=10_000.0).prop_map(Some),
+                2 => any::<f64>().prop_map(Some),
+            ]
+            .boxed()
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn stepper_stateful_invariants(
+                ops in prop::collection::vec(stepper_op_strategy(), 1..=50),
+            ) {
+                let mut stepper = Stepper::default();
+
+                for op in ops {
+                    match op {
+                        StepperOp::RequestFire => {
+                            let busy = stepper.is_busy();
+                            let prev_asked = stepper.asked();
+                            stepper.request_fire();
+                            if busy {
+                                prop_assert_eq!(stepper.asked(), prev_asked);
+                            } else {
+                                prop_assert_eq!(stepper.asked(), Some(Action::Fire));
+                            }
+                        }
+                        StepperOp::RequestStep => {
+                            let busy = stepper.is_busy();
+                            let prev_asked = stepper.asked();
+                            stepper.request_step();
+                            if busy {
+                                prop_assert_eq!(stepper.asked(), prev_asked);
+                            } else {
+                                prop_assert_eq!(stepper.asked(), Some(Action::Step));
+                            }
+                        }
+                        StepperOp::TakeAsked => {
+                            let prev = stepper.asked();
+                            let taken = stepper.take_asked();
+                            prop_assert_eq!(taken, prev);
+                            prop_assert_eq!(stepper.asked(), None);
+                        }
+                        StepperOp::Begin { action, phase } => {
+                            stepper.begin(action);
+                            stepper.set_phase(phase);
+                            prop_assert_eq!(stepper.under_way(), Some(action));
+                            prop_assert_eq!(stepper.phase(), phase);
+                        }
+                        StepperOp::Follow { firing, transition } => {
+                            if stepper.is_busy() {
+                                let fid = FiringId::new(firing);
+                                let tid = TransitionId::new(transition);
+                                stepper.follow(fid, tid);
+                                prop_assert!(stepper.follows(fid));
+                            }
+                        }
+                        StepperOp::SetEnded { firing } => {
+                            let fid = FiringId::new(firing);
+                            let before = stepper.ended.clone();
+                            let followed = stepper.follows(fid);
+                            stepper.set_ended(fid);
+                            if !followed {
+                                prop_assert_eq!(&stepper.ended, &before);
+                            } else {
+                                let contains = stepper.ended.contains(&fid);
+                                prop_assert!(contains);
+                            }
+                            let once = stepper.ended.clone();
+                            stepper.set_ended(fid);
+                            prop_assert_eq!(&stepper.ended, &once);
+                        }
+                        StepperOp::SetPhase(phase) => {
+                            stepper.set_phase(phase);
+                            prop_assert_eq!(stepper.phase(), phase);
+                        }
+                        StepperOp::Reset => {
+                            stepper.reset();
+                            prop_assert_eq!(stepper.phase(), FiringPhase::Ready);
+                            prop_assert_eq!(stepper.asked(), None);
+                            prop_assert_eq!(stepper.rest, Duration::ZERO);
+                        }
+                    }
+
+                    // Universal invariants after every operation.
+                    prop_assert_eq!(stepper.is_busy(), stepper.phase() != FiringPhase::Ready);
+
+                    if stepper.phase() == FiringPhase::Ready {
+                        prop_assert_eq!(stepper.under_way(), None);
+                        prop_assert!(stepper.launched().is_empty());
+                        prop_assert!(stepper.ended.is_empty());
+                        prop_assert!(stepper.firings.is_empty());
+                        prop_assert!(stepper.transitions().is_empty());
+                        prop_assert!(stepper.all_ended());
+                    }
+
+                    // `ended` contains no duplicates and only followed firings.
+                    let mut unique_ended = std::collections::HashSet::new();
+                    for &fid in &stepper.ended {
+                        prop_assert!(stepper.follows(fid));
+                        let inserted = unique_ended.insert(fid);
+                        prop_assert!(inserted);
+                    }
+
+                    // `all_ended()` iff every launched firing is in `ended`.
+                    let launched_subset_ended = stepper
+                        .launched()
+                        .iter()
+                        .all(|(id, _)| stepper.ended.contains(id));
+                    prop_assert_eq!(stepper.all_ended(), launched_subset_ended);
+
+                    // `transitions()` mirrors `launched()`.
+                    let expected_transitions: Vec<TransitionId> = stepper
+                        .launched()
+                        .iter()
+                        .map(|&(_, t)| t)
+                        .collect();
+                    prop_assert_eq!(stepper.transitions(), expected_transitions);
+
+                    // `next_action` respects mode vs asked.
+                    prop_assert_eq!(next_action(RunMode::RepeatFire, &stepper), Some(Action::Fire));
+                    prop_assert_eq!(next_action(RunMode::Idle, &stepper), stepper.asked());
+                    prop_assert_eq!(next_action(RunMode::Activate, &stepper), stepper.asked());
+                }
+            }
+
+            #[test]
+            fn pace_set_step_tween_clamps_and_keeps_ratio(
+                d1 in duration_strategy(),
+                d2 in duration_strategy(),
+            ) {
+                let mut p1 = Pace::default();
+                p1.set_step_tween(d1);
+
+                prop_assert!(p1.step_tween >= Pace::MIN_STEP_TWEEN);
+                prop_assert!(p1.step_tween <= Pace::MAX_STEP_TWEEN);
+                prop_assert_eq!(
+                    p1.step_tween,
+                    d1.clamp(Pace::MIN_STEP_TWEEN, Pace::MAX_STEP_TWEEN)
+                );
+                prop_assert_eq!(
+                    p1.activate_tween.as_nanos(),
+                    p1.step_tween.as_nanos() * 2 / 7
+                );
+                prop_assert_eq!(p1.tween_for(RunMode::Activate), p1.activate_tween);
+                prop_assert_eq!(p1.tween_for(RunMode::Idle), p1.step_tween);
+                prop_assert_eq!(p1.tween_for(RunMode::RepeatFire), p1.step_tween);
+
+                let mut p2 = Pace::default();
+                p2.set_step_tween(d2);
+                if d1 <= d2 {
+                    prop_assert!(p1.step_tween <= p2.step_tween);
+                    prop_assert!(p1.activate_tween <= p2.activate_tween);
+                } else {
+                    prop_assert!(p1.step_tween >= p2.step_tween);
+                    prop_assert!(p1.activate_tween >= p2.activate_tween);
+                }
+            }
+
+            #[test]
+            fn wanted_rate_invariants(
+                rate in rate_opt_strategy(),
+                typed in any::<f64>(),
+            ) {
+                prop_assert_eq!(wanted_rate(ClockRequest::Advance, rate), None);
+                prop_assert_eq!(wanted_rate(ClockRequest::StandStill, rate), Some(0.0));
+
+                let got_typed = wanted_rate(ClockRequest::Rate(typed), rate);
+                prop_assert!(got_typed.is_some());
+                let got_typed = got_typed.unwrap();
+                if typed.is_nan() {
+                    prop_assert!(got_typed.is_nan());
+                } else {
+                    prop_assert_eq!(got_typed.to_bits(), typed.to_bits());
+                }
+
+                let faster = wanted_rate(ClockRequest::Faster, rate);
+                match rate {
+                    None => prop_assert_eq!(faster, None),
+                    Some(r) if r.is_nan() || r >= CLOCK_RATES[CLOCK_RATES.len() - 1] => {
+                        prop_assert_eq!(faster, None);
+                    }
+                    Some(r) => {
+                        prop_assert!(faster.is_some());
+                        let next = faster.unwrap();
+                        let in_table = CLOCK_RATES.contains(&next);
+                        prop_assert!(in_table);
+                        prop_assert!(next > r);
+                        for step in CLOCK_RATES {
+                            if step > r {
+                                prop_assert!(next <= step);
+                            }
+                        }
+                    }
+                }
+
+                let slower = wanted_rate(ClockRequest::Slower, rate);
+                match rate {
+                    None => prop_assert_eq!(slower, None),
+                    Some(r) if r.is_nan() || r <= CLOCK_RATES[0] => {
+                        prop_assert_eq!(slower, None);
+                    }
+                    Some(r) => {
+                        prop_assert!(slower.is_some());
+                        let prev = slower.unwrap();
+                        let in_table = CLOCK_RATES.contains(&prev);
+                        prop_assert!(in_table);
+                        prop_assert!(prev < r);
+                        for step in CLOCK_RATES {
+                            if step < r {
+                                prop_assert!(prev >= step);
+                            }
+                        }
+                    }
+                }
+
+                // Exact table step adjacency.
+                for (i, &step) in CLOCK_RATES.iter().enumerate() {
+                    prop_assert_eq!(
+                        wanted_rate(ClockRequest::Faster, Some(step)),
+                        CLOCK_RATES.get(i + 1).copied()
+                    );
+                    let expected_prev = i.checked_sub(1).map(|j| CLOCK_RATES[j]);
+                    prop_assert_eq!(
+                        wanted_rate(ClockRequest::Slower, Some(step)),
+                        expected_prev
+                    );
+                }
+            }
+
+            #[test]
+            fn absorbing_matches_specification_and_is_monotonic(
+                raw_departing in prop::collection::vec(
+                    (0u32..4, 0u64..8, prop::option::of(1u64..=4)),
+                    0..=8,
+                ),
+                raw_firings in prop::collection::vec((1u64..=4, 0u32..4), 0..=6),
+                extra_dep in (0u32..4, 0u64..8, prop::option::of(1u64..=4)),
+                extra_fire in (1u64..=4, 0u32..4),
+            ) {
+                let departing: Vec<(Departing, Option<TakenBy>)> = raw_departing
+                    .iter()
+                    .map(|&(t, tok, by)| {
+                        (
+                            Departing {
+                                transition: TransitionId::new(t),
+                                token: TokenId::new(tok),
+                            },
+                            by.map(|f| TakenBy(FiringId::new(f))),
+                        )
+                    })
+                    .collect();
+                let firings: Vec<(FiringId, TransitionId)> = raw_firings
+                    .iter()
+                    .map(|&(f, t)| (FiringId::new(f), TransitionId::new(t)))
+                    .collect();
+
+                fn refs(
+                    items: &[(Departing, Option<TakenBy>)],
+                ) -> impl Iterator<Item = (&Departing, Option<&TakenBy>)> {
+                    items.iter().map(|(d, tb)| (d, tb.as_ref()))
+                }
+
+                let result = absorbing(refs(&departing), &firings);
+                let expected = departing.iter().any(|(d, tb)| {
+                    firings.iter().any(|&(f, t)| {
+                        d.transition == t && tb.is_none_or(|by| by.0 == f)
+                    })
+                });
+                prop_assert_eq!(result, expected);
+
+                // Empty inputs always return false.
+                prop_assert!(!absorbing(std::iter::empty(), &firings));
+                prop_assert!(!absorbing(refs(&departing), &[]));
+
+                // Monotonicity when adding a departing token or a followed firing.
+                let mut more_dep = departing.clone();
+                more_dep.push((
+                    Departing {
+                        transition: TransitionId::new(extra_dep.0),
+                        token: TokenId::new(extra_dep.1),
+                    },
+                    extra_dep.2.map(|f| TakenBy(FiringId::new(f))),
+                ));
+                if result {
+                    prop_assert!(absorbing(refs(&more_dep), &firings));
+                }
+
+                let mut more_firings = firings.clone();
+                more_firings.push((
+                    FiringId::new(extra_fire.0),
+                    TransitionId::new(extra_fire.1),
+                ));
+                if result {
+                    prop_assert!(absorbing(refs(&departing), &more_firings));
+                }
+
+                // A departing token taken by a different firing of the same transition does not hold it.
+                let t = TransitionId::new(extra_fire.1);
+                let f1 = FiringId::new(extra_fire.0);
+                let f2 = FiringId::new(extra_fire.0 + 100);
+                let other_firing = [(
+                    Departing {
+                        transition: t,
+                        token: TokenId::new(0),
+                    },
+                    Some(TakenBy(f2)),
+                )];
+                prop_assert!(!absorbing(refs(&other_firing), &[(f1, t)]));
+
+                // A departing token without TakenBy holds any firing of that transition.
+                let untagged = [(
+                    Departing {
+                        transition: t,
+                        token: TokenId::new(0),
+                    },
+                    None,
+                )];
+                prop_assert!(absorbing(refs(&untagged), &[(f1, t)]));
+            }
+        }
     }
 }

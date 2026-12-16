@@ -427,26 +427,49 @@ pub(crate) fn length(points: &[Vec2]) -> f32 {
 /// The point `s` along the polyline through `points`, from its first
 /// point, clamped to its ends.
 pub(crate) fn point_at(points: &[Vec2], s: f32) -> Vec2 {
-    let mut left = s.max(0.0);
+    let Some(&first) = points.first() else {
+        return Vec2::ZERO;
+    };
+    if !s.is_finite() {
+        return if s.is_sign_positive() && s.is_infinite() {
+            points.last().copied().unwrap_or(first)
+        } else {
+            first
+        };
+    }
+    if s <= 0.0 {
+        return first;
+    }
+    let mut left = s;
     for pair in points.windows(2) {
         let step = pair[0].distance(pair[1]);
+        if !step.is_finite() {
+            return pair[0];
+        }
         if left <= step {
             return if step > 0.0 {
-                pair[0].lerp(pair[1], left / step)
+                if left >= step {
+                    pair[1]
+                } else {
+                    pair[0].lerp(pair[1], left / step)
+                }
             } else {
                 pair[0]
             };
         }
         left -= step;
     }
-    points.last().copied().unwrap_or_default()
+    points.last().copied().unwrap_or(first)
 }
 
 /// The stretch of the polyline through `points` from `from` along it to
 /// `to`, both clamped to its ends: its points in order, its corners
-/// between; empty when it has no length.
+/// between; empty when it has no length or any input is not finite.
 fn stretch(points: &[Vec2], from: f32, to: f32) -> Vec<Vec2> {
     let total = length(points);
+    if !total.is_finite() || total <= 0.0 || !from.is_finite() || !to.is_finite() {
+        return Vec::new();
+    }
     let (from, to) = (from.clamp(0.0, total), to.clamp(0.0, total));
     if to - from <= 1e-4 {
         return Vec::new();
@@ -1571,5 +1594,233 @@ mod tests {
         .sum();
         assert!((filled - area(&outer)).abs() < 1e-3, "{filled}");
         assert!(area(&outer) - area(&inner) < filled / 2.0);
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn finite_point() -> impl Strategy<Value = Vec2> {
+            (-500.0f32..500.0f32, -500.0f32..500.0f32).prop_map(|(x, y)| Vec2::new(x, y))
+        }
+
+        fn polyline(min_len: usize, max_len: usize) -> impl Strategy<Value = Vec<Vec2>> {
+            proptest::collection::vec(finite_point(), min_len..=max_len)
+        }
+
+        fn non_finite() -> impl Strategy<Value = f32> {
+            prop_oneof![Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY),]
+        }
+
+        fn any_count() -> impl Strategy<Value = Count> {
+            prop_oneof![
+                Just(Count::One),
+                (0u32..1000).prop_map(Count::Number),
+                (0u32..1000).prop_map(|at_least| Count::All { at_least }),
+            ]
+        }
+
+        fn any_input_does() -> impl Strategy<Value = InputDoes> {
+            prop_oneof![
+                Just(InputDoes::Take),
+                Just(InputDoes::Read),
+                Just(InputDoes::Inhibit),
+                Just(InputDoes::Unknown),
+            ]
+        }
+
+        fn any_arc_kind() -> impl Strategy<Value = ArcViewKind> {
+            prop_oneof![
+                (any_input_does(), any_count(), any::<bool>()).prop_map(
+                    |(does, count, filtered)| {
+                        let arc = InputArc::new(does, count);
+                        let arc = if filtered { arc.with_filter() } else { arc };
+                        ArcViewKind::Input(arc)
+                    }
+                ),
+                Just(ArcViewKind::Output),
+                Just(ArcViewKind::Merged),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn length_is_non_negative_finite_reversal_invariant_and_obeys_triangle_inequality(
+                points in polyline(0, 16),
+            ) {
+                let len = length(&points);
+                prop_assert!(len.is_finite() && len >= 0.0);
+
+                let mut rev = points.clone();
+                rev.reverse();
+                let rev_len = length(&rev);
+                let tol = 1e-3 + 1e-4 * len;
+                prop_assert!((len - rev_len).abs() <= tol);
+
+                if let (Some(&first), Some(&last)) = (points.first(), points.last()) {
+                    let chord = first.distance(last);
+                    prop_assert!(len + tol >= chord);
+                }
+            }
+
+            #[test]
+            fn point_at_clamps_to_ends_is_finite_and_lipschitz_one(
+                points in polyline(1, 16),
+                a in -2000.0f32..2000.0f32,
+                b in -2000.0f32..2000.0f32,
+                neg in -1000.0f32..=0.0f32,
+                extra in 0.0f32..1000.0f32,
+            ) {
+                let total = length(&points);
+                let first = points[0];
+                let last = *points.last().unwrap();
+                let tol = 1e-2 + 1e-4 * total;
+
+                prop_assert_eq!(point_at(&points, neg), first);
+                let at_end = point_at(&points, total + extra);
+                prop_assert!(at_end.distance(last) <= tol);
+
+                let pa = point_at(&points, a);
+                let pb = point_at(&points, b);
+                prop_assert!(pa.is_finite() && pb.is_finite());
+                prop_assert!(pa.distance(pb) <= (a - b).abs() + tol);
+
+                prop_assert!(point_at(&points, f32::NAN).is_finite());
+                prop_assert_eq!(point_at(&points, f32::NEG_INFINITY), first);
+                prop_assert_eq!(point_at(&points, f32::INFINITY), last);
+            }
+
+            #[test]
+            fn stretch_clamps_preserves_sublength_and_handles_non_finite(
+                points in polyline(2, 12),
+                f1 in -500.0f32..5000.0f32,
+                f2 in -500.0f32..5000.0f32,
+                bad in non_finite(),
+            ) {
+                let total = length(&points);
+                prop_assert!(stretch(&points, bad, 1.0).is_empty());
+                prop_assert!(stretch(&points, 0.0, bad).is_empty());
+                prop_assert!(stretch(&points, bad, bad).is_empty());
+
+                let bad_pts = [points[0], Vec2::new(bad, 0.0), points[1]];
+                prop_assert!(stretch(&bad_pts, 0.0, 1.0).is_empty());
+
+                let lo = f1.min(f2);
+                let hi = f1.max(f2);
+                prop_assert!(stretch(&points, hi, lo).is_empty());
+
+                let raw = stretch(&points, lo, hi);
+                let clamped_lo = lo.clamp(0.0, total);
+                let clamped_hi = hi.clamp(0.0, total);
+                let clamped = stretch(&points, clamped_lo, clamped_hi);
+                prop_assert_eq!(raw.len(), clamped.len());
+                for (p, q) in raw.iter().zip(&clamped) {
+                    prop_assert!(p.is_finite() && p.distance(*q) <= 1e-4);
+                }
+
+                let expected = clamped_hi - clamped_lo;
+                let got = length(&clamped);
+                let tol = 1e-2 + 1e-4 * total;
+                prop_assert!((got - expected).abs() <= tol);
+            }
+
+            #[test]
+            fn arc_shape_of_has_finite_parts_and_respects_unknown_invariants(
+                kind in any_arc_kind(),
+                points in polyline(2, 12),
+            ) {
+                prop_assert!(ArcShape::of(kind, &[]).is_none());
+                prop_assert!(ArcShape::of(kind, &[points[0]]).is_none());
+
+                let shape = ArcShape::of(kind, &points);
+                prop_assert!(shape.is_some());
+                let shape = shape.unwrap();
+
+                let total = length(&points);
+                let tol = 1e-2 + 1e-4 * total;
+                let stretch_total: f32 = shape.stretches.iter().map(|s| length(s)).sum();
+                prop_assert!(stretch_total <= total + tol);
+                for segment in &shape.stretches {
+                    prop_assert!(segment.len() >= 2);
+                    prop_assert!(segment.iter().all(|p| p.is_finite()));
+                }
+
+                let head_ok = match (Head::of(kind), &shape.head) {
+                    (Head::Arrow, HeadShape::Arrow(corners)) => {
+                        corners.iter().all(|p| p.is_finite())
+                    }
+                    (Head::Circle, HeadShape::Circle(c)) => c.is_finite(),
+                    (Head::Unknown, HeadShape::Unknown(c)) => c.is_finite(),
+                    _ => false,
+                };
+                prop_assert!(head_ok);
+
+                prop_assert_eq!(shape.tail.map(|(t, _)| t), Tail::of(kind));
+                if let Some((_, centre)) = shape.tail {
+                    prop_assert!(centre.is_finite());
+                }
+
+                if let ArcViewKind::Input(input) = kind
+                    && input.does == InputDoes::Unknown
+                {
+                    let is_unknown_head = matches!(shape.head, HeadShape::Unknown(_));
+                    prop_assert!(is_unknown_head);
+                    prop_assert!(shape.tail.is_none());
+                    prop_assert_eq!(Line::of(kind), Line::Solid);
+                    prop_assert_eq!(Head::of(kind), Head::Unknown);
+                    prop_assert_eq!(Tail::of(kind), None);
+                }
+            }
+
+            #[test]
+            fn least_width_is_monotone_and_at_least_a_square(
+                a in any::<u32>(),
+                b in any::<u32>(),
+            ) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let (w_lo, w_hi) = (least_width(lo), least_width(hi));
+                prop_assert!(w_lo.is_finite() && w_hi.is_finite());
+                prop_assert!(w_lo >= TAIL_BOX);
+                prop_assert!(w_lo <= w_hi);
+                if hi >= 10 {
+                    prop_assert!(w_hi > TAIL_BOX);
+                }
+                if lo < 10 {
+                    prop_assert_eq!(w_lo, TAIL_BOX);
+                }
+            }
+
+            #[test]
+            fn hollow_mark_outer_outline_strictly_encloses_inner(
+                mark in prop_oneof![Just(HollowMark::Circle), Just(HollowMark::Square)],
+                idx in 0usize..64,
+            ) {
+                let (outer, inner) = mark.outlines();
+                prop_assert_eq!(outer.len(), inner.len());
+                prop_assert!(outer.len() >= 3);
+                prop_assert!(outer.iter().all(|p| p.is_finite()));
+                prop_assert!(inner.iter().all(|p| p.is_finite()));
+                prop_assert!(area(&outer) > area(&inner) && area(&inner) > 0.0);
+
+                let k = idx % outer.len();
+                prop_assert!(outer[k].length() > inner[k].length());
+                prop_assert!(within(&outer, inner[k]));
+                prop_assert!(off_outline(&outer, inner[k]) > 0.0);
+
+                let bounds = |pts: &[Vec2]| {
+                    pts.iter().fold(
+                        (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
+                        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+                    )
+                };
+                let (o_min, o_max) = bounds(&outer);
+                let (i_min, i_max) = bounds(&inner);
+                prop_assert!(o_min.x < i_min.x && o_min.y < i_min.y);
+                prop_assert!(o_max.x > i_max.x && o_max.y > i_max.y);
+            }
+        }
     }
 }

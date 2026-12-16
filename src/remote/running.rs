@@ -171,8 +171,10 @@ impl RemoteNet {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use serde_json::{Value, json};
 
+    use super::RunningWord;
     use crate::remote::testing::city;
     use crate::remote::{Outcome, RemoteNet, ScriptedHandle, ScriptedTransport};
 
@@ -426,5 +428,297 @@ mod tests {
         respond(&handle, &read, transit(1, 3, true));
         remote.pump();
         assert!(remote.running());
+    }
+
+    fn seq_or_version() -> impl Strategy<Value = u64> {
+        prop_oneof![0u64..=4, Just(u64::MAX - 1), Just(u64::MAX)]
+    }
+
+    fn running_word_strategy() -> impl Strategy<Value = Option<RunningWord>> {
+        prop::option::of(
+            (seq_or_version(), seq_or_version(), any::<bool>()).prop_map(
+                |(seq, version, heard)| RunningWord {
+                    seq,
+                    version,
+                    heard,
+                },
+            ),
+        )
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReqKind {
+        Start,
+        Stop,
+        GetState,
+    }
+
+    #[derive(Debug, Clone)]
+    struct InFlightReq {
+        id: String,
+        kind: ReqKind,
+        sent_step: usize,
+        generation: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    enum RunOp {
+        AskStart,
+        AskStop,
+        AskState,
+        Answer {
+            pick: usize,
+            version: u64,
+            running: bool,
+        },
+        NotifyRunning {
+            version: u64,
+        },
+        NotifyStopped {
+            version: u64,
+        },
+        Reloaded {
+            version: u64,
+        },
+        StreamGap,
+    }
+
+    fn run_op_strategy() -> impl Strategy<Value = RunOp> {
+        prop_oneof![
+            2 => Just(RunOp::AskStart),
+            2 => Just(RunOp::AskStop),
+            2 => Just(RunOp::AskState),
+            5 => (any::<usize>(), 1u64..=8, any::<bool>()).prop_map(|(pick, version, running)| {
+                RunOp::Answer {
+                    pick,
+                    version,
+                    running,
+                }
+            }),
+            2 => (1u64..=8).prop_map(|version| RunOp::NotifyRunning { version }),
+            3 => (1u64..=8).prop_map(|version| RunOp::NotifyStopped { version }),
+            2 => (1u64..=8).prop_map(|version| RunOp::Reloaded { version }),
+            1 => Just(RunOp::StreamGap),
+        ]
+    }
+
+    fn idle_running(version: u64) -> String {
+        json!({"method": "idle",
+               "params": {"idle_since": null, "marking_version": version, "running": true}})
+        .to_string()
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn running_counts_truth_table(
+            keeps_order in any::<bool>(),
+            sent in prop::option::of(seq_or_version()),
+            reloaded_at in seq_or_version(),
+            word in running_word_strategy(),
+            is_state in any::<bool>(),
+            version in seq_or_version(),
+            running in any::<bool>(),
+        ) {
+            let (transport, _handle) = ScriptedTransport::new();
+            let transport = if keeps_order {
+                transport
+            } else {
+                transport.out_of_order()
+            };
+            let mut remote = RemoteNet::connect(transport, None, json!({}));
+            remote.reloaded_at = reloaded_at;
+            remote.running_word = word;
+
+            let got = remote.running_counts(sent, version, running, is_state);
+            let expected = if keeps_order {
+                true
+            } else if let Some(sent_seq) = sent {
+                if !is_state && reloaded_at > sent_seq {
+                    false
+                } else if let Some(held) = word {
+                    if version != held.version {
+                        version > held.version
+                    } else if held.seq < sent_seq {
+                        true
+                    } else {
+                        held.heard && !running
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            prop_assert_eq!(got, expected);
+
+            // Key safety properties on out-of-order transports.
+            if keeps_order {
+                prop_assert!(got);
+            } else if let Some(sent_seq) = sent {
+                if !is_state && reloaded_at > sent_seq {
+                    prop_assert!(!got);
+                }
+                if let Some(held) = word {
+                    if version < held.version {
+                        prop_assert!(!got);
+                    }
+                    if version == held.version && held.seq >= sent_seq && running {
+                        prop_assert!(!got);
+                    }
+                    if (is_state || reloaded_at <= sent_seq)
+                        && held.heard
+                        && version == held.version
+                        && held.seq >= sent_seq
+                        && !running
+                    {
+                        prop_assert!(got);
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(64))]
+
+        #[test]
+        fn out_of_order_answers_never_leave_running_after_newer_or_tie_stop(
+            ops in prop::collection::vec(run_op_strategy(), 1..=40),
+        ) {
+            let (mut remote, handle) = live(transit(1, 3, false), false);
+            let mut pending: Vec<InFlightReq> = Vec::new();
+            let mut generation: u64 = 1;
+            let mut last_reload_step: Option<usize> = None;
+            let mut active_stop: Option<(usize, u64)> = None;
+
+            for (step, op) in ops.into_iter().enumerate() {
+                match op {
+                    RunOp::AskStart => {
+                        let id = ask(&mut remote, &handle, "start");
+                        pending.push(InFlightReq {
+                            id,
+                            kind: ReqKind::Start,
+                            sent_step: step,
+                            generation,
+                        });
+                    }
+                    RunOp::AskStop => {
+                        let id = ask(&mut remote, &handle, "stop");
+                        pending.push(InFlightReq {
+                            id,
+                            kind: ReqKind::Stop,
+                            sent_step: step,
+                            generation,
+                        });
+                    }
+                    RunOp::AskState => {
+                        let id = ask(&mut remote, &handle, "get_state");
+                        pending.push(InFlightReq {
+                            id,
+                            kind: ReqKind::GetState,
+                            sent_step: step,
+                            generation,
+                        });
+                    }
+                    RunOp::Answer {
+                        pick,
+                        version,
+                        running,
+                    } => {
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        let req = pending.remove(pick % pending.len());
+                        let before = remote.running();
+                        match req.kind {
+                            ReqKind::Start => respond(&handle, &req.id, started(version)),
+                            ReqKind::Stop => respond(&handle, &req.id, stopped(version)),
+                            ReqKind::GetState => {
+                                respond(&handle, &req.id, transit(req.generation, version, running));
+                            }
+                        }
+                        remote.pump();
+                        for (id, method, _) in handle.sent_requests() {
+                            if method == "get_state" {
+                                pending.push(InFlightReq {
+                                    id,
+                                    kind: ReqKind::GetState,
+                                    sent_step: step,
+                                    generation,
+                                });
+                            }
+                        }
+                        handle.take_sent();
+
+                        // A start/stop sent before the latest reload never changes `running`.
+                        if req.kind != ReqKind::GetState
+                            && last_reload_step.is_some_and(|r| req.sent_step < r)
+                        {
+                            prop_assert_eq!(remote.running(), before);
+                        }
+                        // A stale or tie answer sent before an active `execution_stopped`
+                        // never flips `running` back to `true`.
+                        if let Some((stop_step, stop_ver)) = active_stop {
+                            if req.sent_step < stop_step && version <= stop_ver {
+                                prop_assert!(!remote.running());
+                            } else if remote.running() {
+                                active_stop = None;
+                            }
+                        }
+                    }
+                    RunOp::NotifyRunning { version } => {
+                        handle.push(idle_running(version));
+                        remote.pump();
+                        handle.take_sent();
+                        prop_assert!(remote.running());
+                        active_stop = None;
+                    }
+                    RunOp::NotifyStopped { version } => {
+                        handle.push(ran_dry(version));
+                        remote.pump();
+                        handle.take_sent();
+                        prop_assert!(!remote.running());
+                        active_stop = Some((step, version));
+                    }
+                    RunOp::Reloaded { version } => {
+                        generation += 1;
+                        handle.push(
+                            json!({"method": "reloaded",
+                                   "params": {"generation": generation, "reason": "reset",
+                                              "marking_version": version, "running": false}})
+                            .to_string(),
+                        );
+                        remote.pump();
+                        for (id, method, _) in handle.sent_requests() {
+                            if method == "get_state" {
+                                pending.push(InFlightReq {
+                                    id,
+                                    kind: ReqKind::GetState,
+                                    sent_step: step,
+                                    generation,
+                                });
+                            }
+                        }
+                        handle.take_sent();
+                        prop_assert!(!remote.running());
+                        last_reload_step = Some(step);
+                        active_stop = Some((step, version));
+                    }
+                    RunOp::StreamGap => {
+                        let id = gap(&mut remote, &handle);
+                        pending.push(InFlightReq {
+                            id,
+                            kind: ReqKind::GetState,
+                            sent_step: step,
+                            generation,
+                        });
+                        prop_assert!(remote.running_word.is_none());
+                        active_stop = None;
+                    }
+                }
+            }
+        }
     }
 }

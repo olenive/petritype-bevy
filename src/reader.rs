@@ -4021,6 +4021,75 @@ mod tests {
         }
     }
 
+    mod colour_prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn near_miss_colour() -> impl Strategy<Value = String> {
+            let ch = prop::sample::select(vec![
+                '#', '0', '1', '9', 'a', 'f', 'A', 'F', 'g', 'G', '+', '-', ' ', '\n', 'é',
+            ]);
+            prop::collection::vec(ch, 0..=10).prop_map(|chars| chars.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn parse_colour_round_trips_lowercase_uppercase_and_mixed_case(
+                r in any::<u8>(),
+                g in any::<u8>(),
+                b in any::<u8>(),
+                upper_mask in 0u8..64,
+            ) {
+                let expected = Color::srgb_u8(r, g, b);
+                let lower = format!("#{r:02x}{g:02x}{b:02x}");
+                let upper = format!("#{r:02X}{g:02X}{b:02X}");
+                let mut mixed = String::with_capacity(7);
+                mixed.push('#');
+                for (i, ch) in lower[1..].chars().enumerate() {
+                    if (upper_mask >> i) & 1 == 1 {
+                        mixed.push(ch.to_ascii_uppercase());
+                    } else {
+                        mixed.push(ch);
+                    }
+                }
+
+                for text in [&lower, &upper, &mixed] {
+                    let parsed = parse_colour(text);
+                    prop_assert_eq!(parsed, Some(expected));
+                    let rgba = parsed.expect("valid hex").to_srgba().to_u8_array();
+                    prop_assert_eq!(rgba, [r, g, b, 255]);
+                }
+                prop_assert_eq!(rgb_colour(Rgb(r, g, b)), expected);
+                prop_assert_eq!(parse_colour(&lower[1..]), None);
+            }
+
+            #[test]
+            fn parse_colour_never_panics_and_accepts_only_hash_rrggbb(
+                arbitrary in any::<String>(),
+                near_miss in near_miss_colour(),
+            ) {
+                for candidate in [&arbitrary, &near_miss] {
+                    let parsed = parse_colour(candidate);
+                    let valid = candidate.len() == 7
+                        && candidate.starts_with('#')
+                        && candidate[1..].chars().all(|c| c.is_ascii_hexdigit());
+                    prop_assert_eq!(parsed.is_some(), valid);
+                    if let Some(colour) = parsed {
+                        let [r, g, b, a] = colour.to_srgba().to_u8_array();
+                        prop_assert_eq!(a, 255);
+                        prop_assert_eq!(
+                            format!("#{r:02x}{g:02x}{b:02x}"),
+                            candidate.to_ascii_lowercase()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// A net in process says whether it is encapsulated and whether it declares
     /// itself exposed through the core's own answers (DESIGN §3.17), and so
     /// does the mirror of a net in process an inner view draws from: a post

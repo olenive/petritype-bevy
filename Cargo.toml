@@ -90,6 +90,11 @@ web-sys = { version = "0.3.105", optional = true, features = [
 # The Rust runner's state machine, driven in process by tests/remote.rs.
 petritype-runner = { path = "../petritype-rs/petritype-runner" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Property-based tests for the viewer's parsers, geometry and state machines.
+# Kept off wasm32 so `--example browser` does not pull proptest or getrandom.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [features]
 # Show a selected token as JSON in the inspector, for places the net marked
 # `serializable`, and save the activity record as JSON. Turns on petritype's

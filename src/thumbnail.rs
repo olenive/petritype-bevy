@@ -1273,6 +1273,78 @@ impl History {
         })?;
         Some(player.first() + at as u64)
     }
+
+    /// Moves the playback position forward by `delta` while playing, at
+    /// `replay_speed` bins per bin width in [`HistoryMode::Bins`] or one
+    /// entry per `dwell` in [`HistoryMode::Events`]. Non-finite or
+    /// non-positive speed, pace or progress never poisons the progress
+    /// accumulator with `NaN`.
+    pub(crate) fn advance_play(&mut self, delta: Duration, replay_speed: f32, dwell: Duration) {
+        if !self.on || !self.playing {
+            return;
+        }
+        let Some((first, last)) = self.range() else {
+            self.playing = false;
+            self.progress = 0.0;
+            return;
+        };
+        if self.to_newest {
+            self.position = last;
+            self.to_newest = false;
+            self.base = false;
+        } else {
+            self.position = self.position.clamp(first, last);
+        }
+        if !self.progress.is_finite() || self.progress < 0.0 {
+            self.progress = 0.0;
+        }
+        // A bin per bin width over the replay speed, or an entry per dwell.
+        let (speed, pace) = match self.mode {
+            HistoryMode::Bins => (
+                replay_speed,
+                self.record()
+                    .map_or(0.0, |record| record.bin_width().as_secs_f32()),
+            ),
+            HistoryMode::Events => (1.0, dwell.as_secs_f32()),
+        };
+        let mut steps: u64 = 0;
+        let mut moved = false;
+        if speed.is_finite() && speed > 0.0 && pace.is_finite() && pace > 0.0 {
+            let next =
+                f64::from(self.progress) + f64::from(speed) * delta.as_secs_f64() / f64::from(pace);
+            if next.is_finite() && next >= 0.0 {
+                let whole = next.floor();
+                let frac = (next - whole) as f32;
+                self.progress = if frac.is_finite() && frac >= 0.0 {
+                    frac.min(1.0)
+                } else {
+                    0.0
+                };
+                steps = if whole >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    whole as u64
+                };
+                moved = whole >= 1.0;
+            } else {
+                self.progress = 0.0;
+                steps = u64::MAX;
+                moved = true;
+            }
+        }
+        if steps > 0 && self.at_base() {
+            self.base = false;
+            steps -= 1;
+        }
+        self.position = self.position.saturating_add(steps).min(last);
+        if moved {
+            self.note_moment();
+        }
+        if self.position == last && !self.at_base() {
+            self.playing = false;
+            self.progress = 0.0;
+        }
+    }
 }
 
 /// What the history says by time while no bin is kept yet.
@@ -2225,40 +2297,7 @@ fn play_history(
     }
     let history = &mut *history;
     history.follow(&activities, &histories, &settings);
-    let Some((_, last)) = history.range() else {
-        return;
-    };
-    if history.playing {
-        // Followed, so the position stands in the range.
-        // A bin per bin width over the replay speed, or an entry per dwell.
-        let (speed, pace) = match history.mode {
-            HistoryMode::Bins => (
-                settings.replay_speed.max(0.0),
-                history
-                    .record()
-                    .map_or(0.0, |record| record.bin_width().as_secs_f32()),
-            ),
-            HistoryMode::Events => (1.0, settings.dwell.as_secs_f32()),
-        };
-        if pace > 0.0 {
-            history.progress += speed * time.delta_secs() / pace;
-        }
-        let whole = history.progress.floor();
-        history.progress -= whole;
-        let mut steps = whole as u64;
-        if steps > 0 && history.at_base() {
-            history.base = false;
-            steps -= 1;
-        }
-        history.position = history.position.saturating_add(steps).min(last);
-        if whole >= 1.0 {
-            history.note_moment();
-        }
-        if history.position == last && !history.at_base() {
-            history.playing = false;
-            history.progress = 0.0;
-        }
-    }
+    history.advance_play(time.delta(), settings.replay_speed, settings.dwell);
 }
 
 /// Copies the history's fold for the frame into [`HistoryFold`], or clears
@@ -2957,5 +2996,364 @@ mod tests {
         app.world_mut().resource_mut::<RecordSettings>().kept_nets = 0;
         descend(&mut app, LOT, Some(all[1].0));
         assert!(kept(&app).is_empty());
+    }
+
+    mod prop_tests {
+        use petritype_activity::{Delta, EventLog};
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn duration_strategy() -> impl Strategy<Value = Duration> {
+            prop_oneof![
+                1 => Just(Duration::ZERO),
+                1 => Just(Duration::MAX),
+                2 => (1u64..1_000_000).prop_map(Duration::from_nanos),
+                3 => (1u64..600_000).prop_map(Duration::from_millis),
+                2 => (0u64..1_000_000_000).prop_map(Duration::from_secs),
+            ]
+        }
+
+        fn speed_strategy() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                3 => 0.0f32..=10.0f32,
+                2 => any::<f32>(),
+                2 => prop::sample::select(vec![
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    0.0,
+                    -0.0,
+                    -1.0,
+                    1.0,
+                    f32::MAX,
+                ]),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        enum HistoryOp {
+            Toggle,
+            ToggleMode,
+            TogglePlay,
+            Seek(u64),
+            StepBack,
+            StepForward,
+            RoundtripStep,
+            JumpOldest,
+            JumpNewest,
+            Push {
+                events: u8,
+                bins: u8,
+            },
+            AdvancePlay {
+                delta: Duration,
+                replay_speed: f32,
+                dwell: Duration,
+            },
+        }
+
+        fn history_op_strategy() -> impl Strategy<Value = HistoryOp> {
+            prop_oneof![
+                2 => Just(HistoryOp::Toggle),
+                2 => Just(HistoryOp::ToggleMode),
+                2 => Just(HistoryOp::TogglePlay),
+                3 => prop_oneof![0u64..40, any::<u64>()].prop_map(HistoryOp::Seek),
+                3 => Just(HistoryOp::StepBack),
+                3 => Just(HistoryOp::StepForward),
+                2 => Just(HistoryOp::RoundtripStep),
+                2 => Just(HistoryOp::JumpOldest),
+                1 => Just(HistoryOp::JumpNewest),
+                3 => (0u8..=4, 0u8..=4).prop_map(|(events, bins)| HistoryOp::Push { events, bins }),
+                3 => (duration_strategy(), speed_strategy(), duration_strategy()).prop_map(
+                    |(delta, replay_speed, dwell)| HistoryOp::AdvancePlay {
+                        delta,
+                        replay_speed,
+                        dwell,
+                    },
+                ),
+            ]
+        }
+
+        fn tiny_grid() -> Grid {
+            let mut layout = Layout::default();
+            let a = PlaceId::new(0);
+            let b = PlaceId::new(1);
+            let t = TransitionId::new(0);
+            layout.compute_named(
+                [(a, "A".to_string()), (b, "B".to_string())],
+                [(t, "T".to_string())],
+                std::iter::empty::<petritype::ArcInfo>(),
+                &[],
+            );
+            Grid::from_layout_named(
+                &layout,
+                [(a, "A".to_string()), (b, "B".to_string())],
+                [(t, "T".to_string())],
+            )
+        }
+
+        fn sync_history(
+            history: &mut History,
+            recorder: &Recorder,
+            log: &EventLog,
+            grid: &Grid,
+            dwell: Duration,
+        ) {
+            if !history.on {
+                history.player = None;
+                history.events = None;
+                return;
+            }
+            match history.player.as_mut() {
+                Some((_, player)) => player.follow(recorder),
+                None => {
+                    let player = Player::following(
+                        recorder,
+                        grid,
+                        ActivitySettings::default(),
+                        Player::CHECKPOINT_EVERY,
+                    );
+                    history.player = Some((1, player));
+                    if history.mode == HistoryMode::Bins && history.landing.is_none() {
+                        history.to_newest = true;
+                        history.playing = false;
+                    }
+                }
+            }
+            match history.events.as_mut() {
+                Some((_, player)) => {
+                    player.follow(log);
+                    player.set_dwell(dwell);
+                }
+                None => {
+                    let player = EventPlayer::new(
+                        log,
+                        grid,
+                        ActivitySettings::default(),
+                        dwell,
+                        EventPlayer::CHECKPOINT_EVERY,
+                    );
+                    history.events = Some((1, player));
+                    if history.mode == HistoryMode::Events && history.landing.is_none() {
+                        history.to_newest = true;
+                        history.playing = false;
+                        history.base = false;
+                    }
+                }
+            }
+            let Some((first, last)) = history.range() else {
+                history.playing = false;
+                history.to_newest = true;
+                return;
+            };
+            let was = (history.position, history.to_newest);
+            if history.to_newest {
+                history.base = false;
+            }
+            history.position = if history.to_newest {
+                last
+            } else {
+                history.position.clamp(first, last)
+            };
+            history.to_newest = false;
+            if was.1 || was.0 != history.position || history.moment.is_none() {
+                history.note_moment();
+            }
+        }
+
+        fn assert_history_invariants(history: &History) -> Result<(), TestCaseError> {
+            prop_assert!(history.progress.is_finite() && history.progress >= 0.0);
+            if !history.is_on() {
+                prop_assert_eq!(history.position(), None);
+                prop_assert_eq!(history.moment(), None);
+                prop_assert!(!history.is_playing());
+                return Ok(());
+            }
+            if history.mode() == HistoryMode::Bins {
+                prop_assert!(!history.at_base());
+            }
+            if !history.by_log() {
+                match history.range() {
+                    Some((first, last)) => {
+                        let pos = history.position();
+                        prop_assert!(pos.is_some());
+                        let p = pos.unwrap();
+                        prop_assert!(first <= p && p <= last);
+                        if history.at_base() {
+                            prop_assert_eq!(history.mode(), HistoryMode::Events);
+                            prop_assert!(!history.to_newest);
+                            prop_assert_eq!(p, first);
+                        }
+                    }
+                    None => {
+                        prop_assert_eq!(history.position(), None);
+                        prop_assert!(history.has_nothing_to_show());
+                        prop_assert!(!history.at_base());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn history_state_machine_preserves_bounds_invertibility_and_finite_progress(
+                event_cap in 2usize..=8,
+                bin_cap in 2usize..=8,
+                ops in prop::collection::vec(history_op_strategy(), 1..=45),
+            ) {
+                let grid = tiny_grid();
+                let mut recorder = Recorder::new(Duration::from_millis(100), Some(bin_cap), None);
+                let mut log = EventLog::new(Some(event_cap), None, Standing::default());
+                let mut history = History::default();
+                let mut seq = 0u64;
+                let default_dwell = Duration::from_millis(300);
+
+                for op in ops {
+                    match op {
+                        HistoryOp::Toggle => {
+                            history.toggle();
+                            sync_history(&mut history, &recorder, &log, &grid, default_dwell);
+                        }
+                        HistoryOp::ToggleMode => {
+                            history.toggle_mode();
+                        }
+                        HistoryOp::TogglePlay => {
+                            history.toggle_play();
+                        }
+                        HistoryOp::Seek(target) => {
+                            let range = history.range();
+                            history.seek(target);
+                            if history.is_on()
+                                && let Some((first, last)) = range
+                            {
+                                let expected = target.clamp(first, last);
+                                prop_assert_eq!(history.position(), Some(expected));
+                                prop_assert!(!history.at_base());
+                                let m1 = history.moment();
+                                history.seek(target);
+                                prop_assert_eq!(history.position(), Some(expected));
+                                prop_assert_eq!(history.moment(), m1);
+                                prop_assert!(!history.at_base());
+                            }
+                        }
+                        HistoryOp::StepBack => {
+                            history.step_back();
+                        }
+                        HistoryOp::StepForward => {
+                            history.step_forward();
+                        }
+                        HistoryOp::RoundtripStep => {
+                            if history.is_on()
+                                && history.mode() == HistoryMode::Events
+                                && !history.by_log()
+                                && let Some((_, last)) = history.range()
+                            {
+                                let was_pos = history.position().unwrap();
+                                let was_base = history.at_base();
+                                if !was_base {
+                                    history.step_back();
+                                    history.step_forward();
+                                    prop_assert_eq!(history.position(), Some(was_pos));
+                                    prop_assert!(!history.at_base());
+                                }
+                                if was_base || was_pos < last {
+                                    history.step_forward();
+                                    history.step_back();
+                                    prop_assert_eq!(history.position(), Some(was_pos));
+                                    prop_assert_eq!(history.at_base(), was_base);
+                                }
+                            }
+                        }
+                        HistoryOp::JumpOldest => {
+                            history.jump_oldest();
+                            if history.is_on()
+                                && let Some((first, _)) = history.range()
+                            {
+                                prop_assert_eq!(history.position(), Some(first));
+                                prop_assert!(!history.at_base());
+                            }
+                        }
+                        HistoryOp::JumpNewest => {
+                            history.jump_newest();
+                            prop_assert!(!history.is_on());
+                        }
+                        HistoryOp::Push { events, bins } => {
+                            for _ in 0..events {
+                                seq += 1;
+                                log.push(
+                                    Entry::Added {
+                                        place: PlaceId::new(0),
+                                        token: TokenId::new(seq),
+                                    },
+                                    seq,
+                                    Duration::from_millis(seq * 10),
+                                );
+                                recorder.mark(seq);
+                            }
+                            for _ in 0..bins {
+                                recorder.observe(Delta::default(), Duration::from_millis(100));
+                            }
+                            sync_history(&mut history, &recorder, &log, &grid, default_dwell);
+                        }
+                        HistoryOp::AdvancePlay {
+                            delta,
+                            replay_speed,
+                            dwell,
+                        } => {
+                            history.advance_play(delta, replay_speed, dwell);
+                        }
+                    }
+                    assert_history_invariants(&history)?;
+                }
+            }
+
+            #[test]
+            fn record_settings_capacity_is_at_least_one_and_monotone(
+                bin1 in duration_strategy(),
+                bin2 in duration_strategy(),
+                len1 in duration_strategy(),
+                len2 in duration_strategy(),
+            ) {
+                let cap = |bin: Duration, length: Duration| {
+                    RecordSettings {
+                        bin,
+                        length,
+                        ..RecordSettings::default()
+                    }
+                    .capacity()
+                };
+                let c = cap(bin1, len1);
+                prop_assert!(c >= 1);
+                let (len_lo, len_hi) = (len1.min(len2), len1.max(len2));
+                prop_assert!(cap(bin1, len_lo) <= cap(bin1, len_hi));
+                let (bin_lo, bin_hi) = (bin1.min(bin2), bin1.max(bin2));
+                prop_assert!(cap(bin_lo, len1) >= cap(bin_hi, len1));
+            }
+
+            #[test]
+            fn clock_text_formats_minutes_seconds_and_tenths(time in duration_strategy()) {
+                let text = clock_text(time);
+                let parts: Vec<&str> = text.split(':').collect();
+                prop_assert_eq!(parts.len(), 2);
+                let sub: Vec<&str> = parts[1].split('.').collect();
+                prop_assert_eq!(sub.len(), 2);
+                prop_assert_eq!(sub[0].len(), 2);
+                prop_assert_eq!(sub[1].len(), 1);
+
+                let mins: u128 = parts[0].parse().expect("minutes");
+                let secs: u128 = sub[0].parse().expect("seconds");
+                let tenths: u128 = sub[1].parse().expect("tenths");
+                let ms = time.as_millis();
+                prop_assert_eq!(mins, ms / 60_000);
+                prop_assert_eq!(secs, (ms / 1_000) % 60);
+                prop_assert_eq!(tenths, (ms / 100) % 10);
+                prop_assert!(secs < 60);
+                prop_assert!(tenths < 10);
+            }
+        }
     }
 }

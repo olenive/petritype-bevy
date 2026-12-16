@@ -1030,13 +1030,21 @@ fn told_of(mirror: &Mirror, told: &Notification) -> Vec<(String, u64, Vec<PortCh
 
 #[cfg(test)]
 mod tests {
-    use petritype::Event;
+    use std::collections::BTreeMap;
+
+    use petritype::{Does, Event, PlaceId, TokenId, TransitionId};
+    use proptest::prelude::*;
     use serde_json::{Value, json};
 
-    use super::translate;
-    use crate::remote::mirror::Mirror;
-    use crate::remote::testing::kiln_net;
-    use crate::remote::wire::Notification;
+    use super::{
+        NetChange, PortChange, Taped, looks_of, standing_of, tokens_of, translate, translate_told,
+    };
+    use crate::remote::mirror::{self, Change, Known, Mirror};
+    use crate::remote::testing::{
+        CABIN, cabin, cabin_path, city, kiln_net, live_on, no_progress, place, transition,
+        transition_state,
+    };
+    use crate::remote::wire::{self, FiringToken, Notification, PlaceName, Produced, PutBack};
 
     /// The record of a net inside takes a batch firing's times from its
     /// `reserved`, or its `launched` where it was not reserved first, as a
@@ -1074,5 +1082,857 @@ mod tests {
             recorded("launched", json!({"launched_at": at, "tokens": null})),
             [None]
         );
+    }
+
+    fn base_mirror() -> Mirror {
+        let state = json!({
+            "protocol_version": 3, "runtime": "rust", "net": "bench", "generation": 1,
+            "marking_version": 10, "running": false,
+            "topology": {
+                "places": [place("In"), place("Out")],
+                "transitions": [transition("Work")],
+                "arcs": [
+                    {"name": "take_in", "place": "In", "transition": "Work",
+                     "direction": "in", "does": "take"},
+                    {"name": "read_in", "place": "In", "transition": "Work",
+                     "direction": "in", "does": "read"},
+                    {"name": "out_arc", "place": "Out", "transition": "Work",
+                     "direction": "out", "count": 1},
+                ],
+                "tie_break": "first_declared",
+            },
+            "transitions": {"Work": transition_state(1)},
+            "marking": {"places": {
+                "In": {"count": 2, "tokens": [
+                    {"id": "1", "label": "a"},
+                    {"id": "2", "label": "b"},
+                ]},
+                "Out": {"count": 1, "tokens": [{"id": "3", "label": "c"}]},
+            }},
+            "progress": no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
+        });
+        let decoded: wire::State = wire::decode("get_state", state).expect("valid state");
+        Mirror::from_state(decoded).expect("mirror builds")
+    }
+
+    fn place_name_str() -> impl Strategy<Value = String> {
+        prop::sample::select(vec!["In".to_string(), "Out".to_string()])
+    }
+
+    fn timestamp_str() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            "2026-12-14T08:00:00.000Z".to_string(),
+            "1970-01-01T00:00:00Z".to_string(),
+            "not-a-time".to_string(),
+        ])
+    }
+
+    fn failure_kind_str() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            "body".to_string(),
+            "result".to_string(),
+            "timed_out".to_string(),
+            "cancelled".to_string(),
+            "deadline_passed".to_string(),
+            "custom".to_string(),
+        ])
+    }
+
+    fn short_text() -> impl Strategy<Value = String> {
+        prop::sample::select(vec![
+            String::new(),
+            "alpha".to_string(),
+            "beta".to_string(),
+            "#ff00aa".to_string(),
+            "err msg".to_string(),
+        ])
+    }
+
+    fn opt_fill() -> impl Strategy<Value = Option<String>> {
+        prop::option::of(prop::sample::select(vec![
+            "#112233".to_string(),
+            "#aabbcc".to_string(),
+        ]))
+    }
+
+    fn firing_tokens_strategy() -> impl Strategy<Value = Vec<FiringToken>> {
+        prop::collection::vec(
+            (any::<bool>(), 1u64..=5).prop_map(|(take, id)| FiringToken {
+                arc: if take {
+                    "take_in".to_string()
+                } else {
+                    "read_in".to_string()
+                },
+                place: PlaceName::own("In"),
+                id: id.to_string(),
+                does: if take { Does::Take } else { Does::Read },
+            }),
+            0..=3,
+        )
+    }
+
+    fn produced_strategy() -> impl Strategy<Value = Vec<Produced>> {
+        prop::collection::vec(
+            (10u64..=30, short_text(), opt_fill()).prop_map(|(id, label, fill)| Produced {
+                arc: "out_arc".to_string(),
+                place: PlaceName::own("Out"),
+                id: id.to_string(),
+                label,
+                fill,
+                keys: None,
+            }),
+            0..=3,
+        )
+    }
+
+    fn put_back_strategy() -> impl Strategy<Value = Vec<PutBack>> {
+        prop::collection::vec(
+            (1u64..=5).prop_map(|id| PutBack {
+                arc: "take_in".to_string(),
+                place: PlaceName::own("In"),
+                id: id.to_string(),
+            }),
+            0..=2,
+        )
+    }
+
+    fn launch_value_strategy() -> impl Strategy<Value = Option<Value>> {
+        prop_oneof![
+            Just(None),
+            Just(Some(json!(true))),
+            Just(Some(json!(false))),
+            Just(Some(json!(42))),
+            Just(Some(json!(3.5))),
+            Just(Some(json!("ok"))),
+            Just(Some(json!(null))),
+        ]
+    }
+
+    fn valid_notification_strategy() -> BoxedStrategy<Notification> {
+        let added = (
+            place_name_str(),
+            10u64..=50,
+            prop::option::of(1u64..=10),
+            short_text(),
+            opt_fill(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(place, id, firing, label, fill, running)| Notification::Added {
+                    place,
+                    port: None,
+                    id: id.to_string(),
+                    firing,
+                    label,
+                    fill,
+                    keys: None,
+                    subnet_marking_versions: BTreeMap::new(),
+                    outer_marking_version: None,
+                    marking_version: 11,
+                    running,
+                },
+            )
+            .boxed();
+
+        let removed = (
+            place_name_str(),
+            1u64..=5,
+            prop::option::of(1u64..=10),
+            any::<bool>(),
+        )
+            .prop_map(|(place, id, firing, running)| Notification::Removed {
+                place,
+                port: None,
+                id: id.to_string(),
+                firing,
+                subnet_marking_versions: BTreeMap::new(),
+                outer_marking_version: None,
+                marking_version: 11,
+                running,
+            })
+            .boxed();
+
+        let mutated = (
+            place_name_str(),
+            1u64..=5,
+            prop::option::of(1u64..=10),
+            prop::option::of(short_text()),
+            opt_fill(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(place, id, firing, label, fill, running)| Notification::Mutated {
+                    place,
+                    port: None,
+                    id: id.to_string(),
+                    firing,
+                    label,
+                    fill,
+                    keys: None,
+                    subnet_marking_versions: BTreeMap::new(),
+                    outer_marking_version: None,
+                    marking_version: 11,
+                    running,
+                },
+            )
+            .boxed();
+
+        let reserved = (
+            1u64..=10,
+            timestamp_str(),
+            prop::option::of(timestamp_str()),
+            firing_tokens_strategy(),
+            prop::option::of(1u32..=5),
+            any::<bool>(),
+        )
+            .prop_map(|(firing, reserved_at, due_at, tokens, times, running)| {
+                Notification::Reserved {
+                    firing,
+                    transition: "Work".to_string(),
+                    reserved_at,
+                    due_at,
+                    tokens,
+                    room_reserved: Vec::new(),
+                    left_behind: Vec::new(),
+                    times,
+                    subnet_marking_versions: BTreeMap::new(),
+                    outer_marking_version: None,
+                    marking_version: 11,
+                    running,
+                }
+            })
+            .boxed();
+
+        let launched = (
+            1u64..=10,
+            timestamp_str(),
+            prop::option::of(timestamp_str()),
+            prop::option::of(timestamp_str()),
+            prop::option::of(firing_tokens_strategy()),
+            launch_value_strategy(),
+            prop::option::of(1u32..=5),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(
+                    firing,
+                    launched_at,
+                    due_at,
+                    deadline_at,
+                    tokens,
+                    launch_value,
+                    times,
+                    running,
+                )| Notification::Launched {
+                    firing,
+                    transition: "Work".to_string(),
+                    launched_at,
+                    due_at,
+                    deadline_at,
+                    tokens,
+                    launch_value,
+                    room_reserved: Vec::new(),
+                    left_behind: Vec::new(),
+                    times,
+                    subnet_marking_versions: BTreeMap::new(),
+                    outer_marking_version: None,
+                    marking_version: 11,
+                    running,
+                },
+            )
+            .boxed();
+
+        let landed = (
+            1u64..=10,
+            produced_strategy(),
+            prop::option::of(short_text()),
+            any::<bool>(),
+        )
+            .prop_map(|(firing, produced, note, running)| Notification::Landed {
+                firing,
+                transition: "Work".to_string(),
+                produced,
+                duration_ms: Some(1.5),
+                note,
+                subnet_marking_versions: BTreeMap::new(),
+                outer_marking_version: None,
+                marking_version: 11,
+                running,
+            })
+            .boxed();
+
+        let failed = (
+            1u64..=10,
+            failure_kind_str(),
+            short_text(),
+            put_back_strategy(),
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(firing, kind, error, put_back, abandoned, running)| Notification::Failed {
+                    firing,
+                    transition: "Work".to_string(),
+                    kind,
+                    error,
+                    put_back,
+                    abandoned,
+                    subnet_marking_versions: BTreeMap::new(),
+                    outer_marking_version: None,
+                    marking_version: 11,
+                    running,
+                },
+            )
+            .boxed();
+
+        let try_failed = (
+            1u64..=10,
+            1u32..=4,
+            failure_kind_str(),
+            short_text(),
+            timestamp_str(),
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(firing, try_number, kind, error, next_try_at, abandoned, running)| {
+                    Notification::TryFailed {
+                        firing,
+                        transition: "Work".to_string(),
+                        try_number,
+                        kind,
+                        error,
+                        next_try_at,
+                        abandoned,
+                        marking_version: 11,
+                        running,
+                    }
+                },
+            )
+            .boxed();
+
+        let try_launched = (1u64..=10, 2u32..=5, timestamp_str(), any::<bool>())
+            .prop_map(
+                |(firing, try_number, launched_at, running)| Notification::TryLaunched {
+                    firing,
+                    transition: "Work".to_string(),
+                    try_number,
+                    launched_at,
+                    marking_version: 11,
+                    running,
+                },
+            )
+            .boxed();
+
+        prop_oneof![
+            added,
+            removed,
+            mutated,
+            reserved,
+            launched,
+            landed,
+            failed,
+            try_failed,
+            try_launched,
+        ]
+        .boxed()
+    }
+
+    fn port_change_strategy() -> impl Strategy<Value = PortChange> {
+        let place = prop::sample::select(vec![
+            PlaceName::own("In"),
+            PlaceName::own("Out"),
+            PlaceName::own("Unknown"),
+            PlaceName::port("In", "MissingPort"),
+        ]);
+        let id = prop::sample::select(vec![
+            None,
+            Some("1".to_string()),
+            Some("42".to_string()),
+            Some("not-an-int".to_string()),
+        ]);
+        let change = prop_oneof![
+            Just(Change::Took),
+            (short_text(), opt_fill()).prop_map(|(label, fill)| Change::Put {
+                label,
+                fill,
+                keys: None,
+            }),
+            prop::option::of((short_text(), opt_fill())).prop_map(|known| Change::PutBack {
+                known: known.map(|(label, fill)| Known {
+                    label,
+                    fill,
+                    keys: None,
+                    after: None,
+                }),
+            }),
+            (prop::option::of(short_text()), opt_fill()).prop_map(|(label, fill)| {
+                Change::Changed {
+                    label,
+                    fill,
+                    keys: None,
+                }
+            }),
+            Just(Change::Hidden {
+                kind: "added".to_string(),
+            }),
+        ];
+        (place, id, change)
+    }
+
+    #[derive(Debug, Clone)]
+    enum TapeOp {
+        NoteEmpty,
+        NoteChange { net: Option<String>, token: u64 },
+        NoteEarly(String),
+        NextNotification,
+    }
+
+    fn tape_op_strategy() -> impl Strategy<Value = TapeOp> {
+        let net_id = prop::sample::select(vec!["n1".to_string(), "n2".to_string()]);
+        prop_oneof![
+            1 => Just(TapeOp::NoteEmpty),
+            3 => (prop::option::of(net_id.clone()), 1u64..=20)
+                .prop_map(|(net, token)| TapeOp::NoteChange { net, token }),
+            3 => net_id.prop_map(TapeOp::NoteEarly),
+            2 => Just(TapeOp::NextNotification),
+        ]
+    }
+
+    fn nested_cabin_added(token_id: u64, version: u64) -> String {
+        json!({"method": "nested", "params": {
+            "path": cabin_path(), "nested_id": CABIN,
+            "event": {"method": "added", "params": {"place": "Door", "id": token_id.to_string(),
+                                                    "label": format!("\"P{token_id}\""),
+                                                    "marking_version": version, "running": false}},
+            "marking_version": 3, "running": false}})
+        .to_string()
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn translate_matches_mirror_apply_events_and_looks_of(
+            notification in valid_notification_strategy(),
+        ) {
+            let base = base_mirror();
+            let mut applied_mirror = base.clone();
+            let outcome = applied_mirror.apply(notification.clone());
+            prop_assert!(
+                matches!(outcome, Ok(_) | Err(mirror::Gap::UnknownTokens(_))),
+                "valid notification failed to apply: {outcome:?}"
+            );
+            let (events, looks) = translate(&base, &notification).expect("translates");
+            prop_assert_eq!(events, applied_mirror.events);
+            prop_assert_eq!(looks, looks_of(&base, &notification));
+        }
+
+        #[test]
+        fn translate_told_matches_port_change_rules(
+            changes in prop::collection::vec(port_change_strategy(), 0..=16),
+        ) {
+            let mirror = base_mirror();
+            let (events, looks) = translate_told(&mirror, &changes);
+
+            let mut expected_events = Vec::new();
+            let mut expected_looks = Vec::new();
+            for (port, id, change) in &changes {
+                let (Ok(place), Some(Ok(token))) = (
+                    mirror.resolve_name(port),
+                    id.as_deref().map(mirror::token_id),
+                ) else {
+                    continue;
+                };
+                match change {
+                    Change::Took => expected_events.push(Event::Removed {
+                        place,
+                        token,
+                        firing: None,
+                    }),
+                    Change::Put { label, fill, .. } => {
+                        expected_events.push(Event::Added {
+                            place,
+                            token,
+                            firing: None,
+                        });
+                        expected_looks.push((token, label.clone(), fill.clone()));
+                    }
+                    Change::PutBack { known } => {
+                        expected_events.push(Event::Added {
+                            place,
+                            token,
+                            firing: None,
+                        });
+                        if let Some(known) = known {
+                            expected_looks.push((token, known.label.clone(), known.fill.clone()));
+                        }
+                    }
+                    Change::Changed { label, fill, .. } => {
+                        expected_events.push(Event::Mutated {
+                            place,
+                            token,
+                            firing: None,
+                        });
+                        if let Some(label) = label {
+                            expected_looks.push((token, label.clone(), fill.clone()));
+                        }
+                    }
+                    Change::Hidden { .. } => {}
+                }
+            }
+            prop_assert_eq!(events, expected_events);
+            prop_assert_eq!(looks, expected_looks);
+        }
+
+        #[test]
+        fn standing_of_matches_place_counts_and_in_flight_flags(
+            counts in prop::collection::vec(0usize..=20, 1..=5),
+            flights in prop::collection::vec(any::<bool>(), 0..=5),
+        ) {
+            let places: Vec<Value> = (0..counts.len())
+                .map(|i| place(&format!("P{i}")))
+                .collect();
+            let transitions: Vec<Value> = (0..flights.len())
+                .map(|i| transition(&format!("T{i}")))
+                .collect();
+            let state = json!({
+                "protocol_version": 3, "runtime": "rust", "net": "s", "generation": 1,
+                "marking_version": 1, "running": false,
+                "topology": {
+                    "places": places,
+                    "transitions": transitions,
+                    "arcs": [],
+                    "tie_break": "first_declared",
+                },
+                "transitions": {},
+                "marking": {"places": {}},
+                "progress": no_progress(),
+                "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+                "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
+            });
+            let mut mirror = Mirror::from_state(wire::decode("get_state", state).expect("state"))
+                .expect("mirror");
+            for (i, &count) in counts.iter().enumerate() {
+                mirror.places[i].count = count;
+            }
+            for (i, &flying) in flights.iter().enumerate() {
+                mirror.transitions[i].in_flight = flying;
+            }
+            let standing = standing_of(&mirror);
+            let expected_counts: Vec<(PlaceId, usize)> = counts
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c > 0)
+                .map(|(i, &c)| (PlaceId::new(i as u32), c))
+                .collect();
+            prop_assert_eq!(standing.counts(), expected_counts.as_slice());
+            for (i, &c) in counts.iter().enumerate() {
+                prop_assert_eq!(standing.count(PlaceId::new(i as u32)), c);
+            }
+            for (i, &flying) in flights.iter().enumerate() {
+                prop_assert_eq!(standing.is_in_flight(TransitionId::new(i as u32)), flying);
+            }
+        }
+
+        #[test]
+        fn tokens_of_preserves_order_looks_and_filters_empty_nested_ids(
+            per_place in prop::collection::vec(
+                prop::collection::vec(
+                    (
+                        short_text(),
+                        opt_fill(),
+                        prop::collection::vec(
+                            prop::sample::select(vec![
+                                String::new(),
+                                "n1".to_string(),
+                                "n2".to_string(),
+                            ]),
+                            0..=3,
+                        ),
+                    ),
+                    0..=4,
+                ),
+                1..=4,
+            ),
+        ) {
+            let mut next_tok: u64 = 1;
+            let mut places_topo = Vec::new();
+            let mut marking_places = serde_json::Map::new();
+            let mut expected_tokens = Vec::new();
+            let mut expected_carried = Vec::new();
+
+            for (p_idx, specs) in per_place.iter().enumerate() {
+                let p_name = format!("P{p_idx}");
+                places_topo.push(place(&p_name));
+                let place_id = PlaceId::new(p_idx as u32);
+                let mut wire_tokens = Vec::new();
+                let mut place_looks = Vec::new();
+
+                for (label, fill, net_ids) in specs {
+                    let tok_num = next_tok;
+                    next_tok += 1;
+                    let token_id = TokenId::new(tok_num);
+                    let mut entry = json!({ "id": tok_num.to_string(), "label": label });
+                    if let Some(fill) = fill {
+                        entry["fill"] = json!(fill);
+                    }
+                    if !net_ids.is_empty() {
+                        let nets: Vec<Value> = net_ids
+                            .iter()
+                            .map(|nid| {
+                                json!({
+                                    "name": "sub",
+                                    "nested_id": nid,
+                                    "path": [{"place": p_name, "token": tok_num.to_string(), "net": "sub"}],
+                                    "count": 0,
+                                })
+                            })
+                            .collect();
+                        entry["nets"] = Value::Array(nets);
+                    }
+                    wire_tokens.push(entry);
+                    place_looks.push((token_id, label.clone(), fill.clone()));
+                    let non_empty: Vec<String> = net_ids
+                        .iter()
+                        .filter(|id| !id.is_empty())
+                        .cloned()
+                        .collect();
+                    if !non_empty.is_empty() {
+                        expected_carried.push((token_id, non_empty));
+                    }
+                }
+                marking_places.insert(
+                    p_name,
+                    json!({ "count": wire_tokens.len(), "tokens": wire_tokens }),
+                );
+                if !place_looks.is_empty() {
+                    expected_tokens.push((place_id, place_looks));
+                }
+            }
+
+            let state = json!({
+                "protocol_version": 3, "runtime": "rust", "net": "t", "generation": 1,
+                "marking_version": 1, "running": false,
+                "topology": {
+                    "places": places_topo,
+                    "transitions": [],
+                    "arcs": [],
+                    "tie_break": "first_declared",
+                },
+                "transitions": {},
+                "marking": {"places": marking_places},
+                "progress": no_progress(),
+                "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+                "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
+            });
+            let mirror = Mirror::from_state(wire::decode("get_state", state).expect("state"))
+                .expect("mirror");
+            let (tokens, carried) = tokens_of(&mirror);
+            prop_assert_eq!(tokens, expected_tokens);
+            prop_assert_eq!(carried, expected_carried);
+        }
+
+        #[test]
+        fn looks_of_drops_unknown_places_and_invalid_ids(
+            known_place in any::<bool>(),
+            valid_id in any::<bool>(),
+            label in prop::option::of(short_text()),
+            fill in opt_fill(),
+        ) {
+            let mirror = base_mirror();
+            let place_name = if known_place { "In" } else { "Nope" }.to_string();
+            let id = if valid_id { "7" } else { "bad" }.to_string();
+            let mutated = Notification::Mutated {
+                place: place_name,
+                port: None,
+                id,
+                firing: None,
+                label: label.clone(),
+                fill: fill.clone(),
+                keys: None,
+                subnet_marking_versions: BTreeMap::new(),
+                outer_marking_version: None,
+                marking_version: 11,
+                running: false,
+            };
+            let looks = looks_of(&mirror, &mutated);
+            let expected = if known_place && valid_id {
+                label
+                    .map(|l| (TokenId::new(7), l, fill))
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            prop_assert_eq!(looks, expected);
+        }
+
+        #[test]
+        fn arrival_coalescing_and_set_recording_off(
+            ops in prop::collection::vec(tape_op_strategy(), 1..=30),
+        ) {
+            let (mut remote, handle) = live_on(city(1));
+            remote.set_recording(true);
+            handle.take_sent();
+
+            let mut expected: Vec<(Vec<NetChange>, Vec<String>)> = Vec::new();
+            let mut open = false;
+
+            for op in ops {
+                match op {
+                    TapeOp::NoteEmpty => {
+                        remote.note_change(NetChange::default());
+                    }
+                    TapeOp::NoteChange { net, token } => {
+                        let change = NetChange {
+                            net,
+                            events: vec![Event::Added {
+                                place: PlaceId::new(0),
+                                token: TokenId::new(token),
+                                firing: None,
+                            }],
+                            looks: Vec::new(),
+                        };
+                        remote.note_change(change.clone());
+                        if open {
+                            expected.last_mut().expect("open").0.push(change);
+                        } else {
+                            expected.push((vec![change], Vec::new()));
+                            open = true;
+                        }
+                    }
+                    TapeOp::NoteEarly(id) => {
+                        remote.note_early(&id);
+                        if open {
+                            let early = &mut expected.last_mut().expect("open").1;
+                            if !early.contains(&id) {
+                                early.push(id);
+                            }
+                        } else {
+                            expected.push((Vec::new(), vec![id]));
+                            open = true;
+                        }
+                    }
+                    TapeOp::NextNotification => {
+                        remote.arriving = None;
+                        open = false;
+                    }
+                }
+            }
+
+            let actual: Vec<(Vec<NetChange>, Vec<String>)> = remote
+                .tape()
+                .iter()
+                .filter_map(|entry| match entry {
+                    Taped::Arrival { changes, early } => Some((changes.clone(), early.clone())),
+                    _ => None,
+                })
+                .collect();
+            prop_assert_eq!(actual, expected);
+
+            // Turning recording off clears all records and suppresses future requests.
+            handle.push(nested_cabin_added(50, 6));
+            remote.pump();
+            prop_assert!(remote.recorded.contains_key(CABIN));
+            handle.take_sent();
+
+            remote.set_recording(false);
+            prop_assert!(!remote.is_recording());
+            prop_assert!(remote.recorded.is_empty());
+
+            handle.push(nested_cabin_added(51, 7));
+            remote.pump();
+            prop_assert!(remote.recorded.is_empty());
+            prop_assert!(handle.sent_requests().is_empty());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(64))]
+
+        #[test]
+        fn early_buffering_and_on_recorded_state_replay(
+            early_versions in prop::collection::vec(1u64..=12, 1..=10),
+            reflected in 1u64..=10,
+            post_versions in prop::collection::vec(1u64..=16, 0..=8),
+        ) {
+            let (mut remote, handle) = live_on(city(1));
+            remote.set_recording(true);
+            handle.take_sent();
+
+            for (i, &ver) in early_versions.iter().enumerate() {
+                handle.push(nested_cabin_added(100 + i as u64, ver));
+            }
+            remote.pump();
+
+            // Exactly one `get_state` is sent for the inner net despite multiple early events.
+            let sent = handle.sent_requests();
+            handle.take_sent();
+            prop_assert_eq!(sent.len(), 1);
+            prop_assert_eq!(sent[0].1.as_str(), "get_state");
+            prop_assert_eq!(sent[0].2["nested_id"].as_str(), Some(CABIN));
+            let req_id = sent[0].0.clone();
+
+            let early_arrivals: usize = remote
+                .tape()
+                .iter()
+                .filter(|entry| {
+                    matches!(entry, Taped::Arrival { early, .. } if early.iter().any(|id| id == CABIN))
+                })
+                .count();
+            prop_assert_eq!(early_arrivals, early_versions.len());
+
+            // Answer `get_state` at `reflected`: every early event is translated and tagged `v <= reflected`.
+            let mut state = cabin(1);
+            state["marking_version"] = json!(reflected);
+            handle.push(json!({ "id": req_id, "result": state }).to_string());
+            remote.pump();
+
+            let read = remote.tape().iter().find_map(|entry| match entry {
+                Taped::Read {
+                    nested_id, early, ..
+                } if nested_id == CABIN => Some(early.clone()),
+                _ => None,
+            });
+            let early = read.expect("a Taped::Read for the cabin");
+            prop_assert_eq!(early.len(), early_versions.len());
+            for ((change, already_reflected), &ver) in early.iter().zip(&early_versions) {
+                prop_assert_eq!(*already_reflected, ver <= reflected);
+                prop_assert_eq!(change.net.as_deref(), Some(CABIN));
+                prop_assert_eq!(change.events.len(), 1);
+            }
+
+            // Subsequent notifications only emit arrivals when strictly newer than the high-water mark.
+            let mut high = early_versions
+                .iter()
+                .copied()
+                .chain([reflected])
+                .max()
+                .unwrap_or(reflected);
+            let mut expected_post = 0usize;
+            for (i, &ver) in post_versions.iter().enumerate() {
+                handle.push(nested_cabin_added(200 + i as u64, ver));
+                if ver > high {
+                    high = ver;
+                    expected_post += 1;
+                }
+            }
+            remote.pump();
+            let actual_post: usize = remote
+                .tape()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        Taped::Arrival { changes, .. }
+                            if changes.iter().any(|c| c.net.as_deref() == Some(CABIN) && !c.events.is_empty())
+                    )
+                })
+                .count();
+            prop_assert_eq!(actual_post, expected_post);
+        }
     }
 }

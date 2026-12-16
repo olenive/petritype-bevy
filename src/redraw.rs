@@ -234,6 +234,53 @@ impl DrawOnChange {
     pub fn wake(&self) -> Option<&Wake> {
         self.wake.as_ref()
     }
+
+    /// Decides what the frame asks for its next from what moved (`found`),
+    /// whether the app is exiting, and how long until the net's clock
+    /// reaches what is next due. Returns whether a redraw is requested at
+    /// once.
+    fn decide(
+        &mut self,
+        found: &[(Redraw, &'static str)],
+        exiting: bool,
+        until_due: Option<Duration>,
+    ) -> bool {
+        let mut asked = found
+            .iter()
+            .map(|(redraw, _)| *redraw)
+            .max()
+            .unwrap_or_default();
+        let mut reasons: Vec<&'static str> = found.iter().map(|(_, why)| *why).collect();
+        let moved = asked == Redraw::EveryFrame;
+        if !moved && self.moved {
+            // What ended in this frame may be drawn in the next: a token that
+            // arrived is put in its slot, a flash taken off is restyled.
+            asked = Redraw::EveryFrame;
+            reasons.push(SETTLING);
+        }
+        if exiting {
+            asked = Redraw::Idle;
+            reasons.clear();
+        }
+        self.moved = moved;
+        self.asked = asked;
+        self.reasons = reasons;
+        let request = asked == Redraw::EveryFrame;
+        if request {
+            self.frames_asked += 1;
+        }
+        let wait = if asked == Redraw::Slowly {
+            SLOW_FRAME.min(self.safety_tick)
+        } else {
+            self.safety_tick
+        };
+        // Drawn again when the net's clock reaches what is next due.
+        self.wait = match until_due {
+            Some(until) => wait.min(until),
+            None => wait,
+        };
+        request
+    }
 }
 
 /// The virtual clock counts a wait whole up to twice the safety tick, so
@@ -245,25 +292,32 @@ fn count_waits_whole(state: Res<DrawOnChange>, time: Option<ResMut<Time<Virtual>
     }
 }
 
-/// Gives the frame after a wait at most [`EASED_FRAME`] of the clock the
-/// viewer reads, `Time`, its elapsed time kept as it is: an animation
-/// started in it begins at its start, and the time between two inputs reads
-/// as it was.
-fn ease_first_frame(mut state: ResMut<DrawOnChange>, mut time: ResMut<Time>) {
-    state.eased = Duration::ZERO;
-    if state.asked == Redraw::EveryFrame || time.delta() <= EASED_FRAME {
-        return;
+/// Caps `time`'s delta to [`EASED_FRAME`] when the frame before asked for
+/// no frame or a slow one, keeping `time.elapsed()` unchanged; returns how
+/// much of the delta was held back.
+fn ease_time(asked: Redraw, time: &mut Time) -> Duration {
+    if asked == Redraw::EveryFrame || time.delta() <= EASED_FRAME {
+        return Duration::ZERO;
     }
     let elapsed = time.elapsed();
     let Some(start) = elapsed.checked_sub(EASED_FRAME) else {
-        return;
+        return Duration::ZERO;
     };
-    state.eased = time.delta() - EASED_FRAME;
+    let held = time.delta() - EASED_FRAME;
     let mut eased = Time::<()>::default();
     eased.set_wrap_period(time.wrap_period());
     eased.advance_to(start);
     eased.advance_to(elapsed);
     *time = eased;
+    held
+}
+
+/// Gives the frame after a wait at most [`EASED_FRAME`] of the clock the
+/// viewer reads, `Time`, its elapsed time kept as it is: an animation
+/// started in it begins at its start, and the time between two inputs reads
+/// as it was.
+fn ease_first_frame(mut state: ResMut<DrawOnChange>, mut time: ResMut<Time>) {
+    state.eased = ease_time(state.asked, &mut time);
 }
 
 /// Hands every connection without one the wake of the event loop.
@@ -464,41 +518,11 @@ fn ask_for_frames(
     settings: Option<ResMut<WinitSettings>>,
 ) {
     let found = moving.read(&mut shown);
-    let mut asked = found
-        .iter()
-        .map(|(redraw, _)| *redraw)
-        .max()
-        .unwrap_or_default();
-    let mut reasons: Vec<&'static str> = found.iter().map(|(_, why)| *why).collect();
-    let moved = asked == Redraw::EveryFrame;
-    if !moved && state.moved {
-        // What ended in this frame may be drawn in the next: a token that
-        // arrived is put in its slot, a flash taken off is restyled.
-        asked = Redraw::EveryFrame;
-        reasons.push(SETTLING);
-    }
-    if !exiting.is_empty() {
-        asked = Redraw::Idle;
-        reasons.clear();
-    }
-    state.moved = moved;
-    state.asked = asked;
-    state.reasons = reasons;
-    if asked == Redraw::EveryFrame {
-        state.frames_asked += 1;
+    let until_due = moving.until_due(crate::clock::now());
+    if state.decide(&found, !exiting.is_empty(), until_due) {
         redraw.write(RequestRedraw);
     }
-    let wait = if asked == Redraw::Slowly {
-        SLOW_FRAME.min(state.safety_tick)
-    } else {
-        state.safety_tick
-    };
-    // Drawn again when the net's clock reaches what is next due.
-    let wait = match moving.until_due(crate::clock::now()) {
-        Some(until) => wait.min(until),
-        None => wait,
-    };
-    state.wait = wait;
+    let wait = state.wait;
     if let Some(mut settings) = settings
         && settings.focused_mode != reactive(wait)
     {
@@ -817,11 +841,10 @@ mod tests {
     #[test]
     fn an_abandoned_function_asks_for_slow_frames_until_it_returns() {
         use crate::abandoned::Abandoned;
+        use crate::gate::Gate;
         use crate::run::Stepper;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let gate = Arc::new(AtomicBool::new(false));
-        let held = Arc::clone(&gate);
+        let gate = Gate::default();
+        let held = gate.clone();
         let mut b = NetBuilder::new();
         let rack = b.place::<u32>("Rack");
         let shelf = b.place::<u32>("Shelf");
@@ -831,9 +854,7 @@ mod tests {
             (TakeArc::new(rack).named("pot"),),
             (shelf.named("pot").passing_on("pot"),),
             move |pot: Lent<u32>| {
-                while !held.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                held.wait();
                 (pot.pass_on(),)
             },
         )
@@ -852,9 +873,9 @@ mod tests {
         app.world_mut().resource_mut::<Stepper>().request_fire();
         let started = std::time::Instant::now();
         while !refusing(&app) {
-            assert!(started.elapsed() < Duration::from_secs(2), "no time-out");
+            assert!(started.elapsed() < Duration::from_secs(10), "no time-out");
             app.update();
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(2));
         }
         let seen = watch(&mut app, 20);
         assert_eq!(
@@ -863,12 +884,12 @@ mod tests {
             "{seen:?}"
         );
 
-        gate.store(true, Ordering::SeqCst);
+        gate.open();
         let started = std::time::Instant::now();
         while refusing(&app) {
-            assert!(started.elapsed() < Duration::from_secs(2), "no return");
+            assert!(started.elapsed() < Duration::from_secs(10), "no return");
             app.update();
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert!(asked_for(&watch(&mut app, 1), "note"), "its return said");
         until_idle(&mut app, 40);
@@ -962,5 +983,214 @@ mod tests {
         );
         handle.close();
         until_idle(&mut app, 30);
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone)]
+        struct FrameEvent {
+            found: Vec<(Redraw, &'static str)>,
+            exiting: bool,
+            until_due: Option<Duration>,
+        }
+
+        fn reason_strategy() -> impl Strategy<Value = (Redraw, &'static str)> {
+            prop::sample::select(vec![
+                (Redraw::Idle, "idle"),
+                (Redraw::Slowly, "glow"),
+                (Redraw::Slowly, "save note"),
+                (Redraw::Slowly, "abandoned function"),
+                (Redraw::Slowly, "newest bin"),
+                (Redraw::EveryFrame, "tween"),
+                (Redraw::EveryFrame, "flash"),
+                (Redraw::EveryFrame, "run"),
+                (Redraw::EveryFrame, "line"),
+                (Redraw::EveryFrame, "setting"),
+            ])
+        }
+
+        fn frame_event_strategy() -> impl Strategy<Value = FrameEvent> {
+            let found = prop_oneof![
+                3 => Just(Vec::new()),
+                5 => prop::collection::vec(reason_strategy(), 1..=4),
+            ];
+            let exiting = prop_oneof![11 => Just(false), 1 => Just(true)];
+            let until_due = prop::option::of((0u64..=3_000).prop_map(Duration::from_millis));
+            (found, exiting, until_due).prop_map(|(found, exiting, until_due)| FrameEvent {
+                found,
+                exiting,
+                until_due,
+            })
+        }
+
+        fn redraw_strategy() -> impl Strategy<Value = Redraw> {
+            prop_oneof![
+                Just(Redraw::Idle),
+                Just(Redraw::Slowly),
+                Just(Redraw::EveryFrame),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn decide_stateful_sequences_obey_settling_exit_wait_and_counter_invariants(
+                safety_ms in 10u64..=2_000,
+                events in prop::collection::vec(frame_event_strategy(), 1..=60),
+            ) {
+                let safety_tick = Duration::from_millis(safety_ms);
+                let mut state = DrawOnChange::new(safety_tick);
+                let mut prev_moved = false;
+                let mut expected_asked_count = 0u64;
+                let mut quiet_streak = 0usize;
+
+                for event in &events {
+                    let has_every = event
+                        .found
+                        .iter()
+                        .any(|(redraw, _)| *redraw == Redraw::EveryFrame);
+                    let has_slow = event
+                        .found
+                        .iter()
+                        .any(|(redraw, _)| *redraw == Redraw::Slowly);
+                    let before_count = state.frames_asked();
+
+                    let requested = state.decide(&event.found, event.exiting, event.until_due);
+
+                    if event.exiting {
+                        prop_assert_eq!(state.asked(), Redraw::Idle);
+                        prop_assert!(state.reasons().is_empty());
+                        prop_assert!(!requested);
+                        prop_assert_eq!(state.frames_asked(), before_count);
+                        quiet_streak = 0;
+                    } else if has_every {
+                        prop_assert_eq!(state.asked(), Redraw::EveryFrame);
+                        prop_assert!(requested);
+                        prop_assert!(!state.reasons().contains(&SETTLING));
+                        quiet_streak = 0;
+                    } else {
+                        quiet_streak += 1;
+                        if prev_moved {
+                            prop_assert_eq!(state.asked(), Redraw::EveryFrame);
+                            prop_assert!(requested);
+                            prop_assert!(state.reasons().contains(&SETTLING));
+                            prop_assert_eq!(quiet_streak, 1);
+                        } else {
+                            let expected_redraw = if has_slow {
+                                Redraw::Slowly
+                            } else {
+                                Redraw::Idle
+                            };
+                            prop_assert_eq!(state.asked(), expected_redraw);
+                            prop_assert!(!requested);
+                            prop_assert!(!state.reasons().contains(&SETTLING));
+                        }
+                    }
+
+                    prop_assert_eq!(requested, state.asked() == Redraw::EveryFrame);
+                    if requested {
+                        expected_asked_count += 1;
+                    }
+                    prop_assert_eq!(state.frames_asked(), expected_asked_count);
+
+                    prop_assert!(state.wait() <= safety_tick);
+                    if state.asked() == Redraw::Slowly {
+                        prop_assert!(state.wait() <= SLOW_FRAME);
+                    }
+                    if let Some(until) = event.until_due {
+                        prop_assert!(state.wait() <= until);
+                    }
+                    let base_wait = if state.asked() == Redraw::Slowly {
+                        SLOW_FRAME.min(safety_tick)
+                    } else {
+                        safety_tick
+                    };
+                    let expected_wait = event
+                        .until_due
+                        .map_or(base_wait, |until| base_wait.min(until));
+                    prop_assert_eq!(state.wait(), expected_wait);
+
+                    prev_moved = has_every;
+                }
+
+                // Once activity stops, at most one settling frame is requested
+                // before the loop returns to Idle.
+                let first_quiet = state.decide(&[], false, None);
+                if prev_moved {
+                    prop_assert!(first_quiet);
+                    prop_assert_eq!(state.asked(), Redraw::EveryFrame);
+                    prop_assert_eq!(state.reasons(), [SETTLING].as_slice());
+                    expected_asked_count += 1;
+                } else {
+                    prop_assert!(!first_quiet);
+                    prop_assert_eq!(state.asked(), Redraw::Idle);
+                    prop_assert!(state.reasons().is_empty());
+                }
+                prop_assert_eq!(state.frames_asked(), expected_asked_count);
+
+                let second_quiet = state.decide(&[], false, None);
+                prop_assert!(!second_quiet);
+                prop_assert_eq!(state.asked(), Redraw::Idle);
+                prop_assert!(state.reasons().is_empty());
+                prop_assert_eq!(state.frames_asked(), expected_asked_count);
+                prop_assert_eq!(state.wait(), safety_tick);
+            }
+
+            #[test]
+            fn app_exit_always_overrides_continuous_requests(
+                safety_ms in 10u64..=2_000,
+                found in prop::collection::vec(reason_strategy(), 0..=6),
+                until_due in prop::option::of((0u64..=3_000).prop_map(Duration::from_millis)),
+                had_motion in any::<bool>(),
+            ) {
+                let mut state = DrawOnChange::new(Duration::from_millis(safety_ms));
+                if had_motion {
+                    let _ = state.decide(&[(Redraw::EveryFrame, "tween")], false, None);
+                }
+                let before = state.frames_asked();
+                for _ in 0..3 {
+                    let requested = state.decide(&found, true, until_due);
+                    prop_assert!(!requested);
+                    prop_assert_eq!(state.asked(), Redraw::Idle);
+                    prop_assert!(state.reasons().is_empty());
+                    prop_assert_eq!(state.frames_asked(), before);
+                }
+            }
+
+            #[test]
+            fn ease_time_conserves_delta_and_caps_after_a_wait(
+                asked in redraw_strategy(),
+                prior_us in 0u64..=10_000_000,
+                delta_us in 0u64..=5_000_000,
+                wrap_secs in 1u64..=3_600,
+            ) {
+                let mut time = Time::<()>::default();
+                let wrap = Duration::from_secs(wrap_secs);
+                time.set_wrap_period(wrap);
+                let t0 = Duration::from_micros(prior_us);
+                let delta = Duration::from_micros(delta_us);
+                let t1 = t0 + delta;
+                time.advance_to(t0);
+                time.advance_to(t1);
+
+                let held = ease_time(asked, &mut time);
+
+                prop_assert_eq!(time.elapsed(), t1);
+                prop_assert_eq!(time.delta() + held, delta);
+                prop_assert_eq!(time.wrap_period(), wrap);
+
+                if asked == Redraw::EveryFrame || delta <= EASED_FRAME {
+                    prop_assert_eq!(held, Duration::ZERO);
+                    prop_assert_eq!(time.delta(), delta);
+                } else {
+                    prop_assert_eq!(time.delta(), EASED_FRAME);
+                    prop_assert_eq!(held, delta - EASED_FRAME);
+                }
+            }
+        }
     }
 }

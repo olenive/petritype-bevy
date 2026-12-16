@@ -3337,4 +3337,594 @@ mod tests {
             settle(&mut app);
         }
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn duration_strategy() -> impl Strategy<Value = Duration> {
+            prop_oneof![
+                1 => Just(Duration::ZERO),
+                1 => Just(Duration::MAX),
+                2 => (1u64..1_000).prop_map(Duration::from_nanos),
+                3 => (1u64..60_000).prop_map(Duration::from_millis),
+                2 => (0u64..1_000_000).prop_map(Duration::from_secs),
+            ]
+        }
+
+        fn finite_vec2_strategy() -> impl Strategy<Value = Vec2> {
+            (-10_000.0f32..=10_000.0f32, -10_000.0f32..=10_000.0f32)
+                .prop_map(|(x, y)| Vec2::new(x, y))
+        }
+
+        fn shown_strategy() -> impl Strategy<Value = Shown> {
+            prop_oneof![
+                Just(Shown::Always),
+                (0.0f32..=1.0f32).prop_map(Shown::From),
+                (0.0f32..=1.0f32).prop_map(Shown::Until),
+                (0.0f32..=1.0f32, 0.0f32..=1.0f32).prop_map(|(a, b)| Shown::FadeIn(a, b)),
+                (0.0f32..=1.0f32, 0.0f32..=1.0f32).prop_map(|(a, b)| Shown::FadeOut(a, b)),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        struct MotionSpec {
+            is_fade: bool,
+            via: Vec2,
+            to: Vec2,
+            inward: Option<Vec<Vec2>>,
+            outward: Option<Vec<Vec2>>,
+            shown: Shown,
+        }
+
+        fn motion_spec_strategy() -> impl Strategy<Value = MotionSpec> {
+            (
+                any::<bool>(),
+                finite_vec2_strategy(),
+                finite_vec2_strategy(),
+                prop::option::of(prop::collection::vec(finite_vec2_strategy(), 1..=5)),
+                prop::option::of(prop::collection::vec(finite_vec2_strategy(), 1..=5)),
+                shown_strategy(),
+            )
+                .prop_map(|(is_fade, via, to, inward, outward, shown)| MotionSpec {
+                    is_fade,
+                    via,
+                    to,
+                    inward,
+                    outward,
+                    shown,
+                })
+        }
+
+        #[derive(Debug, Clone)]
+        enum DiscSpec {
+            Place(u32, usize),
+            Transition(u32, u64),
+            Gone,
+        }
+
+        fn disc_spec_strategy() -> impl Strategy<Value = DiscSpec> {
+            let max_slot = petritype_layout::TOKEN_CAPACITY + 2;
+            prop_oneof![
+                4 => (0u32..6, 0usize..=max_slot).prop_map(|(p, s)| DiscSpec::Place(p, s)),
+                2 => (0u32..6, 1u64..=3).prop_map(|(t, f)| DiscSpec::Transition(t, f)),
+                1 => Just(DiscSpec::Gone),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        enum EntrySpec {
+            Reserved {
+                firing: u64,
+                transition: u32,
+                extra_take: Option<u32>,
+                read_place: Option<u32>,
+            },
+            Launched {
+                firing: u64,
+                transition: u32,
+                has_tokens: bool,
+                extra_take: Option<u32>,
+            },
+            Landed {
+                firing: u64,
+                transition: u32,
+                extra_out: Option<u32>,
+            },
+            Failed {
+                firing: u64,
+                transition: u32,
+            },
+            Added(u32),
+            Removed(u32),
+            Mutated(u32),
+            Count(u32, usize),
+            InFlight(u32, bool),
+        }
+
+        fn depot_arcs(transition: TransitionId) -> (Vec<PlaceId>, Vec<PlaceId>) {
+            match transition {
+                t if t == SORT => (vec![INBOX], vec![SORTED, TALLY]),
+                t if t == PACK => (vec![SORTED], vec![PACKED]),
+                t if t == WRAP => (vec![PACKED], vec![WRAPPED]),
+                t if t == SHIP => (vec![WRAPPED], vec![SHIPPED]),
+                t if t == RECALL => (vec![PACKED], vec![INBOX]),
+                t if t == RESORT => (vec![SHIPPED], vec![SORTED]),
+                _ => (vec![INBOX], vec![SHIPPED]),
+            }
+        }
+
+        impl EntrySpec {
+            fn into_entry(self, seq: u64) -> Entry {
+                let tok = |offset: u64| TokenId::new(seq * 10 + offset + 1);
+                match self {
+                    EntrySpec::Reserved {
+                        firing,
+                        transition,
+                        extra_take,
+                        read_place,
+                    } => {
+                        let t = TransitionId::new(transition);
+                        let (mut ins, _) = depot_arcs(t);
+                        if let Some(p) = extra_take {
+                            ins.push(PlaceId::new(p));
+                        }
+                        let pairs: Vec<(PlaceId, TokenId)> = ins
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| (p, tok(i as u64)))
+                            .collect();
+                        let mut tokens = takes(&pairs);
+                        if let Some(rp) = read_place {
+                            tokens.push(InputToken {
+                                arc: 1,
+                                place: PlaceId::new(rp),
+                                id: tok(9),
+                                does: Does::Read,
+                            });
+                        }
+                        Entry::Reserved {
+                            firing: FiringId::new(firing),
+                            transition: t,
+                            tokens,
+                            times: None,
+                        }
+                    }
+                    EntrySpec::Launched {
+                        firing,
+                        transition,
+                        has_tokens,
+                        extra_take,
+                    } => {
+                        let t = TransitionId::new(transition);
+                        let tokens = has_tokens.then(|| {
+                            let (mut ins, _) = depot_arcs(t);
+                            if let Some(p) = extra_take {
+                                ins.push(PlaceId::new(p));
+                            }
+                            let pairs: Vec<(PlaceId, TokenId)> = ins
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, p)| (p, tok(i as u64)))
+                                .collect();
+                            takes(&pairs)
+                        });
+                        Entry::Launched {
+                            firing: FiringId::new(firing),
+                            transition: t,
+                            tokens,
+                            times: None,
+                        }
+                    }
+                    EntrySpec::Landed {
+                        firing,
+                        transition,
+                        extra_out,
+                    } => {
+                        let t = TransitionId::new(transition);
+                        let (_, mut outs) = depot_arcs(t);
+                        if let Some(p) = extra_out {
+                            outs.push(PlaceId::new(p));
+                        }
+                        let pairs: Vec<(PlaceId, TokenId)> = outs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| (p, tok(i as u64)))
+                            .collect();
+                        Entry::Landed {
+                            firing: FiringId::new(firing),
+                            transition: t,
+                            produced: puts(&pairs),
+                            note: None,
+                        }
+                    }
+                    EntrySpec::Failed { firing, transition } => {
+                        let t = TransitionId::new(transition);
+                        let (ins, _) = depot_arcs(t);
+                        let pairs: Vec<(PlaceId, TokenId)> = ins
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| (p, tok(i as u64)))
+                            .collect();
+                        Entry::Failed {
+                            firing: FiringId::new(firing),
+                            transition: t,
+                            kind: FailureKind::Body,
+                            error: "boom".to_owned(),
+                            put_back: puts(&pairs),
+                        }
+                    }
+                    EntrySpec::Added(p) => Entry::Added {
+                        place: PlaceId::new(p),
+                        token: tok(0),
+                    },
+                    EntrySpec::Removed(p) => Entry::Removed {
+                        place: PlaceId::new(p),
+                        token: tok(0),
+                    },
+                    EntrySpec::Mutated(p) => Entry::Mutated {
+                        place: PlaceId::new(p),
+                        token: tok(0),
+                    },
+                    EntrySpec::Count(p, count) => Entry::Count {
+                        place: PlaceId::new(p),
+                        count,
+                    },
+                    EntrySpec::InFlight(t, on) => Entry::InFlight {
+                        transition: TransitionId::new(t),
+                        on,
+                    },
+                }
+            }
+        }
+
+        fn entry_spec_strategy() -> impl Strategy<Value = EntrySpec> {
+            let max_count = petritype_layout::TOKEN_CAPACITY + 6;
+            prop_oneof![
+                2 => (1u64..=3, 0u32..6, prop::option::of(0u32..6), prop::option::of(0u32..6))
+                    .prop_map(|(firing, transition, extra_take, read_place)| EntrySpec::Reserved {
+                        firing,
+                        transition,
+                        extra_take,
+                        read_place,
+                    }),
+                3 => (1u64..=3, 0u32..6, any::<bool>(), prop::option::of(0u32..6)).prop_map(
+                    |(firing, transition, has_tokens, extra_take)| EntrySpec::Launched {
+                        firing,
+                        transition,
+                        has_tokens,
+                        extra_take,
+                    },
+                ),
+                3 => (1u64..=3, 0u32..6, prop::option::of(0u32..6)).prop_map(
+                    |(firing, transition, extra_out)| EntrySpec::Landed {
+                        firing,
+                        transition,
+                        extra_out,
+                    },
+                ),
+                2 => (1u64..=3, 0u32..6)
+                    .prop_map(|(firing, transition)| EntrySpec::Failed { firing, transition }),
+                1 => (0u32..6).prop_map(EntrySpec::Added),
+                1 => (0u32..6).prop_map(EntrySpec::Removed),
+                1 => (0u32..6).prop_map(EntrySpec::Mutated),
+                1 => (0u32..6, 0usize..=max_count).prop_map(|(p, c)| EntrySpec::Count(p, c)),
+                1 => (0u32..6, any::<bool>()).prop_map(|(t, on)| EntrySpec::InFlight(t, on)),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        struct StepSpec {
+            entry: EntrySpec,
+            forward: bool,
+            override_fold: Option<([usize; 6], [bool; 6])>,
+        }
+
+        fn step_spec_strategy() -> impl Strategy<Value = StepSpec> {
+            let max_count = petritype_layout::TOKEN_CAPACITY + 6;
+            (
+                entry_spec_strategy(),
+                any::<bool>(),
+                prop::option::of((
+                    prop::array::uniform6(0usize..=max_count),
+                    prop::array::uniform6(any::<bool>()),
+                )),
+            )
+                .prop_map(|(entry, forward, override_fold)| StepSpec {
+                    entry,
+                    forward,
+                    override_fold,
+                })
+        }
+
+        fn depot_with(
+            close_sorting: bool,
+            close_packing: bool,
+            ghost_tally: bool,
+        ) -> (Layout, ViewIndex, Activity) {
+            let net = depot();
+            let mut closed = Vec::new();
+            if close_sorting {
+                closed.push("Sorting");
+            }
+            if close_packing {
+                closed.push("Packing");
+            }
+            let mut layout = Layout::default().with_closed(closed);
+            if ghost_tally {
+                layout = layout.with_ghosting(petritype_layout::Ghosting::named(["Tally"]));
+            }
+            layout.compute(&net);
+            let mut index = ViewIndex::default();
+            for (place, _) in net.places() {
+                if layout.position_of_place(place).is_some() {
+                    index.places.insert(place, Entity::PLACEHOLDER);
+                }
+            }
+            for (transition, _) in net.transitions() {
+                if layout.position_of_transition(transition).is_some() {
+                    index.transitions.insert(transition, Entity::PLACEHOLDER);
+                }
+            }
+            let fold = Activity::from_net(&net, ActivitySettings::default());
+            (layout, index, fold)
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn shown_opacity_is_bounded_monotone_and_matches_endpoints(
+                s1 in 0.0f32..=1.0f32,
+                s2 in 0.0f32..=1.0f32,
+                a in 0.0f32..=1.0f32,
+                b in 0.0f32..=1.0f32,
+            ) {
+                let (lo, hi) = (s1.min(s2), s1.max(s2));
+                let (t0, t1) = (a.min(b), a.max(b));
+
+                for shown in [
+                    Shown::Always,
+                    Shown::From(a),
+                    Shown::Until(a),
+                    Shown::FadeIn(a, b),
+                    Shown::FadeOut(a, b),
+                ] {
+                    let op_lo = shown.opacity(lo);
+                    let op_hi = shown.opacity(hi);
+                    prop_assert!(op_lo.is_finite() && (0.0..=1.0).contains(&op_lo));
+                    prop_assert!(op_hi.is_finite() && (0.0..=1.0).contains(&op_hi));
+                    match shown {
+                        Shown::Always => {
+                            prop_assert_eq!(op_lo, 1.0);
+                            prop_assert_eq!(op_hi, 1.0);
+                        }
+                        Shown::From(_) | Shown::FadeIn(..) => prop_assert!(op_lo <= op_hi),
+                        Shown::Until(_) | Shown::FadeOut(..) => prop_assert!(op_lo >= op_hi),
+                    }
+                }
+
+                if t0 < t1 {
+                    prop_assert_eq!(Shown::FadeIn(t0, t1).opacity(0.0), 0.0);
+                    prop_assert_eq!(Shown::FadeIn(t0, t1).opacity(1.0), 1.0);
+                    prop_assert_eq!(Shown::FadeOut(t0, t1).opacity(0.0), 1.0);
+                    prop_assert_eq!(Shown::FadeOut(t0, t1).opacity(1.0), 0.0);
+                }
+                prop_assert_eq!(Shown::From(a).opacity(1.0), 1.0);
+                prop_assert_eq!(Shown::Until(a).opacity(1.0), 0.0);
+            }
+
+            #[test]
+            fn motion_is_bounded_monotone_finite_and_agrees_at_endpoints(
+                spec in motion_spec_strategy(),
+                started in duration_strategy(),
+                duration in duration_strategy(),
+                now1 in duration_strategy(),
+                now2 in duration_strategy(),
+            ) {
+                let is_fade = spec.is_fade;
+                let motion = if is_fade {
+                    Motion::fade(spec.via, (started, duration), spec.shown)
+                } else {
+                    Motion::through(
+                        spec.via,
+                        (spec.inward, spec.outward),
+                        spec.to,
+                        (started, duration),
+                        spec.shown,
+                    )
+                };
+
+                let mut samples = vec![
+                    Duration::ZERO,
+                    started.saturating_sub(Duration::from_millis(1)),
+                    started,
+                    started.saturating_add(duration / 2),
+                    started.saturating_add(duration),
+                    Duration::MAX,
+                    now1,
+                    now2,
+                ];
+                samples.sort();
+
+                let mut prev_share = 0.0f32;
+                let mut prev_finished = false;
+                for &now in &samples {
+                    let share = motion.share(now);
+                    let opacity = motion.opacity(now);
+                    let pos = motion.position(now);
+                    let finished = motion.is_finished(now);
+
+                    prop_assert!(share.is_finite() && (0.0..=1.0).contains(&share));
+                    prop_assert!(opacity.is_finite() && (0.0..=1.0).contains(&opacity));
+                    prop_assert!(pos.is_finite());
+                    prop_assert!(share >= prev_share);
+                    if prev_finished {
+                        prop_assert!(finished);
+                    }
+                    if finished {
+                        prop_assert_eq!(share, 1.0);
+                        prop_assert_eq!(pos, motion.to);
+                    }
+                    if is_fade {
+                        prop_assert_eq!(pos, motion.from);
+                    } else if now <= started && !duration.mul_f32(LEG).is_zero() {
+                        prop_assert_eq!(share, 0.0);
+                        prop_assert_eq!(pos, motion.from);
+                    }
+                    prev_share = share;
+                    prev_finished = finished;
+                }
+
+                if duration.is_zero() {
+                    prop_assert!(motion.is_finished(Duration::ZERO));
+                    prop_assert_eq!(motion.share(Duration::ZERO), 1.0);
+                    prop_assert_eq!(motion.position(Duration::ZERO), motion.to);
+                }
+                if let Some(end) = started.checked_add(duration) {
+                    prop_assert!(motion.is_finished(end));
+                    prop_assert_eq!(motion.share(end), 1.0);
+                    prop_assert_eq!(motion.position(end), motion.to);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(64))]
+
+            #[test]
+            fn plan_and_settle_maintain_exact_slot_bijection_and_no_hidden_transition_discs(
+                flags in (any::<bool>(), any::<bool>(), any::<bool>()),
+                init_state in (
+                    prop::array::uniform6(0usize..=(petritype_layout::TOKEN_CAPACITY + 6)),
+                    prop::array::uniform6(any::<bool>()),
+                ),
+                init_discs in prop::collection::vec(disc_spec_strategy(), 0..=20),
+                steps in prop::collection::vec(step_spec_strategy(), 1..=10),
+            ) {
+                let (close_sorting, close_packing, ghost_tally) = flags;
+                let (init_counts, init_flights) = init_state;
+                let (layout, index, mut fold) =
+                    depot_with(close_sorting, close_packing, ghost_tally);
+                for (p, &count) in init_counts.iter().enumerate() {
+                    fold.set_count(PlaceId::new(p as u32), count);
+                }
+                for (t, &on) in init_flights.iter().enumerate() {
+                    fold.set_in_flight(TransitionId::new(t as u32), on);
+                }
+                let mut all: Vec<Disc> = init_discs
+                    .into_iter()
+                    .map(|spec| {
+                        let rest = match spec {
+                            DiscSpec::Place(p, slot) => Rest::Place(PlaceId::new(p), slot),
+                            DiscSpec::Transition(t, f) => {
+                                Rest::Transition(TransitionId::new(t), FiringId::new(f))
+                            }
+                            DiscSpec::Gone => Rest::Gone,
+                        };
+                        Disc {
+                            entity: Some(Entity::PLACEHOLDER),
+                            rest,
+                            motion: None,
+                            was: (rest, None),
+                        }
+                    })
+                    .collect();
+
+                let mut now = Duration::ZERO;
+                for (step_idx, step) in steps.into_iter().enumerate() {
+                    now += STEP_MOTION;
+                    let entry = step.entry.into_entry(step_idx as u64);
+                    if let Some((counts, flights)) = step.override_fold {
+                        for (p, count) in counts.into_iter().enumerate() {
+                            fold.set_count(PlaceId::new(p as u32), count);
+                        }
+                        for (t, on) in flights.into_iter().enumerate() {
+                            fold.set_in_flight(TransitionId::new(t as u32), on);
+                        }
+                    } else {
+                        fold.apply_entry(&entry);
+                    }
+
+                    for disc in &mut all {
+                        disc.motion = None;
+                    }
+                    let had_hidden_before = all.iter().any(|disc| {
+                        matches!(
+                            disc.rest,
+                            Rest::Transition(t, _) if layout.position_of_transition(t).is_none()
+                        )
+                    });
+
+                    let journey = Journey::of(&entry, step.forward);
+                    plan(
+                        &mut all,
+                        journey.as_ref(),
+                        &fold,
+                        (&layout, &index),
+                        (now, STEP_MOTION),
+                    );
+
+                    for disc in &all {
+                        if let Some(motion) = disc.motion {
+                            prop_assert!(motion.from.is_finite());
+                            prop_assert!(motion.to.is_finite());
+                            if let Some(via) = motion.via {
+                                prop_assert!(via.is_finite());
+                            }
+                            for sample in [now, now + STEP_MOTION / 2, now + STEP_MOTION] {
+                                prop_assert!(motion.position(sample).is_finite());
+                                let op = motion.opacity(sample);
+                                prop_assert!(op.is_finite() && (0.0..=1.0).contains(&op));
+                            }
+                        }
+                        if !had_hidden_before
+                            && let Rest::Transition(t, _) = disc.rest
+                        {
+                            prop_assert!(layout.position_of_transition(t).is_some());
+                        }
+                    }
+
+                    // Once motions finish and settle runs, resting discs are in
+                    // exact bijection with `{ (p, 0..drawn(layout, p, count)) }`
+                    // and none rest on hidden box transitions.
+                    for disc in &mut all {
+                        disc.motion = None;
+                    }
+                    settle(&mut all, &fold, &layout, &index);
+                    all.retain(|disc| disc.rest != Rest::Gone);
+
+                    let mut place_list: Vec<(PlaceId, usize)> = Vec::new();
+                    let mut place_set: HashSet<(PlaceId, usize)> = HashSet::new();
+                    for disc in &all {
+                        prop_assert!(disc.motion.is_none());
+                        match disc.rest {
+                            Rest::Place(p, slot) => {
+                                place_list.push((p, slot));
+                                place_set.insert((p, slot));
+                            }
+                            Rest::Transition(t, _) => {
+                                prop_assert!(layout.position_of_transition(t).is_some());
+                                prop_assert!(in_flight(&fold, t));
+                            }
+                            Rest::Gone => {
+                                return Err(TestCaseError::fail("unexpected Rest::Gone after retain"));
+                            }
+                        }
+                    }
+                    prop_assert_eq!(place_list.len(), place_set.len());
+
+                    let mut expected: HashSet<(PlaceId, usize)> = HashSet::new();
+                    for &place in index.places.keys() {
+                        let count = fold.place(place).map_or(0, |p| p.count);
+                        for slot in 0..drawn(&layout, place, count) {
+                            expected.insert((place, slot));
+                        }
+                    }
+                    prop_assert_eq!(place_set, expected);
+                }
+            }
+        }
+    }
 }

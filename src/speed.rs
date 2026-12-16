@@ -283,6 +283,9 @@ pub(crate) fn slider_share(step: Duration) -> f32 {
 /// stretch of the track sets a time of its own even at the fast end, where
 /// a 100 ms step is a fifth of it.
 pub(crate) fn slider_value(share: f32) -> Duration {
+    if share.is_nan() {
+        return Pace::DEFAULT_STEP_TWEEN;
+    }
     let (min, max, length) = track_ends();
     let seconds = max * (-f64::from(share.clamp(0.0, 1.0)) * length).exp();
     let snap = SLIDER_SNAP.as_secs_f64();
@@ -522,5 +525,77 @@ mod tests {
         assert_eq!(typed_step("300"), Some(millis(300)));
         assert_eq!(typed_step("007"), Some(millis(7)));
         assert_eq!(typed_step(""), None);
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn wild_share() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                any::<f32>(),
+                -100.0f32..=100.0,
+                0.0f32..=1.0,
+                Just(f32::NAN),
+                Just(f32::INFINITY),
+                Just(f32::NEG_INFINITY),
+                Just(0.0),
+                Just(-0.0),
+                Just(1.0),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn slider_value_is_safe_bounded_and_snapped_for_any_float(
+                share in wild_share(),
+            ) {
+                let step = slider_value(share);
+                prop_assert!((Pace::MIN_STEP_TWEEN..=Pace::MAX_STEP_TWEEN).contains(&step));
+                prop_assert_eq!(step.as_nanos() % SLIDER_SNAP.as_nanos(), 0);
+
+                if share.is_nan() {
+                    prop_assert_eq!(step, Pace::DEFAULT_STEP_TWEEN);
+                } else if share <= 0.0 {
+                    prop_assert_eq!(step, Pace::MAX_STEP_TWEEN);
+                } else if share >= 1.0 {
+                    prop_assert_eq!(step, Pace::MIN_STEP_TWEEN);
+                }
+            }
+
+            #[test]
+            fn slider_share_and_value_are_bounded_and_antitonic(
+                s1 in -5.0f32..=5.0,
+                s2 in -5.0f32..=5.0,
+                ms1 in 0u64..=60_000,
+                ms2 in 0u64..=60_000,
+            ) {
+                let (s_lo, s_hi) = if s1 <= s2 { (s1, s2) } else { (s2, s1) };
+                let v_lo = slider_value(s_lo);
+                let v_hi = slider_value(s_hi);
+                prop_assert!((Pace::MIN_STEP_TWEEN..=Pace::MAX_STEP_TWEEN).contains(&v_lo));
+                prop_assert!((Pace::MIN_STEP_TWEEN..=Pace::MAX_STEP_TWEEN).contains(&v_hi));
+                prop_assert!(v_lo >= v_hi);
+
+                let d_lo = Duration::from_millis(ms1.min(ms2));
+                let d_hi = Duration::from_millis(ms1.max(ms2));
+                let sh_lo = slider_share(d_lo);
+                let sh_hi = slider_share(d_hi);
+                prop_assert!(sh_lo.is_finite() && (0.0..=1.0).contains(&sh_lo));
+                prop_assert!(sh_hi.is_finite() && (0.0..=1.0).contains(&sh_hi));
+                prop_assert!(sh_lo >= sh_hi);
+            }
+
+            #[test]
+            fn slider_round_trips_every_10ms_step_in_range(
+                step_index in 10u64..=500,
+            ) {
+                let step = Duration::from_millis(step_index * 10);
+                prop_assert_eq!(slider_value(slider_share(step)), step);
+            }
+        }
     }
 }

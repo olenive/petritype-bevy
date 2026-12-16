@@ -216,6 +216,7 @@ pub(crate) fn spawn_panel(button: &mut ChildSpawnerCommands, palette: &Palette) 
 
 /// A rate as the box shows it: `60`, `0.5`, `0`.
 pub(crate) fn rate_text(rate: f64) -> String {
+    let rate = if rate == 0.0 { 0.0 } else { rate };
     rate.to_string()
 }
 
@@ -226,6 +227,7 @@ pub(crate) fn typed_rate(typed: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|rate| rate.is_finite() && *rate >= 0.0)
+        .map(|rate| if rate == 0.0 { 0.0 } else { rate })
 }
 
 /// Shows or hides the panel to match [`ClockRatePanel::open`].
@@ -337,6 +339,327 @@ fn show_rate(
     for mut text in &mut texts {
         if text.0 != wanted {
             text.0.clone_from(&wanted);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    enum DraftOp {
+        Begin,
+        SetPanelOpen(bool),
+        PressChar(char),
+        ReleaseChar(char),
+        Backspace,
+        Enter,
+        Escape,
+        ClickOutside,
+        ClickOnBox,
+    }
+
+    fn finite_non_negative_rate() -> BoxedStrategy<f64> {
+        prop_oneof![
+            2 => Just(0.0),
+            1 => Just(-0.0),
+            2 => prop::sample::select(vec![
+                0.5,
+                1.0,
+                2.0,
+                60.0,
+                3600.0,
+                f64::MIN_POSITIVE,
+                f64::from_bits(1),
+                f64::MAX,
+            ]),
+            5 => any::<f64>()
+                .prop_filter("finite", |r| r.is_finite())
+                .prop_map(f64::abs),
+        ]
+        .boxed()
+    }
+
+    fn rate_like_string() -> BoxedStrategy<String> {
+        let alphabet: Vec<char> = "0123456789.-+eE NainfI".chars().collect();
+        prop::collection::vec(prop::sample::select(alphabet), 0..=24)
+            .prop_map(|chars| chars.into_iter().collect())
+            .boxed()
+    }
+
+    fn draft_op_strategy() -> BoxedStrategy<DraftOp> {
+        let key_chars: Vec<char> = "0123456789.-a +".chars().collect();
+        prop_oneof![
+            3 => Just(DraftOp::Begin),
+            2 => any::<bool>().prop_map(DraftOp::SetPanelOpen),
+            6 => prop::sample::select(key_chars.clone()).prop_map(DraftOp::PressChar),
+            2 => prop::sample::select(key_chars).prop_map(DraftOp::ReleaseChar),
+            3 => Just(DraftOp::Backspace),
+            2 => Just(DraftOp::Enter),
+            2 => Just(DraftOp::Escape),
+            2 => Just(DraftOp::ClickOutside),
+            2 => Just(DraftOp::ClickOnBox),
+        ]
+        .boxed()
+    }
+
+    fn key_input(logical_key: Key, state: ButtonState) -> KeyboardInput {
+        KeyboardInput {
+            key_code: KeyCode::Digit0,
+            logical_key,
+            state,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        }
+    }
+
+    #[test]
+    fn typed_rate_normalizes_negative_zero_and_rejects_invalid() {
+        for zero in ["0", "0.0", "-0", "-0.0", "+0.0", "0.", ".0"] {
+            let parsed = typed_rate(zero).expect("zero is a valid rate");
+            assert_eq!(parsed.to_bits(), 0.0_f64.to_bits(), "{zero}");
+            assert!(!parsed.is_sign_negative(), "{zero}");
+        }
+        assert_eq!(rate_text(-0.0), "0");
+        assert_eq!(rate_text(0.0), "0");
+        assert_eq!(rate_text(60.0), "60");
+        assert_eq!(rate_text(0.5), "0.5");
+
+        for invalid in [
+            "",
+            ".",
+            "-1",
+            "-0.0001",
+            "NaN",
+            "nan",
+            "-NaN",
+            "inf",
+            "+inf",
+            "-inf",
+            "infinity",
+            "-infinity",
+            "1.2.3",
+            " 1",
+            "1 ",
+        ] {
+            assert_eq!(typed_rate(invalid), None, "{invalid}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn typed_rate_always_returns_finite_non_negative_positive_zero(
+            arbitrary in any::<String>(),
+            rate_like in rate_like_string(),
+        ) {
+            for candidate in [&arbitrary, &rate_like] {
+                if let Some(rate) = typed_rate(candidate) {
+                    prop_assert!(rate.is_finite());
+                    prop_assert!(rate >= 0.0);
+                    prop_assert!(!rate.is_sign_negative());
+                }
+            }
+        }
+
+        #[test]
+        fn rate_text_and_typed_rate_round_trip_finite_non_negative_rates(
+            rate in finite_non_negative_rate(),
+        ) {
+            let text = rate_text(rate);
+            prop_assert!(!text.starts_with('-'));
+            let parsed = typed_rate(&text);
+            let expected = if rate == 0.0 { 0.0 } else { rate };
+            prop_assert_eq!(parsed.map(f64::to_bits), Some(expected.to_bits()));
+        }
+
+        #[test]
+        fn typed_rate_rejects_negative_and_non_finite_numbers(
+            positive in any::<f64>()
+                .prop_filter("finite non-zero", |r| r.is_finite() && *r != 0.0)
+                .prop_map(f64::abs),
+            non_finite in prop::sample::select(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+        ) {
+            let neg_text = (-positive).to_string();
+            prop_assert_eq!(typed_rate(&neg_text), None);
+            let bad_text = non_finite.to_string();
+            prop_assert_eq!(typed_rate(&bad_text), None);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(64))]
+
+        #[test]
+        fn rate_draft_editing_matches_model_and_keeps_invariants(
+            start_open in any::<bool>(),
+            ops in prop::collection::vec(draft_op_strategy(), 0..=40),
+        ) {
+            let mut world = World::new();
+            world.insert_resource(ClockRatePanel { open: start_open });
+            world.init_resource::<RateDraft>();
+            world.init_resource::<ButtonInput<MouseButton>>();
+            world.init_resource::<Messages<KeyboardInput>>();
+            world.init_resource::<Messages<ClockRequest>>();
+            let box_entity = world.spawn((RateBox, Interaction::None)).id();
+
+            let mut schedule = Schedule::new(Update);
+            schedule.add_systems(edit_rate);
+
+            let mut cursor = world
+                .resource::<Messages<ClockRequest>>()
+                .get_cursor_current();
+            let mut model: Option<String> = None;
+            let mut panel_open = start_open;
+
+            for op in ops {
+                let mut expected_rate: Option<f64> = None;
+                match op {
+                    DraftOp::Begin => {
+                        world.resource_mut::<RateDraft>().begin();
+                        // `begin` starts editing from empty, or preserves an edit in progress.
+                        let pre_editing = world.resource::<RateDraft>().editing();
+                        prop_assert!(pre_editing);
+                        if model.is_none() {
+                            model = Some(String::new());
+                        }
+                        schedule.run(&mut world);
+                        if !panel_open {
+                            model = None;
+                        }
+                    }
+                    DraftOp::SetPanelOpen(open) => {
+                        panel_open = open;
+                        world.resource_mut::<ClockRatePanel>().open = open;
+                        schedule.run(&mut world);
+                        if !panel_open {
+                            model = None;
+                        }
+                    }
+                    DraftOp::PressChar(ch) => {
+                        let key = Key::Character(ch.to_string().into());
+                        world.write_message(key_input(key, ButtonState::Pressed));
+                        schedule.run(&mut world);
+                        if panel_open {
+                            if let Some(chars) = model.as_mut()
+                                && (ch.is_ascii_digit() || ch == '.')
+                                && chars.len() < DRAFT_CHARS
+                            {
+                                chars.push(ch);
+                            }
+                        } else {
+                            model = None;
+                        }
+                    }
+                    DraftOp::ReleaseChar(ch) => {
+                        let key = Key::Character(ch.to_string().into());
+                        world.write_message(key_input(key, ButtonState::Released));
+                        schedule.run(&mut world);
+                        if !panel_open {
+                            model = None;
+                        }
+                    }
+                    DraftOp::Backspace => {
+                        world.write_message(key_input(Key::Backspace, ButtonState::Pressed));
+                        schedule.run(&mut world);
+                        if panel_open {
+                            if let Some(chars) = model.as_mut() {
+                                chars.pop();
+                            }
+                        } else {
+                            model = None;
+                        }
+                    }
+                    DraftOp::Enter => {
+                        world.write_message(key_input(Key::Enter, ButtonState::Pressed));
+                        schedule.run(&mut world);
+                        if panel_open {
+                            if let Some(chars) = model.take() {
+                                expected_rate = typed_rate(&chars);
+                            }
+                        } else {
+                            model = None;
+                        }
+                    }
+                    DraftOp::Escape => {
+                        world.write_message(key_input(Key::Escape, ButtonState::Pressed));
+                        schedule.run(&mut world);
+                        model = None;
+                    }
+                    DraftOp::ClickOutside => {
+                        *world.get_mut::<Interaction>(box_entity).unwrap() = Interaction::None;
+                        world
+                            .resource_mut::<ButtonInput<MouseButton>>()
+                            .press(MouseButton::Left);
+                        schedule.run(&mut world);
+                        let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+                        mouse.release(MouseButton::Left);
+                        mouse.clear();
+                        if panel_open {
+                            if let Some(chars) = model.take() {
+                                expected_rate = typed_rate(&chars);
+                            }
+                        } else {
+                            model = None;
+                        }
+                    }
+                    DraftOp::ClickOnBox => {
+                        *world.get_mut::<Interaction>(box_entity).unwrap() = Interaction::Pressed;
+                        world
+                            .resource_mut::<ButtonInput<MouseButton>>()
+                            .press(MouseButton::Left);
+                        schedule.run(&mut world);
+                        *world.get_mut::<Interaction>(box_entity).unwrap() = Interaction::None;
+                        let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+                        mouse.release(MouseButton::Left);
+                        mouse.clear();
+                        if !panel_open {
+                            model = None;
+                        }
+                    }
+                }
+
+                let draft = world.resource::<RateDraft>();
+                prop_assert_eq!(draft.editing(), model.is_some());
+                let expected_shown = model.as_ref().map(|typed| format!("{typed}|"));
+                prop_assert_eq!(draft.shown(), expected_shown);
+                if let Some(shown) = draft.shown() {
+                    prop_assert!(shown.ends_with('|'));
+                    prop_assert!(shown.len() <= DRAFT_CHARS + 1);
+                    let valid_body = shown[..shown.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.');
+                    prop_assert!(valid_body);
+                }
+
+                let emitted: Vec<ClockRequest> = cursor
+                    .read(world.resource::<Messages<ClockRequest>>())
+                    .copied()
+                    .collect();
+                match expected_rate {
+                    Some(rate) => {
+                        prop_assert_eq!(emitted.len(), 1);
+                        let matched = match emitted[0] {
+                            ClockRequest::Rate(actual) => {
+                                prop_assert!(actual.is_finite());
+                                prop_assert!(actual >= 0.0);
+                                prop_assert!(!actual.is_sign_negative());
+                                actual.to_bits() == rate.to_bits()
+                            }
+                            _ => false,
+                        };
+                        prop_assert!(matched);
+                    }
+                    None => {
+                        prop_assert!(emitted.is_empty());
+                    }
+                }
+            }
         }
     }
 }

@@ -2740,4 +2740,1059 @@ mod tests {
         let error = hold.receive(&mut inbox, Duration::ZERO).expect_err("ended");
         assert_eq!(error.0, "the session has ended: 401 Unauthorized");
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::super::*;
+        use super::{CLIENT, answer, ids_of, methods, request};
+
+        fn hex_val(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+
+        fn arb_status_body() -> impl Strategy<Value = String> {
+            let piece = prop_oneof![
+                Just(" ".to_string()),
+                Just("\n".to_string()),
+                Just("\r\n".to_string()),
+                Just("\t".to_string()),
+                Just("...".to_string()),
+                Just("é".to_string()),
+                Just("🦀".to_string()),
+                Just("日本語".to_string()),
+                any::<char>().prop_map(|c| c.to_string()),
+            ];
+            prop_oneof![
+                any::<String>(),
+                proptest::collection::vec(piece, 0..=360).prop_map(|parts| parts.concat()),
+            ]
+        }
+
+        fn arb_sse_text() -> impl Strategy<Value = String> {
+            let piece = prop_oneof![
+                Just("a".to_string()),
+                Just(" ".to_string()),
+                Just(":".to_string()),
+                Just("é".to_string()),
+                Just("🦀".to_string()),
+                Just("{\"k\":\"v\"}".to_string()),
+                any::<char>()
+                    .prop_filter("single line", |c| *c != '\n' && *c != '\r')
+                    .prop_map(|c| c.to_string()),
+            ];
+            proptest::collection::vec(piece, 0..=16).prop_map(|parts| parts.concat())
+        }
+
+        fn arb_sse_bytes() -> impl Strategy<Value = Vec<u8>> {
+            let ending = prop_oneof![Just("\n".to_string()), Just("\r\n".to_string())];
+            let line = prop_oneof![
+                (arb_sse_text(), ending.clone())
+                    .prop_map(|(t, e)| format!("event: {t}{e}").into_bytes()),
+                (arb_sse_text(), ending.clone())
+                    .prop_map(|(t, e)| format!("event:{t}{e}").into_bytes()),
+                (arb_sse_text(), ending.clone())
+                    .prop_map(|(t, e)| format!("data: {t}{e}").into_bytes()),
+                (arb_sse_text(), ending.clone())
+                    .prop_map(|(t, e)| format!("data:{t}{e}").into_bytes()),
+                (arb_sse_text(), ending.clone())
+                    .prop_map(|(t, e)| format!(": {t}{e}").into_bytes()),
+                (arb_sse_text(), ending.clone())
+                    .prop_map(|(t, e)| format!("id: {t}{e}").into_bytes()),
+                ending.clone().prop_map(String::into_bytes),
+                ending.prop_map(|e| {
+                    let mut b = b"data: \xff\xfe".to_vec();
+                    b.extend_from_slice(e.as_bytes());
+                    b
+                }),
+            ];
+            let tail = prop_oneof![
+                Just(Vec::new()),
+                arb_sse_text().prop_map(|t| format!("data: {t}").into_bytes()),
+            ];
+            (proptest::collection::vec(line, 0..=24), tail).prop_map(|(lines, tail)| {
+                let mut out = Vec::new();
+                for line in lines {
+                    out.extend_from_slice(&line);
+                }
+                out.extend_from_slice(&tail);
+                out
+            })
+        }
+
+        #[derive(Debug, Clone)]
+        enum GateOp {
+            Send { sets_filter: bool },
+            CompleteFilter,
+            PassStale(u64),
+            UnsentTurn { sets_filter: bool },
+        }
+
+        fn arb_gate_op() -> impl Strategy<Value = GateOp> {
+            prop_oneof![
+                4 => any::<bool>().prop_map(|sets_filter| GateOp::Send { sets_filter }),
+                3 => Just(GateOp::CompleteFilter),
+                1 => (0u64..16).prop_map(GateOp::PassStale),
+                1 => any::<bool>().prop_map(|sets_filter| GateOp::UnsentTurn { sets_filter }),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        enum TargetNet {
+            Outer,
+            Inner(u8),
+            InnerPathOnly,
+        }
+
+        impl TargetNet {
+            fn addressed(&self) -> Addressed {
+                match self {
+                    TargetNet::Outer => Addressed::Outer,
+                    TargetNet::Inner(idx) => Addressed::Inner(Some(format!("c-{idx}"))),
+                    TargetNet::InnerPathOnly => Addressed::Inner(None),
+                }
+            }
+        }
+
+        fn arb_target_net() -> impl Strategy<Value = TargetNet> {
+            prop_oneof![
+                2 => Just(TargetNet::Outer),
+                2 => (0u8..3).prop_map(TargetNet::Inner),
+                1 => Just(TargetNet::InnerPathOnly),
+            ]
+        }
+
+        #[derive(Debug, Clone)]
+        enum InboxOp {
+            OuterEvent {
+                version: u64,
+            },
+            InnerEvent {
+                idx: u8,
+                inner_version: u64,
+            },
+            Reload {
+                outer_version: u64,
+            },
+            StderrBurst {
+                count: u16,
+            },
+            DrainStderr,
+            PlainLine,
+            Answer {
+                net: TargetNet,
+                version: u64,
+                changes_state: bool,
+            },
+            Receive {
+                now_ms: u64,
+            },
+            OverflowByBytes,
+            Die {
+                reason_idx: u8,
+            },
+        }
+
+        fn arb_inbox_op() -> impl Strategy<Value = InboxOp> {
+            prop_oneof![
+                4 => (0u64..12).prop_map(|version| InboxOp::OuterEvent { version }),
+                4 => (0u8..3, 0u64..12)
+                    .prop_map(|(idx, inner_version)| InboxOp::InnerEvent { idx, inner_version }),
+                1 => (0u64..5).prop_map(|outer_version| InboxOp::Reload { outer_version }),
+                1 => prop_oneof![1u16..=20, 1000u16..=1050]
+                    .prop_map(|count| InboxOp::StderrBurst { count }),
+                1 => Just(InboxOp::DrainStderr),
+                3 => Just(InboxOp::PlainLine),
+                6 => (arb_target_net(), 0u64..12, any::<bool>()).prop_map(
+                    |(net, version, changes_state)| InboxOp::Answer {
+                        net,
+                        version,
+                        changes_state,
+                    },
+                ),
+                6 => (0u64..=10_000).prop_map(|now_ms| InboxOp::Receive { now_ms }),
+                1 => Just(InboxOp::OverflowByBytes),
+                1 => (0u8..4).prop_map(|reason_idx| InboxOp::Die { reason_idx }),
+            ]
+        }
+
+        fn non_event_ids(inbox: &Inbox) -> Vec<String> {
+            inbox
+                .lines
+                .iter()
+                .filter_map(|incoming| match incoming {
+                    Incoming::Line(line) => serde_json::from_str::<Value>(line).ok()?["id"]
+                        .as_str()
+                        .map(str::to_string),
+                    Incoming::Answer(ans) => serde_json::from_str::<Value>(&ans.line).ok()?["id"]
+                        .as_str()
+                        .map(str::to_string),
+                    Incoming::Event(_) => None,
+                })
+                .collect()
+        }
+
+        #[derive(Debug, Clone)]
+        enum StreamOp {
+            Opening,
+            Opened,
+            WorkerEvent {
+                seq: u64,
+                ours: bool,
+            },
+            Projection {
+                ours: bool,
+            },
+            StreamGap {
+                restarted: bool,
+                current_seq: Option<u64>,
+            },
+            WorkerUnavailable,
+            Paused,
+            Unreached,
+            NextWait,
+            SendGetState,
+            SendStep,
+            CheckReleased,
+        }
+
+        fn arb_stream_op() -> impl Strategy<Value = StreamOp> {
+            prop_oneof![
+                3 => Just(StreamOp::Opening),
+                3 => Just(StreamOp::Opened),
+                5 => (1u64..=30, any::<bool>())
+                    .prop_map(|(seq, ours)| StreamOp::WorkerEvent { seq, ours }),
+                2 => any::<bool>().prop_map(|ours| StreamOp::Projection { ours }),
+                3 => (any::<bool>(), proptest::option::of(0u64..=30)).prop_map(
+                    |(restarted, current_seq)| StreamOp::StreamGap {
+                        restarted,
+                        current_seq,
+                    },
+                ),
+                2 => Just(StreamOp::WorkerUnavailable),
+                2 => Just(StreamOp::Paused),
+                2 => Just(StreamOp::Unreached),
+                3 => Just(StreamOp::NextWait),
+                3 => Just(StreamOp::SendGetState),
+                2 => Just(StreamOp::SendStep),
+                3 => Just(StreamOp::CheckReleased),
+            ]
+        }
+
+        fn arb_non_null_value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(Value::from),
+                any::<String>().prop_map(Value::String),
+                Just(json!([])),
+                Just(json!([{"place": "A"}])),
+                Just(json!({"a": 1})),
+            ]
+        }
+
+        fn arb_request_method() -> impl Strategy<Value = String> {
+            prop_oneof![
+                proptest::sample::select(vec![
+                    "get_state".to_string(),
+                    "get_log".to_string(),
+                    "get_token".to_string(),
+                    "get_place_tokens".to_string(),
+                    "distinct".to_string(),
+                    "query".to_string(),
+                    "set_filter".to_string(),
+                    "fire".to_string(),
+                    "step".to_string(),
+                    "start".to_string(),
+                    "stop".to_string(),
+                    "reset".to_string(),
+                    "inject".to_string(),
+                    "switch_on".to_string(),
+                    "switch_off".to_string(),
+                    "press".to_string(),
+                    "describe".to_string(),
+                    "load".to_string(),
+                ]),
+                any::<String>(),
+            ]
+        }
+
+        fn arb_request_params() -> impl Strategy<Value = Value> {
+            let key = proptest::sample::select(vec![
+                "path".to_string(),
+                "nested_id".to_string(),
+                "id".to_string(),
+                "place".to_string(),
+                "port".to_string(),
+                "offset".to_string(),
+                "limit".to_string(),
+                "after".to_string(),
+                "token_limit".to_string(),
+                "key".to_string(),
+                "places".to_string(),
+                "filter".to_string(),
+                "prefix".to_string(),
+                "transition".to_string(),
+                "wait".to_string(),
+                "token".to_string(),
+                "control".to_string(),
+                "value".to_string(),
+            ]);
+            let val = prop_oneof![Just(Value::Null), arb_non_null_value()];
+            prop_oneof![
+                Just(Value::Null),
+                arb_non_null_value(),
+                proptest::collection::btree_map(key, val, 0..=6).prop_map(|m| {
+                    let mut map = Map::new();
+                    for (k, v) in m {
+                        map.insert(k, v);
+                    }
+                    Value::Object(map)
+                }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn segment_encodes_and_round_trips_utf8(text in any::<String>()) {
+                let encoded = segment(&text);
+                let bytes = encoded.as_bytes();
+                let mut decoded = Vec::with_capacity(text.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    let allowed = b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%');
+                    prop_assert!(allowed, "unexpected byte {b:#x} in {encoded:?}");
+                    if b == b'%' {
+                        prop_assert!(i + 2 < bytes.len(), "truncated escape in {encoded:?}");
+                        let hi = hex_val(bytes[i + 1]);
+                        let lo = hex_val(bytes[i + 2]);
+                        prop_assert!(
+                            hi.is_some() && lo.is_some(),
+                            "non-uppercase-hex escape in {encoded:?}"
+                        );
+                        let byte = (hi.unwrap() << 4) | lo.unwrap();
+                        let unreserved = byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+                        prop_assert!(!unreserved, "unreserved byte {byte:#x} was encoded");
+                        decoded.push(byte);
+                        i += 3;
+                    } else {
+                        decoded.push(b);
+                        i += 1;
+                    }
+                }
+                prop_assert_eq!(decoded, text.as_bytes());
+            }
+
+            #[test]
+            fn status_line_truncates_utf8_at_three_hundred_chars(
+                status in any::<u16>(),
+                body in arb_status_body(),
+            ) {
+                let out = status_line(status, &body);
+                let head = format!("{status} {}", reason_phrase(status).unwrap_or("error"));
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    prop_assert_eq!(out, head);
+                } else {
+                    let prefix = format!("{head}: ");
+                    let rest = out.strip_prefix(&prefix);
+                    prop_assert!(rest.is_some(), "expected prefix {prefix:?} in {out:?}");
+                    let rest = rest.unwrap();
+                    let count = trimmed.chars().count();
+                    if count > QUOTED_CHARS {
+                        let excerpt = rest.strip_suffix("...");
+                        prop_assert!(excerpt.is_some(), "expected ellipsis in {out:?}");
+                        let excerpt = excerpt.unwrap();
+                        prop_assert_eq!(excerpt.chars().count(), QUOTED_CHARS);
+                        let expected: String = trimmed.chars().take(QUOTED_CHARS).collect();
+                        prop_assert_eq!(excerpt, expected);
+                    } else {
+                        prop_assert!(rest.chars().count() <= QUOTED_CHARS);
+                        prop_assert_eq!(rest, trimmed);
+                    }
+                }
+            }
+
+            #[test]
+            fn event_chunks_match_event_lines_for_arbitrary_splits(
+                bytes in arb_sse_bytes(),
+                chunk_lens in proptest::collection::vec(
+                    prop_oneof![Just(0usize), Just(1usize), 2usize..=16, 17usize..=64],
+                    0..=48,
+                ),
+            ) {
+                let complete_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                let mut whole = EventLines::default();
+                let expected: Vec<Event> = bytes
+                    .split_inclusive(|&b| b == b'\n')
+                    .filter_map(|line| whole.line(line))
+                    .collect();
+
+                let mut chunks = EventChunks::default();
+                let mut got = Vec::new();
+                let mut offset = 0;
+                for len in chunk_lens {
+                    let take = len.min(bytes.len() - offset);
+                    got.extend(chunks.chunk(&bytes[offset..offset + take]));
+                    offset += take;
+                }
+                if offset < bytes.len() {
+                    got.extend(chunks.chunk(&bytes[offset..]));
+                }
+                prop_assert_eq!(&got, &expected);
+                prop_assert_eq!(chunks.tail.as_slice(), &bytes[complete_len..]);
+
+                // Single-byte chunks produce the same events and tail.
+                let mut by_one = EventChunks::default();
+                let mut got_one = Vec::new();
+                for byte in &bytes {
+                    got_one.extend(by_one.chunk(std::slice::from_ref(byte)));
+                }
+                prop_assert_eq!(&got_one, &expected);
+                prop_assert_eq!(by_one.tail.as_slice(), &bytes[complete_len..]);
+            }
+
+            #[test]
+            fn relay_request_never_panics_on_arbitrary_lines(line in any::<String>()) {
+                let relay = Relay::new("http://server/", "n-1", CLIENT.into());
+                match relay.request(&line) {
+                    Ok(req) => {
+                        prop_assert!(req.url.starts_with("http://server/api/nets/n-1"));
+                    }
+                    Err(err_line) => {
+                        let parsed: Value =
+                            serde_json::from_str(&err_line).expect("error line is JSON");
+                        prop_assert!(parsed["id"].is_string());
+                        prop_assert!(parsed["error"]["code"].is_string());
+                        prop_assert!(parsed["error"]["message"].is_string());
+                    }
+                }
+            }
+
+            #[test]
+            fn relay_request_never_panics_on_structured_json(
+                id in any::<String>(),
+                method in arb_request_method(),
+                params in arb_request_params(),
+            ) {
+                let relay = Relay::new("http://server/", "n-1", CLIENT.into());
+                let line = json!({"id": id, "method": method, "params": params}).to_string();
+                match relay.request(&line) {
+                    Ok(req) => {
+                        prop_assert_eq!(req.id, id);
+                        prop_assert!(req.url.starts_with("http://server/api/nets/n-1"));
+                    }
+                    Err(err_line) => {
+                        let parsed: Value =
+                            serde_json::from_str(&err_line).expect("error line is JSON");
+                        prop_assert_eq!(parsed["id"].as_str(), Some(id.as_str()));
+                        prop_assert!(parsed["error"]["code"].is_string());
+                        prop_assert!(parsed["error"]["message"].is_string());
+                    }
+                }
+            }
+
+            #[test]
+            fn outer_only_methods_reject_path_or_nested_id_locally(
+                method_idx in 0..OUTER_ONLY.len(),
+                id in any::<String>(),
+                address_mode in 0u8..3,
+                values in (arb_non_null_value(), arb_non_null_value()),
+            ) {
+                let method = OUTER_ONLY[method_idx];
+                let (path_val, nested_val) = values;
+                let mut params = Map::new();
+                params.insert("transition".to_string(), json!("T"));
+                params.insert("control".to_string(), json!("c"));
+                match address_mode {
+                    0 => {
+                        params.insert("path".to_string(), path_val);
+                    }
+                    1 => {
+                        params.insert("nested_id".to_string(), nested_val);
+                    }
+                    _ => {
+                        params.insert("path".to_string(), path_val);
+                        params.insert("nested_id".to_string(), nested_val);
+                    }
+                }
+                let line = json!({
+                    "id": id,
+                    "method": method,
+                    "params": Value::Object(params),
+                })
+                .to_string();
+                let relay = Relay::new("http://server", "n-1", CLIENT.into());
+                let err_line = relay
+                    .request(&line)
+                    .expect_err("outer-only method must reject locally");
+                let parsed: Value = serde_json::from_str(&err_line).expect("JSON error");
+                prop_assert_eq!(parsed["id"].as_str(), Some(id.as_str()));
+                prop_assert_eq!(parsed["error"]["code"].as_str(), Some("invalid_params"));
+            }
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(64))]
+
+            #[test]
+            fn gate_and_queue_release_in_fifo_barrier_order_without_deadlock(
+                ops in proptest::collection::vec(arb_gate_op(), 0..=80),
+            ) {
+                let mut queue: Queue<usize> = Queue::default();
+                let mut gate = Gate::default();
+                let mut next_id: usize = 0;
+                let mut total_filters: u64 = 0;
+                let mut passed_filters: u64 = 0;
+                let mut in_flight_filter: Option<u64> = None;
+                let mut filters_before: Vec<u64> = Vec::new();
+                let mut is_filter: Vec<bool> = Vec::new();
+                let mut released: Vec<usize> = Vec::new();
+
+                for op in ops {
+                    match op {
+                        GateOp::UnsentTurn { sets_filter } => {
+                            let before_sent = gate.sent;
+                            let turn = gate.turn(sets_filter);
+                            prop_assert_eq!(gate.sent, before_sent);
+                            prop_assert_eq!(
+                                turn.ticket(),
+                                sets_filter.then_some(before_sent + 1)
+                            );
+                        }
+                        GateOp::Send { sets_filter } => {
+                            let id = next_id;
+                            next_id += 1;
+                            let needed = total_filters;
+                            filters_before.push(needed);
+                            is_filter.push(sets_filter);
+                            if sets_filter {
+                                total_filters += 1;
+                            }
+                            let turn = gate.turn(sets_filter);
+                            gate.sent(turn);
+                            let gate_ok = gate.may_go(turn);
+                            match queue.send(sets_filter, id) {
+                                Some((q_turn, q_id)) => {
+                                    prop_assert!(gate_ok);
+                                    prop_assert_eq!(q_id, id);
+                                    prop_assert_eq!(q_turn.ticket(), turn.ticket());
+                                    prop_assert!(passed_filters >= needed);
+                                    released.push(q_id);
+                                    if sets_filter {
+                                        prop_assert!(in_flight_filter.is_none());
+                                        in_flight_filter = q_turn.ticket();
+                                    }
+                                }
+                                None => {
+                                    prop_assert!(!gate_ok);
+                                    prop_assert!(passed_filters < needed);
+                                }
+                            }
+                        }
+                        GateOp::CompleteFilter => {
+                            if let Some(ticket) = in_flight_filter.take() {
+                                gate.pass(ticket);
+                                let going = queue.pass(ticket);
+                                passed_filters += 1;
+                                prop_assert_eq!(ticket, passed_filters);
+                                for (idx, (turn, req_id)) in going.iter().enumerate() {
+                                    prop_assert!(gate.may_go(*turn));
+                                    prop_assert_eq!(filters_before[*req_id], passed_filters);
+                                    if idx > 0 {
+                                        prop_assert!(going[idx - 1].1 < *req_id);
+                                    }
+                                    released.push(*req_id);
+                                    if is_filter[*req_id] {
+                                        prop_assert_eq!(idx + 1, going.len());
+                                        prop_assert!(in_flight_filter.is_none());
+                                        in_flight_filter = turn.ticket();
+                                    }
+                                }
+                                for (turn, _) in &queue.waiting {
+                                    prop_assert!(!gate.may_go(*turn));
+                                }
+                            }
+                        }
+                        GateOp::PassStale(offset) => {
+                            if passed_filters > 0 {
+                                let stale = 1 + (offset % passed_filters);
+                                let going = queue.pass(stale);
+                                prop_assert!(going.is_empty());
+                                gate.pass(stale);
+                            }
+                        }
+                    }
+                }
+
+                // Drain every remaining in-flight filter: bounded by total_filters, no deadlock.
+                let mut steps = 0u64;
+                while let Some(ticket) = in_flight_filter.take() {
+                    steps += 1;
+                    prop_assert!(steps <= total_filters, "filter gate deadlocked");
+                    gate.pass(ticket);
+                    let going = queue.pass(ticket);
+                    passed_filters += 1;
+                    prop_assert_eq!(ticket, passed_filters);
+                    for (idx, (turn, req_id)) in going.iter().enumerate() {
+                        prop_assert!(gate.may_go(*turn));
+                        prop_assert_eq!(filters_before[*req_id], passed_filters);
+                        released.push(*req_id);
+                        if is_filter[*req_id] {
+                            prop_assert_eq!(idx + 1, going.len());
+                            in_flight_filter = turn.ticket();
+                        }
+                    }
+                }
+                prop_assert!(queue.waiting.is_empty());
+                prop_assert_eq!(passed_filters, total_filters);
+                prop_assert_eq!(released, (0..next_id).collect::<Vec<_>>());
+            }
+
+            #[test]
+            fn inbox_and_hold_respect_caps_order_baselines_and_death(
+                ops in proptest::collection::vec(arb_inbox_op(), 0..=60),
+            ) {
+                let mut inbox = Inbox::default();
+                let mut hold = Hold::default();
+                let mut clock_ms: u64 = 0;
+                let mut next_seq: usize = 0;
+                let mut expected_immediate: VecDeque<String> = VecDeque::new();
+                let mut pending_sc: HashMap<String, u64> = HashMap::new();
+                let mut outer_versions: HashMap<String, u64> = HashMap::new();
+                let mut expected_outer_answered: u64 = 0;
+                let mut first_death: Option<String> = None;
+                let mut hold_errored = false;
+                let mut did_overflow = false;
+
+                for op in ops {
+                    match op {
+                        InboxOp::OuterEvent { version } => {
+                            inbox.deliver(
+                                "fired",
+                                json!({"transition": "T", "marking_version": version}),
+                                Some(version),
+                            );
+                        }
+                        InboxOp::InnerEvent { idx, inner_version } => {
+                            let nested_id = format!("c-{idx}");
+                            inbox.deliver(
+                                "nested",
+                                json!({
+                                    "path": [{"place": "P", "token": "1", "net": "n"}],
+                                    "nested_id": nested_id,
+                                    "event": {
+                                        "method": "added",
+                                        "params": {
+                                            "place": "A",
+                                            "id": "1",
+                                            "label": "x",
+                                            "marking_version": inner_version,
+                                        }
+                                    },
+                                    "marking_version": inbox.stream_version,
+                                    "running": false,
+                                }),
+                                None,
+                            );
+                        }
+                        InboxOp::Reload { outer_version } => {
+                            inbox.deliver(
+                                "reloaded",
+                                json!({"generation": 2, "reason": "reset"}),
+                                Some(outer_version),
+                            );
+                            prop_assert!(inbox.inner_versions.is_empty());
+                        }
+                        InboxOp::StderrBurst { count } => {
+                            for i in 0..count {
+                                inbox.deliver(
+                                    "subprocess_output",
+                                    json!({"text": format!("log-{i}")}),
+                                    None,
+                                );
+                            }
+                        }
+                        InboxOp::DrainStderr => {
+                            let drained = inbox.stderr();
+                            prop_assert!(drained.len() <= UNREAD_STDERR);
+                            prop_assert!(inbox.stderr.is_empty());
+                        }
+                        InboxOp::PlainLine => {
+                            let id = format!("line-{next_seq}");
+                            next_seq += 1;
+                            inbox.push(Incoming::Line(
+                                json!({"id": id, "result": {}}).to_string(),
+                            ));
+                            if !hold_errored {
+                                expected_immediate.push_back(id);
+                            }
+                        }
+                        InboxOp::Answer {
+                            net,
+                            version,
+                            changes_state,
+                        } => {
+                            let prefix = if changes_state { "sc" } else { "rd" };
+                            let id = format!("{prefix}-{next_seq}");
+                            next_seq += 1;
+                            let since = Duration::from_millis(clock_ms);
+                            if matches!(net, TargetNet::Outer) {
+                                outer_versions.insert(id.clone(), version);
+                            }
+                            inbox.push(answer(&id, version, net.addressed(), changes_state, since));
+                            if !hold_errored {
+                                if changes_state {
+                                    pending_sc.insert(id, version);
+                                } else {
+                                    expected_immediate.push_back(id);
+                                }
+                            }
+                        }
+                        InboxOp::OverflowByBytes => {
+                            if !did_overflow {
+                                did_overflow = true;
+                                let before = non_event_ids(&inbox);
+                                let big = format!(
+                                    r#"{{"method":"fired","params":{{"pad":"{}"}}}}"#,
+                                    "x".repeat(UNREAD_BYTES),
+                                );
+                                inbox.push(Incoming::Event(big));
+                                let after = non_event_ids(&inbox);
+                                prop_assert_eq!(after, before);
+                                prop_assert_eq!(inbox.unread_events, 1);
+                                prop_assert!(inbox.unread_bytes <= UNREAD_BYTES);
+                            }
+                        }
+                        InboxOp::Die { reason_idx } => {
+                            let reason = format!("dead-{reason_idx}");
+                            inbox.die(reason.clone());
+                            first_death.get_or_insert(reason);
+                            prop_assert_eq!(inbox.dead(), first_death.clone());
+                        }
+                        InboxOp::Receive { now_ms } => {
+                            clock_ms = now_ms;
+                            let now = Duration::from_millis(now_ms);
+                            if hold_errored {
+                                let err = hold
+                                    .receive(&mut inbox, now)
+                                    .expect_err("must keep returning error forever");
+                                prop_assert_eq!(Some(err.0), first_death.clone());
+                            } else {
+                                match hold.receive(&mut inbox, now) {
+                                    Ok(lines) => {
+                                        let mut seen_sc = false;
+                                        for line in &lines {
+                                            let val: Value =
+                                                serde_json::from_str(line).expect("JSON line");
+                                            if val.get("method").is_some() {
+                                                prop_assert!(
+                                                    !seen_sc,
+                                                    "notification appeared after state-changing answer"
+                                                );
+                                            } else if let Some(id) = val["id"].as_str() {
+                                                if id.starts_with("sc-") {
+                                                    seen_sc = true;
+                                                    prop_assert!(pending_sc.remove(id).is_some());
+                                                } else {
+                                                    let expected = expected_immediate.pop_front();
+                                                    prop_assert_eq!(expected.as_deref(), Some(id));
+                                                }
+                                                if let Some(&v) = outer_versions.get(id) {
+                                                    expected_outer_answered = v;
+                                                }
+                                            }
+                                        }
+                                        prop_assert_eq!(
+                                            hold.answered_version,
+                                            expected_outer_answered
+                                        );
+                                        if first_death.is_some() {
+                                            prop_assert!(!lines.is_empty());
+                                            prop_assert_eq!(hold.held(), 0);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        prop_assert_eq!(Some(err.0), first_death.clone());
+                                        prop_assert!(expected_immediate.is_empty());
+                                        prop_assert!(pending_sc.is_empty());
+                                        prop_assert_eq!(hold.held(), 0);
+                                        hold_errored = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    prop_assert!(inbox.unread_events <= UNREAD_EVENTS);
+                    prop_assert!(inbox.unread_bytes <= UNREAD_BYTES);
+                    prop_assert!(inbox.stderr.len() <= UNREAD_STDERR);
+                }
+
+                // Finish by ensuring die() flushes every pending line and then errors forever.
+                if first_death.is_none() {
+                    inbox.die("final-end".into());
+                    first_death = Some("final-end".into());
+                }
+                let final_reason = first_death.unwrap();
+                if !hold_errored {
+                    match hold.receive(&mut inbox, Duration::from_millis(clock_ms)) {
+                        Ok(lines) => {
+                            prop_assert!(!lines.is_empty());
+                            let mut seen_sc = false;
+                            for line in &lines {
+                                let val: Value = serde_json::from_str(line).expect("JSON line");
+                                if val.get("method").is_some() {
+                                    prop_assert!(!seen_sc);
+                                } else if let Some(id) = val["id"].as_str() {
+                                    if id.starts_with("sc-") {
+                                        seen_sc = true;
+                                        prop_assert!(pending_sc.remove(id).is_some());
+                                    } else {
+                                        let expected = expected_immediate.pop_front();
+                                        prop_assert_eq!(expected.as_deref(), Some(id));
+                                    }
+                                    if let Some(&v) = outer_versions.get(id) {
+                                        expected_outer_answered = v;
+                                    }
+                                }
+                            }
+                            prop_assert_eq!(hold.answered_version, expected_outer_answered);
+                            prop_assert!(expected_immediate.is_empty());
+                            prop_assert!(pending_sc.is_empty());
+                            prop_assert_eq!(hold.held(), 0);
+                            let err = hold
+                                .receive(&mut inbox, Duration::from_millis(clock_ms))
+                                .expect_err("error after flush");
+                            prop_assert_eq!(err.0, final_reason.clone());
+                        }
+                        Err(err) => {
+                            prop_assert_eq!(err.0, final_reason.clone());
+                            prop_assert!(expected_immediate.is_empty());
+                            prop_assert!(pending_sc.is_empty());
+                            prop_assert_eq!(hold.held(), 0);
+                        }
+                    }
+                }
+                inbox.push(Incoming::Line(json!({"id": "late", "result": {}}).to_string()));
+                let err1 = hold
+                    .receive(&mut inbox, Duration::ZERO)
+                    .expect_err("stays errored");
+                let err2 = hold
+                    .receive(&mut inbox, Duration::from_secs(999))
+                    .expect_err("stays errored forever");
+                prop_assert_eq!(err1.0, final_reason.clone());
+                prop_assert_eq!(err2.0, final_reason);
+            }
+
+            #[test]
+            fn stream_cursor_backoff_and_ahead_deferral_follow_state_machine(
+                ops in proptest::collection::vec(arb_stream_op(), 0..=80),
+            ) {
+                let relay = Relay::new("http://server", "n-1", CLIENT.into());
+                let mut stream = relay.stream();
+                let mut inbox = Inbox::default();
+
+                let mut model_cursor: Option<u64> = None;
+                let mut model_skipped = false;
+                let mut model_opened = false;
+                let mut model_gap: Option<String> = None;
+                let mut model_owed: Option<String> = None;
+                let mut model_delay = FIRST_RETRY;
+                let mut model_reached = false;
+                let mut deferred_ids: Vec<String> = Vec::new();
+                let mut next_req_id: usize = 0;
+
+                for op in ops {
+                    match op {
+                        StreamOp::Opening => {
+                            let after = stream.opening();
+                            model_skipped = model_cursor.is_none();
+                            prop_assert_eq!(after, model_cursor.unwrap_or(SKIP_REPLAY_AFTER));
+                        }
+                        StreamOp::Opened => {
+                            stream.opened(&mut inbox);
+                            let reason = model_gap
+                                .take()
+                                .or_else(|| model_owed.take())
+                                .or_else(|| model_opened.then(|| RECONNECTED.to_string()));
+                            model_opened = true;
+                            let mut expected = Vec::new();
+                            match reason {
+                                Some(r) if model_skipped => model_owed = Some(r),
+                                Some(r) => expected.push(format!("stream_gap {r}")),
+                                None => {}
+                            }
+                            prop_assert_eq!(methods(&mut inbox), expected);
+                        }
+                        StreamOp::WorkerEvent { seq, ours } => {
+                            let net = if ours { "n-1" } else { "n-2" };
+                            let ev = Event {
+                                name: None,
+                                data: json!({
+                                    "seq": seq,
+                                    "scope": "net",
+                                    "net_id": net,
+                                    "kind": "fired",
+                                    "data": {},
+                                    "marking_version": seq,
+                                })
+                                .to_string(),
+                            };
+                            prop_assert_eq!(stream.dispatch(&ev, &mut inbox), Flow::Go);
+                            model_delay = FIRST_RETRY;
+                            let mut expected = Vec::new();
+                            if let Some(r) = model_owed.take() {
+                                expected.push(format!("stream_gap {r}"));
+                            }
+                            model_reached = true;
+                            let last = model_cursor.unwrap_or(0);
+                            if seq <= last {
+                                model_cursor = Some(seq);
+                                expected.push("stream_gap restarted".to_string());
+                            } else {
+                                model_cursor = Some(last.max(seq));
+                            }
+                            if ours {
+                                expected.push("fired".to_string());
+                            }
+                            prop_assert_eq!(methods(&mut inbox), expected);
+                        }
+                        StreamOp::Projection { ours } => {
+                            let net = if ours { "n-1" } else { "n-2" };
+                            let ev = Event {
+                                name: None,
+                                data: json!({
+                                    "seq": 0,
+                                    "scope": "net",
+                                    "net_id": net,
+                                    "kind": "projection",
+                                    "data": {"filters": []},
+                                })
+                                .to_string(),
+                            };
+                            prop_assert_eq!(stream.dispatch(&ev, &mut inbox), Flow::Go);
+                            let expected = if ours {
+                                vec!["projection".to_string()]
+                            } else {
+                                Vec::new()
+                            };
+                            prop_assert_eq!(methods(&mut inbox), expected);
+                        }
+                        StreamOp::StreamGap {
+                            restarted,
+                            current_seq,
+                        } => {
+                            let reason = if restarted { "restarted" } else { "evicted" };
+                            let mut data = json!({"reason": reason});
+                            if let Some(cur) = current_seq {
+                                data["current_seq"] = json!(cur);
+                            }
+                            let ev = Event {
+                                name: None,
+                                data: json!({
+                                    "seq": 0,
+                                    "kind": "stream_gap",
+                                    "data": data,
+                                })
+                                .to_string(),
+                            };
+                            prop_assert_eq!(stream.dispatch(&ev, &mut inbox), Flow::Go);
+                            model_delay = FIRST_RETRY;
+                            let mut expected = Vec::new();
+                            if model_skipped {
+                                model_cursor = current_seq.or(model_cursor);
+                            } else {
+                                model_cursor =
+                                    current_seq.or(if restarted { Some(0) } else { model_cursor });
+                                expected.push(format!("stream_gap {reason}"));
+                            }
+                            if let Some(r) = model_owed.take() {
+                                expected.push(format!("stream_gap {r}"));
+                            }
+                            model_reached = true;
+                            prop_assert_eq!(methods(&mut inbox), expected);
+                        }
+                        StreamOp::WorkerUnavailable => {
+                            let ev = Event {
+                                name: Some("worker_unavailable".to_string()),
+                                data: json!({"reason": "ConnectError"}).to_string(),
+                            };
+                            prop_assert_eq!(stream.dispatch(&ev, &mut inbox), Flow::Close);
+                            model_gap = Some("worker unavailable: ConnectError".to_string());
+                            prop_assert!(methods(&mut inbox).is_empty());
+                        }
+                        StreamOp::Paused => {
+                            stream.paused();
+                            model_cursor = None;
+                            model_gap = Some(PAUSED.to_string());
+                        }
+                        StreamOp::Unreached => {
+                            let released = stream.unreached(&mut inbox);
+                            if model_reached {
+                                prop_assert!(released.is_empty());
+                            } else {
+                                model_reached = true;
+                                model_gap.get_or_insert_with(|| UNREACHED.to_string());
+                                let expected = std::mem::take(&mut deferred_ids);
+                                let expected_refs: Vec<&str> =
+                                    expected.iter().map(String::as_str).collect();
+                                prop_assert_eq!(ids_of(&released), expected_refs);
+                            }
+                        }
+                        StreamOp::NextWait => {
+                            let wait = stream.next_wait();
+                            prop_assert!((FIRST_RETRY..=LAST_RETRY).contains(&wait));
+                            prop_assert_eq!(wait, model_delay);
+                            model_delay = (model_delay * 2).min(LAST_RETRY);
+                        }
+                        StreamOp::SendGetState => {
+                            next_req_id += 1;
+                            let id = format!("s-{next_req_id}");
+                            let req = request(&relay, &id, "get_state", &json!({}));
+                            match inbox.ahead(req) {
+                                Some(r) => {
+                                    prop_assert!(model_reached);
+                                    prop_assert_eq!(r.id, id);
+                                }
+                                None => {
+                                    prop_assert!(!model_reached);
+                                    deferred_ids.push(id);
+                                }
+                            }
+                        }
+                        StreamOp::SendStep => {
+                            next_req_id += 1;
+                            let id = format!("t-{next_req_id}");
+                            let req = request(&relay, &id, "step", &json!({}));
+                            let passed = inbox.ahead(req);
+                            prop_assert!(passed.is_some());
+                            prop_assert_eq!(passed.unwrap().id, id);
+                        }
+                        StreamOp::CheckReleased => {
+                            let released = inbox.released();
+                            if model_reached {
+                                let expected = std::mem::take(&mut deferred_ids);
+                                let expected_refs: Vec<&str> =
+                                    expected.iter().map(String::as_str).collect();
+                                prop_assert_eq!(ids_of(&released), expected_refs);
+                            } else {
+                                prop_assert!(released.is_empty());
+                            }
+                        }
+                    }
+                    prop_assert_eq!(stream.cursor, model_cursor);
+                    prop_assert!((FIRST_RETRY..=LAST_RETRY).contains(&stream.delay));
+                }
+            }
+        }
+    }
 }

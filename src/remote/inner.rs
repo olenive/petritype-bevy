@@ -767,9 +767,15 @@ impl RemoteNet {
         );
         let mut holds = view.holds;
         if let Some(at) = self.shown.iter().position(|shown| *shown == id) {
-            // The canvas held this level, and the ones below it went first.
-            for _ in self.shown.drain(at..) {
-                holds = holds.saturating_sub(1);
+            // The canvas held this level, and any levels below it that do not
+            // have it as their parent still hold their own views.
+            let drained: Vec<InnerViewId> = self.shown.drain(at..).collect();
+            for shown in drained.into_iter().rev() {
+                if shown == id {
+                    holds = holds.saturating_sub(1);
+                } else {
+                    self.close_inner(shown);
+                }
             }
             self.notice = Some(reason.clone());
         }
@@ -1882,17 +1888,30 @@ impl RemoteNet {
         let Some(entry) = self.peeks.get_mut(nested_id) else {
             return;
         };
-        let version = match event {
-            Notification::Reloaded { .. } => entry
-                .answer
-                .as_ref()
-                .map_or(1, |answer| answer.marking_version + 1),
-            other => match other.state_version() {
-                Some(version) => version,
-                None => return,
-            },
-        };
-        entry.seen = entry.seen.max(version);
+        match event {
+            Notification::Reloaded { .. } => {
+                if entry
+                    .answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.marking_version == u64::MAX)
+                {
+                    entry.answer = None;
+                    entry.seen = 0;
+                    return;
+                }
+                let version = entry
+                    .answer
+                    .as_ref()
+                    .map_or(1, |answer| answer.marking_version.saturating_add(1));
+                entry.seen = entry.seen.max(version);
+            }
+            other => {
+                let Some(version) = other.state_version() else {
+                    return;
+                };
+                entry.seen = entry.seen.max(version);
+            }
+        }
     }
 
     /// A peek answered: keep its counts and enabled transitions, or that
@@ -1940,7 +1959,10 @@ fn wire_token(id: &str) -> Option<TokenId> {
 /// `this token holds 1 net, not 2`.
 pub(crate) fn holds_not(count: usize, index: usize) -> String {
     let noun = if count == 1 { "net" } else { "nets" };
-    format!("this token holds {count} {noun}, not {}", index + 1)
+    format!(
+        "this token holds {count} {noun}, not {}",
+        index.saturating_add(1)
+    )
 }
 
 /// A breadcrumb: the loaded net's name, then each step of the path, a
@@ -2032,6 +2054,8 @@ pub(crate) fn own_firing(notification: &Notification) -> Option<(String, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::remote::testing::{CABIN, answer, cabin, cabin_path, city, live_on};
 
@@ -2970,5 +2994,513 @@ mod tests {
             [("firing 1 of Bake in the subnet Oven".to_string(), false)]
         );
         assert_eq!(inside(&remote), [("firing 1 of Bake".to_string(), false)]);
+    }
+
+    fn depot_with_oven(generation: u64) -> Value {
+        json!({
+            "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": generation,
+            "marking_version": 3, "running": false,
+            "topology": {
+                "places": [
+                    {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true,
+                     "stepping": "inner_first"},
+                    {"name": "Oven", "type_name": "Oven", "subnet": true,
+                     "stepping": "inner_first", "ports": []},
+                ],
+                "transitions": [],
+                "arcs": [],
+                "tie_break": "first_declared",
+            },
+            "transitions": {},
+            "marking": {"places": {
+                "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1", "nets": [
+                    {"name": "cabin", "nested_id": CABIN, "path": cabin_path(),
+                     "template": "Cabin", "count": 1},
+                    {"name": "hold", "nested_id": "12",
+                     "path": [{"place": "Depot", "token": "1", "net": "hold"}],
+                     "template": "Hold", "count": 0},
+                ]}]},
+                "Oven": {"subnet": {"nested_id": "5", "path": [{"place": "Oven"}], "count": 0},
+                         "ports": {}},
+            }},
+            "progress": crate::remote::testing::no_progress(),
+            "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        })
+    }
+
+    fn hold_net() -> Value {
+        let mut hold = cabin(0);
+        hold["net"] = json!("hold");
+        hold["nested_id"] = json!("12");
+        hold["path"] = json!([{"place": "Depot", "token": "1", "net": "hold"}]);
+        hold
+    }
+
+    fn oven_net() -> Value {
+        let mut oven = cabin(0);
+        oven["net"] = json!("Oven");
+        oven["nested_id"] = json!("5");
+        oven["path"] = json!([{"place": "Oven"}]);
+        oven
+    }
+
+    #[derive(Debug, Clone)]
+    enum TreeOp {
+        OpenCabin,
+        OpenHold,
+        OpenSubnet,
+        OpenLuggage,
+        OpenById(usize),
+        OpenKept { under_shown: bool, show: bool },
+        DescendCabin,
+        DescendSubnet,
+        DescendLuggage,
+        DescendById(usize),
+        Ascend,
+        CloseOne(usize),
+        AnswerAll,
+        InnerGone(usize),
+        OuterReloaded,
+        MoveView { pick: usize, tag: u8 },
+    }
+
+    fn tree_op_strategy() -> impl Strategy<Value = TreeOp> {
+        prop_oneof![
+            2 => Just(TreeOp::OpenCabin),
+            2 => Just(TreeOp::OpenHold),
+            2 => Just(TreeOp::OpenSubnet),
+            2 => Just(TreeOp::OpenLuggage),
+            2 => (0usize..4).prop_map(TreeOp::OpenById),
+            3 => (any::<bool>(), any::<bool>())
+                .prop_map(|(under_shown, show)| TreeOp::OpenKept { under_shown, show }),
+            2 => Just(TreeOp::DescendCabin),
+            2 => Just(TreeOp::DescendSubnet),
+            2 => Just(TreeOp::DescendLuggage),
+            2 => (0usize..4).prop_map(TreeOp::DescendById),
+            3 => Just(TreeOp::Ascend),
+            3 => any::<usize>().prop_map(TreeOp::CloseOne),
+            3 => Just(TreeOp::AnswerAll),
+            3 => any::<usize>().prop_map(TreeOp::InnerGone),
+            1 => Just(TreeOp::OuterReloaded),
+            2 => (any::<usize>(), 0u8..4).prop_map(|(pick, tag)| TreeOp::MoveView { pick, tag }),
+        ]
+    }
+
+    fn check_tree_invariants(
+        remote: &RemoteNet,
+        held_ids: &[InnerViewId],
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        // `inner` and `gone` are strictly disjoint.
+        for id in remote.inner.keys() {
+            prop_assert!(!remote.gone.contains_key(id));
+        }
+        // Every level on the canvas stack exists in `inner`.
+        for id in &remote.shown {
+            prop_assert!(remote.inner.contains_key(id));
+        }
+        // Every open view's parent exists in `inner`, and holds match exact owners.
+        for (&id, view) in &remote.inner {
+            if let Some(parent) = view.parent {
+                prop_assert!(remote.inner.contains_key(&parent));
+            }
+            let external = held_ids.iter().filter(|&&h| h == id).count();
+            let canvas = remote.shown.iter().filter(|&&s| s == id).count();
+            let children = remote
+                .inner
+                .values()
+                .filter(|v| v.parent == Some(id))
+                .count();
+            prop_assert!(view.holds > 0);
+            prop_assert_eq!(view.holds, external + canvas + children);
+        }
+        // Every gone view's holds match exact remaining external holds.
+        for (&id, (_, holds)) in &remote.gone {
+            let external = held_ids.iter().filter(|&&h| h == id).count();
+            prop_assert!(*holds > 0);
+            prop_assert_eq!(*holds, external);
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, Clone)]
+    enum PeekOp {
+        Peek,
+        NoteEvent(u64),
+        NoteReloaded(u64),
+        AnswerOk(u64),
+        AnswerBusy,
+        EndBusy,
+        AnswerUnknownNet,
+        OuterReload,
+    }
+
+    fn peek_version_strategy() -> impl Strategy<Value = u64> {
+        prop_oneof![0u64..=5, Just(u64::MAX - 1), Just(u64::MAX)]
+    }
+
+    fn peek_op_strategy() -> impl Strategy<Value = PeekOp> {
+        prop_oneof![
+            4 => Just(PeekOp::Peek),
+            3 => peek_version_strategy().prop_map(PeekOp::NoteEvent),
+            3 => peek_version_strategy().prop_map(PeekOp::NoteReloaded),
+            4 => peek_version_strategy().prop_map(PeekOp::AnswerOk),
+            2 => Just(PeekOp::AnswerBusy),
+            2 => Just(PeekOp::EndBusy),
+            1 => Just(PeekOp::AnswerUnknownNet),
+            1 => Just(PeekOp::OuterReload),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(64))]
+
+        #[test]
+        fn inner_view_tree_lifecycle_invariants(
+            ops in prop::collection::vec(tree_op_strategy(), 1..=40),
+        ) {
+            let (mut remote, handle) = live_on(depot_with_oven(1));
+            handle.take_sent();
+            let kept_shape = Mirror::from_state(
+                wire::decode::<wire::State>("get_state", cabin(1)).expect("state"),
+            )
+            .expect("mirror")
+            .kept_shape();
+            let ids = [CABIN, "12", "9", "5"];
+            let names = ["cabin", "hold", "luggage", "Oven"];
+            let mut generation: u64 = 1;
+            let mut held_ids: Vec<InnerViewId> = Vec::new();
+            let mut pending: Vec<(String, Value)> = Vec::new();
+
+            let collect_pending = |handle: &crate::remote::ScriptedHandle,
+                                   pending: &mut Vec<(String, Value)>| {
+                for (req_id, method, params) in handle.sent_requests() {
+                    if method == "get_state" {
+                        pending.push((req_id, params));
+                    }
+                }
+                handle.take_sent();
+            };
+
+            for op in ops {
+                match op {
+                    TreeOp::OpenCabin => {
+                        if let Ok(id) = remote.open_inner(PlaceId::new(0), TokenId::new(1)) {
+                            held_ids.push(id);
+                        }
+                    }
+                    TreeOp::OpenHold => {
+                        if let Ok(id) = remote.open_inner_net(None, PlaceId::new(0), TokenId::new(1), 1) {
+                            held_ids.push(id);
+                        }
+                    }
+                    TreeOp::OpenSubnet => {
+                        if let Ok(id) = remote.open_subnet(None, PlaceId::new(1)) {
+                            held_ids.push(id);
+                        }
+                    }
+                    TreeOp::OpenLuggage => {
+                        if let Some(cabin_view) = remote.view_of(CABIN)
+                            && let Ok(id) = remote.open_inner_net(
+                                Some(cabin_view),
+                                PlaceId::new(0),
+                                TokenId::new(3),
+                                0,
+                            )
+                        {
+                            held_ids.push(id);
+                        }
+                    }
+                    TreeOp::OpenById(idx) => {
+                        let id = remote.open_by_id(ids[idx], names[idx]);
+                        held_ids.push(id);
+                    }
+                    TreeOp::OpenKept { under_shown, show } => {
+                        let within = if under_shown {
+                            remote.shown_inner()
+                        } else {
+                            None
+                        };
+                        let address = Address {
+                            nested_id: CABIN.to_string(),
+                            path: vec![PathStep::token("Depot", "1", "cabin")],
+                            name: "cabin".to_string(),
+                        };
+                        let id = remote.open_kept(within, address, kept_shape.clone());
+                        if show {
+                            remote.show_opened(id);
+                        } else {
+                            held_ids.push(id);
+                        }
+                    }
+                    TreeOp::DescendCabin => {
+                        if remote.canvas_net().is_none() {
+                            remote.descend(PlaceId::new(0), TokenId::new(1));
+                        }
+                    }
+                    TreeOp::DescendSubnet => {
+                        if remote.canvas_net().is_none() {
+                            remote.descend_subnet(PlaceId::new(1));
+                        }
+                    }
+                    TreeOp::DescendLuggage => {
+                        if let Some(cabin_view) = remote.view_of(CABIN)
+                            && remote.canvas_net() == Some(cabin_view)
+                        {
+                            remote.descend(PlaceId::new(0), TokenId::new(3));
+                        }
+                    }
+                    TreeOp::DescendById(idx) => {
+                        remote.descend_by_id(ids[idx], names[idx]);
+                    }
+                    TreeOp::Ascend => {
+                        remote.ascend();
+                    }
+                    TreeOp::CloseOne(pick) => {
+                        if !held_ids.is_empty() {
+                            let id = held_ids.remove(pick % held_ids.len());
+                            remote.close_inner(id);
+                        }
+                    }
+                    TreeOp::AnswerAll => {
+                        collect_pending(&handle, &mut pending);
+                        for (req_id, params) in pending.drain(..) {
+                            let state = match params.get("nested_id").and_then(Value::as_str) {
+                                Some(CABIN) => cabin_with_a_bag(),
+                                Some("9") => luggage_net(),
+                                Some("12") => hold_net(),
+                                Some("5") => oven_net(),
+                                Some(_) => cabin(0),
+                                None if params.get("path").is_some() => cabin_with_a_bag(),
+                                None => depot_with_oven(generation),
+                            };
+                            handle.push(json!({ "id": req_id, "result": state }).to_string());
+                        }
+                        remote.pump();
+                    }
+                    TreeOp::InnerGone(pick) => {
+                        let keys: Vec<InnerViewId> = remote.inner.keys().copied().collect();
+                        if !keys.is_empty() {
+                            let id = keys[pick % keys.len()];
+                            remote.inner_gone(id, "gone".to_string());
+                        }
+                    }
+                    TreeOp::OuterReloaded => {
+                        generation += 1;
+                        tell(
+                            &handle,
+                            "reloaded",
+                            json!({"generation": generation, "reason": "reset",
+                                   "marking_version": 3, "running": false}),
+                        );
+                        remote.pump();
+                        collect_pending(&handle, &mut pending);
+                        if let Some(pos) = pending
+                            .iter()
+                            .rposition(|(_, p)| p.get("nested_id").is_none() && p.get("path").is_none())
+                        {
+                            let (req_id, _) = pending.remove(pos);
+                            handle.push(
+                                json!({ "id": req_id, "result": depot_with_oven(generation) })
+                                    .to_string(),
+                            );
+                            remote.pump();
+                        }
+                    }
+                    TreeOp::MoveView { pick, tag } => {
+                        let keys: Vec<InnerViewId> = remote.inner.keys().copied().collect();
+                        if !keys.is_empty() {
+                            let id = keys[pick % keys.len()];
+                            let old_path = remote.inner[&id].address.path.clone();
+                            let children: Vec<(InnerViewId, Vec<PathStep>)> = remote
+                                .inner
+                                .iter()
+                                .filter(|(_, child)| child.parent == Some(id))
+                                .filter_map(|(&cid, child)| {
+                                    let rest = child.address.path.strip_prefix(old_path.as_slice())?;
+                                    Some((cid, rest.to_vec()))
+                                })
+                                .collect();
+                            let new_path = vec![PathStep::token(
+                                format!("Depot{tag}"),
+                                "1",
+                                "cabin",
+                            )];
+                            let changed = remote.move_view(id, new_path.clone());
+                            prop_assert_eq!(changed, old_path != new_path);
+                            prop_assert_eq!(&remote.inner[&id].address.path, &new_path);
+                            for (cid, rest) in children {
+                                let expected = [new_path.as_slice(), rest.as_slice()].concat();
+                                prop_assert_eq!(&remote.inner[&cid].address.path, &expected);
+                            }
+                        }
+                    }
+                }
+                collect_pending(&handle, &mut pending);
+                check_tree_invariants(&remote, &held_ids)?;
+            }
+
+            // Balanced release of every canvas level and every external hold empties all maps.
+            while remote.ascend() {}
+            for id in held_ids.drain(..) {
+                remote.close_inner(id);
+            }
+            prop_assert!(remote.inner.is_empty());
+            prop_assert!(remote.gone.is_empty());
+            prop_assert!(remote.shown.is_empty());
+            prop_assert!(remote.canvas_net().is_none());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn holds_not_never_overflows_and_pluralises(
+            count in prop_oneof![0usize..=3, Just(usize::MAX)],
+            index in prop_oneof![0usize..=3, Just(usize::MAX - 1), Just(usize::MAX)],
+        ) {
+            let text = holds_not(count, index);
+            if count == 1 {
+                prop_assert!(text.contains("1 net,"));
+            } else {
+                let expected = format!("{count} nets,");
+                prop_assert!(text.contains(&expected));
+            }
+            prop_assert!(text.ends_with(&index.saturating_add(1).to_string()));
+        }
+
+        #[test]
+        fn peek_lifecycle_handles_reloaded_and_u64_max(
+            ops in prop::collection::vec(peek_op_strategy(), 1..=35),
+        ) {
+            let (mut remote, handle) = live_on(city(1));
+            handle.take_sent();
+            let mut in_flight: Option<String> = None;
+            let mut generation: u64 = 1;
+
+            for op in ops {
+                match op {
+                    PeekOp::Peek => {
+                        let was_current = remote.peek_is_current(CABIN);
+                        let was_gone = remote.peek_gone(CABIN);
+                        let had_in_flight = in_flight.is_some();
+                        remote.peek(CABIN);
+                        let sent = handle.sent_requests();
+                        handle.take_sent();
+                        prop_assert!(sent.len() <= 1);
+                        if was_current || was_gone || had_in_flight {
+                            prop_assert!(sent.is_empty());
+                        }
+                        if let Some((req_id, method, _)) = sent.into_iter().next() {
+                            prop_assert_eq!(method, "get_state");
+                            prop_assert!(in_flight.is_none());
+                            in_flight = Some(req_id);
+                        }
+                    }
+                    PeekOp::NoteEvent(ver) => {
+                        tell_inside(
+                            &handle,
+                            CABIN,
+                            cabin_path(),
+                            "added",
+                            json!({"place": "Door", "id": "99", "label": "\"x\"",
+                                   "marking_version": ver, "running": false}),
+                        );
+                        remote.pump();
+                        handle.take_sent();
+                    }
+                    PeekOp::NoteReloaded(ver) => {
+                        tell_inside(
+                            &handle,
+                            CABIN,
+                            cabin_path(),
+                            "reloaded",
+                            json!({"generation": 2, "reason": "reset",
+                                   "marking_version": ver, "running": false}),
+                        );
+                        remote.pump();
+                        handle.take_sent();
+                        prop_assert!(!remote.peek_is_current(CABIN));
+                    }
+                    PeekOp::AnswerOk(ver) => {
+                        if let Some(req_id) = in_flight.take() {
+                            let mut state = cabin(1);
+                            state["marking_version"] = json!(ver);
+                            handle.push(json!({ "id": req_id, "result": state }).to_string());
+                            remote.pump();
+                            handle.take_sent();
+                            if let Some(entry) = remote.peeks.get(CABIN) {
+                                prop_assert!(!entry.asking);
+                                prop_assert_eq!(
+                                    remote.peek_answer(CABIN).map(|p| p.marking_version),
+                                    Some(ver)
+                                );
+                                prop_assert_eq!(remote.peek_is_current(CABIN), entry.seen <= ver);
+                            }
+                        }
+                    }
+                    PeekOp::AnswerBusy => {
+                        if let Some(req_id) = in_flight.take() {
+                            handle.push(
+                                json!({ "id": req_id, "error": {"code": "net_busy", "message": "busy"} })
+                                    .to_string(),
+                            );
+                            remote.pump();
+                            handle.take_sent();
+                            prop_assert!(!remote.peek_gone(CABIN));
+                        }
+                    }
+                    PeekOp::EndBusy => {
+                        tell(
+                            &handle,
+                            "enabled",
+                            json!({"transitions": {}, "marking_version": 3, "running": false}),
+                        );
+                        remote.pump();
+                        handle.take_sent();
+                    }
+                    PeekOp::AnswerUnknownNet => {
+                        if let Some(req_id) = in_flight.take() {
+                            handle.push(
+                                json!({ "id": req_id, "error": {"code": "unknown_net", "message": "gone"} })
+                                    .to_string(),
+                            );
+                            remote.pump();
+                            handle.take_sent();
+                            prop_assert!(remote.peek_gone(CABIN));
+                            prop_assert!(remote.peek_answer(CABIN).is_none());
+                            prop_assert!(!remote.peek_is_current(CABIN));
+                        }
+                    }
+                    PeekOp::OuterReload => {
+                        generation += 1;
+                        tell(
+                            &handle,
+                            "reloaded",
+                            json!({"generation": generation, "reason": "reset",
+                                   "marking_version": 3, "running": false}),
+                        );
+                        remote.pump();
+                        let mut outer_req = None;
+                        for (req_id, method, _) in handle.sent_requests() {
+                            if method == "get_state" {
+                                outer_req = Some(req_id);
+                            }
+                        }
+                        handle.take_sent();
+                        in_flight = None;
+                        prop_assert!(remote.peeks.is_empty());
+                        if let Some(req_id) = outer_req {
+                            let mut state = city(1);
+                            state["generation"] = json!(generation);
+                            handle.push(json!({ "id": req_id, "result": state }).to_string());
+                            remote.pump();
+                            handle.take_sent();
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -710,4 +710,214 @@ mod tests {
         assert_eq!(reset.fitted(700.0, true, true).side, 700.0 - 120.0 - 250.0);
         assert_eq!(reset.fitted(1600.0, true, true).side, SIDE_PANEL_WIDTH);
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Op {
+            Resize(f32),
+            ToggleFilter,
+            ToggleInspector,
+            ToggleSide,
+            Drag(Divider, f32),
+            Reset(Divider),
+        }
+
+        fn divider_strategy() -> impl Strategy<Value = Divider> {
+            prop_oneof![Just(Divider::SidePanel), Just(Divider::Inspector)]
+        }
+
+        fn op_strategy() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                (0.0f32..=3000.0).prop_map(Op::Resize),
+                Just(Op::ToggleFilter),
+                Just(Op::ToggleInspector),
+                Just(Op::ToggleSide),
+                (divider_strategy(), -200.0f32..=3200.0).prop_map(|(d, x)| Op::Drag(d, x)),
+                divider_strategy().prop_map(Op::Reset),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn fitted_is_monotone_idempotent_and_squeezes_side_panel_first(
+                side in 0.0f32..=2000.0,
+                inspector in 0.0f32..=2000.0,
+                room_a in -100.0f32..=3000.0,
+                delta in 0.0f32..=2000.0,
+                inspector_open in any::<bool>(),
+                side_open in any::<bool>(),
+            ) {
+                let widths = PanelWidths { side, inspector };
+                let room_b = room_a + delta;
+                let fa = widths.fitted(room_a, inspector_open, side_open);
+                let fb = widths.fitted(room_b, inspector_open, side_open);
+
+                // Minimum widths always hold.
+                prop_assert!(fa.side >= LEAST_SIDE_PANEL_WIDTH);
+                prop_assert!(fa.inspector >= LEAST_INSPECTOR_WIDTH);
+                prop_assert!(fb.side >= LEAST_SIDE_PANEL_WIDTH);
+                prop_assert!(fb.inspector >= LEAST_INSPECTOR_WIDTH);
+
+                // Monotonicity in available room.
+                prop_assert!(fa.side <= fb.side + 1e-3);
+                prop_assert!(fa.inspector <= fb.inspector + 1e-3);
+
+                // Idempotence.
+                let fa_again = fa.fitted(room_a, inspector_open, side_open);
+                prop_assert!((fa_again.side - fa.side).abs() <= 1e-3);
+                prop_assert!((fa_again.inspector - fa.inspector).abs() <= 1e-3);
+
+                // Canvas keeps its least width whenever room is sufficient.
+                let min_needed = LEAST_CANVAS_WIDTH
+                    + if inspector_open { LEAST_INSPECTOR_WIDTH } else { 0.0 }
+                    + if side_open { LEAST_SIDE_PANEL_WIDTH } else { 0.0 };
+                let used = if inspector_open { fa.inspector } else { 0.0 }
+                    + if side_open { fa.side } else { 0.0 };
+                if room_a >= min_needed {
+                    prop_assert!(room_a - used >= LEAST_CANVAS_WIDTH - 1e-3);
+                }
+
+                // Squeeze priority: when both are open, inspector is never
+                // squeezed until the side panel hits its least width.
+                if inspector_open && side_open {
+                    let wanted_inspector = inspector.max(LEAST_INSPECTOR_WIDTH);
+                    if fa.inspector + 1e-3 < wanted_inspector {
+                        prop_assert!((fa.side - LEAST_SIDE_PANEL_WIDTH).abs() <= 1e-3);
+                    }
+                    if fa.side > LEAST_SIDE_PANEL_WIDTH + 1e-3 {
+                        prop_assert!((fa.inspector - wanted_inspector).abs() <= 1e-3);
+                    }
+                }
+            }
+
+            #[test]
+            fn panel_widths_stateful_sequences_preserve_layout_invariants(
+                start_window in 200.0f32..=2500.0,
+                start_filter in any::<bool>(),
+                start_inspector in any::<bool>(),
+                start_side in any::<bool>(),
+                ops in prop::collection::vec(op_strategy(), 1..=50),
+            ) {
+                let mut widths = PanelWidths::default();
+                let mut window = start_window;
+                let mut filter_open = start_filter;
+                let mut inspector_open = start_inspector;
+                let mut side_open = start_side;
+
+                for op in ops {
+                    let before = Edges::new(
+                        widths,
+                        Some(window),
+                        filter_open,
+                        inspector_open,
+                        side_open,
+                    );
+                    match op {
+                        Op::Resize(next) => window = next,
+                        Op::ToggleFilter => filter_open = !filter_open,
+                        Op::ToggleInspector => inspector_open = !inspector_open,
+                        Op::ToggleSide => side_open = !side_open,
+                        Op::Drag(line, x) => {
+                            let prev_widths = widths;
+                            widths = widths.dragged(line, x, window, before);
+                            let after = Edges::new(
+                                widths,
+                                Some(window),
+                                filter_open,
+                                inspector_open,
+                                side_open,
+                            );
+                            match line {
+                                Divider::SidePanel => {
+                                    prop_assert_eq!(
+                                        widths.inspector.to_bits(),
+                                        prev_widths.inspector.to_bits()
+                                    );
+                                }
+                                Divider::Inspector => {
+                                    if side_open && inspector_open {
+                                        let before_sum = before.side + before.inspector;
+                                        let after_sum = after.side + after.inspector;
+                                        prop_assert!(
+                                            (after_sum - before_sum).abs() <= 1e-2,
+                                            "inspector drag changed total width: {before_sum} -> {after_sum}"
+                                        );
+                                    } else if !side_open {
+                                        prop_assert_eq!(
+                                            widths.side.to_bits(),
+                                            prev_widths.side.to_bits()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Op::Reset(line) => {
+                            widths = widths.reset(line, window, before);
+                        }
+                    }
+
+                    let edges = Edges::new(
+                        widths,
+                        Some(window),
+                        filter_open,
+                        inspector_open,
+                        side_open,
+                    );
+                    prop_assert!(edges.side.is_finite() && edges.inspector.is_finite());
+                    prop_assert!(edges.side >= LEAST_SIDE_PANEL_WIDTH);
+                    prop_assert!(edges.inspector >= LEAST_INSPECTOR_WIDTH);
+
+                    let room = window - edges.left;
+                    let min_needed = LEAST_CANVAS_WIDTH
+                        + if inspector_open { LEAST_INSPECTOR_WIDTH } else { 0.0 }
+                        + if side_open { LEAST_SIDE_PANEL_WIDTH } else { 0.0 };
+                    if room >= min_needed {
+                        let canvas = window - edges.left - edges.right();
+                        prop_assert!(
+                            canvas >= LEAST_CANVAS_WIDTH - 1e-3,
+                            "canvas {canvas} < least at window {window}"
+                        );
+                    }
+
+                    // Dividers never cross and panels never overlap.
+                    if inspector_open && side_open {
+                        let side_x = window - Divider::SidePanel.inset(edges);
+                        let inspector_x = window - Divider::Inspector.inset(edges);
+                        prop_assert!(side_x < inspector_x);
+                        prop_assert!((inspector_x - side_x - edges.side).abs() <= 1e-3);
+                        prop_assert!((window - inspector_x - edges.inspector).abs() <= 1e-3);
+                        if room >= min_needed {
+                            prop_assert!(edges.left + LEAST_CANVAS_WIDTH <= side_x + 1e-3);
+                        }
+                    } else if inspector_open {
+                        let inspector_x = window - Divider::Inspector.inset(edges);
+                        prop_assert!(inspector_x < window);
+                        if room >= min_needed {
+                            prop_assert!(edges.left + LEAST_CANVAS_WIDTH <= inspector_x + 1e-3);
+                        }
+                    } else if side_open {
+                        let side_x = window - Divider::SidePanel.inset(edges);
+                        prop_assert!(side_x < window);
+                        if room >= min_needed {
+                            prop_assert!(edges.left + LEAST_CANVAS_WIDTH <= side_x + 1e-3);
+                        }
+                    }
+
+                    // Squeeze priority holds throughout.
+                    if inspector_open && side_open {
+                        let wanted_inspector = widths.inspector.max(LEAST_INSPECTOR_WIDTH);
+                        if edges.inspector + 1e-3 < wanted_inspector {
+                            prop_assert!((edges.side - LEAST_SIDE_PANEL_WIDTH).abs() <= 1e-3);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

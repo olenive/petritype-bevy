@@ -7134,4 +7134,686 @@ mod tests {
             assert!(Timing::read(&refused).is_err(), "{refused}");
         }
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+        use serde_json::{Map, json};
+
+        use super::super::*;
+
+        fn arb_short_string() -> impl Strategy<Value = String> {
+            prop_oneof![
+                proptest::sample::select(vec![
+                    "".to_string(),
+                    "id".to_string(),
+                    "method".to_string(),
+                    "params".to_string(),
+                    "result".to_string(),
+                    "error".to_string(),
+                    "code".to_string(),
+                    "message".to_string(),
+                    "function".to_string(),
+                    "key".to_string(),
+                    "value".to_string(),
+                    "values".to_string(),
+                    "parameter".to_string(),
+                    "filters".to_string(),
+                    "over".to_string(),
+                    "all".to_string(),
+                    "arcs".to_string(),
+                    "arc".to_string(),
+                    "guards".to_string(),
+                    "length".to_string(),
+                    "anchor".to_string(),
+                    "time".to_string(),
+                    "utc_offset".to_string(),
+                    "place".to_string(),
+                    "token".to_string(),
+                    "net".to_string(),
+                    "nested".to_string(),
+                    "equal".to_string(),
+                    "one_of".to_string(),
+                    "all_of".to_string(),
+                    "same_key".to_string(),
+                    "after".to_string(),
+                    "every".to_string(),
+                    "daily_at".to_string(),
+                    "doubling".to_string(),
+                    "stream_gap".to_string(),
+                    "projection".to_string(),
+                    "launched".to_string(),
+                ]),
+                proptest::collection::vec(any::<char>(), 0..=16)
+                    .prop_map(|cs| cs.into_iter().collect()),
+            ]
+        }
+
+        fn arb_non_empty_string() -> impl Strategy<Value = String> {
+            proptest::collection::vec(any::<char>(), 1..=16).prop_map(|cs| cs.into_iter().collect())
+        }
+
+        fn arb_json_value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(Value::from),
+                any::<u64>().prop_map(Value::from),
+                any::<f64>().prop_map(|f| {
+                    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+                }),
+                arb_short_string().prop_map(Value::String),
+            ];
+            leaf.prop_recursive(4, 48, 6, |inner| {
+                prop_oneof![
+                    proptest::collection::vec(inner.clone(), 0..=6).prop_map(Value::Array),
+                    proptest::collection::btree_map(arb_short_string(), inner, 0..=6).prop_map(
+                        |m| {
+                            let mut obj = Map::new();
+                            for (k, v) in m {
+                                obj.insert(k, v);
+                            }
+                            Value::Object(obj)
+                        },
+                    ),
+                ]
+            })
+        }
+
+        fn arb_non_null_json_value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(Value::from),
+                arb_short_string().prop_map(Value::String),
+                Just(json!([])),
+                Just(json!({})),
+            ]
+        }
+
+        fn arb_key_value() -> impl Strategy<Value = KeyValue> {
+            prop_oneof![
+                any::<String>().prop_map(KeyValue::Str),
+                any::<i64>().prop_map(KeyValue::Int),
+                any::<bool>().prop_map(KeyValue::Bool),
+                any::<f64>()
+                    .prop_filter("finite", |f| f.is_finite())
+                    .prop_map(KeyValue::Float),
+            ]
+        }
+
+        fn place_name_from_json(value: &Value) -> Option<PlaceName> {
+            match value {
+                Value::String(place) => Some(PlaceName::own(place.clone())),
+                Value::Object(map) if map.len() == 2 => {
+                    let place = map.get("place")?.as_str()?;
+                    let port = map.get("port")?.as_str()?;
+                    Some(PlaceName::port(place, port))
+                }
+                _ => None,
+            }
+        }
+
+        fn filter_to_json(filter: &Filter) -> Value {
+            match filter {
+                Filter::Compare {
+                    comparison,
+                    key,
+                    operand,
+                } => match operand {
+                    Operand::Value(v) => json!({
+                        "function": comparison.name(),
+                        "key": key,
+                        "value": key_value_json(v),
+                    }),
+                    Operand::Parameter(p) => json!({
+                        "function": comparison.name(),
+                        "key": key,
+                        "parameter": p,
+                    }),
+                },
+                Filter::OneOf { key, values } => json!({
+                    "function": "one_of",
+                    "key": key,
+                    "values": values.iter().map(key_value_json).collect::<Vec<_>>(),
+                }),
+                Filter::AllOf { filters } => json!({
+                    "function": "all_of",
+                    "filters": filters.iter().map(filter_to_json).collect::<Vec<_>>(),
+                }),
+                Filter::Absent { key } => json!({"function": "absent", "key": key}),
+                Filter::Present { key } => json!({"function": "present", "key": key}),
+                Filter::Function { name, over_all } => {
+                    if *over_all {
+                        json!({"function": name, "over": "all"})
+                    } else {
+                        json!({"function": name})
+                    }
+                }
+            }
+        }
+
+        fn filter_allowed_keys(filter: &Filter) -> &'static [&'static str] {
+            match filter {
+                Filter::Compare { .. } => &["function", "key", "value", "parameter"],
+                Filter::OneOf { .. } => &["function", "key", "values"],
+                Filter::AllOf { .. } => &["function", "filters"],
+                Filter::Absent { .. } | Filter::Present { .. } => &["function", "key"],
+                Filter::Function { .. } => &["function", "over"],
+            }
+        }
+
+        fn arb_filter() -> impl Strategy<Value = Filter> {
+            let comparison = proptest::sample::select(Comparison::ALL.to_vec());
+            let operand = prop_oneof![
+                arb_key_value().prop_map(Operand::Value),
+                arb_short_string().prop_map(Operand::Parameter),
+            ];
+            let designer_name = proptest::collection::vec(any::<char>(), 0..=16)
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+                .prop_filter("designer filter name", |name| {
+                    !matches!(name.as_str(), "one_of" | "all_of" | "absent" | "present")
+                        && Comparison::named(name).is_none()
+                });
+            let leaf = prop_oneof![
+                (comparison, arb_short_string(), operand).prop_map(|(comparison, key, operand)| {
+                    Filter::Compare {
+                        comparison,
+                        key,
+                        operand,
+                    }
+                },),
+                (
+                    arb_short_string(),
+                    proptest::collection::vec(arb_key_value(), 1..=5),
+                )
+                    .prop_map(|(key, values)| Filter::OneOf { key, values }),
+                arb_short_string().prop_map(|key| Filter::Absent { key }),
+                arb_short_string().prop_map(|key| Filter::Present { key }),
+                (designer_name, any::<bool>())
+                    .prop_map(|(name, over_all)| Filter::Function { name, over_all }),
+            ];
+            leaf.prop_recursive(3, 24, 4, |inner| {
+                proptest::collection::vec(inner, 1..=4)
+                    .prop_map(|filters| Filter::AllOf { filters })
+            })
+        }
+
+        fn inject_nulls_recursively(value: &mut Value, extra_keys: &[String]) {
+            if let Value::Object(map) = value {
+                for child in map.values_mut() {
+                    inject_nulls_recursively(child, extra_keys);
+                }
+                for key in extra_keys {
+                    if !map.contains_key(key) {
+                        map.insert(key.clone(), Value::Null);
+                    }
+                }
+            } else if let Value::Array(items) = value {
+                for item in items {
+                    inject_nulls_recursively(item, extra_keys);
+                }
+            }
+        }
+
+        fn guard_to_json(guard: &Guard) -> Value {
+            match guard {
+                Guard::SameKey { arcs } => json!({
+                    "function": "same_key",
+                    "arcs": [
+                        {"arc": arcs[0].arc, "key": arcs[0].key},
+                        {"arc": arcs[1].arc, "key": arcs[1].key},
+                    ],
+                }),
+                Guard::AllOf { guards } => json!({
+                    "function": "all_of",
+                    "guards": guards.iter().map(guard_to_json).collect::<Vec<_>>(),
+                }),
+                Guard::Function { name } => json!({"function": name}),
+            }
+        }
+
+        fn guard_allowed_keys(guard: &Guard) -> &'static [&'static str] {
+            match guard {
+                Guard::SameKey { .. } => &["function", "arcs"],
+                Guard::AllOf { .. } => &["function", "guards"],
+                Guard::Function { .. } => &["function"],
+            }
+        }
+
+        fn arb_guard() -> impl Strategy<Value = Guard> {
+            let same_key = (
+                arb_non_empty_string(),
+                arb_non_empty_string(),
+                arb_non_empty_string(),
+                arb_non_empty_string(),
+            )
+                .prop_filter("distinct arc names", |(a1, _, a2, _)| a1 != a2)
+                .prop_map(|(a1, k1, a2, k2)| Guard::SameKey {
+                    arcs: [ArcKey { arc: a1, key: k1 }, ArcKey { arc: a2, key: k2 }],
+                });
+            let func = arb_non_empty_string()
+                .prop_filter("designer guard name", |n| n != "same_key" && n != "all_of")
+                .prop_map(|name| Guard::Function { name });
+            let leaf = prop_oneof![same_key, func];
+            leaf.prop_recursive(3, 24, 4, |inner| {
+                proptest::collection::vec(inner, 1..=4).prop_map(|guards| Guard::AllOf { guards })
+            })
+        }
+
+        fn arb_valid_instant() -> impl Strategy<Value = String> {
+            let date = (1970u64..=2500, 1u64..=12, 1u64..=28);
+            let time = (
+                0u64..=23,
+                0u64..=59,
+                0u64..=59,
+                proptest::option::of(0u32..1_000),
+                any::<bool>(),
+            );
+            (date, time).prop_map(|((y, mo, d), (h, mi, s, ms, z))| {
+                let suffix = if z { "Z" } else { "+00:00" };
+                match ms {
+                    Some(ms) => {
+                        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}{suffix}")
+                    }
+                    None => format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}{suffix}"),
+                }
+            })
+        }
+
+        fn arb_valid_timing_json() -> impl Strategy<Value = (Value, &'static [&'static str])> {
+            let non_neg_secs = prop_oneof![Just(0.0f64), 0.001f64..=1e12];
+            let pos_secs = 0.001f64..=1e12;
+            let param = || arb_non_empty_string().prop_map(|name| json!({"parameter": name}));
+            let non_neg_arg = prop_oneof![non_neg_secs.prop_map(|s| json!(s)), param()];
+            let pos_arg = prop_oneof![pos_secs.prop_map(|s| json!(s)), param()];
+            let anchor_arg = prop_oneof![arb_valid_instant().prop_map(Value::String), param()];
+            let text_arg = prop_oneof![arb_non_empty_string().prop_map(Value::String), param()];
+            let designer_name = arb_non_empty_string().prop_filter("designer timing", |n| {
+                !matches!(n.as_str(), "after" | "doubling" | "every" | "daily_at")
+            });
+
+            prop_oneof![
+                non_neg_arg.prop_map(|len| (
+                    json!({"function": "after", "length": len}),
+                    &["function", "length"][..],
+                )),
+                pos_arg.clone().prop_map(|len| (
+                    json!({"function": "doubling", "length": len}),
+                    &["function", "length"][..],
+                )),
+                (pos_arg, proptest::option::of(anchor_arg)).prop_map(|(len, anchor)| {
+                    let mut obj = json!({"function": "every", "length": len});
+                    if let Some(a) = anchor {
+                        obj["anchor"] = a;
+                    }
+                    (obj, &["function", "length", "anchor"][..])
+                }),
+                (text_arg.clone(), text_arg).prop_map(|(time, offset)| (
+                    json!({"function": "daily_at", "time": time, "utc_offset": offset}),
+                    &["function", "time", "utc_offset"][..],
+                )),
+                designer_name.prop_map(|name| (json!({"function": name}), &["function"][..])),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn parsers_never_panic_on_arbitrary_json_or_strings(
+                value in arb_json_value(),
+                raw in any::<String>(),
+            ) {
+                let _ = parse_line(&raw);
+                let _ = parse_line(&value.to_string());
+                let _ = Filter::read(&value);
+                let _ = Guard::read(&value);
+                let _ = Timing::read(&value);
+                let _ = key_value(&value);
+                let _ = keys_from(Some(value.clone()));
+                let _ = keys_from(None);
+                let _ = path_from(value.clone());
+                let prio = declared_priority(value.clone());
+                prop_assert!(prio.is_ok());
+                match &value {
+                    Value::Number(n) if n.as_f64().is_some() => {
+                        prop_assert!(matches!(
+                            prio.unwrap(),
+                            Some(crate::reader::PrioritySummary::Number(_))
+                        ));
+                    }
+                    Value::String(name) => {
+                        prop_assert_eq!(
+                            prio.unwrap(),
+                            Some(crate::reader::PrioritySummary::Function { name: name.clone() })
+                        );
+                    }
+                    _ => {
+                        prop_assert_eq!(prio.unwrap(), None);
+                    }
+                }
+            }
+
+            #[test]
+            fn key_value_round_trips_through_json(kv in arb_key_value()) {
+                let json_val = key_value_json(&kv);
+                prop_assert_eq!(key_value(&json_val), Some(kv.clone()));
+                // `serde_json` without `float_roundtrip` can drift by a few ULPs
+                // on extreme exponents when parsing decimal text back to f64;
+                // verify `key_value` preserves the parsed float faithfully.
+                let reparsed: Value =
+                    serde_json::from_str(&json_val.to_string()).expect("valid JSON");
+                match (key_value(&reparsed), &kv) {
+                    (Some(KeyValue::Float(got)), KeyValue::Float(want)) => {
+                        prop_assert_eq!(Some(got), reparsed.as_f64());
+                        let same_zero = got == 0.0 && *want == 0.0;
+                        let within_ulps = got.is_sign_positive() == want.is_sign_positive()
+                            && got.to_bits().abs_diff(want.to_bits()) <= 8;
+                        prop_assert!(
+                            same_zero || within_ulps,
+                            "float drifted beyond 8 ULPs: got={got:?}, want={want:?}"
+                        );
+                    }
+                    (got, _) => prop_assert_eq!(got, Some(kv)),
+                }
+            }
+
+            #[test]
+            fn key_value_rejects_u64_above_i64_max(n in (i64::MAX as u64 + 1)..=u64::MAX) {
+                prop_assert_eq!(key_value(&Value::from(n)), None);
+            }
+
+            #[test]
+            fn place_name_round_trips_through_json_and_token_entries(
+                place in any::<String>(),
+                port in proptest::option::of(any::<String>()),
+            ) {
+                let name = match &port {
+                    None => PlaceName::own(place.clone()),
+                    Some(p) => PlaceName::port(place.clone(), p.clone()),
+                };
+                let encoded = name.json();
+                match &port {
+                    None => prop_assert!(encoded.is_string()),
+                    Some(_) => prop_assert!(encoded.is_object()),
+                }
+                let reparsed: Value =
+                    serde_json::from_str(&encoded.to_string()).expect("valid JSON");
+                prop_assert_eq!(place_name_from_json(&reparsed), Some(name.clone()));
+
+                let mut firing_obj =
+                    json!({"arc": "a", "place": place, "id": "1", "does": "take"});
+                let mut put_back_obj = json!({"arc": "a", "place": place, "id": "1"});
+                let mut produced_obj =
+                    json!({"arc": "a", "place": place, "id": "1", "label": "L"});
+                if let Some(p) = &port {
+                    firing_obj["port"] = json!(p);
+                    put_back_obj["port"] = json!(p);
+                    produced_obj["port"] = json!(p);
+                }
+                let ft: FiringToken =
+                    serde_json::from_str(&firing_obj.to_string()).expect("FiringToken reads");
+                let pb: PutBack =
+                    serde_json::from_str(&put_back_obj.to_string()).expect("PutBack reads");
+                let pr: Produced =
+                    serde_json::from_str(&produced_obj.to_string()).expect("Produced reads");
+                prop_assert_eq!(ft.place, name.clone());
+                prop_assert_eq!(pb.place, name.clone());
+                prop_assert_eq!(pr.place, name);
+            }
+
+            #[test]
+            fn filter_read_round_trips_and_treats_null_as_absent(
+                filter in arb_filter(),
+                extra_keys in proptest::collection::vec(arb_short_string(), 0..=6),
+            ) {
+                let wire = filter_to_json(&filter);
+                prop_assert_eq!(Filter::read(&wire), Ok(filter.clone()));
+                prop_assert_eq!(serde_json::from_value::<Filter>(wire.clone()).ok(), Some(filter.clone()));
+
+                let mut with_nulls = wire;
+                let mut null_keys = extra_keys;
+                null_keys.extend([
+                    "parameter".to_string(),
+                    "value".to_string(),
+                    "over".to_string(),
+                    "unknown_extra".to_string(),
+                ]);
+                inject_nulls_recursively(&mut with_nulls, &null_keys);
+                prop_assert_eq!(Filter::read(&with_nulls), Ok(filter));
+            }
+
+            #[test]
+            fn filter_read_null_invariance_on_arbitrary_objects(
+                entries in proptest::collection::btree_map(arb_short_string(), arb_json_value(), 0..=6),
+                extra_keys in proptest::collection::vec(arb_short_string(), 0..=6),
+            ) {
+                let mut base = Map::new();
+                for (k, v) in entries {
+                    base.insert(k, v);
+                }
+                let mut with_nulls = base.clone();
+                for k in extra_keys {
+                    with_nulls.entry(k).or_insert(Value::Null);
+                }
+                prop_assert_eq!(
+                    Filter::read(&Value::Object(with_nulls)),
+                    Filter::read(&Value::Object(base)),
+                );
+            }
+
+            #[test]
+            fn filter_read_rejects_unknown_keys_and_invalid_shapes(
+                filter in arb_filter(),
+                raw_key in arb_short_string(),
+                extra_val in arb_non_null_json_value(),
+                cmp_idx in 0..Comparison::ALL.len(),
+            ) {
+                let allowed = filter_allowed_keys(&filter);
+                let bad_key = if allowed.contains(&raw_key.as_str()) {
+                    format!("{raw_key}_extra")
+                } else {
+                    raw_key.clone()
+                };
+                let mut mutated = filter_to_json(&filter);
+                mutated
+                    .as_object_mut()
+                    .expect("filter is an object")
+                    .insert(bad_key, extra_val);
+                prop_assert!(Filter::read(&mutated).is_err());
+
+                // Empty all_of and one_of are always rejected.
+                let empty_all_of = json!({"function": "all_of", "filters": []});
+                prop_assert!(Filter::read(&empty_all_of).is_err());
+                let empty_one_of = json!({"function": "one_of", "key": raw_key, "values": []});
+                prop_assert!(Filter::read(&empty_one_of).is_err());
+
+                // Compare with both value & parameter, or with neither, is rejected.
+                let cmp = Comparison::ALL[cmp_idx].name();
+                let both_operands = json!({
+                    "function": cmp,
+                    "key": raw_key,
+                    "value": 1,
+                    "parameter": "p",
+                });
+                prop_assert!(Filter::read(&both_operands).is_err());
+                let no_operand = json!({"function": cmp, "key": raw_key});
+                prop_assert!(Filter::read(&no_operand).is_err());
+
+                // Designer filter with `over` other than "all" is rejected.
+                let bad_over = if raw_key == "all" {
+                    "not_all".to_string()
+                } else {
+                    raw_key
+                };
+                let designer_bad_over = json!({"function": "custom_fn", "over": bad_over});
+                prop_assert!(Filter::read(&designer_bad_over).is_err());
+            }
+
+            #[test]
+            fn guard_read_round_trips_and_validates_strictly(
+                guard in arb_guard(),
+                raw_key in arb_short_string(),
+                extra_val in arb_non_null_json_value(),
+                null_keys in proptest::collection::vec(arb_short_string(), 0..=4),
+            ) {
+                let wire = guard_to_json(&guard);
+                prop_assert_eq!(Guard::read(&wire), Ok(guard.clone()));
+
+                let mut with_nulls = wire.clone();
+                if let Value::Object(map) = &mut with_nulls {
+                    for k in null_keys {
+                        map.entry(k).or_insert(Value::Null);
+                    }
+                }
+                prop_assert_eq!(Guard::read(&with_nulls), Ok(guard.clone()));
+
+                let allowed = guard_allowed_keys(&guard);
+                let bad_key = if allowed.contains(&raw_key.as_str()) {
+                    format!("{raw_key}_extra")
+                } else {
+                    raw_key
+                };
+                let mut with_unknown = wire;
+                with_unknown
+                    .as_object_mut()
+                    .expect("guard is an object")
+                    .insert(bad_key, extra_val);
+                prop_assert!(Guard::read(&with_unknown).is_err());
+            }
+
+            #[test]
+            fn guard_read_rejects_same_arc_and_invalid_shapes(
+                arc in arb_non_empty_string(),
+                k1 in arb_non_empty_string(),
+                k2 in arb_non_empty_string(),
+                extra_key in arb_short_string(),
+                wrong_arity in prop_oneof![Just(0usize), Just(1usize), 3usize..=6],
+            ) {
+                // Identical arc names in same_key are always rejected.
+                let same_arc = json!({
+                    "function": "same_key",
+                    "arcs": [
+                        {"arc": arc, "key": k1},
+                        {"arc": arc, "key": k2},
+                    ],
+                });
+                prop_assert!(Guard::read(&same_arc).is_err());
+
+                // Wrong number of arcs is rejected.
+                let arcs: Vec<Value> = (0..wrong_arity)
+                    .map(|i| json!({"arc": format!("{arc}_{i}"), "key": k1}))
+                    .collect();
+                let bad_arity = json!({"function": "same_key", "arcs": arcs});
+                prop_assert!(Guard::read(&bad_arity).is_err());
+
+                // Extra key on an arc entry is rejected.
+                let bad_side_key = if matches!(extra_key.as_str(), "arc" | "key") {
+                    format!("{extra_key}_extra")
+                } else {
+                    extra_key
+                };
+                let mut first = json!({"arc": format!("{arc}_a"), "key": k1});
+                first
+                    .as_object_mut()
+                    .expect("object")
+                    .insert(bad_side_key, Value::Null);
+                let bad_side = json!({
+                    "function": "same_key",
+                    "arcs": [first, {"arc": format!("{arc}_b"), "key": k2}],
+                });
+                prop_assert!(Guard::read(&bad_side).is_err());
+
+                // Empty arc/key, empty all_of, and empty function are rejected.
+                let empty_arc = json!({
+                    "function": "same_key",
+                    "arcs": [{"arc": "", "key": k1}, {"arc": arc, "key": k2}],
+                });
+                prop_assert!(Guard::read(&empty_arc).is_err());
+                let empty_key = json!({
+                    "function": "same_key",
+                    "arcs": [{"arc": format!("{arc}_a"), "key": ""}, {"arc": format!("{arc}_b"), "key": k2}],
+                });
+                prop_assert!(Guard::read(&empty_key).is_err());
+                let empty_all_of = json!({"function": "all_of", "guards": []});
+                prop_assert!(Guard::read(&empty_all_of).is_err());
+                let empty_fn = json!({"function": ""});
+                prop_assert!(Guard::read(&empty_fn).is_err());
+            }
+
+            #[test]
+            fn timing_read_validates_strictly_and_treats_null_as_absent(
+                timing_and_allowed in arb_valid_timing_json(),
+                raw_key in arb_short_string(),
+                extra_val in arb_non_null_json_value(),
+                null_keys in proptest::collection::vec(arb_short_string(), 0..=4),
+            ) {
+                let (wire, allowed) = timing_and_allowed;
+                let parsed = Timing::read(&wire);
+                prop_assert!(parsed.is_ok(), "valid timing rejected: {wire} -> {parsed:?}");
+                let expected = parsed.unwrap();
+
+                let mut with_nulls = wire.clone();
+                if let Value::Object(map) = &mut with_nulls {
+                    for k in null_keys {
+                        map.entry(k).or_insert(Value::Null);
+                    }
+                }
+                prop_assert_eq!(Timing::read(&with_nulls), Ok(expected));
+
+                let bad_key = if allowed.contains(&raw_key.as_str()) {
+                    format!("{raw_key}_extra")
+                } else {
+                    raw_key
+                };
+                let mut with_unknown = wire;
+                with_unknown
+                    .as_object_mut()
+                    .expect("timing is an object")
+                    .insert(bad_key, extra_val);
+                prop_assert!(Timing::read(&with_unknown).is_err());
+            }
+
+            #[test]
+            fn timing_read_rejects_invalid_numeric_bounds_and_parameters(
+                neg in -1e12f64..=-1e-9,
+                huge in 1e25f64..=1e100,
+                param_name in arb_non_empty_string(),
+                extra_key in arb_short_string(),
+                extra_val in arb_json_value(),
+            ) {
+                // Negative and overflowing lengths rejected on all duration timings.
+                for func in ["after", "doubling", "every"] {
+                    let neg_v = json!({"function": func, "length": neg});
+                    prop_assert!(Timing::read(&neg_v).is_err());
+                    let huge_v = json!({"function": func, "length": huge});
+                    prop_assert!(Timing::read(&huge_v).is_err());
+                    let empty_p = json!({"function": func, "length": {"parameter": ""}});
+                    prop_assert!(Timing::read(&empty_p).is_err());
+                    let bad_param_key = if extra_key == "parameter" {
+                        "extra".to_string()
+                    } else {
+                        extra_key.clone()
+                    };
+                    let mut param = json!({"parameter": param_name});
+                    param
+                        .as_object_mut()
+                        .expect("object")
+                        .insert(bad_param_key, extra_val.clone());
+                    let bad_p = json!({"function": func, "length": param});
+                    prop_assert!(Timing::read(&bad_p).is_err());
+                }
+
+                // Zero length is rejected for `doubling` and `every` (must be > 0).
+                for func in ["doubling", "every"] {
+                    let zero_v = json!({"function": func, "length": 0.0});
+                    prop_assert!(Timing::read(&zero_v).is_err());
+                    let neg_zero_v = json!({"function": func, "length": -0.0});
+                    prop_assert!(Timing::read(&neg_zero_v).is_err());
+                }
+
+                let empty_fn = json!({"function": ""});
+                prop_assert!(Timing::read(&empty_fn).is_err());
+            }
+        }
+    }
 }

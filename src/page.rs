@@ -452,4 +452,284 @@ mod tests {
         remote.pump();
         assert_eq!(remote.status(), "closed: the page stopped the viewer");
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+        use serde_json::Map;
+
+        use super::*;
+
+        fn theme_strategy() -> impl Strategy<Value = Theme> {
+            prop_oneof![Just(Theme::Light), Just(Theme::Dark)]
+        }
+
+        fn non_blank_string() -> impl Strategy<Value = String> {
+            (
+                any::<String>(),
+                prop::sample::select(vec!['a', 'Z', '0', '#', '/', '-', '_', 'é']),
+                any::<String>(),
+            )
+                .prop_map(|(before, ch, after)| format!("{before}{ch}{after}"))
+        }
+
+        fn whitespace_string() -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(vec![' ', '\t', '\n', '\r']), 0..=8)
+                .prop_map(|chars| chars.into_iter().collect())
+        }
+
+        fn tricky_string() -> impl Strategy<Value = String> {
+            let tricky_chars = prop::sample::select(vec![
+                'a', ' ', '"', '\\', '\n', '\r', '\t', '\0', '\u{001f}', 'é', '—', '{', '}',
+            ]);
+            prop_oneof![
+                any::<String>(),
+                prop::collection::vec(tricky_chars, 0..=40)
+                    .prop_map(|chars| chars.into_iter().collect()),
+            ]
+        }
+
+        fn json_value_strategy() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|n| json!(n)),
+                any::<String>().prop_map(Value::String),
+                Just(json!([])),
+                Just(json!({})),
+            ]
+        }
+
+        fn base_options_map(canvas: &str, api_origin: &str, net_id: &str) -> Map<String, Value> {
+            let mut map = Map::new();
+            map.insert("canvas".into(), json!(canvas));
+            map.insert("apiOrigin".into(), json!(api_origin));
+            map.insert("netId".into(), json!(net_id));
+            map
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn theme_named_and_theme_name_form_a_bijection(
+                theme in theme_strategy(),
+                arbitrary in any::<String>(),
+                near in prop::sample::select(vec![
+                    "light", "dark", "Light", "Dark", "LIGHT", "DARK", " light", "dark ", "",
+                    "blue",
+                ]),
+            ) {
+                prop_assert_eq!(theme_named(theme_name(theme)), Ok(theme));
+
+                for candidate in [arbitrary.as_str(), near] {
+                    let parsed = theme_named(candidate);
+                    match candidate {
+                        "light" => prop_assert_eq!(parsed.as_ref().ok().copied(), Some(Theme::Light)),
+                        "dark" => prop_assert_eq!(parsed.as_ref().ok().copied(), Some(Theme::Dark)),
+                        _ => prop_assert!(parsed.is_err()),
+                    }
+                    if let Ok(found) = parsed {
+                        prop_assert_eq!(theme_name(found), candidate);
+                    }
+                }
+            }
+
+            #[test]
+            fn page_options_round_trips_valid_objects(
+                canvas in non_blank_string(),
+                api_origin in non_blank_string(),
+                net_id in non_blank_string(),
+                theme in prop::option::of(theme_strategy()),
+                read_only in prop::option::of(any::<bool>()),
+                test_stream_while_hidden in prop::option::of(any::<bool>()),
+                test_panic in prop::option::of(any::<bool>()),
+            ) {
+                let mut map = base_options_map(&canvas, &api_origin, &net_id);
+                if let Some(theme) = theme {
+                    map.insert("theme".into(), json!(theme_name(theme)));
+                }
+                if let Some(flag) = read_only {
+                    map.insert("readOnly".into(), json!(flag));
+                }
+                if let Some(flag) = test_stream_while_hidden {
+                    map.insert("testStreamWhileHidden".into(), json!(flag));
+                }
+                if let Some(flag) = test_panic {
+                    map.insert("testPanic".into(), json!(flag));
+                }
+                let expected = PageOptions {
+                    canvas,
+                    api_origin,
+                    net_id,
+                    theme,
+                    read_only,
+                    test_stream_while_hidden: test_stream_while_hidden.unwrap_or(false),
+                    test_panic: test_panic.unwrap_or(false),
+                };
+                prop_assert_eq!(PageOptions::from_json(&Value::Object(map)), Ok(expected));
+            }
+
+            #[test]
+            fn page_options_enforces_closed_world_and_types(
+                canvas in non_blank_string(),
+                api_origin in non_blank_string(),
+                net_id in non_blank_string(),
+                unknown_key in any::<String>()
+                    .prop_filter("not a known option", |k| !OPTIONS.contains(&k.as_str())),
+                extra_val in json_value_strategy(),
+                blank in whitespace_string(),
+            ) {
+                // Any non-object value is rejected cleanly.
+                if !extra_val.is_object() {
+                    prop_assert_eq!(
+                        PageOptions::from_json(&extra_val),
+                        Err("the options must be one plain object".into())
+                    );
+                }
+
+                // Any unknown key is rejected by name.
+                let mut with_unknown = base_options_map(&canvas, &api_origin, &net_id);
+                with_unknown.insert(unknown_key.clone(), extra_val);
+                let err = PageOptions::from_json(&Value::Object(with_unknown))
+                    .expect_err("unknown key must fail");
+                let expected_prefix = format!("`{unknown_key}` is not an option");
+                prop_assert!(err.starts_with(&expected_prefix), "unexpected error: {err}");
+
+                // Missing, blank, or non-string required keys are rejected.
+                for key in ["canvas", "apiOrigin", "netId"] {
+                    let mut missing = base_options_map(&canvas, &api_origin, &net_id);
+                    missing.remove(key);
+                    prop_assert_eq!(
+                        PageOptions::from_json(&Value::Object(missing)),
+                        Err(format!("`{key}` is missing"))
+                    );
+
+                    let mut empty = base_options_map(&canvas, &api_origin, &net_id);
+                    empty.insert(key.into(), json!(blank));
+                    prop_assert_eq!(
+                        PageOptions::from_json(&Value::Object(empty)),
+                        Err(format!("`{key}` is empty"))
+                    );
+
+                    for bad in [Value::Null, json!(true), json!(7), json!([]), json!({})] {
+                        let mut mistyped = base_options_map(&canvas, &api_origin, &net_id);
+                        mistyped.insert(key.into(), bad);
+                        prop_assert_eq!(
+                            PageOptions::from_json(&Value::Object(mistyped)),
+                            Err(format!("`{key}` must be a string"))
+                        );
+                    }
+                }
+
+                // Mistyped boolean options are rejected.
+                for key in ["readOnly", "testStreamWhileHidden", "testPanic"] {
+                    for bad in [Value::Null, json!("true"), json!(1), json!([]), json!({})] {
+                        let mut mistyped = base_options_map(&canvas, &api_origin, &net_id);
+                        mistyped.insert(key.into(), bad);
+                        prop_assert_eq!(
+                            PageOptions::from_json(&Value::Object(mistyped)),
+                            Err(format!("`{key}` must be true or false"))
+                        );
+                    }
+                }
+
+                // Mistyped or invalid theme values are rejected.
+                for bad in [Value::Null, json!(true), json!(0), json!([]), json!({})] {
+                    let mut mistyped = base_options_map(&canvas, &api_origin, &net_id);
+                    mistyped.insert("theme".into(), bad);
+                    prop_assert!(PageOptions::from_json(&Value::Object(mistyped)).is_err());
+                }
+                if unknown_key != "light" && unknown_key != "dark" {
+                    let mut bad_theme = base_options_map(&canvas, &api_origin, &net_id);
+                    bad_theme.insert("theme".into(), json!(unknown_key));
+                    prop_assert!(PageOptions::from_json(&Value::Object(bad_theme)).is_err());
+                }
+            }
+
+            #[test]
+            fn page_facts_to_json_is_single_line_with_exact_eight_keys(
+                status in tricky_string(),
+                (marking_version, generation, frames) in (any::<u64>(), any::<u64>(), any::<u64>()),
+                places in 0usize..=1_000_000,
+                (running, read_only) in (any::<bool>(), any::<bool>()),
+                theme in theme_strategy(),
+            ) {
+                let facts = PageFacts {
+                    status: status.clone(),
+                    marking_version,
+                    generation,
+                    running,
+                    places,
+                    frames,
+                    theme,
+                    read_only,
+                };
+                let line = facts.to_json();
+                prop_assert!(!line.contains('\n') && !line.contains('\r'));
+
+                let parsed: Value = serde_json::from_str(&line).expect("valid JSON");
+                let obj = parsed.as_object().expect("JSON object");
+                prop_assert_eq!(obj.len(), 8);
+                prop_assert_eq!(obj.get("status").and_then(Value::as_str), Some(status.as_str()));
+                prop_assert_eq!(
+                    obj.get("marking_version").and_then(Value::as_u64),
+                    Some(marking_version)
+                );
+                prop_assert_eq!(
+                    obj.get("generation").and_then(Value::as_u64),
+                    Some(generation)
+                );
+                prop_assert_eq!(obj.get("running").and_then(Value::as_bool), Some(running));
+                prop_assert_eq!(
+                    obj.get("places").and_then(Value::as_u64),
+                    Some(places as u64)
+                );
+                prop_assert_eq!(obj.get("frames").and_then(Value::as_u64), Some(frames));
+                prop_assert_eq!(
+                    obj.get("theme").and_then(Value::as_str),
+                    Some(theme_name(theme))
+                );
+                prop_assert_eq!(
+                    obj.get("read_only").and_then(Value::as_bool),
+                    Some(read_only)
+                );
+            }
+
+            #[test]
+            fn panic_status_normalizes_messages_and_serializes_cleanly(
+                message in tricky_string(),
+                blank in whitespace_string(),
+                location in prop::option::of(tricky_string()),
+            ) {
+                let prefix = "failed: the viewer stopped on an error: ";
+
+                let blank_status = panic_status(&blank, location.as_deref());
+                prop_assert!(blank_status.starts_with(prefix));
+                let expected_blank = match &location {
+                    Some(at) => format!("{prefix}no message (at {at})"),
+                    None => format!("{prefix}no message"),
+                };
+                prop_assert_eq!(blank_status, expected_blank);
+
+                let status = panic_status(&message, location.as_deref());
+                prop_assert!(status.starts_with(prefix));
+                let trimmed = message.trim();
+                let body = if trimmed.is_empty() {
+                    "no message"
+                } else {
+                    trimmed
+                };
+                let expected = match &location {
+                    Some(at) => format!("{prefix}{body} (at {at})"),
+                    None => format!("{prefix}{body}"),
+                };
+                prop_assert_eq!(&status, &expected);
+
+                let line = PageFacts::none(&status).to_json();
+                prop_assert!(!line.contains('\n') && !line.contains('\r'));
+                let parsed: Value = serde_json::from_str(&line).expect("valid JSON");
+                prop_assert_eq!(parsed["status"].as_str(), Some(status.as_str()));
+            }
+        }
+    }
 }

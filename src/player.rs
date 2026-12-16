@@ -438,12 +438,23 @@ pub(crate) fn history_share(position: u64, (first, last): (u64, u64)) -> f32 {
 /// The bin a point `share` of the way along the history's track stands
 /// for, in the range `first` to `last`: the nearest.
 pub(crate) fn history_at(share: f32, (first, last): (u64, u64)) -> u64 {
+    if last <= first {
+        return first;
+    }
     let share = if share.is_finite() {
         share.clamp(0.0, 1.0)
     } else {
         1.0
     };
-    first + ((last - first) as f32 * share).round() as u64
+    if share <= 0.0 {
+        return first;
+    }
+    if share >= 1.0 {
+        return last;
+    }
+    let span = last - first;
+    let offset = (span as f64 * f64::from(share)).round() as u64;
+    first + offset.min(span)
 }
 
 /// While the history's slider is pressed, its position follows the pointer
@@ -1167,5 +1178,147 @@ mod tests {
             glyphs.of(ControlButton::History, false, HistoryMode::Bins),
             None
         );
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn share_strategy() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                3 => 0.0f32..=1.0f32,
+                2 => any::<f32>(),
+                1 => prop::sample::select(vec![
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    -0.0,
+                    0.0,
+                    1.0,
+                    -1.0,
+                    2.0,
+                ]),
+            ]
+        }
+
+        fn legend_strategy() -> impl Strategy<Value = Option<Rect>> {
+            prop::option::of(
+                (
+                    0.0f32..=2_000.0,
+                    0.0f32..=3_000.0,
+                    0.0f32..=600.0,
+                    0.0f32..=1_500.0,
+                )
+                    .prop_map(|(x, y, w, h)| Rect::new(x, y, x + w, y + h)),
+            )
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn history_share_is_bounded_and_monotone(
+                p1 in any::<u64>(),
+                p2 in any::<u64>(),
+                first in any::<u64>(),
+                last in any::<u64>(),
+            ) {
+                let (lo, hi) = (p1.min(p2), p1.max(p2));
+                let s_lo = history_share(lo, (first, last));
+                let s_hi = history_share(hi, (first, last));
+                prop_assert!(s_lo.is_finite());
+                prop_assert!(s_hi.is_finite());
+                prop_assert!((0.0..=1.0).contains(&s_lo));
+                prop_assert!((0.0..=1.0).contains(&s_hi));
+                prop_assert!(s_lo <= s_hi);
+                if first < last {
+                    prop_assert_eq!(history_share(first, (first, last)), 0.0);
+                    prop_assert_eq!(history_share(last, (first, last)), 1.0);
+                } else {
+                    prop_assert_eq!(s_lo, 1.0);
+                }
+            }
+
+            #[test]
+            fn history_at_stays_in_range_for_all_shares_and_spans(
+                share in share_strategy(),
+                first in any::<u64>(),
+                last in any::<u64>(),
+            ) {
+                let at = history_at(share, (first, last));
+                if last <= first {
+                    prop_assert_eq!(at, first);
+                } else {
+                    prop_assert!(first <= at && at <= last);
+                }
+            }
+
+            #[test]
+            fn history_at_handles_large_spans_and_is_monotone(
+                first in any::<u64>(),
+                span in (1u64 << 24)..=u64::MAX,
+                s1 in 0.0f32..=1.0f32,
+                s2 in 0.0f32..=1.0f32,
+                wild in share_strategy(),
+            ) {
+                let last = first.saturating_add(span);
+                let (lo, hi) = (s1.min(s2), s1.max(s2));
+                let at_lo = history_at(lo, (first, last));
+                let at_hi = history_at(hi, (first, last));
+                let at_wild = history_at(wild, (first, last));
+                if last <= first {
+                    prop_assert_eq!(at_lo, first);
+                    prop_assert_eq!(at_hi, first);
+                    prop_assert_eq!(at_wild, first);
+                } else {
+                    prop_assert!(first <= at_lo && at_lo <= at_hi && at_hi <= last);
+                    prop_assert!(first <= at_wild && at_wild <= last);
+                    prop_assert_eq!(history_at(0.0, (first, last)), first);
+                    prop_assert_eq!(history_at(1.0, (first, last)), last);
+                }
+            }
+
+            #[test]
+            fn history_share_and_at_round_trip(
+                first in 0u64..=(u64::MAX - 1_000_000),
+                span in 0u64..=1_000_000,
+                offset in 0u64..=1_000_000,
+            ) {
+                let last = first + span;
+                let pos = first + offset.min(span);
+                let round_tripped = history_at(history_share(pos, (first, last)), (first, last));
+                prop_assert_eq!(round_tripped, pos);
+            }
+
+            #[test]
+            fn player_place_is_non_negative_and_does_not_overlap_legend(
+                canvas_left in 0.0f32..=2_000.0,
+                canvas_right in 0.0f32..=4_000.0,
+                window_height in 0.0f32..=3_000.0,
+                open in any::<bool>(),
+                legend in legend_strategy(),
+            ) {
+                let size = player_size(open);
+                let (left, room) =
+                    player_place(canvas_left, canvas_right, window_height, size, legend);
+                prop_assert!(left.is_finite());
+                prop_assert!(room.is_finite());
+                prop_assert!(left >= 0.0);
+                prop_assert!(left >= canvas_left + MARGIN);
+                prop_assert!(room >= 0.0);
+                if room > 0.0 {
+                    prop_assert!(left + room <= canvas_right - MARGIN + 1e-2);
+                }
+                if let Some(leg) = legend {
+                    let top = window_height - MARGIN - size.y;
+                    let disjoint = left >= leg.max.x
+                        || left + size.x <= leg.min.x
+                        || top >= leg.max.y
+                        || top + size.y <= leg.min.y;
+                    prop_assert!(disjoint);
+                }
+            }
+        }
     }
 }

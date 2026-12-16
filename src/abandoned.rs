@@ -1003,4 +1003,320 @@ mod tests {
     fn python_says_dry_out_of_time() {
         says_dry_out_of_time("python");
     }
+
+    mod props {
+        use std::collections::HashSet;
+
+        use super::*;
+        use proptest::prelude::*;
+
+        const PATHS: [&str; 3] = ["Kiln", "Depot/#1/cabin", "Oven"];
+        const NAMES: [&str; 3] = ["Dry", "Glaze", "Bake"];
+
+        #[derive(Debug, Clone)]
+        struct ReadStep {
+            now_ms: u64,
+            listed: Vec<Listed>,
+            replaced: Option<(FiringId, String)>,
+            local: bool,
+            inner_read: Option<Vec<String>>,
+            clear_note_first: bool,
+        }
+
+        fn within_strategy() -> BoxedStrategy<Within> {
+            prop_oneof![
+                2 => Just(Within::Outer),
+                3 => (0usize..PATHS.len()).prop_map(|i| Within::Inner(PATHS[i].to_string())),
+                1 => Just(Within::Replaced),
+            ]
+            .boxed()
+        }
+
+        fn name_strategy() -> BoxedStrategy<String> {
+            (0usize..NAMES.len())
+                .prop_map(|i| NAMES[i].to_string())
+                .boxed()
+        }
+
+        fn failure_kind_strategy() -> BoxedStrategy<Option<FailureKind>> {
+            prop_oneof![
+                2 => Just(None),
+                2 => Just(Some(FailureKind::TimedOut)),
+                2 => Just(Some(FailureKind::Cancelled)),
+                1 => Just(Some(FailureKind::DeadlinePassed)),
+            ]
+            .boxed()
+        }
+
+        fn listed_strategy() -> BoxedStrategy<Listed> {
+            (
+                within_strategy(),
+                1u64..=4,
+                prop::option::of(0u32..3),
+                name_strategy(),
+                prop::option::of(prop_oneof![Just(ms(50)), Just(Duration::from_secs(300))]),
+                failure_kind_strategy(),
+                prop::option::of(0u64..=10_000),
+            )
+                .prop_map(
+                    |(within, firing, transition, name, limit, kind, launched)| Listed {
+                        within,
+                        firing: FiringId::new(firing),
+                        transition: transition.map(TransitionId::new),
+                        name,
+                        limit,
+                        kind,
+                        launched_at: launched.map(at),
+                    },
+                )
+                .boxed()
+        }
+
+        fn inner_read_strategy() -> BoxedStrategy<Option<Vec<String>>> {
+            prop::option::of(prop::collection::vec(0usize..PATHS.len(), 0..=4).prop_map(
+                |indices| {
+                    let mut out = Vec::new();
+                    for i in indices {
+                        let path = PATHS[i].to_string();
+                        if !out.contains(&path) {
+                            out.push(path);
+                        }
+                    }
+                    out
+                },
+            ))
+            .boxed()
+        }
+
+        fn read_step_strategy() -> BoxedStrategy<ReadStep> {
+            (
+                0u64..=10_000,
+                prop::collection::vec(listed_strategy(), 0..=6),
+                prop::option::of((1u64..=4, name_strategy())),
+                any::<bool>(),
+                inner_read_strategy(),
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(now_ms, listed, replaced, local, inner_read, clear_note_first)| ReadStep {
+                        now_ms,
+                        listed,
+                        replaced: replaced.map(|(f, n)| (FiringId::new(f), n)),
+                        local,
+                        inner_read: if local { None } else { inner_read },
+                        clear_note_first,
+                    },
+                )
+                .boxed()
+        }
+
+        fn duration_strategy() -> BoxedStrategy<Duration> {
+            prop_oneof![
+                1 => Just(Duration::ZERO),
+                1 => Just(Duration::MAX),
+                1 => Just(Duration::from_millis(9_999)),
+                1 => Just(Duration::from_millis(10_000)),
+                1 => Just(Duration::from_nanos(1)),
+                3 => (0u64..=20_000).prop_map(Duration::from_millis),
+                3 => (0u64..=1_000_000_000, 0u32..1_000_000_000)
+                    .prop_map(|(secs, nanos)| Duration::new(secs, nanos)),
+                2 => (any::<u64>(), 0u32..1_000_000_000)
+                    .prop_map(|(secs, nanos)| Duration::new(secs, nanos)),
+            ]
+            .boxed()
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn abandoned_update_stateful_invariants(
+                steps in prop::collection::vec(read_step_strategy(), 1..=30),
+            ) {
+                let mut abandoned = Abandoned::default();
+
+                for step in steps {
+                    if step.clear_note_first {
+                        abandoned.returned = None;
+                    }
+                    let prev_running = abandoned.running.clone();
+                    let prev_note = abandoned.returned.as_ref().map(|(text, _)| text.clone());
+
+                    let read = Read {
+                        listed: step.listed.clone(),
+                        replaced: step.replaced.clone(),
+                        local: step.local,
+                        inner_read: step.inner_read.clone(),
+                    };
+
+                    let any_returned = prev_running.iter().any(|each| {
+                        let in_listed = read.listed.iter().any(|l| each.is(l));
+                        let in_replaced = read
+                            .replaced
+                            .as_ref()
+                            .is_some_and(|(f, n)| each.firing == *f && each.name == *n);
+                        !in_listed
+                            && !in_replaced
+                            && read.unlisted(&each.within) == Unlisted::Returned
+                    });
+
+                    let now = at(step.now_ms);
+                    abandoned.update(now, read);
+
+                    // 1. No duplicate (within, firing, name) entries.
+                    let mut keys = HashSet::new();
+                    for each in &abandoned.running {
+                        let inserted =
+                            keys.insert((each.within.clone(), each.firing, each.name.clone()));
+                        prop_assert!(inserted);
+                    }
+
+                    // 2. Head matches `replaced`, or `listed[0]` when `replaced` is None.
+                    if let Some((rf, rname)) = &step.replaced {
+                        prop_assert!(!abandoned.running.is_empty());
+                        prop_assert_eq!(abandoned.running[0].firing, *rf);
+                        prop_assert_eq!(&abandoned.running[0].name, rname);
+                    } else if let Some(first_listed) = step.listed.first() {
+                        prop_assert!(!abandoned.running.is_empty());
+                        let head_matches = abandoned.running[0].is(first_listed);
+                        prop_assert!(head_matches);
+                    }
+
+                    // 3. Monotonic metadata retention: limit/kind/launched_at never
+                    // overwritten with None.
+                    for prev in &prev_running {
+                        if let Some(curr) = abandoned.running.iter().find(|e| {
+                            e.within == prev.within
+                                && e.firing == prev.firing
+                                && e.name == prev.name
+                        }) {
+                            if prev.limit.is_some() {
+                                prop_assert!(curr.limit.is_some());
+                            }
+                            if prev.kind.is_some() {
+                                prop_assert!(curr.kind.is_some());
+                            }
+                            if prev.launched_at.is_some() {
+                                prop_assert!(curr.launched_at.is_some());
+                            }
+                            if let Some(matched) = step.listed.iter().find(|l| prev.is(l)) {
+                                prop_assert_eq!(curr.limit, matched.limit.or(prev.limit));
+                                prop_assert_eq!(curr.kind, matched.kind.or(prev.kind));
+                                prop_assert_eq!(
+                                    curr.launched_at,
+                                    matched.launched_at.or(prev.launched_at)
+                                );
+                            } else {
+                                prop_assert_eq!(curr.limit, prev.limit);
+                                prop_assert_eq!(curr.kind, prev.kind);
+                                prop_assert_eq!(curr.launched_at, prev.launched_at);
+                            }
+                        }
+                    }
+
+                    // 4. `refusing()` and `standing(now)` agree with `!running.is_empty()`.
+                    prop_assert_eq!(abandoned.refusing(), !abandoned.running.is_empty());
+                    let standing = abandoned.standing(now);
+                    prop_assert_eq!(standing.is_some(), abandoned.refusing());
+
+                    // 5. Forgotten entries never emit `returned_note`; returned entries always do.
+                    if any_returned {
+                        let note = abandoned.returned_note();
+                        prop_assert!(note.is_some());
+                        let note = note.unwrap();
+                        let says_free = note.ends_with(": the net launches again");
+                        prop_assert_eq!(says_free, !abandoned.refusing());
+                    } else {
+                        let after_note = abandoned.returned.as_ref().map(|(text, _)| text.clone());
+                        prop_assert_eq!(after_note, prev_note);
+                    }
+                }
+            }
+
+            #[test]
+            fn forgotten_inner_views_never_emit_returned_note(
+                path_idx in 0usize..PATHS.len(),
+                firing in 1u64..=10,
+                now_ms in 0u64..=10_000,
+                later_ms in 0u64..=10_000,
+            ) {
+                let path = PATHS[path_idx].to_string();
+                let mut abandoned = Abandoned::default();
+                let mut entry = dry(Within::Inner(path.clone()), firing, now_ms);
+                entry.name = "Glaze".to_string();
+                let mut first = remote(vec![entry]);
+                first.inner_read = Some(vec![path.clone()]);
+                abandoned.update(at(now_ms), first);
+                prop_assert!(abandoned.refusing());
+                prop_assert_eq!(abandoned.returned_note(), None);
+
+                let others: Vec<String> = PATHS
+                    .iter()
+                    .copied()
+                    .filter(|&p| p != path)
+                    .map(str::to_string)
+                    .collect();
+                let mut second = remote(vec![]);
+                second.inner_read = Some(others);
+                abandoned.update(at(later_ms), second);
+                prop_assert!(!abandoned.refusing());
+                prop_assert_eq!(abandoned.returned_note(), None);
+            }
+
+            #[test]
+            fn seconds_formatting_properties(span in duration_strategy()) {
+                let formatted = seconds(span);
+                prop_assert!(formatted.ends_with(" s"));
+                let body = formatted.strip_suffix(" s").unwrap();
+
+                if span < Duration::from_secs(10) {
+                    let expected_whole = span.as_secs();
+                    let expected_tenth = span.subsec_millis() / 100;
+                    let expected = format!("{expected_whole}.{expected_tenth}");
+                    prop_assert_eq!(body, expected);
+                } else {
+                    prop_assert!(!body.contains('.'));
+                    let expected = span.as_secs().to_string();
+                    prop_assert_eq!(body, expected);
+                }
+            }
+
+            #[test]
+            fn limit_text_formatting_properties(
+                limit in duration_strategy(),
+                whole_secs in 0u64..=100_000_000,
+            ) {
+                let formatted = limit_text(limit);
+                prop_assert!(formatted.ends_with(" s"));
+                let body = formatted.strip_suffix(" s").unwrap();
+                prop_assert!(!body.is_empty());
+                let valid_chars = body.chars().all(|c| c.is_ascii_digit() || c == '.');
+                prop_assert!(valid_chars);
+                let dot_count = body.chars().filter(|&c| c == '.').count();
+                prop_assert!(dot_count <= 1);
+                prop_assert!(!body.starts_with('.'));
+                prop_assert!(!body.ends_with('.'));
+
+                if let Some((_, frac)) = body.split_once('.') {
+                    let valid_frac_len = (1..=6).contains(&frac.len());
+                    prop_assert!(valid_frac_len);
+                    prop_assert!(!frac.ends_with('0'));
+                }
+
+                let parsed = body.parse::<f64>();
+                prop_assert!(parsed.is_ok());
+                let parsed = parsed.unwrap();
+                prop_assert!(parsed.is_finite());
+                prop_assert!(parsed >= 0.0);
+                if limit <= Duration::from_secs(1_000_000_000) {
+                    let diff = (parsed - limit.as_secs_f64()).abs();
+                    prop_assert!(diff <= 1e-6);
+                }
+
+                let whole_formatted = limit_text(Duration::from_secs(whole_secs));
+                let expected_whole = format!("{whole_secs} s");
+                prop_assert_eq!(whole_formatted, expected_whole);
+            }
+        }
+    }
 }

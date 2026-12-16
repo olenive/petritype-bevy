@@ -210,12 +210,15 @@ impl RemoteNet {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use petritype::{PlaceId, TokenId};
+    use proptest::prelude::*;
     use serde_json::{Value, json};
 
-    use super::HELD_EVENTS;
+    use super::{HELD_EVENTS, Held};
     use crate::remote::testing::{CABIN, cabin, cabin_path, city, live_on};
-    use crate::remote::{Phase, RemoteNet, ScriptedHandle, Taped};
+    use crate::remote::{Phase, RemoteNet, Scope, ScriptedHandle, Taped};
 
     /// `Platform@Depot`, where the tests' passengers stand.
     const PLATFORM: PlaceId = PlaceId::new(1);
@@ -466,5 +469,196 @@ mod tests {
             .map(|place| place.tokens.iter().map(|token| token.get()).collect())
             .unwrap_or_default();
         assert_eq!(door, [1, 2, 3], "each passenger once");
+    }
+
+    #[derive(Debug, Clone)]
+    enum VersionKind {
+        Stale(u64),
+        Next,
+        SameAsCur,
+        Gap(u64),
+    }
+
+    #[derive(Debug, Clone)]
+    enum HeldStep {
+        Added(VersionKind),
+        Enabled { version: VersionKind, firable: bool },
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ResolvedStep {
+        Added { token_id: u64, version: u64 },
+        Enabled { version: u64, firable: bool },
+    }
+
+    fn version_kind_strategy() -> impl Strategy<Value = VersionKind> {
+        prop_oneof![
+            3 => (0u64..=4).prop_map(VersionKind::Stale),
+            5 => Just(VersionKind::Next),
+            2 => Just(VersionKind::SameAsCur),
+            2 => (0u64..=3).prop_map(VersionKind::Gap),
+        ]
+    }
+
+    fn held_step_strategy() -> impl Strategy<Value = HeldStep> {
+        prop_oneof![
+            3 => version_kind_strategy().prop_map(HeldStep::Added),
+            2 => (version_kind_strategy(), any::<bool>()).prop_map(|(version, firable)| {
+                HeldStep::Enabled { version, firable }
+            }),
+        ]
+    }
+
+    fn enabled_board(version: u64, firable: bool) -> String {
+        json!({"method": "enabled",
+               "params": {"transitions": {"Board Depot": {"enabling_degree": u32::from(firable),
+                                                          "waiting_for_free_token": false,
+                                                          "firable": firable,
+                                                          "waiting_for_thread": false}},
+                          "marking_version": version, "running": false}})
+        .to_string()
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(64))]
+
+        #[test]
+        fn held_replay_matches_contiguous_events_and_short_circuits_on_gap(
+            state_version in 3u64..=10,
+            steps in prop::collection::vec(held_step_strategy(), 0..=25),
+        ) {
+            let (mut remote, handle) = live_on(transit(1, 3, &[]));
+            remote.set_recording(true);
+            let req_id = gap(&mut remote, &handle);
+            prop_assert!(remote.awaits_state(Scope::Outer));
+
+            let mut cursor = state_version;
+            let mut resolved = Vec::with_capacity(steps.len());
+            for (idx, step) in steps.into_iter().enumerate() {
+                let token_id = 100 + idx as u64;
+                match step {
+                    HeldStep::Added(kind) => {
+                        let version = match kind {
+                            VersionKind::Stale(back) => state_version.saturating_sub(back),
+                            VersionKind::Next => {
+                                cursor += 1;
+                                cursor
+                            }
+                            VersionKind::SameAsCur => cursor,
+                            VersionKind::Gap(extra) => cursor + 2 + extra,
+                        };
+                        handle.push(arrives(token_id, version));
+                        resolved.push(ResolvedStep::Added { token_id, version });
+                    }
+                    HeldStep::Enabled {
+                        version: kind,
+                        firable,
+                    } => {
+                        let version = match kind {
+                            VersionKind::Stale(back) => state_version.saturating_sub(back),
+                            VersionKind::Next => cursor + 1,
+                            VersionKind::SameAsCur => cursor,
+                            VersionKind::Gap(extra) => cursor + 2 + extra,
+                        };
+                        handle.push(enabled_board(version, firable));
+                        resolved.push(ResolvedStep::Enabled { version, firable });
+                    }
+                }
+            }
+
+            // Pump before `get_state` answers: everything stays buffered, nothing recorded yet.
+            remote.pump();
+            prop_assert!(remote.awaits_state(Scope::Outer));
+            prop_assert!(remote.outer.held.len() <= HELD_EVENTS);
+            prop_assert_eq!(remote.outer.held.len(), resolved.len());
+            prop_assert!(arrivals(&remote).is_empty());
+
+            // Answer `get_state` at `state_version` and replay.
+            respond(&handle, &req_id, transit(1, state_version, &[]));
+            remote.pump();
+
+            let mut expected_version = state_version;
+            let mut expected_tokens = vec![2u64];
+            let mut expected_enabled = true;
+            let mut expected_arrivals: Vec<usize> = Vec::new();
+            let mut hit_gap = false;
+
+            for &item in &resolved {
+                if hit_gap {
+                    break;
+                }
+                match item {
+                    ResolvedStep::Added { token_id, version } => {
+                        if version == expected_version + 1 {
+                            expected_version = version;
+                            expected_tokens.push(token_id);
+                            expected_arrivals.push(1);
+                        } else if version > expected_version + 1 {
+                            hit_gap = true;
+                        }
+                    }
+                    ResolvedStep::Enabled { version, firable } => {
+                        if version > state_version {
+                            expected_enabled = firable;
+                        }
+                    }
+                }
+            }
+
+            prop_assert!(remote.outer.held.len() <= HELD_EVENTS);
+            prop_assert_eq!(remote.outer.mirror.marking_version, expected_version);
+            prop_assert_eq!(platform(&remote), expected_tokens);
+            prop_assert_eq!(!remote.outer.mirror.enabled().is_empty(), expected_enabled);
+            prop_assert_eq!(arrivals(&remote), expected_arrivals);
+
+            if hit_gap {
+                prop_assert_eq!(remote.phase(), &Phase::Syncing);
+                prop_assert!(remote.awaits_state(Scope::Outer));
+                let sent = handle.sent_requests();
+                prop_assert_eq!(sent.len(), 1);
+                prop_assert_eq!(sent[0].1.as_str(), "get_state");
+            } else {
+                prop_assert_eq!(remote.phase(), &Phase::Live);
+                prop_assert!(!remote.awaits_state(Scope::Outer));
+                prop_assert!(remote.outer.held.is_empty());
+                prop_assert!(handle.sent_requests().is_empty());
+            }
+
+            // Next frame: each applied event was recorded only once.
+            remote.pump();
+            prop_assert!(arrivals(&remote).is_empty());
+        }
+
+        #[test]
+        fn held_bound_enforces_cap_and_triggers_resync(
+            room in 0usize..=6,
+            incoming in 0usize..=12,
+        ) {
+            let (mut remote, handle) = live_on(transit(1, 3, &[]));
+            let _req_id = gap(&mut remote, &handle);
+            remote.outer.held = (0..(HELD_EVENTS - room))
+                .map(|_| Held::Enabled {
+                    version: 3,
+                    transitions: BTreeMap::new(),
+                    capacity: None,
+                })
+                .collect();
+
+            for i in 0..incoming {
+                handle.push(arrives(200 + i as u64, 4 + i as u64));
+            }
+            remote.pump();
+
+            prop_assert!(remote.outer.held.len() <= HELD_EVENTS);
+            let sent = handle.sent_requests();
+            if incoming <= room {
+                prop_assert!(sent.is_empty());
+                prop_assert_eq!(remote.outer.held.len(), HELD_EVENTS - room + incoming);
+            } else {
+                prop_assert_eq!(sent.len(), 1);
+                prop_assert_eq!(sent[0].1.as_str(), "get_state");
+                prop_assert_eq!(remote.outer.held.len(), incoming - room - 1);
+            }
+        }
     }
 }

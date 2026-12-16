@@ -397,6 +397,9 @@ impl LocalViews {
         let mut chain = vec![id];
         let mut at = id;
         while let Some(parent) = self.views.get(&at).and_then(|view| view.parent) {
+            if chain.contains(&parent) {
+                break;
+            }
             chain.push(parent);
             at = parent;
         }
@@ -993,8 +996,15 @@ impl LocalViews {
         };
         let mut holds = view.holds;
         if let Some(at) = self.shown.iter().position(|shown| *shown == id) {
-            for _ in self.shown.drain(at..) {
-                holds = holds.saturating_sub(1);
+            // The canvas held this level, and any levels below it that do not
+            // have it as their parent still hold their own views.
+            let drained: Vec<InnerViewId> = self.shown.drain(at..).collect();
+            for shown in drained.into_iter().rev() {
+                if shown == id {
+                    holds = holds.saturating_sub(1);
+                } else {
+                    self.close(shown);
+                }
             }
             self.notice = Some(reason.to_string());
         }
@@ -2475,5 +2485,479 @@ mod tests {
             view.subnet(PlaceId::new(1)).map(|floor| floor.count),
             Some(1)
         );
+    }
+
+    #[test]
+    fn gone_draining_non_child_shown_views_closes_them_and_keeps_own_holds() {
+        let (mut net, desk, _) = office();
+        let mut views = LocalViews::default();
+        let token = front(&net, desk);
+        // Canvas descends into the token's net, and a pane also holds it.
+        assert!(views.descend(&net, desk, token, 0));
+        let id = views.open(&net, None, desk, token, 0).expect("opens");
+        assert_eq!(views.canvas_view(), Some(id));
+        // A kept view with no parent is pushed onto `shown` below `id`.
+        let kept_mirror = Mirror::from_local(&net, "kept").kept_shape();
+        let kept = views.open_kept(
+            None,
+            (desk, None),
+            "kept",
+            999_999,
+            kept_mirror,
+            Epoch::Local {
+                net: net.id(),
+                topology: 0,
+            },
+        );
+        views.show_opened(kept);
+        assert_eq!(views.shown_levels(), [id, kept]);
+
+        net.remove(desk, token).expect("removed");
+        views.follow(&net);
+
+        assert!(views.shown_levels().is_empty());
+        assert_eq!(
+            views.status(kept),
+            None,
+            "drained non-child view closed cleanly"
+        );
+        assert_eq!(
+            views.status(id),
+            Some(InnerStatus::Gone(GONE.into())),
+            "pane's hold on the gone view is preserved"
+        );
+        views.close(id);
+        assert!(views.views.is_empty());
+        assert!(views.gone.is_empty());
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        struct WorldFixture {
+            net: Net,
+            desk: PlaceId,
+            shipped: PlaceId,
+            level: PlaceId,
+            inner_sub: PlaceId,
+            level_floor: PlaceId,
+        }
+
+        fn make_world() -> WorldFixture {
+            let mut sub = NetBuilder::new();
+            let pin = sub.place::<u32>("Pin");
+            sub.port(pin);
+            sub.seed(pin, [10]);
+            let sub_net = sub.build().expect("sub builds");
+
+            let mut inner_a = NetBuilder::new();
+            inner_a.exposed();
+            let todo_a = inner_a.place::<u32>("Todo");
+            let done_a = inner_a.place::<u32>("Done");
+            inner_a.port(todo_a);
+            inner_a.seed(todo_a, [1, 2]);
+            let sub_place = inner_a.subnet_place("Sub", sub_net);
+            inner_a.transition(
+                "Work",
+                (TakeArc::new(todo_a).named("n"),),
+                (done_a.named("done").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            );
+            let inner_a_net = inner_a.build().expect("inner_a builds");
+
+            let mut inner_b = NetBuilder::new();
+            inner_b.exposed();
+            let todo_b = inner_b.place::<u32>("Todo");
+            let done_b = inner_b.place::<u32>("Done");
+            inner_b.port(todo_b);
+            inner_b.seed(todo_b, [5]);
+            inner_b.transition(
+                "Work",
+                (TakeArc::new(todo_b).named("n"),),
+                (done_b.named("done").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            );
+            let inner_b_net = inner_b.build().expect("inner_b builds");
+
+            let mut floor = NetBuilder::new();
+            floor.exposed();
+            let stairs = floor.place::<u32>("Stairs");
+            floor.port(stairs);
+            floor.seed(stairs, [9]);
+            let floor_net = floor.build().expect("floor builds");
+
+            let mut level_b = NetBuilder::new();
+            level_b.exposed();
+            let hall_in = level_b.place::<u32>("Hall");
+            let inside = level_b.place::<u32>("Inside");
+            level_b.port(hall_in);
+            let floor_place = level_b.subnet_place("Floor", floor_net);
+            level_b.transition(
+                "Walk",
+                (TakeArc::new(hall_in).named("n"),),
+                (inside.named("inside").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            );
+            let level_net = level_b.build().expect("level builds");
+
+            let mut outer = NetBuilder::new();
+            outer.exposed();
+            let desk = outer.place_nested::<Net>("Desk");
+            let shipped = outer.place_nested::<Net>("Shipped");
+            outer.seed(desk, [inner_a_net, inner_b_net]);
+            let level = outer.subnet_place("Level", level_net);
+            let hall = outer.port_of::<u32>(level, "Hall");
+            let door = outer.place::<u32>("Door");
+            outer.seed(door, [1, 2, 3]);
+            outer.transition(
+                "Ship",
+                (TakeArc::new(desk).named("net"),),
+                (shipped.named("shipped").passing_on("net"),),
+                |net: Lent<Net>| (net.pass_on(),),
+            );
+            outer.transition(
+                "Return",
+                (TakeArc::new(shipped).named("net"),),
+                (desk.named("desk").passing_on("net"),),
+                |net: Lent<Net>| (net.pass_on(),),
+            );
+            outer.transition(
+                "Enter",
+                (TakeArc::new(door).named("n"),),
+                (hall.named("hall").passing_on("n"),),
+                |n: Lent<u32>| (n.pass_on(),),
+            );
+            let mut net = outer.build().expect("outer builds");
+            net.record_events(true);
+            net.drain_events().for_each(drop);
+            WorldFixture {
+                net,
+                desk: desk.id(),
+                shipped: shipped.id(),
+                level: level.id(),
+                inner_sub: sub_place.id(),
+                level_floor: floor_place.id(),
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        enum LocalOp {
+            OpenToken {
+                place_idx: usize,
+                token_slot: usize,
+            },
+            OpenSubnetOuter,
+            OpenSubnetChild {
+                view_idx: usize,
+                place_choice: usize,
+            },
+            OpenKept {
+                attach_to_canvas: bool,
+                use_parent: bool,
+                parent_idx: usize,
+            },
+            CloseHandle {
+                idx: usize,
+            },
+            DescendToken {
+                place_idx: usize,
+                token_slot: usize,
+            },
+            DescendSubnet {
+                place_choice: usize,
+            },
+            Ascend,
+            FireNet,
+            RemoveToken {
+                place_idx: usize,
+            },
+            ResetNet,
+            RouteAndFollow,
+        }
+
+        fn local_op_strategy() -> BoxedStrategy<LocalOp> {
+            prop_oneof![
+                3 => (0usize..2, 0usize..3)
+                    .prop_map(|(place_idx, token_slot)| LocalOp::OpenToken {
+                        place_idx,
+                        token_slot,
+                    }),
+                2 => Just(LocalOp::OpenSubnetOuter),
+                2 => (0usize..4, 0usize..2)
+                    .prop_map(|(view_idx, place_choice)| LocalOp::OpenSubnetChild {
+                        view_idx,
+                        place_choice,
+                    }),
+                2 => (any::<bool>(), any::<bool>(), 0usize..4).prop_map(
+                    |(attach_to_canvas, use_parent, parent_idx)| LocalOp::OpenKept {
+                        attach_to_canvas,
+                        use_parent,
+                        parent_idx,
+                    },
+                ),
+                3 => (0usize..8).prop_map(|idx| LocalOp::CloseHandle { idx }),
+                2 => (0usize..2, 0usize..3)
+                    .prop_map(|(place_idx, token_slot)| LocalOp::DescendToken {
+                        place_idx,
+                        token_slot,
+                    }),
+                2 => (0usize..3).prop_map(|place_choice| LocalOp::DescendSubnet { place_choice }),
+                2 => Just(LocalOp::Ascend),
+                3 => Just(LocalOp::FireNet),
+                1 => (0usize..2).prop_map(|place_idx| LocalOp::RemoveToken { place_idx }),
+                1 => Just(LocalOp::ResetNet),
+                4 => Just(LocalOp::RouteAndFollow),
+            ]
+            .boxed()
+        }
+
+        fn check_structural_invariants(
+            views: &LocalViews,
+            handles: &[InnerViewId],
+        ) -> Result<(), TestCaseError> {
+            // Every shown level must be an open view.
+            for &shown in &views.shown {
+                let open = views.views.contains_key(&shown);
+                prop_assert!(open);
+            }
+
+            // Open views: no orphan parents, acyclic parent chains, exact hold count.
+            for (&id, view) in &views.views {
+                if let Some(parent) = view.parent {
+                    let parent_exists = views.views.contains_key(&parent);
+                    prop_assert!(parent_exists);
+                }
+                let chain = views.chain(id);
+                prop_assert!(!chain.is_empty());
+                prop_assert_eq!(chain.last().copied(), Some(id));
+                let mut seen = std::collections::HashSet::new();
+                for &node in &chain {
+                    let fresh = seen.insert(node);
+                    prop_assert!(fresh);
+                }
+
+                let external = handles.iter().filter(|&&h| h == id).count();
+                let shown = views.shown.iter().filter(|&&s| s == id).count();
+                let children = views
+                    .views
+                    .values()
+                    .filter(|other| other.parent == Some(id))
+                    .count();
+                prop_assert_eq!(view.holds, external + shown + children);
+            }
+
+            // Gone views: disjoint from open/shown, exact remaining external holds.
+            for (&id, (_, holds)) in &views.gone {
+                let not_open = !views.views.contains_key(&id);
+                let not_shown = !views.shown.contains(&id);
+                prop_assert!(not_open);
+                prop_assert!(not_shown);
+                let external = handles.iter().filter(|&&h| h == id).count();
+                prop_assert_eq!(*holds, external);
+                prop_assert!(*holds > 0);
+            }
+
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(64))]
+
+            #[test]
+            fn local_views_stateful_invariants(
+                ops in prop::collection::vec(local_op_strategy(), 1..=28),
+            ) {
+                let mut world = make_world();
+                let mut views = LocalViews::default();
+                views.follow(&world.net);
+                let mut handles: Vec<InnerViewId> = Vec::new();
+                let mut kept_seq = 100_000u64;
+
+                for op in ops {
+                    match op {
+                        LocalOp::OpenToken {
+                            place_idx,
+                            token_slot,
+                        } => {
+                            let place = if place_idx == 0 {
+                                world.desk
+                            } else {
+                                world.shipped
+                            };
+                            let tokens: Vec<TokenId> =
+                                world.net.tokens(place).map(|(t, _)| t).collect();
+                            if !tokens.is_empty() {
+                                let token = tokens[token_slot % tokens.len()];
+                                if let Ok(id) = views.open(&world.net, None, place, token, 0) {
+                                    handles.push(id);
+                                }
+                            }
+                        }
+                        LocalOp::OpenSubnetOuter => {
+                            if let Ok(id) = views.open_subnet(&world.net, None, world.level) {
+                                handles.push(id);
+                            }
+                        }
+                        LocalOp::OpenSubnetChild {
+                            view_idx,
+                            place_choice,
+                        } => {
+                            let open_ids: Vec<InnerViewId> =
+                                views.views.keys().copied().collect();
+                            if !open_ids.is_empty() {
+                                let parent = open_ids[view_idx % open_ids.len()];
+                                let place = if place_choice == 0 {
+                                    world.inner_sub
+                                } else {
+                                    world.level_floor
+                                };
+                                if let Ok(id) =
+                                    views.open_subnet(&world.net, Some(parent), place)
+                                {
+                                    handles.push(id);
+                                }
+                            }
+                        }
+                        LocalOp::OpenKept {
+                            attach_to_canvas,
+                            use_parent,
+                            parent_idx,
+                        } => {
+                            let within = if use_parent && !views.views.is_empty() {
+                                let open_ids: Vec<InnerViewId> =
+                                    views.views.keys().copied().collect();
+                                Some(open_ids[parent_idx % open_ids.len()])
+                            } else {
+                                None
+                            };
+                            kept_seq += 1;
+                            let mirror = Mirror::from_local(&world.net, "kept").kept_shape();
+                            let id = views.open_kept(
+                                within,
+                                (world.desk, None),
+                                "kept",
+                                kept_seq,
+                                mirror,
+                                Epoch::Local {
+                                    net: world.net.id(),
+                                    topology: 0,
+                                },
+                            );
+                            if attach_to_canvas {
+                                views.show_opened(id);
+                            } else {
+                                handles.push(id);
+                            }
+                        }
+                        LocalOp::CloseHandle { idx } => {
+                            if !handles.is_empty() {
+                                let id = handles.swap_remove(idx % handles.len());
+                                views.close(id);
+                            }
+                        }
+                        LocalOp::DescendToken {
+                            place_idx,
+                            token_slot,
+                        } => {
+                            let place = if place_idx == 0 {
+                                world.desk
+                            } else {
+                                world.shipped
+                            };
+                            let tokens: Vec<TokenId> =
+                                world.net.tokens(place).map(|(t, _)| t).collect();
+                            let token = if tokens.is_empty() {
+                                TokenId::new(token_slot as u64)
+                            } else {
+                                tokens[token_slot % tokens.len()]
+                            };
+                            views.descend(&world.net, place, token, 0);
+                        }
+                        LocalOp::DescendSubnet { place_choice } => {
+                            let place = match place_choice {
+                                0 => world.level,
+                                1 => world.inner_sub,
+                                _ => world.level_floor,
+                            };
+                            views.descend_subnet(&world.net, place);
+                        }
+                        LocalOp::Ascend => {
+                            views.ascend();
+                        }
+                        LocalOp::FireNet => {
+                            let _ = world.net.fire_with(None, Launch::WAIT);
+                        }
+                        LocalOp::RemoveToken { place_idx } => {
+                            let place = if place_idx == 0 {
+                                world.desk
+                            } else {
+                                world.shipped
+                            };
+                            let first = world.net.tokens(place).next().map(|(token, _)| token);
+                            if let Some(token) = first {
+                                let _ = world.net.remove(place, token);
+                            }
+                        }
+                        LocalOp::ResetNet => {
+                            world = make_world();
+                        }
+                        LocalOp::RouteAndFollow => {
+                            views.new_frame();
+                            let events: Vec<Event> = world.net.drain_events().collect();
+                            views.route(&world.net, &events);
+                            views.follow(&world.net);
+
+                            // Live views match Mirror::from_local on place counts and tokens.
+                            for (&id, view) in &views.views {
+                                if view.kept {
+                                    continue;
+                                }
+                                let resolved = views.resolve(&world.net, id);
+                                prop_assert!(resolved.is_some());
+                                let expected =
+                                    Mirror::from_local(resolved.unwrap(), &view.name);
+                                prop_assert_eq!(
+                                    view.net.mirror.places.len(),
+                                    expected.places.len()
+                                );
+                                for (actual_p, expected_p) in view
+                                    .net
+                                    .mirror
+                                    .places
+                                    .iter()
+                                    .zip(expected.places.iter())
+                                {
+                                    prop_assert_eq!(&actual_p.name, &expected_p.name);
+                                    prop_assert_eq!(actual_p.count, expected_p.count);
+                                    prop_assert_eq!(&actual_p.tokens, &expected_p.tokens);
+                                }
+                                prop_assert_eq!(
+                                    view.net.mirror.progress.counts,
+                                    expected.progress.counts
+                                );
+                            }
+                        }
+                    }
+
+                    check_structural_invariants(&views, &handles)?;
+                }
+
+                // Final sync, then balanced ascend + close empties everything.
+                views.new_frame();
+                let events: Vec<Event> = world.net.drain_events().collect();
+                views.route(&world.net, &events);
+                views.follow(&world.net);
+                check_structural_invariants(&views, &handles)?;
+
+                while views.ascend() {}
+                for id in handles.drain(..) {
+                    views.close(id);
+                }
+                prop_assert!(views.views.is_empty());
+                prop_assert!(views.gone.is_empty());
+                prop_assert!(views.shown.is_empty());
+            }
+        }
     }
 }

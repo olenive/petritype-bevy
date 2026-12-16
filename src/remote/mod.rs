@@ -3676,3 +3676,259 @@ pub(crate) mod testing {
         state
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    use super::{
+        Address, Mirror, PROTOCOL_VERSION, PathStep, changes_net, testing, wire, wrong_version,
+    };
+
+    const MUTATING_METHODS: [&str; 13] = [
+        "fire",
+        "step",
+        "launch",
+        "start",
+        "stop",
+        "reset",
+        "inject",
+        "switch_on",
+        "switch_off",
+        "press",
+        "set_param",
+        "advance",
+        "set_clock_rate",
+    ];
+
+    fn path_step_strategy() -> impl Strategy<Value = PathStep> {
+        prop_oneof![
+            (any::<String>(), any::<String>(), any::<String>())
+                .prop_map(|(place, token, net)| PathStep::token(place, token, net)),
+            any::<String>().prop_map(PathStep::subnet),
+        ]
+    }
+
+    fn method_name_strategy() -> impl Strategy<Value = String> {
+        let mutating = prop::sample::select(
+            MUTATING_METHODS
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        let reads = prop::sample::select(vec![
+            "get_state".to_string(),
+            "get_token".to_string(),
+            "get_place_tokens".to_string(),
+            "distinct".to_string(),
+            "query".to_string(),
+            "set_filter".to_string(),
+            "describe".to_string(),
+            "load".to_string(),
+            "cancel".to_string(),
+        ]);
+        prop_oneof![
+            3 => mutating,
+            3 => reads,
+            2 => any::<String>(),
+        ]
+    }
+
+    #[derive(Debug, Clone)]
+    enum CanvasOp {
+        BumpSame,
+        ReloadOuter,
+        DescendKept,
+        Ascend,
+    }
+
+    fn canvas_op_strategy() -> impl Strategy<Value = CanvasOp> {
+        prop_oneof![
+            3 => Just(CanvasOp::BumpSame),
+            2 => Just(CanvasOp::ReloadOuter),
+            3 => Just(CanvasOp::DescendKept),
+            3 => Just(CanvasOp::Ascend),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn path_step_json_round_trips_arbitrary_utf8(
+            step in path_step_strategy(),
+            path in prop::collection::vec(path_step_strategy(), 0..=8),
+            extra_val in any::<String>(),
+        ) {
+            let encoded = step.json();
+            let decoded: PathStep = serde_json::from_value(encoded.clone()).expect("deserializes");
+            prop_assert_eq!(&decoded, &step);
+
+            match &step {
+                PathStep::Token { place, .. } | PathStep::Subnet { place } => {
+                    prop_assert_eq!(step.place(), place.as_str());
+                }
+            }
+
+            // Extra unknown fields are ignored (protocol §2).
+            let mut with_extra = encoded;
+            with_extra
+                .as_object_mut()
+                .expect("object")
+                .insert("unknown_extra_field".to_string(), Value::String(extra_val));
+            let decoded_extra: PathStep =
+                serde_json::from_value(with_extra).expect("ignores extra fields");
+            prop_assert_eq!(decoded_extra, step);
+
+            // Whole paths round-trip.
+            let encoded_path = Value::Array(path.iter().map(PathStep::json).collect());
+            let decoded_path: Vec<PathStep> =
+                serde_json::from_value(encoded_path).expect("path deserializes");
+            prop_assert_eq!(decoded_path, path);
+        }
+
+        #[test]
+        fn path_step_rejects_malformed_shapes(
+            place in any::<String>(),
+            only in any::<String>(),
+        ) {
+            // Missing `place`.
+            let empty = json!({});
+            prop_assert!(serde_json::from_value::<PathStep>(empty).is_err());
+            // Non-object.
+            prop_assert!(serde_json::from_value::<PathStep>(Value::String(place.clone())).is_err());
+            // `token` without `net`, and `net` without `token`.
+            let only_token = json!({"place": place, "token": only});
+            prop_assert!(serde_json::from_value::<PathStep>(only_token).is_err());
+            let only_net = json!({"place": place, "net": only});
+            prop_assert!(serde_json::from_value::<PathStep>(only_net).is_err());
+            // Non-string fields.
+            let num_place = json!({"place": 123});
+            prop_assert!(serde_json::from_value::<PathStep>(num_place).is_err());
+            let num_token = json!({"place": place, "token": 1, "net": "x"});
+            prop_assert!(serde_json::from_value::<PathStep>(num_token).is_err());
+        }
+
+        #[test]
+        fn wrong_version_accepts_only_protocol_version(
+            version in prop_oneof![
+                Just(None),
+                Just(Some(0)),
+                Just(Some(2)),
+                Just(Some(PROTOCOL_VERSION)),
+                Just(Some(4)),
+                Just(Some(u64::MAX)),
+                any::<Option<u64>>(),
+            ],
+        ) {
+            let reason = wrong_version(version);
+            prop_assert_eq!(reason.is_none(), version == Some(PROTOCOL_VERSION));
+            if let Some(message) = reason {
+                prop_assert!(message.contains(&PROTOCOL_VERSION.to_string()));
+                if let Some(other) = version {
+                    prop_assert!(message.contains(&other.to_string()));
+                }
+            }
+        }
+
+        #[test]
+        fn changes_net_and_read_only_enforcement(method in method_name_strategy()) {
+            let expected_mutating = MUTATING_METHODS.contains(&method.as_str());
+            prop_assert_eq!(changes_net(&method), expected_mutating);
+
+            let (mut remote, handle) = testing::live_city(1);
+            handle.take_sent();
+
+            remote.read_only = true;
+            let ro_result = remote.request(&method, json!({}));
+            let ro_sent = handle.take_sent();
+            if expected_mutating {
+                prop_assert!(ro_result.is_err());
+                prop_assert!(ro_sent.is_empty());
+            } else {
+                prop_assert!(ro_result.is_ok());
+                prop_assert_eq!(ro_sent.len(), 1);
+            }
+
+            remote.read_only = false;
+            let rw_result = remote.request(&method, json!({}));
+            let rw_sent = handle.take_sent();
+            prop_assert!(rw_result.is_ok());
+            prop_assert_eq!(rw_sent.len(), 1);
+        }
+
+        #[test]
+        fn bump_canvas_epoch_moves_monotonically(
+            ops in prop::collection::vec(canvas_op_strategy(), 1..=35),
+        ) {
+            let (mut remote, _handle) = testing::live_city(1);
+            let kept_shape = Mirror::from_state(
+                wire::decode::<wire::State>("get_state", testing::cabin(1)).expect("state"),
+            )
+            .expect("mirror")
+            .kept_shape();
+
+            prop_assert!(remote.sync() >= 1);
+
+            for op in ops {
+                let prev_net = remote.canvas_net();
+                let prev_gen = remote.generation();
+                let prev_sync = remote.sync();
+                let prev_rev = remote.revision();
+
+                let bumped = match op {
+                    CanvasOp::BumpSame => {
+                        remote.bump_canvas();
+                        true
+                    }
+                    CanvasOp::ReloadOuter => {
+                        if remote.canvas_net().is_none() {
+                            remote.outer.mirror.generation += 1;
+                            remote.bump_canvas();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    CanvasOp::DescendKept => {
+                        let id = remote.open_kept(
+                            remote.shown_inner(),
+                            Address {
+                                nested_id: testing::CABIN.to_string(),
+                                path: vec![PathStep::token("Depot", "1", "cabin")],
+                                name: "cabin".to_string(),
+                            },
+                            kept_shape.clone(),
+                        );
+                        remote.show_opened(id);
+                        true
+                    }
+                    CanvasOp::Ascend => remote.ascend(),
+                };
+
+                if !bumped {
+                    continue;
+                }
+
+                let new_net = remote.canvas_net();
+                let new_gen = remote.generation();
+                let new_sync = remote.sync();
+                prop_assert!(new_sync >= 1);
+                prop_assert!(remote.revision() > prev_rev);
+                prop_assert_ne!((new_gen, new_sync), (prev_gen, prev_sync));
+
+                if new_net == prev_net {
+                    if new_gen == prev_gen {
+                        prop_assert_eq!(new_sync, prev_sync + 1);
+                    } else {
+                        prop_assert_eq!(new_sync, 1);
+                        prop_assert!((new_gen, new_sync) > (prev_gen, prev_sync));
+                    }
+                } else {
+                    prop_assert_eq!(new_sync, prev_sync + 1);
+                }
+            }
+        }
+    }
+}

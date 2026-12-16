@@ -305,18 +305,73 @@ impl Histories {
         }
     }
 
+    /// The inner nets whose kept shapes are still referenced by a net with a
+    /// history: each inner net in `self.nets`, and any subnet reachable from
+    /// its kept shape's subnet places.
+    fn referenced_shapes(&self) -> HashSet<String> {
+        let mut keep = HashSet::new();
+        let mut stack: Vec<String> = self.nets.keys().flatten().cloned().collect();
+        while let Some(id) = stack.pop() {
+            if !keep.insert(id.clone()) {
+                continue;
+            }
+            let Some(shape) = self.shapes.get(&id) else {
+                continue;
+            };
+            for place in &shape.mirror.places {
+                if let Some(subnet) = &place.subnet
+                    && !subnet.nested_id.is_empty()
+                    && !keep.contains(&subnet.nested_id)
+                {
+                    stack.push(subnet.nested_id.clone());
+                }
+            }
+        }
+        keep
+    }
+
+    /// Drops kept shapes that no net with a history still references,
+    /// subtracting their bytes from `total`.
+    fn prune_unreferenced_shapes(&mut self, total: &mut usize) {
+        if self.shapes.is_empty() {
+            return;
+        }
+        let keep = self.referenced_shapes();
+        let mut removed = Vec::new();
+        self.shapes.retain(|id, shape| {
+            if keep.contains(id) {
+                true
+            } else {
+                *total = total.saturating_sub(shape.bytes());
+                removed.push(id.clone());
+                false
+            }
+        });
+        for id in removed {
+            if let Ok(net) = id.parse::<u64>() {
+                self.ports.remove(&net);
+            }
+        }
+    }
+
     /// Takes histories while they hold more than `budget` bytes: the one
-    /// whose last event is oldest first, whole, never the one of
-    /// `keep`, the net the canvas shows. A net whose history went begins a
+    /// whose last event is oldest first (ties broken by key), whole, never
+    /// the one of `keep`, the net the canvas shows. Unreferenced shapes (such
+    /// as idle child subnets whose owner was evicted) are pruned too so they
+    /// do not linger against the budget. A net whose history went begins a
     /// fresh one at its next event.
     fn hold_to(&mut self, budget: usize, keep: Option<&NetName>) {
         let mut total = self.bytes();
+        if total <= budget {
+            return;
+        }
+        self.prune_unreferenced_shapes(&mut total);
         while total > budget {
             let Some(oldest) = self
                 .nets
                 .iter()
                 .filter(|(name, _)| Some(*name) != keep)
-                .min_by_key(|(_, history)| history.last)
+                .min_by(|(a, ha), (b, hb)| ha.last.cmp(&hb.last).then_with(|| a.cmp(b)))
                 .map(|(name, _)| name.clone())
             else {
                 return;
@@ -332,6 +387,7 @@ impl Histories {
                     self.ports.remove(&net);
                 }
                 self.taken.push(id);
+                self.prune_unreferenced_shapes(&mut total);
             }
         }
     }
@@ -402,7 +458,11 @@ impl Histories {
             return;
         };
         let mut wrong: Vec<Entry> = Vec::new();
+        let mut seen_places: HashSet<PlaceId> = HashSet::new();
         for &place in places {
+            if !seen_places.insert(place) {
+                continue;
+            }
             let count = standing.count(place);
             if history.standing.count(place) != count {
                 wrong.push(Entry::Count { place, count });
@@ -866,7 +926,14 @@ impl Histories {
                 history.carry(token, nets);
             }
         }
-        for taped in remote.tape() {
+        self.record_tape(remote.tape(), now, settings);
+    }
+
+    /// Applies one frame's [`Taped`] items from a remote connection to the
+    /// histories.
+    fn record_tape(&mut self, tape: &[Taped], now: Duration, settings: &RecordSettings) {
+        let cap = settings.label_cap;
+        for taped in tape {
             match taped {
                 Taped::Arrival { changes, early } => {
                     let seq = self.stamp();
@@ -963,7 +1030,7 @@ impl Histories {
                     standing,
                 } => {
                     let name = Some(nested_id.clone());
-                    let places: Vec<PlaceId> = self
+                    let mut places: Vec<PlaceId> = self
                         .nets
                         .get(&name)
                         .map(|history| {
@@ -976,6 +1043,8 @@ impl Histories {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    places.sort();
+                    places.dedup();
                     self.correct(&name, standing, &places, now);
                 }
                 Taped::Carried { net, token, nets } => {

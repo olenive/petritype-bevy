@@ -326,3 +326,200 @@ fn apply_paint(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+    const ALL_PAINTS: [Paint; 9] = [
+        Paint::Text,
+        Paint::Label,
+        Paint::ButtonText,
+        Paint::Bar,
+        Paint::Tooltip,
+        Paint::Selection,
+        Paint::GroupTitle,
+        Paint::Panel,
+        Paint::Active,
+    ];
+
+    fn channels_in_unit_range(colour: Color) -> bool {
+        let s = colour.to_srgba();
+        [s.red, s.green, s.blue, s.alpha]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    }
+
+    fn is_opaque(colour: Color) -> bool {
+        colour.to_srgba().alpha.to_bits() == 1.0_f32.to_bits()
+    }
+
+    #[test]
+    fn built_in_themes_and_palettes_satisfy_colour_invariants() {
+        for theme in ALL_THEMES {
+            assert_eq!(theme.toggled().toggled(), theme);
+            assert_ne!(theme.toggled(), theme);
+
+            let p = theme.palette();
+            let opaque_fields = [
+                p.page,
+                p.place_outline,
+                p.held_reserved,
+                p.held_running,
+                p.token,
+                p.arc,
+                p.arc_read,
+                p.text,
+                p.bar,
+                p.button_idle,
+                p.button_hover,
+                p.button_active,
+                p.button_text,
+                p.tooltip,
+                p.selection,
+            ];
+            for colour in opaque_fields {
+                assert!(channels_in_unit_range(colour), "{theme:?}: {colour:?}");
+                assert!(is_opaque(colour), "{theme:?}: {colour:?}");
+            }
+
+            let node_alpha_fields = [
+                p.place_fill,
+                p.place_input,
+                p.place_output,
+                p.transition_idle,
+                p.transition_enabled,
+                p.transition_selected,
+                p.transition_running,
+                p.transition_reserved,
+                p.transition_failed,
+                p.transition_switched_off,
+                p.label,
+            ];
+            for colour in node_alpha_fields {
+                assert!(channels_in_unit_range(colour), "{theme:?}: {colour:?}");
+                assert_eq!(
+                    colour.to_srgba().to_u8_array()[3],
+                    NODE_ALPHA,
+                    "{theme:?}: {colour:?}"
+                );
+            }
+
+            for colour in [p.group_frame, p.group_title] {
+                assert!(channels_in_unit_range(colour), "{theme:?}: {colour:?}");
+                let alpha = colour.to_srgba().alpha;
+                assert!(alpha > 0.0 && alpha < 1.0, "{theme:?}: {colour:?}");
+            }
+
+            let derived_opaque = [
+                p.arc_unknown(),
+                p.nets_ring(),
+                p.badge(),
+                p.badge_text(),
+                p.banner(),
+                p.firing(),
+                p.panel(),
+            ];
+            for colour in derived_opaque {
+                assert!(channels_in_unit_range(colour), "{theme:?}: {colour:?}");
+                assert!(is_opaque(colour), "{theme:?}: {colour:?}");
+            }
+
+            let unknown = p.arc_unknown().to_srgba();
+            assert_eq!(unknown.red.to_bits(), unknown.green.to_bits());
+            assert_eq!(unknown.green.to_bits(), unknown.blue.to_bits());
+            assert_ne!(p.arc_unknown(), p.arc);
+            assert_ne!(p.arc_unknown(), p.arc_read);
+
+            let page = p.page.to_srgba();
+            let panel = p.panel().to_srgba();
+            assert!(panel.red < page.red && panel.green < page.green && panel.blue < page.blue);
+
+            assert_eq!(p.nets_ring(), p.badge());
+            assert_eq!(p.banner(), p.firing());
+
+            for paint in ALL_PAINTS {
+                assert!(channels_in_unit_range(p.of(paint)), "{theme:?}: {paint:?}");
+            }
+        }
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn srgba_strategy() -> impl Strategy<Value = Color> {
+            (0.0f32..=1.0, 0.0f32..=1.0, 0.0f32..=1.0, 0.0f32..=1.0)
+                .prop_map(|(r, g, b, a)| Color::srgba(r, g, b, a))
+        }
+
+        fn theme_strategy() -> impl Strategy<Value = Theme> {
+            prop_oneof![Just(Theme::Light), Just(Theme::Dark)]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn theme_toggled_is_fixpoint_free_involution(theme in theme_strategy()) {
+                prop_assert_ne!(theme.toggled(), theme);
+                prop_assert_eq!(theme.toggled().toggled(), theme);
+            }
+
+            #[test]
+            fn palette_derived_colours_preserve_channel_and_alpha_invariants(
+                base in theme_strategy(),
+                page in srgba_strategy(),
+                arc in srgba_strategy(),
+                arc_read in srgba_strategy(),
+                place_outline in srgba_strategy(),
+                transition_selected in srgba_strategy(),
+            ) {
+                let mut palette = base.palette();
+                palette.page = page;
+                palette.arc = arc;
+                palette.arc_read = arc_read;
+                palette.place_outline = place_outline;
+                palette.transition_selected = transition_selected;
+
+                let unknown = palette.arc_unknown();
+                prop_assert!(channels_in_unit_range(unknown));
+                prop_assert!(is_opaque(unknown));
+                let unknown_s = unknown.to_srgba();
+                prop_assert_eq!(unknown_s.red.to_bits(), unknown_s.green.to_bits());
+                prop_assert_eq!(unknown_s.green.to_bits(), unknown_s.blue.to_bits());
+
+                let panel = palette.panel();
+                prop_assert!(channels_in_unit_range(panel));
+                prop_assert!(is_opaque(panel));
+                let page_s = page.to_srgba();
+                let panel_s = panel.to_srgba();
+                prop_assert!(panel_s.red <= page_s.red);
+                prop_assert!(panel_s.green <= page_s.green);
+                prop_assert!(panel_s.blue <= page_s.blue);
+                prop_assert!((panel_s.red - page_s.red * 0.75).abs() <= 1e-6);
+                prop_assert!((panel_s.green - page_s.green * 0.75).abs() <= 1e-6);
+                prop_assert!((panel_s.blue - page_s.blue * 0.75).abs() <= 1e-6);
+
+                for derived in [
+                    palette.nets_ring(),
+                    palette.badge(),
+                    palette.badge_text(),
+                    palette.banner(),
+                    palette.firing(),
+                ] {
+                    prop_assert!(channels_in_unit_range(derived));
+                    prop_assert!(is_opaque(derived));
+                }
+                prop_assert_eq!(palette.nets_ring(), palette.badge());
+                prop_assert_eq!(palette.banner(), palette.firing());
+
+                for paint in ALL_PAINTS {
+                    prop_assert!(channels_in_unit_range(palette.of(paint)));
+                }
+            }
+        }
+    }
+}

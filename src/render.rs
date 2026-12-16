@@ -3423,6 +3423,14 @@ pub(crate) fn broken<G: GizmoConfigGroup>(
     pattern: &[[f32; 2]],
     colour: Color,
 ) {
+    if pattern.is_empty()
+        || pattern
+            .iter()
+            .flatten()
+            .any(|&part| !part.is_finite() || part <= 0.0)
+    {
+        return;
+    }
     // Which length of the pattern the pen is in, a stroke at an even
     // count and a gap at an odd one, and how far into it.
     let mut at = 0;
@@ -3430,17 +3438,33 @@ pub(crate) fn broken<G: GizmoConfigGroup>(
     let length = |at: usize| pattern[at / 2][at % 2];
     for pair in points.windows(2) {
         let (mut from, to) = (pair[0], pair[1]);
+        if !from.is_finite() || !to.is_finite() {
+            continue;
+        }
         let mut left = from.distance(to);
+        if !left.is_finite() {
+            continue;
+        }
         let direction = (to - from).normalize_or_zero();
+        if direction == Vec2::ZERO {
+            continue;
+        }
         while left > 0.0 {
             let step = (length(at) - into).min(left);
+            let remaining = left - step;
+            if !step.is_finite() || step <= 0.0 || !remaining.is_finite() || remaining >= left {
+                break;
+            }
             let next = from + direction * step;
+            if !next.is_finite() {
+                break;
+            }
             // A stroke rounding leaves at a closed outline's end is no stroke.
             if at % 2 == 0 && step > 1e-3 {
                 gizmos.line_2d(from, next, colour);
             }
             into += step;
-            left -= step;
+            left = remaining;
             from = next;
             if into >= length(at) {
                 into = 0.0;
@@ -9902,5 +9926,114 @@ mod tests {
             "none on the canvas"
         );
         assert_eq!(cell_plates(&mut app, None), vec![]);
+    }
+
+    #[test]
+    fn broken_terminates_on_degenerate_patterns_huge_lengths_and_non_finite_points() {
+        let run = |points: &[Vec2], pattern: &[[f32; 2]]| {
+            let mut gizmos = GizmoBuffer::<ArcGizmos, ()>::new();
+            broken(&mut gizmos, points, pattern, Color::WHITE);
+            assert!(gizmos.list_positions.iter().all(|p| p.is_finite()));
+            gizmos.list_positions.len()
+        };
+        let line = [Vec2::ZERO, Vec2::new(100.0, 0.0)];
+        assert_eq!(run(&line, &[]), 0);
+        assert_eq!(run(&line, &[[0.0, 4.0]]), 0);
+        assert_eq!(run(&line, &[[4.0, 0.0]]), 0);
+        assert_eq!(run(&line, &[[-2.0, 4.0]]), 0);
+        assert_eq!(run(&line, &[[f32::NAN, 4.0]]), 0);
+        assert_eq!(run(&line, &[[4.0, f32::INFINITY]]), 0);
+
+        // Huge f32 segment where `left - step == left` must terminate cleanly.
+        assert_eq!(run(&[Vec2::ZERO, Vec2::new(1e12, 0.0)], DASHED), 0);
+        // Overflowing segment distance and non-finite endpoints must terminate cleanly.
+        assert_eq!(
+            run(&[Vec2::new(-3e38, 0.0), Vec2::new(3e38, 0.0)], DASHED),
+            0
+        );
+        assert_eq!(run(&[Vec2::ZERO, Vec2::NAN], DASHED), 0);
+        assert_eq!(run(&[Vec2::NEG_INFINITY, Vec2::INFINITY], DASHED), 0);
+    }
+
+    mod broken_prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn point() -> impl Strategy<Value = Vec2> {
+            (-200.0f32..200.0f32, -200.0f32..200.0f32).prop_map(|(x, y)| Vec2::new(x, y))
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn broken_preserves_dash_gap_structure_on_straight_segments(
+                len in 0.0f32..500.0f32,
+                stroke in 1.0f32..40.0f32,
+                gap in 1.0f32..40.0f32,
+            ) {
+                let mut gizmos = GizmoBuffer::<ArcGizmos, ()>::new();
+                broken(
+                    &mut gizmos,
+                    &[Vec2::ZERO, Vec2::new(len, 0.0)],
+                    &[[stroke, gap]],
+                    Color::WHITE,
+                );
+                prop_assert_eq!(gizmos.list_positions.len() % 2, 0);
+                let segments: Vec<[Vec2; 2]> = gizmos
+                    .list_positions
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|ends| [ends[0].truncate(), ends[1].truncate()])
+                    .collect();
+                if let Some(&first) = segments.first() {
+                    prop_assert!(first[0].x.abs() <= 1e-3);
+                }
+                for (idx, &[a, b]) in segments.iter().enumerate() {
+                    prop_assert!(a.is_finite() && b.is_finite());
+                    prop_assert!(a.y.abs() <= 1e-4 && b.y.abs() <= 1e-4);
+                    prop_assert!(a.x >= -1e-2 && b.x <= len + 1e-2 && a.x < b.x);
+                    let seg_len = b.x - a.x;
+                    prop_assert!(seg_len > 1e-3 && seg_len <= stroke + 1e-2);
+                    if idx + 1 < segments.len() {
+                        prop_assert!((seg_len - stroke).abs() <= 1e-2);
+                        let spacing = segments[idx + 1][0].x - b.x;
+                        prop_assert!((spacing - gap).abs() <= 1e-2);
+                    }
+                }
+            }
+
+            #[test]
+            fn broken_emits_finite_bounded_segments_on_polylines(
+                points in proptest::collection::vec(point(), 0..=8),
+                pattern in proptest::collection::vec(
+                    (1.0f32..30.0f32, 1.0f32..30.0f32).prop_map(|(s, g)| [s, g]),
+                    1..=3,
+                ),
+            ) {
+                let mut gizmos = GizmoBuffer::<ArcGizmos, ()>::new();
+                broken(&mut gizmos, &points, &pattern, Color::WHITE);
+                prop_assert_eq!(gizmos.list_positions.len() % 2, 0);
+                prop_assert!(gizmos.list_positions.iter().all(|p| p.is_finite()));
+
+                let max_stroke = pattern.iter().map(|[s, _]| *s).fold(0.0f32, f32::max);
+                let mut drawn_total = 0.0f32;
+                let mut count = 0usize;
+                for ends in gizmos.list_positions.as_chunks::<2>().0 {
+                    let seg_len = ends[0].truncate().distance(ends[1].truncate());
+                    prop_assert!(seg_len <= max_stroke + 1e-2);
+                    drawn_total += seg_len;
+                    count += 1;
+                }
+                let poly_len: f32 = points
+                    .windows(2)
+                    .map(|pair| pair[0].distance(pair[1]))
+                    .sum();
+                let tol = 1e-2 * (count as f32 + 1.0);
+                prop_assert!(drawn_total <= poly_len + tol);
+            }
+        }
     }
 }

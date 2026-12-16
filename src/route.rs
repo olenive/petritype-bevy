@@ -81,12 +81,28 @@ pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2
         return centre;
     }
     let reach = if let Shape::Circle(radius) = shape {
-        radius
+        if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        }
     } else {
         let half = match shape {
             Shape::Rect(half) => half,
             _ => layout.transition_size.to_bevy() / 2.0,
         };
+        let half = Vec2::new(
+            if half.x.is_finite() {
+                half.x.max(0.0)
+            } else {
+                0.0
+            },
+            if half.y.is_finite() {
+                half.y.max(0.0)
+            } else {
+                0.0
+            },
+        );
         let along_x = if direction.x.abs() > f32::EPSILON {
             half.x / direction.x.abs()
         } else {
@@ -97,7 +113,8 @@ pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2
         } else {
             f32::INFINITY
         };
-        along_x.min(along_y)
+        let reach = along_x.min(along_y);
+        if reach.is_finite() { reach } else { 0.0 }
     };
     centre + direction * (reach + OUTLINE_CLEARANCE)
 }
@@ -1610,6 +1627,260 @@ mod tests {
                 k + 1
             );
             assert_eq!(points.last(), Some(&slots[k]), "token {id} to its slot");
+        }
+    }
+
+    mod prop_tests {
+        use petritype_layout::Direction;
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn coord() -> impl Strategy<Value = f32> {
+            -1000.0f32..1000.0f32
+        }
+
+        fn point() -> impl Strategy<Value = Vec2> {
+            (coord(), coord()).prop_map(|(x, y)| Vec2::new(x, y))
+        }
+
+        fn shape() -> impl Strategy<Value = Shape> {
+            prop_oneof![
+                (0.0f32..80.0f32).prop_map(Shape::Circle),
+                Just(Shape::Box),
+                (0.0f32..80.0f32, 0.0f32..80.0f32).prop_map(|(w, h)| Shape::Rect(Vec2::new(w, h))),
+            ]
+        }
+
+        fn direction() -> impl Strategy<Value = Direction> {
+            prop_oneof![Just(Direction::TopDown), Just(Direction::LeftRight)]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn boundary_stays_finite_clears_outline_and_points_toward_target(
+                centre in point(),
+                toward in point(),
+                s in shape(),
+                dir in direction(),
+            ) {
+                let layout = Layout::default().with_direction(dir);
+                let edge = boundary(&layout, centre, s, toward);
+                prop_assert!(edge.is_finite());
+                prop_assert_eq!(boundary(&layout, centre, s, centre), centre);
+
+                if centre.distance(toward) > 1e-3 {
+                    let expected_dir = (toward - centre).normalize();
+                    let offset = edge - centre;
+                    let dist = offset.length();
+                    prop_assert!(dist >= OUTLINE_CLEARANCE - 1e-3);
+                    prop_assert!(offset.normalize().dot(expected_dir) > 0.999);
+
+                    match s {
+                        Shape::Circle(r) => {
+                            prop_assert!((dist - (r + OUTLINE_CLEARANCE)).abs() <= 1e-2);
+                        }
+                        Shape::Box | Shape::Rect(_) => {
+                            let half = match s {
+                                Shape::Rect(h) => h,
+                                _ => layout.transition_size.to_bevy() / 2.0,
+                            };
+                            let on_box = (offset - expected_dir * OUTLINE_CLEARANCE).abs();
+                            prop_assert!(on_box.x <= half.x + 1e-2 && on_box.y <= half.y + 1e-2);
+                            let hits_edge =
+                                (on_box.x - half.x).abs() <= 1e-2 || (on_box.y - half.y).abs() <= 1e-2;
+                            prop_assert!(hits_edge);
+                        }
+                    }
+                }
+
+                // Negative or non-finite shape sizes never panic or produce NaN.
+                let neg_circle = boundary(&layout, centre, Shape::Circle(-50.0), toward);
+                let nan_circle = boundary(&layout, centre, Shape::Circle(f32::NAN), toward);
+                let bad_rect =
+                    boundary(&layout, centre, Shape::Rect(Vec2::new(-10.0, f32::NAN)), toward);
+                prop_assert!(neg_circle.is_finite());
+                prop_assert!(nan_circle.is_finite());
+                prop_assert!(bad_rect.is_finite());
+            }
+
+            #[test]
+            fn arrow_point_count_endpoints_finiteness_and_bow_side(
+                from in point(),
+                to in point(),
+                from_shape in shape(),
+                to_shape in shape(),
+                back in any::<bool>(),
+                count in 1usize..=6,
+                nth_raw in 0usize..6,
+                dir in direction(),
+            ) {
+                let layout = Layout::default().with_direction(dir);
+                let fan = Fan {
+                    nth: nth_raw % count,
+                    count,
+                };
+                let pts = arrow(&layout, (from, from_shape), (to, to_shape), back, fan);
+                prop_assert!(pts.iter().all(|p| p.is_finite()));
+
+                let (a, b) = (from.to_array().into(), to.to_array().into());
+                let mid = (from + to) / 2.0;
+                let control = if back {
+                    mid + layout.bow_side().to_bevy() * layout.bow(a, b)
+                } else {
+                    layout.fan(a, b, fan.nth, fan.count).to_bevy()
+                };
+                let straight = !back && control.distance(mid) < 1e-3;
+                if straight {
+                    prop_assert_eq!(pts.len(), 2);
+                    prop_assert_eq!(pts[0], boundary(&layout, from, from_shape, to));
+                    prop_assert_eq!(pts[1], boundary(&layout, to, to_shape, from));
+                } else {
+                    prop_assert_eq!(pts.len(), CURVE_SEGMENTS + 1);
+                    let expected_start = boundary(&layout, from, from_shape, control);
+                    let expected_end = boundary(&layout, to, to_shape, control);
+                    prop_assert!(pts[0].distance(expected_start) <= 1e-3);
+                    prop_assert_eq!(pts[CURVE_SEGMENTS], expected_end);
+                }
+
+                if back {
+                    let bow_side = layout.bow_side().to_bevy();
+                    let middle = pts[CURVE_SEGMENTS / 2];
+                    let chord_mid = (pts[0] + pts[CURVE_SEGMENTS]) / 2.0;
+                    prop_assert!((middle - chord_mid).dot(bow_side) > 0.0);
+                }
+
+                let lone_forward = arrow(&layout, (from, from_shape), (to, to_shape), false, Fan::LONE);
+                let lone_back = arrow(&layout, (from, from_shape), (to, to_shape), true, Fan::LONE);
+                prop_assert_eq!(lone_forward.len(), 2);
+                prop_assert_eq!(lone_back.len(), CURVE_SEGMENTS + 1);
+
+                // Degenerate `from == to` always produces finite points with expected count.
+                let same = arrow(&layout, (from, from_shape), (from, to_shape), back, fan);
+                prop_assert!(same.iter().all(|p| p.is_finite()));
+                let expected_same_len = if back { CURVE_SEGMENTS + 1 } else { 2 };
+                prop_assert_eq!(same.len(), expected_same_len);
+
+                // Distinct endpoints with fan count >= 2 bow outer curves to opposite sides.
+                if count >= 2 && from.distance(to) > 1.0 {
+                    let small = Shape::Circle(10.0);
+                    let first_fan = Fan { nth: 0, count };
+                    let last_fan = Fan {
+                        nth: count - 1,
+                        count,
+                    };
+                    let c0 = arrow(&layout, (from, small), (to, small), false, first_fan);
+                    let c1 = arrow(&layout, (from, small), (to, small), false, last_fan);
+                    prop_assert_eq!(c0.len(), CURVE_SEGMENTS + 1);
+                    prop_assert_eq!(c1.len(), CURVE_SEGMENTS + 1);
+                    let chord = to - from;
+                    let left = Vec2::new(-chord.y, chord.x) / chord.length();
+                    let off0 = (c0[CURVE_SEGMENTS / 2] - (c0[0] + c0[CURVE_SEGMENTS]) / 2.0).dot(left);
+                    let off1 = (c1[CURVE_SEGMENTS / 2] - (c1[0] + c1[CURVE_SEGMENTS]) / 2.0).dot(left);
+                    prop_assert!(off0 < 0.0 && off1 > 0.0);
+                }
+            }
+
+            #[test]
+            fn route_in_and_route_out_compose_align_with_boundaries_and_fit_tween(
+                at in point(),
+                dir in direction(),
+                ghosted in any::<bool>(),
+                nth in 0usize..4,
+            ) {
+                let (a, b, hub, t) = (
+                    PlaceId::new(0),
+                    PlaceId::new(1),
+                    PlaceId::new(2),
+                    TransitionId::new(0),
+                );
+                let mut layout = Layout::default().with_direction(dir);
+                if ghosted {
+                    layout = layout.with_ghosting(Ghosting::named(["Hub"]));
+                }
+                let input = |place, name: &str| ArcInfo::Input {
+                    name: name.to_owned(),
+                    place,
+                    transition: t,
+                    kind: petritype::ArcKind {
+                        does: petritype::Does::Take,
+                        count: petritype::Count::One,
+                    },
+                    filter: None,
+                    reaches: Vec::new(),
+                    cancels_reserved: false,
+                };
+                let output = |place, name: &str| ArcInfo::Output {
+                    name: name.to_owned(),
+                    transition: t,
+                    place,
+                    count: OutputCount::ONE,
+                    passes_on: None,
+                };
+                layout.compute_named(
+                    [
+                        (a, "A".to_string()),
+                        (b, "B".to_string()),
+                        (hub, "Hub".to_string()),
+                    ],
+                    [(t, "T".to_string())],
+                    [input(a, "a"), output(b, "b"), output(a, "a")]
+                        .into_iter()
+                        .chain(ghosted.then(|| input(hub, "hub"))),
+                    &[],
+                );
+
+                let t_centre = layout.position_of_transition(t).unwrap().to_bevy();
+                let a_pos = layout.position_of_place(a).unwrap().to_bevy();
+                let b_pos = layout.position_of_place(b).unwrap().to_bevy();
+
+                let rin = route_in(&layout, at, a, t, nth).unwrap();
+                prop_assert!(rin.len() >= 2 && rin.len() <= Tween::MAX_POINTS);
+                prop_assert!(rin.iter().all(|p| p.is_finite()));
+                prop_assert_eq!(rin.first().copied(), Some(at));
+                prop_assert_eq!(rin.last().copied(), Some(t_centre));
+                let arr_in = arc_arrow(&layout, a, t, GhostSide::Input, nth).unwrap();
+                prop_assert_eq!(&rin[1..rin.len() - 1], &arr_in[..]);
+                let start_clearance =
+                    (rin[1].distance(a_pos) - (layout.place_radius + OUTLINE_CLEARANCE)).abs();
+                prop_assert!(start_clearance < 1e-2);
+
+                // Failed-firing return route is the consumed route reversed without `at`.
+                let rout_fail = route_out(&layout, t, a, GhostSide::Input, nth).unwrap();
+                prop_assert!(rout_fail.len() <= Tween::MAX_POINTS);
+                prop_assert!(rout_fail.iter().all(|p| p.is_finite()));
+                let mut rev = rin.clone();
+                rev.reverse();
+                prop_assert_eq!(&rout_fail[..], &rev[..rev.len() - 1]);
+
+                // Forward output and curved back-arc output both compose with `route_in` inside `Tween::MAX_POINTS`.
+                for (place, place_pos) in [(b, b_pos), (a, a_pos)] {
+                    let rout = route_out(&layout, t, place, GhostSide::Output, nth).unwrap();
+                    prop_assert!(rout.len() >= 2 && rout.len() <= Tween::MAX_POINTS);
+                    prop_assert!(rout.iter().all(|p| p.is_finite()));
+                    prop_assert_eq!(rout.first().copied(), Some(t_centre));
+                    let arr_out = arc_arrow(&layout, place, t, GhostSide::Output, nth).unwrap();
+                    prop_assert_eq!(&rout[1..], &arr_out[..]);
+                    let end_clearance = (rout.last().unwrap().distance(place_pos)
+                        - (layout.place_radius + OUTLINE_CLEARANCE))
+                        .abs();
+                    prop_assert!(end_clearance < 1e-2);
+                    prop_assert!(rin.len() + rout.len() - 1 <= Tween::MAX_POINTS);
+                }
+
+                if ghosted {
+                    let ghost = layout.ghost_position(hub, t, GhostSide::Input).unwrap().to_bevy();
+                    let gin = route_in(&layout, at, hub, t, nth).unwrap();
+                    let gout = route_out(&layout, t, hub, GhostSide::Input, nth).unwrap();
+                    prop_assert!(gin.len() <= Tween::MAX_POINTS);
+                    prop_assert!(gout.len() <= Tween::MAX_POINTS);
+                    prop_assert!(gin.iter().all(|p| p.is_finite()));
+                    prop_assert!(gout.iter().all(|p| p.is_finite()));
+                    prop_assert_eq!(gout.last().copied(), Some(ghost));
+                }
+            }
         }
     }
 }

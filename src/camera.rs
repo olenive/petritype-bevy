@@ -302,7 +302,7 @@ pub fn zoom_about(
     } else {
         wanted
     };
-    if !new_scale.is_finite() || new_scale <= 0.0 || scale <= 0.0 {
+    if !new_scale.is_finite() || new_scale <= 0.0 || !scale.is_finite() || scale <= 0.0 {
         return (camera, scale);
     }
     let camera = anchor + (camera - anchor) * (new_scale / scale);
@@ -981,6 +981,267 @@ mod tests {
             if direction == Direction::TopDown {
                 let nodes = framed_bounds(&layout, []).expect("laid out");
                 assert!(!nodes.contains(name.max), "past the nodes: {nodes:?}");
+            }
+        }
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn vec2_in(lo: f32, hi: f32) -> impl Strategy<Value = Vec2> {
+            (lo..=hi, lo..=hi).prop_map(|(x, y)| Vec2::new(x, y))
+        }
+
+        fn rect_in(lo: f32, hi: f32, min_span: f32, max_span: f32) -> impl Strategy<Value = Rect> {
+            (lo..=hi, lo..=hi, min_span..=max_span, min_span..=max_span)
+                .prop_map(|(x, y, w, h)| Rect::new(x, y, x + w, y + h))
+        }
+
+        fn wild_f32() -> impl Strategy<Value = f32> {
+            prop_oneof![
+                any::<f32>(),
+                Just(f32::NAN),
+                Just(f32::INFINITY),
+                Just(f32::NEG_INFINITY),
+                Just(0.0),
+                Just(-0.0),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn screen_to_world_maps_viewport_centre_and_is_affine(
+                window in vec2_in(1.0, 4000.0),
+                camera in vec2_in(-5000.0, 5000.0),
+                cursor in vec2_in(-2000.0, 6000.0),
+                delta in vec2_in(-1000.0, 1000.0),
+                shift in vec2_in(-1000.0, 1000.0),
+                scale in 0.05f32..=50.0,
+            ) {
+                let at_centre = screen_to_world(window / 2.0, window, camera, scale);
+                prop_assert!(
+                    at_centre.distance(camera) <= 1e-3,
+                    "centre {at_centre:?} != camera {camera:?}"
+                );
+
+                let p0 = screen_to_world(cursor, window, camera, scale);
+                let p1 = screen_to_world(cursor + delta, window, camera, scale);
+                let expected_step = Vec2::new(delta.x, -delta.y) * scale;
+                let step_tol =
+                    5e-4 * (1.0 + p0.length() + p1.length() + expected_step.length()) + 1e-3;
+                let step_err = (p1 - p0).distance(expected_step);
+                prop_assert!(step_err <= step_tol, "step error {step_err} > {step_tol}");
+
+                let shifted = screen_to_world(cursor, window, camera + shift, scale);
+                let shift_tol =
+                    5e-4 * (1.0 + p0.length() + shifted.length() + shift.length()) + 1e-3;
+                let shift_err = (shifted - p0).distance(shift);
+                prop_assert!(shift_err <= shift_tol, "shift error {shift_err} > {shift_tol}");
+            }
+
+            #[test]
+            fn zoom_about_and_zoom_pane_fix_cursor_world_and_clamp_scale(
+                camera in vec2_in(-5000.0, 5000.0),
+                cursor in vec2_in(0.0, 2000.0),
+                size in vec2_in(10.0, 2000.0),
+                scale in 0.05f32..=20.0,
+                factor in 0.05f32..=20.0,
+                (low, span) in (0.01f32..=5.0, 0.0f32..=50.0),
+            ) {
+                let high = low + span;
+                let limits = (low, high);
+                let before = screen_to_world(cursor, size, camera, scale);
+                let (new_cam, new_scale) = zoom_pane(camera, scale, cursor, size, factor, limits);
+
+                prop_assert!(new_cam.is_finite());
+                prop_assert!(new_scale.is_finite());
+                prop_assert!((low..=high).contains(&new_scale));
+
+                let wanted = scale * factor;
+                if (low..=high).contains(&wanted) {
+                    prop_assert!((new_scale - wanted).abs() <= 1e-4 * wanted + 1e-5);
+                }
+
+                let after = screen_to_world(cursor, size, new_cam, new_scale);
+                let tol =
+                    5e-4 * (1.0 + before.length() + after.length() + new_cam.length()) + 1e-2;
+                let drift = before.distance(after);
+                prop_assert!(drift <= tol, "fixed point drifted by {drift} > {tol}");
+
+                let direct = zoom_about(camera, scale, before, factor, limits);
+                prop_assert_eq!(direct.0.x.to_bits(), new_cam.x.to_bits());
+                prop_assert_eq!(direct.0.y.to_bits(), new_cam.y.to_bits());
+                prop_assert_eq!(direct.1.to_bits(), new_scale.to_bits());
+            }
+
+            #[test]
+            fn zoom_about_never_panics_on_edge_inputs(
+                camera in (wild_f32(), wild_f32()).prop_map(|(x, y)| Vec2::new(x, y)),
+                anchor in (wild_f32(), wild_f32()).prop_map(|(x, y)| Vec2::new(x, y)),
+                scale in wild_f32(),
+                factor in wild_f32(),
+                low in wild_f32(),
+                high in wild_f32(),
+            ) {
+                let (out_cam, out_scale) = zoom_about(camera, scale, anchor, factor, (low, high));
+                if !scale.is_finite() || scale <= 0.0 {
+                    prop_assert_eq!(out_cam.x.to_bits(), camera.x.to_bits());
+                    prop_assert_eq!(out_cam.y.to_bits(), camera.y.to_bits());
+                    prop_assert_eq!(out_scale.to_bits(), scale.to_bits());
+                } else if out_scale.to_bits() != scale.to_bits() {
+                    prop_assert!(out_scale.is_finite() && out_scale > 0.0);
+                }
+            }
+
+            #[test]
+            fn pan_is_additive_and_tracks_the_pointer(
+                camera in vec2_in(-5000.0, 5000.0),
+                window in vec2_in(10.0, 2000.0),
+                pointer in vec2_in(0.0, 2000.0),
+                a in vec2_in(-500.0, 500.0),
+                b in vec2_in(-500.0, 500.0),
+                scale in 0.05f32..=20.0,
+            ) {
+                let unchanged = pan(camera, scale, Vec2::ZERO);
+                prop_assert_eq!(unchanged.x.to_bits(), camera.x.to_bits());
+                prop_assert_eq!(unchanged.y.to_bits(), camera.y.to_bits());
+
+                let seq = pan(pan(camera, scale, a), scale, b);
+                let combined = pan(camera, scale, a + b);
+                let add_tol = 5e-4 * (1.0 + seq.length() + combined.length()) + 1e-3;
+                prop_assert!(seq.distance(combined) <= add_tol);
+
+                let before = screen_to_world(pointer, window, camera, scale);
+                let moved = pan(camera, scale, a);
+                let after = screen_to_world(pointer + a, window, moved, scale);
+                let ptr_tol = 5e-4 * (1.0 + before.length() + after.length()) + 1e-2;
+                prop_assert!(before.distance(after) <= ptr_tol);
+            }
+
+            #[test]
+            fn wheel_factor_is_positive_finite_and_reciprocal(
+                unit in prop_oneof![Just(MouseScrollUnit::Line), Just(MouseScrollUnit::Pixel)],
+                unit_y in -1.0f32..=1.0,
+            ) {
+                let y = match unit {
+                    MouseScrollUnit::Line => unit_y * 200.0,
+                    MouseScrollUnit::Pixel => unit_y * 8000.0,
+                };
+                let f_pos = wheel_factor(unit, y);
+                let f_neg = wheel_factor(unit, -y);
+                prop_assert!(f_pos.is_finite() && f_pos > 0.0);
+                prop_assert!(f_neg.is_finite() && f_neg > 0.0);
+                prop_assert!((f_pos * f_neg - 1.0).abs() <= 1e-4);
+                if y > 0.0 {
+                    prop_assert!(f_pos <= 1.0 && f_neg >= 1.0);
+                }
+                if unit_y > 1e-3 {
+                    prop_assert!(f_pos < 1.0 && f_neg > 1.0);
+                }
+                let at_zero = wheel_factor(unit, 0.0);
+                prop_assert!((at_zero - 1.0).abs() <= 1e-6);
+            }
+
+            #[test]
+            fn fit_margin_shrink_always_leaves_at_least_one_pixel(
+                room in rect_in(-1000.0, 1000.0, 0.0, 2000.0),
+                top in -500.0f32..=3000.0,
+                right in -500.0f32..=3000.0,
+                bottom in -500.0f32..=3000.0,
+                left in -500.0f32..=3000.0,
+            ) {
+                let margin = FitMargin {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                };
+                let shrunk = margin.shrink(room);
+                prop_assert!(shrunk.min.is_finite() && shrunk.max.is_finite());
+                prop_assert!(shrunk.width() >= 1.0 - 1e-3);
+                prop_assert!(shrunk.height() >= 1.0 - 1e-3);
+
+                let non_negative = FitMargin {
+                    top: top.max(0.0),
+                    right: right.max(0.0),
+                    bottom: bottom.max(0.0),
+                    left: left.max(0.0),
+                };
+                prop_assert_eq!(shrunk, non_negative.shrink(room));
+
+                if non_negative.left + non_negative.right + 1.0 <= room.width()
+                    && non_negative.top + non_negative.bottom + 1.0 <= room.height()
+                {
+                    prop_assert!(shrunk.min.x >= room.min.x - 1e-3);
+                    prop_assert!(shrunk.max.x <= room.max.x + 1e-3);
+                    prop_assert!(shrunk.min.y >= room.min.y - 1e-3);
+                    prop_assert!(shrunk.max.y <= room.max.y + 1e-3);
+                }
+            }
+
+            #[test]
+            fn fit_view_and_centre_in_room_frame_all_four_corners(
+                bounds in rect_in(-2000.0, 2000.0, 1.0, 4000.0),
+                window in vec2_in(10.0, 3000.0),
+                room in rect_in(0.0, 1500.0, 1.0, 2000.0),
+            ) {
+                let (camera, scale) = fit_view(bounds, window, room);
+                prop_assert!(camera.is_finite());
+                prop_assert!(scale.is_finite() && scale > 0.0);
+
+                let at_centre = screen_to_world(room.center(), window, camera, scale);
+                let centre_tol =
+                    5e-4 * (1.0 + bounds.center().length() + at_centre.length()) + 1e-2;
+                prop_assert!(at_centre.distance(bounds.center()) <= centre_tol);
+
+                let screen_tol = 5e-4 * (1.0 + window.length() + room.max.length())
+                    + 1e-6 * (bounds.min.length() + bounds.max.length()) / scale
+                    + 1e-2;
+                let corners = [
+                    Vec2::new(bounds.min.x, bounds.min.y),
+                    Vec2::new(bounds.min.x, bounds.max.y),
+                    Vec2::new(bounds.max.x, bounds.min.y),
+                    Vec2::new(bounds.max.x, bounds.max.y),
+                ];
+                for corner in corners {
+                    let screen = Vec2::new(
+                        window.x / 2.0 + (corner.x - camera.x) / scale,
+                        window.y / 2.0 - (corner.y - camera.y) / scale,
+                    );
+                    let in_x =
+                        ((room.min.x - screen_tol)..=(room.max.x + screen_tol)).contains(&screen.x);
+                    let in_y =
+                        ((room.min.y - screen_tol)..=(room.max.y + screen_tol)).contains(&screen.y);
+                    prop_assert!(in_x, "corner x {screen:?} outside {room:?}");
+                    prop_assert!(in_y, "corner y {screen:?} outside {room:?}");
+                }
+
+                let fill_x = bounds.width() / (scale * room.width());
+                let fill_y = bounds.height() / (scale * room.height());
+                let fill = fill_x.max(fill_y);
+                prop_assert!((fill - 1.0).abs() <= 1e-3, "fit fill {fill} != 1");
+            }
+
+            #[test]
+            fn centre_in_room_and_degenerate_fit_view_stay_finite(
+                target in vec2_in(-5000.0, 5000.0),
+                window in vec2_in(0.0, 3000.0),
+                room in rect_in(0.0, 1500.0, 0.0, 2000.0),
+                scale in 0.05f32..=20.0,
+            ) {
+                let cam = centre_in_room(target, room, window, scale);
+                let shown = screen_to_world(room.center(), window, cam, scale);
+                let tol = 5e-4 * (1.0 + target.length() + shown.length()) + 1e-2;
+                prop_assert!(shown.distance(target) <= tol);
+
+                let point = Rect::from_corners(target, target);
+                let (fit_cam, fit_scale) = fit_view(point, window, room);
+                prop_assert!(fit_cam.is_finite());
+                prop_assert!(fit_scale.is_finite() && fit_scale > 0.0);
             }
         }
     }

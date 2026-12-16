@@ -136,12 +136,13 @@ impl HeldMark {
         if holders.is_empty() {
             return None;
         }
-        let mut transitions: Vec<TransitionId> = holders
+        let mut seen = HashSet::new();
+        let transitions: Vec<TransitionId> = holders
             .iter()
             .filter(|holder| holder.net.is_none())
             .filter_map(|holder| own(&holder.transition))
+            .filter(|&transition| seen.insert(transition))
             .collect();
-        transitions.dedup();
         Some(HeldMark {
             reserved: holders
                 .iter()
@@ -569,12 +570,14 @@ impl Tween {
 
     /// Whether the move is over, the wait included.
     pub fn is_finished(&self) -> bool {
-        self.elapsed >= self.delay + self.duration
+        self.elapsed >= self.delay.saturating_add(self.duration)
     }
 
     /// How long until the move is over, the wait included.
     pub(crate) fn time_left(&self) -> Duration {
-        (self.delay + self.duration).saturating_sub(self.elapsed)
+        self.delay
+            .saturating_add(self.duration)
+            .saturating_sub(self.elapsed)
     }
 }
 
@@ -1572,5 +1575,415 @@ mod tests {
             some(&[0, 1, 0, 2]),
             "each place and side counted apart, an output by position"
         );
+    }
+
+    #[test]
+    fn held_mark_deduplicates_non_adjacent_transitions_in_first_seen_order() {
+        let holder = |firing, transition: &str| crate::reader::HolderSummary {
+            firing: FiringId::new(firing),
+            transition: transition.to_string(),
+            net: None,
+            reserved: true,
+            between_tries: false,
+        };
+        let holders = [holder(1, "T1"), holder(2, "T2"), holder(3, "T1")];
+        let own = |name: &str| match name {
+            "T1" => Some(TransitionId::new(1)),
+            "T2" => Some(TransitionId::new(2)),
+            _ => None,
+        };
+        let mark = HeldMark::of(&holders, own).expect("held");
+        assert_eq!(mark.holders, 3);
+        assert_eq!(
+            mark.transitions,
+            [TransitionId::new(1), TransitionId::new(2)]
+        );
+    }
+
+    #[test]
+    fn tween_handles_duration_max_without_overflow() {
+        let mut tween =
+            Tween::new(Vec2::ZERO, Vec2::X, Duration::from_secs(1)).delayed(Duration::MAX);
+        assert!(tween.is_waiting());
+        assert!(!tween.is_finished());
+        assert_eq!(tween.time_left(), Duration::MAX);
+        assert_eq!(tween.progress(), 0.0);
+
+        tween.elapsed = Duration::MAX;
+        assert!(!tween.is_waiting());
+        assert!(tween.is_finished());
+        assert_eq!(tween.time_left(), Duration::ZERO);
+        assert_eq!(tween.progress(), 0.0);
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn finite_point() -> impl Strategy<Value = Vec2> {
+            (-500.0f32..500.0f32, -500.0f32..500.0f32).prop_map(|(x, y)| Vec2::new(x, y))
+        }
+
+        fn small_duration() -> impl Strategy<Value = Duration> {
+            (0u64..=10_000_000u64).prop_map(Duration::from_micros)
+        }
+
+        fn any_duration() -> impl Strategy<Value = Duration> {
+            prop_oneof![
+                Just(Duration::ZERO),
+                Just(Duration::MAX),
+                small_duration(),
+                (any::<u64>(), 0u32..1_000_000_000u32).prop_map(|(s, ns)| Duration::new(s, ns)),
+            ]
+        }
+
+        fn group_name() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just(String::new()),
+                Just("Alpha".to_string()),
+                Just("Beta".to_string()),
+                Just("Gamma".to_string()),
+                Just("Delta".to_string()),
+                Just("A/B".to_string()),
+            ]
+        }
+
+        fn input_arc() -> impl Strategy<Value = InputArc> {
+            let does = prop_oneof![
+                Just(InputDoes::Take),
+                Just(InputDoes::Read),
+                Just(InputDoes::Inhibit),
+                Just(InputDoes::Unknown),
+            ];
+            let count = prop_oneof![
+                Just(Count::One),
+                (0u32..5).prop_map(Count::Number),
+                (0u32..5).prop_map(|at_least| Count::All { at_least }),
+            ];
+            (does, count, any::<bool>()).prop_map(|(does, count, filtered)| {
+                let arc = InputArc::new(does, count);
+                if filtered { arc.with_filter() } else { arc }
+            })
+        }
+
+        fn holder_summary() -> impl Strategy<Value = crate::reader::HolderSummary> {
+            let transition = prop_oneof![
+                Just("T0".to_string()),
+                Just("T1".to_string()),
+                Just("T2".to_string()),
+                Just("T3".to_string()),
+                Just("Unknown".to_string()),
+            ];
+            let net = prop_oneof![Just(None), Just(Some("the outer net".to_string()))];
+            (any::<u64>(), transition, net, any::<bool>(), any::<bool>()).prop_map(
+                |(firing, transition, net, reserved, between_tries)| crate::reader::HolderSummary {
+                    firing: FiringId::new(firing),
+                    transition,
+                    net,
+                    reserved,
+                    between_tries,
+                },
+            )
+        }
+
+        fn poly_len(points: &[Vec2]) -> f32 {
+            points
+                .windows(2)
+                .map(|pair| pair[0].distance(pair[1]))
+                .sum()
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(256))]
+
+            #[test]
+            fn tween_along_preserves_endpoints_bounds_point_count_and_stays_finite(
+                path in proptest::collection::vec(finite_point(), 0..=150),
+                duration in small_duration(),
+            ) {
+                let tween = Tween::along(path.iter().copied(), duration);
+                let pts: Vec<Vec2> = tween.points().collect();
+                prop_assert!(pts.len() >= 2 && pts.len() <= Tween::MAX_POINTS);
+                prop_assert!(pts.iter().all(|p| p.is_finite()));
+
+                if let (Some(&first), Some(&last)) = (path.first(), path.last()) {
+                    prop_assert_eq!(tween.from, first);
+                    prop_assert_eq!(tween.to, last);
+                    prop_assert_eq!(pts[0], first);
+                    prop_assert_eq!(*pts.last().unwrap(), last);
+                } else {
+                    prop_assert_eq!(tween.from, Vec2::ZERO);
+                    prop_assert_eq!(tween.to, Vec2::ZERO);
+                }
+
+                if path.len() >= 2 && path.len() <= Tween::MAX_POINTS {
+                    prop_assert_eq!(pts, path);
+                }
+            }
+
+            #[test]
+            fn tween_progress_bounds_monotonicity_smoothstep_symmetry_and_duration_max(
+                delay in any_duration(),
+                duration in any_duration(),
+                e1 in any_duration(),
+                e2 in any_duration(),
+                sym_us in 1_000u64..=10_000_000u64,
+                delta_frac in 0.0f64..=0.5f64,
+            ) {
+                let (lo, hi) = (e1.min(e2), e1.max(e2));
+                let mut t_lo = Tween::new(Vec2::ZERO, Vec2::X, duration).delayed(delay);
+                t_lo.elapsed = lo;
+                let mut t_hi = t_lo;
+                t_hi.elapsed = hi;
+
+                let p_lo = t_lo.progress();
+                let p_hi = t_hi.progress();
+                prop_assert!(p_lo.is_finite() && (0.0..=1.0).contains(&p_lo));
+                prop_assert!(p_hi.is_finite() && (0.0..=1.0).contains(&p_hi));
+                prop_assert!(p_lo <= p_hi);
+
+                // Duration::MAX combinations never panic on overflow.
+                let _ = t_lo.is_finished();
+                let _ = t_lo.time_left();
+                let _ = t_hi.is_finished();
+                let _ = t_hi.time_left();
+
+                // Smoothstep symmetry around the midpoint when delay is zero.
+                let dur = Duration::from_micros(sym_us);
+                let secs = dur.as_secs_f64();
+                let mut a = Tween::new(Vec2::ZERO, Vec2::X, dur);
+                let mut b = a;
+                a.elapsed = Duration::from_secs_f64((0.5 - delta_frac) * secs);
+                b.elapsed = Duration::from_secs_f64((0.5 + delta_frac) * secs);
+                let sum = a.progress() + b.progress();
+                prop_assert!((sum - 1.0).abs() <= 1e-4);
+            }
+
+            #[test]
+            fn tween_position_and_remaining_conserve_arc_length_and_shrink_monotonically(
+                path in proptest::collection::vec(finite_point(), 2..=12),
+                dur_us in 1_000u64..=5_000_000u64,
+                delay_us in 0u64..=1_000_000u64,
+                e1_us in 0u64..=6_000_000u64,
+                e2_us in 0u64..=6_000_000u64,
+            ) {
+                let dur = Duration::from_micros(dur_us);
+                let delay = Duration::from_micros(delay_us);
+                let base = Tween::along(path.iter().copied(), dur).delayed(delay);
+
+                // Insert zero-length and collinear segments while staying within MAX_POINTS.
+                let mut aug_path = Vec::with_capacity(path.len() * 3);
+                aug_path.push(path[0]);
+                for pair in path.windows(2) {
+                    aug_path.push(pair[0]);
+                    aug_path.push(pair[0].lerp(pair[1], 0.5));
+                    aug_path.push(pair[1]);
+                }
+                let mut aug = Tween::along(aug_path, dur).delayed(delay);
+
+                let total = base.length();
+                let tol = 1e-2 + 1e-4 * total;
+                prop_assert!((aug.length() - total).abs() <= tol);
+
+                let mut at_start = base;
+                at_start.elapsed = delay;
+                prop_assert!(at_start.position().distance(base.from) <= 1e-4);
+
+                let mut at_end = base;
+                at_end.elapsed = delay + dur;
+                prop_assert!(at_end.position().distance(base.to) <= tol);
+                let end_rem = at_end.remaining();
+                prop_assert_eq!(*end_rem.last().unwrap(), base.to);
+                prop_assert!(poly_len(&end_rem) <= tol);
+
+                let (lo, hi) = (e1_us.min(e2_us), e1_us.max(e2_us));
+                let mut t1 = base;
+                t1.elapsed = Duration::from_micros(lo);
+                let mut t2 = base;
+                t2.elapsed = Duration::from_micros(hi);
+                aug.elapsed = t1.elapsed;
+
+                let pos1 = t1.position();
+                let rem1 = t1.remaining();
+                let rem2 = t2.remaining();
+                prop_assert!(pos1.is_finite());
+                prop_assert!(rem1.iter().all(|p| p.is_finite()));
+                prop_assert!(rem2.iter().all(|p| p.is_finite()));
+                prop_assert!(rem1[0].distance(pos1) <= tol);
+                prop_assert_eq!(*rem1.last().unwrap(), base.to);
+                prop_assert_eq!(*rem2.last().unwrap(), base.to);
+
+                let len1 = poly_len(&rem1);
+                let len2 = poly_len(&rem2);
+                let expected1 = (1.0 - t1.progress()) * total;
+                prop_assert!((len1 - expected1).abs() <= tol);
+                prop_assert!(len2 <= len1 + tol);
+
+                prop_assert!(aug.position().distance(pos1) <= tol);
+                prop_assert!((poly_len(&aug.remaining()) - len1).abs() <= tol);
+            }
+
+            #[test]
+            fn view_filter_groups_canonicalises_deduplicates_and_is_idempotent(
+                names in proptest::collection::vec(group_name(), 0..=16),
+                probe in group_name(),
+            ) {
+                let filter = ViewFilter::groups(names.iter().cloned());
+                let unique: BTreeSet<String> = names.iter().cloned().collect();
+
+                match unique.len() {
+                    0 => prop_assert_eq!(&filter, &ViewFilter::All),
+                    1 => {
+                        let only = unique.iter().next().unwrap().clone();
+                        prop_assert_eq!(&filter, &ViewFilter::Group(only));
+                    }
+                    n => {
+                        let is_canonical_set = matches!(
+                            &filter,
+                            ViewFilter::Groups(set) if set.len() == n && set == &unique
+                        );
+                        prop_assert!(is_canonical_set);
+                    }
+                }
+
+                let mut rev = names.clone();
+                rev.reverse();
+                prop_assert_eq!(&ViewFilter::groups(rev), &filter);
+
+                let mut doubled = names.clone();
+                doubled.extend(names.iter().cloned());
+                prop_assert_eq!(&ViewFilter::groups(doubled), &filter);
+
+                let roundtrip = ViewFilter::groups(filter.group_names().unwrap_or_default());
+                prop_assert_eq!(&roundtrip, &filter);
+
+                let expected_included = unique.is_empty() || unique.contains(&probe);
+                prop_assert_eq!(filter.includes(&probe), expected_included);
+
+                if let Some(listed) = filter.group_names() {
+                    prop_assert!(listed.windows(2).all(|w| w[0] < w[1]));
+                    prop_assert_eq!(listed.len(), unique.len());
+                } else {
+                    prop_assert!(unique.is_empty());
+                }
+            }
+
+            #[test]
+            fn held_mark_of_deduplicates_non_adjacent_transitions_and_preserves_order(
+                holders in proptest::collection::vec(holder_summary(), 0..=24),
+            ) {
+                let own = |name: &str| match name {
+                    "T0" => Some(TransitionId::new(0)),
+                    "T1" => Some(TransitionId::new(1)),
+                    "T2" => Some(TransitionId::new(2)),
+                    "T3" => Some(TransitionId::new(3)),
+                    _ => None,
+                };
+                let mark = HeldMark::of(&holders, own);
+                if holders.is_empty() {
+                    prop_assert!(mark.is_none());
+                    return Ok(());
+                }
+                let mark = mark.unwrap();
+                prop_assert_eq!(mark.holders, holders.len());
+                let expected_reserved = holders.iter().all(|h| h.reserved || h.between_tries);
+                prop_assert_eq!(mark.reserved, expected_reserved);
+
+                let unique_transitions: HashSet<TransitionId> =
+                    mark.transitions.iter().copied().collect();
+                prop_assert_eq!(unique_transitions.len(), mark.transitions.len());
+
+                let mut expected = Vec::new();
+                for holder in &holders {
+                    if holder.net.is_none()
+                        && let Some(id) = own(&holder.transition)
+                        && !expected.contains(&id)
+                    {
+                        expected.push(id);
+                    }
+                }
+                prop_assert_eq!(mark.transitions, expected);
+            }
+
+            #[test]
+            fn taken_by_and_arcs_travelled_are_consistent_and_never_pick_unknown(
+                arcs in proptest::collection::vec(input_arc(), 0..=12),
+                k1 in 0usize..24,
+                k2 in 0usize..24,
+                legs in proptest::collection::vec(
+                    (0u32..3, prop_oneof![Just(GhostSide::Input), Just(GhostSide::Output)]),
+                    0..=24,
+                ),
+            ) {
+                let (lo, hi) = (k1.min(k2), k1.max(k2));
+                let r_lo = taken_by(&arcs, lo);
+                let r_hi = taken_by(&arcs, hi);
+
+                for res in [r_lo, r_hi].into_iter().flatten() {
+                    if !arcs.is_empty() {
+                        let drawn = &arcs[res.min(arcs.len() - 1)];
+                        prop_assert_ne!(drawn.does, InputDoes::Unknown);
+                    }
+                }
+
+                let has_consuming = arcs.iter().any(|a| a.consumes());
+                if has_consuming {
+                    let i_lo = r_lo.unwrap();
+                    let i_hi = r_hi.unwrap();
+                    prop_assert!(i_lo < arcs.len() && arcs[i_lo].consumes());
+                    prop_assert!(i_hi < arcs.len() && arcs[i_hi].consumes());
+                    prop_assert!(i_lo <= i_hi);
+                }
+
+                let mut offset = 0usize;
+                let mut hit_all = false;
+                for (idx, arc) in arcs.iter().enumerate() {
+                    if !arc.consumes() {
+                        continue;
+                    }
+                    match arc.count.weight() {
+                        Some(w) => {
+                            let w = w as usize;
+                            for k in offset..offset + w {
+                                prop_assert_eq!(taken_by(&arcs, k), Some(idx));
+                            }
+                            offset += w;
+                        }
+                        None => {
+                            prop_assert_eq!(taken_by(&arcs, offset), Some(idx));
+                            prop_assert_eq!(taken_by(&arcs, offset + 10), Some(idx));
+                            hit_all = true;
+                            break;
+                        }
+                    }
+                }
+                if has_consuming && !hit_all {
+                    let last_consuming = arcs.iter().rposition(|a| a.consumes()).unwrap();
+                    prop_assert_eq!(taken_by(&arcs, offset), Some(last_consuming));
+                }
+
+                let t = TransitionId::new(0);
+                let mut index = ViewIndex::default();
+                index.inputs.insert((PlaceId::new(0), t), arcs.clone());
+                let mapped_legs: Vec<(PlaceId, GhostSide)> = legs
+                    .iter()
+                    .map(|&(p, side)| (PlaceId::new(p), side))
+                    .collect();
+                let got = index.arcs_travelled(t, mapped_legs.iter().copied());
+                prop_assert_eq!(got.len(), mapped_legs.len());
+
+                let mut counts: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
+                for (&(place, side), &result) in mapped_legs.iter().zip(&got) {
+                    let k = counts.entry((place, side)).or_default();
+                    let expected = match (side, place == PlaceId::new(0)) {
+                        (GhostSide::Input, true) => taken_by(&arcs, *k),
+                        _ => Some(*k),
+                    };
+                    prop_assert_eq!(result, expected);
+                    *k += 1;
+                }
+            }
+        }
     }
 }

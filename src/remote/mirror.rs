@@ -190,20 +190,26 @@ impl RemotePlace {
     /// the net on the other side of a port says a failure put it back.
     /// `false`, and nothing done, for an `after` the place does not list.
     fn put_after(&mut self, token: TokenId, after: Option<TokenId>) -> bool {
+        if let Some(after) = after
+            && (after == token || !self.tokens.contains(&after) || !self.slots.contains(&after))
+        {
+            return false;
+        }
+        self.remove(token);
         let (listed, slot) = match after {
             None => (0, 0),
             Some(after) => {
-                let listed = self.tokens.iter().position(|t| *t == after);
-                let slot = self.slots.iter().position(|t| *t == after);
-                match (listed, slot) {
-                    (Some(listed), Some(slot)) => (listed + 1, slot + 1),
-                    _ => return false,
-                }
+                let Some(listed) = self.tokens.iter().position(|t| *t == after) else {
+                    return false;
+                };
+                let Some(slot) = self.slots.iter().position(|t| *t == after) else {
+                    return false;
+                };
+                (listed + 1, slot + 1)
             }
         };
-        self.forget_slot(token);
         self.tokens.insert(listed, token);
-        self.slots.insert(slot.min(self.slots.len()), token);
+        self.slots.insert(slot, token);
         true
     }
 
@@ -1605,7 +1611,19 @@ impl Mirror {
                 let step = config
                     .step
                     .filter(|step| step.is_finite() && *step > 0.0)
-                    .unwrap_or_else(|| ((stop - start) / 100.0).max(f64::EPSILON));
+                    .unwrap_or_else(|| {
+                        let span = stop - start;
+                        let derived = if span.is_finite() {
+                            span / 100.0
+                        } else {
+                            stop / 100.0 - start / 100.0
+                        };
+                        if derived.is_finite() {
+                            derived.max(f64::EPSILON)
+                        } else {
+                            1.0
+                        }
+                    });
                 ControlKind::Slider { start, stop, step }
             }
             "select" => ControlKind::Select {
@@ -2337,10 +2355,10 @@ impl Mirror {
         if !(stood && record.put_in_slot(token)) {
             record.push_back(token);
         }
-        record.count += 1;
+        record.count = record.count.saturating_add(1);
         // Under a projection every token the mirror learns of matches.
         if let Some(matching) = record.matching.as_mut() {
-            *matching += 1;
+            *matching = matching.saturating_add(1);
         }
         self.insert_known(
             token,
@@ -2402,9 +2420,9 @@ impl Mirror {
         if !back {
             return false;
         }
-        record.count += 1;
+        record.count = record.count.saturating_add(1);
         if let Some(matching) = record.matching.as_mut() {
-            *matching += 1;
+            *matching = matching.saturating_add(1);
         }
         self.index(token, &known);
         self.insert_known(token, known);
@@ -2664,7 +2682,7 @@ impl Mirror {
     fn hide(&mut self, place: PlaceId, kind: &str) {
         if let Some(record) = self.place_mut(place) {
             match kind {
-                "added" => record.count += 1,
+                "added" => record.count = record.count.saturating_add(1),
                 "removed" => record.count = record.count.saturating_sub(1),
                 _ => {}
             }
@@ -2764,7 +2782,7 @@ impl Mirror {
                         // Nothing says what it is, or where it stands
                         // among the tokens known here: the place is read.
                         if let Some(record) = self.place_mut(place) {
-                            record.count += 1;
+                            record.count = record.count.saturating_add(1);
                         }
                         unknown.push((place, id));
                         continue;
@@ -3659,7 +3677,7 @@ impl Mirror {
             };
             if !back {
                 if let Some(record) = self.place_mut(place) {
-                    record.count += 1;
+                    record.count = record.count.saturating_add(1);
                 }
                 unknown.push((place, id.clone()));
             }
@@ -4046,8 +4064,8 @@ impl Mirror {
         consumed: Option<usize>,
         produced: Option<usize>,
     ) -> bool {
-        let mut takes = 0;
-        let mut outputs = 0;
+        let mut takes: usize = 0;
+        let mut outputs: usize = 0;
         let mut takes_all = false;
         for arc in &self.arcs {
             match *arc {
@@ -4057,7 +4075,7 @@ impl Mirror {
                     count,
                     ..
                 } if t == transition => match count.weight() {
-                    Some(count) => takes += count as usize,
+                    Some(count) => takes = takes.saturating_add(count as usize),
                     None => takes_all = true,
                 },
                 ArcSummary::Output { transition: t, .. } if t == transition => outputs += 1,
@@ -7303,5 +7321,1740 @@ mod tests {
             (6, true, 1),
             "let go, its room told by no place"
         );
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        // ---- 1. RemotePlace stateful slot-machine model ---------------------
+
+        #[derive(Debug, Clone)]
+        enum PlaceOp {
+            PushBack(u64),
+            Remove(u64),
+            Lend(u64),
+            ForgetSlot(u64),
+            PutInSlot(u64),
+            PutAfter(u64, Option<u64>),
+            List(Vec<u64>),
+        }
+
+        fn place_op_strategy() -> impl Strategy<Value = PlaceOp> {
+            let id = 0u64..8;
+            prop_oneof![
+                id.clone().prop_map(PlaceOp::PushBack),
+                id.clone().prop_map(PlaceOp::Remove),
+                id.clone().prop_map(PlaceOp::Lend),
+                id.clone().prop_map(PlaceOp::ForgetSlot),
+                id.clone().prop_map(PlaceOp::PutInSlot),
+                (id.clone(), prop::option::of(id.clone()))
+                    .prop_map(|(tok, after)| PlaceOp::PutAfter(tok, after)),
+                prop::collection::vec(id, 0..6).prop_map(PlaceOp::List),
+            ]
+        }
+
+        fn assert_place_invariants(place: &RemotePlace) -> Result<(), TestCaseError> {
+            let mut seen_tokens = HashSet::new();
+            for &tok in &place.tokens {
+                prop_assert!(
+                    seen_tokens.insert(tok),
+                    "duplicate token {tok:?} in tokens: {:?}",
+                    place.tokens
+                );
+            }
+            let mut seen_slots = HashSet::new();
+            for &tok in &place.slots {
+                prop_assert!(
+                    seen_slots.insert(tok),
+                    "duplicate token {tok:?} in slots: {:?}",
+                    place.slots
+                );
+            }
+            let mut slot_iter = place.slots.iter();
+            for &tok in &place.tokens {
+                let found = slot_iter.any(|&s| s == tok);
+                prop_assert!(
+                    found,
+                    "tokens {:?} is not an order-preserving subsequence of slots {:?}",
+                    place.tokens,
+                    place.slots
+                );
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(64))]
+
+            #[test]
+            fn remote_place_slot_machine_invariants(
+                ops in prop::collection::vec(place_op_strategy(), 0..64)
+            ) {
+                let mut place = RemotePlace::named("P".to_string());
+                assert_place_invariants(&place)?;
+                for op in ops {
+                    match op {
+                        PlaceOp::PushBack(id) => {
+                            let tok = TokenId::new(id);
+                            if !place.tokens.contains(&tok) {
+                                place.push_back(tok);
+                                prop_assert_eq!(place.tokens.back(), Some(&tok));
+                                prop_assert_eq!(place.slots.back(), Some(&tok));
+                            }
+                        }
+                        PlaceOp::Remove(id) => {
+                            let tok = TokenId::new(id);
+                            place.remove(tok);
+                            prop_assert!(!place.tokens.contains(&tok));
+                            prop_assert!(!place.slots.contains(&tok));
+                        }
+                        PlaceOp::Lend(id) => {
+                            let tok = TokenId::new(id);
+                            let had_slot = place.slots.contains(&tok);
+                            place.lend(tok);
+                            prop_assert!(!place.tokens.contains(&tok));
+                            prop_assert_eq!(place.slots.contains(&tok), had_slot);
+                        }
+                        PlaceOp::ForgetSlot(id) => {
+                            let tok = TokenId::new(id);
+                            if !place.tokens.contains(&tok) {
+                                place.forget_slot(tok);
+                                prop_assert!(!place.slots.contains(&tok));
+                            }
+                        }
+                        PlaceOp::PutInSlot(id) => {
+                            let tok = TokenId::new(id);
+                            if !place.tokens.contains(&tok) {
+                                let slots_before = place.slots.clone();
+                                let had_slot = slots_before.contains(&tok);
+                                let ok = place.put_in_slot(tok);
+                                prop_assert_eq!(ok, had_slot);
+                                prop_assert_eq!(
+                                    &place.slots,
+                                    &slots_before,
+                                    "put_in_slot preserves slot order"
+                                );
+                                if ok {
+                                    prop_assert!(place.tokens.contains(&tok));
+                                }
+                            }
+                        }
+                        PlaceOp::PutAfter(id, after) => {
+                            let tok = TokenId::new(id);
+                            let after_id = after.map(TokenId::new);
+                            let tokens_before = place.tokens.clone();
+                            let slots_before = place.slots.clone();
+                            let ok = place.put_after(tok, after_id);
+                            match after_id {
+                                None => {
+                                    prop_assert!(ok, "put_after(tok, None) always succeeds");
+                                    prop_assert_eq!(place.tokens.front(), Some(&tok));
+                                    prop_assert_eq!(place.slots.front(), Some(&tok));
+                                }
+                                Some(after_tok) => {
+                                    let expected_ok =
+                                        after_tok != tok && tokens_before.contains(&after_tok);
+                                    prop_assert_eq!(ok, expected_ok);
+                                    if ok {
+                                        let t_pos =
+                                            place.tokens.iter().position(|&t| t == after_tok);
+                                        let s_pos =
+                                            place.slots.iter().position(|&t| t == after_tok);
+                                        prop_assert_eq!(
+                                            t_pos.and_then(|i| place.tokens.get(i + 1)),
+                                            Some(&tok)
+                                        );
+                                        prop_assert_eq!(
+                                            s_pos.and_then(|i| place.slots.get(i + 1)),
+                                            Some(&tok)
+                                        );
+                                    } else {
+                                        prop_assert_eq!(&place.tokens, &tokens_before);
+                                        prop_assert_eq!(&place.slots, &slots_before);
+                                    }
+                                }
+                            }
+                        }
+                        PlaceOp::List(raw_page) => {
+                            let mut seen = HashSet::new();
+                            let page: VecDeque<TokenId> = raw_page
+                                .into_iter()
+                                .filter(|id| seen.insert(*id))
+                                .map(TokenId::new)
+                                .collect();
+                            place.list(page.clone());
+                            prop_assert_eq!(&place.tokens, &page);
+                        }
+                    }
+                    assert_place_invariants(&place)?;
+                }
+            }
+        }
+
+        // ---- 2. Mirror stateful notification & structural invariant model ---
+
+        #[derive(Debug, PartialEq)]
+        struct PlaceSnapshot {
+            count: usize,
+            matching: Option<usize>,
+            tokens: Vec<TokenId>,
+            slots: Vec<TokenId>,
+            holding: HoldingSummary,
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct FlightSnapshot {
+            transition: TransitionId,
+            reserved: bool,
+            between_tries: bool,
+            try_number: u32,
+            took_len: usize,
+            out_of: Vec<PlaceId>,
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct MirrorSnapshot {
+            marking_version: u64,
+            running: bool,
+            enabled_stamp: u64,
+            events_len: usize,
+            places: Vec<PlaceSnapshot>,
+            transitions: Vec<(bool, bool, Counts)>,
+            tokens: BTreeMap<u64, RemoteToken>,
+            port_tokens: BTreeMap<(u32, u64), RemoteToken>,
+            flights: BTreeMap<u64, FlightSnapshot>,
+            holders: BTreeMap<(u32, u64), Vec<wire::Holder>>,
+            carriers: BTreeMap<String, (PlaceId, TokenId)>,
+            abandoned_len: usize,
+        }
+
+        fn snapshot(mirror: &Mirror) -> MirrorSnapshot {
+            MirrorSnapshot {
+                marking_version: mirror.marking_version,
+                running: mirror.running,
+                enabled_stamp: mirror.enabled_stamp,
+                events_len: mirror.events.len(),
+                places: mirror
+                    .places
+                    .iter()
+                    .map(|p| PlaceSnapshot {
+                        count: p.count,
+                        matching: p.matching,
+                        tokens: p.tokens.iter().copied().collect(),
+                        slots: p.slots.iter().copied().collect(),
+                        holding: p.holding,
+                    })
+                    .collect(),
+                transitions: mirror
+                    .transitions
+                    .iter()
+                    .map(|t| (t.switched_on, t.in_flight, t.counts))
+                    .collect(),
+                tokens: mirror
+                    .tokens
+                    .iter()
+                    .map(|(k, v)| (k.get(), v.clone()))
+                    .collect(),
+                port_tokens: mirror
+                    .port_tokens
+                    .iter()
+                    .map(|((p, t), v)| ((p.index(), t.get()), v.clone()))
+                    .collect(),
+                flights: mirror
+                    .flights
+                    .iter()
+                    .map(|(id, f)| {
+                        (
+                            id.get(),
+                            FlightSnapshot {
+                                transition: f.transition,
+                                reserved: f.reserved,
+                                between_tries: f.between_tries,
+                                try_number: f.try_number,
+                                took_len: f.took.len(),
+                                out_of: f.out_of.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+                holders: mirror
+                    .holders
+                    .iter()
+                    .map(|((p, t), v)| ((p.index(), t.get()), v.clone()))
+                    .collect(),
+                carriers: mirror
+                    .carriers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect(),
+                abandoned_len: mirror.abandoned.len(),
+            }
+        }
+
+        fn assert_mirror_invariants(mirror: &Mirror) -> Result<(), TestCaseError> {
+            let mut expected_own_count = 0usize;
+            let mut expected_port_count = 0usize;
+
+            for (idx, place) in mirror.places.iter().enumerate() {
+                let pid = PlaceId::new(u32::try_from(idx).expect("small topology"));
+                assert_place_invariants(place)?;
+
+                let listed: HashSet<TokenId> = place.tokens.iter().copied().collect();
+                let lent: HashSet<TokenId> = place
+                    .slots
+                    .iter()
+                    .copied()
+                    .filter(|tok| !listed.contains(tok))
+                    .collect();
+                let flight_took: HashSet<TokenId> = mirror
+                    .flights
+                    .values()
+                    .flat_map(|flight| &flight.took)
+                    .filter(|(_, rec)| rec.place == pid)
+                    .map(|(tok, _)| *tok)
+                    .collect();
+                prop_assert_eq!(
+                    lent,
+                    flight_took,
+                    "lent slots in {:?} must match tokens taken by active flights",
+                    place.name
+                );
+
+                match place.kind {
+                    PlaceKind::Port(subnet) => {
+                        expected_port_count += place.tokens.len();
+                        for &tok in &place.tokens {
+                            let rec = mirror.port_tokens.get(&(subnet, tok));
+                            prop_assert!(
+                                rec.is_some_and(|r| r.place == pid),
+                                "port token ({subnet:?}, {tok:?}) missing or wrong place"
+                            );
+                        }
+                    }
+                    _ => {
+                        expected_own_count += place.tokens.len();
+                        for &tok in &place.tokens {
+                            let rec = mirror.tokens.get(&tok);
+                            prop_assert!(
+                                rec.is_some_and(|r| r.place == pid),
+                                "own token {tok:?} missing or wrong place"
+                            );
+                        }
+                    }
+                }
+
+                let expected_out: u32 = if place.capacity.is_some() {
+                    u32::try_from(
+                        mirror
+                            .flights
+                            .values()
+                            .flat_map(|f| &f.out_of)
+                            .filter(|&&p| p == pid)
+                            .count(),
+                    )
+                    .expect("small count")
+                } else {
+                    0
+                };
+                let expected_coming: u32 = mirror
+                    .flights
+                    .values()
+                    .flat_map(|f| &f.limits.room_reserved)
+                    .filter(|r| r.place == LimitPlace::Own(pid))
+                    .map(|r| r.room)
+                    .sum();
+                prop_assert_eq!(
+                    place.holding.out,
+                    expected_out,
+                    "holding.out mismatch on {:?}",
+                    place.name
+                );
+                prop_assert_eq!(
+                    place.holding.coming,
+                    expected_coming,
+                    "holding.coming mismatch on {:?}",
+                    place.name
+                );
+            }
+
+            prop_assert_eq!(mirror.tokens.len(), expected_own_count);
+            prop_assert_eq!(mirror.port_tokens.len(), expected_port_count);
+
+            for (&tok, rec) in &mirror.tokens {
+                let place = mirror.place(rec.place);
+                prop_assert!(
+                    place.is_some_and(|p| {
+                        p.tokens.contains(&tok) && !matches!(p.kind, PlaceKind::Port(_))
+                    }),
+                    "tokens entry {tok:?} not listed in its own place {:?}",
+                    rec.place
+                );
+            }
+            for (&(subnet, tok), rec) in &mirror.port_tokens {
+                let place = mirror.place(rec.place);
+                prop_assert!(
+                    place.is_some_and(|p| {
+                        p.tokens.contains(&tok) && p.kind == PlaceKind::Port(subnet)
+                    }),
+                    "port_tokens entry ({subnet:?}, {tok:?}) not listed in its port {:?}",
+                    rec.place
+                );
+            }
+
+            let mut expected_carriers: HashMap<String, (PlaceId, TokenId)> = HashMap::new();
+            for (&tok, rec) in &mirror.tokens {
+                for net in rec.nets.iter().flatten() {
+                    if !net.nested_id.is_empty() {
+                        expected_carriers.insert(net.nested_id.clone(), (rec.place, tok));
+                    }
+                }
+            }
+            for (&(_, tok), rec) in &mirror.port_tokens {
+                for net in rec.nets.iter().flatten() {
+                    if !net.nested_id.is_empty() {
+                        expected_carriers.insert(net.nested_id.clone(), (rec.place, tok));
+                    }
+                }
+            }
+            prop_assert_eq!(&mirror.carriers, &expected_carriers);
+
+            for (idx, tr) in mirror.transitions.iter().enumerate() {
+                let tid = TransitionId::new(u32::try_from(idx).expect("small topology"));
+                let active = mirror
+                    .flights
+                    .values()
+                    .any(|f| f.transition == tid && !f.waits());
+                prop_assert_eq!(tr.in_flight, active, "in_flight mismatch on {:?}", tr.name);
+            }
+            for flight in mirror.flights.values() {
+                prop_assert!(
+                    !(flight.reserved && flight.between_tries),
+                    "flight cannot be both reserved and between_tries"
+                );
+            }
+            prop_assert_eq!(
+                mirror.in_flight_count() + mirror.reserved_count() + mirror.between_tries_count(),
+                mirror.flights.len()
+            );
+
+            for (&(place, tok), vec) in &mirror.holders {
+                prop_assert!(!vec.is_empty(), "empty holder vec for ({place:?}, {tok:?})");
+                let mut seen: HashSet<(u64, Option<&str>)> = HashSet::new();
+                for h in vec {
+                    prop_assert!(
+                        seen.insert((h.firing, h.nested_id.as_deref())),
+                        "duplicate holder {h:?} on ({place:?}, {tok:?})"
+                    );
+                }
+            }
+
+            Ok(())
+        }
+
+        fn model_mirror() -> Mirror {
+            let state_json = state_of(
+                "model",
+                0,
+                json!({
+                    "places": [
+                        {
+                            "name": "A",
+                            "type_name": "Item",
+                            "serializable": true,
+                            "capacity": 4,
+                            "minimum": 1,
+                            "keys": [{"name": "k0", "kind": "whole"}]
+                        },
+                        {
+                            "name": "B",
+                            "type_name": "Box",
+                            "serializable": false,
+                            "nested": true,
+                            "stepping": "inner_first",
+                            "capacity": 3,
+                            "keys": [{"name": "k1", "kind": "string"}]
+                        },
+                        {
+                            "name": "S",
+                            "type_name": "Sub",
+                            "subnet": true,
+                            "stepping": "inner_first",
+                            "ports": [{
+                                "name": "P",
+                                "type_name": "Item",
+                                "serializable": true,
+                                "port": true,
+                                "capacity": 3
+                            }]
+                        }
+                    ],
+                    "tie_break": "first_declared",
+                    "transitions": [
+                        transition_with("T", json!({
+                            "waits_for_launch": false,
+                            "tries": 2,
+                            "wait_between_tries": {"function": "after", "length": 0.0}
+                        })),
+                        transition_with("U", json!({
+                            "waits_for_launch": true,
+                            "tries": 1
+                        }))
+                    ],
+                    "arcs": [
+                        {
+                            "name": "a",
+                            "place": "A",
+                            "transition": "T",
+                            "direction": "in",
+                            "does": "take"
+                        },
+                        {
+                            "name": "r",
+                            "place": "B",
+                            "transition": "T",
+                            "direction": "in",
+                            "does": "read"
+                        },
+                        {
+                            "name": "b",
+                            "place": "B",
+                            "transition": "T",
+                            "direction": "out",
+                            "count": 1
+                        },
+                        {
+                            "name": "p",
+                            "place": "S",
+                            "port": "P",
+                            "transition": "T",
+                            "direction": "out",
+                            "count": 1
+                        },
+                        {
+                            "name": "a",
+                            "place": "A",
+                            "transition": "U",
+                            "direction": "in",
+                            "does": "take"
+                        },
+                        {
+                            "name": "p",
+                            "place": "S",
+                            "port": "P",
+                            "transition": "U",
+                            "direction": "in",
+                            "does": "take"
+                        },
+                        {
+                            "name": "a_out",
+                            "place": "A",
+                            "transition": "U",
+                            "direction": "out",
+                            "count": 1
+                        }
+                    ]
+                }),
+                json!({
+                    "A": {
+                        "count": 2,
+                        "out": 0,
+                        "coming": 0,
+                        "tokens": [
+                            {"id": "1", "label": "t1", "keys": {"k0": 1}},
+                            {"id": "2", "label": "t2", "keys": {"k0": 2}}
+                        ]
+                    },
+                    "B": {
+                        "count": 1,
+                        "out": 0,
+                        "coming": 0,
+                        "tokens": [{
+                            "id": "3",
+                            "label": "t3",
+                            "keys": {"k1": "init"},
+                            "nets": [{"name": "inner", "nested_id": "n1", "path": [], "count": 2}]
+                        }]
+                    },
+                    "S": {
+                        "subnet": {
+                            "nested_id": "sub1",
+                            "path": [{"place": "S"}],
+                            "template": "Sub",
+                            "count": 1
+                        },
+                        "ports": {
+                            "P": {
+                                "count": 1,
+                                "out": 0,
+                                "coming": 0,
+                                "tokens": [{"id": "1001", "label": "p1"}]
+                            }
+                        }
+                    }
+                }),
+            );
+            let state: State = wire::decode("get_state", state_json).expect("state reads");
+            Mirror::from_state(state).expect("mirror builds")
+        }
+
+        #[derive(Debug, Clone)]
+        enum MirrorOp {
+            Added {
+                place_idx: usize,
+                key_val: i64,
+            },
+            Removed {
+                place_idx: usize,
+                pick: usize,
+                unknown: bool,
+            },
+            Mutated {
+                place_idx: usize,
+                pick: usize,
+                unknown: bool,
+            },
+            Reserved {
+                use_u: bool,
+                room: u32,
+            },
+            LaunchedNew {
+                use_u: bool,
+                room: u32,
+            },
+            LaunchedReserved {
+                pick: usize,
+            },
+            TryFailed {
+                pick: usize,
+                abandoned: bool,
+            },
+            TryLaunched {
+                pick: usize,
+            },
+            Landed {
+                pick: usize,
+                pass_on: bool,
+            },
+            Failed {
+                pick: usize,
+                abandoned: bool,
+            },
+            FunctionReturned {
+                pick: usize,
+            },
+            Enabled {
+                deg_t: u32,
+                wait_t: bool,
+                firable_t: bool,
+                deg_u: u32,
+                firable_u: bool,
+            },
+            Switched {
+                use_u: bool,
+                on: bool,
+            },
+            Heartbeat {
+                reserved: u64,
+                in_flight: u64,
+                between_tries: u64,
+                abandoned: u64,
+            },
+            InstallPage {
+                place_idx: usize,
+                drop_first: bool,
+                add_fresh: bool,
+                with_net: bool,
+            },
+            StaleVersion {
+                back: u64,
+            },
+            VersionGap {
+                skip: u64,
+            },
+            UnknownPlace,
+            UnknownTransition,
+            UnknownRoomPlace,
+            BadTokenId,
+        }
+
+        fn mirror_op_strategy() -> impl Strategy<Value = MirrorOp> {
+            prop_oneof![
+                (0usize..3, -10i64..10)
+                    .prop_map(|(place_idx, key_val)| MirrorOp::Added { place_idx, key_val }),
+                (0usize..3, 0usize..4, any::<bool>()).prop_map(|(place_idx, pick, unknown)| {
+                    MirrorOp::Removed {
+                        place_idx,
+                        pick,
+                        unknown,
+                    }
+                }),
+                (0usize..3, 0usize..4, any::<bool>()).prop_map(|(place_idx, pick, unknown)| {
+                    MirrorOp::Mutated {
+                        place_idx,
+                        pick,
+                        unknown,
+                    }
+                }),
+                (any::<bool>(), 0u32..3)
+                    .prop_map(|(use_u, room)| MirrorOp::Reserved { use_u, room }),
+                (any::<bool>(), 0u32..3)
+                    .prop_map(|(use_u, room)| MirrorOp::LaunchedNew { use_u, room }),
+                (0usize..4).prop_map(|pick| MirrorOp::LaunchedReserved { pick }),
+                (0usize..4, any::<bool>())
+                    .prop_map(|(pick, abandoned)| MirrorOp::TryFailed { pick, abandoned }),
+                (0usize..4).prop_map(|pick| MirrorOp::TryLaunched { pick }),
+                (0usize..4, any::<bool>())
+                    .prop_map(|(pick, pass_on)| MirrorOp::Landed { pick, pass_on }),
+                (0usize..4, any::<bool>())
+                    .prop_map(|(pick, abandoned)| MirrorOp::Failed { pick, abandoned }),
+                (0usize..4).prop_map(|pick| MirrorOp::FunctionReturned { pick }),
+                (
+                    0u32..3,
+                    any::<bool>(),
+                    any::<bool>(),
+                    0u32..3,
+                    any::<bool>()
+                )
+                    .prop_map(|(deg_t, wait_t, firable_t, deg_u, firable_u)| {
+                        MirrorOp::Enabled {
+                            deg_t,
+                            wait_t,
+                            firable_t,
+                            deg_u,
+                            firable_u,
+                        }
+                    }),
+                (any::<bool>(), any::<bool>())
+                    .prop_map(|(use_u, on)| MirrorOp::Switched { use_u, on }),
+                (0u64..4, 0u64..4, 0u64..4, 0u64..4).prop_map(
+                    |(reserved, in_flight, between_tries, abandoned)| MirrorOp::Heartbeat {
+                        reserved,
+                        in_flight,
+                        between_tries,
+                        abandoned,
+                    }
+                ),
+                (0usize..3, any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+                    |(place_idx, drop_first, add_fresh, with_net)| MirrorOp::InstallPage {
+                        place_idx,
+                        drop_first,
+                        add_fresh,
+                        with_net,
+                    }
+                ),
+                (0u64..4).prop_map(|back| MirrorOp::StaleVersion { back }),
+                (0u64..8).prop_map(|skip| MirrorOp::VersionGap { skip }),
+                Just(MirrorOp::UnknownPlace),
+                Just(MirrorOp::UnknownTransition),
+                Just(MirrorOp::UnknownRoomPlace),
+                Just(MirrorOp::BadTokenId),
+            ]
+        }
+
+        const PLACE_A: PlaceId = PlaceId::new(0);
+        const PLACE_B: PlaceId = PlaceId::new(1);
+        const PLACE_P: PlaceId = PlaceId::new(3);
+        const TOKEN_PLACES: [PlaceId; 3] = [PLACE_A, PLACE_B, PLACE_P];
+
+        fn place_wire_fields(pid: PlaceId) -> (&'static str, Option<&'static str>) {
+            if pid == PLACE_A {
+                ("A", None)
+            } else if pid == PLACE_B {
+                ("B", None)
+            } else {
+                ("S", Some("P"))
+            }
+        }
+
+        fn build_firing_inputs(
+            mirror: &Mirror,
+            use_u: bool,
+            room: u32,
+        ) -> (&'static str, Vec<Value>, Vec<Value>) {
+            let mut tokens = Vec::new();
+            let mut room_reserved = Vec::new();
+            if !use_u {
+                if let Some(&tok) = mirror.place(PLACE_A).and_then(|p| p.tokens.front()) {
+                    tokens.push(json!({
+                        "arc": "a",
+                        "place": "A",
+                        "id": tok.get().to_string(),
+                        "does": "take"
+                    }));
+                }
+                if let Some(&tok) = mirror.place(PLACE_B).and_then(|p| p.tokens.front()) {
+                    tokens.push(json!({
+                        "arc": "r",
+                        "place": "B",
+                        "id": tok.get().to_string(),
+                        "does": "read"
+                    }));
+                }
+                if room > 0 {
+                    room_reserved.push(json!({"place": "B", "room": room}));
+                }
+                ("T", tokens, room_reserved)
+            } else {
+                if let Some(&tok) = mirror.place(PLACE_A).and_then(|p| p.tokens.front()) {
+                    tokens.push(json!({
+                        "arc": "a",
+                        "place": "A",
+                        "id": tok.get().to_string(),
+                        "does": "take"
+                    }));
+                }
+                if let Some(&tok) = mirror.place(PLACE_P).and_then(|p| p.tokens.front()) {
+                    tokens.push(json!({
+                        "arc": "p",
+                        "place": "S",
+                        "port": "P",
+                        "id": tok.get().to_string(),
+                        "does": "take"
+                    }));
+                }
+                if room > 0 {
+                    room_reserved.push(json!({"place": "A", "room": room}));
+                }
+                ("U", tokens, room_reserved)
+            }
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(64))]
+
+            #[test]
+            fn mirror_stateful_notifications_preserve_invariants(
+                ops in prop::collection::vec(mirror_op_strategy(), 0..48)
+            ) {
+                let mut mirror = model_mirror();
+                let mut next_own_token = 10u64;
+                let mut next_port_token = 1010u64;
+                let mut next_firing = 1u64;
+                let mut next_nested = 10u64;
+
+                assert_mirror_invariants(&mirror)?;
+
+                for op in ops {
+                    match op {
+                        MirrorOp::Added { place_idx, key_val } => {
+                            let pid = TOKEN_PLACES[place_idx % 3];
+                            let (place_name, port) = place_wire_fields(pid);
+                            let id = if pid == PLACE_P {
+                                let id = next_port_token;
+                                next_port_token += 1;
+                                id
+                            } else {
+                                let id = next_own_token;
+                                next_own_token += 1;
+                                id
+                            };
+                            let mut params = json!({
+                                "place": place_name,
+                                "id": id.to_string(),
+                                "label": format!("tok-{id}"),
+                            });
+                            if let Some(port) = port {
+                                params["port"] = json!(port);
+                            }
+                            if pid == PLACE_A {
+                                params["keys"] = json!({"k0": key_val});
+                            } else if pid == PLACE_B {
+                                params["keys"] = json!({"k1": "val"});
+                            }
+                            let v = mirror.marking_version + 1;
+                            let res = mirror.apply(told("added", v, params));
+                            prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            prop_assert_eq!(mirror.marking_version, v);
+                        }
+                        MirrorOp::Removed {
+                            place_idx,
+                            pick,
+                            unknown,
+                        } => {
+                            let pid = TOKEN_PLACES[place_idx % 3];
+                            let (place_name, port) = place_wire_fields(pid);
+                            let existing = mirror.tokens_of(pid);
+                            let (id_str, expect_unknown) = if unknown || existing.is_empty() {
+                                ("999999".to_string(), true)
+                            } else {
+                                (existing[pick % existing.len()].get().to_string(), false)
+                            };
+                            let mut params = json!({"place": place_name, "id": id_str});
+                            if let Some(port) = port {
+                                params["port"] = json!(port);
+                            }
+                            let v = mirror.marking_version + 1;
+                            let res = mirror.apply(told("removed", v, params));
+                            if expect_unknown {
+                                prop_assert!(matches!(res, Err(Gap::UnknownTokens(_))));
+                            } else {
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                            prop_assert_eq!(mirror.marking_version, v);
+                        }
+                        MirrorOp::Mutated {
+                            place_idx,
+                            pick,
+                            unknown,
+                        } => {
+                            let pid = TOKEN_PLACES[place_idx % 3];
+                            let (place_name, port) = place_wire_fields(pid);
+                            let existing = mirror.tokens_of(pid);
+                            let (id_str, expect_unknown) = if unknown || existing.is_empty() {
+                                ("999999".to_string(), true)
+                            } else {
+                                (existing[pick % existing.len()].get().to_string(), false)
+                            };
+                            let mut params = json!({
+                                "place": place_name,
+                                "id": id_str,
+                                "label": "mutated",
+                            });
+                            if let Some(port) = port {
+                                params["port"] = json!(port);
+                            }
+                            if pid == PLACE_A {
+                                params["keys"] = json!({"k0": 42});
+                            } else if pid == PLACE_B {
+                                params["keys"] = json!({"k1": "updated"});
+                            }
+                            let v = mirror.marking_version + 1;
+                            let res = mirror.apply(told("mutated", v, params));
+                            if expect_unknown {
+                                prop_assert!(matches!(res, Err(Gap::UnknownTokens(_))));
+                            } else {
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                            prop_assert_eq!(mirror.marking_version, v);
+                        }
+                        MirrorOp::Reserved { use_u, room } => {
+                            let (t_name, tokens, room_reserved) =
+                                build_firing_inputs(&mirror, use_u, room);
+                            let firing = next_firing;
+                            next_firing += 1;
+                            let v = mirror.marking_version + 1;
+                            let res = mirror.apply(told(
+                                "reserved",
+                                v,
+                                json!({
+                                    "firing": firing,
+                                    "transition": t_name,
+                                    "reserved_at": "2026-12-08T10:00:00.000Z",
+                                    "tokens": tokens,
+                                    "room_reserved": room_reserved,
+                                }),
+                            ));
+                            prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            prop_assert_eq!(mirror.marking_version, v);
+                        }
+                        MirrorOp::LaunchedNew { use_u, room } => {
+                            let (t_name, tokens, room_reserved) =
+                                build_firing_inputs(&mirror, use_u, room);
+                            let firing = next_firing;
+                            next_firing += 1;
+                            let v = mirror.marking_version + 1;
+                            let res = mirror.apply(told(
+                                "launched",
+                                v,
+                                json!({
+                                    "firing": firing,
+                                    "transition": t_name,
+                                    "launched_at": "2026-12-08T10:00:00.000Z",
+                                    "tokens": tokens,
+                                    "room_reserved": room_reserved,
+                                }),
+                            ));
+                            prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            prop_assert_eq!(mirror.marking_version, v);
+                        }
+                        MirrorOp::LaunchedReserved { pick } => {
+                            let mut reserved: Vec<(u64, String)> = mirror
+                                .flights
+                                .iter()
+                                .filter(|(_, f)| f.reserved)
+                                .map(|(id, f)| {
+                                    (
+                                        id.get(),
+                                        mirror.transitions[f.transition.index() as usize]
+                                            .name
+                                            .clone(),
+                                    )
+                                })
+                                .collect();
+                            reserved.sort_by_key(|(id, _)| *id);
+                            if !reserved.is_empty() {
+                                let (firing, t_name) = &reserved[pick % reserved.len()];
+                                let v = mirror.marking_version + 1;
+                                let res = mirror.apply(told(
+                                    "launched",
+                                    v,
+                                    json!({
+                                        "firing": firing,
+                                        "transition": t_name,
+                                        "launched_at": "2026-12-08T10:00:01.000Z",
+                                    }),
+                                ));
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                        }
+                        MirrorOp::TryFailed { pick, abandoned } => {
+                            let mut flying: Vec<(u64, String, u32)> = mirror
+                                .flights
+                                .iter()
+                                .filter(|(_, f)| !f.waits())
+                                .map(|(id, f)| {
+                                    (
+                                        id.get(),
+                                        mirror.transitions[f.transition.index() as usize]
+                                            .name
+                                            .clone(),
+                                        f.try_number,
+                                    )
+                                })
+                                .collect();
+                            flying.sort_by_key(|(id, ..)| *id);
+                            if !flying.is_empty() {
+                                let (firing, t_name, try_number) = &flying[pick % flying.len()];
+                                let v = mirror.marking_version + 1;
+                                let res = mirror.apply(told(
+                                    "try_failed",
+                                    v,
+                                    json!({
+                                        "firing": firing,
+                                        "transition": t_name,
+                                        "try_number": try_number,
+                                        "kind": if abandoned { "timed_out" } else { "body" },
+                                        "error": "retry",
+                                        "next_try_at": "2026-12-08T10:00:02.000Z",
+                                        "abandoned": abandoned,
+                                    }),
+                                ));
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                        }
+                        MirrorOp::TryLaunched { pick } => {
+                            let mut between: Vec<(u64, String, u32)> = mirror
+                                .flights
+                                .iter()
+                                .filter(|(_, f)| f.between_tries)
+                                .map(|(id, f)| {
+                                    (
+                                        id.get(),
+                                        mirror.transitions[f.transition.index() as usize]
+                                            .name
+                                            .clone(),
+                                        f.try_number,
+                                    )
+                                })
+                                .collect();
+                            between.sort_by_key(|(id, ..)| *id);
+                            if !between.is_empty() {
+                                let (firing, t_name, try_number) = &between[pick % between.len()];
+                                let v = mirror.marking_version + 1;
+                                let res = mirror.apply(told(
+                                    "try_launched",
+                                    v,
+                                    json!({
+                                        "firing": firing,
+                                        "transition": t_name,
+                                        "try_number": try_number.saturating_add(1),
+                                        "launched_at": "2026-12-08T10:00:03.000Z",
+                                    }),
+                                ));
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                        }
+                        MirrorOp::Landed { pick, pass_on } => {
+                            let mut flying: Vec<(FiringId, TransitionId)> = mirror
+                                .flights
+                                .iter()
+                                .filter(|(_, f)| !f.waits())
+                                .map(|(id, f)| (*id, f.transition))
+                                .collect();
+                            flying.sort_by_key(|(id, _)| id.get());
+                            if !flying.is_empty() {
+                                let (fid, tid) = flying[pick % flying.len()];
+                                let t_name =
+                                    mirror.transitions[tid.index() as usize].name.clone();
+                                let took_a = mirror.flights[&fid]
+                                    .took
+                                    .iter()
+                                    .find(|(_, rec)| rec.place == PLACE_A)
+                                    .map(|(tok, _)| tok.get());
+                                let produced = if tid.index() == 0 {
+                                    let b_id = if pass_on {
+                                        took_a.unwrap_or_else(|| {
+                                            let id = next_own_token;
+                                            next_own_token += 1;
+                                            id
+                                        })
+                                    } else {
+                                        let id = next_own_token;
+                                        next_own_token += 1;
+                                        id
+                                    };
+                                    let p_id = next_port_token;
+                                    next_port_token += 1;
+                                    json!([
+                                        {
+                                            "arc": "b",
+                                            "place": "B",
+                                            "id": b_id.to_string(),
+                                            "label": format!("b-{b_id}")
+                                        },
+                                        {
+                                            "arc": "p",
+                                            "place": "S",
+                                            "port": "P",
+                                            "id": p_id.to_string(),
+                                            "label": format!("p-{p_id}")
+                                        }
+                                    ])
+                                } else {
+                                    let a_id = if pass_on {
+                                        took_a.unwrap_or_else(|| {
+                                            let id = next_own_token;
+                                            next_own_token += 1;
+                                            id
+                                        })
+                                    } else {
+                                        let id = next_own_token;
+                                        next_own_token += 1;
+                                        id
+                                    };
+                                    json!([{
+                                        "arc": "a_out",
+                                        "place": "A",
+                                        "id": a_id.to_string(),
+                                        "label": format!("a-{a_id}")
+                                    }])
+                                };
+                                let v = mirror.marking_version + 1;
+                                let res = mirror.apply(told(
+                                    "landed",
+                                    v,
+                                    json!({
+                                        "firing": fid.get(),
+                                        "transition": t_name,
+                                        "produced": produced,
+                                        "duration_ms": 1.0,
+                                    }),
+                                ));
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                        }
+                        MirrorOp::Failed { pick, abandoned } => {
+                            let mut all_flights: Vec<(FiringId, TransitionId)> = mirror
+                                .flights
+                                .iter()
+                                .map(|(id, f)| (*id, f.transition))
+                                .collect();
+                            all_flights.sort_by_key(|(id, _)| id.get());
+                            if !all_flights.is_empty() {
+                                let (fid, tid) = all_flights[pick % all_flights.len()];
+                                let t_name =
+                                    mirror.transitions[tid.index() as usize].name.clone();
+                                let put_back: Vec<Value> = mirror.flights[&fid]
+                                    .took
+                                    .iter()
+                                    .map(|(tok, rec)| {
+                                        if rec.place == PLACE_P {
+                                            json!({
+                                                "arc": "p",
+                                                "place": "S",
+                                                "port": "P",
+                                                "id": tok.get().to_string(),
+                                            })
+                                        } else {
+                                            json!({
+                                                "arc": "a",
+                                                "place": "A",
+                                                "id": tok.get().to_string(),
+                                            })
+                                        }
+                                    })
+                                    .collect();
+                                let v = mirror.marking_version + 1;
+                                let res = mirror.apply(told(
+                                    "failed",
+                                    v,
+                                    json!({
+                                        "firing": fid.get(),
+                                        "transition": t_name,
+                                        "kind": if abandoned { "timed_out" } else { "body" },
+                                        "error": "boom",
+                                        "put_back": put_back,
+                                        "abandoned": abandoned,
+                                    }),
+                                ));
+                                prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            }
+                        }
+                        MirrorOp::FunctionReturned { pick } => {
+                            if !mirror.abandoned.is_empty() {
+                                let ab = &mirror.abandoned[pick % mirror.abandoned.len()];
+                                let firing = ab.firing.get();
+                                let t_name = mirror.transitions[ab.transition.index() as usize]
+                                    .name
+                                    .clone();
+                                let v = mirror.marking_version + 1;
+                                let res = mirror.apply(told(
+                                    "function_returned",
+                                    v,
+                                    json!({
+                                        "firing": firing,
+                                        "transition": t_name,
+                                    }),
+                                ));
+                                prop_assert_eq!(res, Ok(Applied { queued: 0 }));
+                            }
+                        }
+                        MirrorOp::Enabled {
+                            deg_t,
+                            wait_t,
+                            firable_t,
+                            deg_u,
+                            firable_u,
+                        } => {
+                            let stamp_before = mirror.enabled_stamp;
+                            let mut changes = BTreeMap::new();
+                            changes.insert(
+                                "T".to_string(),
+                                Enabling {
+                                    enabling_degree: deg_t,
+                                    waiting_for_free_token: wait_t,
+                                    firable: firable_t,
+                                    ..Enabling::default()
+                                },
+                            );
+                            changes.insert(
+                                "U".to_string(),
+                                Enabling {
+                                    enabling_degree: deg_u,
+                                    waiting_for_free_token: false,
+                                    firable: firable_u,
+                                    ..Enabling::default()
+                                },
+                            );
+                            changes.insert("Unknown".to_string(), Enabling::default());
+                            mirror.apply_enabled(&changes, None);
+                            prop_assert_eq!(mirror.enabled_stamp, stamp_before + 1);
+                            prop_assert_eq!(
+                                mirror.enabled().contains(&TransitionId::new(0)),
+                                deg_t > 0 || wait_t
+                            );
+                            prop_assert_eq!(
+                                mirror.enabled().contains(&TransitionId::new(1)),
+                                deg_u > 0
+                            );
+                        }
+                        MirrorOp::Switched { use_u, on } => {
+                            let tid = TransitionId::new(u32::from(use_u));
+                            let idx = tid.index() as usize;
+                            let t_name = mirror.transitions[idx].name.clone();
+                            let v = mirror.marking_version + 1;
+                            let res = mirror.apply(told(
+                                "switched",
+                                v,
+                                json!({
+                                    "transition": t_name,
+                                    "switched_on": on,
+                                }),
+                            ));
+                            prop_assert_eq!(res, Ok(Applied { queued: 1 }));
+                            prop_assert_eq!(mirror.transitions[idx].switched_on, on);
+                        }
+                        MirrorOp::Heartbeat {
+                            reserved,
+                            in_flight,
+                            between_tries,
+                            abandoned,
+                        } => {
+                            let beat = Heartbeat::of(
+                                (reserved, in_flight, between_tries),
+                                abandoned,
+                                None,
+                                mirror.marking_version,
+                            );
+                            mirror.set_heartbeat(beat);
+                            prop_assert!(mirror.last_heartbeat.is_some());
+                        }
+                        MirrorOp::InstallPage {
+                            place_idx,
+                            drop_first,
+                            add_fresh,
+                            with_net,
+                        } => {
+                            let pid = TOKEN_PLACES[place_idx % 3];
+                            let (place_name, port) = place_wire_fields(pid);
+                            let mut current = mirror.tokens_of(pid);
+                            if drop_first && !current.is_empty() {
+                                current.remove(0);
+                            }
+                            let mut page_tokens: Vec<wire::Token> = current
+                                .iter()
+                                .map(|&tok| {
+                                    let keys = mirror.keys(pid, tok).map(|ks| {
+                                        ks.iter()
+                                            .map(|(k, v)| (k.to_string(), v.clone()))
+                                            .collect()
+                                    });
+                                    wire::Token {
+                                        id: tok.get().to_string(),
+                                        label: mirror.label(pid, tok).unwrap_or_default(),
+                                        fill: mirror.fill(pid, tok).map(str::to_string),
+                                        type_name: None,
+                                        nets: mirror.inner_nets(pid, tok).map(<[NetRef]>::to_vec),
+                                        keys,
+                                        held_by: mirror.holders_of(pid, tok).to_vec(),
+                                    }
+                                })
+                                .collect();
+                            if add_fresh {
+                                let fresh_id = if pid == PLACE_P {
+                                    let id = next_port_token;
+                                    next_port_token += 1;
+                                    id
+                                } else {
+                                    let id = next_own_token;
+                                    next_own_token += 1;
+                                    id
+                                };
+                                let nets = if with_net {
+                                    let nid = next_nested;
+                                    next_nested += 1;
+                                    Some(vec![NetRef {
+                                        name: "inner".to_string(),
+                                        nested_id: format!("n{nid}"),
+                                        count: 1,
+                                        ..NetRef::default()
+                                    }])
+                                } else {
+                                    None
+                                };
+                                let keys = if pid == PLACE_A {
+                                    Some(BTreeMap::from([("k0".to_string(), KeyValue::Int(7))]))
+                                } else if pid == PLACE_B {
+                                    Some(BTreeMap::from([(
+                                        "k1".to_string(),
+                                        KeyValue::Str("paged".to_string()),
+                                    )]))
+                                } else {
+                                    None
+                                };
+                                page_tokens.push(wire::Token {
+                                    id: fresh_id.to_string(),
+                                    label: format!("page-{fresh_id}"),
+                                    fill: None,
+                                    type_name: None,
+                                    nets,
+                                    keys,
+                                    held_by: Vec::new(),
+                                });
+                            }
+                            let page = PlaceTokens {
+                                place: place_name.to_string(),
+                                port: port.map(str::to_string),
+                                marking_version: mirror.marking_version,
+                                count: page_tokens.len() + 1,
+                                offset: 0,
+                                limit: 200,
+                                tokens: page_tokens,
+                                matching: None,
+                                has_more: true,
+                                path: None,
+                                nested_id: None,
+                            };
+                            mirror.install_page(pid, page);
+                        }
+                        MirrorOp::StaleVersion { back } => {
+                            let stale = mirror.marking_version.saturating_sub(back);
+                            let before = snapshot(&mirror);
+                            let res = mirror.apply(told(
+                                "added",
+                                stale,
+                                json!({"place": "A", "id": "888888", "label": "stale"}),
+                            ));
+                            prop_assert_eq!(res, Ok(Applied { queued: 0 }));
+                            prop_assert_eq!(snapshot(&mirror), before);
+                        }
+                        MirrorOp::VersionGap { skip } => {
+                            let expected = mirror.marking_version + 1;
+                            let got = expected + 1 + skip;
+                            let before = snapshot(&mirror);
+                            let res = mirror.apply(told(
+                                "added",
+                                got,
+                                json!({"place": "A", "id": "888889", "label": "gap"}),
+                            ));
+                            prop_assert_eq!(res, Err(Gap::Version { expected, got }));
+                            prop_assert_eq!(snapshot(&mirror), before);
+                        }
+                        MirrorOp::UnknownPlace => {
+                            let v = mirror.marking_version + 1;
+                            let before = snapshot(&mirror);
+                            let res = mirror.apply(told(
+                                "added",
+                                v,
+                                json!({"place": "Nowhere", "id": "888890", "label": "bad"}),
+                            ));
+                            prop_assert!(matches!(res, Err(Gap::UnknownName(_))));
+                            prop_assert_eq!(snapshot(&mirror), before);
+                        }
+                        MirrorOp::UnknownTransition => {
+                            let v = mirror.marking_version + 1;
+                            let before = snapshot(&mirror);
+                            let res = mirror.apply(told(
+                                "switched",
+                                v,
+                                json!({"transition": "NoSuchTrans", "switched_on": false}),
+                            ));
+                            prop_assert!(matches!(res, Err(Gap::UnknownName(_))));
+                            prop_assert_eq!(snapshot(&mirror), before);
+                        }
+                        MirrorOp::UnknownRoomPlace => {
+                            let v = mirror.marking_version + 1;
+                            let before = snapshot(&mirror);
+                            let res = mirror.apply(told(
+                                "launched",
+                                v,
+                                json!({
+                                    "firing": 999999,
+                                    "transition": "T",
+                                    "launched_at": "2026-12-08T10:00:00.000Z",
+                                    "tokens": [],
+                                    "room_reserved": [{"place": "Nowhere", "room": 1}],
+                                }),
+                            ));
+                            prop_assert!(matches!(res, Err(Gap::UnknownName(_))));
+                            prop_assert_eq!(snapshot(&mirror), before);
+                        }
+                        MirrorOp::BadTokenId => {
+                            let v = mirror.marking_version + 1;
+                            let before = snapshot(&mirror);
+                            let res = mirror.apply(told(
+                                "added",
+                                v,
+                                json!({"place": "A", "id": "not-a-number", "label": "bad"}),
+                            ));
+                            prop_assert!(matches!(res, Err(Gap::BadId(_))));
+                            prop_assert_eq!(snapshot(&mirror), before);
+                        }
+                    }
+                    assert_mirror_invariants(&mirror)?;
+                }
+            }
+        }
+
+        // ---- 3. Mirror::filter_json <-> wire::Filter::read round-trip -------
+
+        fn key_name_strategy() -> impl Strategy<Value = String> {
+            prop::sample::select(vec!["k0", "k1", "k2"]).prop_map(str::to_string)
+        }
+
+        fn param_name_strategy() -> impl Strategy<Value = String> {
+            prop::sample::select(vec!["p0", "p1", "p2"]).prop_map(str::to_string)
+        }
+
+        fn custom_fn_name_strategy() -> impl Strategy<Value = String> {
+            prop::sample::select(vec!["custom_a", "custom_b", "even_zone"]).prop_map(str::to_string)
+        }
+
+        fn finite_f64_strategy() -> impl Strategy<Value = f64> {
+            prop_oneof![
+                Just(0.0),
+                Just(-0.0),
+                Just(f64::MIN_POSITIVE),
+                Just(-f64::MIN_POSITIVE),
+                Just(f64::MAX),
+                Just(f64::MIN),
+                any::<f64>().prop_filter("finite", |x| x.is_finite()),
+            ]
+        }
+
+        fn any_f64_strategy() -> impl Strategy<Value = f64> {
+            prop_oneof![
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(0.0),
+                Just(-0.0),
+                Just(f64::MAX),
+                Just(f64::MIN),
+                Just(f64::MIN_POSITIVE),
+                Just(f64::EPSILON),
+                prop::num::f64::ANY,
+            ]
+        }
+
+        fn key_value_strategy() -> impl Strategy<Value = KeyValue> {
+            prop_oneof![
+                prop::sample::select(vec!["", "alpha", "beta", "gamma"])
+                    .prop_map(|s| KeyValue::Str(s.to_string())),
+                any::<i64>().prop_map(KeyValue::Int),
+                any::<bool>().prop_map(KeyValue::Bool),
+                finite_f64_strategy().prop_map(KeyValue::Float),
+            ]
+        }
+
+        fn comparison_strategy() -> impl Strategy<Value = petritype::Comparison> {
+            prop::sample::select(petritype::Comparison::ALL.to_vec())
+        }
+
+        fn operand_strategy() -> impl Strategy<Value = Operand> {
+            prop_oneof![
+                key_value_strategy().prop_map(Operand::Value),
+                param_name_strategy().prop_map(Operand::Parameter),
+            ]
+        }
+
+        fn filter_strategy() -> impl Strategy<Value = Filter> {
+            let leaf = prop_oneof![
+                (
+                    key_name_strategy(),
+                    comparison_strategy(),
+                    operand_strategy()
+                )
+                    .prop_map(|(key, comparison, operand)| Filter::Compare {
+                        key,
+                        comparison,
+                        operand,
+                    }),
+                (
+                    key_name_strategy(),
+                    prop::collection::vec(key_value_strategy(), 1..=4),
+                )
+                    .prop_map(|(key, values)| Filter::OneOf { key, values }),
+                key_name_strategy().prop_map(Filter::absent),
+                key_name_strategy().prop_map(Filter::present),
+                custom_fn_name_strategy().prop_map(|name| Filter::function(name, |_: &u32| true)),
+            ];
+            leaf.prop_recursive(3, 16, 4, |inner| {
+                prop::collection::vec(inner, 1..=4).prop_map(Filter::all_of)
+            })
+        }
+
+        fn key_value_within_ulps(a: &KeyValue, b: &KeyValue) -> bool {
+            match (a, b) {
+                (KeyValue::Float(x), KeyValue::Float(y)) => {
+                    (x == &0.0 && y == &0.0)
+                        || (x.is_sign_positive() == y.is_sign_positive()
+                            && x.to_bits().abs_diff(y.to_bits()) <= 8)
+                }
+                _ => a == b,
+            }
+        }
+
+        fn wire_filter_within_ulps(a: &wire::Filter, b: &wire::Filter) -> bool {
+            match (a, b) {
+                (
+                    wire::Filter::Compare {
+                        comparison: c1,
+                        key: k1,
+                        operand: petritype::Operand::Value(v1),
+                    },
+                    wire::Filter::Compare {
+                        comparison: c2,
+                        key: k2,
+                        operand: petritype::Operand::Value(v2),
+                    },
+                ) => c1 == c2 && k1 == k2 && key_value_within_ulps(v1, v2),
+                (
+                    wire::Filter::OneOf {
+                        key: k1,
+                        values: vs1,
+                    },
+                    wire::Filter::OneOf {
+                        key: k2,
+                        values: vs2,
+                    },
+                ) => {
+                    k1 == k2
+                        && vs1.len() == vs2.len()
+                        && vs1
+                            .iter()
+                            .zip(vs2.iter())
+                            .all(|(x, y)| key_value_within_ulps(x, y))
+                }
+                (wire::Filter::AllOf { filters: f1 }, wire::Filter::AllOf { filters: f2 }) => {
+                    f1.len() == f2.len()
+                        && f1
+                            .iter()
+                            .zip(f2.iter())
+                            .all(|(x, y)| wire_filter_within_ulps(x, y))
+                }
+                _ => a == b,
+            }
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn filter_json_round_trips_through_wire_filter_read(filter in filter_strategy()) {
+                let json = Mirror::filter_json(&filter).expect("non-empty filter writes JSON");
+                let read = wire::Filter::read(&json)
+                    .unwrap_or_else(|why| panic!("wire::Filter::read failed for {json}: {why}"));
+                prop_assert_eq!(Mirror::filter_summary(&read), FilterSummary::of(&filter));
+
+                // Round-trip through serialized JSON text as well (`serde_json` without
+                // `float_roundtrip` may drift by a few ULPs on extreme exponents).
+                let text = serde_json::to_string(&json).expect("serializes");
+                let reparsed: Value = serde_json::from_str(&text).expect("parses");
+                let read_text = wire::Filter::read(&reparsed).expect("reads reparsed JSON");
+                prop_assert!(
+                    wire_filter_within_ulps(&read_text, &read),
+                    "text round-trip diverged beyond 8 ULPs: {read_text:?} vs {read:?}"
+                );
+            }
+        }
+
+        // ---- 4. Pure helper properties --------------------------------------
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn control_slider_step_is_always_finite_and_positive_for_finite_range(
+                a in finite_f64_strategy(),
+                b in finite_f64_strategy(),
+                step in prop::option::of(any_f64_strategy()),
+            ) {
+                let (start, stop) = if a <= b { (a, b) } else { (b, a) };
+                let ctrl = wire::Control {
+                    name: "s".to_string(),
+                    label: None,
+                    kind: "slider".to_string(),
+                    node: None,
+                    action: None,
+                    config: Some(wire::ControlConfig {
+                        start: Some(start),
+                        stop: Some(stop),
+                        step,
+                        ..wire::ControlConfig::default()
+                    }),
+                };
+                let info = Mirror::default()
+                    .control(ctrl)
+                    .expect("slider control builds");
+                let ControlKind::Slider {
+                    start: s0,
+                    stop: s1,
+                    step: st,
+                } = info.kind
+                else {
+                    return Err(TestCaseError::fail(format!(
+                        "expected slider, got {:?}",
+                        info.kind
+                    )));
+                };
+                prop_assert_eq!(s0, start);
+                prop_assert_eq!(s1, stop);
+                prop_assert!(
+                    st.is_finite() && st > 0.0,
+                    "slider step must be finite & positive, got {st} for [{start}, {stop}]"
+                );
+                if let Some(given) = step
+                    && given.is_finite()
+                    && given > 0.0
+                {
+                    prop_assert_eq!(st, given);
+                }
+            }
+
+            #[test]
+            fn control_slider_never_panics_on_arbitrary_f64s(
+                start in prop::option::of(any_f64_strategy()),
+                stop in prop::option::of(any_f64_strategy()),
+                step in prop::option::of(any_f64_strategy()),
+            ) {
+                let ctrl = wire::Control {
+                    name: "s".to_string(),
+                    label: None,
+                    kind: "slider".to_string(),
+                    node: None,
+                    action: None,
+                    config: Some(wire::ControlConfig {
+                        start,
+                        stop,
+                        step,
+                        ..wire::ControlConfig::default()
+                    }),
+                };
+                let info = Mirror::default()
+                    .control(ctrl)
+                    .expect("slider control builds");
+                let ControlKind::Slider { step: st, .. } = info.kind else {
+                    return Err(TestCaseError::fail(format!(
+                        "expected slider, got {:?}",
+                        info.kind
+                    )));
+                };
+                prop_assert!(
+                    st.is_finite() && st > 0.0,
+                    "slider step must be finite and positive, got {st}"
+                );
+            }
+
+            #[test]
+            fn net_clock_never_panics_and_validates_simulated_rate(
+                simulated in any::<bool>(),
+                rate in prop::option::of(any_f64_strategy()),
+                valid_now in any::<bool>(),
+                valid_due in prop::option::of(any::<bool>()),
+            ) {
+                let clock = wire::Clock {
+                    kind: if simulated {
+                        wire::ClockKind::Simulated
+                    } else {
+                        wire::ClockKind::Real
+                    },
+                    now: if valid_now {
+                        "2026-12-08T10:00:00.000Z".to_string()
+                    } else {
+                        "not-a-timestamp".to_string()
+                    },
+                    rate,
+                    next_due: valid_due.map(|ok| {
+                        if ok {
+                            "2026-12-08T10:05:00.000Z".to_string()
+                        } else {
+                            "bad-due".to_string()
+                        }
+                    }),
+                };
+                let parsed = net_clock(&clock, std::time::SystemTime::UNIX_EPOCH);
+                if !valid_now {
+                    prop_assert!(parsed.is_none());
+                } else if !simulated {
+                    let c = parsed.expect("real clock with valid now parses");
+                    prop_assert_eq!(c.rate, None);
+                    prop_assert_eq!(c.next_due.is_some(), valid_due == Some(true));
+                } else {
+                    let valid_rate = rate.filter(|r| r.is_finite() && *r >= 0.0);
+                    match valid_rate {
+                        Some(expected_rate) => {
+                            let c = parsed.expect("simulated clock with valid rate parses");
+                            prop_assert_eq!(c.rate, Some(expected_rate));
+                            prop_assert_eq!(c.next_due.is_some(), valid_due == Some(true));
+                        }
+                        None => prop_assert!(parsed.is_none()),
+                    }
+                }
+            }
+
+            #[test]
+            fn real_time_limit_never_panics_on_arbitrary_f64s(seconds in any_f64_strategy()) {
+                let limit = real_time_limit("T", seconds);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    prop_assert!(limit.is_none(), "non-positive or non-finite {seconds} -> None");
+                }
+                if let Some(duration) = limit {
+                    prop_assert!(seconds.is_finite() && seconds > 0.0);
+                    prop_assert_eq!(Duration::try_from_secs_f64(seconds), Ok(duration));
+                }
+            }
+        }
     }
 }

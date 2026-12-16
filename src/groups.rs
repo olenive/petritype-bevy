@@ -329,4 +329,283 @@ mod tests {
         assert_eq!(closed.closed().iter().collect::<Vec<_>>(), ["Rest"]);
         assert_eq!(closed.groups(), ["Eat", "Rest"]);
     }
+
+    mod props {
+        use super::*;
+        use petritype::NetBuilder;
+        use proptest::prelude::*;
+
+        const GROUP_POOL: [&str; 4] = ["Alpha", "Beta", "Gamma", "Delta"];
+        const NAME_POOL: [&str; 6] = ["Alpha", "Beta", "Gamma", "Delta", "Unknown", ""];
+
+        #[derive(Debug, Clone)]
+        enum EpochSpec {
+            Local { net_idx: usize, topology: u64 },
+            Remote { generation: u64, sync: u64 },
+        }
+
+        #[derive(Debug, Clone)]
+        enum ClosedOp {
+            Follow {
+                epoch: EpochSpec,
+                view: Option<u64>,
+                groups: Vec<String>,
+                start: GroupsAtStart,
+            },
+            Toggle(String),
+            Close(String),
+            Open(String),
+            CloseAll,
+            OpenAll,
+        }
+
+        fn groups_strategy() -> BoxedStrategy<Vec<String>> {
+            prop::collection::vec(0usize..GROUP_POOL.len(), 0..=6)
+                .prop_map(|indices| {
+                    let mut out = Vec::new();
+                    for idx in indices {
+                        let name = GROUP_POOL[idx].to_string();
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                    out
+                })
+                .boxed()
+        }
+
+        fn name_strategy() -> BoxedStrategy<String> {
+            (0usize..NAME_POOL.len())
+                .prop_map(|idx| NAME_POOL[idx].to_string())
+                .boxed()
+        }
+
+        fn epoch_strategy() -> BoxedStrategy<EpochSpec> {
+            prop_oneof![
+                (0usize..2, 0u64..2)
+                    .prop_map(|(net_idx, topology)| EpochSpec::Local { net_idx, topology }),
+                (0u64..3, 0u64..5)
+                    .prop_map(|(generation, sync)| EpochSpec::Remote { generation, sync }),
+            ]
+            .boxed()
+        }
+
+        fn start_strategy() -> BoxedStrategy<GroupsAtStart> {
+            prop_oneof![Just(GroupsAtStart::Closed), Just(GroupsAtStart::Open)].boxed()
+        }
+
+        fn closed_op_strategy() -> BoxedStrategy<ClosedOp> {
+            prop_oneof![
+                3 => (
+                    epoch_strategy(),
+                    prop::option::of(1u64..=2),
+                    groups_strategy(),
+                    start_strategy(),
+                )
+                    .prop_map(|(epoch, view, groups, start)| ClosedOp::Follow {
+                        epoch,
+                        view,
+                        groups,
+                        start,
+                    }),
+                2 => name_strategy().prop_map(ClosedOp::Toggle),
+                2 => name_strategy().prop_map(ClosedOp::Close),
+                2 => name_strategy().prop_map(ClosedOp::Open),
+                1 => Just(ClosedOp::CloseAll),
+                1 => Just(ClosedOp::OpenAll),
+            ]
+            .boxed()
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::config(128))]
+
+            #[test]
+            fn closed_groups_stateful_invariants(
+                ops in prop::collection::vec(closed_op_strategy(), 1..=40),
+            ) {
+                let local_ids = [
+                    NetBuilder::new().build().expect("net 0").id(),
+                    NetBuilder::new().build().expect("net 1").id(),
+                ];
+                let mut cg = ClosedGroups::default();
+                let mut prev_net: Option<ShownNet> = None;
+
+                for op in ops {
+                    match op {
+                        ClosedOp::Follow {
+                            epoch,
+                            view,
+                            groups,
+                            start,
+                        } => {
+                            let epoch = match epoch {
+                                EpochSpec::Local { net_idx, topology } => Epoch::Local {
+                                    net: local_ids[net_idx],
+                                    topology,
+                                },
+                                EpochSpec::Remote { generation, sync } => {
+                                    Epoch::Remote { generation, sync }
+                                }
+                            };
+                            let net = shown_net(epoch, view.map(InnerViewId::new));
+                            let same_net = prev_net == Some(net);
+                            let prev_groups = cg.groups().to_vec();
+                            let prev_closed = cg.closed().clone();
+
+                            cg.follow(net, groups.clone(), start);
+                            prop_assert_eq!(cg.groups(), groups.as_slice());
+
+                            if same_net {
+                                for g in &groups {
+                                    if prev_groups.contains(g) {
+                                        prop_assert_eq!(cg.is_closed(g), prev_closed.contains(g));
+                                    } else {
+                                        prop_assert_eq!(
+                                            cg.is_closed(g),
+                                            start == GroupsAtStart::Closed
+                                        );
+                                    }
+                                }
+                            } else {
+                                let expected: BTreeSet<String> = if start == GroupsAtStart::Closed {
+                                    groups.iter().cloned().collect()
+                                } else {
+                                    BTreeSet::new()
+                                };
+                                prop_assert_eq!(cg.closed(), &expected);
+                            }
+                            prev_net = Some(net);
+                        }
+                        ClosedOp::Toggle(name) => {
+                            let before = cg.clone();
+                            let known = before.groups().contains(&name);
+                            cg.toggle(&name);
+                            if known {
+                                prop_assert_eq!(cg.is_closed(&name), !before.is_closed(&name));
+                                let mut twice = cg.clone();
+                                twice.toggle(&name);
+                                prop_assert_eq!(twice, before);
+                            } else {
+                                prop_assert_eq!(&cg, &before);
+                            }
+                        }
+                        ClosedOp::Close(name) => {
+                            let before = cg.clone();
+                            let known = before.groups().contains(&name);
+                            cg.close(&name);
+                            if known {
+                                prop_assert!(cg.is_closed(&name));
+                            } else {
+                                prop_assert_eq!(&cg, &before);
+                            }
+                            let once = cg.clone();
+                            cg.close(&name);
+                            prop_assert_eq!(&cg, &once);
+                        }
+                        ClosedOp::Open(name) => {
+                            cg.open(&name);
+                            prop_assert!(!cg.is_closed(&name));
+                            let once = cg.clone();
+                            cg.open(&name);
+                            prop_assert_eq!(&cg, &once);
+                        }
+                        ClosedOp::CloseAll => {
+                            cg.close_all();
+                            let expected: BTreeSet<String> =
+                                cg.groups().iter().cloned().collect();
+                            prop_assert_eq!(cg.closed(), &expected);
+                        }
+                        ClosedOp::OpenAll => {
+                            cg.open_all();
+                            prop_assert!(cg.closed().is_empty());
+                        }
+                    }
+
+                    // Invariant: closed is always a subset of groups.
+                    for closed_name in cg.closed() {
+                        let in_groups = cg.groups().contains(closed_name);
+                        prop_assert!(in_groups);
+                    }
+                }
+            }
+
+            #[test]
+            fn token_conservation_across_groups_subnets_and_ports(
+                num_groups in 0usize..=3,
+                ordinary in prop::collection::vec((prop::option::of(0usize..3), 0usize..=4), 0..=5),
+                subnets in prop::collection::vec(
+                    (
+                        prop::option::of(0usize..3),
+                        prop::collection::vec(0usize..=4, 1..=3),
+                        0usize..=3,
+                    ),
+                    0..=3,
+                ),
+            ) {
+                let mut b = NetBuilder::new();
+                let group_refs: Vec<_> = (0..num_groups)
+                    .map(|i| b.group(format!("G{i}")))
+                    .collect();
+
+                for (i, (group_opt, token_count)) in ordinary.iter().enumerate() {
+                    let place = b.place::<u32>(format!("P{i}"));
+                    b.seed(place, 0..(*token_count as u32));
+                    if let Some(&g) = group_opt.as_ref().filter(|&&g| g < num_groups) {
+                        b.in_group(group_refs[g], place);
+                    }
+                }
+
+                for (s, (group_opt, port_counts, internal_count)) in subnets.iter().enumerate() {
+                    let mut sub = NetBuilder::new();
+                    for (p, &count) in port_counts.iter().enumerate() {
+                        let port = sub.place::<u32>(format!("Port{p}"));
+                        sub.port(port);
+                        sub.seed(port, 0..(count as u32));
+                    }
+                    let hidden = sub.place::<u32>("Hidden");
+                    sub.seed(hidden, 0..(*internal_count as u32));
+                    let sub_net = sub.build().expect("subnet builds");
+                    let sp = b.subnet_place(format!("Sub{s}"), sub_net);
+                    if let Some(&g) = group_opt.as_ref().filter(|&&g| g < num_groups) {
+                        b.in_group(group_refs[g], sp);
+                    }
+                }
+
+                let net = b.build().expect("outer net builds");
+                let view = NetView::of_local(&net);
+                let places = view.places();
+
+                let grouped_sum: usize = view
+                    .groups()
+                    .iter()
+                    .map(|g| group_count(&view, g))
+                    .sum();
+                let ungrouped: usize = places
+                    .iter()
+                    .filter(|place| place.kind != PlaceKind::Subnet)
+                    .filter(|place| group_of(&places, place).is_none())
+                    .map(|place| view.count(place.id))
+                    .sum();
+                let total_non_subnet: usize = places
+                    .iter()
+                    .filter(|place| place.kind != PlaceKind::Subnet)
+                    .map(|place| view.count(place.id))
+                    .sum();
+
+                prop_assert_eq!(grouped_sum + ungrouped, total_non_subnet);
+                prop_assert_eq!(group_count(&view, "NoSuchGroup"), 0);
+
+                // Every declared group's member count sums with ungrouped places
+                // (ports have group == None and belong to their subnet place).
+                let grouped_places: usize = view
+                    .groups()
+                    .iter()
+                    .map(|g| group_members(&view, g).0)
+                    .sum();
+                let ungrouped_places = places.iter().filter(|p| p.group.is_none()).count();
+                prop_assert_eq!(grouped_places + ungrouped_places, places.len());
+            }
+        }
+    }
 }

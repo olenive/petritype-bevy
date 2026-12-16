@@ -2360,3 +2360,576 @@ fn with_the_history_on_the_side_panel_goes_down_into_a_gone_ships_hold_at_the_mo
     assert_eq!(canvas(&app), Some(None));
     assert_eq!(moment(&app), then);
 }
+
+mod prop_tests {
+    use std::collections::BTreeSet;
+
+    use petritype::{Does, FailureKind, FiringId, InputToken, PlacedToken};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const INNER_IDS: [&str; 4] = ["n0", "n1", "n2", "n3"];
+
+    #[derive(Debug, Clone)]
+    enum EventSpec {
+        Added(u32, u64),
+        Removed(u32, u64),
+        Mutated(u32, u64),
+        Launched(u64, u32, u32, u64),
+        Landed(u64, u32, u32, u64),
+        Failed(u64, u32, u32, u64),
+    }
+
+    impl EventSpec {
+        fn into_event(self) -> Event {
+            match self {
+                EventSpec::Added(p, t) => Event::Added {
+                    place: PlaceId::new(p),
+                    token: TokenId::new(t),
+                    firing: None,
+                },
+                EventSpec::Removed(p, t) => Event::Removed {
+                    place: PlaceId::new(p),
+                    token: TokenId::new(t),
+                    firing: None,
+                },
+                EventSpec::Mutated(p, t) => Event::Mutated {
+                    place: PlaceId::new(p),
+                    token: TokenId::new(t),
+                    firing: None,
+                },
+                EventSpec::Launched(f, tr, p, t) => Event::Launched {
+                    firing: FiringId::new(f),
+                    transition: TransitionId::new(tr),
+                    launched_at: crate::clock::LaunchTime::UNIX_EPOCH,
+                    due_at: None,
+                    deadline_at: None,
+                    tokens: Some(vec![InputToken {
+                        arc: 0,
+                        place: PlaceId::new(p),
+                        id: TokenId::new(t),
+                        does: Does::Take,
+                    }]),
+                    launch_value: petritype::control::Value::None,
+                    room_reserved: Vec::new(),
+                    left_behind: Vec::new(),
+                    times: None,
+                },
+                EventSpec::Landed(f, tr, p, t) => Event::Landed {
+                    firing: FiringId::new(f),
+                    transition: TransitionId::new(tr),
+                    produced: vec![PlacedToken {
+                        arc: 0,
+                        place: PlaceId::new(p),
+                        id: TokenId::new(t),
+                    }],
+                    note: None,
+                },
+                EventSpec::Failed(f, tr, p, t) => Event::Failed {
+                    firing: FiringId::new(f),
+                    transition: TransitionId::new(tr),
+                    kind: FailureKind::Body,
+                    error: "boom".to_string(),
+                    put_back: vec![PlacedToken {
+                        arc: 0,
+                        place: PlaceId::new(p),
+                        id: TokenId::new(t),
+                    }],
+                    abandoned: false,
+                },
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum HistOp {
+        Arrival {
+            net_idx: Option<usize>,
+            events: Vec<EventSpec>,
+        },
+        Read {
+            inner_idx: usize,
+            counts: [usize; 4],
+            in_flight: [bool; 2],
+            reflected: bool,
+        },
+        Reread {
+            inner_idx: usize,
+            counts: [usize; 4],
+            in_flight: [bool; 2],
+        },
+        Carried {
+            net_idx: Option<usize>,
+            token: u64,
+            carried: Vec<usize>,
+        },
+        Correct {
+            net_idx: Option<usize>,
+            counts: [usize; 4],
+            in_flight: [bool; 2],
+            places: Vec<u32>,
+        },
+        HoldTo {
+            budget: usize,
+            keep: Option<Option<usize>>,
+        },
+    }
+
+    fn event_spec_strategy() -> impl Strategy<Value = EventSpec> {
+        prop_oneof![
+            (0u32..4, 1u64..8).prop_map(|(p, t)| EventSpec::Added(p, t)),
+            (0u32..4, 1u64..8).prop_map(|(p, t)| EventSpec::Removed(p, t)),
+            (0u32..4, 1u64..8).prop_map(|(p, t)| EventSpec::Mutated(p, t)),
+            (1u64..6, 0u32..2, 0u32..4, 1u64..8)
+                .prop_map(|(f, tr, p, t)| EventSpec::Launched(f, tr, p, t)),
+            (1u64..6, 0u32..2, 0u32..4, 1u64..8)
+                .prop_map(|(f, tr, p, t)| EventSpec::Landed(f, tr, p, t)),
+            (1u64..6, 0u32..2, 0u32..4, 1u64..8)
+                .prop_map(|(f, tr, p, t)| EventSpec::Failed(f, tr, p, t)),
+        ]
+    }
+
+    fn net_idx_strategy() -> impl Strategy<Value = Option<usize>> {
+        prop_oneof![Just(None), (0usize..4).prop_map(Some)]
+    }
+
+    fn counts_strategy() -> impl Strategy<Value = [usize; 4]> {
+        prop::array::uniform4(0usize..5)
+    }
+
+    fn in_flight_strategy() -> impl Strategy<Value = [bool; 2]> {
+        prop::array::uniform2(any::<bool>())
+    }
+
+    fn hist_op_strategy() -> impl Strategy<Value = HistOp> {
+        let budget = prop_oneof![
+            Just(0usize),
+            1usize..4_000,
+            4_000usize..20_000,
+            Just(1_000_000usize),
+        ];
+        prop_oneof![
+            3 => (net_idx_strategy(), prop::collection::vec(event_spec_strategy(), 1..=3))
+                .prop_map(|(net_idx, events)| HistOp::Arrival { net_idx, events }),
+            2 => (0usize..4, counts_strategy(), in_flight_strategy(), any::<bool>())
+                .prop_map(|(inner_idx, counts, in_flight, reflected)| HistOp::Read {
+                    inner_idx,
+                    counts,
+                    in_flight,
+                    reflected,
+                }),
+            2 => (0usize..4, counts_strategy(), in_flight_strategy())
+                .prop_map(|(inner_idx, counts, in_flight)| HistOp::Reread {
+                    inner_idx,
+                    counts,
+                    in_flight,
+                }),
+            1 => (net_idx_strategy(), 1u64..6, prop::collection::vec(0usize..4, 0..=3))
+                .prop_map(|(net_idx, token, carried)| HistOp::Carried {
+                    net_idx,
+                    token,
+                    carried,
+                }),
+            2 => (
+                net_idx_strategy(),
+                counts_strategy(),
+                in_flight_strategy(),
+                prop::collection::vec(0u32..4, 0..=6),
+            )
+                .prop_map(|(net_idx, counts, in_flight, places)| HistOp::Correct {
+                    net_idx,
+                    counts,
+                    in_flight,
+                    places,
+                }),
+            2 => (budget, prop::option::of(net_idx_strategy()))
+                .prop_map(|(budget, keep)| HistOp::HoldTo { budget, keep }),
+        ]
+    }
+
+    fn net_name(idx: Option<usize>) -> NetName {
+        idx.map(|i| INNER_IDS[i].to_string())
+    }
+
+    fn make_standing(counts: [usize; 4], in_flight: [bool; 2]) -> Standing {
+        Standing::new(
+            counts
+                .into_iter()
+                .enumerate()
+                .map(|(p, c)| (PlaceId::new(p as u32), c)),
+            in_flight
+                .into_iter()
+                .enumerate()
+                .filter_map(|(t, on)| on.then_some(TransitionId::new(t as u32))),
+        )
+    }
+
+    fn assert_global_invariants(histories: &Histories) -> Result<(), TestCaseError> {
+        let mut expected_bytes = 0usize;
+        for history in histories.nets.values() {
+            expected_bytes += history.bytes();
+            let log = history.log();
+            let mut prev_seq = 0u64;
+            let mut folded = log.base().clone();
+            for logged in log.iter() {
+                prop_assert!(logged.seq >= 1);
+                prop_assert!(logged.seq <= histories.next);
+                prop_assert!(logged.seq < histories.next_position());
+                prop_assert!(logged.seq >= prev_seq);
+                prev_seq = logged.seq;
+                folded.advance(&logged.entry);
+            }
+            prop_assert_eq!(&folded, history.standing());
+        }
+        for shape in histories.shapes.values() {
+            expected_bytes += shape.bytes();
+        }
+        prop_assert_eq!(histories.bytes(), expected_bytes);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn histories_remote_tape_correct_and_hold_to_preserve_invariants(
+            ring_cap in 2usize..=16,
+            ops in prop::collection::vec(hist_op_strategy(), 1..=35),
+        ) {
+            let settings = RecordSettings {
+                events: ring_cap,
+                ..RecordSettings::default()
+            };
+            let mut histories = Histories::default();
+            histories.begin(
+                None,
+                Standing::default(),
+                Roster::default(),
+                (histories.next_position(), Duration::ZERO),
+                &settings,
+            );
+            let mut pending_early: HashMap<String, Vec<NetChange>> = HashMap::new();
+            let mut now = Duration::ZERO;
+
+            for op in ops {
+                now += Duration::from_millis(16);
+                match op {
+                    HistOp::Arrival { net_idx, events } => {
+                        let net = net_name(net_idx);
+                        let built: Vec<Event> =
+                            events.into_iter().map(EventSpec::into_event).collect();
+                        let change = NetChange {
+                            net: net.clone(),
+                            events: built,
+                            looks: Vec::new(),
+                        };
+                        let mut early = Vec::new();
+                        let mut changes = Vec::new();
+                        if let Some(id) = net {
+                            if histories.nets.contains_key(&Some(id.clone())) {
+                                changes.push(change);
+                            } else {
+                                early.push(id.clone());
+                                pending_early.entry(id).or_default().push(change);
+                            }
+                        } else {
+                            changes.push(change);
+                        }
+                        let prev_next = histories.next;
+                        histories.record_tape(&[Taped::Arrival { changes, early }], now, &settings);
+                        prop_assert_eq!(histories.next, prev_next + 1);
+                    }
+                    HistOp::Read {
+                        inner_idx,
+                        counts,
+                        in_flight,
+                        reflected,
+                    } => {
+                        let id = INNER_IDS[inner_idx].to_string();
+                        let early: Vec<(NetChange, bool)> = pending_early
+                            .remove(&id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|change| (change, reflected))
+                            .collect();
+                        let taped = Taped::Read {
+                            nested_id: id.clone(),
+                            standing: make_standing(counts, in_flight),
+                            tokens: Vec::new(),
+                            carried: Vec::new(),
+                            early,
+                            shape: Box::new(Mirror::default()),
+                            name: id.clone(),
+                        };
+                        histories.record_tape(&[taped], now, &settings);
+                        prop_assert!(histories.get(Some(&id)).is_some());
+                        prop_assert!(histories.shape(&id).is_some());
+                    }
+                    HistOp::Reread {
+                        inner_idx,
+                        counts,
+                        in_flight,
+                    } => {
+                        let id = INNER_IDS[inner_idx].to_string();
+                        let standing = make_standing(counts, in_flight);
+                        let before_end = histories
+                            .log(Some(&id))
+                            .map(|log| log.first() + log.len() as u64);
+                        let before_standing =
+                            histories.get(Some(&id)).map(|h| h.standing().clone());
+                        histories.record_tape(
+                            &[Taped::Reread {
+                                nested_id: id.clone(),
+                                standing: standing.clone(),
+                            }],
+                            now,
+                            &settings,
+                        );
+                        if let (Some(prev_end), Some(prev_standing)) =
+                            (before_end, before_standing)
+                        {
+                            let history = histories.get(Some(&id)).expect("still present");
+                            let log = history.log();
+                            let after_end = log.first() + log.len() as u64;
+                            let changed_places = (0u32..4)
+                                .filter(|&p| {
+                                    let place = PlaceId::new(p);
+                                    prev_standing.count(place) != standing.count(place)
+                                })
+                                .count() as u64;
+                            let changed_flights = (0u32..2)
+                                .filter(|&t| {
+                                    let tr = TransitionId::new(t);
+                                    prev_standing.is_in_flight(tr) != standing.is_in_flight(tr)
+                                })
+                                .count() as u64;
+                            prop_assert_eq!(
+                                after_end - prev_end,
+                                changed_places + changed_flights
+                            );
+                            let mut emitted_counts: BTreeMap<PlaceId, usize> = BTreeMap::new();
+                            for idx in prev_end.max(log.first())..after_end {
+                                if let Some(logged) = log.get(idx)
+                                    && let Entry::Count { place, .. } = logged.entry
+                                {
+                                    *emitted_counts.entry(place).or_default() += 1;
+                                }
+                            }
+                            for (&place, &times) in &emitted_counts {
+                                prop_assert!(times <= 1);
+                                prop_assert_ne!(
+                                    prev_standing.count(place),
+                                    standing.count(place)
+                                );
+                            }
+                            for p in 0u32..4 {
+                                let place = PlaceId::new(p);
+                                prop_assert_eq!(
+                                    history.standing().count(place),
+                                    standing.count(place)
+                                );
+                            }
+                            for t in 0u32..2 {
+                                let transition = TransitionId::new(t);
+                                prop_assert_eq!(
+                                    history.standing().is_in_flight(transition),
+                                    standing.is_in_flight(transition)
+                                );
+                            }
+                        }
+                    }
+                    HistOp::Carried {
+                        net_idx,
+                        token,
+                        carried,
+                    } => {
+                        let net = net_name(net_idx);
+                        let nets: Vec<String> =
+                            carried.into_iter().map(|i| INNER_IDS[i].to_string()).collect();
+                        histories.record_tape(
+                            &[Taped::Carried {
+                                net: net.clone(),
+                                token: TokenId::new(token),
+                                nets: nets.clone(),
+                            }],
+                            now,
+                            &settings,
+                        );
+                        if let Some(history) = histories.get(net.as_deref()) {
+                            let held = history.carried(TokenId::new(token));
+                            for id in &nets {
+                                prop_assert!(held.contains(id));
+                            }
+                            let unique: BTreeSet<&String> = held.iter().collect();
+                            prop_assert_eq!(unique.len(), held.len());
+                        }
+                    }
+                    HistOp::Correct {
+                        net_idx,
+                        counts,
+                        in_flight,
+                        places,
+                    } => {
+                        let net = net_name(net_idx);
+                        let standing = make_standing(counts, in_flight);
+                        let place_ids: Vec<PlaceId> =
+                            places.into_iter().map(PlaceId::new).collect();
+                        let before_end = histories
+                            .log(net.as_deref())
+                            .map(|log| log.first() + log.len() as u64);
+                        histories.correct(&net, &standing, &place_ids, now);
+                        if let Some(prev_end) = before_end {
+                            let history = histories.get(net.as_deref()).expect("still present");
+                            let log = history.log();
+                            let after_end = log.first() + log.len() as u64;
+                            let mut seen: BTreeSet<PlaceId> = BTreeSet::new();
+                            for idx in prev_end.max(log.first())..after_end {
+                                if let Some(logged) = log.get(idx)
+                                    && let Entry::Count { place, .. } = logged.entry
+                                {
+                                    prop_assert!(seen.insert(place));
+                                }
+                            }
+                            for &place in &place_ids {
+                                prop_assert_eq!(
+                                    history.standing().count(place),
+                                    standing.count(place)
+                                );
+                            }
+                        }
+                    }
+                    HistOp::HoldTo { budget, keep } => {
+                        let keep_name: Option<NetName> = keep.map(net_name);
+                        let had_keep = keep_name
+                            .as_ref()
+                            .is_some_and(|k| histories.nets.contains_key(k));
+                        let before_keys: BTreeSet<NetName> =
+                            histories.nets.keys().cloned().collect();
+                        histories.hold_to(budget, keep_name.as_ref());
+                        if let Some(k) = &keep_name
+                            && had_keep
+                        {
+                            prop_assert!(histories.nets.contains_key(k));
+                        }
+                        for key in &before_keys {
+                            if !histories.nets.contains_key(key)
+                                && let Some(id) = key
+                            {
+                                prop_assert!(histories.shape(id).is_none());
+                                pending_early.remove(id);
+                            }
+                        }
+                        let has_evictable = histories
+                            .nets
+                            .keys()
+                            .any(|name| Some(name) != keep_name.as_ref());
+                        if has_evictable {
+                            prop_assert!(histories.bytes() <= budget);
+                        }
+                    }
+                }
+                assert_global_invariants(&histories)?;
+            }
+        }
+
+        #[test]
+        fn hold_to_breaks_ties_deterministically_and_prunes_idle_child_subnet_shapes(
+            lasts in prop::array::uniform4(1u64..=3),
+            keep_count in 0usize..=4,
+            reverse_insert in any::<bool>(),
+        ) {
+            let settings = RecordSettings::default();
+            let build = |rev: bool| -> (Histories, Vec<(u64, String)>) {
+                let mut h = Histories::default();
+                let mut order: Vec<usize> = (0..4).collect();
+                if rev {
+                    order.reverse();
+                }
+                let mut pairs = Vec::new();
+                for i in order {
+                    let id = INNER_IDS[i].to_string();
+                    let last = lasts[i];
+                    h.shapes.insert(
+                        id.clone(),
+                        Shape {
+                            mirror: Mirror::default(),
+                            name: id.clone(),
+                            epoch: None,
+                        },
+                    );
+                    h.begin(
+                        Some(id.clone()),
+                        Standing::default(),
+                        Roster::default(),
+                        (last, Duration::ZERO),
+                        &settings,
+                    );
+                    pairs.push((last, id));
+                }
+                (h, pairs)
+            };
+
+            let (mut a, mut pairs) = build(reverse_insert);
+            let (mut b, _) = build(!reverse_insert);
+            pairs.sort();
+            let per_net = a.get(Some(INNER_IDS[0])).expect("present").bytes()
+                + a.shape(INNER_IDS[0]).expect("shape").bytes();
+            let budget = keep_count * per_net;
+
+            a.hold_to(budget, None);
+            b.hold_to(budget, None);
+
+            let keys_a: BTreeSet<NetName> = a.nets.keys().cloned().collect();
+            let keys_b: BTreeSet<NetName> = b.nets.keys().cloned().collect();
+            prop_assert_eq!(&keys_a, &keys_b);
+            prop_assert_eq!(&a.taken, &b.taken);
+
+            let evicted = 4 - keep_count;
+            let expected_evicted: Vec<String> = pairs[..evicted]
+                .iter()
+                .map(|(_, id)| id.clone())
+                .collect();
+            prop_assert_eq!(&a.taken, &expected_evicted);
+            for id in &expected_evicted {
+                prop_assert!(a.shape(id).is_none());
+            }
+
+            // Idle child-subnet shape owned by an inner net is pruned when its
+            // owner is evicted, so `shapes` never leaks against `bytes()`.
+            let ship_net = ship();
+            let ship_id = ship_net.id().get();
+            let hold_id = ship_net
+                .subnet(HOLD)
+                .expect("the ship's hold")
+                .id()
+                .get()
+                .to_string();
+            let mut with_subnet = Histories::default();
+            with_subnet.begin(
+                None,
+                Standing::default(),
+                Roster::default(),
+                (1, Duration::ZERO),
+                &settings,
+            );
+            with_subnet.keep_local_shape(&ship_net, ship_id, "ship");
+            with_subnet.begin(
+                Some(ship_id.to_string()),
+                Standing::default(),
+                Roster::default(),
+                (2, Duration::ZERO),
+                &settings,
+            );
+            prop_assert!(with_subnet.shape(&hold_id).is_some());
+            prop_assert!(with_subnet.get(Some(&hold_id)).is_none());
+
+            with_subnet.hold_to(0, Some(&None));
+            prop_assert!(with_subnet.get(None).is_some());
+            prop_assert!(with_subnet.get(Some(&ship_id.to_string())).is_none());
+            prop_assert!(with_subnet.shape(&ship_id.to_string()).is_none());
+            prop_assert!(with_subnet.shape(&hold_id).is_none());
+            prop_assert!(with_subnet.shapes.is_empty());
+        }
+    }
+}

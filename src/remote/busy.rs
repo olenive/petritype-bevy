@@ -83,7 +83,7 @@ impl RemoteNet {
     /// What a read a busy net refuses now owes: to be asked again no sooner
     /// than five seconds from now.
     pub(crate) fn refused_now(&self) -> Owed {
-        Owed::At(self.now + BUSY_RETRY)
+        Owed::At(self.now.saturating_add(BUSY_RETRY))
     }
 
     /// Reads one answer of the net for the busy time: an answer that the
@@ -234,10 +234,12 @@ mod tests {
     use std::time::Duration;
 
     use petritype::{PlaceId, TokenId};
+    use proptest::prelude::*;
     use serde_json::{Value, json};
 
+    use super::{Owed, may_ask_for_a_person};
     use crate::remote::testing::{live_on, no_progress, place, transition, transition_state};
-    use crate::remote::{RemoteNet, ScriptedHandle};
+    use crate::remote::{BUSY_RETRY, RemoteNet, ScriptedHandle};
 
     /// How many buses the garage holds, each with a cabin of its own.
     const BUSES: usize = 4;
@@ -839,5 +841,284 @@ mod tests {
             .map(|key| format!("distinct {}", json!({ "key": key })))
             .collect();
         assert_eq!(went, keys);
+    }
+
+    fn duration_strategy() -> impl Strategy<Value = Duration> {
+        prop_oneof![
+            Just(Duration::ZERO),
+            Just(Duration::from_nanos(1)),
+            Just(BUSY_RETRY),
+            Just(Duration::MAX.saturating_sub(BUSY_RETRY)),
+            Just(Duration::MAX.saturating_sub(Duration::from_nanos(1))),
+            Just(Duration::MAX),
+            (any::<u64>(), 0u32..1_000_000_000)
+                .prop_map(|(secs, nanos)| Duration::new(secs, nanos)),
+        ]
+    }
+
+    fn owed_strategy() -> impl Strategy<Value = Owed> {
+        prop_oneof![Just(Owed::Free), duration_strategy().prop_map(Owed::At),]
+    }
+
+    #[derive(Debug, Clone)]
+    enum BusyOp {
+        RefuseTimeout,
+        RefuseNetBusy,
+        RefuseByStatus,
+        RefuseNormal,
+        AnswerStepOk,
+        Heartbeat { with_transition: bool },
+        StreamGap,
+        Projection,
+        SetFilter { enable: bool },
+        EnabledEvent,
+        EndThenBusySameFrame,
+        AskPersonReads,
+        Advance { millis: u64 },
+    }
+
+    fn busy_op_strategy() -> impl Strategy<Value = BusyOp> {
+        prop_oneof![
+            2 => Just(BusyOp::RefuseTimeout),
+            2 => Just(BusyOp::RefuseNetBusy),
+            2 => Just(BusyOp::RefuseByStatus),
+            2 => Just(BusyOp::RefuseNormal),
+            2 => Just(BusyOp::AnswerStepOk),
+            2 => any::<bool>().prop_map(|with_transition| BusyOp::Heartbeat { with_transition }),
+            2 => Just(BusyOp::StreamGap),
+            1 => Just(BusyOp::Projection),
+            2 => any::<bool>().prop_map(|enable| BusyOp::SetFilter { enable }),
+            2 => Just(BusyOp::EnabledEvent),
+            2 => Just(BusyOp::EndThenBusySameFrame),
+            2 => Just(BusyOp::AskPersonReads),
+            2 => (1u64..=6_000).prop_map(|millis| BusyOp::Advance { millis }),
+        ]
+    }
+
+    fn enabled_event() -> String {
+        json!({"method": "enabled",
+               "params": {"transitions": {"Leave": {"enabling_degree": 1,
+                                                    "waiting_for_free_token": false,
+                                                    "firable": true, "waiting_for_thread": false}},
+                          "marking_version": 3, "running": false}})
+        .to_string()
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(128))]
+
+        #[test]
+        fn owed_due_later_and_person_predicates_hold(
+            owed in owed_strategy(),
+            opt_owed in prop::option::of(owed_strategy()),
+            now in duration_strategy(),
+            now2 in duration_strategy(),
+            busy in any::<bool>(),
+        ) {
+            // When not busy, every owed read is due immediately.
+            prop_assert!(owed.due(now, false));
+            match owed {
+                Owed::Free => {
+                    prop_assert!(!owed.due(now, true));
+                    prop_assert!(!owed.later(now));
+                }
+                Owed::At(at) => {
+                    prop_assert_eq!(owed.due(now, true), at <= now);
+                    prop_assert_eq!(owed.later(now), at > now);
+                    // When busy, `At` is either due now or waiting for later.
+                    prop_assert_ne!(owed.due(now, true), owed.later(now));
+                }
+            }
+
+            // Monotonicity in `now`.
+            let (earlier, later) = if now <= now2 { (now, now2) } else { (now2, now) };
+            if owed.due(earlier, busy) {
+                prop_assert!(owed.due(later, busy));
+            }
+
+            // Person reads: unrefused goes immediately even when busy; refused follows `due`.
+            prop_assert!(may_ask_for_a_person(None, now, busy));
+            prop_assert_eq!(
+                may_ask_for_a_person(opt_owed, now, busy),
+                opt_owed.is_none_or(|o| o.due(now, busy))
+            );
+        }
+
+        #[test]
+        fn refused_now_saturates_without_overflow(now in duration_strategy()) {
+            let (transport, _handle) = crate::remote::ScriptedTransport::new();
+            let mut remote = RemoteNet::connect(transport, None, json!({}));
+            remote.now = now;
+            let owed = remote.refused_now();
+            prop_assert_eq!(owed, Owed::At(now.saturating_add(BUSY_RETRY)));
+            if now < Duration::MAX {
+                prop_assert!(!owed.due(now, true));
+                prop_assert!(owed.later(now));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::config(64))]
+
+        #[test]
+        fn busy_state_machine_invariants_over_arbitrary_sequences(
+            ops in prop::collection::vec(busy_op_strategy(), 1..=35),
+        ) {
+            let mut rig = recording();
+            let mut expected_busy = false;
+            let outer_get_state = format!("get_state {}", json!({}));
+
+            for op in ops {
+                match op {
+                    BusyOp::RefuseTimeout => {
+                        let id = step_again(&mut rig);
+                        rig.refuse(&id, "timeout");
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        expected_busy = true;
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::RefuseNetBusy => {
+                        let id = step_again(&mut rig);
+                        rig.refuse(&id, "net_busy");
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        expected_busy = true;
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::RefuseByStatus => {
+                        let id = step_again(&mut rig);
+                        rig.refuse_by_status(&id);
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::RefuseNormal => {
+                        rig.remote
+                            .request("press", json!({"control": "Bell"}))
+                            .expect("sent");
+                        let asked = rig.sent();
+                        for req in asked {
+                            rig.refuse(&req.id, "unknown_control");
+                        }
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        expected_busy = false;
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                        prop_assert!(!rig.remote.owes_later());
+                    }
+                    BusyOp::AnswerStepOk => {
+                        let id = step_again(&mut rig);
+                        rig.answer(
+                            &id,
+                            json!({"firings": [], "marking_version": 3, "running": false}),
+                        );
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        expected_busy = false;
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                        prop_assert!(!rig.remote.owes_later());
+                    }
+                    BusyOp::Heartbeat { with_transition } => {
+                        rig.push(heartbeat(with_transition.then_some("Leave")));
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::StreamGap => {
+                        rig.push(
+                            json!({"method": "stream_gap", "params": {"reason": "reconnected"}})
+                                .to_string(),
+                        );
+                        rig.frame(Duration::from_millis(16));
+                        let asked = rig.sent();
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                        if expected_busy {
+                            for req in asked {
+                                if req.read == outer_get_state {
+                                    rig.refuse(&req.id, "net_busy");
+                                }
+                            }
+                            rig.frame(Duration::from_millis(1));
+                            rig.sent();
+                            prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                        }
+                    }
+                    BusyOp::Projection => {
+                        rig.push(
+                            json!({"method": "projection", "params": {"filters": []}}).to_string(),
+                        );
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::SetFilter { enable } => {
+                        let filter = petritype::Query::new().in_places([PlaceId::new(1)]);
+                        rig.remote.project(enable.then_some(&filter));
+                        let asked = rig.sent();
+                        for req in asked {
+                            if req.read.starts_with("set_filter ") {
+                                rig.answer(&req.id, json!({"projected": enable}));
+                            }
+                        }
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::EnabledEvent => {
+                        rig.push(enabled_event());
+                        rig.frame(Duration::from_millis(16));
+                        rig.sent();
+                        expected_busy = false;
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                        prop_assert!(!rig.remote.owes_later());
+                    }
+                    BusyOp::EndThenBusySameFrame => {
+                        let id = step_again(&mut rig);
+                        let outer_was_owed = rig.remote.outer.owed.is_some();
+                        let was_busy = expected_busy;
+                        rig.push(enabled_event());
+                        rig.refuse(&id, "net_busy");
+                        rig.frame(Duration::from_millis(16));
+                        let went: BTreeSet<String> =
+                            rig.sent().into_iter().map(|req| req.read).collect();
+                        expected_busy = true;
+                        prop_assert_eq!(rig.remote.busy(), Some("the net is busy"));
+                        if was_busy && outer_was_owed {
+                            prop_assert!(
+                                went.contains(&outer_get_state),
+                                "owed outer state must go in the frame end_busy ran, even if net_busy followed: {went:?}"
+                            );
+                        }
+                    }
+                    BusyOp::AskPersonReads => {
+                        rig.remote.fetch_token(TokenId::new(3));
+                        rig.remote.peek(&cabin_id(3));
+                        let asked = rig.sent();
+                        if expected_busy && !asked.is_empty() {
+                            for req in asked {
+                                rig.refuse(&req.id, "net_busy");
+                            }
+                            rig.frame(Duration::from_millis(1));
+                            rig.sent();
+                        }
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                    BusyOp::Advance { millis } => {
+                        rig.frame(Duration::from_millis(millis));
+                        let asked = rig.sent();
+                        if expected_busy && !asked.is_empty() {
+                            for req in asked {
+                                rig.refuse(&req.id, "net_busy");
+                            }
+                            rig.frame(Duration::from_millis(1));
+                            rig.sent();
+                        }
+                        prop_assert_eq!(rig.remote.busy().is_some(), expected_busy);
+                    }
+                }
+            }
+        }
     }
 }
