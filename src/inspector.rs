@@ -1760,40 +1760,57 @@ fn panel_rows(
                     .map_or_else(|| "none".to_string(), |e| truncate(e, BLOCK_CHARS))
             )));
 
+            // Each arc of the transition by its name, in declaration order:
+            // an input from its place, its inhibitor arcs last among them,
+            // and an output to its place. Two arcs on one place each show
+            // their own.
+            let mut inputs = Vec::new();
+            let mut outputs = Vec::new();
+            for arc in net.arcs() {
+                match arc {
+                    ArcSummary::Input {
+                        name,
+                        place,
+                        transition: t,
+                        does,
+                        count,
+                        filter,
+                        reaches,
+                        cancels_reserved,
+                    } if t == transition => {
+                        inputs.push(format!(
+                            "{name} from {}: {}",
+                            place_name(place),
+                            input_arc_text(
+                                does,
+                                count,
+                                filter.as_ref(),
+                                &reaches,
+                                cancels_reserved
+                            )
+                        ));
+                    }
+                    ArcSummary::Output {
+                        name,
+                        transition: t,
+                        place,
+                        ..
+                    } if t == transition => {
+                        outputs.push(format!("{name} to {}", place_name(place)));
+                    }
+                    _ => {}
+                }
+            }
             rows.push(Row::new(RowKind::Heading, "Inputs"));
             if info.inputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            // Each input arc of the transition, in declaration order, its
-            // inhibitor arcs last, by its name, from its place: two arcs on
-            // one place each show their own.
-            for arc in net.arcs() {
-                if let ArcSummary::Input {
-                    name,
-                    place,
-                    transition: t,
-                    does,
-                    count,
-                    filter,
-                    reaches,
-                    cancels_reserved,
-                } = arc
-                    && t == transition
-                {
-                    rows.push(body(format!(
-                        "{name} from {}: {}",
-                        place_name(place),
-                        input_arc_text(does, count, filter.as_ref(), &reaches, cancels_reserved)
-                    )));
-                }
-            }
+            rows.extend(inputs.into_iter().map(body));
             rows.push(Row::new(RowKind::Heading, "Outputs"));
             if info.outputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            for &place in &info.outputs {
-                rows.push(body(place_name(place).to_string()));
-            }
+            rows.extend(outputs.into_iter().map(body));
             if let Some(params) = &info.params {
                 rows.push(Row::new(RowKind::Heading, "Params"));
                 if params.is_empty() {
@@ -3481,6 +3498,117 @@ mod tests {
                 &[
                     "lady from Floor: takes one where role = \"lady\"",
                     "gentleman from Floor: takes one where role = \"gentleman\"",
+                ],
+            );
+        }
+    }
+
+    /// Each output arc of a transition is said by its name, to its place,
+    /// as each input arc is by its name, from its place, so two arcs into
+    /// one place each show their own: the kitchen's `Taste` takes two
+    /// plates from `Pass` and passes both back along `second_back` and
+    /// `first_back`, declared in that order, and writes a note into `Log`,
+    /// in process and remote.
+    #[test]
+    fn two_arcs_into_one_place_are_each_said_by_their_name() {
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{Lent, NetBuilder, PassOn, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let checks = b.place::<String>("Checks");
+        let pass = b.place::<String>("Pass");
+        let log = b.place::<String>("Log");
+        b.transition(
+            "Taste",
+            (
+                TakeArc::new(checks).named("check"),
+                TakeArc::new(pass).named("first"),
+                TakeArc::new(pass).named("second"),
+            ),
+            (
+                pass.named("second_back").passing_on("second"),
+                pass.named("first_back").passing_on("first"),
+                log.named("note"),
+            ),
+            |_: Lent<String>,
+             first: Lent<String>,
+             second: Lent<String>|
+             -> (PassOn<String>, PassOn<String>, String) {
+                (second.pass_on(), first.pass_on(), String::new())
+            },
+        );
+        let kitchen = b.build().expect("the kitchen builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Checks"), place("Pass"), place("Log")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Taste")],
+                "arcs": [
+                    {"name": "check", "place": "Checks", "transition": "Taste",
+                     "direction": "in", "does": "take"},
+                    {"name": "first", "place": "Pass", "transition": "Taste",
+                     "direction": "in", "does": "take"},
+                    {"name": "second", "place": "Pass", "transition": "Taste",
+                     "direction": "in", "does": "take"},
+                    {"name": "second_back", "place": "Pass", "transition": "Taste",
+                     "direction": "out", "count": {"as_many_as": "second"},
+                     "passes_on": "second"},
+                    {"name": "first_back", "place": "Pass", "transition": "Taste",
+                     "direction": "out", "count": {"as_many_as": "first"},
+                     "passes_on": "first"},
+                    {"name": "note", "place": "Log", "transition": "Taste",
+                     "direction": "out", "count": 1},
+                ],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        // The rows under `heading`, up to the next heading or the end.
+        let under = |rows: &[Row], heading: &str| -> Vec<String> {
+            let from = rows
+                .iter()
+                .position(|row| row.kind == RowKind::Heading && row.text == heading)
+                .unwrap_or_else(|| panic!("no {heading:?} in {rows:?}"));
+            rows[from + 1..]
+                .iter()
+                .take_while(|row| row.kind != RowKind::Heading)
+                .map(|row| row.text.clone())
+                .collect()
+        };
+        for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
+            let rows = panel_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            assert_eq!(
+                under(&rows, "Inputs"),
+                [
+                    "check from Checks: takes one",
+                    "first from Pass: takes one",
+                    "second from Pass: takes one",
+                ]
+            );
+            assert_eq!(
+                under(&rows, "Outputs"),
+                ["second_back to Pass", "first_back to Pass", "note to Log"]
+            );
+            assert_rows(
+                &net,
+                Selection::Place(pass.id()),
+                &[
+                    "Filled by",
+                    "second_back from Taste",
+                    "first_back from Taste",
                 ],
             );
         }
