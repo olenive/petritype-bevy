@@ -121,7 +121,8 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 /// reset: its firing ids follow the old net's
 /// ([`Net::continue_firing_ids`]), and a function still running, one the
 /// old net abandoned, keeps the new one from launching until it returns
-/// ([`Net::continue_abandoned`]). The new net is given its spawner next
+/// ([`Net::continue_abandoned`]). The new net is given a spawner next
+/// where its factory gave it none
 /// ([`give_spawner`](crate::run::give_spawner)).
 /// Clearing the view's epoch makes `build_view`, which runs next,
 /// despawn every view entity — tweens, departing tokens, highlights and

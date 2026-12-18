@@ -4336,9 +4336,9 @@ mod tests {
     /// having taken the viewer's spawner off, and a wait that an executor
     /// of the calling thread would block for, as a browser's is, are
     /// refused, and the status line says so in the library's words: Repeat
-    /// Fire and Activate stop, a Fire launches nothing, and a Step leaves
-    /// what it launched in flight, which lands at the frame after the
-    /// program's executor has run it. Nothing hangs and nothing panics.
+    /// Fire and Activate stop, and a Fire and a Step launch nothing, the
+    /// step refused wherever an async function is firable, so nothing is
+    /// left in flight for the executor. Nothing hangs and nothing panics.
     #[test]
     fn a_launch_with_no_spawner_and_a_wait_that_would_block_are_refused_and_said() {
         use crate::mirror::NetRes;
@@ -4383,20 +4383,69 @@ mod tests {
         );
         click(&mut app, ControlButton::Step);
         app.update();
-        let counts = counts_of(&app);
-        assert_eq!(
-            (counts.launched, counts.landed),
-            (1, 0),
-            "the step launched, then refused to wait"
+        assert_eq!(counts_of(&app).launched, 0, "refused before it launches");
+        assert!(
+            app.world().resource::<NetRes>().0.in_flight().is_empty(),
+            "nothing in flight"
         );
         let said = first_said(&mut app);
         assert!(
-            said.starts_with("a wait for firing 1 of transition \"Pack\" would block"),
+            said.starts_with("a wait for a firing of transition \"Pack\" would block"),
             "{said}"
         );
-        assert_eq!(queue.run(), 1, "the program's executor runs it");
+        assert_eq!(queue.run(), 0, "nothing handed to the executor");
+    }
+
+    /// Activate fires the net's choice, `Label`, whose function runs on a
+    /// thread, and launches a step beside it. Under the blocking executor,
+    /// on a net handed over with an executor of the calling thread, that
+    /// step is refused before it launches anything, `Pack`'s async function
+    /// being firable: the status line says so, Activate stops, and nothing
+    /// is left in flight.
+    #[test]
+    fn activates_step_is_refused_before_it_launches_where_an_async_function_is_firable() {
+        use crate::mirror::NetRes;
+        use petritype::{Lent, Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let boxes = b.place::<u32>("Boxes");
+        let labelled = b.place::<u32>("Labelled");
+        let packed = b.place::<u32>("Packed");
+        b.seed(boxes, [1, 2]);
+        b.transition(
+            "Label",
+            (TakeArc::new(boxes).named("box"),),
+            (labelled.named("box"),),
+            |boxed: Lent<u32>| (*boxed,),
+        );
+        b.transition_async(
+            "Pack",
+            (TakeArc::new(boxes).named("box"),),
+            (packed.named("box").passing_on("box"),),
+            |boxed: Loan<u32>| async move { (boxed.pass_on(),) },
+        );
+        let mut net = b.build().expect("the net builds");
+        let queue = crate::gate::TaskQueue::default();
+        net.set_spawner(queue.spawner()).expect("the outermost net");
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
         app.update();
-        assert_eq!(counts_of(&app).landed, 1, "landed at the next frame");
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        let counts = counts_of(&app);
+        assert_eq!(
+            (counts.launched, counts.landed),
+            (1, 1),
+            "Label alone, landed within the frame"
+        );
+        assert!(
+            app.world().resource::<NetRes>().0.in_flight().is_empty(),
+            "nothing in flight"
+        );
+        assert_eq!(queue.run(), 0, "nothing handed to the executor");
+        let said = first_said(&mut app);
+        assert!(
+            said.starts_with("a wait for a firing of transition \"Pack\" would block"),
+            "{said}"
+        );
     }
 
     /// A remote runtime's refusals of an async function, `no_spawner` and

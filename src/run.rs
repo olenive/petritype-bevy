@@ -4,8 +4,9 @@
 //! Both modes launch with the net's own calls, which return at launch
 //! ([`Net::fire`], [`Net::step`]): a firing's body starts then, on a thread
 //! of its own, inline within the launch, or, for an async function, as a
-//! task of Bevy's task pool ([`give_spawner`]), and its result waits with
-//! the net, so a slow body never freezes the window. Every frame the net
+//! task of the executor the program gave the net, or of Bevy's task pool
+//! where it gave none ([`give_spawner`]), and its result waits with the
+//! net, so a slow body never freezes the window. Every frame the net
 //! lands what has returned and fails what is out of time
 //! ([`Net::catch_up`]), and the mirror draws the events, as it does for a
 //! net on a runner. [`Executor::Blocking`] waits for each body within the
@@ -221,8 +222,9 @@ impl Pace {
 
 /// Whether the frame that launches a firing waits for its body. Where the
 /// body runs is the library's choice, not the viewer's: on a thread its
-/// launch starts, within the launch for a transition declared inline, or
-/// as a task of Bevy's task pool for an async function ([`give_spawner`]).
+/// launch starts, within the launch for a transition declared inline, or,
+/// for an async function, as a task of the net's executor
+/// ([`give_spawner`]).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Executor {
     /// The launch returns at once and the frame goes on, so a slow body
@@ -234,9 +236,11 @@ pub enum Executor {
     /// among them, waits for its body and lands it within the frame
     /// ([`Launch::WAIT`]), until it returns or its time is up, so the
     /// frame-by-frame sequence is exactly reproducible, which is what a
-    /// test wants. Where the task pool runs on the thread that draws, as in
-    /// a browser, a wait for an async function would never end: the net
-    /// refuses it, and the status line says so.
+    /// test wants. Where the net's executor runs its tasks on the thread
+    /// that draws, as Bevy's task pool does in a browser, a wait for an
+    /// async function would never end: the net refuses it, a step before it
+    /// launches anything wherever such a function is firable, and the
+    /// status line says so.
     Blocking,
 }
 
@@ -250,24 +254,28 @@ impl Executor {
     }
 }
 
-/// The net in process the viewer last gave a spawner ([`give_spawner`]):
-/// the one in [`NetRes`] until an app swaps another in or a reset builds
-/// the net again.
+/// The net in process whose spawner the viewer last saw to
+/// ([`give_spawner`]): the one in [`NetRes`] until an app swaps another in
+/// or a reset builds the net again.
 #[derive(Resource, Debug, Default)]
-pub(crate) struct GivenSpawner(Option<NetId>);
+pub(crate) struct SpawnerSeenTo(Option<NetId>);
 
-/// Gives the net in process a spawner, so that its async functions run as
-/// tasks of Bevy's [`AsyncComputeTaskPool`], the pool for work that may
-/// span frames. It runs at startup and in every frame, after a reset, and
-/// acts once for each net: the first, one an app swaps into [`NetRes`],
-/// and one a reset builds. A net cannot say whether it has a spawner, so
-/// this one takes the place of any an app gave it before it was shown.
-pub(crate) fn give_spawner(mut net: ResMut<NetRes>, mut given: ResMut<GivenSpawner>) {
+/// Gives the net in process a spawner where it has none
+/// ([`Net::has_spawner`]), so that its async functions run as tasks of
+/// Bevy's [`AsyncComputeTaskPool`], the pool for work that may span
+/// frames; one its program gave it, on a Tokio runtime say, is kept. It
+/// runs at startup and in every frame, after a reset, and looks once at
+/// each net: the first, one an app swaps into [`NetRes`], and one a reset
+/// builds. A spawner the program takes off a net already shown stays off.
+pub(crate) fn give_spawner(mut net: ResMut<NetRes>, mut seen: ResMut<SpawnerSeenTo>) {
     let id = net.0.id();
-    if given.0 == Some(id) {
+    if seen.0 == Some(id) {
         return;
     }
-    given.0 = Some(id);
+    seen.0 = Some(id);
+    if net.0.has_spawner() {
+        return;
+    }
     // A net in a resource is the outermost of its tree, as the call asks.
     if let Err(error) = net.0.set_spawner(bevy_spawner()) {
         warn!("{error}");
@@ -1413,8 +1421,104 @@ mod tests {
         );
     }
 
-    /// A net swapped into `NetRes`, and one a reset builds, is given the
-    /// spawner too: once each, at the first frame that holds it.
+    /// `Pack`, whose async function sends `ran_on` the thread it runs on and
+    /// passes a box from `Boxes` to `Packed`, on a resettable net given no
+    /// spawner.
+    fn reporting(ran_on: std::sync::mpsc::Sender<std::thread::Thread>) -> Net {
+        use petritype::{Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let boxes = b.place::<u32>("Boxes");
+        let packed = b.place::<u32>("Packed");
+        b.seed(boxes, [1, 2]);
+        b.transition_async(
+            "Pack",
+            (TakeArc::new(boxes).named("box"),),
+            (packed.named("box").passing_on("box"),),
+            move |boxed: Loan<u32>| {
+                let ran_on = ran_on.clone();
+                async move {
+                    let _ = ran_on.send(std::thread::current());
+                    (boxed.pass_on(),)
+                }
+            },
+        );
+        b.build().expect("the net builds")
+    }
+
+    /// A net handed over with no spawner is given one on Bevy's task pool,
+    /// at the first frame that holds it: its async function runs on a
+    /// thread of the pool for async work.
+    #[test]
+    fn a_net_handed_over_with_no_spawner_is_given_bevys() {
+        let (ran_on, came) = std::sync::mpsc::channel();
+        let net = reporting(ran_on);
+        assert!(!net.has_spawner());
+        let mut app = async_app(net);
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        app.update();
+        let thread = came
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the function runs on the pool");
+        assert!(
+            thread
+                .name()
+                .is_some_and(|name| name.starts_with("Async Compute Task Pool")),
+            "{thread:?}"
+        );
+    }
+
+    /// A net handed over with a spawner of its program's keeps it, the
+    /// first, one swapped into `NetRes` and one a reset builds alike: its
+    /// async function is handed to that executor, here a queue the test
+    /// runs on its own thread, never to Bevy's task pool.
+    #[test]
+    fn a_net_handed_over_with_a_spawner_keeps_it() {
+        use crate::reset::{NetFactory, ResetNet};
+        let queue = crate::gate::TaskQueue::default();
+        let (ran_on, came) = std::sync::mpsc::channel();
+        let on_queue = {
+            let queue = queue.clone();
+            move |ran_on| {
+                let mut net = reporting(ran_on);
+                net.set_spawner(queue.spawner()).expect("the outermost net");
+                net
+            }
+        };
+        let mut app = async_app(on_queue(ran_on.clone()));
+        let (factory, sender) = (on_queue.clone(), std::sync::Mutex::new(ran_on.clone()));
+        app.insert_resource(NetFactory::new(move || {
+            let ran_on = sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Ok::<_, petritype::BuildError>(factory(ran_on))
+        }));
+        // What the queue was handed, the thread the function ran on, and
+        // whether it landed.
+        let fire_and_run = |app: &mut App| {
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            app.update();
+            let handed = queue.run();
+            app.update();
+            let ran = came.try_recv().ok().map(|thread| thread.id());
+            let landed = app.world().resource::<NetRes>().0.counts().landed;
+            (handed, ran, landed)
+        };
+        let here = Some(std::thread::current().id());
+        assert_eq!(fire_and_run(&mut app), (1, here, 1), "the first net");
+
+        app.insert_resource(NetRes(on_queue(ran_on)));
+        app.update();
+        assert_eq!(fire_and_run(&mut app), (1, here, 1), "a net swapped in");
+
+        app.world_mut().write_message(ResetNet);
+        app.update();
+        assert_eq!(fire_and_run(&mut app), (1, here, 1), "a net a reset built");
+    }
+
+    /// A net swapped into `NetRes`, and one a reset builds, with no spawner
+    /// is given Bevy's too: once each, at the first frame that holds it.
     #[test]
     fn a_net_swapped_in_or_built_by_a_reset_is_given_the_spawner() {
         use crate::reset::{NetFactory, ResetNet};

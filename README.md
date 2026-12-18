@@ -6,7 +6,8 @@ nets: typed, executable, observable Petri nets.
 A `Net` goes in as a resource and comes out as entities: one per place,
 transition, arc and token, laid out in ranks the way Graphviz `dot` would.
 The app launches firings when you ask it to, runs their bodies off the main
-thread (an async function as a task of Bevy's task pool), mirrors the net's
+thread (an async function as a task of the net's executor, Bevy's task pool
+unless the program gave it one), mirrors the net's
 event log onto those entities, and animates tokens
 travelling along the drawn arcs from place to transition to place. A frame
 costs O(changes), never O(state).
@@ -592,7 +593,9 @@ always did.
   if it was built with one, otherwise by its tie-break. The chosen
   transition and its input places light up and its body starts, on a
   thread of its own, inline within the launch, or, for an async function,
-  as a task of Bevy's task pool, while the consumed tokens travel into the
+  as a task of the executor the program gave the net (`Net::set_spawner`, a
+  Tokio runtime say), which the viewer keeps, or of Bevy's task pool, which
+  it gives a net that has none, while the consumed tokens travel into the
   transition. The net lands the firing once the
   body has returned; the output places light up and the produced tokens
   travel out, a token passed on as itself, under its id, never before the
@@ -677,7 +680,9 @@ and the tooltip and the inspector say the same; when it returns, the
 status line says so for a moment. A launch for which no thread can be
 had is refused too, and so is one of an async function with no executor
 to run it, or a wait for one that only the thread the viewer draws on
-could run, as in a browser. A transition
+could run, as in a browser; a Step that waits (`Executor::Blocking`) is
+refused before it launches anything wherever such a function is firable.
+A transition
 can be enabled and unable to launch, every token it would take being read
 by a firing in flight or carrying a net with one in flight; with nothing
 of the net's own in flight, the status line says what it waits for

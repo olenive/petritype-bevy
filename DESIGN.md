@@ -3074,22 +3074,22 @@ each body within the frame (`Launch::WAIT`), a press's included.
 
 **Async functions, in process** (2026-12-18). A net runs an async
 function as a task of the executor its program gave it (`Net::set_spawner`).
-The viewer gives each net it holds one on Bevy's `AsyncComputeTaskPool`,
-the pool for work that may span frames, once, at the first frame that
-holds it, a net swapped into `NetRes` and one a reset builds included
+The viewer looks once at each net it holds, at the first frame that holds
+it, a net swapped into `NetRes` and one a reset builds included
 (`run::give_spawner`, keyed by the net's id in a resource of the app's,
-not global state). Natively that pool has threads of its own
-(`Spawner::on_own_threads`); in a browser it runs on the page's one
-thread between frames (`Spawner::on_calling_thread`). The frame's
-`catch_up_deep` lands what has returned. A launch with no executor, or
-none running (no `TaskPoolPlugin`), is refused `NoSpawner`; a wait that a
-calling-thread executor would block for, under `Blocking` or for a firing
-inside that the net's choice falls to, `WaitWouldBlock`. Each is said on
-the status line in the library's words and stops a mode, as every
-refusal; a step leaves what it launched in flight, and a press answered
-`pressed` whose wait was refused says why with the control's label. A net
-cannot say whether it has a spawner, so the viewer's replaces one an app
-gave before the net was shown.
+not global state), and gives one with none (`Net::has_spawner`) a spawner
+on Bevy's `AsyncComputeTaskPool`, the pool for work that may span frames;
+a program's own, a Tokio one say, is kept. Natively that pool has threads
+of its own (`Spawner::on_own_threads`); in a browser it runs on the
+page's one thread between frames (`Spawner::on_calling_thread`). The
+frame's `catch_up_deep` lands what has returned. A launch with no
+executor, or none running (no `TaskPoolPlugin`), is refused `NoSpawner`;
+a wait that a calling-thread executor would block for, under `Blocking`
+or for a firing inside that the net's choice falls to, `WaitWouldBlock`,
+a step's before it launches anything wherever an async function is
+firable. Each is said on the status line in the library's words and stops
+a mode, as every refusal, and a press answered `pressed` whose wait was
+refused says why with the control's label.
 
 **An abandoned function, shown** (the owner's decision, 2026-12-07).
 While one runs, in either source, the viewer says so until it returns

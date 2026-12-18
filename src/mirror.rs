@@ -224,7 +224,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Launches>()
             .init_resource::<HeldFailures>()
             .init_resource::<run::ClockSleep>()
-            .init_resource::<run::GivenSpawner>()
+            .init_resource::<run::SpawnerSeenTo>()
             .init_resource::<Generation>()
             .init_resource::<ViewIndex>()
             .init_resource::<LayoutRes>()
