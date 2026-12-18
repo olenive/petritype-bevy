@@ -632,8 +632,8 @@ fn rust_reads_the_roll_calls_read_arcs() {
     );
 }
 
-/// On `kitchen`, the conformance net of inhibitor arcs, weights and
-/// leasts (protocol §11, §5.1): its arcs read as the net in process
+/// On `kitchen`, the conformance net of inhibitor arcs, weights, leasts
+/// and arcs sharing a place (protocol §11, §5.1): its arcs read as the net in process
 /// declares them, and each drawn as it declares.
 #[test]
 fn rust_reads_the_kitchens_arcs() {
@@ -3319,9 +3319,12 @@ fn reads_the_couriers_guards(runner: &Runner) {
 
 /// The conformance net `kitchen` against the real process (protocol §11,
 /// §5.1): a weight of 3, a read of 2, a least of 2 and one of 1 with a
-/// filter, and two inhibitor arcs, the second of count 2 with a filter,
-/// read as the net in process declares them, names, filters and all, and
-/// each drawn as it declares.
+/// filter, two inhibitor arcs, the second of count 2 with a filter, and
+/// the arcs sharing a place: `Sort Fridge`'s survey, reset and take on
+/// `Fridge`, `Cover`'s take and read on `Brigade`, `Taste`'s two takes
+/// on `Pass` and `Clear Pass`'s list of 1 beside a survey there. Read as
+/// the net in process declares them, names, filters and all, and each
+/// drawn as it declares.
 fn reads_the_kitchens_arcs(runner: &Runner) {
     use petritype::Count;
     use petritype_bevy::{ArcSummary, ArcView, ArcViewKind, InputArc, InputDoes};
@@ -3351,6 +3354,20 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
         ("food", arc(take, Count::All { at_least: 1 }).with_filter()),
         ("notice", arc(take, one)),
         ("staff", arc(reads, Count::All { at_least: 1 })),
+        ("kept", arc(reads, Count::All { at_least: 1 }).with_filter()),
+        (
+            "spoiled",
+            arc(take, Count::All { at_least: 0 }).with_filter(),
+        ),
+        ("snack", arc(take, one)),
+        ("cook", arc(take, one)),
+        ("partner", arc(reads, one)),
+        ("dish", arc(take, one)),
+        ("check", arc(take, one)),
+        ("first", arc(take, one)),
+        ("second", arc(take, one)),
+        ("plates", arc(take, Count::Number(1))),
+        ("left", arc(reads, Count::All { at_least: 1 })),
     ]
     .map(|(name, arc)| (name.to_string(), arc));
     assert_eq!(
