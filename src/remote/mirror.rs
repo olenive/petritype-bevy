@@ -372,6 +372,10 @@ pub(crate) struct Flight {
     /// passes one on can keep its nets; what its body wrote into those
     /// nets is counted on them meanwhile.
     took: Vec<(TokenId, RemoteToken)>,
+    /// The tokens of `took`, each by its place and the input arc that took
+    /// it, as its state entry, its `reserved` or its `launched` told them:
+    /// what a view built while it waits or flies sends along those arcs.
+    took_by: Vec<PlacedToken>,
     /// What it holds against places' limits, as its state entry, its
     /// `reserved` or its `launched` told it.
     pub(crate) limits: FiringLimits,
@@ -382,13 +386,14 @@ pub(crate) struct Flight {
 
 impl Flight {
     /// A firing a state or a net lists at `stage`, reserved or launched
-    /// `at`, with what it took, what it holds against places' limits and
-    /// the places it took from; no due instant, deadline or times.
+    /// `at`, with what it took and by which arcs, what it holds against
+    /// places' limits and the places it took from; no due instant,
+    /// deadline or times.
     fn listed(
         transition: TransitionId,
         stage: Stage,
         at: Option<LaunchTime>,
-        took: Vec<(TokenId, RemoteToken)>,
+        (took, took_by): (Vec<(TokenId, RemoteToken)>, Vec<PlacedToken>),
         limits: FiringLimits,
         out_of: Vec<PlaceId>,
     ) -> Self {
@@ -410,6 +415,7 @@ impl Flight {
             deadline_at: None,
             times: None,
             took,
+            took_by,
             limits,
             out_of,
         }
@@ -1297,7 +1303,7 @@ impl Mirror {
             };
             let tokens = self.resolve_tokens(t, &listed).map_err(unread)?;
             let limits = self.firing_limits(room, left).map_err(unread)?;
-            let mut took = Vec::new();
+            let (mut took, mut took_by) = (Vec::new(), Vec::new());
             let mut out_of = Vec::new();
             for ((token, _), entry) in tokens.into_iter().zip(entries) {
                 let entry = &entry.token;
@@ -1312,6 +1318,7 @@ impl Mirror {
                         };
                         slots.entry(token.place).or_default().push(token.id);
                         took.push((token.id, known));
+                        took_by.push(by_arc(&token));
                         out_of.push(token.place);
                     }
                     _ => {
@@ -1322,6 +1329,7 @@ impl Mirror {
                 }
             }
             // The state's holdings count it already.
+            let took = (took, took_by);
             let flight = Flight::listed(t, stage, crate::clock::parse(at), took, limits, out_of);
             self.flights.insert(
                 firing,
@@ -1501,7 +1509,7 @@ impl Mirror {
                 .filter(|token| token.does == Does::Take)
                 .map(|token| token.place)
                 .collect();
-            let mut took = Vec::new();
+            let (mut took, mut took_by) = (Vec::new(), Vec::new());
             for token in &tokens {
                 if token.does == Does::Take {
                     let Some(taken) = net.taken_token(token.place, token.id) else {
@@ -1518,6 +1526,7 @@ impl Mirror {
                         keys: taken.keys(),
                     };
                     took.push((token.id, known));
+                    took_by.push(by_arc(token));
                 }
             }
             // A token a firing reserved or between tries took is drawn where
@@ -1533,6 +1542,7 @@ impl Mirror {
                     }
                 }
             }
+            let took = (took, took_by);
             let flight = Flight::listed(transition, stage, Some(at), took, limits, out_of);
             mirror.flights.insert(
                 id,
@@ -3375,6 +3385,17 @@ impl Mirror {
         let (taken, ids) = taken_by(tokens);
         self.doubt |= self.projected && self.short_of_arcs(t, Some(taken.len()), None);
         let took = self.take_all(&taken, &ids, true, unknown);
+        // By the arcs that took them, the tokens the mirror knew.
+        let took_by = tokens
+            .iter()
+            .map(|(token, _)| token)
+            .filter(|token| token.does == Does::Take)
+            .filter(|token| {
+                took.iter()
+                    .any(|(id, known)| *id == token.id && known.place == token.place)
+            })
+            .map(by_arc)
+            .collect();
         self.move_inside(taken.iter().map(|(place, _)| *place), -1);
         let holder = wire::Holder {
             reserved: reserved_at.is_some(),
@@ -3390,6 +3411,7 @@ impl Mirror {
             None => Stage::InFlight(1),
         };
         let out_of = taken.iter().map(|(place, _)| *place).collect();
+        let took = (took, took_by);
         let flight = Flight::listed(t, stage, None, took, FiringLimits::default(), out_of);
         self.flights.insert(
             firing,
@@ -3902,39 +3924,29 @@ impl Mirror {
         drawn
     }
 
-    /// What each firing reserved or between tries took, by its id, oldest
-    /// first: the tokens drawn in their places until its launch.
-    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
-        let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = self
+    /// What each firing reserved or between tries took, each token with
+    /// the input arc that took it, by its id, oldest first: the tokens
+    /// drawn in their places until its launch.
+    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<PlacedToken>)> {
+        let mut takes: Vec<(FiringId, Vec<PlacedToken>)> = self
             .flights
             .iter()
             .filter(|(_, flight)| flight.waits())
-            .map(|(firing, flight)| {
-                let took = flight
-                    .took
-                    .iter()
-                    .map(|(token, known)| (known.place, *token));
-                (*firing, took.collect())
-            })
+            .map(|(firing, flight)| (*firing, flight.took_by.clone()))
             .collect();
         takes.sort_by_key(|(firing, _)| firing.get());
         takes
     }
 
-    /// What each firing in flight took, by its id, oldest first: the
-    /// tokens a try that fails sends back to be drawn where they stood.
-    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
-        let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = self
+    /// What each firing in flight took, as
+    /// [`waiting_takes`](Mirror::waiting_takes) gives it: the tokens
+    /// a try that fails sends back to be drawn where they stood.
+    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<PlacedToken>)> {
+        let mut takes: Vec<(FiringId, Vec<PlacedToken>)> = self
             .flights
             .iter()
             .filter(|(_, flight)| !flight.waits())
-            .map(|(firing, flight)| {
-                let took = flight
-                    .took
-                    .iter()
-                    .map(|(token, known)| (known.place, *token));
-                (*firing, took.collect())
-            })
+            .map(|(firing, flight)| (*firing, flight.took_by.clone()))
             .collect();
         takes.sort_by_key(|(firing, _)| firing.get());
         takes
@@ -4337,6 +4349,15 @@ fn guard_summary(guard: &wire::Guard) -> GuardSummary {
             guards: guards.iter().map(guard_summary).collect(),
         },
         wire::Guard::Function { name } => GuardSummary::Function { name: name.clone() },
+    }
+}
+
+/// A token a firing took, by its place and the input arc that took it.
+fn by_arc(token: &InputToken) -> PlacedToken {
+    PlacedToken {
+        arc: token.arc,
+        place: token.place,
+        id: token.id,
     }
 }
 

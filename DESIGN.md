@@ -1511,14 +1511,15 @@ the canvas draws for its arc, so that the two cannot disagree.
   has one, curved when the layout set the arc aside or fans it, exactly as
   `spawn_view` decides it). The inputs are the same numbers, so the points
   are.
-- **Several arcs between two nodes** (two take arcs on one place). Each
-  has its `Fan`, its place in declaration order among
-  `Layout::arcs_between` (over a connection, the order of `arcs[]`). A
-  firing names its tokens in the order of its consuming arcs (protocol
-  §5.1), so the `k`th token from a place went by the `k`th consuming arc
-  (`ViewIndex::arcs_travelled`, live and in the history). Ghosts and ports'
-  circles fan as any node; several back-arcs share their one bow, the
-  layout giving no fan of one. A closed group's arrow is `Fan::LONE` and
+- **Several arcs between two nodes** (arcs of one transition on one
+  place in one direction). Each has its `Fan`, its place in declaration
+  order among `Layout::arcs_between` (over a connection, the order of
+  `arcs[]`). A firing names the arc of each token it moves (protocol
+  §5.1), and the token travels that arc's arrow
+  (`ViewIndex::arc_travelled`, live and in the history). Ghosts and ports'
+  circles fan as any node; of several back-arcs the first bows by the bow
+  and each next a quarter of `node_sep` further out
+  (`route::back_control`). A closed group's arrow is `Fan::LONE` and
   takes all its arcs' kinds, so a keyed and a plain take draw it plainly.
 - **The route.** A consumed token goes from where it is (its slot, or the
   ghost it leaves from) to the arrow's start on its place's outline, along
@@ -1744,8 +1745,8 @@ thing (`arcs.rs`).
   declare the same, tail included, and plainly when they differ in
   anything: solid, in the arc colour, a filled arrowhead, nothing at its
   tail.
-- **Tokens** travel the arc that took them: the arcs that take, in their
-  order, each its count, a reset arc every token left. A token taken by an
+- **Tokens** travel the arc their event names: the one that took them,
+  or the one that put them out. A token taken by an
   arc this version does not know travels nothing: it vanishes where it is,
   and in the history its disc fades in its place.
 - **An arc to a ghost** has room for the widest tail of two digits, its

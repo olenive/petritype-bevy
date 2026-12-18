@@ -20,9 +20,9 @@ use petritype::style::{PlaceStyle, Rgb};
 use petritype::{
     ArcInfo, ArcKey, ArcKind, Comparison, Count, Counts, Does, Event, FailureKind, Filter,
     FiringId, GuardInfo, Holder, InputToken, KeyKind, KeyValue, Keys, Net, NetError, NetId,
-    NotEnabledReason, Operand, OutputCount, PlaceId, PlaceInfo, PressError, PriorityInfo, Query,
-    Reach, Removal, SelectionFailed, SelectionFault, Stepping, TokenId, TransitionId,
-    TransitionInfo,
+    NotEnabledReason, Operand, OutputCount, PlaceId, PlaceInfo, PlacedToken, PressError,
+    PriorityInfo, Query, Reach, Removal, SelectionFailed, SelectionFault, Stepping, TokenId,
+    TransitionId, TransitionInfo,
 };
 use petritype_layout::{LayoutPlace, LayoutTransition, PlaceKind};
 use serde_json::json;
@@ -1955,7 +1955,12 @@ impl<'a> NetView<'a> {
             Source::Local(net) => {
                 let mut drawn = self.tokens(place);
                 for (_, took) in local_waiting_takes(net) {
-                    for (from, token) in took {
+                    for PlacedToken {
+                        place: from,
+                        id: token,
+                        ..
+                    } in took
+                    {
                         if from == place {
                             let at = drawn.iter().position(|t| *t > token);
                             drawn.insert(at.unwrap_or(drawn.len()), token);
@@ -1977,7 +1982,7 @@ impl<'a> NetView<'a> {
             .waiting_takes()
             .iter()
             .flat_map(|(_, took)| took)
-            .filter(|(from, _)| *from == place)
+            .filter(|took| took.place == place)
             .count();
         let held = match self.source {
             Source::Local(net) => net
@@ -2002,11 +2007,12 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// What each firing reserved or between tries took, by its id, oldest
-    /// first: the tokens drawn in their places until its launch or its next
+    /// What each firing reserved or between tries took, each token with
+    /// the input arc that took it, by its id, oldest first: the tokens
+    /// drawn in their places until its launch or its next
     /// try's ([`Net::firings_reserved`] and [`Net::firings_between_tries`],
     /// or as the mirror keeps them).
-    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<PlacedToken>)> {
         match self.source {
             Source::Local(net) => local_waiting_takes(net),
             Source::Mirror { net, .. } => net.mirror.waiting_takes(),
@@ -2016,12 +2022,12 @@ impl<'a> NetView<'a> {
     /// What each firing in flight took, by its id, oldest first: the
     /// tokens a try that fails sends back to be drawn where they stood
     /// ([`Net::firings_in_flight`], or as the mirror keeps them).
-    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<PlacedToken>)> {
         match self.source {
             Source::Local(net) => net
                 .firings_in_flight()
                 .into_iter()
-                .map(|firing| (firing.firing, crate::mirror::taken(&firing.tokens)))
+                .map(|firing| (firing.firing, crate::mirror::taken_by_arc(&firing.tokens)))
                 .collect(),
             Source::Mirror { net, .. } => net.mirror.in_flight_takes(),
         }
@@ -3053,16 +3059,16 @@ pub(crate) fn local_holders(net: &Net, holders: Vec<Holder>) -> Vec<WireHolder> 
 
 /// What each firing reserved or between tries in `net` took, by its id,
 /// oldest first.
-fn local_waiting_takes(net: &Net) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
+fn local_waiting_takes(net: &Net) -> Vec<(FiringId, Vec<PlacedToken>)> {
     let reserved = net
         .firings_reserved()
         .into_iter()
-        .map(|firing| (firing.firing, crate::mirror::taken(&firing.tokens)));
+        .map(|firing| (firing.firing, crate::mirror::taken_by_arc(&firing.tokens)));
     let between = net
         .firings_between_tries()
         .into_iter()
-        .map(|firing| (firing.firing, crate::mirror::taken(&firing.tokens)));
-    let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = reserved.chain(between).collect();
+        .map(|firing| (firing.firing, crate::mirror::taken_by_arc(&firing.tokens)));
+    let mut takes: Vec<(FiringId, Vec<PlacedToken>)> = reserved.chain(between).collect();
     takes.sort_by_key(|(firing, _)| firing.get());
     takes
 }
@@ -3072,7 +3078,7 @@ fn local_waiting_takes(net: &Net) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
 fn local_reserved(net: &Net, place: PlaceId, token: TokenId) -> Option<petritype::TakenToken<'_>> {
     let reserved = local_waiting_takes(net)
         .into_iter()
-        .any(|(_, took)| took.contains(&(place, token)));
+        .any(|(_, took)| took.iter().any(|t| t.place == place && t.id == token));
     reserved.then(|| net.taken_token(place, token)).flatten()
 }
 

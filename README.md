@@ -1448,7 +1448,7 @@ Every arc also shows where it stands in the layout:
 | Drawn | Arc |
 |---|---|
 | curved | a back-arc, set aside to break a cycle |
-| two or more arrows curving apart | as many arcs of one transition on one place, a take and an inhibitor arc among them (`cargo run --example remote -- --net ballroom -- ../petritype-rs/target/debug/examples/parcel_runner`, whose `Form a Set` takes twice from one place): the middle one of an odd count straight, and the tokens a firing takes travel the arrow of the arc that took them, all of a weighted arc's along it (protocol §5.1) |
+| two or more arrows curving apart | as many arcs of one transition on one place in one direction, a take and an inhibitor arc among them (`cargo run --example remote -- --net ballroom -- ../petritype-rs/target/debug/examples/parcel_runner`, whose `Form a Set` takes twice from one place): the middle one of an odd count straight, several back-arcs each bowing further out, and each token a firing moves travels the arrow of the arc its event names (protocol §5.1) |
 | at under half its opacity | an arc that crosses a group's frame |
 | from or to a closed group's box, ending at its edge | one arrow of the box: every arc in one direction between the box and one node, or another box, drawn as those arcs are when they are all alike, and plainly when they are not: solid, in the arc colour, with a filled arrowhead and nothing at its tail |
 

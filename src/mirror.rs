@@ -523,6 +523,9 @@ pub(crate) fn spawn_view(
         .map(TransitionSummary::layout_transition)
         .collect();
     let all_arcs = view.arcs();
+    // Every arc, shown or not, for the arc a firing's token travels.
+    index.arc_places = arc_places(&all_arcs);
+    index.unknown_inputs = unknown_inputs(&all_arcs);
     // The net's groups, in the order it declares them: the open ones are
     // framed in it (DESIGN §3.13).
     let groups = view.groups();
@@ -747,18 +750,6 @@ pub(crate) fn spawn_view(
         // Which of the arcs joining the two it is, in declaration order.
         let fan = Fan::of(layout, (from, to), ends.len());
         ends.push(kind);
-        if let (
-            LayoutNode::Place(place),
-            LayoutNode::Transition(transition),
-            ArcViewKind::Input(kind),
-        ) = (from, to, kind)
-        {
-            index
-                .inputs
-                .entry((place, transition))
-                .or_default()
-                .push(kind);
-        }
         // An arc with an end hidden in a closed group's box is drawn as
         // one of its arrows, below, and one inside a box not at all.
         if layout.hidden_in(from).is_some() || layout.hidden_in(to).is_some() {
@@ -1150,6 +1141,42 @@ pub(crate) struct Apply<'a, 'w, 's> {
     pub(crate) root: Option<Entity>,
 }
 
+/// The place of each of `arcs`, by its transition and side, in their
+/// order: the order a firing's events number a transition's arcs on a
+/// side in ([`ViewIndex::arc_places`]).
+pub(crate) fn arc_places(arcs: &[ArcSummary]) -> HashMap<(TransitionId, GhostSide), Vec<PlaceId>> {
+    let mut places: HashMap<(TransitionId, GhostSide), Vec<PlaceId>> = HashMap::new();
+    for arc in arcs {
+        let side = match arc {
+            ArcSummary::Input { .. } => GhostSide::Input,
+            ArcSummary::Output { .. } => GhostSide::Output,
+        };
+        places
+            .entry((arc.transition(), side))
+            .or_default()
+            .push(arc.place());
+    }
+    places
+}
+
+/// The input arcs of `arcs` that do what this version does not know, by
+/// their transition and their position among its input arcs
+/// ([`ViewIndex::unknown_inputs`]).
+pub(crate) fn unknown_inputs(arcs: &[ArcSummary]) -> HashSet<(TransitionId, usize)> {
+    let mut seen: HashMap<TransitionId, usize> = HashMap::new();
+    let mut unknown = HashSet::new();
+    for arc in arcs {
+        if let Some(input) = arc.input() {
+            let k = seen.entry(arc.transition()).or_default();
+            if input.does == InputDoes::Unknown {
+                unknown.insert((arc.transition(), *k));
+            }
+            *k += 1;
+        }
+    }
+    unknown
+}
+
 /// One arc a token travels, by its transition, its side and which of the
 /// arcs between that transition and the token's place on that side it is,
 /// from 0, in declaration order ([`Fan`]).
@@ -1161,20 +1188,20 @@ type ByArc = (PlaceId, TokenId, Option<usize>);
 
 /// Each token of a firing of `transition` on `side`, `consumed` (or given
 /// back) on the input side, `produced` on the output side, with the arc it
-/// travels ([`ViewIndex::arcs_travelled`]): a consumed token by the
-/// consuming arc that took it, among the consuming arcs between its
-/// place and the transition (protocol §5.1).
+/// travels: the one its event names ([`ViewIndex::arc_travelled`],
+/// protocol §5.1).
 fn by_arc(
     index: &ViewIndex,
     transition: TransitionId,
     side: GhostSide,
-    tokens: &[(PlaceId, TokenId)],
+    tokens: &[PlacedToken],
 ) -> Vec<ByArc> {
-    let nths = index.arcs_travelled(transition, tokens.iter().map(|&(place, _)| (place, side)));
     tokens
         .iter()
-        .zip(nths)
-        .map(|(&(place, token), nth)| (place, token, nth))
+        .map(|token| {
+            let nth = index.arc_travelled(transition, (token.place, side, token.arc));
+            (token.place, token.id, nth)
+        })
         .collect()
 }
 
@@ -1651,7 +1678,7 @@ impl Apply<'_, '_, '_> {
     fn consumed(
         &mut self,
         (firing, transition): (FiringId, TransitionId),
-        consumed: &[(PlaceId, TokenId)],
+        consumed: &[PlacedToken],
     ) {
         for (place, token, nth) in by_arc(self.index, transition, GhostSide::Input, consumed) {
             self.depart(place, token, (firing, transition), nth);
@@ -1663,7 +1690,7 @@ impl Apply<'_, '_, '_> {
     fn produced(
         &mut self,
         (firing, transition): (FiringId, TransitionId),
-        produced: &[(PlaceId, TokenId)],
+        produced: &[PlacedToken],
     ) {
         for (place, token, nth) in by_arc(self.index, transition, GhostSide::Output, produced) {
             let from = nth.map(|nth| (transition, GhostSide::Output, nth));
@@ -1842,7 +1869,7 @@ impl Apply<'_, '_, '_> {
             // A reservation's tokens stay drawn where they stood, held,
             // until its launch, which sends them in.
             NetEvent::Reserved { firing, tokens, .. } => {
-                self.index.waiting.insert(*firing, taken(tokens));
+                self.index.waiting.insert(*firing, taken_by_arc(tokens));
             }
             NetEvent::Launched {
                 firing,
@@ -1852,7 +1879,7 @@ impl Apply<'_, '_, '_> {
             } => {
                 self.flash_group(LayoutNode::Transition(*transition));
                 let took = match tokens {
-                    Some(tokens) => taken(tokens),
+                    Some(tokens) => taken_by_arc(tokens),
                     None => self.index.waiting.remove(firing).unwrap_or_default(),
                 };
                 self.consumed((*firing, *transition), &took);
@@ -1895,7 +1922,7 @@ impl Apply<'_, '_, '_> {
                 ..
             } => {
                 self.index.flying.remove(firing);
-                self.produced((*firing, *transition), &placed(produced));
+                self.produced((*firing, *transition), produced);
             }
             NetEvent::Failed {
                 firing,
@@ -1918,7 +1945,7 @@ impl Apply<'_, '_, '_> {
                 let wait = self.inputs_left(*firing);
                 let hold = std::mem::replace(&mut self.hold, wait);
                 for (place, token, nth) in
-                    by_arc(self.index, *transition, GhostSide::Input, &placed(put_back))
+                    by_arc(self.index, *transition, GhostSide::Input, put_back)
                 {
                     let from = nth.map(|nth| (*transition, GhostSide::Input, nth));
                     self.arrive(place, token, from, None);
@@ -1978,18 +2005,34 @@ pub(crate) fn taken(tokens: &[InputToken]) -> Vec<(PlaceId, TokenId)> {
         .collect()
 }
 
+/// The tokens a firing took, not those it read, each with the input arc
+/// that took it, as a [`Failed`](NetEvent::Failed) lists them put back.
+pub(crate) fn taken_by_arc(tokens: &[InputToken]) -> Vec<PlacedToken> {
+    tokens
+        .iter()
+        .filter(|token| token.does == Does::Take)
+        .map(|token| PlacedToken {
+            arc: token.arc,
+            place: token.place,
+            id: token.id,
+        })
+        .collect()
+}
+
 /// Tokens a firing placed, produced or put back, and where they are.
 pub(crate) fn placed(tokens: &[PlacedToken]) -> Vec<(PlaceId, TokenId)> {
     tokens.iter().map(|token| (token.place, token.id)).collect()
 }
 
-/// For tests: a launch's tokens, each taken by the input arc 0.
+/// For tests: a launch's tokens, each taken by the input arc of its
+/// position, as one token an arc in the order declared takes them.
 #[cfg(test)]
 pub(crate) fn takes(tokens: &[(PlaceId, TokenId)]) -> Vec<InputToken> {
     tokens
         .iter()
-        .map(|&(place, id)| InputToken {
-            arc: 0,
+        .enumerate()
+        .map(|(arc, &(place, id))| InputToken {
+            arc,
             place,
             id,
             does: Does::Take,
@@ -1997,12 +2040,14 @@ pub(crate) fn takes(tokens: &[(PlaceId, TokenId)]) -> Vec<InputToken> {
         .collect()
 }
 
-/// For tests: tokens a firing placed, each by the arc 0.
+/// For tests: tokens a firing placed, each by the arc of its position, as
+/// one token an arc in the order declared places them.
 #[cfg(test)]
 pub(crate) fn puts(tokens: &[(PlaceId, TokenId)]) -> Vec<PlacedToken> {
     tokens
         .iter()
-        .map(|&(place, id)| PlacedToken { arc: 0, place, id })
+        .enumerate()
+        .map(|(arc, &(place, id))| PlacedToken { arc, place, id })
         .collect()
 }
 

@@ -719,10 +719,11 @@ pub struct ArcView {
 /// Where an arc stands among the arcs that join its two nodes in one
 /// direction: the `nth` of `count`, from 0, in the order the net declares
 /// them, over a connection the order of `arcs[]` (protocol §5.1). Two
-/// take arcs of one transition on one place, each taking a token of its
-/// own, are two; each is drawn as an arrow of its own, a quadratic curve
-/// through the layout's control point for it
-/// ([`Layout::fan`](crate::Layout::fan)), and a lone arc straight.
+/// arcs of one transition on one place in one direction are two; each is
+/// drawn as an arrow of its own, a quadratic curve through the layout's
+/// control point for it ([`Layout::fan`](crate::Layout::fan)), or for a
+/// back-arc bowing further out than the one before, and a lone arc
+/// straight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fan {
     /// Which of them, from 0.
@@ -1061,24 +1062,29 @@ pub struct ViewIndex {
     pub(crate) filter: ViewFilter,
     /// The groups this view was built with closed (DESIGN §3.13).
     pub(crate) closed: BTreeSet<String>,
-    /// What the input arcs between each place and transition declare, in
-    /// the source's order, the `nth` being the arc whose [`Fan`] is the
-    /// `nth`: what [`ViewIndex::arcs_travelled`] reads.
-    pub(crate) inputs: HashMap<(PlaceId, TransitionId), Vec<InputArc>>,
+    /// The place of each arc of a transition on a side, in the source's
+    /// order, the order a firing's events number its arcs in: what
+    /// [`ViewIndex::arc_travelled`] reads.
+    pub(crate) arc_places: HashMap<(TransitionId, GhostSide), Vec<PlaceId>>,
+    /// The input arcs that do what this version does not know, by their
+    /// transition and their position among its input arcs: no token
+    /// travels one.
+    pub(crate) unknown_inputs: HashSet<(TransitionId, usize)>,
     /// Each token a firing took whose disc may still be on its way in, by
     /// the token, with the firing's id and the disc: a token the firing
     /// passes on goes on as that disc while it is still drawn.
     pub(crate) taken: HashMap<TokenId, (FiringId, Entity)>,
-    /// What each firing reserved or between tries took, by its id, from
+    /// What each firing reserved or between tries took, each token with
+    /// the input arc that took it, by the firing's id, from
     /// its reservation or its failed try, or the net's firings when the
     /// view was built: the tokens drawn where they stood, which its launch
     /// or its next try's sends in, and which neither `Launched` nor
     /// `TryLaunched` lists.
-    pub(crate) waiting: HashMap<FiringId, Vec<(PlaceId, TokenId)>>,
-    /// What each firing in flight took, by its id, from its launch or the
+    pub(crate) waiting: HashMap<FiringId, Vec<petritype::PlacedToken>>,
+    /// What each firing in flight took, as `waiting` holds it, from its launch or the
     /// net's firings when the view was built: the tokens a failed try sends
     /// back to be drawn where they stood, which `TryFailed` does not list.
-    pub(crate) flying: HashMap<FiringId, Vec<(PlaceId, TokenId)>>,
+    pub(crate) flying: HashMap<FiringId, Vec<petritype::PlacedToken>>,
 }
 
 impl ViewIndex {
@@ -1088,61 +1094,25 @@ impl ViewIndex {
         self.epoch
     }
 
-    /// For each token of a firing of `transition`, in the order the firing
-    /// names them, by its place and its side, which of the arcs between
-    /// the two on that side it travels, as the `nth` ([`Fan`]), or `None`
-    /// for none. A token put out goes by the `k`th output arc to its place.
-    /// A token taken, or given back, goes by the arc that took it (protocol
-    /// §5.1): the arcs that take, between the place and the transition,
-    /// take in their order, each its count of tokens, or every token left
-    /// for a reset arc, wherever the other input arcs stand among them.
-    /// Between two the view has no input arc for, the `k`th token goes by
-    /// the `k`th arc. No token goes by an arc whose `does` this version
-    /// does not know.
-    pub(crate) fn arcs_travelled(
+    /// Which of the arcs between `place` and `transition` on `side` a token
+    /// of a firing of `transition` travels, as the `nth` ([`Fan`]): the arc
+    /// its event names (protocol §5.1), `arc` being that arc's position
+    /// among the transition's arcs on that side, its input arcs for a token
+    /// taken or given back, its output arcs for one put out. `None` for an
+    /// arc the view does not know, one that does what this version does
+    /// not know, or one that joins another place.
+    pub(crate) fn arc_travelled(
         &self,
         transition: TransitionId,
-        legs: impl IntoIterator<Item = (PlaceId, GhostSide)>,
-    ) -> Vec<Option<usize>> {
-        let mut seen: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
-        legs.into_iter()
-            .map(|(place, side)| {
-                let k = seen.entry((place, side)).or_default();
-                let nth = match (side, self.inputs.get(&(place, transition))) {
-                    (GhostSide::Input, Some(arcs)) => taken_by(arcs, *k),
-                    _ => Some(*k),
-                };
-                *k += 1;
-                nth
-            })
-            .collect()
-    }
-}
-
-/// Which of `arcs`, the input arcs between a place and a transition in
-/// their order, took the `k`th token a firing consumed from the place: the
-/// ones that take, in turn, each its count of tokens, a reset arc every
-/// token left, and the others none. Past the last, the last that takes;
-/// with none, the `k`th arc, unless the arc that is drawn as, the last
-/// past the end, does what this version does not know: then `None`.
-fn taken_by(arcs: &[InputArc], k: usize) -> Option<usize> {
-    let mut before = k;
-    let mut last = None;
-    for (nth, arc) in arcs.iter().enumerate() {
-        if !arc.consumes() {
-            continue;
+        (place, side, arc): (PlaceId, GhostSide, usize),
+    ) -> Option<usize> {
+        if side == GhostSide::Input && self.unknown_inputs.contains(&(transition, arc)) {
+            return None;
         }
-        last = Some(nth);
-        match arc.count.weight() {
-            Some(count) if before >= count as usize => before -= count as usize,
-            _ => return Some(nth),
-        }
+        let places = self.arc_places.get(&(transition, side))?;
+        (places.get(arc) == Some(&place))
+            .then(|| places[..arc].iter().filter(|&&p| p == place).count())
     }
-    let nth = last.unwrap_or(k);
-    let drawn = arcs.get(nth.min(arcs.len().saturating_sub(1)));
-    drawn
-        .is_none_or(|arc| arc.does != InputDoes::Unknown)
-        .then_some(nth)
 }
 
 #[cfg(test)]
@@ -1496,85 +1466,50 @@ mod tests {
         assert!(!arc(InputDoes::Unknown, Count::One).consumes());
     }
 
-    /// A consumed token goes by the arc that took it, among the arcs
-    /// between its place and its transition: the arcs that take, each its
-    /// count of tokens in turn, a reset arc every token left, the others
-    /// none, wherever they stand (protocol §5.1). A token put out goes by
-    /// the `k`th output arc, and with no input arc known, the `k`th arc.
-    /// None goes by an arc this version does not know.
+    /// A token goes by the arc its event names, counted among the arcs
+    /// between its place and its transition on its side (protocol §5.1),
+    /// whatever the order declared and whatever each arc takes: `Sort
+    /// Fridge`'s take, declared after a survey and a reset on one place, is
+    /// the third of them, and of `Taste`'s two arcs back into `Pass`,
+    /// declared second-first, the one passing on its first take is the
+    /// second. An arc the view does not know, one that does what this
+    /// version does not know, or one into another place, is travelled by
+    /// nothing.
     #[test]
-    fn a_consumed_token_goes_by_the_arc_that_took_it() {
-        let (place, other) = (PlaceId::new(0), PlaceId::new(1));
-        let t = TransitionId::new(0);
-        let travelled = |arcs: &[InputArc], legs: &[(PlaceId, GhostSide)]| {
-            let mut index = ViewIndex::default();
-            index.inputs.insert((place, t), arcs.to_vec());
-            index.arcs_travelled(t, legs.iter().copied())
-        };
-        let taken = |n| vec![(place, GhostSide::Input); n];
-        let some =
-            |nths: &[usize]| -> Vec<Option<usize>> { nths.iter().map(|&n| Some(n)).collect() };
-        let take = InputArc::TAKE;
-        let take_where = InputArc::TAKE.with_filter();
-        let read = InputArc::READ;
-        let reset = |at_least| InputArc::new(InputDoes::Take, Count::All { at_least });
-        let weighted = |count| InputArc::new(InputDoes::Take, Count::Number(count));
-        let inhibitor = InputArc::new(InputDoes::Inhibit, Count::Number(1));
-        let unknown = InputArc::new(InputDoes::Unknown, Count::One);
-        assert_eq!(
-            travelled(&[read, take, take_where], &taken(2)),
-            some(&[1, 2])
-        );
-        assert_eq!(
-            travelled(&[take, read, take, read], &taken(2)),
-            some(&[0, 2])
-        );
-        assert_eq!(
-            travelled(&[read, take, reset(0)], &taken(4)),
-            some(&[1, 2, 2, 2]),
-            "the take's one, then the reset arc's every one left"
-        );
-        assert_eq!(travelled(&[read, reset(1)], &taken(3)), some(&[1, 1, 1]));
-        assert_eq!(
-            travelled(&[take, take], &taken(3)),
-            some(&[0, 1, 1]),
-            "past the last"
-        );
-        assert_eq!(
-            travelled(&[read], &taken(2)),
-            some(&[0, 1]),
-            "no arc that takes"
-        );
-        // A weighted arc's tokens all travel it, and the next arc's after.
-        assert_eq!(
-            travelled(&[weighted(3), take], &taken(4)),
-            some(&[0, 0, 0, 1]),
-            "a weight of 3"
-        );
-        assert_eq!(
-            travelled(&[inhibitor, weighted(2), unknown, take], &taken(3)),
-            some(&[1, 1, 3]),
-            "an inhibitor arc and an unknown one take nothing"
-        );
-        // An arc this version does not know is travelled by nothing, even
-        // where a token would otherwise go by the `k`th arc.
-        assert_eq!(travelled(&[unknown], &taken(2)), [None, None]);
-        assert_eq!(
-            travelled(&[read, unknown], &taken(3)),
-            [Some(0), None, None],
-            "the second and after are drawn along the unknown one"
-        );
-        let mixed = [
-            (other, GhostSide::Input),
-            (place, GhostSide::Input),
-            (place, GhostSide::Output),
-            (place, GhostSide::Input),
-        ];
-        assert_eq!(
-            travelled(&[read, take, take], &mixed),
-            some(&[0, 1, 0, 2]),
-            "each place and side counted apart, an output by position"
-        );
+    fn a_token_goes_by_the_arc_its_event_names() {
+        use GhostSide::{Input, Output};
+        let [fridge, log, checks, pass] = [0, 1, 2, 3].map(PlaceId::new);
+        let (sort, taste) = (TransitionId::new(0), TransitionId::new(1));
+        let mut index = ViewIndex::default();
+        // `kept`, `spoiled` and `snack` on `Fridge`; `sorted` into `Log`.
+        index.arc_places.insert((sort, Input), vec![fridge; 3]);
+        index.arc_places.insert((sort, Output), vec![log]);
+        // `check`, `first`, `second`; `second_back`, `first_back`, `note`.
+        index
+            .arc_places
+            .insert((taste, Input), vec![checks, pass, pass]);
+        index
+            .arc_places
+            .insert((taste, Output), vec![pass, pass, log]);
+        let nth = |t, leg| index.arc_travelled(t, leg);
+        assert_eq!(nth(sort, (fridge, Input, 1)), Some(1), "spoiled");
+        assert_eq!(nth(sort, (fridge, Input, 2)), Some(2), "the snack");
+        assert_eq!(nth(sort, (log, Output, 0)), Some(0));
+        assert_eq!(nth(taste, (checks, Input, 0)), Some(0));
+        assert_eq!(nth(taste, (pass, Input, 1)), Some(0), "first");
+        assert_eq!(nth(taste, (pass, Input, 2)), Some(1), "second");
+        assert_eq!(nth(taste, (pass, Output, 0)), Some(0), "second back");
+        assert_eq!(nth(taste, (pass, Output, 1)), Some(1), "first back");
+        assert_eq!(nth(taste, (log, Output, 2)), Some(0), "the note");
+        assert_eq!(nth(taste, (pass, Input, 0)), None, "the check's arc");
+        assert_eq!(nth(taste, (pass, Input, 3)), None, "no such arc");
+        assert_eq!(nth(TransitionId::new(2), (pass, Input, 0)), None);
+        index.unknown_inputs.insert((taste, 2));
+        let nth = |t, leg| index.arc_travelled(t, leg);
+        assert_eq!(nth(taste, (pass, Input, 2)), None, "an unknown arc");
+        assert_eq!(nth(taste, (pass, Input, 1)), Some(0), "the other");
+        assert_eq!(nth(taste, (pass, Output, 2)), None, "an output's own");
+        assert_eq!(nth(taste, (log, Output, 2)), Some(0));
     }
 
     #[test]
@@ -1647,24 +1582,6 @@ mod tests {
                 Just("Delta".to_string()),
                 Just("A/B".to_string()),
             ]
-        }
-
-        fn input_arc() -> impl Strategy<Value = InputArc> {
-            let does = prop_oneof![
-                Just(InputDoes::Take),
-                Just(InputDoes::Read),
-                Just(InputDoes::Inhibit),
-                Just(InputDoes::Unknown),
-            ];
-            let count = prop_oneof![
-                Just(Count::One),
-                (0u32..5).prop_map(Count::Number),
-                (0u32..5).prop_map(|at_least| Count::All { at_least }),
-            ];
-            (does, count, any::<bool>()).prop_map(|(does, count, filtered)| {
-                let arc = InputArc::new(does, count);
-                if filtered { arc.with_filter() } else { arc }
-            })
         }
 
         fn holder_summary() -> impl Strategy<Value = crate::reader::HolderSummary> {
@@ -1906,82 +1823,35 @@ mod tests {
                 prop_assert_eq!(mark.transitions, expected);
             }
 
+            /// Every arc of a transition on a side is travelled as the
+            /// `nth` of those joining its place, as the view numbers its
+            /// fan: the arcs on one place are each one of `0..count` once,
+            /// in the order declared, and an arc named with another place
+            /// is travelled by nothing.
             #[test]
-            fn taken_by_and_arcs_travelled_are_consistent_and_never_pick_unknown(
-                arcs in proptest::collection::vec(input_arc(), 0..=12),
-                k1 in 0usize..24,
-                k2 in 0usize..24,
-                legs in proptest::collection::vec(
-                    (0u32..3, prop_oneof![Just(GhostSide::Input), Just(GhostSide::Output)]),
-                    0..=24,
-                ),
+            fn each_arc_on_a_place_is_travelled_as_its_own_nth(
+                inputs in proptest::collection::vec(0u32..3, 0..=12),
+                outputs in proptest::collection::vec(0u32..3, 0..=12),
+                other in 3u32..5,
             ) {
-                let (lo, hi) = (k1.min(k2), k1.max(k2));
-                let r_lo = taken_by(&arcs, lo);
-                let r_hi = taken_by(&arcs, hi);
-
-                for res in [r_lo, r_hi].into_iter().flatten() {
-                    if !arcs.is_empty() {
-                        let drawn = &arcs[res.min(arcs.len() - 1)];
-                        prop_assert_ne!(drawn.does, InputDoes::Unknown);
-                    }
-                }
-
-                let has_consuming = arcs.iter().any(|a| a.consumes());
-                if has_consuming {
-                    let i_lo = r_lo.unwrap();
-                    let i_hi = r_hi.unwrap();
-                    prop_assert!(i_lo < arcs.len() && arcs[i_lo].consumes());
-                    prop_assert!(i_hi < arcs.len() && arcs[i_hi].consumes());
-                    prop_assert!(i_lo <= i_hi);
-                }
-
-                let mut offset = 0usize;
-                let mut hit_all = false;
-                for (idx, arc) in arcs.iter().enumerate() {
-                    if !arc.consumes() {
-                        continue;
-                    }
-                    match arc.count.weight() {
-                        Some(w) => {
-                            let w = w as usize;
-                            for k in offset..offset + w {
-                                prop_assert_eq!(taken_by(&arcs, k), Some(idx));
-                            }
-                            offset += w;
-                        }
-                        None => {
-                            prop_assert_eq!(taken_by(&arcs, offset), Some(idx));
-                            prop_assert_eq!(taken_by(&arcs, offset + 10), Some(idx));
-                            hit_all = true;
-                            break;
-                        }
-                    }
-                }
-                if has_consuming && !hit_all {
-                    let last_consuming = arcs.iter().rposition(|a| a.consumes()).unwrap();
-                    prop_assert_eq!(taken_by(&arcs, offset), Some(last_consuming));
-                }
-
                 let t = TransitionId::new(0);
                 let mut index = ViewIndex::default();
-                index.inputs.insert((PlaceId::new(0), t), arcs.clone());
-                let mapped_legs: Vec<(PlaceId, GhostSide)> = legs
-                    .iter()
-                    .map(|&(p, side)| (PlaceId::new(p), side))
-                    .collect();
-                let got = index.arcs_travelled(t, mapped_legs.iter().copied());
-                prop_assert_eq!(got.len(), mapped_legs.len());
-
-                let mut counts: HashMap<(PlaceId, GhostSide), usize> = HashMap::new();
-                for (&(place, side), &result) in mapped_legs.iter().zip(&got) {
-                    let k = counts.entry((place, side)).or_default();
-                    let expected = match (side, place == PlaceId::new(0)) {
-                        (GhostSide::Input, true) => taken_by(&arcs, *k),
-                        _ => Some(*k),
-                    };
-                    prop_assert_eq!(result, expected);
-                    *k += 1;
+                for (side, places) in [(GhostSide::Input, &inputs), (GhostSide::Output, &outputs)] {
+                    let places: Vec<PlaceId> = places.iter().map(|&p| PlaceId::new(p)).collect();
+                    index.arc_places.insert((t, side), places);
+                }
+                for (side, places) in [(GhostSide::Input, &inputs), (GhostSide::Output, &outputs)] {
+                    let mut next: HashMap<u32, usize> = HashMap::new();
+                    for (arc, &p) in places.iter().enumerate() {
+                        let k = next.entry(p).or_default();
+                        let got = index.arc_travelled(t, (PlaceId::new(p), side, arc));
+                        prop_assert_eq!(got, Some(*k));
+                        *k += 1;
+                        let elsewhere = index.arc_travelled(t, (PlaceId::new(other), side, arc));
+                        prop_assert_eq!(elsewhere, None);
+                    }
+                    let past = index.arc_travelled(t, (PlaceId::new(0), side, places.len()));
+                    prop_assert_eq!(past, None);
                 }
             }
         }
