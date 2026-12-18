@@ -131,7 +131,7 @@ fn subnet_entry(
 /// The world at `version` with `marking`.
 fn world(version: u64, marking: Value) -> Value {
     json!({
-        "protocol_version": 3, "runtime": "python", "net": "dungeon", "generation": 1,
+        "protocol_version": 4, "runtime": "python", "net": "dungeon", "generation": 1,
         "marking_version": version, "running": false,
         "topology": world_topology(),
         "transitions": {
@@ -168,7 +168,7 @@ fn level(nested_id: &str, name: &str, version: u64, places: [&[Value]; 3]) -> Va
         place
     };
     json!({
-        "protocol_version": 3, "runtime": "python", "net": name, "generation": 1,
+        "protocol_version": 4, "runtime": "python", "net": name, "generation": 1,
         "marking_version": version, "running": false,
         "path": [{"place": name}], "nested_id": nested_id, "template": "Level",
         "topology": {
@@ -207,7 +207,7 @@ fn live() -> (App, ScriptedHandle) {
     connect(
         &mut app,
         &handle,
-        json!({"protocol_version": 3, "runtime": "python", "runtime_version": "0.9.0",
+        json!({"protocol_version": 4, "runtime": "python", "runtime_version": "0.9.0",
                "nets": [{"name": "dungeon"}]}),
         json!({"status": "loaded", "generation": 1, "marking_version": 0}),
         seeded(),
@@ -609,7 +609,7 @@ fn a_firing_wholly_inside_moves_the_level_alone_and_flashes_the_box() {
     connect(
         &mut app,
         &handle,
-        json!({"protocol_version": 3, "runtime": "python", "runtime_version": "0.9.0",
+        json!({"protocol_version": 4, "runtime": "python", "runtime_version": "0.9.0",
                "nets": [{"name": "dungeon"}]}),
         json!({"status": "loaded", "generation": 1, "marking_version": 3}),
         state,
@@ -755,7 +755,7 @@ fn one_firing_from_one_subnets_port_into_anothers_moves_both_levels() {
 fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
     let (mut app, handle) = scripted(Some("tower"));
     let tower = json!({
-        "protocol_version": 3, "runtime": "rust", "net": "tower", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "tower", "generation": 1,
         "marking_version": 1, "running": false,
         "topology": {
             "places": [{"name": "Level 1", "type_name": "Level", "subnet": true,
@@ -775,7 +775,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
     connect(
         &mut app,
         &handle,
-        json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.1.0",
+        json!({"protocol_version": 4, "runtime": "rust", "runtime_version": "0.1.0",
                "nets": [{"name": "tower"}]}),
         json!({"status": "loaded", "generation": 1, "marking_version": 1}),
         tower,
@@ -783,7 +783,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
     let mut hall = hero_place("Hall");
     hall["port"] = json!(true);
     let level_1 = json!({
-        "protocol_version": 3, "runtime": "rust", "net": "Level 1", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "Level 1", "generation": 1,
         "marking_version": 10, "running": false,
         "path": [{"place": "Level 1"}], "nested_id": "5",
         "topology": {
@@ -824,7 +824,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
         &handle,
         &request,
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "Floor", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "Floor", "generation": 1,
             "marking_version": 20, "running": false,
             "path": [{"place": "Level 1"}, {"place": "Floor"}], "nested_id": "6",
             "topology": {

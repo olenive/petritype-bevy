@@ -411,7 +411,7 @@ fn a_host_of_another_protocol_version_is_refused() {
     assert_eq!(
         phase(&app),
         Phase::Closed(
-            "the runtime speaks protocol version 2, and this viewer needs version 3".into()
+            "the runtime speaks protocol version 2, and this viewer needs version 4".into()
         )
     );
     drop(app);

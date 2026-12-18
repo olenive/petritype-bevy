@@ -46,7 +46,7 @@ const OUTER: u64 = 10;
 const INNER: u64 = 4;
 
 fn rust_describe() -> Value {
-    json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.1.0",
+    json!({"protocol_version": 4, "runtime": "rust", "runtime_version": "0.1.0",
            "nets": [{"name": "transit", "description": "Vehicles board, carry and alight passengers",
                      "mode": "manual", "params": []}]})
 }
@@ -75,7 +75,7 @@ fn city(aboard: usize, waiting: usize) -> Value {
         .map(|k| json!({"id": (k as u64 + 2).to_string(), "label": format!("\"P{k}\"")}))
         .collect();
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": 1,
         "marking_version": OUTER, "running": false,
         "topology": {
             "places": [
@@ -130,7 +130,7 @@ fn cabin(door: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
         .collect();
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
         "marking_version": INNER, "running": false,
         "path": path("Depot", BUS), "nested_id": CABIN, "template": "Cabin",
         "topology": {
@@ -1233,7 +1233,7 @@ fn deck(door: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"F{id}\"")}))
         .collect();
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "deck", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "deck", "generation": 1,
         "marking_version": DECK_VERSION, "running": false,
         "path": deck_path(), "nested_id": DECK, "template": "Deck",
         "topology": {
@@ -2812,7 +2812,7 @@ fn luggage(bags: u64) -> Value {
         .map(|id| json!({"id": id.to_string(), "label": format!("\"Bag {id}\"")}))
         .collect();
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "luggage", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "luggage", "generation": 1,
         "marking_version": 2, "running": false,
         "path": luggage_path(), "nested_id": LUGGAGE, "template": "Luggage",
         "topology": {"places": [{"name": "Bags", "type_name": null, "serializable": false}],

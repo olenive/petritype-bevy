@@ -603,9 +603,9 @@ pub(crate) struct Transition {
     /// does not fit its function refuses the topology, as a filter does.
     #[serde(default)]
     pub(crate) guard: Option<Guard>,
-    /// Whether its body runs on the engine's own thread rather than one of
-    /// its own (§5.1).
-    pub(crate) inline: bool,
+    /// How its body runs (§5.1): `"thread"`, `"inline"` or `"async"`; the
+    /// mirror reads any other word as not said, with a warning.
+    pub(crate) runs: String,
     /// Whether a firing chosen for it is reserved and waits for a
     /// `launch` (§5.1, §6.3).
     pub(crate) waits_for_launch: bool,
@@ -3638,7 +3638,7 @@ mod tests {
     /// state of its own: what a test adds to, or takes a field from.
     fn full_state(transitions: Value) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
             "marking_version": 4, "running": false,
             "topology": {"places": [], "transitions": transitions, "arcs": [],
                          "tie_break": "first_declared"},
@@ -3969,11 +3969,11 @@ mod tests {
     #[test]
     fn a_python_state_with_a_free_detail_hints_and_fills_is_read() {
         let value = result(
-            r##"{"id":"3","result":{"protocol_version":3,"runtime":"python","net":"n",
+            r##"{"id":"3","result":{"protocol_version":4,"runtime":"python","net":"n",
                 "generation":1,"marking_version":0,"running":false,"extra":{"a":1},
                 "topology":{"places":[{"name":"A","type_name":"Parcel","serializable":true,"shiny":true}],
                   "transitions":[{"name":"T","detail":{"function_name":"t","signature":"(p: Parcel) -> Parcel","docstring":null},
-                                  "inline":false, "waits_for_launch":false,"real_time_limit":300.0,"tries":1,"switched_off_when_failed":false,"auto_concurrency":1,
+                                  "runs":"thread", "waits_for_launch":false,"real_time_limit":300.0,"tries":1,"switched_off_when_failed":false,"auto_concurrency":1,
                                   "per_thread":1,"priority":0.0}],
                   "arcs":[{"name":"p","place":"A","transition":"T","direction":"in",
                            "does":"take"}],
@@ -4091,21 +4091,22 @@ mod tests {
         assert_eq!(read.transitions["T"].counts, counts(0, 0, 0));
     }
 
-    /// A transition says whether it runs inline and its real-time limit,
-    /// a net's state the firings whose functions were abandoned, each with
+    /// A transition says how its body runs and its real-time limit, a
+    /// net's state the firings whose functions were abandoned, each with
     /// why and its launch, and a failure may be out of time and say its
     /// function was abandoned; a state, a transition or an abandoned entry
     /// that leaves them out is refused, naming the field, as each is
     /// always sent.
     #[test]
-    fn the_limit_inline_and_the_abandoned_functions_are_read() {
-        let transition = |name: &str, inline: bool, limit: f64| {
-            json!({"name": name, "inline": inline, "waits_for_launch": false, "real_time_limit": limit, "tries": 1, "switched_off_when_failed": false,
+    fn how_a_body_runs_its_limit_and_the_abandoned_functions_are_read() {
+        let transition = |name: &str, runs: &str, limit: f64| {
+            json!({"name": name, "runs": runs, "waits_for_launch": false, "real_time_limit": limit, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
         };
         let mut state = full_state(json!([
-            transition("Dry", false, 0.05),
-            transition("Glaze", true, 300.0)
+            transition("Dry", "thread", 0.05),
+            transition("Glaze", "inline", 300.0),
+            transition("Ship", "async", 0.05)
         ]));
         state["abandoned"] = json!([{"firing": 3, "transition": "Dry", "kind": "timed_out",
                                      "launched_at": "2026-12-08T10:00:00.000Z"},
@@ -4117,9 +4118,16 @@ mod tests {
             .topology
             .transitions
             .iter()
-            .map(|t| (t.name.as_str(), t.inline, t.real_time_limit))
+            .map(|t| (t.name.as_str(), t.runs.as_str(), t.real_time_limit))
             .collect();
-        assert_eq!(told, [("Dry", false, 0.05), ("Glaze", true, 300.0)]);
+        assert_eq!(
+            told,
+            [
+                ("Dry", "thread", 0.05),
+                ("Glaze", "inline", 300.0),
+                ("Ship", "async", 0.05)
+            ]
+        );
         assert_eq!(
             read.abandoned,
             [
@@ -4141,7 +4149,7 @@ mod tests {
             "one of an earlier generation, by the same id"
         );
 
-        for field in ["inline", "real_time_limit"] {
+        for field in ["runs", "real_time_limit"] {
             let mut bare = state.clone();
             bare["topology"]["transitions"][1]
                 .as_object_mut()
@@ -4192,7 +4200,7 @@ mod tests {
     #[test]
     fn the_auto_concurrency_the_enabling_degree_and_the_waiting_are_read() {
         let transition = |name: &str, firings: u64, bodies: u64| {
-            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+            json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": firings, "per_thread": bodies, "priority": 0.0})
         };
         let mut state = full_state(json!([
@@ -4268,7 +4276,7 @@ mod tests {
     fn the_declared_priority_the_firable_and_the_bindings_priority_are_read() {
         use crate::reader::PrioritySummary;
         let transition = |name: &str, priority: Value| {
-            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+            json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": 1, "per_thread": 1, "priority": priority})
         };
         let mut state = full_state(json!([
@@ -5990,7 +5998,7 @@ mod tests {
     /// are firings, `abandoned` absent read as false.
     #[test]
     fn tries_firings_between_tries_and_the_notifications_of_a_try_are_read() {
-        let polish = json!({"name": "Polish", "inline": true, "waits_for_launch": false,
+        let polish = json!({"name": "Polish", "runs": "inline", "waits_for_launch": false,
                             "real_time_limit": 300.0, "auto_concurrency": 1, "per_thread": 1,
                             "priority": 0.0, "tries": 2, "switched_off_when_failed": true,
                             "wait_between_tries": {"function": "doubling", "length": 1.0}});
@@ -6697,7 +6705,7 @@ mod tests {
     #[test]
     fn a_message_that_lacks_a_field_the_protocol_always_sends_is_refused_naming_it() {
         let mut whole = full_state(json!([
-            {"name": "Ship", "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+            {"name": "Ship", "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
              "auto_concurrency": 1, "per_thread": 1, "priority": 0.0}
         ]));
         whole["topology"]["places"] = json!([
@@ -6762,7 +6770,7 @@ mod tests {
             ("/topology/places/3", "ports"),
             ("/topology/places/3", "stepping"),
             ("/topology/places/3/ports/0", "serializable"),
-            ("/topology/transitions/0", "inline"),
+            ("/topology/transitions/0", "runs"),
             ("/topology/transitions/0", "real_time_limit"),
             ("/topology/transitions/0", "auto_concurrency"),
             ("/topology/transitions/0", "per_thread"),
@@ -6949,7 +6957,7 @@ mod tests {
         };
         assert!(answer("get_token", token("json")).is_err_and(|e| e.contains("`value`")));
         assert!(answer("get_token", token("text")).is_err_and(|e| e.contains("`text`")));
-        let describe = json!({"protocol_version": 3, "runtime": "rust", "nets": []});
+        let describe = json!({"protocol_version": 4, "runtime": "rust", "nets": []});
         assert!(
             decode::<Describe>("describe", describe)
                 .is_err_and(|e| e.contains("`runtime_version`"))

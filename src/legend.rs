@@ -684,9 +684,10 @@ impl LegendActions<'_> {
     }
 
     /// Puts an answer of `nothing`, or an error, on the status line, with
-    /// the control's label: `Change: Change is not enabled`.
+    /// the control's label: `Change: Change is not enabled`; and one
+    /// `pressed` that says why its firing was not waited for.
     fn note(&mut self, answer: PressAnswer) {
-        if answer.status == PressStatus::Pressed {
+        if answer.status == PressStatus::Pressed && answer.reason.is_none() {
             return;
         }
         let label = self
@@ -1443,7 +1444,7 @@ mod tests {
     /// filled with its token's fill, and holds red.
     fn five_kinds() -> Json {
         json!({
-            "protocol_version": 3, "runtime": "python", "net": "traffic-light",
+            "protocol_version": 4, "runtime": "python", "net": "traffic-light",
             "generation": 1, "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -2818,7 +2819,7 @@ mod tests {
     fn kiln_load() -> Json {
         use crate::remote::testing::transition_with;
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kiln",
+            "protocol_version": 4, "runtime": "rust", "net": "kiln",
             "generation": 1, "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -3225,6 +3226,61 @@ mod tests {
         set_widget(&mut app, LegendWidget::Press(1), Interaction::Hovered);
         app.update();
         assert_eq!(tip(&mut app), None, "a switch row says nothing of it");
+    }
+
+    /// A press of a control that fires an async function, under the
+    /// blocking executor, waits for it on Bevy's task pool and lands it
+    /// within the frame. Where the program's executor runs its tasks on the
+    /// calling thread, as a browser's does, the net refuses that wait: the
+    /// status line says why with the control's label, and the firing lands
+    /// once the executor has run it.
+    #[test]
+    fn a_press_whose_wait_for_an_async_function_would_block_is_said_with_its_label() {
+        let mut b = NetBuilder::new();
+        let boxes = b.place::<u32>("Boxes");
+        let packed = b.place::<u32>("Packed");
+        b.seed(boxes, [1, 2]);
+        let pack = b
+            .transition_async(
+                "Pack",
+                (TakeArc::new(boxes).named("box"),),
+                (packed.named("box").passing_on("box"),),
+                |boxed: petritype::Loan<u32>| async move { (boxed.pass_on(),) },
+            )
+            .id();
+        b.control(Control::fire("pack", "Pack a box", pack));
+        let net = b.build().expect("the net builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+        let counts = |app: &App| {
+            let counts = app.world().resource::<NetRes>().0.counts();
+            (counts.launched, counts.landed)
+        };
+
+        press(&mut app, LegendWidget::Press(0));
+        assert_eq!(counts(&app), (1, 1), "landed within the frame");
+        assert_eq!(note(&app), None);
+
+        let queue = crate::gate::TaskQueue::default();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .set_spawner(queue.spawner())
+            .expect("the outermost net");
+        press(&mut app, LegendWidget::Press(0));
+        assert_eq!(counts(&app), (2, 1), "launched, not waited for");
+        let said = note(&app).expect("a note");
+        assert!(
+            said.starts_with("Pack a box: a wait for firing 2 of transition \"Pack\" would block"),
+            "{said}"
+        );
+        assert_eq!(queue.run(), 1);
+        app.update();
+        assert_eq!(counts(&app), (2, 2), "landed once the executor ran it");
     }
 
     #[test]

@@ -3940,7 +3940,7 @@ mod tests {
         use crate::remote::testing::{live_on, no_progress, place, transition};
 
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [place("Eggs"), place("Recipes"), place("Closed"),
@@ -4233,7 +4233,7 @@ mod tests {
             arc
         };
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "pack", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "pack", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [place("Shelf"), place("Crates"), place("Glazes"), place("Rules"),
@@ -6139,7 +6139,7 @@ mod tests {
         assert_eq!(rows_drawn(&mut app), wanted, "in process");
 
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [place("Orders"), place("Plates")],
@@ -6212,7 +6212,7 @@ mod tests {
             topology[key] = value.clone();
         }
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": topology,
             "transitions": states,
@@ -6285,7 +6285,7 @@ mod tests {
         assert_eq!(rows_drawn(&mut app), wanted, "in process");
 
         let declared = |name: &str, firings: u32, bodies: u32, priority: f64| {
-            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+            json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": firings, "per_thread": bodies, "priority": priority})
         };
         let (remote, _handle) = live_on(whole_state(
@@ -6397,7 +6397,7 @@ mod tests {
         };
         let on_a_runner = |extra: serde_json::Value| {
             let declared = |name: &str| {
-                json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                        "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
             };
             let (remote, _handle) = live_on(whole_state(
@@ -6622,7 +6622,7 @@ mod tests {
         // empty name at build, so the net comes over a connection, as a
         // runner from before they did could send it.
         let (remote, _handle) = live_on(json!({
-            "protocol_version": 3, "runtime": "python", "net": "walk", "generation": 1,
+            "protocol_version": 4, "runtime": "python", "net": "walk", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "groups": ["Walk/Eat", ""],
@@ -6982,7 +6982,7 @@ mod tests {
         use crate::view::ViewIndex;
         use serde_json::json;
         let state = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "traffic-light", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -8537,7 +8537,7 @@ mod tests {
         use serde_json::json;
 
         let state = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "desk", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "desk", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [

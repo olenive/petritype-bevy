@@ -224,6 +224,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Launches>()
             .init_resource::<HeldFailures>()
             .init_resource::<run::ClockSleep>()
+            .init_resource::<run::GivenSpawner>()
             .init_resource::<Generation>()
             .init_resource::<ViewIndex>()
             .init_resource::<LayoutRes>()
@@ -241,6 +242,7 @@ impl Plugin for MirrorPlugin {
                 (
                     reader::check_source,
                     reader::keep_record.run_if(resource_exists::<NetRes>),
+                    run::give_spawner.run_if(resource_exists::<NetRes>),
                     remote::pump.run_if(resource_exists::<RemoteNet>),
                     build_view,
                 )
@@ -263,6 +265,9 @@ impl Plugin for MirrorPlugin {
                         reset::reset_net
                             .run_if(resource_exists::<NetRes>)
                             .run_if(run::interactive),
+                        // For a net swapped in since the last frame, or
+                        // built by the reset.
+                        run::give_spawner.run_if(resource_exists::<NetRes>),
                         remote::drive::reset
                             .run_if(resource_exists::<RemoteNet>)
                             .run_if(run::interactive),

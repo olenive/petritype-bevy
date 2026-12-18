@@ -1391,7 +1391,7 @@ mod tests {
                    "does": "take"})
         };
         let (remote, handle) = live_on(json!({
-            "protocol_version": 3, "runtime": "python", "net": "oxygen", "generation": 1,
+            "protocol_version": 4, "runtime": "python", "net": "oxygen", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Radicals", "serializable": false, "type_name": "str"},
@@ -1490,7 +1490,7 @@ mod tests {
                    "does": does})
         };
         let (remote, handle) = live_on(json!({
-            "protocol_version": 3, "runtime": "python", "net": "oxygen", "generation": 1,
+            "protocol_version": 4, "runtime": "python", "net": "oxygen", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Radicals", "serializable": false, "type_name": "str"},

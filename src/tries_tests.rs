@@ -19,7 +19,7 @@ use crate::render::rows_of;
 use crate::view::{HeldMark, TransitionState};
 use crate::waiting::Ready;
 
-/// `workshop`'s `Polish`, the last declared.
+/// `workshop`'s `Polish`, declared before `Ship`.
 const POLISH: TransitionId = TransitionId::new(5);
 
 /// An instant on 2026-12-14, `HH:MM:SS`, UTC.
@@ -218,7 +218,7 @@ fn polish_draws_its_tries_and_its_switch_off_in_process_and_over_the_wire_alike(
             none.clone(),
             none.clone(),
             none.clone(),
-            none,
+            none.clone(),
             vec![
                 (
                     "tries 2, waits 1s doubling".to_string(),
@@ -232,6 +232,8 @@ fn polish_draws_its_tries_and_its_switch_off_in_process_and_over_the_wire_alike(
                         .to_string()
                 ),
             ],
+            // Ship, declared last.
+            none,
         ]
     );
     let polish = NetView::of_remote(&remote)

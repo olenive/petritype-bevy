@@ -3,7 +3,8 @@
 //!
 //! Both modes launch with the net's own calls, which return at launch
 //! ([`Net::fire`], [`Net::step`]): a firing's body starts then, on a thread
-//! of its own unless its transition is inline, and its result waits with
+//! of its own, inline within the launch, or, for an async function, as a
+//! task of Bevy's task pool ([`give_spawner`]), and its result waits with
 //! the net, so a slow body never freezes the window. Every frame the net
 //! lands what has returned and fails what is out of time
 //! ([`Net::catch_up`]), and the mirror draws the events, as it does for a
@@ -38,7 +39,11 @@
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{FailureKind, Firing, FiringFailed, FiringId, Launch, Net, NetError, TransitionId};
+use bevy::tasks::AsyncComputeTaskPool;
+use petritype::{
+    BodyTask, FailureKind, Firing, FiringFailed, FiringId, Launch, Net, NetError, NetId,
+    SpawnRefused, Spawner, TransitionId,
+};
 
 use crate::mirror::NetRes;
 use crate::pane::OuterNotes;
@@ -216,7 +221,8 @@ impl Pace {
 
 /// Whether the frame that launches a firing waits for its body. Where the
 /// body runs is the library's choice, not the viewer's: on a thread its
-/// launch starts or, for a transition declared inline, within the launch.
+/// launch starts, within the launch for a transition declared inline, or
+/// as a task of Bevy's task pool for an async function ([`give_spawner`]).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Executor {
     /// The launch returns at once and the frame goes on, so a slow body
@@ -228,7 +234,9 @@ pub enum Executor {
     /// among them, waits for its body and lands it within the frame
     /// ([`Launch::WAIT`]), until it returns or its time is up, so the
     /// frame-by-frame sequence is exactly reproducible, which is what a
-    /// test wants.
+    /// test wants. Where the task pool runs on the thread that draws, as in
+    /// a browser, a wait for an async function would never end: the net
+    /// refuses it, and the status line says so.
     Blocking,
 }
 
@@ -240,6 +248,58 @@ impl Executor {
             Executor::Blocking => Launch::WAIT,
         }
     }
+}
+
+/// The net in process the viewer last gave a spawner ([`give_spawner`]):
+/// the one in [`NetRes`] until an app swaps another in or a reset builds
+/// the net again.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct GivenSpawner(Option<NetId>);
+
+/// Gives the net in process a spawner, so that its async functions run as
+/// tasks of Bevy's [`AsyncComputeTaskPool`], the pool for work that may
+/// span frames. It runs at startup and in every frame, after a reset, and
+/// acts once for each net: the first, one an app swaps into [`NetRes`],
+/// and one a reset builds. A net cannot say whether it has a spawner, so
+/// this one takes the place of any an app gave it before it was shown.
+pub(crate) fn give_spawner(mut net: ResMut<NetRes>, mut given: ResMut<GivenSpawner>) {
+    let id = net.0.id();
+    if given.0 == Some(id) {
+        return;
+    }
+    given.0 = Some(id);
+    // A net in a resource is the outermost of its tree, as the call asks.
+    if let Err(error) = net.0.set_spawner(bevy_spawner()) {
+        warn!("{error}");
+    }
+}
+
+/// The spawner on Bevy's task pool. Natively the pool runs its tasks on
+/// threads of its own (Bevy's `multi_threaded`, which this crate turns
+/// on), so a wait for an async function blocks until it returns.
+#[cfg(not(target_arch = "wasm32"))]
+fn bevy_spawner() -> Spawner {
+    Spawner::on_own_threads(spawn_on_bevy)
+}
+
+/// The spawner on Bevy's task pool. In a browser the pool runs its tasks on
+/// the page's one thread, between frames, so the net refuses a wait for an
+/// async function, which nothing would run meanwhile.
+#[cfg(target_arch = "wasm32")]
+fn bevy_spawner() -> Spawner {
+    Spawner::on_calling_thread(spawn_on_bevy)
+}
+
+/// Hands `task` to Bevy's [`AsyncComputeTaskPool`] to run to its end, or
+/// refuses it where the app runs no such pool (no `TaskPoolPlugin`): the
+/// launch is then refused, saying so.
+fn spawn_on_bevy(task: BodyTask) -> Result<(), SpawnRefused> {
+    let pool = AsyncComputeTaskPool::try_get().ok_or_else(|| SpawnRefused {
+        reason: "Bevy's async compute task pool is not running: the app has no TaskPoolPlugin"
+            .to_string(),
+    })?;
+    pool.spawn(task).detach();
+    Ok(())
 }
 
 /// What the [`Stepper`] launches: one firing, the net's choice, or a
@@ -433,7 +493,8 @@ impl Stepper {
 /// A body running on a thread cannot be cancelled, so after a reset it
 /// still runs, and hands its result to the net it was launched on, which
 /// the reset threw away: nothing of it lands in the new net, which launches
-/// nothing until it returns.
+/// nothing until it returns. An async function the reset stops runs no
+/// more once the step it is in returns.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Generation {
     current: u64,
@@ -1247,6 +1308,223 @@ mod tests {
             world.resource::<OuterNotes>().press_note(),
             None,
             "not said as the press that reserved it"
+        );
+    }
+
+    /// `Double`, whose async function waits at `gate`, then doubles the
+    /// number it takes from `Inbox` into `Out`, on a resettable net that
+    /// calls `returned` as a function returns, and is given no spawner.
+    fn doubling(
+        gate: &crate::gate::AsyncGate,
+        returned: std::sync::mpsc::Sender<()>,
+    ) -> (Net, TransitionId, petritype::PlaceRef<u32>) {
+        use petritype::{Loan, NetBuilder, TakeArc};
+        let gate = gate.clone();
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        b.seed(inbox, [21]);
+        let double = b
+            .transition_async(
+                "Double",
+                (TakeArc::new(inbox).named("n"),),
+                (out.named("out"),),
+                move |n: Loan<u32>| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.passed().await;
+                        (*n * 2,)
+                    }
+                },
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let returned = std::sync::Mutex::new(returned);
+        net.wake_on_return(move || {
+            let _ = returned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send(());
+        });
+        (net, double, out)
+    }
+
+    /// An app with the mirror on `net`, launching without waiting, its
+    /// moves taking no time, one frame in.
+    fn async_app(net: Net) -> App {
+        use crate::mirror::MirrorPlugin;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Threads)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            });
+        app.update();
+        app
+    }
+
+    /// The viewer gives a net in process that has no spawner one on Bevy's
+    /// task pool: a Fire launches an async function there, which takes no
+    /// thread of the net's and waits at its gate across frames, the firing
+    /// in flight; once it has returned, the next frame's catch-up lands it,
+    /// and the mirror draws its token. Nothing waits on the machine's
+    /// speed: the test waits for the function's return itself.
+    #[test]
+    fn an_async_function_on_bevys_task_pool_lands_at_a_frames_catch_up() {
+        let gate = crate::gate::AsyncGate::default();
+        let (returned, came) = std::sync::mpsc::channel();
+        let (net, double, out) = doubling(&gate, returned);
+        let mut app = async_app(net);
+
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        for _ in 0..3 {
+            app.update();
+        }
+        let net = &app.world().resource::<NetRes>().0;
+        assert_eq!(net.counts().launched, 1, "launched on the pool");
+        assert_eq!(net.counts().landed, 0, "waiting at its gate");
+        assert!(net.threads_in_use().is_empty(), "it takes no thread");
+        assert!(net.in_flight().contains(&double));
+        assert!(came.try_recv().is_err(), "not returned");
+
+        gate.open();
+        came.recv_timeout(Duration::from_secs(60))
+            .expect("the function returns on the pool");
+        app.update();
+        let net = &app.world().resource::<NetRes>().0;
+        assert_eq!(net.counts().landed, 1, "landed at that frame's catch-up");
+        let doubled: Vec<u32> = net
+            .tokens(out.id())
+            .filter_map(|(_, value)| value.downcast_ref::<u32>().copied())
+            .collect();
+        assert_eq!(doubled, [42]);
+        let mut drawn = app.world_mut().query::<&crate::view::TokenView>();
+        assert_eq!(
+            drawn
+                .iter(app.world())
+                .filter(|token| token.place == out.id())
+                .count(),
+            1,
+            "the mirror draws it"
+        );
+    }
+
+    /// A net swapped into `NetRes`, and one a reset builds, is given the
+    /// spawner too: once each, at the first frame that holds it.
+    #[test]
+    fn a_net_swapped_in_or_built_by_a_reset_is_given_the_spawner() {
+        use crate::reset::{NetFactory, ResetNet};
+        let gate = crate::gate::AsyncGate::default();
+        gate.open();
+        let (returned, came) = std::sync::mpsc::channel();
+        let (first, ..) = doubling(&gate, returned.clone());
+        let mut app = async_app(first);
+        let built = gate.clone();
+        let sender = std::sync::Mutex::new(returned.clone());
+        app.insert_resource(NetFactory::new(move || {
+            let returned = sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Ok::<_, petritype::BuildError>(doubling(&built, returned).0)
+        }));
+        let fire_and_land = |app: &mut App, came: &std::sync::mpsc::Receiver<()>| {
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            app.update();
+            came.recv_timeout(Duration::from_secs(60))
+                .expect("the function returns on the pool");
+            app.update();
+            let net = &app.world().resource::<NetRes>().0;
+            (net.counts().launched, net.counts().landed)
+        };
+        assert_eq!(fire_and_land(&mut app, &came), (1, 1), "the first net");
+
+        app.insert_resource(NetRes(doubling(&gate, returned).0));
+        app.update();
+        assert_eq!(fire_and_land(&mut app, &came), (1, 1), "a net swapped in");
+
+        app.world_mut().write_message(ResetNet);
+        app.update();
+        assert_eq!(
+            fire_and_land(&mut app, &came),
+            (1, 1),
+            "a net a reset built"
+        );
+    }
+
+    /// A reset stops an async function the old net has in flight, waiting
+    /// for what never comes, rather than leaving it to keep the new net
+    /// from launching: the old net cancels its firings, its future is
+    /// dropped, and the new net launches.
+    #[test]
+    fn a_reset_stops_an_async_function_that_waits() {
+        use crate::reset::{NetFactory, ResetNet};
+        /// Says when the future that holds it is dropped.
+        struct Dropped(std::sync::mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let never = crate::gate::AsyncGate::default();
+        let (polled, first_poll) = std::sync::mpsc::channel::<()>();
+        let (dropped, gone) = std::sync::mpsc::channel::<()>();
+        let (polled, dropped) = (
+            std::sync::Mutex::new(polled),
+            std::sync::Mutex::new(dropped),
+        );
+        let build = move || {
+            let lock = |sender: &std::sync::Mutex<std::sync::mpsc::Sender<()>>| {
+                sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            };
+            let (never, polled, dropped) = (never.clone(), lock(&polled), lock(&dropped));
+            let mut b = petritype::NetBuilder::new();
+            b.resettable();
+            let inbox = b.place::<u32>("Inbox");
+            b.seed(inbox, [1]);
+            b.transition_async(
+                "Wait",
+                (petritype::TakeArc::new(inbox).named("n"),),
+                (),
+                move |_: petritype::Loan<u32>| {
+                    let (never, polled) = (never.clone(), polled.clone());
+                    let guard = Dropped(dropped.clone());
+                    async move {
+                        let _guard = guard;
+                        let _ = polled.send(());
+                        never.passed().await;
+                    }
+                },
+            );
+            b.build()
+        };
+        let build = std::sync::Arc::new(build);
+        let mut app = async_app(build().expect("the net builds"));
+        let factory = std::sync::Arc::clone(&build);
+        app.insert_resource(NetFactory::new(move || factory()));
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        app.update();
+        first_poll
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the function begins on the pool");
+
+        app.world_mut().write_message(ResetNet);
+        app.update();
+        gone.recv_timeout(Duration::from_secs(60))
+            .expect("the reset stops the function");
+        app.update();
+        let net = &mut app.world_mut().resource_mut::<NetRes>().0;
+        assert!(net.abandoned().is_empty(), "nothing runs on");
+        assert!(
+            net.fire(None).expect("the new net launches").is_some(),
+            "the new net launches"
         );
     }
 

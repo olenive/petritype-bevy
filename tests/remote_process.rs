@@ -115,6 +115,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use common::*;
+use petritype::Runs;
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
 use petritype::style::PlaceStyle;
 use petritype_activity::{Entry, Logged, Standing};
@@ -770,9 +771,9 @@ fn python_flies_each_dancer_along_the_arrow_of_the_arc_that_took_them() {
 }
 
 /// On `workshop`, whose `Dry` takes far longer than its real-time limit
-/// (protocol §6.3): its limit and inline read off the topology, its firing
-/// failed out of time and its function abandoned, a step refused while the
-/// function runs, and its return.
+/// (protocol §6.3): its limit and how its function runs read off the
+/// topology, its firing failed out of time and its function abandoned, a
+/// step refused while the function runs, and its return.
 #[test]
 fn rust_dries_a_pot_out_of_time() {
     run(
@@ -790,6 +791,30 @@ fn python_dries_a_pot_out_of_time() {
         python_runner_for(WORKSHOP_MODULE),
         "dries_a_pot_out_of_time",
         dries_a_pot_out_of_time,
+    );
+}
+
+/// On `workshop`, whose `Ship` is async (protocol §5.1, §6.3): it reads
+/// `runs` `"async"`, a pot shipped lands in `Sent`, and a lost pot's
+/// function is stopped at its real-time limit, its firing failed out of
+/// time with nothing left running.
+#[test]
+fn rust_ships_a_pot_on_an_async_function() {
+    run(
+        rust_runner(),
+        "ships_a_pot_on_an_async_function",
+        ships_a_pot_on_an_async_function,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.workshop`.
+#[test]
+fn python_ships_a_pot_on_an_async_function() {
+    run(
+        python_runner_for(WORKSHOP_MODULE),
+        "ships_a_pot_on_an_async_function",
+        ships_a_pot_on_an_async_function,
     );
 }
 
@@ -4990,13 +5015,13 @@ fn dries_a_pot_out_of_time(runner: &Runner) {
         .expect("Dry")
         .clone();
     assert_eq!(
-        (dry.inline, dry.real_time_limit),
-        (Some(false), Some(Duration::from_millis(50)))
+        (dry.runs, dry.real_time_limit),
+        (Some(Runs::Thread), Some(Duration::from_millis(50)))
     );
     for transition in &transitions {
         assert!(
-            transition.inline.is_some(),
-            "{} says inline",
+            transition.runs.is_some(),
+            "{} says how its function runs",
             transition.name
         );
         assert!(
@@ -5052,6 +5077,74 @@ fn dries_a_pot_out_of_time(runner: &Runner) {
     wait_for(&mut app, "Dry launched again", |app| {
         read(app, |view| view.counts().launched) == 2
     });
+}
+
+fn ships_a_pot_on_an_async_function(runner: &Runner) {
+    let mut app = spawn_net(runner, "workshop", json!({}));
+    if !live_or_skip(&mut app, "workshop") {
+        return;
+    }
+    let ship = read(&mut app, |view| view.transitions())
+        .into_iter()
+        .find(|t| t.name == "Ship")
+        .expect("Ship");
+    assert_eq!(
+        (ship.runs, ship.per_thread),
+        (Some(Runs::Async), Some(1)),
+        "async, on no thread"
+    );
+    let crate_place = place_named(&mut app, "Crate");
+    let sent = place_named(&mut app, "Sent");
+    let ask = |app: &mut App, method: &str, params: Value| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(method, params)
+            .expect("sent");
+    };
+
+    ask(
+        &mut app,
+        "inject",
+        json!({"place": "Crate", "token": "Vase"}),
+    );
+    wait_for(&mut app, "the vase in the crate", move |app| {
+        count_in(app, crate_place) == 1
+    });
+    ask(
+        &mut app,
+        "fire",
+        json!({"transition": "Ship", "wait": true}),
+    );
+    wait_for(&mut app, "the vase sent", move |app| {
+        count_in(app, sent) == 1 && count_in(app, crate_place) == 0
+    });
+    assert_eq!(read(&mut app, |view| view.counts().landed), 1);
+
+    // A lost mug waits for a van that never comes, past its limit.
+    ask(
+        &mut app,
+        "inject",
+        json!({"place": "Crate", "token": "Lost mug"}),
+    );
+    wait_for(&mut app, "the mug in the crate", move |app| {
+        count_in(app, crate_place) == 1
+    });
+    ask(
+        &mut app,
+        "fire",
+        json!({"transition": "Ship", "wait": true}),
+    );
+    wait_for(&mut app, "the mug's firing out of time", |app| {
+        read(app, |view| view.counts().failed) == 1
+    });
+    wait_for(&mut app, "the mug back in the crate", move |app| {
+        count_in(app, crate_place) == 1
+    });
+    assert!(
+        read(&mut app, |view| view.abandoned()).is_empty(),
+        "stopped, nothing runs on"
+    );
+    assert_eq!(count_in(&mut app, sent), 1);
 }
 
 /// The traffic light's controls against the real process (protocol §6.6,

@@ -113,15 +113,16 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 ///
 /// Everything tied to the old net goes with it: the mode drops to idle, the
 /// stepper forgets the firings it followed, and the [`Generation`] moves
-/// on, counting the firings the old net had in flight, whose bodies run on
-/// and hand their results to the net they were launched on, which is gone.
-/// The new net keeps its record of events for the mirror
+/// on, counting the firings the old net had in flight. The old net cancels
+/// them, as a runner does at a reset ([`Net::cancel_in_flight`]): an async
+/// function is stopped, and a body on a thread runs on, its result going
+/// nowhere. The new net keeps its record of events for the mirror
 /// ([`Net::record_events`]), and two things go on in it, as at a runner's
 /// reset: its firing ids follow the old net's
 /// ([`Net::continue_firing_ids`]), and a function still running, one the
-/// old net abandoned once it has noticed what ran out of time
-/// ([`Net::catch_up`]) or the body of a firing it had in flight, keeps the
-/// new one from launching until it returns ([`Net::continue_abandoned`]).
+/// old net abandoned, keeps the new one from launching until it returns
+/// ([`Net::continue_abandoned`]). The new net is given its spawner next
+/// ([`give_spawner`](crate::run::give_spawner)).
 /// Clearing the view's epoch makes `build_view`, which runs next,
 /// despawn every view entity — tweens, departing tokens, highlights and
 /// flashes included — and lay the new net out from scratch. The layout is a
@@ -162,8 +163,8 @@ pub(crate) fn reset_net(
     // What the old net has in flight goes with it, whether its body has
     // returned or not.
     generation.discard(net.0.firings_in_flight().len());
-    // What the old net logs here goes with it.
-    net.0.catch_up();
+    // Its async functions stop; what the old net logs here goes with it.
+    net.0.cancel_in_flight();
     fresh.continue_firing_ids(&net.0);
     fresh.continue_abandoned(&net.0);
     stepper.reset();

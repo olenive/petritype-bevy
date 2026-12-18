@@ -576,7 +576,9 @@ pub struct PressAnswer {
     pub control: String,
     /// How it went.
     pub status: PressStatus,
-    /// Why nothing was done, or the error's message.
+    /// Why nothing was done, or the error's message; for a press of a net
+    /// in process answered `pressed`, why the net refused to wait for its
+    /// firing under [`Executor::Blocking`], if it did.
     pub reason: Option<String>,
 }
 
@@ -704,6 +706,8 @@ pub(crate) fn net_code(error: &NetError) -> &'static str {
         NetError::CarrierBusy { .. } => "carrier_busy",
         NetError::WaitingForThread(_) => "waiting_for_thread",
         NetError::ThreadUnavailable(_) => "thread_unavailable",
+        NetError::NoSpawner(_) => "no_spawner",
+        NetError::WaitWouldBlock(_) => "wait_would_block",
         NetError::SelectionFailed(_) => "net_function_failed",
         NetError::NotDue(_) => "not_due",
         NetError::DueFirst(_) => "due_first",
@@ -805,9 +809,10 @@ pub struct TransitionSummary {
     pub group: Option<String>,
     /// Its guard, as declared; `None` for a transition without one.
     pub guard: Option<GuardSummary>,
-    /// Whether its body runs on the thread that runs its firing rather than
-    /// on one of its own; `None` when the source does not say.
-    pub inline: Option<bool>,
+    /// How its function runs: on a thread of its own, inline on the thread
+    /// of the call that launches it, or async, as a task of the program's
+    /// executor, using no thread; `None` when the source does not say.
+    pub runs: Option<petritype::Runs>,
     /// Whether a firing chosen for it is reserved, its tokens taken, and
     /// waits for its launch.
     pub waits_for_launch: bool,
@@ -918,7 +923,7 @@ impl AbandonedFiring {
 /// A net's capacity in threads (protocol §5, §6.3): how many threads the
 /// bodies of its firings may use at once, and what the bodies in flight on
 /// threads use now. A body uses `1 / per_thread` of a thread from its
-/// launch until it lands or fails; an inline body uses none.
+/// launch until it lands or fails; an inline or async body uses none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Capacity {
@@ -3133,7 +3138,7 @@ fn transition_summary(net: &Net, id: TransitionId, info: TransitionInfo<'_>) -> 
         detail: Vec::new(),
         group: info.group.map(str::to_string),
         guard: info.guard.map(GuardSummary::of),
-        inline: Some(info.inline),
+        runs: Some(info.runs),
         waits_for_launch: info.waits_for_launch,
         real_time_limit: Some(info.real_time_limit),
         auto_concurrency: Some(info.auto_concurrency),
@@ -3300,10 +3305,11 @@ impl NetEvents<'_> {
     /// A control that fires, or launches its transition's oldest
     /// reservation, is answered at its launch, its body running as a
     /// step's does (under [`Executor::Blocking`] the press waits for it and
-    /// lands it), and should the firing fail, the status line says so with
-    /// the control's label once the net has landed it. A fire control whose
-    /// firing was reserved waits for nothing: the firing waits for its
-    /// launch, and what launches it keeps it.
+    /// lands it, and an answer `pressed` with a reason says why the net
+    /// refused that wait), and should the firing fail, the status line
+    /// says so with the control's label once the net has landed it. A fire
+    /// control whose firing was reserved waits for nothing: the firing
+    /// waits for its launch, and what launches it keeps it.
     /// For a remote net it sends `press {control, value?}` (no `value` for
     /// [`Value::None`], a button's) and returns `None`: the answer comes
     /// with a later pump, and [`press_answers`](NetEvents::press_answers)
@@ -3317,19 +3323,24 @@ impl NetEvents<'_> {
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
                 let pressed = local.0.press(control, value);
+                let mut answer = PressAnswer::of_local(control, &pressed);
                 if let Ok(Pressed::Fired(firing) | Pressed::Launched(firing)) = &pressed
                     && !firing.is_reserved()
                 {
+                    // A wait refused, for an async function that only this
+                    // thread could run, leaves the firing to land at a
+                    // later frame's catch-up, and the answer says why.
                     if self.executor.as_deref() == Some(&Executor::Blocking)
                         && let Err(error) = local.0.wait(std::slice::from_ref(firing))
                     {
-                        debug!("{error}");
+                        info!("{error}");
+                        answer.reason = Some(by_name(&error.to_string()));
                     }
                     if let Some(launches) = self.launches.as_mut() {
                         launches.pressed(control, firing.clone());
                     }
                 }
-                Some(PressAnswer::of_local(control, &pressed))
+                Some(answer)
             }
             (None, Some(remote)) => {
                 let mut params = json!({ "control": control });
@@ -3575,6 +3586,57 @@ mod tests {
         assert!(outcomes.iter().all(petritype::Waited::landed), "both land");
         assert_eq!(read(&net, look), (Some(2), 1, false), "one look left");
         assert_eq!(read(&net, change), (Some(1), 1, false), "the light is free");
+    }
+
+    /// The inspector's launch of a reservation of an async function, under
+    /// [`Executor::Blocking`] with an executor that runs its tasks on the
+    /// calling thread, as a browser's does, is refused before it launches,
+    /// `wait_would_block`, in the library's words; the reservation stands.
+    #[test]
+    fn a_launch_whose_wait_would_block_is_refused_with_the_protocols_code() {
+        use bevy::ecs::system::RunSystemOnce;
+        use petritype::{Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let crates = b.place::<u32>("Crates");
+        b.seed(crates, [1]);
+        let ship = b
+            .transition_async(
+                "Ship",
+                (TakeArc::new(crates).named("crate"),),
+                (),
+                |_: Loan<u32>| async {},
+            )
+            .waits_for_launch()
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let queue = crate::gate::TaskQueue::default();
+        net.set_spawner(queue.spawner()).expect("the outermost net");
+        net.fire(ship).expect("reserves").expect("named");
+        let mut world = World::new();
+        world.insert_resource(NetRes(net));
+        world.insert_resource(Executor::Blocking);
+        world.init_resource::<Launches>();
+
+        let refused = world
+            .run_system_once(move |mut net: NetEvents| net.launch(None, ship))
+            .expect("the system runs")
+            .expect("refused");
+        assert_eq!(refused.code, "wait_would_block");
+        assert!(
+            refused.message.starts_with("a wait for ")
+                && refused
+                    .message
+                    .contains("of transition \"Ship\" would block"),
+            "{}",
+            refused.message
+        );
+        let net = &world.resource::<NetRes>().0;
+        assert_eq!(
+            (net.firings_reserved().len(), net.counts().launched),
+            (1, 0),
+            "the reservation stands"
+        );
+        assert_eq!(queue.run(), 0, "nothing was spawned");
     }
 
     /// A press of a launch control launches its transition's oldest
@@ -4687,6 +4749,8 @@ mod tests {
             ("FilterRefused", "invalid_params"),
             ("FunctionStillRunning", "function_still_running"),
             ("ThreadUnavailable", "thread_unavailable"),
+            ("NoSpawner", "no_spawner"),
+            ("WaitWouldBlock", "wait_would_block"),
             ("FiringAbandoned", "internal"),
             ("NotReserved", "not_reserved"),
             ("LaunchValueNotFinite", "invalid_params"),
@@ -4956,7 +5020,8 @@ mod tests {
         /// The refusals only the library builds, each met on a small net:
         /// `NotReserved`, `Outranked`, `KeyRefused`, `SelectionFailed`,
         /// `FiringFailed`, `FunctionStillRunning`, `NotDue`, `DueFirst`,
-        /// `WaitingForThread`, `CarrierBusy` and `NetHeld`.
+        /// `WaitingForThread`, `CarrierBusy`, `NetHeld`, `NoSpawner` and
+        /// `WaitWouldBlock`.
         fn met_on_nets() -> Vec<NetError> {
             let mut met = Vec::new();
 
@@ -5142,6 +5207,29 @@ mod tests {
             net.step().expect("Paint fires");
             met.push(inside(&mut net, rest, None).expect_err("held still"));
             gate.wait();
+
+            // Pack's function is async: no executor takes it, then one that
+            // runs its tasks on the calling thread only, which a wait would
+            // block.
+            let mut b = NetBuilder::new();
+            let boxes = b.place::<u32>("Boxes");
+            b.seed(boxes, [1]);
+            let pack = b
+                .transition_async(
+                    "Pack",
+                    (TakeArc::new(boxes).named("box"),),
+                    (),
+                    |_: petritype::Loan<u32>| async {},
+                )
+                .id();
+            let mut net = b.build().expect("the boxes build");
+            met.push(net.fire(pack).expect_err("no spawner"));
+            net.set_spawner(petritype::Spawner::on_calling_thread(|_| Ok(())))
+                .expect("the outermost net");
+            met.push(
+                net.fire_with(pack, Launch::WAIT)
+                    .expect_err("the wait would block"),
+            );
             met
         }
 

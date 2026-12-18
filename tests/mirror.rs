@@ -3092,7 +3092,7 @@ fn the_empty_name_is_a_group_like_any_other_and_never_the_nodes_in_none() {
     let mut go = common::wire_transition("Go");
     go["group"] = json!("");
     let state = json!({
-        "protocol_version": 3, "runtime": "python", "net": "unnamed", "generation": 1,
+        "protocol_version": 4, "runtime": "python", "net": "unnamed", "generation": 1,
         "marking_version": 0, "running": false,
         "topology": {
             "groups": [""],

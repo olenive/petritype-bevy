@@ -614,7 +614,7 @@ fn handshake(
 
 pub fn python_describe() -> Value {
     json!({
-        "protocol_version": 3,
+        "protocol_version": 4,
         "runtime": "python",
         "runtime_version": "0.9.0",
         "nets": [{"name": "parcel-distribution", "description": "Sort, stage and dispatch parcels",
@@ -639,7 +639,7 @@ pub fn wire_token(id: u64) -> Value {
 /// A transition as a topology lists it, each field the protocol always
 /// sends at the Rust runner's default.
 pub fn wire_transition(name: &str) -> Value {
-    json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
+    json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
            "per_thread": 1, "priority": 0.0})
 }
 
@@ -677,7 +677,7 @@ pub fn python_state_with(
     };
     let zero = json!({"reserved": 0, "launched": 0, "landed": 0, "failed": 0});
     json!({
-        "protocol_version": 3,
+        "protocol_version": 4,
         "runtime": "python",
         "net": "parcel-distribution",
         "generation": generation,
@@ -691,17 +691,17 @@ pub fn python_state_with(
                 {"name": "Dispatched", "type_name": "Parcel", "serializable": true},
             ],
             "transitions": [
-                {"name": "Sort", "detail": detail("Sort"), "inline": false, "waits_for_launch": false,
+                {"name": "Sort", "detail": detail("Sort"), "runs": "thread", "waits_for_launch": false,
                  "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1, "per_thread": 1,
                  "priority": 0.0},
-                {"name": "Stage", "detail": detail("Stage"), "inline": false, "waits_for_launch": false,
+                {"name": "Stage", "detail": detail("Stage"), "runs": "thread", "waits_for_launch": false,
                  "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1, "per_thread": 1,
                  "priority": 0.0},
-                {"name": "Dispatch Truck", "detail": detail("Dispatch Truck"), "inline": false, "waits_for_launch": false,
+                {"name": "Dispatch Truck", "detail": detail("Dispatch Truck"), "runs": "thread", "waits_for_launch": false,
                  "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1, "per_thread": 1,
                  "priority": 0.0},
                 {"name": "Dispatch Last Truck", "detail": detail("Dispatch Last Truck"),
-                 "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
+                 "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
                  "per_thread": 1, "priority": 0.0},
             ],
             "arcs": [

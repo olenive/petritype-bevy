@@ -2777,7 +2777,7 @@ mod tests {
     ) {
         let tray = json!({"name": "Tray", "type_name": "u32", "serializable": true});
         let kitchen = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Oven", "type_name": "Oven", "subnet": true,
@@ -2797,7 +2797,7 @@ mod tests {
         let mut port = tray.clone();
         port["port"] = json!(true);
         let oven = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "Oven", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "Oven", "generation": 1,
             "marking_version": 10, "running": false,
             "path": [{"place": "Oven"}], "nested_id": "5",
             "topology": {
@@ -2998,7 +2998,7 @@ mod tests {
 
     fn depot_with_oven(generation: u64) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": generation,
+            "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": generation,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [

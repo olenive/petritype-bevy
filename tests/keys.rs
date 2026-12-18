@@ -69,7 +69,7 @@ fn species_token(id: usize) -> Value {
 }
 
 fn rust_describe() -> Value {
-    json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.1.0",
+    json!({"protocol_version": 4, "runtime": "rust", "runtime_version": "0.1.0",
            "nets": [{"name": "wildlife", "mode": "manual", "params": []}]})
 }
 
@@ -151,7 +151,7 @@ fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'stati
         topology["groups"] = json!(groups);
     }
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "wildlife", "generation": 1,
         "marking_version": version, "running": false,
         "topology": topology,
         "transitions": {},

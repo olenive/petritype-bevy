@@ -196,7 +196,7 @@ mod tests {
         };
         answer(
             &handle,
-            json!({"protocol_version": 3, "runtime": "python", "runtime_version": "0.9.0",
+            json!({"protocol_version": 4, "runtime": "python", "runtime_version": "0.9.0",
                    "nets": [{"name": "transit"}]}),
         );
         remote.pump();

@@ -4303,6 +4303,137 @@ mod tests {
         }
     }
 
+    /// Boxes packed by `Pack`, whose function is async and returns at once:
+    /// two in `Boxes`, none in `Packed`.
+    fn packing() -> petritype::Net {
+        use petritype::{Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let boxes = b.place::<u32>("Boxes");
+        let packed = b.place::<u32>("Packed");
+        b.seed(boxes, [1, 2]);
+        b.transition_async(
+            "Pack",
+            (TakeArc::new(boxes).named("box"),),
+            (packed.named("box").passing_on("box"),),
+            |boxed: Loan<u32>| async move { (boxed.pass_on(),) },
+        );
+        b.build().expect("the net builds")
+    }
+
+    /// Under the blocking executor, the frame that launches an async
+    /// function waits for it on Bevy's task pool, which runs it on threads
+    /// of its own: Fire lands it within the frame.
+    #[test]
+    fn under_the_blocking_executor_an_async_function_lands_within_the_frame() {
+        let mut app = bar_app_on_net(packing(), ViewMode::Interactive);
+        click(&mut app, ControlButton::Fire);
+        app.update();
+        let counts = counts_of(&app);
+        assert_eq!((counts.launched, counts.landed), (1, 1));
+    }
+
+    /// A launch of an async function that no executor takes, the program
+    /// having taken the viewer's spawner off, and a wait that an executor
+    /// of the calling thread would block for, as a browser's is, are
+    /// refused, and the status line says so in the library's words: Repeat
+    /// Fire and Activate stop, a Fire launches nothing, and a Step leaves
+    /// what it launched in flight, which lands at the frame after the
+    /// program's executor has run it. Nothing hangs and nothing panics.
+    #[test]
+    fn a_launch_with_no_spawner_and_a_wait_that_would_block_are_refused_and_said() {
+        use crate::mirror::NetRes;
+        let mut app = bar_app_on_net(packing(), ViewMode::Interactive);
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .clear_spawner()
+            .expect("the outermost net");
+        for mode in [RunMode::RepeatFire, RunMode::Activate] {
+            *app.world_mut().resource_mut::<RunMode>() = mode;
+            app.update();
+            app.update();
+            assert_eq!(
+                *app.world().resource::<RunMode>(),
+                RunMode::Idle,
+                "{mode:?}"
+            );
+            assert_eq!(counts_of(&app).launched, 0, "{mode:?}");
+            let said = first_said(&mut app);
+            assert!(
+                said.starts_with("transition \"Pack\" cannot launch: its function is async")
+                    && said.contains("no spawner"),
+                "{mode:?}: {said}"
+            );
+        }
+
+        // The program's executor of the calling thread, as a browser's is.
+        let queue = crate::gate::TaskQueue::default();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .set_spawner(queue.spawner())
+            .expect("the outermost net");
+        click(&mut app, ControlButton::Fire);
+        app.update();
+        assert_eq!(counts_of(&app).launched, 0, "refused before it launches");
+        let said = first_said(&mut app);
+        assert!(
+            said.starts_with("a wait for a firing of transition \"Pack\" would block"),
+            "{said}"
+        );
+        click(&mut app, ControlButton::Step);
+        app.update();
+        let counts = counts_of(&app);
+        assert_eq!(
+            (counts.launched, counts.landed),
+            (1, 0),
+            "the step launched, then refused to wait"
+        );
+        let said = first_said(&mut app);
+        assert!(
+            said.starts_with("a wait for firing 1 of transition \"Pack\" would block"),
+            "{said}"
+        );
+        assert_eq!(queue.run(), 1, "the program's executor runs it");
+        app.update();
+        assert_eq!(counts_of(&app).landed, 1, "landed at the next frame");
+    }
+
+    /// A remote runtime's refusals of an async function, `no_spawner` and
+    /// `wait_would_block`, are said on the status line in the net's words,
+    /// as every refusal is, and stop Repeat Fire.
+    #[test]
+    fn a_remote_no_spawner_or_wait_would_block_is_said_and_stops_repeat_fire() {
+        use crate::remote::testing::live_city;
+        use serde_json::json;
+        for (code, message) in [
+            (
+                "no_spawner",
+                "transition \"Board Depot\" cannot launch: its function is async, and its tree \
+                 has no spawner to hand its task to",
+            ),
+            (
+                "wait_would_block",
+                "a wait for a firing of transition \"Board Depot\" would block: its function is \
+                 async, and its executor runs tasks only on the calling thread",
+            ),
+        ] {
+            let (remote, handle) = live_city(3);
+            let mut app = bar_app_on(remote, ViewMode::Interactive);
+            handle.take_sent();
+            *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+            app.update();
+            let (id, method, _) = handle.sent_requests().pop().expect("a request was sent");
+            assert_eq!(method, "fire", "{code}");
+            handle.take_sent();
+            handle.push(json!({"id": id, "error": {"code": code, "message": message}}).to_string());
+            app.update();
+            app.update();
+            assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle, "{code}");
+            assert_eq!(first_said(&mut app), message, "{code}");
+        }
+    }
+
     /// [`drying`], its body running until `gate` opens rather than for a
     /// set time, so that a test says when it returns, on a simulated clock
     /// that stands still, so that the time it says since a launch is

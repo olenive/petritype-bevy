@@ -265,7 +265,7 @@ mod tests {
             })
             .collect();
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "garage", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "garage", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -291,7 +291,7 @@ mod tests {
     /// Bus `n`'s cabin, with one passenger at its door.
     fn cabin(n: usize) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
             "path": cabin_path(n), "nested_id": cabin_id(n), "template": "Cabin",
             "topology": {

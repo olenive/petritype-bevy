@@ -1282,6 +1282,16 @@ fn draw_selection(
 }
 
 /// `yes` or `no`.
+/// How a transition's function runs, in plain words: what of the run's
+/// capacity in threads it uses, and where.
+fn runs_text(runs: petritype::Runs) -> &'static str {
+    match runs {
+        petritype::Runs::Thread => "on a thread of its own",
+        petritype::Runs::Inline => "inline, on the thread of the call that launches it",
+        petritype::Runs::Async => "async, as a task of an executor, using no thread",
+    }
+}
+
 fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
@@ -1699,6 +1709,9 @@ fn panel_rows(
                 None => {}
             }
             rows.push(body(format!("switched on: {}", yes_no(info.switched_on))));
+            if let Some(runs) = info.runs {
+                rows.push(body(format!("function runs: {}", runs_text(runs))));
+            }
             // Lengths since an instant of the net are counted on its clock.
             let now = net.reading();
             // A timed transition enabled: since when, the start its due
@@ -3345,6 +3358,73 @@ mod tests {
         }
     }
 
+    /// A transition says how its function runs in plain words, alike in
+    /// process and over the wire: on a thread of its own, inline, or async
+    /// using no thread; one whose source says a word the protocol does not
+    /// name says nothing of it.
+    #[test]
+    fn a_transition_says_how_its_function_runs_in_plain_words() {
+        use crate::remote::testing::{live_on, no_progress, place, transition, transition_with};
+        use petritype::{Lent, Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        b.transition(
+            "Dry",
+            (TakeArc::new(rack).named("pot"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        b.transition(
+            "Glaze",
+            (TakeArc::new(rack).named("pot"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .inline();
+        b.transition_async(
+            "Ship",
+            (TakeArc::new(rack).named("pot"),),
+            (),
+            |_: Loan<u32>| async {},
+        );
+        let workshop = b.build().expect("the workshop builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 4, "runtime": "rust", "net": "workshop", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Rack")],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition("Dry"),
+                    transition_with("Glaze", serde_json::json!({"runs": "inline"})),
+                    transition_with("Ship", serde_json::json!({"runs": "async"})),
+                    transition_with("Fly", serde_json::json!({"runs": "by air"})),
+                ],
+                "arcs": [],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let said = |net: &NetView, transition: u32| -> Vec<String> {
+            rows_of(net, Selection::Transition(TransitionId::new(transition)))
+                .into_iter()
+                .filter(|row| row.starts_with("function runs: "))
+                .collect()
+        };
+        for net in [NetView::of_local(&workshop), NetView::of_remote(&remote)] {
+            assert_eq!(said(&net, 0), ["function runs: on a thread of its own"]);
+            assert_eq!(
+                said(&net, 1),
+                ["function runs: inline, on the thread of the call that launches it"]
+            );
+            assert_eq!(
+                said(&net, 2),
+                ["function runs: async, as a task of an executor, using no thread"]
+            );
+        }
+        assert!(said(&NetView::of_remote(&remote), 3).is_empty());
+    }
+
     /// Two input arcs of one transition on one place each show their own
     /// filter among the transition's inputs: the ballroom's `Dance` takes a
     /// lady and a gentleman from `Floor`, in process and remote.
@@ -3373,7 +3453,7 @@ mod tests {
         );
         let ballroom = b.build().expect("the ballroom builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "ballroom", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "ballroom", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [{"name": "Floor", "type_name": null, "serializable": false,
@@ -3485,7 +3565,7 @@ mod tests {
         );
         let kitchen = b.build().expect("the kitchen builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [place("Eggs"), place("Recipes"), place("Closed"),
@@ -3688,7 +3768,7 @@ mod tests {
             {"name": "weight", "kind": "real"}, {"name": "zone", "kind": "whole"},
             {"name": "courier", "kind": "string", "optional": true}]);
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "depot", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "depot", "generation": 1,
             "marking_version": 1, "running": false,
             "topology": {
                 "places": [{"name": "Dock", "type_name": null, "serializable": false, "keys": keys}, {"name": "Heavy", "type_name": null, "serializable": false, "keys": keys},
@@ -3802,7 +3882,7 @@ mod tests {
         // The shop's reader of `Promotions`, the survey.
         let shop = shop_net::build_shop().expect("the shop builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "shop", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "shop", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [{"name": "Orders", "type_name": null, "serializable": false, "port": true}, {"name": "Promotions", "type_name": null, "serializable": false, "port": true},
@@ -3845,7 +3925,7 @@ mod tests {
         // says the guard that holds it.
         let light = traffic_light_net::build_traffic_light().expect("the traffic light builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "traffic-light", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [place("Light"), {"name": "Waiting", "type_name": null, "serializable": false, "port": true},
@@ -3952,7 +4032,7 @@ mod tests {
         ));
         let roll_call = b.build().expect("the roll call builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "roll-call", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "roll-call", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -4079,7 +4159,7 @@ mod tests {
         );
         let couriers_net = b.build().expect("the couriers build");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "couriers", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "couriers", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [
@@ -4218,7 +4298,7 @@ mod tests {
         );
         let trays = b.build().expect("the trays build");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "trays", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "trays", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [
@@ -5184,7 +5264,7 @@ mod tests {
         use crate::remote::testing::no_progress;
         use serde_json::json;
         let mut cabin = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
             "nested_id": "7", "template": "Cabin",
@@ -5213,7 +5293,7 @@ mod tests {
         use crate::remote::testing::{no_progress, place};
         use serde_json::json;
         let mut luggage = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "luggage", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "luggage", "generation": 1,
             "marking_version": 2, "running": false,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                      {"place": "Racks", "token": "3", "net": "luggage"}],

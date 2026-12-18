@@ -19,7 +19,7 @@ and a hosting page, version 1.
   ```json
   {
     "contract_version": 1,
-    "protocol_version": 3,
+    "protocol_version": 4,
     "viewer_commit": "<the commit of petritype-bevy, 40 hexadecimal digits>",
     "viewer_tree_dirty": false,
     "files": [

@@ -96,7 +96,7 @@ test("12. the contract: its version, refused options, the theme, read-only, the 
   // The manifest beside the bundle.
   const manifest = await page.evaluate(async () => (await fetch("bundle/manifest.json", { cache: "no-store" })).json());
   expect(manifest.contract_version).toBe(1);
-  expect(manifest.protocol_version).toBe(3);
+  expect(manifest.protocol_version).toBe(4);
   expect(manifest.viewer_commit).toMatch(/^[0-9a-f]{40}$/);
   expect(typeof manifest.viewer_tree_dirty).toBe("boolean");
   expect(manifest.files.map((file) => file.name)).toEqual(["browser.js", "browser_bg.wasm"]);

@@ -37,7 +37,8 @@ fn eight() -> SystemTime {
 /// with `pot` in `Rough`.
 fn workshop_with(pot: &str) -> Net {
     let params: Params = serde_json::from_value(json!({})).expect("params");
-    let mut net = nets::workshop::workshop(&params).expect("the workshop builds");
+    let mut net = nets::workshop::workshop(&params, &nets::executor::Steps::default())
+        .expect("the workshop builds");
     net.set_clock(Clock::simulated(eight())).expect("a clock");
     let rough = net.place_ref::<String>("Rough").expect("Rough");
     net.put(rough, pot.to_string());
@@ -81,7 +82,9 @@ impl Transport for Workshop {
 
 /// An app live on `workshop` on the Rust runner, `pot` in `Rough`.
 fn live_with(pot: &str) -> App {
-    let transport = Workshop(OwnerTransport::carrying(nets::workshop_registry()));
+    // No test here runs `Ship`, so its steps are of no executor's.
+    let steps = nets::executor::Steps::default();
+    let transport = Workshop(OwnerTransport::carrying(nets::workshop_registry(&steps)));
     let mut app = headless(RemoteNet::connect(transport, Some("workshop"), json!({})));
     for _ in 0..4 {
         update(&mut app);

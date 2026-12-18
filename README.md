@@ -6,7 +6,8 @@ nets: typed, executable, observable Petri nets.
 A `Net` goes in as a resource and comes out as entities: one per place,
 transition, arc and token, laid out in ranks the way Graphviz `dot` would.
 The app launches firings when you ask it to, runs their bodies off the main
-thread, mirrors the net's event log onto those entities, and animates tokens
+thread (an async function as a task of Bevy's task pool), mirrors the net's
+event log onto those entities, and animates tokens
 travelling along the drawn arcs from place to transition to place. A frame
 costs O(changes), never O(state).
 
@@ -37,8 +38,8 @@ On Linux, Bevy needs `libasound2-dev`, `libudev-dev`, `libwayland-dev`,
 runners: the Rust one, built in `../petritype-rs`, and the Python one, run
 through [uv](https://docs.astral.sh/uv/) in a checkout of
 [petritype](https://github.com/olenive/petritype) at `../petritype`. Both
-must speak protocol version 3, the one this viewer reads: petritype-rs 0.5.0
-and petritype 0.7.0 or later.
+must speak protocol version 4, the one this viewer reads: petritype-rs later
+than 0.5.0 and petritype later than 0.7.0.
 
 ## The demo
 
@@ -230,7 +231,8 @@ a place: its name, its token type, its count, whether its net marks it a
 port (`port: yes, reached from outside this net`), for a place that holds nets its stepping
 rule in plain words, the tokens in it (oldest first, up to 50), and the
 transitions that read or take from it and fill it. For a transition: its
-state, current priority, whether it is switched on, for a timed one since
+state, current priority, whether it is switched on, how its function runs
+(on a thread of its own, inline, or async using no thread), for a timed one since
 when it has been enabled and when it is due (`enabled since 06:00, due
 06:10`), its firings reserved, with a **Launch** button that launches the
 oldest with no value, between tries (`firing 7, try 1 of 2 failed, next
@@ -589,8 +591,9 @@ always did.
   its firable transitions, those of the highest priority, by its selector
   if it was built with one, otherwise by its tie-break. The chosen
   transition and its input places light up and its body starts, on a
-  thread of its own unless its transition is inline, while the consumed
-  tokens travel into the transition. The net lands the firing once the
+  thread of its own, inline within the launch, or, for an async function,
+  as a task of Bevy's task pool, while the consumed tokens travel into the
+  transition. The net lands the firing once the
   body has returned; the output places light up and the produced tokens
   travel out, a token passed on as itself, under its id, never before the
   consumed tokens could have arrived. A failed firing's tokens reach the
@@ -607,8 +610,8 @@ always did.
 - **Activate** is for running. Every frame fires the net's choice as a
   step does: a firing in a net inside is that frame's, and with one of the
   net's own it launches a maximal step of the net's own transitions
-  (`Net::step`). Both are held to the capacity in threads, by default as
-  many as the machine runs at once. Tokens travel faster, and nothing
+  (`Net::step`). Both are held to the capacity in threads, 16 by default,
+  which an async function does not use. Tokens travel faster, and nothing
   waits for them.
 
 Both go back to idle by themselves when nothing can launch and nothing is
@@ -660,8 +663,9 @@ net with a selector.
 
 Every transition has a real-time limit, counted from its firing's launch
 until its body returns, so the animation does not use it. A firing past
-it fails as any failure does. A body still running then is abandoned,
-and until it returns the net launches nothing, even after a reset: a Fire
+it fails as any failure does. A body on a thread still running then is
+abandoned (an async function is stopped), and until it returns the net
+launches nothing, even after a reset: a Fire
 or a Step is refused and a mode goes back to idle. For as long as it runs the
 viewer says so: the transition is outlined in the failure colour with
 `still running` under it, in a pane too, the status line starts
@@ -671,7 +675,9 @@ deadline` for one that had not landed by its net-time deadline), the controls th
 (the legend's fire rows among them) are dim, say why and send nothing,
 and the tooltip and the inspector say the same; when it returns, the
 status line says so for a moment. A launch for which no thread can be
-had is refused too. A transition
+had is refused too, and so is one of an async function with no executor
+to run it, or a wait for one that only the thread the viewer draws on
+could run, as in a browser. A transition
 can be enabled and unable to launch, every token it would take being read
 by a firing in flight or carrying a net with one in flight; with nothing
 of the net's own in flight, the status line says what it waits for
@@ -708,9 +714,10 @@ Without both, the button is greyed out and hovering it says what is missing.
 A build that fails keeps the current net, and the log says why.
 
 Reset drops the mode to idle, abandons any animation, replaces the net and
-rebuilds the whole view (an identical net lays out identically). Bodies still
-running on threads cannot be stopped; their results go to the old net and
-are thrown away with it (`Generation` counts them). The new net's
+rebuilds the whole view (an identical net lays out identically). The old
+net cancels its firings in flight (`Generation` counts them): an async
+function stops, and a body on a thread runs on, its result thrown away with
+the old net. The new net's
 firing ids go on from the old one's, and a function the old net abandoned
 keeps the new one from launching until it returns, as at a runner's reset,
 and is still shown.
@@ -878,11 +885,11 @@ and kept from then on by the process's notifications, the same way a local
 net's event log keeps it. A notification that skips a version, or a reload,
 fetches the whole state again and rebuilds the view; a place holding more
 tokens than the state listed is paged when a notification names one of the
-rest. The protocol is `../petritype/PROTOCOL.md`, version 3, the only one
+rest. The protocol is `../petritype/PROTOCOL.md`, version 4, the only one
 this viewer reads: a runtime that reports another version, in `describe`
 or in its state, is refused over every transport, and the status line says
 which it speaks and which the viewer needs (`closed: the runtime speaks
-protocol version 2, and this viewer needs version 3`). Until the connection
+protocol version 3, and this viewer needs version 4`). Until the connection
 is live the status line shows how far it has got (`loading`, `syncing`, or
 `closed:` and why) in place of the counts, and the inspector's overview
 shows the runtime, the net, the generation and the connection.
@@ -1894,6 +1901,8 @@ else. It is the same file as in petritype-rs.
   the number a body puts, what it passes on and a removal with a most,
   drawn as one token; and an input arc's `cancels reserved`, which the
   inspector says.
+- A mark on a transition's box for how its function runs, on a thread,
+  inline or async: the inspector says it in words.
 - Why a place's limit holds a transition back, the room a firing reserved
   and what an arc that takes all left behind: read, and shown nowhere.
 - In the history, the tokens a firing reserved or between tries holds,

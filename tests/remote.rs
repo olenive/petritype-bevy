@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use petritype::{Counts, Does, FailureKind, FiringId, InputToken, PlacedToken};
+use petritype::{Counts, Does, FailureKind, FiringId, InputToken, PlacedToken, Runs};
 use petritype_bevy::{
     ClosedGroups, FiringStats, GroupView, GroupsAtStart, LayoutNode, LayoutRes, NetRes, TokenFill,
 };
@@ -83,8 +83,8 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
     // A runtime of version 2, or of none it says, is refused at `describe`,
     // and the status line says which it speaks and which the viewer needs.
     for (version, says) in [
-        (json!(2), "speaks protocol version 2"),
-        (json!(4), "speaks protocol version 4"),
+        (json!(3), "speaks protocol version 3"),
+        (json!(5), "speaks protocol version 5"),
         (Value::Null, "does not say which protocol version it speaks"),
     ] {
         let (mut app, handle) = scripted(None);
@@ -98,7 +98,7 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
             panic!("not closed: {:?}", phase(&app));
         };
         assert!(reason.contains(says), "{reason}");
-        assert!(reason.contains("this viewer needs version 3"), "{reason}");
+        assert!(reason.contains("this viewer needs version 4"), "{reason}");
         assert!(take_requests(&handle).is_empty(), "nothing is loaded");
     }
 
@@ -121,7 +121,7 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
     };
     assert_eq!(
         reason,
-        "the runtime speaks protocol version 2, and this viewer needs version 3"
+        "the runtime speaks protocol version 2, and this viewer needs version 4"
     );
     assert!(
         app.world().resource::<ViewIndex>().places.is_empty(),
@@ -775,7 +775,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
 
 // ----- the real-time limit -------------------------------------------------------------
 
-/// A topology's transition says whether it runs inline and its real-time
+/// A topology's transition says how its function runs and its real-time
 /// limit. A firing out of time is told failed, drawn as any failure, and
 /// says whether its function was abandoned: the reader lists it at once,
 /// with why and its launch, and nothing is read again. A `fire` refused
@@ -789,8 +789,8 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
     assert_eq!(
         read(&mut app, |view| view
             .transition(SORT)
-            .map(|t| (t.inline, t.real_time_limit))),
-        Some((Some(false), Some(Duration::from_secs(300))))
+            .map(|t| (t.runs, t.real_time_limit))),
+        Some((Some(Runs::Thread), Some(Duration::from_secs(300))))
     );
     assert!(read(&mut app, |view| view.abandoned()).is_empty());
 

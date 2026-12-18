@@ -31,7 +31,7 @@ use std::time::Duration;
 use bevy::log::{debug, warn};
 use petritype::{
     AtMost, Count, Counts, Does, Event, ExternalState, FailureKind, Filter, FiringId, InputToken,
-    KeyKind, KeyValue, Keys, Net, Operand, OutputCount, PlaceId, PlacedToken, Query, Removal,
+    KeyKind, KeyValue, Keys, Net, Operand, OutputCount, PlaceId, PlacedToken, Query, Removal, Runs,
     Stepping, TokenId, TransitionId,
 };
 use serde_json::Value;
@@ -266,9 +266,9 @@ pub(crate) struct RemoteTransition {
     pub(crate) group: Option<String>,
     /// Its guard, or `None`.
     pub(crate) guard: Option<GuardSummary>,
-    /// Whether its body runs on the thread that runs its firing, or `None`
-    /// when the topology does not say.
-    pub(crate) inline: Option<bool>,
+    /// How its function runs, or `None` when the topology does not say, or
+    /// says what the protocol does not name.
+    pub(crate) runs: Option<Runs>,
     /// Whether a firing chosen for it is reserved and waits for its
     /// launch, as the topology says.
     pub(crate) waits_for_launch: bool,
@@ -1131,7 +1131,7 @@ impl Mirror {
                 detail: detail_rows(transition.detail.as_ref()),
                 group: transition.group,
                 guard: transition.guard.as_ref().map(guard_summary),
-                inline: Some(transition.inline),
+                runs: runs(&transition.name, &transition.runs),
                 waits_for_launch: transition.waits_for_launch,
                 real_time_limit: real_time_limit(&transition.name, transition.real_time_limit),
                 auto_concurrency: at_least_one(
@@ -1557,7 +1557,7 @@ impl Mirror {
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
                 guard: info.guard.map(GuardSummary::of),
-                inline: Some(info.inline),
+                runs: Some(info.runs),
                 waits_for_launch: info.waits_for_launch,
                 real_time_limit: Some(info.real_time_limit),
                 auto_concurrency: Some(info.auto_concurrency),
@@ -4213,7 +4213,7 @@ impl Mirror {
             detail: record.detail.clone(),
             group: record.group.clone(),
             guard: record.guard.clone(),
-            inline: record.inline,
+            runs: record.runs,
             waits_for_launch: record.waits_for_launch,
             real_time_limit: record.real_time_limit,
             auto_concurrency: record.auto_concurrency,
@@ -4293,6 +4293,24 @@ fn at_least_one(transition: &str, field: &str, number: u64) -> Option<u32> {
             "transition {transition:?} has a {field} of {number}, read as not said: \
              it is from 1 to {}",
             u32::MAX
+        );
+    }
+    read
+}
+
+/// How a transition's function runs, from its `runs` (§5.1), or `None`,
+/// with a warning, for a word the protocol does not name.
+fn runs(transition: &str, runs: &str) -> Option<Runs> {
+    let read = match runs {
+        "thread" => Some(Runs::Thread),
+        "inline" => Some(Runs::Inline),
+        "async" => Some(Runs::Async),
+        _ => None,
+    };
+    if read.is_none() {
+        warn!(
+            "transition {transition:?} runs {runs:?}, read as not said: it is \"thread\", \
+             \"inline\" or \"async\""
         );
     }
     read
@@ -4478,7 +4496,7 @@ mod tests {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 3, "runtime": "python", "net": "n", "generation": 1,
+                "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
                 "marking_version": version, "running": false,
                 "topology": {
                     "places": [place("A"), place("B")],
@@ -4501,7 +4519,7 @@ mod tests {
     /// The state of `net` with `topology` and `marking`, at `version`.
     fn state_of(net: &str, version: u64, topology: Value, marking: Value) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": net, "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": net, "generation": 1,
             "marking_version": version, "running": false,
             "topology": topology, "transitions": {}, "marking": {"places": marking},
             "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
@@ -5879,7 +5897,7 @@ mod tests {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+                "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
                 "marking_version": 0, "running": false,
                 "topology": {
                     "places": [place("A"), place("B")],
@@ -5958,26 +5976,29 @@ mod tests {
         assert_eq!(mirror.progress.last_landed.as_deref(), Some("T"));
     }
 
-    /// A transition's inline and real-time limit are kept, a limit that is
-    /// no limit as not said, and a transition that leaves either out is
-    /// refused, naming it; the state's abandoned functions are kept by
+    /// How a transition's function runs and its real-time limit are kept,
+    /// a word the protocol does not name and a limit that is no limit as
+    /// not said, and a transition that leaves either out is refused,
+    /// naming it; the state's abandoned functions are kept by
     /// their transitions, with why and when, one of a transition the net
     /// does not have skipped. A failure out of time is told as the core's;
     /// one that says its function was abandoned adds it, with why and its
     /// launch, and no state is read again; `function_returned` drops it
     /// and moves the version.
     #[test]
-    fn the_limit_inline_and_the_abandoned_functions_are_kept() {
+    fn how_a_function_runs_its_limit_and_the_abandoned_functions_are_kept() {
         let whole = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [place("A"), place("B")],
                 "tie_break": "first_declared",
                 "transitions": [
-                    transition_with("T", json!({"inline": false, "waits_for_launch": false, "real_time_limit": 0.05, "tries": 1, "switched_off_when_failed": false})),
-                    transition_with("U", json!({"inline": true, "waits_for_launch": false, "real_time_limit": -1.0, "tries": 1, "switched_off_when_failed": false})),
+                    transition_with("T", json!({"runs": "thread", "waits_for_launch": false, "real_time_limit": 0.05, "tries": 1, "switched_off_when_failed": false})),
+                    transition_with("U", json!({"runs": "inline", "waits_for_launch": false, "real_time_limit": -1.0, "tries": 1, "switched_off_when_failed": false})),
                     transition("V"),
+                    transition_with("W", json!({"runs": "async"})),
+                    transition_with("X", json!({"runs": "fibre"})),
                 ],
                 "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
                           "does": "take"},
@@ -5998,11 +6019,28 @@ mod tests {
         let (t, u) = (TransitionId::new(0), TransitionId::new(1));
         let read = |id| {
             let summary = mirror.transition_summary(id).expect("a transition");
-            (summary.inline, summary.real_time_limit)
+            (summary.runs, summary.real_time_limit)
         };
-        assert_eq!(read(t), (Some(false), Some(Duration::from_millis(50))));
-        assert_eq!(read(u), (Some(true), None), "a limit below zero is none");
-        for field in ["inline", "real_time_limit"] {
+        let five_minutes = Some(Duration::from_secs(300));
+        assert_eq!(
+            read(t),
+            (Some(Runs::Thread), Some(Duration::from_millis(50)))
+        );
+        assert_eq!(
+            read(u),
+            (Some(Runs::Inline), None),
+            "a limit below zero is none"
+        );
+        assert_eq!(
+            read(TransitionId::new(3)),
+            (Some(Runs::Async), five_minutes)
+        );
+        assert_eq!(
+            read(TransitionId::new(4)),
+            (None, five_minutes),
+            "a word the protocol does not name is not said"
+        );
+        for field in ["runs", "real_time_limit"] {
             let mut bare = whole.clone();
             bare["topology"]["transitions"][2]
                 .as_object_mut()
@@ -6079,7 +6117,7 @@ mod tests {
         let again: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+                "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
                 "marking_version": 4, "running": false,
                 "topology": {"places": [], "transitions": [], "arcs": [],
                              "tie_break": "first_declared"},
@@ -6148,7 +6186,7 @@ mod tests {
     #[test]
     fn a_firing_between_tries_keeps_what_it_holds_through_its_abandoned_try() {
         let whole = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {
                 "places": [place("A"), place("B"), place("C")],
@@ -6294,7 +6332,7 @@ mod tests {
     #[test]
     fn an_enabled_is_applied_as_changes_onto_the_state() {
         let whole = json!({
-            "protocol_version": 3, "runtime": "python", "net": "n", "generation": 1,
+            "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
             "marking_version": 0, "running": false,
             "topology": {"places": [], "arcs": [], "transitions": [
                 transition_with("T", json!({"auto_concurrency": 2, "priority": 1.0})),
@@ -6414,8 +6452,8 @@ mod tests {
         );
     }
 
-    /// A mirror of a net in process keeps each transition's inline and
-    /// limit, and the functions the net abandoned.
+    /// A mirror of a net in process keeps how each transition's function
+    /// runs and its limit, and the functions the net abandoned.
     #[test]
     fn a_net_in_process_is_read_with_its_limits_and_abandoned_functions() {
         use petritype::{Lent, NetBuilder, TakeArc};
@@ -6444,6 +6482,14 @@ mod tests {
             )
             .inline()
             .id();
+        let ship = b
+            .transition_async(
+                "Ship",
+                (TakeArc::new(shelf).named("pot"),),
+                (),
+                |_: petritype::Loan<u32>| async {},
+            )
+            .id();
         let mut net = b.build().expect("the net builds");
         let fired = net
             .fire_with(dry, petritype::Launch::WAIT)
@@ -6459,12 +6505,19 @@ mod tests {
         let mirror = Mirror::from_local(&net, "workshop");
         let read = |id| {
             let summary = mirror.transition_summary(id).expect("a transition");
-            (summary.inline, summary.real_time_limit)
+            (summary.runs, summary.real_time_limit)
         };
-        assert_eq!(read(dry), (Some(false), Some(Duration::from_millis(10))));
+        assert_eq!(
+            read(dry),
+            (Some(Runs::Thread), Some(Duration::from_millis(10)))
+        );
         assert_eq!(
             read(glaze),
-            (Some(true), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
+            (Some(Runs::Inline), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
+        );
+        assert_eq!(
+            read(ship),
+            (Some(Runs::Async), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
         );
         assert_eq!(
             mirror.abandoned,

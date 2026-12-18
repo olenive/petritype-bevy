@@ -507,7 +507,7 @@ mod tests {
             .iter()
             .zip(declared)
             .map(|(name, priority)| {
-                json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                        "auto_concurrency": 1, "per_thread": 1, "priority": priority})
             })
             .collect();
@@ -538,7 +538,7 @@ mod tests {
             .map(|(name, state)| (name.to_string(), state))
             .collect();
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "roll-call", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "roll-call", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {"places": places, "transitions": transitions, "arcs": arcs,
                          "tie_break": "first_declared"},

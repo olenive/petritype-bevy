@@ -93,7 +93,7 @@ use wire::{HeldFilter, Line, Notification};
 
 /// The protocol version this viewer speaks, and the only one it reads
 /// (protocol §10): a runtime that reports another is refused.
-const PROTOCOL_VERSION: u64 = 3;
+const PROTOCOL_VERSION: u64 = 4;
 /// How many stderr lines [`RemoteNet::log`] keeps.
 const LOG_LINES: usize = 1000;
 /// The page `get_place_tokens` asks for when a place has a gap.
@@ -3143,8 +3143,8 @@ impl RemoteNet {
 
 /// Why a runtime that reports `version` (in `describe`, or in the state of
 /// the loaded net) is refused, saying which version it speaks and which
-/// this viewer needs; `None` for version 3, the one this viewer reads. A
-/// reader of version 3 does not read version 2 (protocol §10), and the
+/// this viewer needs; `None` for version 4, the one this viewer reads. A
+/// reader of version 4 does not read version 3 (protocol §10), and the
 /// same holds over every transport.
 fn wrong_version(version: Option<u64>) -> Option<String> {
     match version {
@@ -3294,11 +3294,20 @@ pub(crate) mod testing {
     /// 2026-12-14, as its transcript of failures loads it.
     pub(crate) const EIGHT: &str = "2026-12-14T08:00:00.000Z";
 
+    /// What tells the workshop's `Ship` when its step has returned, of no
+    /// executor's: none of these tests runs `Ship`.
+    fn no_steps() -> nets::executor::Steps {
+        nets::executor::Steps::default()
+    }
+
     /// `workshop` built in process, on a simulated clock standing still at
     /// [`EIGHT`].
     pub(crate) fn workshop_net() -> petritype::Net {
-        let mut net = nets::workshop::workshop(&serde_json::from_value(json!({})).expect("params"))
-            .expect("workshop builds");
+        let mut net = nets::workshop::workshop(
+            &serde_json::from_value(json!({})).expect("params"),
+            &no_steps(),
+        )
+        .expect("workshop builds");
         stand_at_eight(&mut net);
         net
     }
@@ -3315,7 +3324,7 @@ pub(crate) mod testing {
     /// loaded on a clock standing still at [`EIGHT`], once it has answered
     /// `requests`: what a reader that joins then reads.
     pub(crate) fn workshop_state_after(requests: &[(&str, Value)]) -> Value {
-        state_after(nets::workshop_registry(), "workshop", requests)
+        state_after(nets::workshop_registry(&no_steps()), "workshop", requests)
     }
 
     /// The state the Rust runner's state machine carrying `nets` writes of
@@ -3353,7 +3362,7 @@ pub(crate) mod testing {
     /// A remote net live on `workshop`, served by the Rust runner's state
     /// machine on a simulated clock standing still at [`EIGHT`].
     pub(crate) fn live_workshop() -> RemoteNet {
-        live_carrying(nets::workshop_registry(), "workshop")
+        live_carrying(nets::workshop_registry(&no_steps()), "workshop")
     }
 
     /// A remote net live on the net `name`, served by the Rust runner's
@@ -3457,7 +3466,7 @@ pub(crate) mod testing {
             _ => panic!("no conformance net {name:?} here"),
         }
         .unwrap_or_else(|error| panic!("{name} builds: {error}"));
-        let transport = RunnerTransport::carrying(nets::registry());
+        let transport = RunnerTransport::carrying(nets::registry(&no_steps()));
         let mut remote = RemoteNet::connect(transport, Some(name), json!({}));
         for _ in 0..5 {
             remote.pump();
@@ -3478,7 +3487,7 @@ pub(crate) mod testing {
 
     /// `describe`'s answer of a Rust net process carrying the one net `net`.
     pub(crate) fn describe(net: &str) -> Value {
-        json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.4.0",
+        json!({"protocol_version": 4, "runtime": "rust", "runtime_version": "0.4.0",
                "nets": [{"name": net}]})
     }
 
@@ -3491,7 +3500,7 @@ pub(crate) mod testing {
     /// A transition as a topology declares it, every field at the runners'
     /// defaults.
     pub(crate) fn transition(name: &str) -> Value {
-        json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+        json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
     }
 
@@ -3522,7 +3531,7 @@ pub(crate) mod testing {
     /// passengers, and `Platform@Depot` with one passenger (token 2).
     pub(crate) fn city(aboard: usize) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [
@@ -3564,7 +3573,7 @@ pub(crate) mod testing {
             .map(|id| json!({"id": id.to_string(), "label": format!("\"P{id}\"")}))
             .collect();
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
             "marking_version": 5, "running": false,
             "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
             "topology": {
@@ -3591,7 +3600,7 @@ pub(crate) mod testing {
     /// `Sky`, which declares no keys.
     pub(crate) fn zoo() -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "zoo", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "zoo", "generation": 1,
             "marking_version": 3, "running": false,
             "topology": {
                 "places": [

@@ -577,7 +577,7 @@ fn a_relayed_state_of_another_protocol_version_closes_the_connection() {
     assert_eq!(
         phase(&app),
         Phase::Closed(
-            "the runtime speaks protocol version 2, and this viewer needs version 3".into()
+            "the runtime speaks protocol version 2, and this viewer needs version 4".into()
         )
     );
     assert!(
@@ -1616,7 +1616,7 @@ const INNER: u64 = 4;
 /// one waiting, token 2.
 fn city(aboard: usize) -> Value {
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "transit", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": 1,
         "marking_version": CITY, "running": false,
         "topology": {
             "places": [
@@ -1662,7 +1662,7 @@ fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
         json!({"count": ids.len(), "tokens": tokens})
     };
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
         "marking_version": version, "running": false,
         "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
         "topology": {
@@ -1969,7 +1969,7 @@ fn levels_world() -> Value {
     };
     let hero = |id: &str, name: &str| json!({"id": id, "label": hero_label(name)});
     json!({
-        "protocol_version": 3, "runtime": "python", "net": "levels", "generation": 1,
+        "protocol_version": 4, "runtime": "python", "net": "levels", "generation": 1,
         "marking_version": 0, "running": false,
         "topology": {
             "places": [hero_place("Door"), level("Level 1"), level("Level 2"),
@@ -2015,7 +2015,7 @@ fn levels_level() -> Value {
         arc
     };
     json!({
-        "protocol_version": 3, "runtime": "python", "net": "Level 1", "generation": 1,
+        "protocol_version": 4, "runtime": "python", "net": "Level 1", "generation": 1,
         "marking_version": 0, "running": false,
         "path": [{"place": "Level 1"}], "nested_id": "1", "template": "Level",
         "topology": {"places": [port("Lobby"), hero_place("Arena"), port("Exit Hall")],
@@ -2445,7 +2445,7 @@ fn zoo(version: u64, classes: Option<&[String]>) -> Value {
         marking.insert(habitat.to_string(), place);
     }
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "protocol_version": 4, "runtime": "rust", "net": "wildlife", "generation": 1,
         "marking_version": version, "running": false,
         "topology": {
             "places": [
@@ -3114,6 +3114,7 @@ fn a_real_server_presses_a_control() {
                     | "carrier_busy"
                     | "waiting_for_thread"
                     | "thread_unavailable"
+                    | "no_spawner"
             )
         };
         match &answer.status {

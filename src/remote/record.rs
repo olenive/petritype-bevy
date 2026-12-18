@@ -1086,7 +1086,7 @@ mod tests {
 
     fn base_mirror() -> Mirror {
         let state = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "bench", "generation": 1,
+            "protocol_version": 4, "runtime": "rust", "net": "bench", "generation": 1,
             "marking_version": 10, "running": false,
             "topology": {
                 "places": [place("In"), place("Out")],
@@ -1599,7 +1599,7 @@ mod tests {
                 .map(|i| transition(&format!("T{i}")))
                 .collect();
             let state = json!({
-                "protocol_version": 3, "runtime": "rust", "net": "s", "generation": 1,
+                "protocol_version": 4, "runtime": "rust", "net": "s", "generation": 1,
                 "marking_version": 1, "running": false,
                 "topology": {
                     "places": places,
@@ -1714,7 +1714,7 @@ mod tests {
             }
 
             let state = json!({
-                "protocol_version": 3, "runtime": "rust", "net": "t", "generation": 1,
+                "protocol_version": 4, "runtime": "rust", "net": "t", "generation": 1,
                 "marking_version": 1, "running": false,
                 "topology": {
                     "places": places_topo,

@@ -227,7 +227,7 @@ lists; `params` is its JSON object. Nothing blocks: the resource is
 inserted and the connection proceeds frame by frame through a `Phase`:
 
 ```
-Describing  --describe answered, version 3-->  Loading
+Describing  --describe answered, version 4-->  Loading
 Loading     --load answered-->                Syncing   (get_state sent)
 Syncing     --get_state answered-->           Live
 Live        --reloaded, or a gap-->           Syncing   (get_state sent)
@@ -242,16 +242,15 @@ A transport whose far end already holds a loaded net
 (`Transport::skips_handshake`, §3.4) starts at `Syncing`: the first frame
 sends `get_state`, and `net` and `params` are ignored.
 
-`describe` is checked for `protocol_version == 3` and for the named net,
+`describe` is checked for `protocol_version == 4` and for the named net,
 and so is the state of the loaded net, each time a whole one arrives, so
 that a transport without a handshake (HTTP, a host attached over TCP)
 refuses a runtime of another version too. A runtime that reports another
 version, or none, closes the connection with a reason that says which it
 speaks and which this viewer needs: `closed: the runtime speaks protocol
-version 2, and this viewer needs version 3` on the status line. A reader
-of version 3 does not read version 2 (protocol §10), and this viewer reads
-version 3 only, since 2026-12-01 (the literature's names; version 2 from
-2026-11-21, slice 15).
+version 3, and this viewer needs version 4` on the status line. A reader
+of version 4 does not read version 3 (protocol §10), and this viewer reads
+version 4 only, since 2026-12-18 (a transition's `runs`).
 `load` and `describe` errors close the connection with the error's message.
 The status line and the inspector's overview show the phase, so a net that
 takes a while to load is seen loading rather than missing. A transport
@@ -2962,16 +2961,20 @@ of the net's own: it neither flashes nor stops Repeat Fire. The protocol's
 `duration_ms` is kept for the inspector only.
 
 **The real-time limit** (stage 3, step 4). A topology's transition says
-`inline` and its `real_time_limit`, and a state lists `abandoned`, the
-firings whose abandoned functions still run; the reader gives them,
-`None` where not said. Each entry says why (`kind`, `timed_out` or
+how its function runs, `runs` (`thread`, `inline` or `async`; another word
+is read as not said, with a warning), and its `real_time_limit`, and a
+state lists `abandoned`, the firings whose abandoned functions still run;
+the reader gives them, `None` where not said. A stopped async function's
+`failed` carries no `abandoned`, so nothing is listed. Each entry says why (`kind`, `timed_out` or
 `cancelled`) and when its firing launched. A `failed` with `abandoned:
 true` adds the entry at once, with the launch its `launched` or the state
 gave, and no state is read. `function_returned` is a state notification:
 it moves the version, and at a port the other net's (§3.12), and drops
 the firing from `abandoned`. A `fire`, a `step` or a press refused
-`function_still_running` or `thread_unavailable` is shown as any refused
-one; §5 says what is shown while an abandoned function runs.
+`function_still_running`, `thread_unavailable`, `no_spawner` or
+`wait_would_block` (the last two from a Rust runtime whose host gave no
+executor, or one of the calling thread) is shown as any refused one; §5
+says what is shown while an abandoned function runs.
 
 **Decided: in, then out.** A token is not drawn out of its transition
 while the tokens its firing took may still be on their way in. The
@@ -3011,7 +3014,7 @@ counterparts only when `RemoteNet` does.
 | Repeat Fire | as Fire, waiting for each animation | `fire`, its answer and the animation, then the next `fire` |
 | Activate | every frame `Net::fire(None)`, and after a firing of the net's own `Net::step`, a maximal step of its own transitions | `start` on entering the mode; `stop` on leaving it; `execution_stopped` drops to idle |
 | Reset | rebuild from `NetFactory` | one `reset` request; `reloaded` then `get_state` rebuild the view (§4.2) |
-| Executor, Generation | `Blocking` waits for the bodies within the frame (`Launch::WAIT`) | not used: bodies run in the net process; `generation` comes from the protocol |
+| Executor, Generation | `Blocking` waits for the bodies within the frame (`Launch::WAIT`); async functions run on Bevy's task pool | not used: bodies run in the net process; `generation` comes from the protocol |
 
 **Fire, Step and Repeat Fire** (Oleg, 2026-12-07). Fire is one
 transition, the one the net chooses; Step is every firing that can start
@@ -3049,8 +3052,8 @@ inside in the process (protocol §12.3).
 
 **The real-time limit, in process** (stage 3, step 4; the owner's
 decision of 2026-12-06). A body starts at its launch, on a thread of its
-own unless its transition is inline, so the limit, which counts from the
-launch until the body returns, is not spent on the animation. The library
+own, inline, or as an async task (below), so the limit, which counts from
+the launch until the body returns, is not spent on the animation. The library
 lands a firing: every frame the viewer calls
 `Net::catch_up_deep`, which lands what has returned, fails what is out of
 time, launches the tries due and logs an abandoned function that has
@@ -3060,14 +3063,33 @@ the firings it launched to see one that a launching call ended, which
 `catch_up_deep` does not hand back. While an abandoned function runs, and when
 no thread can be had, every launch is refused: the status line says so in
 the library's words and a mode goes idle. A reset carries the old net's
-firing ids to the new net, and every function still running, an abandoned
-one or the body of a firing in flight, which keeps the new net from
-launching until it returns, as at a runner's reset
-(`continue_firing_ids`, `continue_abandoned`); the firings in flight go
-with the old net, counted by `Generation`. A runner tells them `failed`,
-kind `cancelled`, first; in process the old net's events go with it.
-`Executor::Blocking`, which the tests use, waits for each body within the
-frame (`Launch::WAIT`), a press's included.
+firing ids to the new net, and every function still running, which keeps
+the new net from launching until it returns, as at a runner's reset
+(`continue_firing_ids`, `continue_abandoned`). The old net first cancels
+its firings in flight (`cancel_in_flight`), counted by `Generation`: a body
+on a thread runs on, abandoned, and an async function stops rather than
+keep the new net from launching for as long as it waits; the old net's
+events go with it. `Executor::Blocking`, which the tests use, waits for
+each body within the frame (`Launch::WAIT`), a press's included.
+
+**Async functions, in process** (2026-12-18). A net runs an async
+function as a task of the executor its program gave it (`Net::set_spawner`).
+The viewer gives each net it holds one on Bevy's `AsyncComputeTaskPool`,
+the pool for work that may span frames, once, at the first frame that
+holds it, a net swapped into `NetRes` and one a reset builds included
+(`run::give_spawner`, keyed by the net's id in a resource of the app's,
+not global state). Natively that pool has threads of its own
+(`Spawner::on_own_threads`); in a browser it runs on the page's one
+thread between frames (`Spawner::on_calling_thread`). The frame's
+`catch_up_deep` lands what has returned. A launch with no executor, or
+none running (no `TaskPoolPlugin`), is refused `NoSpawner`; a wait that a
+calling-thread executor would block for, under `Blocking` or for a firing
+inside that the net's choice falls to, `WaitWouldBlock`. Each is said on
+the status line in the library's words and stops a mode, as every
+refusal; a step leaves what it launched in flight, and a press answered
+`pressed` whose wait was refused says why with the control's label. A net
+cannot say whether it has a spawner, so the viewer's replaces one an app
+gave before the net was shown.
 
 **An abandoned function, shown** (the owner's decision, 2026-12-07).
 While one runs, in either source, the viewer says so until it returns
@@ -3185,7 +3207,9 @@ not read, and the status line shows `mode: read-only`.
   process's, `count: 1 of 2 match, projected`.
 - **Transition.** Its guard under the title in the drawing's words
   without the brackets (`guard: order.courier = courier.name`, §3.18),
-  state, switched on, whether it waits for its launch, its reservations
+  state, switched on, how its function runs (`function runs: async, as a
+  task of an executor, using no thread`), whether it waits for its
+  launch, its reservations
   each with its time so far (`reserved: firing 4, 12 s`) and a Launch
   button under them, its firings in flight each with its time so far from
   its launch (`in flight: firing 7, 3.2 s`), a batch firing with its times
