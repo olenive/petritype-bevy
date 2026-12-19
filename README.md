@@ -232,8 +232,9 @@ a place: its name, its token type, its count, whether its net marks it a
 port (`port: yes, reached from outside this net`), for a place that holds nets its stepping
 rule in plain words, the tokens in it (oldest first, up to 50), and the
 transitions that read or take from it and fill it. For a transition: its
-state, current priority, whether it is switched on, how its function runs
-(on a thread of its own, inline, or async using no thread), for a timed one since
+guard, its placement function (`placement: soup_salad_soup`), its state,
+current priority, whether it is switched on, how its function runs (on a
+thread of its own, inline, or async using no thread), for a timed one since
 when it has been enabled and when it is due (`enabled since 06:00, due
 06:10`), its firings reserved, with a **Launch** button that launches the
 oldest with no value, between tries (`firing 7, try 1 of 2 failed, next
@@ -650,8 +651,9 @@ as many times as fit, here 5 to 10, as one firing, its arcs' numbers being
 for one time; `10 per thread`; `priority 5`; its guard; `reads external
 state`; its timing, `after 5min`; `lands by` its net-time deadline; `tries
 3, waits 1s doubling`; `switched off when failed`; and `waits for launch`.
-Every box of a net is sized for the widest row and the most rows, and the
-hover says what each row means.
+Its placement function, which petritype-dot draws after the guard, is in
+the inspector alone for now. Every box of a net is sized for the widest row
+and the most rows, and the hover says what each row means.
 
 Every instant of a net is on its clock (`Net::now`, or the state's
 `clock`, carried forward by the viewer's own time at the rate told), and so
@@ -1501,8 +1503,10 @@ arrow from `Hand Over` into `Orders In`, one out of `Shots Out` to
 In the kitchen, `Cook` takes 3 eggs and reads 2 recipes, while `Closed`
 holds no sign; `Serve Routine` takes a routine order while fewer than 2
 urgent ones wait; `Clear Crates` takes every crate, at least 2; `Compost`
-every scrap of food, at least 1; and `Brief Staff` takes a notice and reads
-every member of staff, at least 1.
+every scrap of food, at least 1; `Brief Staff` takes a notice and reads
+every member of staff, at least 1; and `Line Up` passes two soups and a
+salad on into `Counter` as its placement function, `soup_salad_soup`,
+places them.
 
 In every one, tokens reach the net through the protocol's `inject` at its
 ports, which the viewer's controls do not send.
@@ -1852,8 +1856,8 @@ traffic light's, under both runners, for `tests.protocol_nets.shop` and
 controls pressed), and the post office's, for
 `tests.protocol_nets.post_office` (each post shown encapsulated or exposed,
 and a host's `inject` landing at the encapsulated post's port and refused at
-its `Ledger`), and the kitchen's arcs, read and drawn as they declare,
-for `tests.protocol_nets.kitchen`, and the reaches of `trays`, the unit's
+its `Ledger`), and the kitchen's arcs, read and drawn as they declare, and
+its placement function, for `tests.protocol_nets.kitchen`, and the reaches of `trays`, the unit's
 ports dotted and an order taken through to `Reports`, for
 `tests.protocol_nets.trays`. The filtered arcs of `couriers` and the read
 arcs of `roll-call`, a roll called among them, run under the Rust runner

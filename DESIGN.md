@@ -2593,9 +2593,11 @@ of its places.
 ### 3.18 A transition's box, its look, and the net's caption
 
 Stage 2 step 4 and stage 3 steps 5 and 6 (petritype-dot's
-`transition_rows` and caption; protocol §5.1, §13.5). A transition's guard is a `GuardSummary`, from the
-core's `GuardInfo` or the topology's `guard`, a designer's by its name; the
-reader refuses one that does not fit its function, as the runners do.
+`transition_rows` and caption; protocol §5.1, §13.5). A transition's guard
+is a `GuardSummary`, from the core's `GuardInfo` or the topology's `guard`,
+a designer's by its name; its placement function is its name, from
+`TransitionInfo` or the topology's `placement_function`. The reader refuses
+either in a shape the runners refuse.
 
 - **Drawn** as rows centred on the box together, never cut short
   (`render::transition_rows`): the name (14); its auto-concurrency above 1,
@@ -2611,9 +2613,11 @@ reader refuses one that does not fit its function, as the runners do.
   in the library's `Timing::wait_words`, `waits 1s doubling`, `at once`, a
   designer's by its name; `switched off when failed` where declared;
   `waits for launch` for a transition whose firings wait for their launch.
-  The inspector repeats the batch, timing, deadline, tries and switch-off
-  rows. Rows under the name are 12, and scale with the view. The tooltip adds a line per row
-  under the name and state, in petritype-dot's words (§6).
+  The inspector repeats the batch, external state, timing, deadline, tries
+  and switch-off rows, and alone shows the placement function, which
+  petritype-dot draws after the guard, until the box gains that row. Rows
+  under the name are 12, and scale with the view. The tooltip adds a line
+  per row under the name and state, in petritype-dot's words (§6).
 - The drawings write `×3`; the bundled font has no `×`, so the viewer
   writes `x3`, as it replaces `›`, `·` and `−`, and adds no font (Oleg,
   2026-12-07).
@@ -3207,12 +3211,12 @@ not read, and the status line shows `mode: read-only`.
   `Tokens (1 hidden)` (§3.6). Under a projection the count is the
   process's, `count: 1 of 2 match, projected`.
 - **Transition.** Its guard under the title in the drawing's words
-  without the brackets (`guard: order.courier = courier.name`, §3.18),
-  state, switched on, how its function runs (`function runs: async, as a
-  task of an executor, using no thread`), whether it waits for its
-  launch, its reservations
-  each with its time so far (`reserved: firing 4, 12 s`) and a Launch
-  button under them, its firings in flight each with its time so far from
+  without the brackets (`guard: order.courier = courier.name`, §3.18), its
+  placement function by its name (`placement: soup_salad_soup`), state,
+  switched on, how its function runs (`function runs: async, as a task of
+  an executor, using no thread`), whether it waits for its launch, its
+  reservations each with its time so far (`reserved: firing 4, 12 s`) and
+  a Launch button under them, its firings in flight each with its time so far from
   its launch (`in flight: firing 7, 3.2 s`), a batch firing with its times
   (`firing 7, 3 times`, §3.19), its batch row, what it declares it reads that
   the net does not hold (`reads external state: the clock, rechecked every
