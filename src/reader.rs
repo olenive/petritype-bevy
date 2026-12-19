@@ -5039,6 +5039,7 @@ mod tests {
                 NetError::TokensBeingRead {
                     transition,
                     name: name(),
+                    takes: true,
                     reader: None,
                     path: Vec::new(),
                     names: None,
