@@ -3325,7 +3325,8 @@ fn reads_the_couriers_guards(runner: &Runner) {
 /// on `Pass`, `Clear Pass`'s list of 1 beside a survey there, and `Line
 /// Up`'s list of 2 soups and one salad, both passed on into `Counter`.
 /// Read as the net in process declares them, names, filters and all, and
-/// each drawn as it declares.
+/// each drawn as it declares; and `Line Up`'s placement function,
+/// `soup_salad_soup`, the kitchen's only one, read by its name.
 fn reads_the_kitchens_arcs(runner: &Runner) {
     use petritype::Count;
     use petritype_bevy::{ArcSummary, ArcView, ArcViewKind, InputArc, InputDoes};
@@ -3410,6 +3411,35 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
     for arc in &here {
         assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
+    // `Line Up`'s placement function by its name, the kitchen's only one,
+    // in process and over the wire.
+    let placements: Vec<(String, Option<String>)> = net
+        .transitions()
+        .map(|(_, info)| {
+            (
+                info.name.to_string(),
+                info.placement_function.map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        placements
+            .iter()
+            .filter(|(_, placement)| placement.is_some())
+            .collect::<Vec<_>>(),
+        [&("Line Up".to_string(), Some("soup_salad_soup".to_string()))],
+        "the net in process"
+    );
+    let there: Vec<(String, Option<String>)> = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|transition| (transition.name, transition.placement_function))
+            .collect()
+    });
+    assert_eq!(
+        there, placements,
+        "the same placement functions over the wire"
+    );
     // Each drawn as it declares.
     let drawn: Vec<ArcViewKind> = expected
         .iter()

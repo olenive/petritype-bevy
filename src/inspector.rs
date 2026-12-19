@@ -1683,9 +1683,14 @@ fn panel_rows(
                 format!("Transition: {}", info.name),
             ));
             // Its guard in the drawing's words, without the brackets the
-            // drawing sets it in under the name.
+            // drawing sets it in under the name, then its placement
+            // function by its name, as the drawings have it after the
+            // guard.
             if let Some(guard) = &info.guard {
                 rows.push(body(format!("guard: {}", guard_label(guard))));
+            }
+            if let Some(placement) = &info.placement_function {
+                rows.push(body(format!("placement: {placement}")));
             }
             if let Some(state) = state_line {
                 rows.push(body(format!("state: {state}")));
@@ -4364,6 +4369,121 @@ mod tests {
                 ["guard: call.courier = courier.name and (loaded)"]
             );
             assert!(guard_rows(&net, 2).is_empty(), "Rest has no guard");
+        }
+    }
+
+    /// A transition with a placement function says it by its name under
+    /// its guard, as the drawings have it after the guard row: `placement:
+    /// route`. One without says nothing of one. In process and remote, and
+    /// on the kitchen (protocol §11), whose `Line Up` alone has one, in
+    /// process and over the Rust runner.
+    #[test]
+    fn a_transition_says_its_placement_function_by_its_name_under_its_guard() {
+        use crate::remote::testing::{
+            conformance_net, live_on, no_progress, place, transition, transition_with,
+        };
+        use petritype::{Guard, Lent, NetBuilder, Placement, PlacementFunction, TakeArc};
+
+        // `Split` takes a number and puts it in `Out` as its placement
+        // function `route` says, while its guard `positive` passes;
+        // `Drain` takes one from `Out`.
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        let to_out = out.named("out").at_most(1);
+        let handle = to_out.arc_ref();
+        b.transition(
+            "Split",
+            (TakeArc::new(inbox).named("inbox"),),
+            (to_out,),
+            (|n: Lent<u32>| *n)
+                .placement_function("route", move |n: u32| Placement::new().along(&handle, n)),
+        )
+        .guard(Guard::function("positive", ("inbox",), |n: &u32| *n > 0));
+        b.transition(
+            "Drain",
+            (TakeArc::new(out).named("out"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let built = b.build().expect("the net builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 4, "runtime": "rust", "net": "split", "generation": 1,
+            "marking_version": 0, "running": false,
+            "topology": {
+                "places": [place("Inbox"), place("Out")],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition_with("Split", serde_json::json!({
+                        "guard": {"function": "positive"},
+                        "placement_function": {"function": "route"}})),
+                    transition("Drain"),
+                ],
+                "arcs": [
+                    {"name": "inbox", "place": "Inbox", "transition": "Split", "direction": "in",
+                     "does": "take"},
+                    {"name": "out", "place": "Out", "transition": "Split", "direction": "out",
+                     "at_least": 0, "at_most": 1},
+                    {"name": "out", "place": "Out", "transition": "Drain", "direction": "in",
+                     "does": "take"},
+                ],
+            },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let rows = |net: &NetView, transition: TransitionId| -> Vec<String> {
+            let rows = panel_rows(
+                net,
+                Selection::Transition(transition),
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            texts(&rows).into_iter().map(str::to_string).collect()
+        };
+        let placements = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .filter(|row| row.starts_with("placement"))
+                .cloned()
+                .collect()
+        };
+        for net in [NetView::of_local(&built), NetView::of_remote(&remote)] {
+            let split = rows(&net, TransitionId::new(0));
+            assert_eq!(
+                split[..3],
+                ["Transition: Split", "guard: positive", "placement: route"],
+                "{split:?}"
+            );
+            assert_eq!(placements(&split), ["placement: route"], "{split:?}");
+            let drain = rows(&net, TransitionId::new(1));
+            assert!(placements(&drain).is_empty(), "{drain:?}");
+        }
+
+        let (kitchen, remote) = conformance_net("kitchen");
+        for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
+            let transitions = net.transitions();
+            assert!(
+                transitions
+                    .iter()
+                    .any(|transition| transition.name == "Line Up")
+            );
+            for transition in transitions {
+                let said = rows(&net, transition.id);
+                if transition.name == "Line Up" {
+                    assert_eq!(said[1], "placement: soup_salad_soup", "{said:?}");
+                    assert_eq!(placements(&said).len(), 1, "{said:?}");
+                } else {
+                    assert!(
+                        placements(&said).is_empty(),
+                        "{}: {said:?}",
+                        transition.name
+                    );
+                }
+            }
         }
     }
 

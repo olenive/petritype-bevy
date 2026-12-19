@@ -3456,12 +3456,14 @@ pub(crate) mod testing {
         remote
     }
 
-    /// The Rust runner's conformance net `name`, `trays` or `transit`,
-    /// built in process as its example binary builds it, and the same net
-    /// live over the runner's own state machine ([`RunnerTransport`]).
+    /// The Rust runner's conformance net `name`, `trays`, `transit` or
+    /// `kitchen`, built in process as its example binary builds it, and the
+    /// same net live over the runner's own state machine
+    /// ([`RunnerTransport`]).
     pub(crate) fn conformance_net(name: &str) -> (petritype::Net, RemoteNet) {
         let built = match name {
             "trays" => nets::trays::trays(&petritype_runner::Params::new()),
+            "kitchen" => nets::kitchen::kitchen(&petritype_runner::Params::new()),
             "transit" => nets::transit(serde_json::from_value(json!({})).expect("params")),
             _ => panic!("no conformance net {name:?} here"),
         }

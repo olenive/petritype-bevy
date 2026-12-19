@@ -603,6 +603,11 @@ pub(crate) struct Transition {
     /// does not fit its function refuses the topology, as a filter does.
     #[serde(default)]
     pub(crate) guard: Option<Guard>,
+    /// The name of its placement function (§5.1), absent for a transition
+    /// with none; one that is not its name alone refuses the topology, as
+    /// it does in the runners ([`placement_function`]).
+    #[serde(default, deserialize_with = "placement_function")]
+    pub(crate) placement_function: Option<String>,
     /// How its body runs (§5.1): `"thread"`, `"inline"` or `"async"`; the
     /// mirror reads any other word as not said, with a warning.
     pub(crate) runs: String,
@@ -1731,6 +1736,38 @@ impl<'de> Deserialize<'de> for Guard {
         let value = Value::deserialize(deserializer)?;
         Guard::read(&value).map_err(de::Error::custom)
     }
+}
+
+/// Reads a transition's `placement_function` as the runners read one: its
+/// name alone, `{"function": "interleave"}`, a string of one character or
+/// more. Anything else, a member beside it among them, refuses the
+/// topology; a `placement_function` of `null` is none.
+fn placement_function<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let Value::Object(object) = &value else {
+        return Err(de::Error::custom(format!(
+            "a placement function is an object, its name alone as \"function\", not {value}"
+        )));
+    };
+    let name = match object.get("function") {
+        Some(Value::String(name)) if !name.is_empty() => name,
+        _ => {
+            return Err(de::Error::custom(format!(
+                "a placement function has its name, a string of one character or more, as \
+                 \"function\", not {value}"
+            )));
+        }
+    };
+    if let Some(other) = object.keys().find(|member| *member != "function") {
+        return Err(de::Error::custom(format!(
+            "placement function {name:?} is its name alone, with no {other:?}"
+        )));
+    }
+    Ok(Some(name.clone()))
 }
 
 /// A JSON value as a key value: a string, an integer that fits an `i64`, a
@@ -5197,6 +5234,46 @@ mod tests {
                 serde_json::from_value::<Topology>(topology).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// A transition's placement function reads by its name alone (protocol
+    /// §5.1); one of `null`, or none, is none. One that is not an object,
+    /// has no string `function` or names it by the empty string, or has
+    /// any member beside it, even `null`, refuses the topology, as it does
+    /// in the runners.
+    #[test]
+    fn a_transition_carries_its_placement_function_by_its_name_alone() {
+        let read = |placement: Option<Value>| {
+            let mut line_up = crate::remote::testing::transition("Line Up");
+            if let Some(placement) = placement {
+                line_up["placement_function"] = placement;
+            }
+            serde_json::from_value::<Topology>(full_topology(
+                json!([]),
+                json!([line_up]),
+                json!([]),
+            ))
+            .map(|topology| topology.transitions[0].placement_function.clone())
+        };
+        assert_eq!(
+            read(Some(json!({"function": "soup_salad_soup"}))).expect("it reads"),
+            Some("soup_salad_soup".to_string())
+        );
+        assert_eq!(read(Some(Value::Null)).expect("it reads"), None);
+        assert_eq!(read(None).expect("it reads"), None);
+        for bad in [
+            json!("soup_salad_soup"),
+            json!(["soup_salad_soup"]),
+            json!({}),
+            json!({"name": "soup_salad_soup"}),
+            json!({"function": 3}),
+            json!({"function": null}),
+            json!({"function": ""}),
+            json!({"function": "soup_salad_soup", "arcs": ["soups_out", "salad_out"]}),
+            json!({"function": "soup_salad_soup", "arcs": null}),
+        ] {
+            assert!(read(Some(bad.clone())).is_err(), "{bad}");
         }
     }
 

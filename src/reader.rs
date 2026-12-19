@@ -809,6 +809,10 @@ pub struct TransitionSummary {
     pub group: Option<String>,
     /// Its guard, as declared; `None` for a transition without one.
     pub guard: Option<GuardSummary>,
+    /// The name of its placement function, which says along which output
+    /// arc each token its body returns goes, and in what order they land;
+    /// `None` for a transition without one.
+    pub placement_function: Option<String>,
     /// How its function runs: on a thread of its own, inline on the thread
     /// of the call that launches it, or async, as a task of the program's
     /// executor, using no thread; `None` when the source does not say.
@@ -3144,6 +3148,7 @@ fn transition_summary(net: &Net, id: TransitionId, info: TransitionInfo<'_>) -> 
         detail: Vec::new(),
         group: info.group.map(str::to_string),
         guard: info.guard.map(GuardSummary::of),
+        placement_function: info.placement_function.map(str::to_string),
         runs: Some(info.runs),
         waits_for_launch: info.waits_for_launch,
         real_time_limit: Some(info.real_time_limit),
@@ -4272,6 +4277,50 @@ mod tests {
         followed.mirror = crate::remote::Mirror::from_local(&net, "");
         let mirrored = NetView::of_mirror(&followed, view.epoch(), None);
         assert_eq!(guards(mirrored), declared, "mirrored");
+    }
+
+    /// A transition's placement function reads by its name from a net in
+    /// process and from the mirror of one an inner view draws from; a
+    /// transition without one has none.
+    #[test]
+    fn a_transitions_placement_function_reads_by_its_name_from_a_net_in_process() {
+        use petritype::{Lent, NetBuilder, Placement, PlacementFunction, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        let to_out = out.named("out").at_most(1);
+        let handle = to_out.arc_ref();
+        b.transition(
+            "Split",
+            (TakeArc::new(inbox).named("inbox"),),
+            (to_out,),
+            (|n: Lent<u32>| *n)
+                .placement_function("route", move |n: u32| Placement::new().along(&handle, n)),
+        );
+        b.transition(
+            "Drain",
+            (TakeArc::new(out).named("out"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let net = b.build().expect("the net builds");
+        let declared = [
+            ("Split".to_string(), Some("route".to_string())),
+            ("Drain".to_string(), None),
+        ];
+        let placements = |view: NetView| -> Vec<(String, Option<String>)> {
+            view.transitions()
+                .into_iter()
+                .map(|transition| (transition.name, transition.placement_function))
+                .collect()
+        };
+        let view = NetView::of_local(&net);
+        assert_eq!(placements(view), declared, "in process");
+        let mut followed = Followed::default();
+        followed.mirror = crate::remote::Mirror::from_local(&net, "");
+        let mirrored = NetView::of_mirror(&followed, view.epoch(), None);
+        assert_eq!(placements(mirrored), declared, "mirrored");
     }
 
     /// A net in process tells its places' capacity, minimum and holding

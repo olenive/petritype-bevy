@@ -266,6 +266,8 @@ pub(crate) struct RemoteTransition {
     pub(crate) group: Option<String>,
     /// Its guard, or `None`.
     pub(crate) guard: Option<GuardSummary>,
+    /// The name of its placement function, or `None`.
+    pub(crate) placement_function: Option<String>,
     /// How its function runs, or `None` when the topology does not say, or
     /// says what the protocol does not name.
     pub(crate) runs: Option<Runs>,
@@ -1137,6 +1139,7 @@ impl Mirror {
                 detail: detail_rows(transition.detail.as_ref()),
                 group: transition.group,
                 guard: transition.guard.as_ref().map(guard_summary),
+                placement_function: transition.placement_function,
                 runs: runs(&transition.name, &transition.runs),
                 waits_for_launch: transition.waits_for_launch,
                 real_time_limit: real_time_limit(&transition.name, transition.real_time_limit),
@@ -1567,6 +1570,7 @@ impl Mirror {
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
                 guard: info.guard.map(GuardSummary::of),
+                placement_function: info.placement_function.map(str::to_string),
                 runs: Some(info.runs),
                 waits_for_launch: info.waits_for_launch,
                 real_time_limit: Some(info.real_time_limit),
@@ -4225,6 +4229,7 @@ impl Mirror {
             detail: record.detail.clone(),
             group: record.group.clone(),
             guard: record.guard.clone(),
+            placement_function: record.placement_function.clone(),
             runs: record.runs,
             waits_for_launch: record.waits_for_launch,
             real_time_limit: record.real_time_limit,
@@ -5287,6 +5292,41 @@ mod tests {
                 }),
                 None,
                 None,
+            ]
+        );
+    }
+
+    /// A transition's placement function is read by its name, as the wire
+    /// writes it (protocol §5.1, the kitchen's `Line Up`); a transition
+    /// with none, or with a `placement_function` of `null`, has none.
+    #[test]
+    fn a_transitions_placement_function_is_read_by_its_name() {
+        let mirror = mirror_of(
+            "kitchen",
+            0,
+            json!({
+                "places": [],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition("Cook"),
+                    transition_with("Line Up", json!({"placement_function": {"function": "soup_salad_soup"}})),
+                    transition_with("Rest", json!({"placement_function": null})),
+                ],
+                "arcs": [],
+            }),
+            json!({}),
+        );
+        let placements: Vec<(String, Option<String>)> = mirror
+            .transition_summaries()
+            .into_iter()
+            .map(|transition| (transition.name, transition.placement_function))
+            .collect();
+        assert_eq!(
+            placements,
+            [
+                ("Cook".to_string(), None),
+                ("Line Up".to_string(), Some("soup_salad_soup".to_string())),
+                ("Rest".to_string(), None),
             ]
         );
     }
