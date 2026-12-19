@@ -3322,9 +3322,10 @@ fn reads_the_couriers_guards(runner: &Runner) {
 /// filter, two inhibitor arcs, the second of count 2 with a filter, and
 /// the arcs sharing a place: `Sort Fridge`'s survey, reset and take on
 /// `Fridge`, `Cover`'s take and read on `Brigade`, `Taste`'s two takes
-/// on `Pass` and `Clear Pass`'s list of 1 beside a survey there. Read as
-/// the net in process declares them, names, filters and all, and each
-/// drawn as it declares.
+/// on `Pass`, `Clear Pass`'s list of 1 beside a survey there, and `Line
+/// Up`'s list of 2 soups and one salad, both passed on into `Counter`.
+/// Read as the net in process declares them, names, filters and all, and
+/// each drawn as it declares.
 fn reads_the_kitchens_arcs(runner: &Runner) {
     use petritype::Count;
     use petritype_bevy::{ArcSummary, ArcView, ArcViewKind, InputArc, InputDoes};
@@ -3368,11 +3369,40 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
         ("second", arc(take, one)),
         ("plates", arc(take, Count::Number(1))),
         ("left", arc(reads, Count::All { at_least: 1 })),
+        ("soups", arc(take, Count::Number(2))),
+        ("salad", arc(take, one)),
     ]
     .map(|(name, arc)| (name.to_string(), arc));
     assert_eq!(
         declared, expected,
         "the net in process, as the conformance net declares it"
+    );
+    // `Line Up`'s outputs into `Counter`, each passing on its input arc's
+    // tokens.
+    let line_up = net.transition_named("Line Up").expect("Line Up");
+    let counter = net.place_named("Counter").expect("Counter");
+    let passed: Vec<(String, bool, Option<String>)> = here
+        .iter()
+        .filter_map(|arc| match arc {
+            ArcSummary::Output {
+                name,
+                transition,
+                place,
+                passes_on,
+                ..
+            } if *transition == line_up => {
+                Some((name.clone(), *place == counter, passes_on.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        passed,
+        [
+            ("soups_out".to_string(), true, Some("soups".to_string())),
+            ("salad_out".to_string(), true, Some("salad".to_string())),
+        ],
+        "Line Up's outputs in the net in process"
     );
     // The same arcs over the wire, names, counts, leasts and filters all.
     let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
