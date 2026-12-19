@@ -3105,13 +3105,11 @@ rest, the controls that would launch dim, saying why and sending nothing
 (the legend's `fire` rows too), and the tooltip and the inspector saying
 so; a net drawn in a pane is marked as the canvas is. It says why, as the
 net does: `ran out of time (limit 0.05 s)`, `ran past its net-time
-deadline`, `was cancelled`, or for a function that failed, which one
-(`failed in its net-time deadline or wait between tries` for a try out of
-time whose wait then failed), and its time so far, counted on the net's
+deadline` or `was cancelled`, and its time so far, counted on the net's
 clock from its firing's launch (§3.20), also for one first learned of from
-a state. A reset carries it over. In process the net names the first (`Net::function_still_running`)
-and the viewer walks the nets inside for the rest; remotely only the
-loaded net and the open inner views are read.
+a state. A reset carries it over. In process the net names the first
+(`Net::function_still_running`) and the viewer walks the nets inside for
+the rest; remotely only the loaded net and the open inner views are read.
 
 **Short of quiescence, in process** (round 7a of stage 2). A step offers
 only what can launch, so it may do nothing while a transition is

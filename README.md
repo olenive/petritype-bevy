@@ -670,27 +670,24 @@ Every transition has a real-time limit, counted from its firing's launch
 until its body returns, so the animation does not use it. A firing past
 it fails as any failure does. A body on a thread still running then is
 abandoned (an async function is stopped), and until it returns the net
-launches nothing, even after a reset: a Fire
-or a Step is refused and a mode goes back to idle. For as long as it runs the
-viewer says so: the transition is outlined in the failure colour with
-`still running` under it, in a pane too, the status line starts
-`launches refused: Dry ran out of time (limit 0.05 s) or was cancelled,
-and its function is still running, 12 s` (`ran past its net-time
-deadline` for one that had not landed by its net-time deadline, `failed in
-its net-time deadline or wait between tries` for a try out of time whose
-wait then failed), the controls that would launch
-(the legend's fire rows among them) are dim, say why and send nothing,
-and the tooltip and the inspector say the same; when it returns, the
-status line says so for a moment. A launch for which no thread can be
-had is refused too, and so is one of an async function with no executor
-to run it, or a wait for one that only the thread the viewer draws on
-could run, as in a browser; a Step that waits (`Executor::Blocking`) is
+launches nothing, even after a reset: a Fire or a Step is refused and a
+mode goes back to idle. For as long as it runs the viewer says so: the
+transition is outlined in the failure colour with `still running` under
+it, in a pane too, the status line starts `launches refused: Dry ran out
+of time (limit 0.05 s) or was cancelled, and its function is still
+running, 12 s` (`ran past its net-time deadline` for one that had not
+landed by its net-time deadline), the controls that would launch (the
+legend's fire rows among them) are dim, say why and send nothing, and
+the tooltip and the inspector say the same; when it returns, the status
+line says so for a moment. A launch for which no thread can be had is
+refused too, and so is one of an async function with no executor to run
+it, or a wait for one that only the thread the viewer draws on could
+run, as in a browser; a Step that waits (`Executor::Blocking`) is
 refused before it launches anything wherever such a function is firable.
-A transition
-can be enabled and unable to launch, every token it would take being read
-by a firing in flight or carrying a net with one in flight; with nothing
-of the net's own in flight, the status line says what it waits for
-(`waiting: ` and the library's words).
+A transition can be enabled and unable to launch, every token it would
+take being read by a firing in flight or carrying a net with one in
+flight; with nothing of the net's own in flight, the status line says
+what it waits for (`waiting: ` and the library's words).
 
 A token travels along the arrow drawn for its arc, around the curve of a
 back-arc too: from its slot to where the arrow leaves its place, along the

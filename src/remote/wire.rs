@@ -2441,7 +2441,7 @@ pub(crate) struct AbandonedFiring {
     /// state's: a `reset` or `load` cancelled it while its function ran.
     #[serde(default)]
     pub(crate) generation: Option<u64>,
-    /// Why it was abandoned: `timed_out` or `cancelled`.
+    /// Why it was abandoned: `timed_out`, `deadline_passed` or `cancelled`.
     pub(crate) kind: String,
     /// When its firing was launched.
     pub(crate) launched_at: String,

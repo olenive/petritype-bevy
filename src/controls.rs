@@ -4591,12 +4591,12 @@ mod tests {
     /// A try on a thread that runs out of time with a try left, and whose
     /// wait between tries then answers no instant, fails its firing as a
     /// function the net is given that failed, and leaves its function
-    /// abandoned: the status line says that function, not a time-out or a
-    /// cancel.
+    /// abandoned as timed out, which is why it was let go: the status line
+    /// says it ran out of time.
     #[test]
-    fn a_wait_that_fails_after_a_try_out_of_time_is_said_as_the_function_that_failed() {
+    fn a_function_out_of_time_whose_wait_then_fails_is_said_to_have_run_out_of_time() {
         use crate::run::Executor;
-        use petritype::{FailureKind, Timing};
+        use petritype::{Event, FailureKind, Timing};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::SystemTime;
@@ -4610,15 +4610,30 @@ mod tests {
         });
         let mut app = bar_app_on_net(net, ViewMode::Interactive);
         app.insert_resource(Executor::Threads);
+        app.init_resource::<Seen>().add_systems(Update, record);
         app.world_mut().resource_mut::<Stepper>().request_fire();
         update_until(&mut app, "the failure", |app| counts_of(app).failed == 1);
+        // What the mirror emitted this frame is read the next.
+        app.update();
+        let seen = &app.world().resource::<Seen>().0;
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                Event::Failed {
+                    kind: FailureKind::NetFunction,
+                    abandoned: true,
+                    ..
+                }
+            )),
+            "the firing fails as the function the net is given: {seen:?}"
+        );
         let abandoned = abandoned_of(&app);
         assert_eq!(abandoned.len(), 1, "its function runs on");
-        assert_eq!(abandoned[0].kind, Some(FailureKind::NetFunction));
+        assert_eq!(abandoned[0].kind, Some(FailureKind::TimedOut));
         assert_eq!(
             first_said(&mut app),
-            "launches refused: Dry failed in its net-time deadline or wait between tries, and \
-             its function is still running, 0.0 s"
+            "launches refused: Dry ran out of time (limit 0.02 s), and its function is still \
+             running, 0.0 s"
         );
         gate.store(true, Ordering::SeqCst);
         update_until(&mut app, "the function's return", |app| {

@@ -894,9 +894,7 @@ pub struct AbandonedFiring {
     pub generation: Option<u64>,
     /// Why its firing ended: [`FailureKind::TimedOut`] past its real-time
     /// limit, [`FailureKind::DeadlinePassed`] past its net-time deadline,
-    /// [`FailureKind::Cancelled`], or [`FailureKind::NetFunction`] for a
-    /// try out of time whose wait between tries failed; `None` where the
-    /// source does not say.
+    /// or [`FailureKind::Cancelled`]; `None` where the source does not say.
     pub kind: Option<FailureKind>,
     /// When its firing was launched, by the wall clock; `None` where the
     /// source does not say.

@@ -3108,8 +3108,16 @@ impl Mirror {
                     for &(place, token) in &taken {
                         self.hold(place, token, holder.clone());
                     }
+                    // A function the net is given fails a firing whose
+                    // function runs on only where a try ran out of time and
+                    // the wait between tries then failed: its function was
+                    // let go of as timed out, as a state lists it.
+                    let why = match kind {
+                        FailureKind::NetFunction => FailureKind::TimedOut,
+                        kind => kind,
+                    };
                     self.abandoned.push(AbandonedFiring {
-                        kind: Some(kind),
+                        kind: Some(why),
                         launched_at,
                         ..AbandonedFiring::new(firing, t)
                     });
@@ -6241,6 +6249,80 @@ mod tests {
             ))
             .expect("no gap");
         assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
+    }
+
+    /// A try out of time with a try left, whose wait between tries then
+    /// answers no instant, fails its firing as a function the net is given;
+    /// its function, running on, is listed as timed out, which is why it
+    /// was let go. The entry a live `failed` adds is the one a state then
+    /// lists, so a read of the state moves nothing.
+    #[test]
+    fn a_function_abandoned_before_its_wait_failed_is_kept_as_a_state_lists_it() {
+        let state = |version: u64, abandoned: Value| -> State {
+            wire::decode(
+                "get_state",
+                json!({
+                    "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+                    "marking_version": version, "running": false,
+                    "topology": {
+                        "places": [place("A"), place("B")],
+                        "tie_break": "first_declared",
+                        "transitions": [transition_with("T", json!({"real_time_limit": 0.05,
+                            "tries": 2, "wait_between_tries": {"function": "never"}}))],
+                        "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                                  "does": "take"},
+                                 {"name": "b", "place": "B", "transition": "T", "direction": "out",
+                                  "count": 1}],
+                    },
+                    "transitions": {},
+                    "marking": {"places": {"A": {"count": 1, "tokens": [
+                        {"id": "1", "label": "one"}]}}},
+                    "progress": no_progress(),
+                    "abandoned": abandoned,
+                    "capacity": {"threads": 4, "in_use": []},
+                    "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                }),
+            )
+            .expect("the state reads")
+        };
+        let mut mirror = Mirror::from_state(state(0, json!([]))).expect("the mirror builds");
+        mirror
+            .apply(told("launched", 1, take(3, "1")))
+            .expect("applies");
+        let mut failed = put_back(3, "1");
+        failed["kind"] = json!("net_function");
+        failed["error"] = json!("the wait between tries gave no instant");
+        failed["abandoned"] = json!(true);
+        mirror.apply(told("failed", 2, failed)).expect("applies");
+        assert!(
+            matches!(
+                mirror.events.last(),
+                Some(Event::Failed {
+                    kind: FailureKind::NetFunction,
+                    abandoned: true,
+                    ..
+                })
+            ),
+            "the firing fails as the function the net is given"
+        );
+        assert_eq!(
+            mirror
+                .abandoned
+                .iter()
+                .map(|each| (each.firing.get(), each.kind))
+                .collect::<Vec<_>>(),
+            [(3, Some(FailureKind::TimedOut))],
+            "its function let go of as timed out"
+        );
+
+        let listed = state(
+            2,
+            json!([{"firing": 3, "transition": "T", "kind": "timed_out",
+                    "launched_at": "2026-12-08T10:00:00.000Z"}]),
+        );
+        let read = Mirror::from_state(listed.clone()).expect("the mirror builds");
+        assert_eq!(mirror.abandoned, read.abandoned, "the state's entry");
+        assert!(!mirror.reconcile(&listed), "nothing moved");
     }
 
     /// A try that fails while tries remain keeps its firing, between tries:
