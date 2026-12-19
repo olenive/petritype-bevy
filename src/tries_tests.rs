@@ -305,7 +305,7 @@ fn a_firing_between_tries_holds_its_bowl_as_a_reservation_does_until_its_second_
     );
     let told = [
         "launched 1",
-        "firing 1: try 1 failed (Body), next at 08:00:01",
+        "firing 1: try 1 failed (TransitionFunction), next at 08:00:01",
     ];
     assert_eq!(firings_told(net.drain_events().collect::<Vec<_>>()), told);
     assert_eq!(firings_told(remote.drain_events()), told, "over the wire");
@@ -376,7 +376,7 @@ fn a_last_try_that_fails_puts_the_bowl_back_and_switches_polish_off() {
     assert_eq!(failed.counts.failed, 1);
     let told = [
         "firing 1: try 2 launched at 08:00:01",
-        "failed 1 (Body)",
+        "failed 1 (TransitionFunction)",
         "switched on: false",
     ];
     assert_eq!(firings_told(net.drain_events().collect::<Vec<_>>()), told);
