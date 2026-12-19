@@ -42,7 +42,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use petritype::{
-    BodyTask, FailureKind, Firing, FiringFailed, FiringId, Launch, Net, NetError, NetId,
+    FailureKind, Firing, FiringFailed, FiringId, FiringTask, Launch, Net, NetError, NetId,
     SpawnRefused, Spawner, TransitionId,
 };
 
@@ -301,7 +301,7 @@ fn bevy_spawner() -> Spawner {
 /// Hands `task` to Bevy's [`AsyncComputeTaskPool`] to run to its end, or
 /// refuses it where the app runs no such pool (no `TaskPoolPlugin`): the
 /// launch is then refused, saying so.
-fn spawn_on_bevy(task: BodyTask) -> Result<(), SpawnRefused> {
+fn spawn_on_bevy(task: FiringTask) -> Result<(), SpawnRefused> {
     let pool = AsyncComputeTaskPool::try_get().ok_or_else(|| SpawnRefused {
         reason: "Bevy's async compute task pool is not running: the app has no TaskPoolPlugin"
             .to_string(),

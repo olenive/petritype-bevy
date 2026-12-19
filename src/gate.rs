@@ -95,7 +95,7 @@ impl AsyncGate {
 /// event loop is: the tasks it is handed wait in a queue until the test
 /// runs them, on its own thread, between frames.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TaskQueue(Arc<Mutex<Vec<petritype::BodyTask>>>);
+pub(crate) struct TaskQueue(Arc<Mutex<Vec<petritype::FiringTask>>>);
 
 impl TaskQueue {
     /// The spawner that hands this queue its tasks.
