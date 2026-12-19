@@ -2922,10 +2922,12 @@ pub(crate) enum Notification {
         firing: u64,
         /// The transition whose firing failed.
         transition: String,
-        /// What failed: `"body"`, `"result"` for a result that could not be
-        /// placed, `"timed_out"` for a firing past its real-time limit, or
-        /// `"cancelled"` for a firing cancelled or dropped; a word this
-        /// version does not know reads.
+        /// What failed: `"transition_function"`, `"placement_function"` or
+        /// `"net_function"` for the function that failed, `"result"` for a
+        /// result that could not be placed, `"timed_out"` for a firing past
+        /// its real-time limit, `"deadline_passed"` for one past its
+        /// net-time deadline, or `"cancelled"` for a firing cancelled or
+        /// dropped; a word this version does not know reads.
         kind: String,
         /// The error's text.
         error: String,
@@ -2959,8 +2961,9 @@ pub(crate) enum Notification {
         transition: String,
         /// The number of the try that failed: 1 for the first.
         try_number: u32,
-        /// `"body"` or `"timed_out"`, as a `failed` gives it; a word this
-        /// version does not know reads.
+        /// `"transition_function"`, `"placement_function"` or
+        /// `"timed_out"`, as a `failed` gives it; a word this version does
+        /// not know reads.
         kind: String,
         /// The error's text.
         error: String,
@@ -3954,7 +3957,7 @@ mod tests {
     #[test]
     fn a_failure_names_its_firing_its_kind_and_what_it_put_back() {
         let n = notification(
-            r#"{"method":"failed","params":{"firing":8,"transition":"Glaze","kind":"body",
+            r#"{"method":"failed","params":{"firing":8,"transition":"Glaze","kind":"transition_function",
                 "error":"cracked","put_back":[{"arc":"cup","place":"Bench","id":"2"}],
                 "marking_version":9,"running":false}}"#,
         );
@@ -3963,7 +3966,7 @@ mod tests {
             Notification::Failed {
                 firing: 8,
                 transition: "Glaze".into(),
-                kind: "body".into(),
+                kind: "transition_function".into(),
                 error: "cracked".into(),
                 put_back: vec![PutBack {
                     arc: "cup".into(),
@@ -6132,7 +6135,7 @@ mod tests {
 
         let failed = notification(
             r#"{"method":"try_failed","params":{"firing":1,"transition":"Polish","try_number":1,
-                "kind":"body","error":"Bowl needs another coat",
+                "kind":"transition_function","error":"Bowl needs another coat",
                 "next_try_at":"2026-12-14T08:00:01.000Z","marking_version":5,"running":false}}"#,
         );
         assert!(matches!(
@@ -6542,7 +6545,7 @@ mod tests {
         assert_eq!((n.outer_version(), n.state_version()), (None, Some(6)));
         // A pair and a name side by side.
         let n = notification(
-            r#"{"method":"failed","params":{"firing":4,"transition":"Leave","kind":"body",
+            r#"{"method":"failed","params":{"firing":4,"transition":"Leave","kind":"transition_function",
                 "error":"lost","put_back":[{"arc":"hero","place":"Level 2","port":"Exit Hall","id":"3"},
                                            {"arc":"map","place":"Maps","id":"2"}],
                 "subnet_marking_versions":{"Level 2":9},"marking_version":7,"running":false}}"#,
@@ -6909,7 +6912,7 @@ mod tests {
             ),
             (
                 "try_failed",
-                json!({"firing": 1, "transition": "Ship", "try_number": 1, "kind": "body",
+                json!({"firing": 1, "transition": "Ship", "try_number": 1, "kind": "transition_function",
                        "error": "no", "next_try_at": "2026-12-08T10:00:01.000Z"}),
             ),
             (
@@ -7010,7 +7013,7 @@ mod tests {
             assert!(answer(method, landed).is_err_and(|e| e.contains("`produced`")));
             for (field, other) in [("kind", "error"), ("error", "kind")] {
                 let mut failed = json!({"firing": 1, "transition": "T", "status": "failed"});
-                failed[other] = json!("body");
+                failed[other] = json!("transition_function");
                 assert!(
                     answer(method, launched(failed))
                         .is_err_and(|e| e.contains(&format!("`{field}`")))

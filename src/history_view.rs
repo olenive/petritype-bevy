@@ -1887,7 +1887,7 @@ mod tests {
                 Entry::Failed {
                     firing,
                     transition: dispatch,
-                    kind: FailureKind::Body,
+                    kind: FailureKind::TransitionFunction,
                     error: "boom".to_owned(),
                     put_back: puts(&[(inbox, t(1))]),
                 },
@@ -2219,7 +2219,7 @@ mod tests {
                 Entry::Failed {
                     firing,
                     transition: t,
-                    kind: FailureKind::Body,
+                    kind: FailureKind::TransitionFunction,
                     error: "boom".to_owned(),
                     put_back: puts(&[(inbox, token(1))]),
                 },
@@ -3024,7 +3024,7 @@ mod tests {
         let failed = Entry::Failed {
             firing,
             transition: SORT,
-            kind: FailureKind::Body,
+            kind: FailureKind::TransitionFunction,
             error: "boom".to_owned(),
             put_back: puts(&[(INBOX, t(1))]),
         };
@@ -3599,7 +3599,7 @@ mod tests {
                         Entry::Failed {
                             firing: FiringId::new(firing),
                             transition: t,
-                            kind: FailureKind::Body,
+                            kind: FailureKind::TransitionFunction,
                             error: "boom".to_owned(),
                             put_back: puts(&pairs),
                         }

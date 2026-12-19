@@ -1131,7 +1131,9 @@ mod tests {
 
     fn failure_kind_str() -> impl Strategy<Value = String> {
         prop::sample::select(vec![
-            "body".to_string(),
+            "transition_function".to_string(),
+            "placement_function".to_string(),
+            "net_function".to_string(),
             "result".to_string(),
             "timed_out".to_string(),
             "cancelled".to_string(),

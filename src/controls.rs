@@ -4492,6 +4492,15 @@ mod tests {
         limit: std::time::Duration,
         gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> petritype::Net {
+        held_drying_with(limit, gate, |_| {})
+    }
+
+    /// [`held_drying`], `Dry` set further by `set`.
+    fn held_drying_with(
+        limit: std::time::Duration,
+        gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        set: impl FnOnce(&mut petritype::TransitionBuilder<'_>),
+    ) -> petritype::Net {
         use petritype::{Clock, Lent, NetBuilder, TakeArc};
         use std::sync::atomic::Ordering;
         let gate = std::sync::Arc::clone(gate);
@@ -4503,7 +4512,7 @@ mod tests {
         let rack = b.place::<u32>("Rack");
         let shelf = b.place::<u32>("Shelf");
         b.seed(rack, [1]);
-        b.transition(
+        let mut dry = b.transition(
             "Dry",
             (TakeArc::new(rack).named("pot"),),
             (shelf.named("pot").passing_on("pot"),),
@@ -4513,8 +4522,9 @@ mod tests {
                 }
                 (pot.pass_on(),)
             },
-        )
-        .real_time_limit(limit);
+        );
+        dry.real_time_limit(limit);
+        set(&mut dry);
         b.build().expect("the net builds")
     }
 
@@ -4576,6 +4586,44 @@ mod tests {
             "turned off"
         );
         gate.store(true, Ordering::SeqCst);
+    }
+
+    /// A try on a thread that runs out of time with a try left, and whose
+    /// wait between tries then answers no instant, fails its firing as a
+    /// function the net is given that failed, and leaves its function
+    /// abandoned: the status line says that function, not a time-out or a
+    /// cancel.
+    #[test]
+    fn a_wait_that_fails_after_a_try_out_of_time_is_said_as_the_function_that_failed() {
+        use crate::run::Executor;
+        use petritype::{FailureKind, Timing};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::SystemTime;
+        let gate = Arc::new(AtomicBool::new(false));
+        let net = held_drying_with(millis(20), &gate, |dry| {
+            dry.tries(2).wait_between_tries(Timing::wait_function(
+                "never",
+                (),
+                |_: SystemTime, _: u32| None,
+            ));
+        });
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
+        app.insert_resource(Executor::Threads);
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        update_until(&mut app, "the failure", |app| counts_of(app).failed == 1);
+        let abandoned = abandoned_of(&app);
+        assert_eq!(abandoned.len(), 1, "its function runs on");
+        assert_eq!(abandoned[0].kind, Some(FailureKind::NetFunction));
+        assert_eq!(
+            first_said(&mut app),
+            "launches refused: Dry failed in its net-time deadline or wait between tries, and \
+             its function is still running, 0.0 s"
+        );
+        gate.store(true, Ordering::SeqCst);
+        update_until(&mut app, "the function's return", |app| {
+            abandoned_of(app).is_empty()
+        });
     }
 
     /// While a function the engine abandoned runs, the status line says

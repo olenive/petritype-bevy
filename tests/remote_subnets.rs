@@ -1141,7 +1141,7 @@ fn a_failed_outer_firing_puts_a_ports_token_back_in_both_views() {
     says(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Climb", "kind": "body", "error": "ValueError: no",
+        json!({"firing": 1, "transition": "Climb", "kind": "transition_function", "error": "ValueError: no",
                "put_back": [{"arc": "hero", "place": "Level 1", "port": "Exit Hall", "id": "4"}],
                "subnet_marking_versions": {"Level 1": 9}, "marking_version": 6,
                "running": false}),
@@ -1227,7 +1227,7 @@ fn a_failure_at_a_port_puts_the_token_back_in_its_slot_in_both_views_whatever_it
     says(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Climb", "kind": "body", "error": "ValueError: no",
+        json!({"firing": 1, "transition": "Climb", "kind": "transition_function", "error": "ValueError: no",
                "put_back": [{"arc": "hero", "place": "Level 1", "port": "Exit Hall", "id": "4"}],
                "subnet_marking_versions": {"Level 1": 9}, "marking_version": 6,
                "running": false}),
@@ -1258,7 +1258,7 @@ fn a_failure_at_a_port_puts_the_token_back_in_its_slot_in_both_views_whatever_it
         "Level 1",
         8,
         json!({"method": "failed", "params": {"firing": 1, "transition": "Walk In",
-               "kind": "body", "error": "no",
+               "kind": "transition_function", "error": "no",
                "put_back": [{"arc": "hero", "place": "Lobby", "id": "7"}],
                "outer_marking_version": 8, "marking_version": 11, "running": false}}),
     );

@@ -1272,41 +1272,44 @@ fn the_history_turns_on_at_the_newest_at_once_jumps_to_the_oldest_and_the_newest
 }
 
 /// A firing cancelled over the wire is no failure of the net's own: its
-/// cell does not glow as a failure, as a failed body's does.
+/// cell does not glow as a failure, as one does whose transition function,
+/// placement function or a function the net is given failed.
 #[test]
 fn a_cancelled_firing_does_not_glow_as_a_failure() {
-    let (transport, handle) = ScriptedTransport::new();
-    let mut there = headless(RemoteNet::connect(
-        transport,
-        Some("parcel-distribution"),
-        json!({}),
-    ));
-    there.add_plugins(ThumbnailPlugin);
-    connect(
-        &mut there,
-        &handle,
-        python_describe(),
-        python_load(1),
-        python_state(1),
-    );
-    let failure = |app: &App| {
-        shown(app)
-            .activity()
-            .transition(SORT)
-            .expect("Sort")
-            .failure
-    };
-    let failed = |version: u64, firing: u64, kind: &str| {
-        json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
-               "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
-               "marking_version": version, "running": false})
-    };
-    notify(&handle, "launched", sort_launched(1, 1, 1));
-    notify(&handle, "failed", failed(2, 1, "cancelled"));
-    there.update();
-    assert_eq!(failure(&there), 0.0, "cancelled: no failure");
-    notify(&handle, "launched", sort_launched(3, 2, 1));
-    notify(&handle, "failed", failed(4, 2, "body"));
-    there.update();
-    assert!(failure(&there) > 0.0, "a body that failed glows");
+    for kind in ["transition_function", "placement_function", "net_function"] {
+        let (transport, handle) = ScriptedTransport::new();
+        let mut there = headless(RemoteNet::connect(
+            transport,
+            Some("parcel-distribution"),
+            json!({}),
+        ));
+        there.add_plugins(ThumbnailPlugin);
+        connect(
+            &mut there,
+            &handle,
+            python_describe(),
+            python_load(1),
+            python_state(1),
+        );
+        let failure = |app: &App| {
+            shown(app)
+                .activity()
+                .transition(SORT)
+                .expect("Sort")
+                .failure
+        };
+        let failed = |version: u64, firing: u64, kind: &str| {
+            json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
+                   "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
+                   "marking_version": version, "running": false})
+        };
+        notify(&handle, "launched", sort_launched(1, 1, 1));
+        notify(&handle, "failed", failed(2, 1, "cancelled"));
+        there.update();
+        assert_eq!(failure(&there), 0.0, "cancelled: no failure");
+        notify(&handle, "launched", sort_launched(3, 2, 1));
+        notify(&handle, "failed", failed(4, 2, kind));
+        there.update();
+        assert!(failure(&there) > 0.0, "{kind}: a failure glows");
+    }
 }

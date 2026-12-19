@@ -676,7 +676,9 @@ viewer says so: the transition is outlined in the failure colour with
 `still running` under it, in a pane too, the status line starts
 `launches refused: Dry ran out of time (limit 0.05 s) or was cancelled,
 and its function is still running, 12 s` (`ran past its net-time
-deadline` for one that had not landed by its net-time deadline), the controls that would launch
+deadline` for one that had not landed by its net-time deadline, `failed in
+its net-time deadline or wait between tries` for a try out of time whose
+wait then failed), the controls that would launch
 (the legend's fire rows among them) are dim, say why and send nothing,
 and the tooltip and the inspector say the same; when it returns, the
 status line says so for a moment. A launch for which no thread can be

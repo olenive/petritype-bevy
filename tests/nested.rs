@@ -502,7 +502,7 @@ fn a_token_a_failed_firing_puts_back_is_not_read_again() {
     notify(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Depart Depot", "kind": "body", "error": "no",
+        json!({"firing": 1, "transition": "Depart Depot", "kind": "transition_function", "error": "no",
                "put_back": [{"arc": "vehicle", "place": "Depot", "id": "1"}],
                "marking_version": OUTER + 2, "running": false}),
     );

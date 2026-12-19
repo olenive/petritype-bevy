@@ -2697,7 +2697,7 @@ mod tests {
             Entry::Failed {
                 firing,
                 transition,
-                kind: FailureKind::Body,
+                kind: FailureKind::TransitionFunction,
                 error: String::new(),
                 put_back: puts(&[(a, t(1))]),
             },

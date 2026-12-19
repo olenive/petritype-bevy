@@ -4409,19 +4409,25 @@ fn outranker(told: &wire::OutrankedBy) -> Outranker {
     }
 }
 
-/// A failure's `kind` as the core's: `"result"` is a result that could not
-/// be placed, `"timed_out"` a firing past its real-time limit,
+/// A failure's `kind` as the core's: `"transition_function"` is the
+/// transition function's failing, `"placement_function"` the placement
+/// function's, `"net_function"` that of a function the net is given (a
+/// deadline at the launch, a wait between tries), `"result"` a result that
+/// could not be placed, `"timed_out"` a firing past its real-time limit,
 /// `"deadline_passed"` one that had not landed when the net's clock read
 /// its net-time deadline, `"cancelled"` a firing cancelled or dropped, and
-/// any other word, `"body"` and those this version does not know, the
-/// body's failing.
+/// any other word, an older runner's `"body"` and those this version does
+/// not know, the transition function's failing.
 pub(crate) fn failure_kind(kind: &str) -> FailureKind {
     match kind {
+        "transition_function" => FailureKind::TransitionFunction,
+        "placement_function" => FailureKind::PlacementFunction,
+        "net_function" => FailureKind::NetFunction,
         "result" => FailureKind::Unplaced,
         "timed_out" => FailureKind::TimedOut,
         "deadline_passed" => FailureKind::DeadlinePassed,
         "cancelled" => FailureKind::Cancelled,
-        _ => FailureKind::Body,
+        _ => FailureKind::TransitionFunction,
     }
 }
 
@@ -5516,7 +5522,7 @@ mod tests {
 
     /// `T`'s failure as firing `firing`, putting `taken` back into `A`.
     fn put_back(firing: u64, taken: &str) -> Value {
-        json!({"firing": firing, "transition": "T", "kind": "body", "error": "boom",
+        json!({"firing": firing, "transition": "T", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "a", "place": "A", "id": taken}]})
     }
 
@@ -5814,7 +5820,7 @@ mod tests {
             .apply(told(
                 "failed",
                 8,
-                json!({"firing": 2, "transition": "Lift", "kind": "body", "error": "boom",
+                json!({"firing": 2, "transition": "Lift", "kind": "transition_function", "error": "boom",
                        "put_back": [{"arc": "parcels", "place": "Pile", "id": "2"}]}),
             ))
             .expect("it applies");
@@ -6731,7 +6737,7 @@ mod tests {
         assert_eq!(mirror.holders_of(b, TokenId::new(3)), [holder]);
 
         let mut failed = put_back(7, "1");
-        failed["kind"] = json!("body");
+        failed["kind"] = json!("transition_function");
         assert_eq!(
             mirror.apply(told("failed", 5, failed)),
             Ok(Applied { queued: 1 }),
@@ -6871,15 +6877,25 @@ mod tests {
     }
 
     /// A failure's kind is the core's: each word the protocol has to its
-    /// kind, and a word this version does not know to the body's failing.
+    /// kind, and a word this version does not know, an older runner's
+    /// `"body"` among them, to the transition function's failing.
     #[test]
     fn a_failures_kind_reads_as_the_cores() {
-        assert_eq!(failure_kind("body"), FailureKind::Body);
+        assert_eq!(
+            failure_kind("transition_function"),
+            FailureKind::TransitionFunction
+        );
+        assert_eq!(
+            failure_kind("placement_function"),
+            FailureKind::PlacementFunction
+        );
+        assert_eq!(failure_kind("net_function"), FailureKind::NetFunction);
         assert_eq!(failure_kind("result"), FailureKind::Unplaced);
         assert_eq!(failure_kind("timed_out"), FailureKind::TimedOut);
         assert_eq!(failure_kind("cancelled"), FailureKind::Cancelled);
-        assert_eq!(failure_kind("melted"), FailureKind::Body);
-        assert_eq!(failure_kind(""), FailureKind::Body);
+        assert_eq!(failure_kind("body"), FailureKind::TransitionFunction);
+        assert_eq!(failure_kind("melted"), FailureKind::TransitionFunction);
+        assert_eq!(failure_kind(""), FailureKind::TransitionFunction);
     }
 
     /// A page lists a place in its order and leaves out a token a launch
@@ -8438,7 +8454,7 @@ mod tests {
                                         "firing": firing,
                                         "transition": t_name,
                                         "try_number": try_number,
-                                        "kind": if abandoned { "timed_out" } else { "body" },
+                                        "kind": if abandoned { "timed_out" } else { "transition_function" },
                                         "error": "retry",
                                         "next_try_at": "2026-12-08T10:00:02.000Z",
                                         "abandoned": abandoned,
@@ -8596,7 +8612,7 @@ mod tests {
                                     json!({
                                         "firing": fid.get(),
                                         "transition": t_name,
-                                        "kind": if abandoned { "timed_out" } else { "body" },
+                                        "kind": if abandoned { "timed_out" } else { "transition_function" },
                                         "error": "boom",
                                         "put_back": put_back,
                                         "abandoned": abandoned,

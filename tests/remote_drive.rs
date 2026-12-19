@@ -836,29 +836,37 @@ fn assert_drawn_going_back(seen: &FailureSeen) {
 /// A failed Fire flashes, its token taken from the middle of its place is
 /// drawn going back to where it stood, and the failure stops Repeat Fire,
 /// as it stops a running net: the net would choose the same firing again.
+/// The transition function, the placement function and a function the net
+/// is given failing are alike in this.
 #[test]
 fn a_failed_fire_flashes_puts_the_tokens_back_and_stops_repeat_fire() {
-    let mut seen = fail_the_firing_repeat_fire_follows("body", "boom");
-    assert!(
-        seen.phases.contains(&FirePhase::Settling(SORT)),
-        "{:?}",
-        seen.phases
-    );
-    assert!(seen.flashed, "the failure flashes");
-    assert_drawn_going_back(&seen);
-    assert_eq!(
-        tokens_of(&mut seen.app, RECEIVING),
-        (1..=7).map(token).collect::<Vec<_>>(),
-        "the tokens are back, where they stood"
-    );
-    for _ in 0..5 {
-        update(&mut seen.app);
+    for kind in ["transition_function", "placement_function", "net_function"] {
+        let mut seen = fail_the_firing_repeat_fire_follows(kind, "boom");
+        assert!(
+            seen.phases.contains(&FirePhase::Settling(SORT)),
+            "{kind}: {:?}",
+            seen.phases
+        );
+        assert!(seen.flashed, "{kind}: the failure flashes");
+        assert_drawn_going_back(&seen);
+        assert_eq!(
+            tokens_of(&mut seen.app, RECEIVING),
+            (1..=7).map(token).collect::<Vec<_>>(),
+            "{kind}: the tokens are back, where they stood"
+        );
+        for _ in 0..5 {
+            update(&mut seen.app);
+        }
+        assert_eq!(
+            mode(&seen.app),
+            RunMode::Idle,
+            "{kind}: the failure stopped it"
+        );
+        assert!(
+            take_requests(&seen.handle).is_empty(),
+            "{kind}: and no fire followed"
+        );
     }
-    assert_eq!(mode(&seen.app), RunMode::Idle, "the failure stopped it");
-    assert!(
-        take_requests(&seen.handle).is_empty(),
-        "and no fire followed"
-    );
 }
 
 /// A firing cancelled, as a reset or a load made elsewhere tells it before
@@ -1020,7 +1028,7 @@ fn a_fire_failing_at_once_is_drawn_in_then_back_and_marked_once_its_token_is_in(
         going_in,
         kept,
         mode: in_mode,
-    } = fail_at_launch_the_firing_repeat_fire_follows("body", "boom");
+    } = fail_at_launch_the_firing_repeat_fire_follows("transition_function", "boom");
     assert!(going_in >= 4, "it took its move to get in: {going_in}");
     assert!(seen.flashed, "in: Sort flashes");
     assert_eq!(kept.as_deref(), Some("boom"), "the inspector keeps it then");
@@ -1086,7 +1094,7 @@ fn a_failure_told_part_way_through_the_move_in_shows_when_the_move_ends() {
     notify(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Sort", "kind": "body", "error": "boom",
+        json!({"firing": 1, "transition": "Sort", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
                "marking_version": 2, "running": false}),
     );

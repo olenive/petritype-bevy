@@ -2429,7 +2429,7 @@ mod prop_tests {
                 EventSpec::Failed(f, tr, p, t) => Event::Failed {
                     firing: FiringId::new(f),
                     transition: TransitionId::new(tr),
-                    kind: FailureKind::Body,
+                    kind: FailureKind::TransitionFunction,
                     error: "boom".to_string(),
                     put_back: vec![PlacedToken {
                         arc: 0,

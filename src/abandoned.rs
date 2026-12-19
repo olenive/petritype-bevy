@@ -348,9 +348,11 @@ fn returned_text(returned: &[Running], now: LaunchTime, free: bool) -> Option<St
 }
 
 /// How the firing of an abandoned function ended, as the net says, `ran
-/// out of time (limit 0.05 s)` or `was cancelled`; where it does not say,
-/// in words true either way, `ran out of time (limit 0.05 s) or was
-/// cancelled`. Without the limit where it is not known.
+/// out of time (limit 0.05 s)`, `was cancelled` or, for a function that
+/// failed, which one, `failed in its net-time deadline or wait between
+/// tries`; where it does not say, in words true either way, `ran out of
+/// time (limit 0.05 s) or was cancelled`. Without the limit where it is not
+/// known.
 fn ended_words(kind: Option<FailureKind>, limit: Option<Duration>) -> String {
     let out_of_time = match limit {
         Some(limit) => format!("ran out of time (limit {})", limit_text(limit)),
@@ -360,6 +362,11 @@ fn ended_words(kind: Option<FailureKind>, limit: Option<Duration>) -> String {
         Some(FailureKind::TimedOut) => out_of_time,
         Some(FailureKind::DeadlinePassed) => DEADLINE_PASSED.to_string(),
         Some(FailureKind::Cancelled) => "was cancelled".to_string(),
+        Some(FailureKind::TransitionFunction) => "failed in its transition function".to_string(),
+        Some(FailureKind::PlacementFunction) => "failed in its placement function".to_string(),
+        Some(FailureKind::NetFunction) => {
+            "failed in its net-time deadline or wait between tries".to_string()
+        }
         _ => format!("{out_of_time} or was cancelled"),
     }
 }
@@ -656,6 +663,53 @@ mod tests {
         assert_eq!(
             ended_words(Some(FailureKind::TimedOut), Some(Duration::from_secs(300))),
             "ran out of time (limit 300 s)"
+        );
+    }
+
+    /// A firing that failed in a function is told by which function, each
+    /// apart from the others and from a firing out of time or cancelled. A
+    /// try out of time whose wait between tries then failed leaves its
+    /// function abandoned with `NetFunction`.
+    #[test]
+    fn a_firing_failed_in_a_function_says_which_function() {
+        let limit = Some(Duration::from_secs(300));
+        assert_eq!(
+            ended_words(Some(FailureKind::TransitionFunction), limit),
+            "failed in its transition function"
+        );
+        assert_eq!(
+            ended_words(Some(FailureKind::PlacementFunction), limit),
+            "failed in its placement function"
+        );
+        assert_eq!(
+            ended_words(Some(FailureKind::NetFunction), limit),
+            "failed in its net-time deadline or wait between tries"
+        );
+        assert_eq!(
+            ended_words(None, limit),
+            "ran out of time (limit 300 s) or was cancelled",
+            "not said"
+        );
+        let mut charge = dry(Within::Outer, 1, 0);
+        charge.name = "Charge".to_string();
+        charge.kind = Some(FailureKind::NetFunction);
+        let mut abandoned = Abandoned::default();
+        abandoned.update(at(0), local(vec![charge]));
+        assert_eq!(
+            abandoned.standing(at(600)).as_deref(),
+            Some(
+                "launches refused: Charge failed in its net-time deadline or wait between \
+                 tries, and its function is still running, 0.6 s"
+            )
+        );
+        assert_eq!(
+            abandoned
+                .still_running(&Within::Outer, TransitionId::new(0))
+                .as_deref(),
+            Some(
+                "failed in its net-time deadline or wait between tries; its function is \
+                 still running"
+            )
         );
     }
 
@@ -1044,6 +1098,7 @@ mod tests {
                 2 => Just(Some(FailureKind::TimedOut)),
                 2 => Just(Some(FailureKind::Cancelled)),
                 1 => Just(Some(FailureKind::DeadlinePassed)),
+                1 => Just(Some(FailureKind::NetFunction)),
             ]
             .boxed()
         }

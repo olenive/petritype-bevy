@@ -2960,18 +2960,18 @@ Every firing is told as `launched` and then `landed` or `failed`, each
 carrying the firing's id. The mirror translates each to the
 `petritype::Event` of the same name, a token's arc name turned into the
 arc's index by the topology, and the view pairs a landing or failure with
-its launch by the id, as the library's own log does. A failure of every kind (`body`, `result`,
-`timed_out`, `cancelled`) is drawn alike, but a cancelled one is no failure
-of the net's own: it neither flashes nor stops Repeat Fire. The protocol's
-`duration_ms` is kept for the inspector only.
+its launch by the id, as the library's own log does. A failure of every
+kind is drawn alike, but a cancelled one is no failure of the net's own:
+it neither flashes nor stops Repeat Fire. The protocol's `duration_ms` is
+kept for the inspector only.
 
 **The real-time limit** (stage 3, step 4). A topology's transition says
 how its function runs, `runs` (`thread`, `inline` or `async`; another word
 is read as not said, with a warning), and its `real_time_limit`, and a
 state lists `abandoned`, the firings whose abandoned functions still run;
 the reader gives them, `None` where not said. A stopped async function's
-`failed` carries no `abandoned`, so nothing is listed. Each entry says why (`kind`, `timed_out` or
-`cancelled`) and when its firing launched. A `failed` with `abandoned:
+`failed` carries no `abandoned`, so nothing is listed. Each entry says why
+(`kind`) and when its firing launched. A `failed` with `abandoned:
 true` adds the entry at once, with the launch its `launched` or the state
 gave, and no state is read. `function_returned` is a state notification:
 it moves the version, and at a port the other net's (§3.12), and drops
@@ -3105,7 +3105,9 @@ rest, the controls that would launch dim, saying why and sending nothing
 (the legend's `fire` rows too), and the tooltip and the inspector saying
 so; a net drawn in a pane is marked as the canvas is. It says why, as the
 net does: `ran out of time (limit 0.05 s)`, `ran past its net-time
-deadline` or `was cancelled`, and its time so far, counted on the net's
+deadline`, `was cancelled`, or for a function that failed, which one
+(`failed in its net-time deadline or wait between tries` for a try out of
+time whose wait then failed), and its time so far, counted on the net's
 clock from its firing's launch (§3.20), also for one first learned of from
 a state. A reset carries it over. In process the net names the first (`Net::function_still_running`)
 and the viewer walks the nets inside for the rest; remotely only the

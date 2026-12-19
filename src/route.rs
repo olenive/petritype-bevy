@@ -1872,7 +1872,7 @@ mod tests {
 
         handle.push(
             json!({"method": "failed", "params": {
-                "firing": 1, "transition": "Bond", "kind": "body", "error": "boom",
+                "firing": 1, "transition": "Bond", "kind": "transition_function", "error": "boom",
                 "put_back": [{"arc": "a", "place": "Radicals", "id": "1"},
                              {"arc": "b", "place": "Radicals", "id": "2"}],
                 "marking_version": 5, "running": false}})

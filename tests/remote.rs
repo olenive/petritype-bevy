@@ -332,7 +332,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
     notify(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Sort", "kind": "body", "error": "boom",
+        json!({"firing": 1, "transition": "Sort", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
                "marking_version": 2, "running": false}),
     );
@@ -369,7 +369,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
     notify(
         &handle,
         "failed",
-        json!({"firing": 2, "transition": "Sort", "kind": "body", "error": "boom again",
+        json!({"firing": 2, "transition": "Sort", "kind": "transition_function", "error": "boom again",
                "restored": false,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
                "marking_version": 4, "running": false}),
@@ -389,9 +389,9 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
 }
 
 /// The count the status line and the inspector show is the net's landed
-/// firings. A firing that fails, its body or a cancellation, counts as
-/// launched and failed, on the net and on its transition, and leaves the
-/// landed count alone; a cancelled one reaches the view as cancelled, its
+/// firings. A firing that fails, of any kind, a cancellation included,
+/// counts as launched and failed, on the net and on its transition, and
+/// leaves the landed count alone; it reaches the view as of its kind, its
 /// token back. A firing that lands raises the landed count by one.
 #[test]
 fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
@@ -410,16 +410,22 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
     notify(&handle, "launched", sort_launched(1, 1, 4));
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.counts()), counts(1, 0, 0));
-    notify(&handle, "failed", failed(2, 1, "body"));
+    notify(&handle, "failed", failed(2, 1, "transition_function"));
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.counts()), counts(1, 0, 1));
     notify(&handle, "launched", sort_launched(3, 2, 4));
     notify(&handle, "failed", failed(4, 2, "cancelled"));
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.counts()), counts(2, 0, 2));
+    notify(&handle, "launched", sort_launched(5, 3, 4));
+    notify(&handle, "failed", failed(6, 3, "placement_function"));
+    notify(&handle, "launched", sort_launched(7, 4, 4));
+    notify(&handle, "failed", failed(8, 4, "net_function"));
+    update(&mut app);
+    assert_eq!(read(&mut app, |view| view.counts()), counts(4, 0, 4));
     assert_eq!(
         read(&mut app, |view| view.transition_counts(SORT)),
-        counts(2, 0, 2)
+        counts(4, 0, 4)
     );
     assert_eq!(read(&mut app, |view| view.count(RECEIVING)), 7, "back");
     let kinds: Vec<FailureKind> = app
@@ -432,14 +438,22 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
             _ => None,
         })
         .collect();
-    assert_eq!(kinds, [FailureKind::Body, FailureKind::Cancelled]);
+    assert_eq!(
+        kinds,
+        [
+            FailureKind::TransitionFunction,
+            FailureKind::Cancelled,
+            FailureKind::PlacementFunction,
+            FailureKind::NetFunction
+        ]
+    );
 
-    sort_fires(&handle, 5, 3, 4, 8);
+    sort_fires(&handle, 9, 5, 4, 8);
     update(&mut app);
-    assert_eq!(read(&mut app, |view| view.counts()), counts(3, 1, 2));
+    assert_eq!(read(&mut app, |view| view.counts()), counts(5, 1, 4));
     assert_eq!(
         read(&mut app, |view| view.transition_counts(SORT)),
-        counts(3, 1, 2)
+        counts(5, 1, 4)
     );
     assert_eq!(
         read(&mut app, |view| view.transition_counts(STAGE)),
@@ -623,7 +637,7 @@ fn a_failed_firing_puts_a_token_back_in_its_slot_whatever_its_id() {
         json!({"place": "Sorting", "id": "11", "label": parcel(11)}),
     );
     let failed = |firing: u64| {
-        json!({"firing": firing, "transition": "Stage", "kind": "body", "error": "boom",
+        json!({"firing": firing, "transition": "Stage", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Sorting", "id": "4"}]})
     };
     say(&handle, "failed", failed(2));
