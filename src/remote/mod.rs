@@ -495,8 +495,15 @@ pub(crate) enum Pending {
     /// `get_place_tokens` for one place of one net.
     GetPlaceTokens(Scope, PlaceId),
     /// `get_token` for one token of one net, in the generation it was
-    /// asked in.
-    GetToken(Scope, TokenId, u64),
+    /// asked in; `changed` once a change of the token is heard while it is
+    /// in the air, after which its answer may be of the token before the
+    /// change, since an answer names no version.
+    GetToken {
+        scope: Scope,
+        token: TokenId,
+        generation: u64,
+        changed: bool,
+    },
     /// `distinct` for one key of one net, in the generation it was asked
     /// in.
     Distinct(Scope, String, u64),
@@ -544,7 +551,7 @@ impl Pending {
         match self {
             Pending::GetState(scope)
             | Pending::GetPlaceTokens(scope, _)
-            | Pending::GetToken(scope, ..)
+            | Pending::GetToken { scope, .. }
             | Pending::Distinct(scope, ..)
             | Pending::Query(scope, _)
             | Pending::Recount(scope)
@@ -576,7 +583,9 @@ pub(crate) struct Followed {
     /// The `get_token` answers of this generation, each until a change of
     /// its token is heard.
     token_values: HashMap<TokenId, TokenValue>,
-    /// The tokens with a `get_token` in the air.
+    /// The tokens with a `get_token` in the air, each asked once at a time;
+    /// a change of one heard meanwhile marks its read
+    /// ([`Pending::GetToken`]).
     fetching: HashSet<TokenId>,
     /// The tokens whose `get_token` failed in this generation, which are
     /// not asked again until a change of the token is heard: the selection
@@ -1865,7 +1874,12 @@ impl RemoteNet {
                 }
             }
             "get_token" => match params["id"].as_str().map(str::parse::<u64>) {
-                Some(Ok(id)) => Pending::GetToken(scope, TokenId::new(id), generation),
+                Some(Ok(id)) => Pending::GetToken {
+                    scope,
+                    token: TokenId::new(id),
+                    generation,
+                    changed: false,
+                },
                 _ => Pending::Other(method.to_string()),
             },
             "fire" | "step" => Pending::Launch(method.to_string()),
@@ -1878,7 +1892,7 @@ impl RemoteNet {
         };
         let is_state = matches!(pending, Pending::GetState(_));
         let fetching = match pending {
-            Pending::GetToken(_, token, _) => Some(token),
+            Pending::GetToken { token, .. } => Some(token),
             _ => None,
         };
         let distinct = match &pending {
@@ -2199,7 +2213,12 @@ impl RemoteNet {
         {
             return;
         }
-        let pending = Pending::GetToken(scope, token, net.mirror.generation);
+        let pending = Pending::GetToken {
+            scope,
+            token,
+            generation: net.mirror.generation,
+            changed: false,
+        };
         let params = self.addressed(scope, json!({ "id": token.get().to_string() }));
         if self.send_quietly("get_token", params, pending).is_some()
             && let Some(net) = self.followed_mut(scope)
@@ -2332,9 +2351,15 @@ impl RemoteNet {
                 self.on_inner_state(view, &id, outcome);
             }
             (Pending::GetPlaceTokens(scope, place), outcome) => self.on_page(scope, place, outcome),
-            (Pending::GetToken(scope, token, generation), outcome) => {
-                self.on_token(scope, token, generation, outcome);
-            }
+            (
+                Pending::GetToken {
+                    scope,
+                    token,
+                    generation,
+                    changed,
+                },
+                outcome,
+            ) => self.on_token(scope, token, generation, changed, outcome),
             (Pending::Distinct(scope, key, generation), outcome) => {
                 self.on_distinct(scope, key, generation, outcome);
             }
@@ -2581,12 +2606,17 @@ impl RemoteNet {
     }
 
     /// `get_token` answered: keep the value, if it is for this generation
-    /// of a net still followed, and the nets the token holds.
+    /// of a net still followed, and the nets the token holds. An answer
+    /// whose request was in the air when a change of the token was heard
+    /// (`changed`) may be of the token before the change, an answer naming
+    /// no version: neither it nor a failure is kept, and the token is asked
+    /// again.
     fn on_token(
         &mut self,
         scope: Scope,
         token: TokenId,
         generation: u64,
+        changed: bool,
         outcome: Result<Value, wire::ErrorBody>,
     ) {
         let refused = self.refused_now();
@@ -2598,17 +2628,29 @@ impl RemoteNet {
             return;
         };
         net.fetching.remove(&token);
-        let result = match outcome {
-            Ok(result) => result,
+        match &outcome {
             // Asked again in five seconds, or once the busy time is over.
-            Err(error) if says_busy(&error) => {
+            Err(error) if says_busy(error) => {
                 net.values_owed.insert(token, refused);
                 return;
             }
-            Err(error) => {
-                if let (Scope::Inner(view), "unknown_net") = (scope, error.code.as_str()) {
+            Err(error) if error.code == "unknown_net" => {
+                if let Scope::Inner(view) = scope {
                     return self.inner_gone(view, inner::GONE.to_string());
                 }
+            }
+            _ => {}
+        }
+        if changed {
+            debug!("token {token} changed while its read was in the air: asked again");
+            return self.fetch_token_in(scope, token);
+        }
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
                 warn!("get_token for {token} failed: {error}");
                 net.unfetchable.insert(token);
                 self.revision += 1;
@@ -2625,8 +2667,8 @@ impl RemoteNet {
             }
         };
         if let Some(place) = net.mirror.place_of(token) {
-            // The answer lists the token in full, and is later than every
-            // `nested` read before it.
+            // The answer lists the token in full, and no change of it that
+            // `value_changed` marks was heard while it was in the air.
             net.mirror.set_nets(place, token, decoded.nets);
         }
         self.record_carried(scope, token);
@@ -3084,13 +3126,29 @@ impl RemoteNet {
         self.apply_with(scope, |mirror| mirror.apply(notification));
     }
 
-    /// A change of one of a net's tokens was heard: the full value held of
-    /// it, and a failure to read it, are of the token before the change.
-    /// Both are dropped, so that the inspector says the value is being
-    /// fetched rather than show the old one, and the selection, which asks
-    /// every frame, reads it again, as a net in process is read afresh
-    /// whenever the inspector is drawn.
+    /// A change of one of a net's tokens was heard: a `mutated`, an event
+    /// in a net the token holds, or its landing in a nested place. The full
+    /// value held of it, and a failure to read it, are of the token before
+    /// the change. Both are dropped, so that the inspector says the value
+    /// is being fetched rather than show the old one, and the selection,
+    /// which asks every frame, reads it again, as a net in process is read
+    /// afresh whenever the inspector is drawn. A read of it in the air may
+    /// have been made before the change, and its answer names no version:
+    /// it is marked, so that its answer is not kept and the token is asked
+    /// again ([`on_token`](RemoteNet::on_token)).
     fn value_changed(&mut self, scope: Scope, token: TokenId) {
+        for pending in self.pending.values_mut() {
+            if let Pending::GetToken {
+                scope: asked,
+                token: read,
+                changed,
+                ..
+            } = pending
+                && (*asked, *read) == (scope, token)
+            {
+                *changed = true;
+            }
+        }
         let Some(net) = self.followed_mut(scope) else {
             return;
         };
@@ -3224,12 +3282,9 @@ impl RemoteNet {
             }
         }
         for token in landed {
-            // A read of an earlier listing may be in the air; this one is
-            // later.
-            if let Some(net) = self.followed_mut(scope) {
-                net.token_values.remove(&token);
-                net.unfetchable.remove(&token);
-            }
+            // A read in the air may be of the token before it landed: its
+            // answer is not kept, and the token is asked again then.
+            self.value_changed(scope, token);
             self.fetch_token_in(scope, token);
         }
         if doubt {
@@ -3238,8 +3293,9 @@ impl RemoteNet {
     }
 
     /// A `nested` changed what a token of one net holds: its value, if
-    /// fetched, no longer is, and a token whose count can no longer be
-    /// told is read again.
+    /// fetched, no longer is, nor is a read of it in the air
+    /// ([`value_changed`](RemoteNet::value_changed)), and a token whose
+    /// count can no longer be told is read again.
     fn touch_holder(&mut self, scope: Scope, nested_id: &str, event: &Notification) {
         let ready = self.holds_state(scope);
         let Some(net) = self.followed_mut(scope) else {
@@ -3252,12 +3308,12 @@ impl RemoteNet {
         match net.mirror.apply_nested(nested_id, event) {
             Touch::Nobody => {}
             Touch::Held(token) => {
-                net.token_values.remove(&token);
+                self.value_changed(scope, token);
+                // Its count moved, which the version does not say.
                 self.revision += 1;
             }
             Touch::Lost(token) => {
-                net.token_values.remove(&token);
-                net.unfetchable.remove(&token);
+                self.value_changed(scope, token);
                 self.revision += 1;
                 self.fetch_token_in(scope, token);
             }
@@ -4031,6 +4087,132 @@ mod tests {
         assert!(remote.is_live());
         assert_eq!(remote.marking_version(), 4);
         assert_eq!(remote.token_value(dan), None, "Dan's value from before");
+    }
+
+    /// A connection live on `state`, through a scripted transport playing a
+    /// relay, which keeps no order between an answer and the stream.
+    fn relay_on(state: Value) -> (super::RemoteNet, super::ScriptedHandle) {
+        let (transport, handle) = super::ScriptedTransport::new();
+        let mut remote = super::RemoteNet::connect(transport.out_of_order(), None, json!({}));
+        remote.pump();
+        testing::answer(&handle, testing::describe("transit"));
+        remote.pump();
+        testing::answer(
+            &handle,
+            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        );
+        remote.pump();
+        testing::answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_live());
+        handle.take_sent();
+        (remote, handle)
+    }
+
+    /// The id of the one request sent since the last look, a `get_token`
+    /// of `id`.
+    fn token_read(handle: &super::ScriptedHandle, id: &str) -> String {
+        let sent = handle.sent_requests();
+        handle.take_sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].1.as_str(), &sent[0].2),
+            ("get_token", &json!({ "id": id }))
+        );
+        sent[0].0.clone()
+    }
+
+    /// Over a relay a `get_token` answer travels apart from the stream and
+    /// names no version: one whose request was in the air when a change of
+    /// the token was heard may be of the token before it. It is not kept,
+    /// and the token is asked again, once; the answer to that is kept.
+    #[test]
+    fn over_a_relay_a_token_read_in_the_air_when_it_changed_is_asked_again() {
+        use petritype::TokenId;
+        let (mut remote, handle) = relay_on(testing::city(3));
+        let dan = TokenId::new(2);
+        let answer = |id: &str, name: &str| {
+            handle.push(
+                json!({"id": id, "result": {"id": "2", "place": "Platform@Depot",
+                                            "type_name": "String", "kind": "json",
+                                            "value": name}})
+                .to_string(),
+            );
+        };
+        remote.fetch_token(dan);
+        let first = token_read(&handle, "2");
+        // Dan is renamed, and the answer read before that comes after it.
+        handle.push(
+            json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
+                                                   "label": "\"Daniel\"",
+                                                   "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        answer(&first, "Dan");
+        remote.pump();
+        assert_eq!(remote.token_value(dan), None, "read before the change");
+        let again = token_read(&handle, "2");
+        remote.fetch_token(dan);
+        assert!(handle.sent_requests().is_empty(), "one read at a time");
+        answer(&again, "Daniel");
+        remote.pump();
+        assert_eq!(
+            remote.token_value(dan),
+            Some(&super::TokenValue::Json(json!("Daniel")))
+        );
+        assert!(handle.sent_requests().is_empty());
+    }
+
+    /// The same for a change of a net a token holds: the bus is read, and a
+    /// passenger boards its cabin before the answer comes. The answer's
+    /// count of the cabin, read before the passenger came, would put the
+    /// badge back; it is not kept, and the bus is read again.
+    #[test]
+    fn over_a_relay_a_read_in_the_air_when_a_net_its_token_holds_changed_is_asked_again() {
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = relay_on(testing::city(3));
+        let (depot, bus) = (PlaceId::new(0), TokenId::new(1));
+        let answer = |id: &str, aboard: usize| {
+            handle.push(
+                json!({"id": id, "result": {
+                    "id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                    "text": format!("Vehicle {{ name: \"Bus 1\", aboard: {aboard} }}"),
+                    "nets": [{"name": "cabin", "nested_id": testing::CABIN,
+                              "path": testing::cabin_path(), "template": "Cabin",
+                              "count": aboard}]}})
+                .to_string(),
+            );
+        };
+        remote.fetch_token(bus);
+        let first = token_read(&handle, "1");
+        handle.push(
+            json!({"method": "nested", "params": {
+                "path": testing::cabin_path(), "nested_id": testing::CABIN,
+                "event": {"method": "added", "params": {"place": "Door", "id": "9",
+                                                        "label": "\"P9\"",
+                                                        "marking_version": 6,
+                                                        "running": false}},
+                "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        answer(&first, 3);
+        remote.pump();
+        assert_eq!(
+            remote.outer.mirror.inner_count(depot, bus),
+            Some(4),
+            "the passenger who boarded is counted"
+        );
+        assert_eq!(remote.token_value(bus), None, "read before the boarding");
+        let again = token_read(&handle, "1");
+        answer(&again, 4);
+        remote.pump();
+        assert_eq!(remote.outer.mirror.inner_count(depot, bus), Some(4));
+        assert_eq!(
+            remote.token_value(bus),
+            Some(&super::TokenValue::Text(
+                "Vehicle { name: \"Bus 1\", aboard: 4 }".into()
+            ))
+        );
     }
 
     const MUTATING_METHODS: [&str; 13] = [

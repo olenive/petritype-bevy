@@ -330,7 +330,15 @@ What the net process last said, kept equal to it by applying notifications:
   the net on its other side, drops its entry and its failure as the line
   is heard, whatever the version rule then does with the line, so the
   inspector says the value is being fetched and the selection reads it
-  again (2026-12-20; the value read before the change stayed);
+  again (2026-12-20; the value read before the change stayed); so do an
+  event in a net the token holds and its landing in a nested place. A
+  `get_token` answer names no version, so one whose request was in the
+  air when such a change was heard is not kept, and the token is asked
+  again (2026-12-20; over a relay one read before the change stood as
+  current, the token not being asked while its read was in the air). On
+  a pipe that answer is already the new value, and costs one more read.
+  Open: while a token changes faster than a read of it comes back, its
+  value is never shown;
 - the `distinct` answers by key and the last `query` answer, of this
   generation and the net shown (§3.6).
 
