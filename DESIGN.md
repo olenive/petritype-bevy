@@ -2888,7 +2888,9 @@ request's response (protocol §3), from one thread. Two rules follow:
   ports are kept the same way, by the version given for the net, and an
   `enabled` is kept and applied only if its version is at or above the
   state's (it moves no version, so one at the state's may come after the
-  read, after an `advance` say; 2026-12-20, it was above only). A
+  read, after an `advance` say; 2026-12-20, it was above only), and the
+  loaded net's `clock` likewise (2026-12-20; applied at once, as before, the
+  state read before an `advance` put the clock back). A
   fresh read drops what was kept (it reflects all of it), so does a
   refusal, and past 10,000 kept for one net they are dropped and the state
   is read afresh, as after a gap. An inner view's read keeps what comes for

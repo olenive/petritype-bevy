@@ -2865,6 +2865,7 @@ impl RemoteNet {
                 now,
                 rate,
                 next_due,
+                marking_version,
                 ..
             } => {
                 let told = wire::Clock {
@@ -2873,7 +2874,17 @@ impl RemoteNet {
                     rate: Some(rate),
                     next_due,
                 };
-                self.outer.mirror.clock = mirror::net_clock(&told, crate::clock::now());
+                let clock = mirror::net_clock(&told, crate::clock::now());
+                // The state on its way may have been read before it (`held`).
+                if self.awaits_state(Scope::Outer) {
+                    let held = Held::Clock {
+                        version: marking_version,
+                        clock,
+                    };
+                    self.hold(Scope::Outer, held);
+                } else {
+                    self.outer.mirror.clock = clock;
+                }
                 self.stopped_for_clock = false;
                 self.revision += 1;
             }

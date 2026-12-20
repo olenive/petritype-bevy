@@ -32,6 +32,11 @@
 //!   enabled and move no version. One written before the read is applied
 //!   again over a state that already shows it, or that a later one,
 //!   kept too, puts right, since every change of an entry is told.
+//! - **`clock`** of the loaded net, which moves no version either: read as
+//!   it comes, against the viewer's time then, kept, and once the state is
+//!   in, applied in the order they came if at or above the state's
+//!   version, for the same reason. Applied at once, as it was, the state
+//!   read before an `advance` put the clock back where it stood.
 //! - **`reloaded`** is not kept: as before, it asks for a fresh state at
 //!   once, which supersedes the read on its way, so what was kept before it
 //!   is dropped (the fresh read reflects it), and what comes after it is
@@ -62,6 +67,7 @@ use super::mirror::Told;
 use super::record::{self, NetChange};
 use super::wire::{Enabling, Notification};
 use super::{Phase, RemoteNet, Scope};
+use crate::clock::NetClock;
 
 /// The most kept for one net while its state is on its way, half of what
 /// the relay's inbox holds unread before it drops for a gap: about a second
@@ -88,6 +94,12 @@ pub(crate) enum Held {
         version: u64,
         transitions: BTreeMap<String, Enabling>,
         capacity: Option<super::wire::Capacity>,
+    },
+    /// The loaded net's clock as a `clock` told it, read when it came, at
+    /// the version it names.
+    Clock {
+        version: u64,
+        clock: Option<NetClock>,
     },
 }
 
@@ -122,8 +134,9 @@ impl RemoteNet {
     /// Applies what was kept for the net `scope` while its whole state, now
     /// installed at `version`, was on its way, in the order it came: state
     /// notifications and told changes by the version rule, an enabled set
-    /// only if newer than the state. A gap among them reads the state again
-    /// and ends it; so does the net's view closing.
+    /// and the loaded net's clock only if at or above the state's version. A
+    /// gap among them reads the state again and ends it; so does the net's
+    /// view closing.
     pub(crate) fn replay_held(&mut self, scope: Scope, held: Vec<Held>, version: u64) {
         if held.is_empty() {
             return;
@@ -163,6 +176,12 @@ impl RemoteNet {
                         && let Some(net) = self.followed_mut(scope)
                     {
                         net.mirror.apply_enabled(&transitions, capacity.as_ref());
+                    }
+                }
+                Held::Clock { version: at, clock } => {
+                    if at >= version && scope == Scope::Outer {
+                        self.outer.mirror.clock = clock;
+                        self.revision += 1;
                     }
                 }
             }
@@ -375,6 +394,53 @@ mod tests {
             "what the advance said, not the state read before it"
         );
         assert!(handle.sent_requests().is_empty(), "nothing asked again");
+    }
+
+    #[test]
+    fn the_clock_told_after_the_state_was_read_is_the_clock_once_it_is_in() {
+        // On a clock standing still at eight: the worker reads the state at
+        // version 3, then an `advance` moves the clock to 08:00:10, which
+        // moves no version. Over a relay its `clock` comes ahead of the
+        // read's answer.
+        let on_clock = |now: &str| {
+            let mut state = transit(1, 3, &[]);
+            state["clock"] = json!({"kind": "simulated", "now": now, "rate": 0.0});
+            state
+        };
+        let clock = |now: &str, version: u64| {
+            json!({"method": "clock",
+                   "params": {"now": now, "rate": 0.0, "marking_version": version, "running": false}})
+            .to_string()
+        };
+        let reading =
+            |remote: &RemoteNet| remote.outer.mirror.clock.as_ref().map(|clock| clock.told);
+        let eight = "2027-01-15T08:00:00.000Z";
+        let ten_past = "2027-01-15T08:00:10.000Z";
+        let (mut remote, handle) = live_on(on_clock(eight));
+        let id = gap(&mut remote, &handle);
+        handle.push(clock(ten_past, 3));
+        respond(&handle, &id, on_clock(eight));
+        remote.pump();
+        assert_eq!(remote.phase(), &Phase::Live);
+        assert_eq!(
+            reading(&remote),
+            crate::clock::parse(ten_past),
+            "the advance's reading, not the state's from before it"
+        );
+
+        // One told below the state's version is older than the state.
+        let (mut remote, handle) = live_on(on_clock(eight));
+        let id = gap(&mut remote, &handle);
+        handle.push(clock(ten_past, 3));
+        handle.push(arrives(9, 4));
+        let mut later = on_clock("2027-01-15T08:00:20.000Z");
+        later["marking_version"] = json!(4);
+        respond(&handle, &id, later);
+        remote.pump();
+        assert_eq!(
+            reading(&remote),
+            crate::clock::parse("2027-01-15T08:00:20.000Z")
+        );
     }
 
     #[test]
