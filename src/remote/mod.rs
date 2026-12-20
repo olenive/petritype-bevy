@@ -3147,6 +3147,12 @@ impl RemoteNet {
     /// again ([`on_token`](RemoteNet::on_token)).
     fn value_changed(&mut self, scope: Scope, token: TokenId) {
         self.mark_reads(scope, Some(token));
+        self.forget_value(scope, token);
+    }
+
+    /// Drops the full value held of one of a net's tokens, and a failure to
+    /// read it.
+    fn forget_value(&mut self, scope: Scope, token: TokenId) {
         let Some(net) = self.followed_mut(scope) else {
             return;
         };
@@ -3334,11 +3340,33 @@ impl RemoteNet {
     /// A `nested` changed what a token of one net holds: its value, if
     /// fetched, no longer is, nor is a read of it in the air
     /// ([`value_changed`](RemoteNet::value_changed)), and a token whose
-    /// count can no longer be told is read again. While a whole state of
-    /// the net is on its way, which will say the count, the value goes all
-    /// the same, of the token the mirror from before the state knows to
-    /// hold that net.
-    fn touch_holder(&mut self, scope: Scope, nested_id: &str, event: &Notification) {
+    /// count can no longer be told is read again. While a whole state of the
+    /// net is on its way, which will say the count, the value goes all the
+    /// same.
+    ///
+    /// The token the mirror knows to hold that net is found by its nested
+    /// id. The line's path also names, at this net's level, the token that
+    /// holds that net at any depth inside it, whose value holds the net's
+    /// state too (protocol §12.5), and whether or not its nets are known
+    /// yet: its value goes, and over a relay a read of it in the air is
+    /// marked, since its answer, the nets' count among it, may be from
+    /// before the line. On a transport that keeps order that answer was
+    /// read after the line and counts it, and is kept: a token put into a
+    /// nested place learns its nets though they are busy.
+    fn touch_holder(
+        &mut self,
+        scope: Scope,
+        path: &[PathStep],
+        nested_id: &str,
+        event: &Notification,
+    ) {
+        if let Some(token) = self.named_holder(scope, path) {
+            if self.transport.keeps_order() {
+                self.forget_value(scope, token);
+            } else {
+                self.value_changed(scope, token);
+            }
+        }
         let ready = self.holds_state(scope);
         let Some(net) = self.followed_mut(scope) else {
             return;
@@ -3361,6 +3389,28 @@ impl RemoteNet {
                 self.revision += 1;
                 self.fetch_token_in(scope, token);
             }
+        }
+    }
+
+    /// The token of one net's own that the path of a `nested` line names:
+    /// its step at that net's level, just past the net's own address. `None`
+    /// for a subnet's step there, whose tokens are the subnet's (protocol
+    /// §12.7), for the net the line is about itself, and for a path that
+    /// does not pass through the net.
+    fn named_holder(&self, scope: Scope, path: &[PathStep]) -> Option<TokenId> {
+        let depth = match scope {
+            Scope::Outer => 0,
+            Scope::Inner(id) => {
+                let address = &self.inner.get(&id)?.address.path;
+                if !path.starts_with(address) {
+                    return None;
+                }
+                address.len()
+            }
+        };
+        match path.get(depth)? {
+            PathStep::Token { token, .. } => mirror::token_id(token).ok(),
+            PathStep::Subnet { .. } => None,
         }
     }
 
@@ -4442,48 +4492,53 @@ mod tests {
     /// A change of a net a token holds, heard while the state of the
     /// token's own net is being read: the state will say the count, and
     /// nothing of the value. The bus's value from before a passenger boarded
-    /// its cabin goes as the line is heard, the bus found as the mirror
-    /// before the state knows it.
+    /// its cabin goes as the line is heard, the bus found by the line's path
+    /// or, on a line whose path does not read, as the mirror before the
+    /// state knows it.
     #[test]
     fn a_change_of_a_tokens_net_heard_while_its_nets_state_is_read_forgets_its_value() {
         use petritype::TokenId;
-        let (mut remote, handle) = relay_on(testing::city(3));
-        let bus = TokenId::new(1);
-        remote.fetch_token(bus);
-        let read = token_read(&handle, "1");
-        handle.push(
-            json!({"id": read, "result": {
-                "id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
-                "text": "Vehicle { name: \"Bus 1\", aboard: 3 }",
-                "nets": [{"name": "cabin", "nested_id": testing::CABIN,
-                          "path": testing::cabin_path(), "template": "Cabin", "count": 3}]}})
-            .to_string(),
-        );
-        remote.pump();
-        assert!(remote.token_value(bus).is_some());
+        for path in [testing::cabin_path(), json!("Depot/1/cabin")] {
+            let (mut remote, handle) = relay_on(testing::city(3));
+            let bus = TokenId::new(1);
+            remote.fetch_token(bus);
+            let read = token_read(&handle, "1");
+            handle.push(
+                json!({"id": read, "result": {
+                    "id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                    "text": "Vehicle { name: \"Bus 1\", aboard: 3 }",
+                    "nets": [{"name": "cabin", "nested_id": testing::CABIN,
+                              "path": testing::cabin_path(), "template": "Cabin", "count": 3}]}})
+                .to_string(),
+            );
+            remote.pump();
+            assert!(remote.token_value(bus).is_some());
 
-        handle.push(json!({"method": "stream_gap", "params": {"reason": "overflow"}}).to_string());
-        remote.pump();
-        let sent = handle.sent_requests();
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(sent[0].1, "get_state");
-        handle.push(
-            json!({"method": "nested", "params": {
-                "path": testing::cabin_path(), "nested_id": testing::CABIN,
-                "event": {"method": "added", "params": {"place": "Door", "id": "9",
-                                                        "label": "\"P9\"",
-                                                        "marking_version": 6,
-                                                        "running": false}},
-                "marking_version": 3, "running": false}})
-            .to_string(),
-        );
-        remote.pump();
-        assert!(!remote.is_live(), "the state is still being read");
-        assert_eq!(
-            remote.token_value(bus),
-            None,
-            "the bus before the passenger boarded"
-        );
+            handle.push(
+                json!({"method": "stream_gap", "params": {"reason": "overflow"}}).to_string(),
+            );
+            remote.pump();
+            let sent = handle.sent_requests();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].1, "get_state");
+            handle.push(
+                json!({"method": "nested", "params": {
+                    "path": path, "nested_id": testing::CABIN,
+                    "event": {"method": "added", "params": {"place": "Door", "id": "9",
+                                                            "label": "\"P9\"",
+                                                            "marking_version": 6,
+                                                            "running": false}},
+                    "marking_version": 3, "running": false}})
+                .to_string(),
+            );
+            remote.pump();
+            assert!(!remote.is_live(), "the state is still being read");
+            assert_eq!(
+                remote.token_value(bus),
+                None,
+                "the bus before the passenger boarded, by the path {path}"
+            );
+        }
     }
 
     /// The bus read with three aboard, as its JSON writes its cabin.
@@ -4804,6 +4859,97 @@ mod tests {
         assert_eq!(remote.outer.mirror.inner_count(depot, bus), Some(0));
         assert_eq!(remote.inner_blocker(depot, bus), None);
         assert!(handle.sent_requests().is_empty());
+    }
+
+    /// A token's JSON holds the state of its nets, each of their tokens in
+    /// its own JSON form, nets and all (protocol §12.5): the bus's holds the
+    /// luggage in the bag in its cabin's racks. A line about the luggage net
+    /// names the bus at the first step of its path, though the mirror knows
+    /// the bus to hold the cabin alone, and the bus's value from before it
+    /// goes.
+    #[test]
+    fn a_change_of_a_net_deeper_inside_a_token_forgets_its_value() {
+        use petritype::TokenId;
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let bus = TokenId::new(1);
+        remote.fetch_token(bus);
+        testing::answer(&handle, bus_value(3));
+        remote.pump();
+        assert!(remote.token_value(bus).is_some());
+        let mut path = testing::cabin_path();
+        path.as_array_mut()
+            .expect("the cabin's path")
+            .push(json!({"place": "Racks", "token": "3", "net": "luggage"}));
+        handle.push(
+            json!({"method": "nested", "params": {
+                "path": path, "nested_id": "9",
+                "event": {"method": "added", "params": {"place": "Hold", "id": "1",
+                                                        "label": "\"a coat\"",
+                                                        "marking_version": 2,
+                                                        "running": false}},
+                "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(
+            remote.token_value(bus),
+            None,
+            "the bus before its luggage changed"
+        );
+    }
+
+    /// Over a relay, a bus that arrives in the depot is read for its nets.
+    /// A passenger boards its cabin while that read is in the air: the line
+    /// reaches no token the mirror knows to hold the cabin, the bus's nets
+    /// not being known yet, but its path names the bus, so the answer read
+    /// before the boarding, whose count would stay one short, is not kept,
+    /// and the bus is read again.
+    #[test]
+    fn over_a_relay_a_read_for_a_tokens_nets_in_the_air_when_one_changed_is_asked_again() {
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = relay_on(testing::city(3));
+        let (depot, coach) = (PlaceId::new(0), TokenId::new(5));
+        handle.push(
+            json!({"method": "added", "params": {"place": "Depot", "id": "5",
+                                                 "label": "Vehicle { name: \"Coach\" }",
+                                                 "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        let first = token_read(&handle, "5");
+        let answer = |id: &str, aboard: usize| {
+            handle.push(
+                json!({"id": id, "result": {
+                    "id": "5", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                    "text": format!("Vehicle {{ name: \"Coach\", aboard: {aboard} }}"),
+                    "nets": [{"name": "cabin", "nested_id": "20",
+                              "path": [{"place": "Depot", "token": "5", "net": "cabin"}],
+                              "template": "Cabin", "count": aboard}]}})
+                .to_string(),
+            );
+        };
+        handle.push(
+            json!({"method": "nested", "params": {
+                "path": [{"place": "Depot", "token": "5", "net": "cabin"}], "nested_id": "20",
+                "event": {"method": "added", "params": {"place": "Door", "id": "1",
+                                                        "label": "\"P1\"",
+                                                        "marking_version": 2,
+                                                        "running": false}},
+                "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        answer(&first, 0);
+        remote.pump();
+        assert_eq!(
+            remote.outer.mirror.inner_count(depot, coach),
+            None,
+            "the count read before the boarding"
+        );
+        let again = token_read(&handle, "5");
+        answer(&again, 1);
+        remote.pump();
+        assert_eq!(remote.outer.mirror.inner_count(depot, coach), Some(1));
     }
 
     /// Under a projection of the mammals, the fox is replaced in place by a

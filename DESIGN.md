@@ -322,32 +322,34 @@ What the net process last said, kept equal to it by applying notifications:
   which is what `NetReader` hands `mirror_events` in place of
   `net.drain_events()`; and, for the frame, what the subnets of its subnet
   places did (`SubnetActivity`, §3.12);
-- the `get_token` cache by id, and the ids whose `get_token` failed, which
-  are not asked again while that stands, or the selection would ask every
-  frame. An answer asked in an earlier generation is dropped. A change of a
-  token drops its entry and its failure as the line is heard, whatever the
-  version rule then does with the line, so the inspector says the value is
-  being fetched and the selection reads it again: a `mutated` of a token
-  of the net's own; a landing that passes it on, whose firing may have
-  written into its nets while no token the mirror lists held them
-  (2026-12-20; the value from before the firing stayed); a failure that
-  puts it back, a read made while it was in flight having failed
-  `unknown_token` (2026-12-20; that failure stood); an `added` under
-  its id, a token back in view under a projection, changed while it was
-  hidden, which a `hidden` does not name (2026-12-20; its old value
-  showed); each as a port's change told by the net on its other side too;
-  an event in a net the token holds (while a state of the token's net is
-  read too, for the holder the mirror knew; 2026-12-20, it stayed then);
-  and its landing in a nested place. Every installed state empties both:
-  in a new generation an id may
-  be another token's (protocol §2, §4), and a state of the same one, read
-  after a gap, says nothing of values while a change may have been among
-  the lines missed (2026-12-20; a value from before a gap stayed). A
-  `get_token` answer names no version, so one whose request was in the air
-  when such a change was heard, or such a state installed, is not kept, and
-  the token is asked again; on a pipe that answer is already the new value,
-  and costs one more read. Open: while a token changes faster than a read
-  of it comes back, its value is never shown;
+- the `get_token` cache by id, and the ids whose `get_token` failed, not
+  asked again while that stands, or the selection would ask every frame.
+  An answer asked in an earlier generation is dropped. As a line is heard,
+  whatever the version rule then does with it, a change of a token drops
+  its entry and its failure, so the inspector says the value is being
+  fetched and the selection reads it again. The changes, each also as a
+  port's change told by the net on its other side: a `mutated`; a landing
+  that passes the token on, its firing perhaps having written into its
+  nets while no listed token held them; a failure that puts it back, a
+  read made while it was in flight having failed `unknown_token`; an
+  `added` under its id, a token back in view under a projection, changed
+  while hidden, where `hidden` names none; an event in a net inside it at
+  any depth, its value holding that net's state (protocol §12.5), the
+  token named by the line's path at the net's level, its nets known or
+  not, and while a state of its net is read too; and its landing in a
+  nested place. Every installed state empties both: in a new generation an
+  id may be another token's (protocol §2, §4), and a state of the same
+  one, read after a gap, says nothing of values while a change may be
+  among the lines missed. A `get_token` answer names no version, so one
+  whose request was in the air when such a change was heard, or such a
+  state installed, is not kept, and the token is asked again; on a pipe
+  that answer is already the new value, and costs one more read. An event
+  inside a token found by the path alone marks the read over a relay only:
+  on a pipe its answer counts the event, and a token just put into a
+  nested place learns its nets though they are busy. (2026-12-20: until
+  then a value outlived every change here but a `mutated`, an event of the
+  token's own net and its landing.) Open: while a token changes faster
+  than a read of it comes back, its value is never shown;
 - the `distinct` answers by key and the last `query` answer, of this
   generation and the net shown (§3.6).
 

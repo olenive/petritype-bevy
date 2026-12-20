@@ -1022,7 +1022,7 @@ impl RemoteNet {
     pub(crate) fn on_nested(&mut self, path: Vec<PathStep>, nested_id: &str, event: Notification) {
         self.record_nested(&path, nested_id, &event);
         self.note_holders(Some(nested_id), &event);
-        self.touch_holder(Scope::Outer, nested_id, &event);
+        self.touch_holder(Scope::Outer, &path, nested_id, &event);
         let views: Vec<InnerViewId> = self
             .inner
             .iter()
@@ -1030,7 +1030,7 @@ impl RemoteNet {
             .map(|(&id, _)| id)
             .collect();
         for id in views {
-            self.touch_holder(Scope::Inner(id), nested_id, &event);
+            self.touch_holder(Scope::Inner(id), &path, nested_id, &event);
         }
         self.note_peek(nested_id, &event);
         self.note_ancestors(&path, &event);
@@ -2398,6 +2398,55 @@ mod tests {
         luggage["path"] = json!([{"place": "Depot", "token": "1", "net": "cabin"},
                                  {"place": "Racks", "token": "3", "net": "luggage"}]);
         luggage
+    }
+
+    /// In a view of the cabin, the bag's value holds its luggage, and the
+    /// luggage's tokens in their own JSON form, nets and all (protocol
+    /// §12.5). A line about a wallet in the luggage, a net the view's
+    /// mirror knows nothing of, names the bag at the cabin's level of its
+    /// path, past the view's own address, and the bag's value from before
+    /// it goes; so does the bus's in the loaded net.
+    #[test]
+    fn a_line_about_a_net_deep_inside_a_views_token_forgets_that_tokens_value() {
+        let (mut remote, handle) = live_on(city(1));
+        let view = remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("opens");
+        answer(&handle, cabin_with_a_bag());
+        remote.pump();
+        let (bus, bag) = (TokenId::new(1), TokenId::new(3));
+        remote.fetch_token(bus);
+        answer(
+            &handle,
+            json!({"id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                   "text": "Vehicle { name: \"Bus 1\" }"}),
+        );
+        remote.pump();
+        remote.fetch_inner_token(view, bag);
+        answer(
+            &handle,
+            json!({"id": "3", "place": "Racks", "type_name": "Bag", "kind": "text",
+                   "text": "Bag", "path": cabin_path(), "nested_id": CABIN}),
+        );
+        remote.pump();
+        assert!(remote.inner[&view].net.token_value(bag).is_some());
+        assert!(remote.outer.token_value(bus).is_some());
+        tell(
+            &handle,
+            "nested",
+            json!({"path": [{"place": "Depot", "token": "1", "net": "cabin"},
+                            {"place": "Racks", "token": "3", "net": "luggage"},
+                            {"place": "Hold", "token": "1", "net": "wallet"}],
+                   "nested_id": "11",
+                   "event": {"method": "added", "params": {"place": "Coins", "id": "1",
+                                                           "label": "\"a coin\"",
+                                                           "marking_version": 2,
+                                                           "running": false}},
+                   "marking_version": 3, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(remote.inner[&view].net.token_value(bag), None, "the bag");
+        assert_eq!(remote.outer.token_value(bus), None, "the bus");
     }
 
     /// A view of a net deeper inside a held net is held as a net around it
