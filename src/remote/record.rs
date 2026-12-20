@@ -1134,6 +1134,8 @@ mod tests {
             "transition_function".to_string(),
             "placement_function".to_string(),
             "net_function".to_string(),
+            "token_copy".to_string(),
+            "parameter_copy".to_string(),
             "result".to_string(),
             "timed_out".to_string(),
             "cancelled".to_string(),

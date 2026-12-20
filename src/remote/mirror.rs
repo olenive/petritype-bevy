@@ -4420,17 +4420,21 @@ fn outranker(told: &wire::OutrankedBy) -> Outranker {
 /// A failure's `kind` as the core's: `"transition_function"` is the
 /// transition function's failing, `"placement_function"` the placement
 /// function's, `"net_function"` that of a function the net is given (a
-/// deadline at the launch, a wait between tries), `"result"` a result that
-/// could not be placed, `"timed_out"` a firing past its real-time limit,
-/// `"deadline_passed"` one that had not landed when the net's clock read
-/// its net-time deadline, `"cancelled"` a firing cancelled or dropped, and
-/// any other word, an older runner's `"body"` and those this version does
-/// not know, the transition function's failing.
+/// deadline at the launch, a wait between tries), `"parameter_copy"` a copy
+/// of a net parameter that failed as a later try launched, `"result"` a
+/// result that could not be placed, `"timed_out"` a firing past its
+/// real-time limit, `"deadline_passed"` one that had not landed when the
+/// net's clock read its net-time deadline, `"cancelled"` a firing cancelled
+/// or dropped. The core has no kind for `"token_copy"`, a copy of a token
+/// that failed as a Python net's later try launched: it reads, with any
+/// other word, an older runner's `"body"` and those this version does not
+/// know, as the transition function's failing.
 pub(crate) fn failure_kind(kind: &str) -> FailureKind {
     match kind {
         "transition_function" => FailureKind::TransitionFunction,
         "placement_function" => FailureKind::PlacementFunction,
         "net_function" => FailureKind::NetFunction,
+        "parameter_copy" => FailureKind::ParameterCopy,
         "result" => FailureKind::Unplaced,
         "timed_out" => FailureKind::TimedOut,
         "deadline_passed" => FailureKind::DeadlinePassed,
@@ -6959,8 +6963,10 @@ mod tests {
     }
 
     /// A failure's kind is the core's: each word the protocol has to its
-    /// kind, and a word this version does not know, an older runner's
-    /// `"body"` among them, to the transition function's failing.
+    /// kind, a Rust net's copy of a net parameter among them, and a word
+    /// the core has no kind for, a Python net's copy of a token, an older
+    /// runner's `"body"` and a word this version does not know, to the
+    /// transition function's failing.
     #[test]
     fn a_failures_kind_reads_as_the_cores() {
         assert_eq!(
@@ -6972,9 +6978,16 @@ mod tests {
             FailureKind::PlacementFunction
         );
         assert_eq!(failure_kind("net_function"), FailureKind::NetFunction);
+        assert_eq!(failure_kind("parameter_copy"), FailureKind::ParameterCopy);
         assert_eq!(failure_kind("result"), FailureKind::Unplaced);
         assert_eq!(failure_kind("timed_out"), FailureKind::TimedOut);
+        assert_eq!(failure_kind("deadline_passed"), FailureKind::DeadlinePassed);
         assert_eq!(failure_kind("cancelled"), FailureKind::Cancelled);
+        assert_eq!(
+            failure_kind("token_copy"),
+            FailureKind::TransitionFunction,
+            "the core has no kind for it"
+        );
         assert_eq!(failure_kind("body"), FailureKind::TransitionFunction);
         assert_eq!(failure_kind("melted"), FailureKind::TransitionFunction);
         assert_eq!(failure_kind(""), FailureKind::TransitionFunction);

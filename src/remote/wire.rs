@@ -2923,11 +2923,13 @@ pub(crate) enum Notification {
         /// The transition whose firing failed.
         transition: String,
         /// What failed: `"transition_function"`, `"placement_function"` or
-        /// `"net_function"` for the function that failed, `"result"` for a
-        /// result that could not be placed, `"timed_out"` for a firing past
-        /// its real-time limit, `"deadline_passed"` for one past its
-        /// net-time deadline, or `"cancelled"` for a firing cancelled or
-        /// dropped; a word this version does not know reads.
+        /// `"net_function"` for the function that failed, `"token_copy"` or
+        /// `"parameter_copy"` for a copy of a token or a net parameter that
+        /// failed as a later try launched, `"result"` for a result that
+        /// could not be placed, `"timed_out"` for a firing past its
+        /// real-time limit, `"deadline_passed"` for one past its net-time
+        /// deadline, or `"cancelled"` for a firing cancelled or dropped; a
+        /// word this version does not know reads.
         kind: String,
         /// The error's text.
         error: String,
