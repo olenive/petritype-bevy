@@ -741,11 +741,13 @@ pub(crate) fn catch_up(
     }
 }
 
-/// Whether Activate, on a net in process, sleeps until the next instant
-/// something is due: the net waits for a clock that moves, and nothing
-/// else can launch or is in flight. Meanwhile no frame is asked for it
-/// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) wakes at that
-/// instant).
+/// Whether Activate, on a net in process, sleeps where the library's run
+/// sleeps: nothing can launch, nothing is in flight in the net or any net
+/// inside it, and on a clock that moves something a run wakes for is due
+/// later ([`waits_for_moving_clock`]), a firing reserved beside it or not.
+/// Meanwhile no frame is asked for it
+/// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) wakes at the clock's
+/// next due instant, that one or sooner).
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClockSleep(pub(crate) bool);
 
@@ -754,10 +756,14 @@ pub(crate) struct ClockSleep(pub(crate) bool);
 /// a maximal step of its own transitions beside it, as one step of the
 /// core's concurrent run launches. Both are held to the capacity in
 /// threads ([`Launch`]). It goes idle when nothing can launch and nothing
-/// is in flight, at quiescence or short of it, where the status line says
-/// what the net waits for; but a net that waits for a clock that moves is
-/// not at rest, and Activate sleeps until its next due instant
-/// ([`ClockSleep`]), as a runner's run does.
+/// is in flight in the net or any net inside it, at quiescence or short of
+/// it, where the status line says what the net waits for; but where the
+/// library's run sleeps for a clock that moves, Activate sleeps until what
+/// is due ([`ClockSleep`]): a timed transition, or the next try or the
+/// net-time deadline of a firing between tries, a passive place's net
+/// included for those. There it carries on as the run does: the frame's
+/// [`catch_up`] launches the tries due and fails what is out of time, and
+/// Activate fires what that enables.
 ///
 /// A firing inside is launched and landed in the one call, and is that
 /// frame's. The maximal step's members are those firable when it starts,
@@ -785,17 +791,17 @@ pub(crate) fn activate(
             firing
         }
         // Nothing that can launch anywhere: the mode goes idle once nothing
-        // is in the air either, unless the net waits for a clock that
-        // moves, when it sleeps until the next due instant. What is firable
-        // may wait for a firing in flight elsewhere, or for a thread, as
-        // the core's drivers stop short of quiescence; the status line says
-        // so.
+        // is in flight either, in the net or any net inside it, as a run
+        // waits for every firing in flight in its tree, a try the catch-up
+        // launched among them; unless the net waits for a clock that moves,
+        // when it sleeps until what is due. What is enabled may still wait,
+        // for a launch say, where a run ends short of quiescence; the
+        // status line says so.
         Ok(None) => {
-            if net.0.in_flight().is_empty() {
-                sleep.0 = waits_for_moving_clock(&net.0);
-                if !sleep.0 {
-                    *mode = RunMode::Idle;
-                }
+            let in_flight = net.0.in_flight_summary().in_flight > 0;
+            sleep.0 = !in_flight && waits_for_moving_clock(&net.0);
+            if !in_flight && !sleep.0 {
+                *mode = RunMode::Idle;
             }
             return;
         }

@@ -422,6 +422,8 @@
 #![forbid(unsafe_code)]
 
 mod abandoned;
+#[cfg(test)]
+mod activate_tests;
 mod activity_window;
 mod arcs;
 #[cfg(test)]

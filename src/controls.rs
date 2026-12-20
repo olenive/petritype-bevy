@@ -3884,14 +3884,15 @@ mod tests {
     /// A yard whose one ship's net has a firing in flight that the program
     /// launched through a scope (petritype's own test of the rule), its
     /// transition function held at a gate: `Unload`, which takes the ship,
-    /// is enabled and cannot launch. Activate goes idle, as the core's
-    /// drivers stop short of quiescence, and the status line says what the
-    /// net waits for in the library's words rather than reading as a net at
-    /// rest; once the function returns, the viewer's catch-up, which
-    /// reaches the nets inside as a runner's wake does, lands the inner
-    /// firing, the words go, and Activate unloads the ship.
+    /// is enabled and cannot launch. The status line says what the net
+    /// waits for in the library's words rather than reading as a net at
+    /// rest, and Activate waits, awake, as the library's run waits for every
+    /// firing in flight in its tree; once the function returns, the
+    /// viewer's catch-up, which reaches the nets inside as a runner's wake
+    /// does, lands the inner firing, the words go, Activate unloads the ship
+    /// and then goes idle.
     #[test]
-    fn a_run_that_stops_short_of_quiescence_says_what_the_net_waits_for() {
+    fn activate_waits_for_a_firing_in_flight_inside_and_says_what_the_net_waits_for() {
         use crate::mirror::NetRes;
         use petritype::{Lent, Net, NetBuilder, ReadArc, Stepping, TakeArc};
         let gate = crate::gate::Gate::default();
@@ -3941,8 +3942,17 @@ mod tests {
         let why = net(&mut app).waiting().expect("Unload waits for Inspect");
 
         *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
-        app.update();
-        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            (
+                *app.world().resource::<RunMode>(),
+                app.world().resource::<crate::run::ClockSleep>().0
+            ),
+            (RunMode::Activate, false),
+            "Activate waits for Inspect, awake, as a run does"
+        );
         assert_eq!(fired(&app), 0, "nothing launched");
         let line = text_of::<StatusText>(&mut app).expect("the status line");
         assert!(
@@ -3955,21 +3965,17 @@ mod tests {
         );
 
         gate.let_through(1);
-        let landed = (0..500).any(|_| {
+        let unloaded = (0..500).any(|_| {
             app.update();
             std::thread::sleep(std::time::Duration::from_millis(2));
-            net(&mut app).waiting().is_none()
+            fired(&app) == 1
         });
-        assert!(landed, "Inspect lands");
+        assert!(unloaded, "Inspect lands, and Activate unloads the ship");
         app.update();
-        let line = text_of::<StatusText>(&mut app).expect("the status line");
-        assert!(line.starts_with("fired: 0   "), "nothing waits: {line}");
-        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
-        for _ in 0..4 {
-            app.update();
-        }
-        assert_eq!(fired(&app), 1, "Unload took the ship");
         assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert!(net(&mut app).waiting().is_none(), "nothing waits");
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(line.starts_with("fired: 1   "), "nothing waits: {line}");
     }
 
     /// A launch of the net's choice is one call of the net, which chooses

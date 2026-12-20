@@ -2794,11 +2794,13 @@ is protocol §5, §6.3 and §7.
   relay, whose routes and the page's contract are unchanged). A read-only
   view never sends `advance` or `set_clock_rate`. Every refusal of a
   launch or a move of the clock is a status-line note in the net's words.
-- **Activate** on a net in process waiting for a clock that moves sleeps
-  until the next due instant (`run::ClockSleep`), not idle; on a clock that
-  stands still it goes idle, the status line saying `waiting: waits for
-  the clock` and `next due`. A remote run that stopped `waiting_for_clock`
-  says the same.
+- **Activate** on a net in process sleeps where the library's run sleeps
+  on a clock that moves (`Net::waiting_for_clock`, `run::ClockSleep`), a
+  reservation beside it or not, and carries on there as the run does; it
+  goes idle only with nothing in flight in any net of the tree. On a clock
+  that stands still it goes idle, the status line saying `waiting: waits
+  for the clock` and `next due`. A remote run that stopped
+  `waiting_for_clock` says the same.
 - **Open.** A running count, `in flight: firing 7, 3.2 s`, keeps the
   viewer's own words: the library's, `3200ms`, flickers as a count. A
   firing in process reserved and then launched tells no instant it was
@@ -3137,11 +3139,12 @@ the rest; remotely only the loaded net and the open inner views are read.
 
 **Short of quiescence, in process** (round 7a of stage 2). A step offers
 only what can launch, so it may do nothing while a transition is
-enabled whose every binding takes a token a firing in flight reads, or a
-token whose net has a firing in flight. With nothing of the net's own in
-flight, the status line says what it waits for, `waiting: ` and
-`Net::waiting`'s words, and the run modes go idle there as the core's
-drivers stop short of quiescence. In process only.
+enabled whose every binding takes a token a firing reads, or a token
+whose net has a firing in flight or reserved. With nothing of the net's
+own in flight, the status line says what it waits for, `waiting: ` and
+`Net::waiting`'s words. Activate waits while anything is in flight in the
+net's tree, as a run does, and goes idle only where a run ends; Repeat
+Fire stops once Fire fires nothing. In process only.
 
 **Fire, Step and Repeat Fire, remotely.** `FiringPhase` has `Requested`:
 `fire` or `step` has been sent. Both are answered at launch, naming the

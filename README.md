@@ -620,8 +620,9 @@ always did.
   waits for them.
 
 Both go back to idle by themselves when nothing can launch and nothing is
-in flight (but Activate on a net in process waiting for a clock that moves,
-which sleeps until the next due instant, taking no frames meanwhile), when
+in flight (Repeat Fire counts only the net's own firings; Activate on a
+net in process sleeps instead, taking no frames, wherever the library's
+run sleeps for a clock that moves), when
 a firing fails (the net would choose it again; Repeat Fire
 once the failure is drawn), but not one whose failure switched its
 transition off, or, with a warning, when the net cannot choose (a priority
