@@ -3120,10 +3120,11 @@ impl RemoteNet {
     /// net (§4.2). A token it put into a nested place is read with
     /// `get_token`, for its nets. While a whole state of the net is on its
     /// way it is kept, and applied once the state is in (`held`). A token
-    /// it replaced in place has its full value forgotten as it is heard,
-    /// whether or not the version rule applies it.
+    /// it changed, replaced in place or passed on
+    /// ([`changed_tokens`](mirror::changed_tokens)), has its full value
+    /// forgotten as it is heard, whether or not the version rule applies it.
     fn apply_state(&mut self, scope: Scope, notification: Notification) {
-        if let Some(token) = mirror::changed_in_place(&notification) {
+        for token in mirror::changed_tokens(&notification) {
             self.value_changed(scope, token);
         }
         if self.awaits_state(scope) {
@@ -3132,8 +3133,9 @@ impl RemoteNet {
         self.apply_with(scope, |mirror| mirror.apply(notification));
     }
 
-    /// A change of one of a net's tokens was heard: a `mutated`, an event
-    /// in a net the token holds, or its landing in a nested place. The full
+    /// A change of one of a net's tokens was heard: a `mutated`, a landing
+    /// that passes it on, an event in a net the token holds, or its landing
+    /// in a nested place. The full
     /// value held of it, and a failure to read it, are of the token before
     /// the change. Both are dropped, so that the inspector says the value
     /// is being fetched rather than show the old one, and the selection,
@@ -3201,8 +3203,8 @@ impl RemoteNet {
     /// notifications ([`Mirror::apply_told`]), queued for its view with
     /// `tell`. While a whole state of the net is on its way, they are kept,
     /// and applied once the state is in (`held`). A token of the net's own
-    /// they replace in place has its full value forgotten as they are
-    /// heard, as [`apply_state`](RemoteNet::apply_state) does.
+    /// they change or put has its full value forgotten as they are heard,
+    /// as [`apply_state`](RemoteNet::apply_state) does.
     pub(crate) fn apply_told(
         &mut self,
         scope: Scope,
@@ -3213,7 +3215,7 @@ impl RemoteNet {
     ) {
         let changed = self
             .followed(scope)
-            .map(|net| net.mirror.told_changed_in_place(changes))
+            .map(|net| net.mirror.told_changed(changes))
             .unwrap_or_default();
         for token in changed {
             self.value_changed(scope, token);
@@ -4480,6 +4482,89 @@ mod tests {
             remote.token_value(bus),
             None,
             "the bus before the passenger boarded"
+        );
+    }
+
+    /// The bus read with three aboard, as its JSON writes its cabin.
+    fn bus_value(aboard: usize) -> Value {
+        let door: Vec<String> = (1..=aboard).map(|n| format!("P{n}")).collect();
+        json!({"id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "json",
+               "value": {"name": "Bus 1", "cabin": {"template": "Cabin",
+                                                    "marking": {"Door": door, "Seats": []}}},
+               "nets": [{"name": "cabin", "nested_id": testing::CABIN,
+                         "path": testing::cabin_path(), "template": "Cabin",
+                         "count": aboard}]})
+    }
+
+    /// `Board Depot` takes Dan and the bus, its transition function puts
+    /// Dan into the cabin, and its landing passes the bus on under its id:
+    /// the cabin's line comes while the bus is in flight, when no token the
+    /// mirror lists holds the cabin. The bus's value read before the firing
+    /// is not its value after, and goes at the landing; the selection reads
+    /// it again.
+    #[test]
+    fn a_token_a_landing_passes_on_is_read_again() {
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let (depot, bus) = (PlaceId::new(0), TokenId::new(1));
+        remote.fetch_token(bus);
+        testing::answer(&handle, bus_value(3));
+        remote.pump();
+        assert!(remote.token_value(bus).is_some());
+
+        let tell = |method: &str, params: Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        tell(
+            "launched",
+            json!({"firing": 1, "transition": "Board Depot",
+                   "launched_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
+                               "does": "take"},
+                              {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
+                   "marking_version": 4, "running": false}),
+        );
+        tell(
+            "nested",
+            json!({"path": testing::cabin_path(), "nested_id": testing::CABIN,
+                   "event": {"method": "added", "params": {"place": "Door", "id": "4",
+                                                           "label": "\"Dan\"", "firing": 1,
+                                                           "marking_version": 6,
+                                                           "running": false}},
+                   "marking_version": 4, "running": false}),
+        );
+        tell(
+            "landed",
+            json!({"firing": 1, "transition": "Board Depot",
+                   "produced": [{"arc": "vehicle", "place": "Depot", "id": "1",
+                                 "label": "Vehicle { name: \"Bus 1\" }"}],
+                   "duration_ms": 0.1, "marking_version": 5, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(remote.marking_version(), 5);
+        assert_eq!(
+            remote.outer.mirror.inner_count(depot, bus),
+            Some(4),
+            "the cabin's count carried through the flight"
+        );
+        assert_eq!(
+            remote.token_value(bus),
+            None,
+            "the bus's value from before its firing"
+        );
+        remote.fetch_token(bus);
+        let sent = handle.sent_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].1.as_str(), &sent[0].2),
+            ("get_token", &json!({"id": "1"}))
+        );
+        testing::answer(&handle, bus_value(4));
+        remote.pump();
+        assert_eq!(
+            remote.token_value(bus),
+            Some(&super::TokenValue::Json(bus_value(4)["value"].clone()))
         );
     }
 

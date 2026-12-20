@@ -1443,6 +1443,93 @@ fn a_token_passed_back_to_its_port_stands_where_it_stood_in_both_views() {
     assert_no_refetch(&handle);
 }
 
+/// A level's view and the world's `Rest`, which passes Ada (4) back into
+/// level 1's exit hall: what the view read of her before is of the token
+/// before the world's firing, which the landing passes on under her id. It
+/// is forgotten as the landing is heard, and read again by its nested id.
+#[test]
+fn a_ports_token_the_world_passes_back_is_read_again_in_the_levels_view() {
+    let (mut app, handle) = live();
+    let exit = [hero(4, "Ada", true)];
+    let state = world(
+        4,
+        json!({
+            "Door": listed(&[]),
+            "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &exit),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    );
+    says(
+        &handle,
+        "reloaded",
+        json!({"generation": 1, "reason": "resync", "marking_version": 4, "running": false}),
+    );
+    tick(&mut app);
+    let (request, _) = one_request(&handle, "get_state");
+    respond(&handle, &request, state);
+    tick(&mut app);
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 7, [&[], &[], &exit]),
+    );
+    let value = |app: &App| {
+        remote(app)
+            .inner_net_view(view)
+            .expect("live")
+            .token_value(token(4))
+            .cloned()
+    };
+    let ada = json!({"id": "4", "place": "Exit Hall", "type_name": "Hero", "kind": "json",
+                     "value": {"name": "Ada", "fought": true}, "nested_id": ONE});
+    let read = |app: &mut App, handle: &ScriptedHandle| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .fetch_inner_token(view, token(4));
+        let (id, params) = one_request(handle, "get_token");
+        assert_eq!(params, json!({"id": "4", "nested_id": ONE}));
+        id
+    };
+    let id = read(&mut app, &handle);
+    respond(&handle, &id, ada.clone());
+    tick(&mut app);
+    assert!(value(&app).is_some());
+
+    says(
+        &handle,
+        "launched",
+        json!({"firing": 1, "transition": "Rest",
+               "launched_at": "2026-12-08T10:00:00.000Z",
+               "tokens": [{"arc": "hero", "place": "Level 1", "port": "Exit Hall", "id": "4",
+                           "does": "take"}],
+               "subnet_marking_versions": {"Level 1": 8}, "marking_version": 5,
+               "running": false}),
+    );
+    says(
+        &handle,
+        "landed",
+        json!({"firing": 1, "transition": "Rest",
+               "produced": [{"arc": "hero", "place": "Level 1", "port": "Exit Hall", "id": "4",
+                             "label": label("Ada", true)}],
+               "duration_ms": 0.1, "subnet_marking_versions": {"Level 1": 9},
+               "marking_version": 6, "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(in_view(&app, view, EXIT_HALL), (vec![token(4)], 9));
+    assert_eq!(
+        value(&app),
+        None,
+        "the value from before the world's firing"
+    );
+    let id = read(&mut app, &handle);
+    respond(&handle, &id, ada);
+    tick(&mut app);
+    assert!(value(&app).is_some());
+    assert_no_refetch(&handle);
+}
+
 /// A port is named by its pair wherever the viewer asks about one: a page
 /// of a port that holds more tokens than the state listed, and a query's
 /// match in a port.
