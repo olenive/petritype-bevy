@@ -1707,7 +1707,9 @@ fn style_buttons(
 /// launch once its run stopped for that. While a
 /// function the engine abandoned runs, the line says so first, for as
 /// long as it runs, and for a moment when it returns
-/// ([`Abandoned::standing`], [`Abandoned::returned_note`]).
+/// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment
+/// before that, a fault, one that went wrong as it ended
+/// ([`Abandoned::late_note`]).
 #[allow(clippy::too_many_arguments)]
 fn update_status(
     net: NetReader,
@@ -1742,6 +1744,7 @@ fn update_status(
     let refused = abandoned.standing(abandoned.now());
     let said: Vec<&str> = [
         refused.as_deref(),
+        abandoned.late_note(),
         abandoned.returned_note(),
         outer.as_deref(),
         notes.press_note(),
@@ -1772,8 +1775,9 @@ fn update_status(
 
 /// What the status line says, `filter` the token filter's text while one
 /// is active, and `notes` what it says before the counts, in order: a
-/// function the engine abandoned that still runs, or one that just
-/// returned, the outer firing that just touched the inner net the canvas
+/// function the engine abandoned that still runs, one that just went wrong
+/// as it ended, one that just returned, the outer firing that just touched
+/// the inner net the canvas
 /// shows, a press of a control the net did nothing for or refused
 /// (`Change: Change is not enabled`, DESIGN §3.11) or whose firing failed,
 /// a launch a net in process refused whatever it would launch, and what
@@ -4640,6 +4644,216 @@ mod tests {
         update_until(&mut app, "the function's return", |app| {
             abandoned_of(app).is_empty()
         });
+    }
+
+    /// `Dry`'s real-time limit in [`cracking`], on real time moved by hand.
+    const DRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The most a test waits to hear that a function began or returned.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// What the status line and the log say of a cracked pot's abandoned
+    /// function, the first firing of `Dry`.
+    const CRACKED: &str = "firing 1 of Dry: its abandoned function failed as it ended: \
+                           panicked: Cracked bowl broke as it cooled";
+
+    /// `pot` on `Rack`, and `Dry`, which passes it on to `Shelf` on a
+    /// thread of its own, with a real-time limit of [`DRY_LIMIT`] on real
+    /// time read from `hand`, which the test moves. Its function says it has
+    /// begun on `begun`, waits at `gate`, then returns, or, for a pot whose
+    /// name begins with "Cracked", panics, as the workshop's `Dry` does.
+    fn cracking(
+        pot: &str,
+        hand: &petritype::ManualTime,
+        gate: &crate::gate::Gate,
+        begun: std::sync::mpsc::Sender<()>,
+    ) -> petritype::Net {
+        use petritype::{Clock, Lent, NetBuilder, TakeArc};
+        let gate = gate.clone();
+        let mut b = NetBuilder::new();
+        b.clock(Clock::real().source(hand.clone()));
+        let rack = b.place::<String>("Rack");
+        let shelf = b.place::<String>("Shelf");
+        b.seed(rack, [pot.to_string()]);
+        b.transition(
+            "Dry",
+            (TakeArc::new(rack).named("pot"),),
+            (shelf.named("pot").passing_on("pot"),),
+            move |pot: Lent<String>| {
+                let _ = begun.send(());
+                gate.wait();
+                if pot.starts_with("Cracked") {
+                    panic!("{} broke as it cooled", *pot);
+                }
+                (pot.pass_on(),)
+            },
+        )
+        .real_time_limit(DRY_LIMIT);
+        b.build().expect("the net builds")
+    }
+
+    /// Runs the app's frames on the test's own thread, so that the log the
+    /// test captures there hears every system.
+    fn on_one_thread(app: &mut App) {
+        app.edit_schedule(Update, |schedule| {
+            schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+        });
+    }
+
+    /// One frame of `app`, and what it logged.
+    fn logged_frame(app: &mut App) -> String {
+        use bevy::log::{tracing, tracing_subscriber};
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Logged(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Logged {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("the log").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || app.update());
+        String::from_utf8(logged.0.lock().expect("the log").clone()).expect("text")
+    }
+
+    /// What the viewer says once an abandoned `Dry` returned, `log` that
+    /// frame's: a cracked pot's function, `cracked`, failed as it ended, a
+    /// fault, warned of in the log and said first on the status line, before
+    /// its return; a pot that dried well is said only to have returned.
+    #[track_caller]
+    fn assert_return_said(app: &mut App, log: &str, cracked: bool, source: &str) {
+        assert!(
+            !app.world().resource::<Abandoned>().refusing(),
+            "{source}: it returned"
+        );
+        let line = text_of::<StatusText>(app).expect("the status line");
+        let mut said = line.split("   ");
+        if cracked {
+            assert!(
+                log.lines()
+                    .any(|line| line.contains("WARN") && line.contains(CRACKED)),
+                "{source}: warned of in the log: {log}"
+            );
+            assert_eq!(said.next(), Some(CRACKED), "{source}: {line}");
+        } else {
+            assert!(
+                !log.contains("its abandoned function failed"),
+                "{source}: no fault: {log}"
+            );
+        }
+        let returned = said.next().unwrap_or_default();
+        assert!(
+            returned.starts_with("Dry's function returned after ")
+                && returned.ends_with(": the net launches again"),
+            "{source}: {line}"
+        );
+    }
+
+    /// In process: `Dry`'s function runs past its real-time limit and is
+    /// abandoned. A cracked pot's then panics as it ends, which the net
+    /// tells with its return (`FunctionReturned`'s `error`): a fault,
+    /// warned of in the log and said on the status line with its firing,
+    /// its transition and its error, before the return is. A pot that
+    /// dries well returns with no error, and only its return is said, as
+    /// before. Real time is moved by hand, and the function's start and its
+    /// return are heard, never waited for by time.
+    #[test]
+    fn in_process_an_abandoned_function_that_fails_as_it_ends_is_said_as_a_fault() {
+        use crate::mirror::NetRes;
+        use crate::run::Executor;
+        use std::sync::mpsc;
+        for (pot, cracked) in [("Bowl", false), ("Cracked bowl", true)] {
+            let hand = petritype::ManualTime::new(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+            );
+            let gate = crate::gate::Gate::default();
+            let (began, begun) = mpsc::channel();
+            let mut net = cracking(pot, &hand, &gate, began);
+            let (returned, heard) = mpsc::channel();
+            net.wake_on_return(move || {
+                let _ = returned.send(());
+            });
+            let dry = net.transition_named("Dry").expect("Dry");
+            let mut app = bar_app_on_net(net, ViewMode::Interactive);
+            app.insert_resource(Executor::Threads);
+            on_one_thread(&mut app);
+            app.world_mut()
+                .resource_mut::<NetRes>()
+                .0
+                .fire(dry)
+                .expect("Dry fires")
+                .expect("named");
+            begun.recv_timeout(PATIENCE).expect("its function begins");
+            hand.move_on(DRY_LIMIT + std::time::Duration::from_secs(1));
+            app.update();
+            assert!(
+                app.world().resource::<Abandoned>().refusing(),
+                "{pot}: abandoned"
+            );
+            gate.open();
+            heard.recv_timeout(PATIENCE).expect("its function returns");
+            let log = logged_frame(&mut app);
+            assert_return_said(&mut app, &log, cracked, pot);
+        }
+    }
+
+    /// On the Rust runner's state machine: the same, the runner told the
+    /// limit by a tick and the return as its loop is woken, and the fault
+    /// read from `function_returned`'s `error`.
+    #[test]
+    fn on_the_runner_an_abandoned_function_that_fails_as_it_ends_is_said_as_a_fault() {
+        use crate::remote::testing::SharedRunner;
+        use petritype_runner::{Input, NetEntry};
+        use serde_json::json;
+        use std::sync::mpsc;
+        for (pot, cracked) in [("Bowl", false), ("Cracked bowl", true)] {
+            let hand = petritype::ManualTime::new(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+            );
+            let gate = crate::gate::Gate::default();
+            let (began, begun) = mpsc::channel();
+            let entry = {
+                let (hand, gate) = (hand.clone(), gate.clone());
+                NetEntry::new("drying", move |_: &petritype_runner::Params| {
+                    Ok(cracking(pot, &hand, &gate, began.clone()))
+                })
+            };
+            let (runner, heard) = SharedRunner::carrying(vec![entry]);
+            let remote = RemoteNet::connect(runner.clone(), Some("drying"), json!({}));
+            let mut app = bar_app_on(remote, ViewMode::Interactive);
+            on_one_thread(&mut app);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(app.world().resource::<RemoteNet>().is_live());
+            app.world_mut()
+                .resource_mut::<RemoteNet>()
+                .request("fire", json!({"transition": "Dry"}))
+                .expect("sent");
+            begun.recv_timeout(PATIENCE).expect("its function begins");
+            hand.move_on(DRY_LIMIT + std::time::Duration::from_secs(1));
+            runner.feed(Input::Tick);
+            app.update();
+            assert!(
+                app.world().resource::<Abandoned>().refusing(),
+                "{pot}: abandoned"
+            );
+            gate.open();
+            heard.recv_timeout(PATIENCE).expect("its function returns");
+            runner.feed(Input::Returned);
+            let log = logged_frame(&mut app);
+            assert_return_said(&mut app, &log, cracked, pot);
+        }
     }
 
     /// While a function the engine abandoned runs, the status line says

@@ -347,8 +347,10 @@ impl Plugin for MirrorPlugin {
                         )
                             .chain(),
                         // Once more, for a double-click that descended: the
-                        // canvas is the net it shows at the end of a frame.
-                        build_view,
+                        // canvas is the net it shows at the end of a frame;
+                        // and after the frame's last drain, the abandoned
+                        // functions that went wrong as they ended.
+                        (build_view, crate::abandoned::tell_late).chain(),
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),

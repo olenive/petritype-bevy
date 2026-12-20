@@ -3006,6 +3006,11 @@ pub(crate) enum Notification {
         /// one than the net's now.
         #[serde(default)]
         generation: Option<u64>,
+        /// What went wrong as the function ended, once abandoned, in the
+        /// words a `failed`'s `error` has; absent for a return that went
+        /// well.
+        #[serde(default)]
+        error: Option<String>,
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7): what the function kept there
         /// coming free. Empty when it changed none.
@@ -4512,7 +4517,8 @@ mod tests {
     }
 
     /// `function_returned` names the firing whose abandoned function
-    /// returned, and is a state notification: it moves the version by one.
+    /// returned, and what went wrong as it ended, if anything did; it is a
+    /// state notification: it moves the version by one.
     #[test]
     fn a_function_returned_is_read_and_moves_the_version() {
         assert!(Notification::METHODS.contains(&"function_returned"));
@@ -4526,9 +4532,29 @@ mod tests {
                 firing: 3,
                 transition: "Dry".into(),
                 generation: None,
+                error: None,
                 subnet_marking_versions: BTreeMap::new(),
                 outer_marking_version: None,
                 marking_version: 6,
+                running: false,
+            }
+        );
+        // The Rust runner's line, word for word.
+        let failed = notification(
+            r#"{"method":"function_returned","params":{"firing":4,"transition":"Dry",
+                "generation":2,"error":"panicked: Cracked dish broke as it cooled",
+                "subnet_marking_versions":{"Kiln":5},"marking_version":9,"running":false}}"#,
+        );
+        assert_eq!(
+            failed,
+            Notification::FunctionReturned {
+                firing: 4,
+                transition: "Dry".into(),
+                generation: Some(2),
+                error: Some("panicked: Cracked dish broke as it cooled".into()),
+                subnet_marking_versions: BTreeMap::from([("Kiln".to_string(), 5)]),
+                outer_marking_version: None,
+                marking_version: 9,
                 running: false,
             }
         );

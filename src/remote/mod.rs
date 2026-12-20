@@ -64,7 +64,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{KeyValue, Keys, PlaceId, Query, TokenId, TransitionId};
+use petritype::{FiringId, KeyValue, Keys, PlaceId, Query, TokenId, TransitionId};
 use serde_json::{Value, json};
 
 use crate::reader::PressStatus;
@@ -150,6 +150,44 @@ fn ends_busy(notification: &Notification) -> bool {
         Notification::Nested { event, .. } => ends_busy(event),
         _ => true,
     }
+}
+
+/// The abandoned function a `function_returned` with an `error` says went
+/// wrong as it ended: of the loaded net, or inside a `nested`, of the inner
+/// net its path names, or its nested id where the path is unreadable.
+fn late_error(notification: &Notification) -> Option<crate::abandoned::LateError> {
+    use crate::abandoned::{LateError, Within};
+    let (within, returned) = match notification {
+        Notification::Nested {
+            path,
+            nested_id,
+            event,
+            ..
+        } => {
+            let within = if path.is_empty() {
+                format!("the net of nested id {nested_id}")
+            } else {
+                path_text(path)
+            };
+            (Within::Inner(within), &**event)
+        }
+        other => (Within::Outer, other),
+    };
+    let Notification::FunctionReturned {
+        firing,
+        transition,
+        error: Some(error),
+        ..
+    } = returned
+    else {
+        return None;
+    };
+    Some(LateError {
+        within,
+        firing: FiringId::new(*firing),
+        name: transition.clone(),
+        error: error.clone(),
+    })
 }
 
 /// Where a connection to a net process is (DESIGN §3.2).
@@ -726,6 +764,9 @@ pub struct RemoteNet {
     recorded: HashMap<String, Recorded>,
     /// What the frame's lines meant for the history of each net.
     tape: Vec<Taped>,
+    /// The abandoned functions the frame's lines said went wrong as they
+    /// ended, at any depth.
+    late_errors: Vec<crate::abandoned::LateError>,
     /// The tape's entry for the notification being handled, once it moved
     /// a net.
     arriving: Option<usize>,
@@ -823,6 +864,7 @@ impl RemoteNet {
             recording: false,
             recorded: HashMap::new(),
             tape: Vec::new(),
+            late_errors: Vec::new(),
             arriving: None,
             now: Duration::ZERO,
             busy: false,
@@ -1316,6 +1358,14 @@ impl RemoteNet {
     /// stream): the last thousand lines.
     pub fn log(&self) -> impl Iterator<Item = &str> {
         self.log.iter().map(String::as_str)
+    }
+
+    /// The abandoned functions that went wrong as they ended, as the last
+    /// frame's `function_returned` lines told them with an `error`, the
+    /// loaded net's and, through `nested`, any inner net's, whatever the
+    /// connection follows: each once, as it arrived.
+    pub(crate) fn late_errors(&self) -> &[crate::abandoned::LateError] {
+        &self.late_errors
     }
 
     /// A number that moves whenever something the inspector or the status
@@ -2187,6 +2237,7 @@ impl RemoteNet {
     pub(crate) fn pump(&mut self) {
         self.forget_unread_events();
         self.tape.clear();
+        self.late_errors.clear();
         self.arriving = None;
         if !self.started && !self.is_closed() {
             self.started = true;
@@ -2759,6 +2810,9 @@ impl RemoteNet {
             self.stopped_for_launch = false;
             self.stopped_for_clock = false;
         }
+        // A fault, told once as it arrives, whatever becomes of the line by
+        // the version rule.
+        self.late_errors.extend(late_error(&notification));
         // One notification, one arrival on the history's sequence, once it
         // moves a net; what it does to the loaded net is what the outer
         // mirror queues for it.
@@ -3424,10 +3478,11 @@ pub(crate) mod testing {
         }
     }
 
-    impl Transport for RunnerTransport {
-        fn send(&mut self, line: &str) -> Result<(), TransportError> {
-            let request = Request::parse(line).map_err(|error| TransportError(error.message))?;
-            let mut input = Some(Input::Request(request));
+    impl RunnerTransport {
+        /// Hands `input` to the owner, then a tick while it wants one,
+        /// keeping the lines it writes.
+        fn feed(&mut self, input: Input) {
+            let mut input = Some(input);
             while let Some(next) = input.take() {
                 for outgoing in self.owner.handle(next) {
                     if let Outgoing::Line(line) = outgoing {
@@ -3438,11 +3493,58 @@ pub(crate) mod testing {
                     input = Some(Input::Tick);
                 }
             }
+        }
+    }
+
+    impl Transport for RunnerTransport {
+        fn send(&mut self, line: &str) -> Result<(), TransportError> {
+            let request = Request::parse(line).map_err(|error| TransportError(error.message))?;
+            self.feed(Input::Request(request));
             Ok(())
         }
 
         fn receive(&mut self) -> Result<Vec<String>, TransportError> {
             Ok(self.lines.drain(..).collect())
+        }
+    }
+
+    /// A [`RunnerTransport`] the test keeps a hold of too, to hand the
+    /// owner what a runner's loop would: a tick once a real-time limit has
+    /// passed, and the return of a transition function, which the
+    /// receiver handed back with it hears.
+    #[derive(Clone)]
+    pub(crate) struct SharedRunner(std::sync::Arc<std::sync::Mutex<RunnerTransport>>);
+
+    impl SharedRunner {
+        /// Carrying `nets`, and the receiver every return of a transition
+        /// function of the net it loads is told on.
+        pub(crate) fn carrying(
+            nets: Vec<petritype_runner::NetEntry>,
+        ) -> (Self, std::sync::mpsc::Receiver<()>) {
+            let mut runner = RunnerTransport::carrying(nets);
+            let (tell, heard) = std::sync::mpsc::channel();
+            runner.owner.wake_on_return(move || {
+                let _ = tell.send(());
+            });
+            (
+                SharedRunner(std::sync::Arc::new(std::sync::Mutex::new(runner))),
+                heard,
+            )
+        }
+
+        /// Hands `input` to the owner, as a runner's loop does.
+        pub(crate) fn feed(&self, input: Input) {
+            self.0.lock().expect("not poisoned").feed(input);
+        }
+    }
+
+    impl Transport for SharedRunner {
+        fn send(&mut self, line: &str) -> Result<(), TransportError> {
+            self.0.lock().expect("not poisoned").send(line)
+        }
+
+        fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+            self.0.lock().expect("not poisoned").receive()
         }
     }
 
@@ -3941,5 +4043,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A `function_returned` with an `error` tells a fault of the net it
+    /// names: the loaded net's, or inside a `nested`, the inner net's, by
+    /// its path, or by its nested id where the path is unreadable. Each is
+    /// read once, for the frame it came in, whatever the version rule makes
+    /// of its line, and one with no `error` tells none.
+    #[test]
+    fn a_function_returned_with_an_error_is_read_as_a_late_error_where_it_was() {
+        use crate::abandoned::Within;
+        let (mut remote, handle) = testing::live_city(1);
+        let returned = |firing: u64, error: Option<&str>, version: u64| {
+            let mut params = json!({"firing": firing, "transition": "Board Depot",
+                                    "marking_version": version, "running": false});
+            if let Some(error) = error {
+                params["error"] = json!(error);
+            }
+            json!({"method": "function_returned", "params": params})
+        };
+        let nested = |path: Value, event: Value| {
+            json!({"method": "nested", "params": {"path": path, "nested_id": "c7",
+                   "event": event, "marking_version": 3, "running": false}})
+            .to_string()
+        };
+        handle.push(returned(3, Some("panicked: a"), 4).to_string());
+        handle.push(returned(4, None, 5).to_string());
+        handle.push(nested(testing::cabin_path(), returned(5, Some("b"), 2)));
+        handle.push(nested(json!([]), returned(6, Some("c"), 3)));
+        remote.pump();
+        let read: Vec<(Within, u64, String, String)> = remote
+            .late_errors()
+            .iter()
+            .map(|late| {
+                let late = late.clone();
+                (late.within, late.firing.get(), late.name, late.error)
+            })
+            .collect();
+        let board = "Board Depot".to_string();
+        assert_eq!(
+            read,
+            [
+                (Within::Outer, 3, board.clone(), "panicked: a".to_string()),
+                (
+                    Within::Inner("Depot/#1/cabin".to_string()),
+                    5,
+                    board.clone(),
+                    "b".to_string()
+                ),
+                (
+                    Within::Inner("the net of nested id c7".to_string()),
+                    6,
+                    board,
+                    "c".to_string()
+                ),
+            ]
+        );
+        remote.pump();
+        assert!(remote.late_errors().is_empty(), "for the frame it came in");
     }
 }
