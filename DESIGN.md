@@ -2798,9 +2798,13 @@ is protocol §5, §6.3 and §7.
   on a clock that moves (`Net::waiting_for_clock`, `run::ClockSleep`), a
   reservation beside it or not, and carries on there as the run does; it
   goes idle only with nothing in flight in any net of the tree. On a clock
-  that stands still it goes idle, the status line saying `waiting: waits
-  for the clock` and `next due`. A remote run that stopped
-  `waiting_for_clock` says the same.
+  that stands still it goes idle, the status line saying `next due` and
+  `waiting: ` with the library's words, `waits for the clock: transition
+  "Stir" is due to fire at 2026-12-12T06:10:00.000Z`, said where for a net
+  inside, cut where long but never before the instant, so that the outer
+  nets of where it is go first (`controls::waiting_cut`), and worked out
+  again once the clock passes that instant. A remote run that
+  stopped `waiting_for_clock` says `waiting: waits for the clock`.
 - **Open.** A running count, `in flight: firing 7, 3.2 s`, keeps the
   viewer's own words: the library's, `3200ms`, flickers as a count. A
   firing in process reserved and then launched tells no instant it was

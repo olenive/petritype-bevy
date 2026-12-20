@@ -195,9 +195,11 @@ are `in flight`, the clock where there is something to say of it
 (`clock 06:10 stands still` or `clock 06:10 x60` for a simulated one, `x`
 standing for the `×` the bundled font lacks, and `next due 06:30` for any
 clock while something is due), what a stopped net waits for
-(`waiting: waits for the clock`), a refusal in the net's words, the token
-filter if one is active (`filter: class in {"Mammal"}`, and `, projected`
-while the net is projected through it), and that `F` fits the view. While
+(`waiting: waits for the clock`, and in process what is first due and
+when, in the library's words, a long sentence cut after its instant), a
+refusal in the net's words, the token filter if one is active (`filter:
+class in {"Mammal"}`, and `, projected` while the net is projected
+through it), and that `F` fits the view. While
 an inner net is shown it starts with where it is, every level
 of it, `transit > Depot/#17/cabin`, names for a moment the outer firing
 that just touched it (`outer: Board Depot`), and counts

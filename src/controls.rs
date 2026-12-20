@@ -1701,10 +1701,10 @@ fn style_buttons(
 /// the canvas's notice, if any, comes next. While the token filter is active it
 /// is named before those last hints: `filter: class in {"Bird", "Mammal"}`, and
 /// `, projected` while the connection projects the net through it. A net in
-/// process with nothing of its own in flight, whose enabled transitions cannot
-/// launch, or whose only firings left are reserved, says what it waits for,
-/// `waiting: ` and the library's words; a remote net says it waits for a launch
-/// once its run stopped for that. Until a function the engine abandoned
+/// process with nothing of its own in flight says what it waits for, if
+/// anything ([`WaitingWords`]): `waiting: ` and the library's words, those of
+/// the clock cut where long; a remote net says it waits for a launch or for the
+/// clock once its run stopped for that. Until a function the engine abandoned
 /// returns, the line says so first, and for a moment when it does
 /// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment before
 /// that, a fault, one that went wrong as it ended ([`Abandoned::late_note`]).
@@ -1886,15 +1886,50 @@ pub(crate) fn clock_words(clock: Option<NetClock>, now: std::time::SystemTime) -
     (!words.is_empty()).then(|| words.join("   "))
 }
 
+/// How much of what a net in process waits for on the clock the status
+/// line says: the library's words are cut as long texts are ([`truncate`])
+/// after this many characters, but never before the end of the instant they
+/// name, so that where it is, said last and innermost first, is what goes.
+/// Enough for the words of anything one net inside.
+const WAITING_CHARS: usize = 160;
+
+/// The words `why` as the status line says them: those of the clock
+/// ([`petritype::WAITS_FOR_CLOCK`]) cut where long ([`WAITING_CHARS`]),
+/// any other whole.
+fn waiting_cut(why: &str) -> String {
+    if !why.starts_with(petritype::WAITS_FOR_CLOCK) {
+        return why.to_string();
+    }
+    let instant_end = first_instant(why).map_or(0, |(end, _)| end);
+    truncate(why, WAITING_CHARS.max(instant_end))
+}
+
+/// The first instant in `words` as the library writes one,
+/// `2027-01-15T08:00:10.000Z`, with how many characters run to its end.
+fn first_instant(words: &str) -> Option<(usize, crate::clock::LaunchTime)> {
+    const LENGTH: usize = "2027-01-15T08:00:10.000Z".len();
+    let chars: Vec<char> = words.chars().collect();
+    chars.windows(LENGTH).enumerate().find_map(|(at, window)| {
+        if window[10] != 'T' || window[LENGTH - 1] != 'Z' {
+            return None;
+        }
+        let instant = crate::clock::parse(&window.iter().collect::<String>())?;
+        Some((at + LENGTH, instant))
+    })
+}
+
 /// What a net in process waits for ([`Net::waiting`](petritype::Net::waiting))
 /// while nothing of its own is in flight, as the status line says it:
-/// `waiting: ` and the library's words, worked out again only when what is
-/// enabled or due may have changed. A remote net's wire says it only when
-/// its run stops.
+/// `waiting: ` and the library's words, cut where long ([`waiting_cut`]),
+/// worked out again only when what is enabled or due may have changed, or
+/// once the net's clock passes the instant the words name. A remote net's
+/// wire says it only when its run stops.
 #[derive(Default)]
 struct WaitingWords {
     key: Option<(Epoch, (u64, u64, usize))>,
     words: Option<String>,
+    /// The instant the words name, if any.
+    named: Option<crate::clock::LaunchTime>,
 }
 
 impl WaitingWords {
@@ -1906,6 +1941,7 @@ impl WaitingWords {
     fn of(&mut self, outer: &NetView) -> Option<&str> {
         if let Some(remote) = outer.remote() {
             self.key = None;
+            self.named = None;
             self.words = if remote.waits_for_launch() {
                 Some(format!("waiting: {}", petritype::WAITS_FOR_LAUNCH))
             } else if remote.waits_for_clock() {
@@ -1916,11 +1952,17 @@ impl WaitingWords {
             return self.words.as_deref();
         }
         let key = (outer.epoch(), outer.enabled_key());
-        if self.key != Some(key) {
-            self.words = (outer.in_flight_count() == 0)
+        // Something in a net inside comes due with no change the key sees.
+        let passed = self.named.is_some_and(|named| outer.reading() >= named);
+        if self.key != Some(key) || passed {
+            let why = (outer.in_flight_count() == 0)
                 .then(|| outer.waiting())
-                .flatten()
-                .map(|why| format!("waiting: {why}"));
+                .flatten();
+            self.named = why
+                .as_deref()
+                .and_then(first_instant)
+                .map(|(_, named)| named);
+            self.words = why.map(|why| format!("waiting: {}", waiting_cut(&why)));
             self.key = Some(key);
         }
         self.words.as_deref()
@@ -3971,6 +4013,156 @@ mod tests {
         assert!(net(&mut app).waiting().is_none(), "nothing waits");
         let line = text_of::<StatusText>(&mut app).expect("the status line");
         assert!(line.starts_with("fired: 1   "), "nothing waits: {line}");
+    }
+
+    /// 2027-01-15T08:00:00Z.
+    fn nine() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
+    }
+
+    /// A net on a clock standing still at nine holding, in a passive place
+    /// `Shelf`, a net that holds a till in its place `Tills`, a place a step
+    /// enters: two levels inside, the till's `Charge`, inline, of two tries,
+    /// has failed its first at nine and waits between tries, switched off, its
+    /// net-time deadline a second on. What the net waits for, in the longest
+    /// words.
+    fn till_two_levels_inside() -> petritype::Net {
+        use petritype::{Lent, Net, NetBuilder, Stepping, TakeArc, Timing};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let mut till = NetBuilder::new();
+        let orders = till.place::<u32>("Orders");
+        let paid = till.place::<u32>("Paid");
+        till.seed(orders, [1]);
+        let declined = AtomicBool::new(false);
+        let charge = till
+            .transition(
+                "Charge",
+                (TakeArc::new(orders).named("order"),),
+                (paid.named("paid"),),
+                move |order: Lent<u32>| -> Result<(u32,), std::io::Error> {
+                    if declined.swap(true, Ordering::SeqCst) {
+                        Ok((*order,))
+                    } else {
+                        Err(std::io::Error::other("declined"))
+                    }
+                },
+            )
+            .inline()
+            .tries(2)
+            .wait_between_tries(Timing::after(Duration::from_secs(10)))
+            .net_time_deadline(Timing::after(Duration::from_secs(1)))
+            .id();
+        let mut yard = NetBuilder::new();
+        let tills = yard.place_nested::<Net>("Tills");
+        yard.seed(tills, [till.build().expect("a till")]);
+        let mut b = NetBuilder::new();
+        b.clock(petritype::Clock::simulated(nine()));
+        let shelf = b.place_nested::<Net>("Shelf");
+        b.stepping(shelf, Stepping::Passive);
+        b.seed(shelf, [yard.build().expect("a yard")]);
+        let mut net = b.build().expect("a shop");
+        let carried = net.tokens(shelf.id()).next().expect("the yard").0;
+        net.nested_scope(shelf.id(), carried, |nets| {
+            let yard = &mut *nets[0].1;
+            let carried = yard.tokens(tills.id()).next().expect("the till").0;
+            yard.nested_scope(tills.id(), carried, |nets| {
+                let till = &mut *nets[0].1;
+                let firing = till.fire(charge).expect("Charge fires").expect("named");
+                assert!(firing.is_between_tries());
+                till.switch_off(charge).expect("switched off");
+            })
+            .expect("the till's net");
+        })
+        .expect("the yard's net");
+        net
+    }
+
+    /// What a net in process waits for on the clock is said on the status
+    /// line in the library's words, cut as long texts are ([`truncate`])
+    /// after [`WAITING_CHARS`] characters, but never before the end of the
+    /// instant they name, so that where it is, said last and innermost
+    /// first, is what goes: the longest words, of a switched-off firing
+    /// between tries whose deadline is due, in a net two levels inside, keep
+    /// their instant; a try two levels inside keeps its instant and the
+    /// innermost net; words of anything one net inside fit whole, and other
+    /// words are said whole.
+    #[test]
+    fn the_status_line_cuts_what_a_net_waits_for_never_before_its_instant() {
+        let head = "waits for the clock: firing 1 of transition \"Charge\" waits between tries for \
+                    its transition to be switched on, and reaches its net_time_deadline at \
+                    2027-01-15T08:00:01.000Z";
+        let net = till_two_levels_inside();
+        let why = net.waiting().expect("the net waits");
+        assert!(
+            why.starts_with(&format!("{head} (in the net of token "))
+                && why.contains("of place \"Tills\") (in the net of token ")
+                && why.ends_with("of place \"Shelf\")"),
+            "{why}"
+        );
+        assert!(head.chars().count() > WAITING_CHARS, "longer than the cut");
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(
+            line.starts_with(&format!("waiting: {head}...   fired: 0   ")),
+            "{line}"
+        );
+
+        let one_inside = "waits for the clock: the next try of firing 1 of transition \"Charge\" is \
+                          due at 2027-01-15T08:00:01.000Z (in the net of token TokenId(1) of \
+                          place \"Tills\")";
+        let two_inside =
+            format!("{one_inside} (in the net of token TokenId(0) of place \"Shelf\")");
+        let cut = waiting_cut(&two_inside);
+        assert_eq!(cut, truncate(&two_inside, WAITING_CHARS));
+        assert!(
+            cut.starts_with(&format!("{one_inside} (in")) && cut.ends_with("..."),
+            "{cut}"
+        );
+        assert_eq!(waiting_cut(one_inside), one_inside, "fits whole");
+        let in_a_subnet = "waits for the clock: transition \"Ping\" is due to fire at \
+                           2027-01-15T08:00:10.000Z (in the net of the subnet place \"Desk\")";
+        assert_eq!(waiting_cut(in_a_subnet), in_a_subnet, "fits whole");
+        let in_use = "x".repeat(2 * WAITING_CHARS);
+        assert_eq!(waiting_cut(&in_use), in_use, "not of the clock: whole");
+    }
+
+    /// What a net in process waits for is worked out again once its clock
+    /// passes the instant next due, so the status line never names an
+    /// instant past: on a clock that moves, `Ping`, timed, in a subnet,
+    /// comes due with nothing else changing, and the words go.
+    #[test]
+    fn the_status_line_says_what_a_net_waits_for_no_longer_once_it_comes_due() {
+        use petritype::{Clock, Lent, ManualTime, NetBuilder, TakeArc, Timing};
+        use std::time::Duration;
+        let hand = ManualTime::new(nine());
+        let mut desk = NetBuilder::new();
+        let bell = desk.place::<u32>("Bell");
+        desk.seed(bell, [1]);
+        desk.transition(
+            "Ping",
+            (TakeArc::new(bell).named("bell"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .inline()
+        .timing(Timing::after(Duration::from_secs(10)));
+        let mut b = NetBuilder::new();
+        b.clock(Clock::simulated(nine()).rate(1.0).source(hand.clone()));
+        b.subnet_place("Desk", desk.build().expect("a desk"));
+        let mut app = bar_app_on_net(b.build().expect("a shop"), ViewMode::Interactive);
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(
+            line.starts_with(
+                "waiting: waits for the clock: transition \"Ping\" is due to fire at \
+                 2027-01-15T08:00:10.000Z (in the net of the subnet place \"Desk\")   fired: 0   "
+            ),
+            "{line}"
+        );
+        hand.move_on(Duration::from_secs(10));
+        app.update();
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        assert!(line.starts_with("fired: 0   "), "Ping can launch: {line}");
     }
 
     /// A launch of the net's choice is one call of the net, which chooses
