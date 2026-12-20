@@ -501,10 +501,10 @@ impl Plugin for RenderPlugin {
                 draw_reserved,
                 (light_holders.after(controls::hover), draw_held_marks).chain(),
                 count_holders,
-                mark_still_running.after(attach_transition_visuals),
+                mark_not_returned.after(attach_transition_visuals),
                 mark_due
                     .after(attach_transition_visuals)
-                    .after(mark_still_running),
+                    .after(mark_not_returned),
             )
                 .after(MirrorSystems::Refresh)
                 .after(history_view::follow_tokens),
@@ -2786,11 +2786,12 @@ fn draw_outer_flashes(
     }
 }
 
-/// The words under the box of a transition whose abandoned function runs.
-pub(crate) const STILL_RUNNING: &str = "still running";
+/// The words under the box of a transition whose abandoned function has
+/// not returned.
+pub(crate) const NOT_RETURNED: &str = "not returned";
 
 /// How far outside a transition's box the outline of one whose abandoned
-/// function runs is drawn: outside the legend's lit outline.
+/// function has not returned is drawn: outside the legend's lit outline.
 pub(crate) const ABANDONED_GROW: f32 = 8.0;
 /// How far inside a transition's box the outermost line of the outline of
 /// one that is waiting is drawn, and how many lines, a unit apart, make the
@@ -3094,10 +3095,10 @@ fn count_holders(
     }
 }
 
-/// The words [`STILL_RUNNING`] under a transition's box, a child of its
-/// entity, while its abandoned function runs.
+/// The words [`NOT_RETURNED`] under a transition's box, a child of its
+/// entity, while its abandoned function has not returned.
 #[derive(Component, Debug)]
-pub(crate) struct StillRunningMark;
+pub(crate) struct NotReturnedMark;
 
 /// The line `due 06:30` under the box of a timed transition that waits for
 /// the clock, a child of its entity, while it waits.
@@ -3107,7 +3108,7 @@ pub(crate) struct DueMark;
 /// Puts `due 06:30` ([`crate::clock::due_words`]) under the box of every
 /// transition of the canvas or of a pane (the side panel's, an inner
 /// window's) that waits for the clock, drawn waiting and not yet due by the
-/// clock's reading, where `still running` goes, or under it where that is
+/// clock's reading, where `not returned` goes, or under it where that is
 /// there too; nothing for one that is due. None for one hidden in a closed
 /// group, nor while the canvas's drawing, or the pane, follows the history.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -3128,8 +3129,8 @@ fn mark_due(
         Some(within) => abandoned.transitions(&within),
         None => Vec::new(),
     };
-    // A pane's net, its functions still running and its layout, while it
-    // does not follow the history.
+    // A pane's net, its abandoned functions that have not returned and its
+    // layout, while it does not follow the history.
     let of_pane = |root: Entity| {
         let pane = panes.get(root).ok()?;
         let view = pane.built()?;
@@ -3171,7 +3172,7 @@ fn mark_due(
                     .filter(|due| *due > reading)
                     .map(|due| crate::clock::due_words(due, reading))
             });
-        // Where `still running` goes, or a row under it while it is there.
+        // Where `not returned` goes, or a row under it while it is there.
         let below = -(layout.transition_size.y / 2.0 + 0.6 * ROW_FONT + 4.0)
             - if running { 1.2 * ROW_FONT } else { 0.0 };
         let mark =
@@ -3214,8 +3215,8 @@ pub(crate) fn due_colour(palette: &Palette) -> Color {
 }
 
 /// An outline in the failure colour around the box of every transition of
-/// the canvas whose abandoned function runs, for as long as it runs: until
-/// it returns, the net launches nothing (DESIGN §5). Around a closed
+/// the canvas whose abandoned function has not returned, until it returns:
+/// till then the net launches nothing (DESIGN §5). Around a closed
 /// group's box for one hidden in it; none while the drawing follows the
 /// history, the function being a live thing.
 #[allow(clippy::too_many_arguments)]
@@ -3284,14 +3285,14 @@ pub(crate) fn abandoned_outline<G: GizmoConfigGroup>(
     }
 }
 
-/// Puts [`STILL_RUNNING`] under the box of every transition of the canvas
-/// or of a pane whose abandoned function runs, in the failure colour, and
-/// takes it away when the function returns; none for a transition hidden
-/// in a closed group, nor while the canvas's drawing, or the pane, follows
-/// the history. The box's rows are sized once for the whole net, so the
-/// words go under it, not in it.
+/// Puts [`NOT_RETURNED`] under the box of every transition of the canvas
+/// or of a pane whose abandoned function has not returned, in the failure
+/// colour, and takes it away when the function returns; none for a
+/// transition hidden in a closed group, nor while the canvas's drawing, or
+/// the pane, follows the history. The box's rows are sized once for the
+/// whole net, so the words go under it, not in it.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn mark_still_running(
+fn mark_not_returned(
     mut commands: Commands,
     abandoned: Res<Abandoned>,
     inner: InnerNets,
@@ -3300,10 +3301,10 @@ fn mark_still_running(
     source: DrawingSource,
     (panes, folds): (Query<&Pane>, Option<Res<crate::pane_history::PaneFolds>>),
     transitions: Query<(Entity, &TransitionView, Option<&Children>, Option<&InPane>)>,
-    mut marks: Query<(&mut TextColor, &mut Transform), With<StillRunningMark>>,
+    mut marks: Query<(&mut TextColor, &mut Transform), With<NotReturnedMark>>,
 ) {
-    // The functions still running and the layout, of the canvas's net or
-    // of a pane's.
+    // The abandoned functions that have not returned and the layout, of the
+    // canvas's net or of a pane's.
     let canvas = match Within::canvas(inner.get()) {
         Some(within) if !source.follows_history() => abandoned.transitions(&within),
         _ => Vec::new(),
@@ -3342,13 +3343,13 @@ fn mark_still_running(
         match (wanted, mark) {
             (true, None) => {
                 commands.spawn((
-                    Text2d::new(STILL_RUNNING),
+                    Text2d::new(NOT_RETURNED),
                     TextFont::from_font_size(ROW_FONT),
                     TextColor(colour),
                     Transform::from_xyz(0.0, below, 1.0),
-                    StillRunningMark,
+                    NotReturnedMark,
                     ChildOf(entity),
-                    Name::new("transition still running"),
+                    Name::new("transition not returned"),
                 ));
             }
             (false, Some(mark)) => commands.entity(mark).despawn(),
@@ -4664,8 +4665,8 @@ mod tests {
             .collect()
     }
 
-    /// The outline of a transition whose abandoned function runs: two
-    /// closed rectangles in the colour given, outside its box.
+    /// The outline of a transition whose abandoned function has not
+    /// returned: two closed rectangles in the colour given, outside its box.
     #[test]
     fn an_abandoned_functions_transition_is_outlined_outside_its_box() {
         let (centre, size) = (Vec2::new(10.0, -5.0), Vec2::new(80.0, 40.0));
@@ -4707,11 +4708,11 @@ mod tests {
         );
     }
 
-    /// `still running` stands under the box of a transition of the canvas
-    /// while its abandoned function runs, in the failure colour, and goes
-    /// once it returns.
+    /// `not returned` stands under the box of a transition of the canvas
+    /// while its abandoned function has not returned, in the failure
+    /// colour, and goes once it returns.
     #[test]
-    fn still_running_stands_under_the_box_while_the_function_runs() {
+    fn not_returned_stands_under_the_box_until_the_function_returns() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
@@ -4751,12 +4752,12 @@ mod tests {
                 activate_tween: Duration::ZERO,
             })
             .init_resource::<Theme>()
-            .add_systems(Update, mark_still_running.after(MirrorSystems::Refresh));
+            .add_systems(Update, mark_not_returned.after(MirrorSystems::Refresh));
         app.update();
         let marks = |app: &mut App| {
             let mut query = app
                 .world_mut()
-                .query_filtered::<(&Text2d, &TextColor, &ChildOf), With<StillRunningMark>>();
+                .query_filtered::<(&Text2d, &TextColor, &ChildOf), With<NotReturnedMark>>();
             query
                 .iter(app.world())
                 .map(|(text, colour, parent)| (text.0.clone(), colour.0, parent.parent()))
@@ -4776,7 +4777,7 @@ mod tests {
         let failed = app.world().resource::<Theme>().palette().transition_failed;
         assert_eq!(
             marks(&mut app),
-            [(STILL_RUNNING.to_string(), failed, box_of)]
+            [("not returned".to_string(), failed, box_of)]
         );
 
         gate.store(true, Ordering::SeqCst);
@@ -6495,11 +6496,11 @@ mod tests {
 
     /// A net drawn in a pane, here the side panel's view of a net a token
     /// carries, is drawn as the canvas draws its net: its caption under it,
-    /// a transition that is enabled and not launching waiting, and `still
-    /// running` under the box of a transition whose abandoned function
-    /// runs; the canvas's net, with a selector, has its own caption.
+    /// a transition that is enabled and not launching waiting, and `not
+    /// returned` under the box of a transition whose abandoned function has
+    /// not returned; the canvas's net, with a selector, has its own caption.
     #[test]
-    fn a_net_in_a_pane_has_its_caption_its_waiting_look_and_its_still_running_mark() {
+    fn a_net_in_a_pane_has_its_caption_its_waiting_look_and_its_not_returned_mark() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6547,7 +6548,7 @@ mod tests {
         let mut shop = shop.build().expect("the shop builds");
         shop.fire_with(dry, petritype::Launch::WAIT)
             .expect("Dry launches");
-        assert_eq!(shop.abandoned().len(), 1, "Dry's function runs on");
+        assert_eq!(shop.abandoned().len(), 1, "Dry's function has not returned");
         // The jobs come once Dry has timed out, which Glaze would outrank.
         shop.put(jobs, 1);
         shop.put(jobs, 2);
@@ -6575,7 +6576,7 @@ mod tests {
             .expect("the panel's pane");
         let world = app.world_mut();
         world.run_system_once(attach_caption_visuals).unwrap();
-        world.run_system_once(mark_still_running).unwrap();
+        world.run_system_once(mark_not_returned).unwrap();
         let mut captions = world.query_filtered::<(&Text2d, Option<&InPane>), With<NetCaption>>();
         let mut found: Vec<_> = captions
             .iter(world)
@@ -6603,12 +6604,12 @@ mod tests {
         };
         assert_eq!(state(wash), TransitionState::Waiting, "outranked by Glaze");
         assert_eq!(state(glaze), TransitionState::Enabled);
-        let mut marks = world.query_filtered::<(&Text2d, &ChildOf), With<StillRunningMark>>();
+        let mut marks = world.query_filtered::<(&Text2d, &ChildOf), With<NotReturnedMark>>();
         let marks: Vec<_> = marks
             .iter(world)
             .map(|(text, parent)| (text.0.clone(), parent.parent()))
             .collect();
-        assert_eq!(marks, [(STILL_RUNNING.to_string(), boxes[&dry])]);
+        assert_eq!(marks, [("not returned".to_string(), boxes[&dry])]);
         gate.store(true, Ordering::SeqCst);
     }
 

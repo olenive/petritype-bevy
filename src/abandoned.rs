@@ -1,8 +1,9 @@
-//! The functions the engine abandoned that still run, which the viewer
-//! says for as long as they run (DESIGN §5). A firing past its transition's
-//! real-time limit fails, and one cancelled, and a transition function
-//! still running then is abandoned: until it returns, the net and every net
-//! inside it launch nothing, and a reset does not lift that.
+//! The functions the engine abandoned that have not returned, which the
+//! viewer says until they return (DESIGN §5). A firing past its
+//! transition's real-time limit fails, and one cancelled, and a transition
+//! function that has not returned then is abandoned, whether its thread
+//! called it or not: until it returns, the net and every net inside it
+//! launch nothing, and a reset does not lift that.
 //!
 //! [`Abandoned`] keeps them, read each frame from the outer net and the
 //! nets inside it ([`track`]), each with why its firing ended and when it
@@ -70,7 +71,8 @@ impl Within {
     }
 }
 
-/// A function the engine abandoned that still runs, as the viewer says it.
+/// A function the engine abandoned that has not returned, as the viewer
+/// says it.
 #[derive(Debug, Clone, PartialEq)]
 struct Running {
     within: Within,
@@ -151,8 +153,8 @@ impl Read {
     }
 }
 
-/// The functions the engine abandoned that still run, and what the status
-/// line says for a moment when one returns.
+/// The functions the engine abandoned that have not returned, and what the
+/// status line says for a moment when one returns.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct Abandoned {
     /// The one the net names first, first.
@@ -179,22 +181,22 @@ impl Abandoned {
     }
 
     /// Whether the net refuses every launch while a function it abandoned
-    /// runs, as far as the viewer knows.
+    /// has not returned, as far as the viewer knows.
     pub(crate) fn refusing(&self) -> bool {
         !self.running.is_empty()
     }
 
-    /// What the status line says while a function the engine abandoned
-    /// runs, `now` the net's clock's reading: `launches refused: Dry ran out of
-    /// time (limit 0.05 s), and its function is still running, 12 s`, or
-    /// `... Dry was cancelled, ...`, the time counted from its launch;
-    /// ` in Depot/#17/cabin` after the name for one in a net inside;
+    /// What the status line says while a function the engine abandoned has
+    /// not returned, `now` the net's clock's reading: `launches refused: Dry
+    /// ran out of time (limit 0.05 s), and its function has not returned,
+    /// 12 s`, or `... Dry was cancelled, ...`, the time counted from its
+    /// launch; ` in Depot/#17/cabin` after the name for one in a net inside;
     /// ` (and 2 more)` with several. Where the net does not say why or
     /// when, the words are true either way and no time is said.
     pub(crate) fn standing(&self, now: LaunchTime) -> Option<String> {
         let first = self.running.first()?;
         let mut line = format!(
-            "launches refused: {}{} {}, and its function is still running",
+            "launches refused: {}{} {}, and its function has not returned",
             first.name,
             first.within.words(),
             ended_words(first.kind, first.limit)
@@ -238,26 +240,22 @@ impl Abandoned {
     }
 
     /// What the tooltip and the inspector say of `transition` of the net
-    /// in `within` while its abandoned function runs: `ran out of time
-    /// (limit 0.05 s); its function is still running`, or `was cancelled;
-    /// ...`.
-    pub(crate) fn still_running(
-        &self,
-        within: &Within,
-        transition: TransitionId,
-    ) -> Option<String> {
+    /// in `within` while its abandoned function has not returned: `ran out
+    /// of time (limit 0.05 s); its function has not returned`, or `was
+    /// cancelled; ...`.
+    pub(crate) fn not_returned(&self, within: &Within, transition: TransitionId) -> Option<String> {
         let running = self
             .running
             .iter()
             .find(|each| each.within == *within && each.transition == Some(transition))?;
         Some(format!(
-            "{}; its function is still running",
+            "{}; its function has not returned",
             ended_words(running.kind, running.limit)
         ))
     }
 
     /// The transitions of the net in `within` whose abandoned functions
-    /// run.
+    /// have not returned.
     pub(crate) fn transitions(&self, within: &Within) -> Vec<TransitionId> {
         self.running
             .iter()
@@ -584,10 +582,10 @@ pub(crate) fn track(
     abandoned.update(now, read);
 }
 
-/// Reads a net in process: nothing when it launches, since nothing then
-/// still runs; otherwise every function abandoned in it and in every net
-/// inside it, the one its refusal names first, and that one alone of a
-/// net it replaced, which no list holds.
+/// Reads a net in process: nothing when it launches, since every function
+/// it abandoned has then returned; otherwise every one abandoned in it and
+/// in every net inside it, the one its refusal names first, and that one
+/// alone of a net it replaced, which no list holds.
 fn read_local(net: &Net) -> Read {
     let mut read = Read {
         local: true,
@@ -926,7 +924,7 @@ mod tests {
     /// far, counted from its launch, whether or not the viewer saw it end.
     /// Several are said by the first and a count; a return is said for a
     /// moment, with the time from its launch, and the net launches again
-    /// once none runs.
+    /// once every one has returned.
     #[test]
     fn a_function_is_said_by_why_with_its_time_from_its_launch_and_when_it_returns() {
         let mut abandoned = Abandoned::default();
@@ -934,8 +932,8 @@ mod tests {
         assert_eq!(
             abandoned.standing(at(5_000)).as_deref(),
             Some(
-                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
-                 running, 5.0 s"
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function has not \
+                 returned, 5.0 s"
             ),
             "counted from its launch, at the first read too"
         );
@@ -951,8 +949,8 @@ mod tests {
         assert_eq!(
             abandoned.standing(at(13_500)).as_deref(),
             Some(
-                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
-                 running, 12 s"
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function has not \
+                 returned, 12 s"
             )
         );
         let mut glaze = dry(Within::Inner("Kiln".to_string()), 7, 1_100);
@@ -966,22 +964,22 @@ mod tests {
         assert_eq!(
             abandoned.standing(at(1_600)).as_deref(),
             Some(
-                "launches refused: Glaze in Kiln was cancelled, and its function is still \
-                 running, 0.5 s (and 1 more)"
+                "launches refused: Glaze in Kiln was cancelled, and its function has not \
+                 returned, 0.5 s (and 1 more)"
             ),
             "the one the net names first, first"
         );
         assert_eq!(
             abandoned
-                .still_running(&Within::Outer, TransitionId::new(0))
+                .not_returned(&Within::Outer, TransitionId::new(0))
                 .as_deref(),
-            Some("ran out of time (limit 0.05 s); its function is still running")
+            Some("ran out of time (limit 0.05 s); its function has not returned")
         );
         assert_eq!(
             abandoned
-                .still_running(&Within::Inner("Kiln".to_string()), TransitionId::new(0))
+                .not_returned(&Within::Inner("Kiln".to_string()), TransitionId::new(0))
                 .as_deref(),
-            Some("was cancelled; its function is still running")
+            Some("was cancelled; its function has not returned")
         );
         assert_eq!(
             abandoned.transitions(&Within::Outer),
@@ -992,7 +990,7 @@ mod tests {
         assert_eq!(
             abandoned.returned_note(),
             Some("Dry's function returned after 0.6 s"),
-            "Glaze still runs: the net does not launch yet"
+            "Glaze has not returned: the net does not launch yet"
         );
         abandoned.update(at(2_000), local(vec![]));
         assert_eq!(
@@ -1015,7 +1013,7 @@ mod tests {
             abandoned.standing(at(9_000)).as_deref(),
             Some(
                 "launches refused: Dry ran out of time (limit 0.05 s) or was cancelled, and its \
-                 function is still running"
+                 function has not returned"
             )
         );
     }
@@ -1047,7 +1045,7 @@ mod tests {
             abandoned.standing(at(300)).as_deref(),
             Some(
                 "launches refused: Dry in Kiln ran out of time (limit 0.05 s), and its function \
-                 is still running, 0.2 s (and 2 more)"
+                 has not returned, 0.2 s (and 2 more)"
             ),
             "the one the net names first"
         );
@@ -1066,7 +1064,7 @@ mod tests {
             fresh.standing(at(500)).as_deref(),
             Some(
                 "launches refused: Fire in a net a reset replaced ran out of time or was \
-                 cancelled, and its function is still running"
+                 cancelled, and its function has not returned"
             )
         );
         assert!(fresh.transitions(&Within::Outer).is_empty());
@@ -1088,8 +1086,8 @@ mod tests {
         assert_eq!(
             abandoned.standing(at(1_000)).as_deref(),
             Some(
-                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
-                 running, 0.9 s (and 1 more)"
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function has not \
+                 returned, 0.9 s (and 1 more)"
             ),
             "learned of from a state, counted from its launch"
         );
@@ -1099,12 +1097,12 @@ mod tests {
         assert_eq!(
             abandoned.returned_note(),
             Some("Dry's function returned after 0.3 s"),
-            "and others still run"
+            "and others have not returned"
         );
         assert_eq!(
             abandoned.standing(at(1_200)).as_deref(),
             Some(
-                "launches refused: Dry was cancelled, and its function is still running, 1.0 s \
+                "launches refused: Dry was cancelled, and its function has not returned, 1.0 s \
                  (and 1 more)"
             )
         );
@@ -1206,8 +1204,8 @@ mod tests {
             .expect("said");
         assert!(
             line.starts_with(
-                "launches refused: Dry ran out of time (limit 0.05 s), and its function is still \
-                 running, "
+                "launches refused: Dry ran out of time (limit 0.05 s), and its function has not \
+                 returned, "
             ) && line.ends_with(" s"),
             "{runtime}: why, as the net says, and its time from its launch: {line}"
         );

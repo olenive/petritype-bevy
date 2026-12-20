@@ -823,7 +823,7 @@ pub(crate) struct Mirror {
     pub(crate) running: bool,
     pub(crate) progress: wire::Progress,
     /// The net's own firings whose functions the engine abandoned and which
-    /// still run: as the last state gave them, less those told returned
+    /// have not returned: as the last state gave them, less those told returned
     /// since (protocol §5, §6.3).
     pub(crate) abandoned: Vec<AbandonedFiring>,
     /// The capacity in threads and what of it is in use: as the last state
@@ -3136,8 +3136,8 @@ impl Mirror {
             // A try failed and another follows: the firing keeps its tokens
             // and its room, out of flight, and waits between tries, its
             // tokens drawn where they stood, held, as a reservation's are.
-            // Its function, timed out and running on, is abandoned until it
-            // returns.
+            // Its function, out of time and not returned, is abandoned until
+            // it returns.
             Notification::TryFailed {
                 firing,
                 transition,
@@ -6156,7 +6156,7 @@ mod tests {
         assert_eq!(ids(&mirror, 0), [1], "its token back");
         assert_eq!(mirror.abandoned.len(), 1, "nothing abandoned");
 
-        // Out of time, its function still running: listed at once, with
+        // Out of time, its function not returned: listed at once, with
         // why and its launch, and its token held.
         let mut launch = take(4, "1");
         launch["launched_at"] = json!("2026-12-08T10:00:00.000Z");
@@ -6334,7 +6334,7 @@ mod tests {
     /// A try that fails while tries remain keeps its firing, between tries:
     /// out of flight, its token taken drawn where it stood and the token it
     /// reads held by it as between tries. A try out of time whose function
-    /// runs on is listed abandoned until its return, which frees nothing the
+    /// has not returned is listed abandoned until its return, which frees nothing the
     /// firing still holds; its next try's launch holds them as in flight
     /// again, and its landing lets them go. Each is told as the core's
     /// event, and moves the version.

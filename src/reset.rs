@@ -120,8 +120,8 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 /// nowhere. The new net keeps its record of events for the mirror
 /// ([`Net::record_events`]), and two things go on in it, as at a runner's
 /// reset: its firing ids follow the old net's
-/// ([`Net::continue_firing_ids`]), and a function still running, one the
-/// old net abandoned, keeps the new one from launching until it returns
+/// ([`Net::continue_firing_ids`]), and a function the old net abandoned
+/// that has not returned keeps the new one from launching until it returns
 /// ([`Net::continue_abandoned`]). The new net is given a spawner next
 /// where its factory gave it none
 /// ([`give_spawner`](crate::run::give_spawner)).

@@ -1657,7 +1657,8 @@ fn style_buttons(
         };
         let dim = match button {
             ControlButton::Reset => reset_off,
-            // The net launches nothing while a function it abandoned runs.
+            // The net launches nothing while a function it abandoned has not
+            // returned.
             ControlButton::Fire
             | ControlButton::Step
             | ControlButton::RepeatFire
@@ -1775,13 +1776,12 @@ fn update_status(
 
 /// What the status line says, `filter` the token filter's text while one
 /// is active, and `notes` what it says before the counts, in order: a
-/// function the engine abandoned that still runs, one that just went wrong
-/// as it ended, one that just returned, the outer firing that just touched
-/// the inner net the canvas
-/// shows, a press of a control the net did nothing for or refused
-/// (`Change: Change is not enabled`, DESIGN §3.11) or whose firing failed,
-/// a launch a net in process refused whatever it would launch, and what
-/// such a net waits for (DESIGN §5). While the canvas
+/// function the engine abandoned that has not returned, one that just went
+/// wrong as it ended, one that just returned, the outer firing that just
+/// touched the inner net the canvas shows, a press of a control the net did
+/// nothing for or refused (`Change: Change is not enabled`, DESIGN §3.11) or
+/// whose firing failed, a launch a net in process refused whatever it would
+/// launch, and what such a net waits for (DESIGN §5). While the canvas
 /// shows an inner net its firings are counted inner and outer, `fired: 3
 /// inner | 5 outer`. Beside the count, the note the transition function of
 /// the last landing handed back, `landed`, as text: `fired: 3   note: held
@@ -2118,7 +2118,7 @@ pub(crate) fn hover(
         let still = |id| {
             within
                 .as_ref()
-                .and_then(|within| abandoned.still_running(within, id))
+                .and_then(|within| abandoned.not_returned(within, id))
         };
         Some((
             cursor,
@@ -2192,7 +2192,8 @@ fn project_tip(
     }
 }
 
-/// What Reset's tooltip adds while a function the engine abandoned runs.
+/// What Reset's tooltip adds while a function the engine abandoned has not
+/// returned.
 pub(crate) const RESET_KEEPS_REFUSING: &str = "a reset does not lift this";
 
 /// Over a button of the bar that answers to a key, once the pointer has
@@ -2771,13 +2772,11 @@ pub(crate) fn holds_counts(name: &str, peek: &Peek) -> String {
 
 /// What the tooltip says of a transition: its name; its state
 /// ([`state_line`]), unless the drawing follows the history; `still`,
-/// while its abandoned function
-/// runs (`ran out of time (limit 0.05 s) or was cancelled; its function is
-/// still running`); then a
-/// line for each row its box has under
-/// the name, in the box's order, starting with what the row shows and
-/// saying what it is (`x3: auto-concurrency, up to 3 firings in flight at
-/// once`), as petritype-dot's tooltip does.
+/// while its abandoned function has not returned (`ran out of time (limit
+/// 0.05 s) or was cancelled; its function has not returned`); then a line
+/// for each row its box has under the name, in the box's order, starting
+/// with what the row shows and saying what it is (`x3: auto-concurrency,
+/// up to 3 firings in flight at once`), as petritype-dot's tooltip does.
 pub(crate) fn transition_tip(
     summary: Option<&TransitionSummary>,
     state: Option<String>,
@@ -3369,11 +3368,11 @@ mod tests {
                 view.transition(cook).as_ref(),
                 Some(state_label(TransitionState::Failed).to_string()),
                 Some(
-                    "ran out of time (limit 0.05 s) or was cancelled; its function is still running"
+                    "ran out of time (limit 0.05 s) or was cancelled; its function has not returned"
                 ),
             ),
             "Cook\nfailed\n\
-             ran out of time (limit 0.05 s) or was cancelled; its function is still running\n\
+             ran out of time (limit 0.05 s) or was cancelled; its function has not returned\n\
              x3: auto-concurrency, up to 3 firings in flight at once\n\
              priority 5: holds back transitions of lower priority in this net\n\
              [hot]: guard, which must pass for the transition to be enabled",
@@ -4640,12 +4639,12 @@ mod tests {
             "the firing fails as the function the net is given: {seen:?}"
         );
         let abandoned = abandoned_of(&app);
-        assert_eq!(abandoned.len(), 1, "its function runs on");
+        assert_eq!(abandoned.len(), 1, "its function has not returned");
         assert_eq!(abandoned[0].kind, Some(FailureKind::TimedOut));
         assert_eq!(
             first_said(&mut app),
-            "launches refused: Dry ran out of time (limit 0.02 s), and its function is still \
-             running, 0.0 s"
+            "launches refused: Dry ran out of time (limit 0.02 s), and its function has not \
+             returned, 0.0 s"
         );
         gate.store(true, Ordering::SeqCst);
         update_until(&mut app, "the function's return", |app| {
@@ -5103,17 +5102,17 @@ mod tests {
         }
     }
 
-    /// While a function the engine abandoned runs, the status line says
-    /// so first, by why as the net says it, with its time counted from its
-    /// launch; Fire, Step, Repeat Fire and Activate are dim and say why;
-    /// Reset says it too, and that a reset does not lift it; and a reset
-    /// carries the line on, its launch, and so its time, kept. Once the
-    /// function returns, the line says so for a moment, and the buttons are
-    /// lit again. The net's clock is simulated and stands still, so that
-    /// the time said since the launch is the same whenever it is written.
-    /// Run twice, so that a timing it depends on would show.
+    /// While a function the engine abandoned has not returned, the status line
+    /// says so first, by why as the net says it, with its time counted from its
+    /// launch; Fire, Step, Repeat Fire and Activate are dim and say why; Reset
+    /// says it too, and that a reset does not lift it; and a reset carries the
+    /// line on, its launch, and so its time, kept. Once the function returns,
+    /// the line says so for a moment, and the buttons are lit again. The net's
+    /// clock is simulated and stands still, so that the time said since the
+    /// launch is the same whenever it is written. Run twice, so that a timing
+    /// it depends on would show.
     #[test]
-    fn an_abandoned_function_is_said_and_dims_the_launches_while_it_runs_across_a_reset() {
+    fn an_abandoned_function_is_said_and_dims_the_launches_until_it_returns_across_a_reset() {
         use crate::reset::{NetFactory, ResetNet};
         use crate::run::Executor;
         use bevy::time::TimeUpdateStrategy;
@@ -5152,7 +5151,7 @@ mod tests {
             app.world_mut().resource_mut::<Stepper>().request_fire();
             update_until(&mut app, "the time-out", |app| counts_of(app).failed == 1);
             let standing = "launches refused: Dry ran out of time (limit 0.02 s), and its \
-                            function is still running, ";
+                            function has not returned, ";
             // The net's clock stands still, so its time since the launch
             // is always nought.
             assert_eq!(

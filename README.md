@@ -671,25 +671,24 @@ net with a selector.
 
 Every transition has a real-time limit, counted from its firing's launch
 until its transition function returns, so the animation does not use it. A
-firing past it fails as any failure does. A function on a thread still
-running then is abandoned (an async function is stopped), and until it
-returns the net launches nothing, even after a reset: a Fire or a Step is
-refused and a mode goes back to idle. For as long as it runs the viewer
-says so: the transition is outlined in the failure colour with
-`still running` under it, in a pane too, the status line starts `launches
-refused: Dry ran out of time (limit 0.05 s) or was cancelled, and its
-function is still running, 12 s` (`ran past its net-time deadline` for
-one that had not landed by its net-time deadline), the controls that would
-launch (the legend's fire rows among them) are dim, say why and send
-nothing, and the tooltip and the inspector say the same; when it returns,
-the status line says so for a moment, and one that went wrong as it ended
-is a fault, logged as a warning and said first: `firing 1 of Dry: its
-abandoned function failed as it ended: panicked: ...`. A launch for which
-no thread can be had is refused too, and so is one of an async function
-with no executor to run it, or a wait for one that only the thread the
-viewer draws on could run, as in a browser; a Step that waits
-(`Executor::Blocking`) is refused before it launches anything wherever
-such a function is firable.
+firing past it fails as any failure does. A function on a thread that has
+not returned then is abandoned (an async function is stopped), and until
+it returns the net launches nothing, even after a reset: a Fire or a Step
+is refused and a mode goes back to idle. Until then the viewer says so:
+the transition is outlined in the failure colour with `not returned`
+under it, in a pane too, the status line starts `launches refused: Dry
+ran out of time (limit 0.05 s) or was cancelled, and its function has not
+returned, 12 s` (`ran past its net-time deadline` for one that had not
+landed by its net-time deadline), the controls that would launch (the
+legend's fire rows among them) are dim, say why and send nothing, and the
+tooltip and the inspector say the same; when it returns, the status line
+says so for a moment, and one that went wrong as it ended is a fault, logged
+as a warning and said first: `firing 1 of Dry: its abandoned function failed
+as it ended: panicked: ...`. A launch for which no thread can be had is
+refused too, and so is one of an async function with no executor to run it,
+or a wait for one that only the thread the viewer draws on could run, as in
+a browser; a Step that waits (`Executor::Blocking`) is refused before it
+launches anything wherever such a function is firable.
 A transition can be enabled and unable to launch, every token it would
 take being read by a firing in flight or carrying a net with one in
 flight; with nothing of the net's own in flight, the status line says
@@ -758,11 +757,11 @@ own events, drawn as a step's are.
   goes back to the last value sent, and while you type the bar's keys are
   off. A control that fires a transition is dim while it is not firable,
   held back by one of higher priority included (a press is still sent, and
-  the net says it did nothing or refuses it, `outranked`), and while a
-  function the net abandoned runs, when it sends nothing; one that launches
-  is lit only while its transition, switched on, has a firing reserved, and
-  one that cancels while it has one; a switch shows the transition's
-  switch; a read-only view dims every row and sends nothing.
+  the net says it did nothing or refuses it, `outranked`), and until a
+  function the net abandoned returns, when it sends nothing; one that
+  launches is lit only while its transition, switched on, has a firing
+  reserved, and one that cancels while it has one; a switch shows the
+  transition's switch; a read-only view dims every row and sends nothing.
   Resting on a row rings the place or transition it acts on, and resting on
   a node lights its rows. A press that fires is answered at its launch,
   its transition function running as a Fire's does, or refused with the

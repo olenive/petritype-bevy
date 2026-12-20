@@ -879,8 +879,8 @@ impl TransitionSummary {
 }
 
 /// A firing whose function the engine abandoned when the firing ran out of
-/// time, and which still runs (protocol §5, §6.3): while one does, the net
-/// launches nothing, nor does any net inside it.
+/// time, and which has not returned (protocol §5, §6.3): until it returns,
+/// the net launches nothing, nor does any net inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AbandonedFiring {
@@ -1828,7 +1828,7 @@ impl<'a> NetView<'a> {
     }
 
     /// The net's own firings whose functions the engine abandoned and which
-    /// still run, in the order they were abandoned: [`Net::abandoned`], or
+    /// have not returned, in the order they were abandoned: [`Net::abandoned`], or
     /// the remote net's `abandoned`, as its last state gave it, less those
     /// told returned since. A firing told failed out of time is listed once
     /// a state says it is (the connection reads one after such a failure);
@@ -3894,8 +3894,8 @@ mod tests {
         }
     }
 
-    /// A press refused while a function the engine abandoned still runs is
-    /// answered with the protocol's code, as a remote net answers it, and
+    /// A press refused while a function the engine abandoned has not
+    /// returned is answered with the protocol's code, as a remote net answers it, and
     /// the reader lists the firing as abandoned until the function returns.
     #[test]
     fn a_press_refused_while_a_function_runs_is_answered_with_the_protocols_code() {
@@ -5157,7 +5157,10 @@ mod tests {
             };
             met.push(NetError::FiringFailed(failed(&mut net, jam)));
             failed(&mut net, dawdle);
-            met.push(net.fire(dawdle).expect_err("Dawdle's function still runs"));
+            met.push(
+                net.fire(dawdle)
+                    .expect_err("Dawdle's function has not returned"),
+            );
 
             // Rise is due 300 seconds after it is enabled, on a clock that
             // stands still.

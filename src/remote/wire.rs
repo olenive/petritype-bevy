@@ -2156,7 +2156,7 @@ pub(crate) struct OutrankedBy {
 }
 
 /// A firing that holds a token or a net (protocol §5.3, §12.3): reserved,
-/// in flight, or its function, abandoned, still running.
+/// in flight, or abandoned, its function not returned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 pub(crate) struct Holder {
     /// The firing's id, in the net it is a firing of.
@@ -2432,7 +2432,7 @@ pub(crate) struct Progress {
     pub(crate) last_progress_at: Option<String>,
 }
 
-/// A firing whose function the engine abandoned, still running, as a
+/// A firing whose function the engine abandoned has not returned, as a
 /// state lists it (protocol §5, §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct AbandonedFiring {

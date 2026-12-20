@@ -240,7 +240,7 @@ struct PanelKey {
     /// included.
     state_line: Option<String>,
     /// What the panel says of a selected transition whose abandoned
-    /// function runs.
+    /// function has not returned.
     still: Option<String>,
     mode: RunMode,
     executor: Executor,
@@ -394,7 +394,7 @@ fn refresh_panel(
     let still = match selection {
         Selection::Transition(t) => within
             .as_ref()
-            .and_then(|within| abandoned.still_running(within, t)),
+            .and_then(|within| abandoned.not_returned(within, t)),
         _ => None,
     };
     let chosen = match selection {
@@ -2681,9 +2681,9 @@ mod tests {
     }
 
     /// A transition whose firing timed out says so under its state while
-    /// its abandoned function runs, and no more once it returns.
+    /// its abandoned function has not returned, and no more once it returns.
     #[test]
-    fn a_transition_says_its_function_still_runs_after_its_time_out() {
+    fn a_transition_says_its_function_has_not_returned_after_its_time_out() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
@@ -2733,7 +2733,7 @@ mod tests {
         app.insert_resource(Inspector { open: true });
         *app.world_mut().resource_mut::<Selection>() = Selection::Transition(dry);
         app.update();
-        let said = "ran out of time (limit 0.02 s); its function is still running".to_string();
+        let said = "ran out of time (limit 0.02 s); its function has not returned".to_string();
         assert!(!drawn_rows(&mut app).contains(&said));
 
         app.world_mut().resource_mut::<Stepper>().request_fire();

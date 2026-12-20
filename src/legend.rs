@@ -30,8 +30,8 @@
 //! `cancel` row while it has a firing reserved, each dim otherwise, and a
 //! press while dim is still sent (the net says it did nothing, or refuses
 //! it, `outranked` for one a transition of higher priority holds back),
-//! except while a function the engine abandoned runs: then every `fire`
-//! and `launch` row is dim, sends nothing, and says why on hover, as a dim
+//! except while a function the engine abandoned has not returned: then
+//! every `fire` and `launch` row is dim, sends nothing, and says why on hover, as a dim
 //! Step button does. A `fire` or `launch` row of a transition switched off
 //! says so on hover. A `switch` row's toggle shows the transition's switch; every
 //! other row is lit. In a read-only view every row is dim and nothing is
@@ -669,8 +669,8 @@ impl LegendActions<'_> {
 
     /// Asks the net to press the control of `row` with `value`, and notes
     /// an answer that comes at once. Nothing in a read-only view, nor for a
-    /// `fire` row while a function the engine abandoned runs, whose press
-    /// would be refused.
+    /// `fire` row while a function the engine abandoned has not returned,
+    /// whose press would be refused.
     fn send(&mut self, row: usize, value: Value) {
         if self.read_only() || self.refused(row) {
             return;
@@ -1024,8 +1024,8 @@ fn hover_rows(
 }
 
 /// Over a dim row the tooltip says why, where the viewer knows: over a
-/// `fire` or `launch` row while a function the engine abandoned runs, in
-/// the words of a dim Step button ([`Abandoned::standing`]), since the net
+/// `fire` or `launch` row while a function the engine abandoned has not
+/// returned, in the words of a dim Step button ([`Abandoned::standing`]), since the net
 /// launches nothing until the function returns; otherwise over a `fire` or
 /// `launch` row whose transition is switched off, that it is
 /// ([`switched_off_tip`]). Moving off hides it:
@@ -2602,11 +2602,11 @@ mod tests {
         );
     }
 
-    /// While a function the engine abandoned runs, a launch row is dim and
-    /// sends nothing, as a fire row is, though its transition has a firing
-    /// reserved: the net would refuse the launch.
+    /// While a function the engine abandoned has not returned, a launch row is
+    /// dim and sends nothing, as a fire row is, though its transition has a
+    /// firing reserved: the net would refuse the launch.
     #[test]
-    fn while_a_function_runs_on_a_launch_row_is_dim_and_sends_nothing() {
+    fn until_an_abandoned_function_returns_a_launch_row_is_dim_and_sends_nothing() {
         use crate::abandoned::Abandoned;
         use crate::gate::Gate;
         use petritype::Net;
@@ -3222,14 +3222,14 @@ mod tests {
         );
     }
 
-    /// While a function the engine abandoned runs, a `fire` row is dim,
-    /// sends nothing by widget or by key, since the net would refuse it,
-    /// and says why on hover in the words of a dim Step button; a row that
-    /// fires nothing still sends, and has no such tooltip. The net's clock
+    /// While a function the engine abandoned has not returned, a `fire` row
+    /// is dim, sends nothing by widget or by key, since the net would refuse
+    /// it, and says why on hover in the words of a dim Step button; a row
+    /// that fires nothing still sends, and has no such tooltip. The net's clock
     /// is simulated and stopped, so that the time the words count since the
     /// launch is the same whenever they are written.
     #[test]
-    fn while_a_function_runs_on_a_fire_row_sends_nothing_and_says_why_on_hover() {
+    fn until_an_abandoned_function_returns_a_fire_row_sends_nothing_and_says_why_on_hover() {
         use crate::abandoned::Abandoned;
         let mut state = five_kinds();
         state["abandoned"] = json!([{"firing": 3, "transition": "Change", "kind": "timed_out",

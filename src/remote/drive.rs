@@ -411,7 +411,7 @@ fn end(stepper: &mut Stepper, event: &NetEvent) {
 /// A refusal of a `fire`, a `step`, a `start` or a move of the clock: said
 /// on the status line in the net's words, as a net in process says it,
 /// and logged, one that refuses every launch, while a function the engine
-/// abandoned still runs or no thread can be had, as news and any other as
+/// abandoned has not returned or no thread can be had, as news and any other as
 /// a warning.
 pub(crate) fn refused(notes: &mut OuterNotes, code: &str, message: &str) {
     if matches!(code, "function_still_running" | "thread_unavailable") {

@@ -1662,7 +1662,7 @@ mod tests {
         started.wait();
         assert_eq!(seen(&mut views, &mut net), (1, false, 1), "in flight");
         assert_eq!(net.cancel_in_flight().len(), 1, "Board cancelled");
-        assert_eq!(net.abandoned().len(), 1, "its function runs on");
+        assert_eq!(net.abandoned().len(), 1, "its function has not returned");
         assert_eq!(
             seen(&mut views, &mut net),
             (0, true, 1),

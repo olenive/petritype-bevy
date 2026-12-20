@@ -1832,9 +1832,9 @@ never executes a control.
   `cancel` row while it has a firing reserved; a `switch` row's toggle
   shows the transition's switch, read from the net; every other row is
   lit. A press while dim is still sent and the net's refusal noted, except
-  while a function the engine abandoned runs: then a `fire` or `launch`
-  row is dim, sends nothing and says why on hover, as a dim Step does
-  (§5), and a `cancel` row is as ever. A `fire` or `launch` row of a
+  while a function the engine abandoned has not returned: then a `fire` or
+  `launch` row is dim, sends nothing and says why on hover, as a dim Step
+  does (§5), and a `cancel` row is as ever. A `fire` or `launch` row of a
   transition switched off says so on hover, `Load is switched off`. In a
   read-only view every row is dim and nothing is sent or typed. Resting on
   a row sets `Hovered` to its node and the canvas rings it
@@ -2988,10 +2988,10 @@ firing included (`<first>; then its transition function failed: ...`,
 **The real-time limit** (stage 3, step 4). A topology's transition says
 how its function runs, `runs` (`thread`, `inline` or `async`; another word
 is read as not said, with a warning), and its `real_time_limit`, and a
-state lists `abandoned`, the firings whose abandoned functions still run;
-the reader gives them, `None` where not said. A stopped async function's
-`failed` carries no `abandoned`, so nothing is listed. Each entry says why
-(`kind`) and when its firing launched. A `failed` with `abandoned:
+state lists `abandoned`, the firings whose abandoned functions have not
+returned; the reader gives them, `None` where not said. A stopped async
+function's `failed` carries no `abandoned`, so nothing is listed. Each entry
+says why (`kind`) and when its firing launched. A `failed` with `abandoned:
 true` adds the entry at once, with the launch its `launched` or the state
 gave, and no state is read. `function_returned` is a state notification:
 it moves the version, and at a port the other net's (§3.12), and drops
@@ -3004,7 +3004,7 @@ panicked: ...`. A `fire`, a `step` or a press refused
 `function_still_running`, `thread_unavailable`, `no_spawner` or
 `wait_would_block` (the last two from a Rust runtime whose host gave no
 executor, or one of the calling thread) is shown as any refused one; §5
-says what is shown while an abandoned function runs.
+says what is shown until an abandoned function returns.
 
 **Decided: in, then out.** A token is not drawn out of its transition
 while the tokens its firing took may still be on their way in. The
@@ -3090,18 +3090,18 @@ time, launches the tries due and logs an abandoned function that has
 returned, in the net and every net inside it, and the mirror draws the
 events. A failure stops a mode as any failure does; the viewer keeps
 the firings it launched to see one that a launching call ended, which
-`catch_up_deep` does not hand back. While an abandoned function runs, and when
-no thread can be had, every launch is refused: the status line says so in
-the library's words and a mode goes idle. A reset carries the old net's
-firing ids to the new net, and every function still running, which keeps
-the new net from launching until it returns, as at a runner's reset
+`catch_up_deep` does not hand back. Until an abandoned function returns, and
+when no thread can be had, every launch is refused: the status line says so
+in the library's words and a mode goes idle. A reset carries the old net's
+firing ids to the new net, and every function that has not returned, which
+keeps the new net from launching until it returns, as at a runner's reset
 (`continue_firing_ids`, `continue_abandoned`). The old net first cancels
 its firings in flight (`cancel_in_flight`), counted by `Generation`: a
-transition function on a thread runs on, abandoned, and an async function
-stops rather than keep the new net from launching for as long as it waits;
-the old net's events go with it. `Executor::Blocking`, which the tests use,
-waits for each transition function within the frame (`Launch::WAIT`), a
-press's included.
+transition function on a thread is abandoned until it returns, and an async
+function stops rather than keep the new net from launching for as long as it
+waits; the old net's events go with it. `Executor::Blocking`, which the
+tests use, waits for each transition function within the frame
+(`Launch::WAIT`), a press's included.
 
 **Async functions, in process** (2026-12-18). A net runs an async
 function as a task of the executor its program gave it (`Net::set_spawner`).
@@ -3123,9 +3123,10 @@ a mode, as every refusal, and a press answered `pressed` whose wait was
 refused says why with the control's label.
 
 **An abandoned function, shown** (the owner's decision, 2026-12-07).
-While one runs, in either source, the viewer says so until it returns
-(`abandoned.rs`): its transition outlined in the failure colour with
-`still running` under the box (whose rows are sized once per net), a
+Until one returns, in either source, the viewer says it has not returned
+(`abandoned.rs`), as both libraries do, since one its thread never called
+never runs: its transition outlined in the failure colour with `not
+returned` under the box (whose rows are sized once per net), a
 standing first note on the status line naming the first and counting the
 rest, the controls that would launch dim, saying why and sending nothing
 (the legend's `fire` rows too), and the tooltip and the inspector saying

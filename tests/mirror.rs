@@ -2395,7 +2395,7 @@ fn reset_mid_animation_leaves_nothing_moving() {
 /// A transition function still running at a reset hands its result to the
 /// net it was launched on, which the reset threw away: the new net never
 /// sees it. The firing is counted as discarded at the reset, and its
-/// function, still running, is an abandoned function of the new net, as at
+/// function, not returned, is an abandoned function of the new net, as at
 /// a runner's reset: the new net launches nothing until it returns, and
 /// logs its return, the one change it makes.
 #[test]
@@ -2444,7 +2444,7 @@ fn a_transition_function_returning_after_a_reset_is_discarded() {
     assert_eq!(
         net(&app).abandoned().len(),
         1,
-        "the function still runs, abandoned in the new net"
+        "the function has not returned, abandoned in the new net"
     );
     assert_eq!(app.world().resource::<Generation>().discarded(), 1);
     set_mode(&mut app, RunMode::Activate);

@@ -500,9 +500,9 @@ impl Stepper {
 /// How many resets there have been, and how many firings the nets they
 /// threw away still had in flight.
 ///
-/// A transition function running on a thread cannot be cancelled, so after
-/// a reset it still runs, and hands its result to the net it was launched
-/// on, which the reset threw away: nothing of it lands in the new net,
+/// A transition function on a thread cannot be cancelled, so after a reset
+/// it has not returned, and once it does it hands its result to the net it
+/// was launched on, which the reset threw away: nothing of it lands in the new net,
 /// which launches nothing until it returns. An async function the reset
 /// stops runs no more once the step it is in returns.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1074,7 +1074,7 @@ fn refused(mode: &mut RunMode, notes: &mut OuterNotes, error: &NetError, what: &
 }
 
 /// Whether the net refuses every launch, whatever would be chosen: while a
-/// function the engine abandoned still runs, in the net or a net inside
+/// function the engine abandoned has not returned, in the net or a net inside
 /// it, or a net it replaced at a reset (`NetError::FunctionStillRunning`),
 /// or when no thread can be had for a transition function
 /// (`NetError::ThreadUnavailable`).
