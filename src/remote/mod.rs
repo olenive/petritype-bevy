@@ -2836,6 +2836,15 @@ impl RemoteNet {
         }
     }
 
+    /// Takes the earliest instant anything is due in the tree, as an
+    /// `idle` or an `execution_stopped` told it, into the clock held.
+    fn tell_next_due(&mut self, next_due: Option<&str>) {
+        if let Some(clock) = &mut self.outer.mirror.clock {
+            clock.next_due = next_due.and_then(crate::clock::parse);
+            self.revision += 1;
+        }
+    }
+
     /// Handles a notification: the ones that move no version whenever
     /// they come, the state ones of the loaded net by the version rule, and
     /// a `nested` by the inner net it is about (`inner`).
@@ -2852,15 +2861,6 @@ impl RemoteNet {
     /// `heartbeat`, whatever it names, over any transport: it counts what
     /// is reserved and in flight, says nothing of an answer owed, and is
     /// kept as the last heartbeat.
-    /// Takes the earliest instant anything is due in the tree, as an
-    /// `idle` or an `execution_stopped` told it, into the clock held.
-    fn tell_next_due(&mut self, next_due: Option<&str>) {
-        if let Some(clock) = &mut self.outer.mirror.clock {
-            clock.next_due = next_due.and_then(crate::clock::parse);
-            self.revision += 1;
-        }
-    }
-
     fn on_notification(&mut self, notification: Notification) {
         if ends_busy(&notification) && self.busy {
             self.end_busy();
@@ -4212,6 +4212,37 @@ mod tests {
             Some(&super::TokenValue::Text(
                 "Vehicle { name: \"Bus 1\", aboard: 4 }".into()
             ))
+        );
+    }
+
+    /// The first line of code after the doc comment of this file in which a
+    /// line begins with `opening`: the item rustdoc gives it to.
+    fn documented(opening: &str) -> &'static str {
+        let source = include_str!("mod.rs");
+        let at = source
+            .find(&format!("/// {opening}"))
+            .unwrap_or_else(|| panic!("no doc line begins {opening:?}"));
+        source[at..]
+            .lines()
+            .map(str::trim_start)
+            .find(|line| !line.starts_with("///"))
+            .expect("an item after it")
+    }
+
+    /// Each of the notification handlers' doc comments sits on the function
+    /// it is about, where rustdoc shows it.
+    #[test]
+    fn the_notification_handlers_are_documented_where_they_are_declared() {
+        assert!(
+            documented("Handles a notification: ").starts_with("fn on_notification("),
+            "{}",
+            documented("Handles a notification: ")
+        );
+        assert!(
+            documented("Takes the earliest instant anything is due")
+                .starts_with("fn tell_next_due("),
+            "{}",
+            documented("Takes the earliest instant anything is due")
         );
     }
 
