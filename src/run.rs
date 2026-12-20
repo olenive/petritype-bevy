@@ -1042,11 +1042,12 @@ pub(crate) fn move_clock(
     }
 }
 
-/// Whether the net waits for a clock that moves ([`Net::waiting`] says
-/// [`petritype::WAITS_FOR_CLOCK`], on the real clock or a simulated one at
-/// a rate above 0): not at rest, since what it waits for comes by itself.
+/// Whether the net waits for a clock that moves: on the real clock or a
+/// simulated one at a rate above 0, a run of it at rest would sleep for
+/// what is due later ([`Net::waiting_for_clock`]), a firing reserved beside
+/// it or not. Not at rest, since what it waits for comes by itself.
 pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
-    net.clock_rate() != Some(0.0) && net.waiting().as_deref() == Some(petritype::WAITS_FOR_CLOCK)
+    net.clock_rate() != Some(0.0) && net.waiting_for_clock().is_some()
 }
 
 /// A launch of the net's choice that the net refused, which it would
