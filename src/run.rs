@@ -670,8 +670,9 @@ fn stopping(firing: &Firing) -> Option<FiringFailed> {
 /// failure stops the core's drivers: its tokens are back where they were,
 /// and the net would choose it again; but not one whose failure switched
 /// its transition off. A press's firing that fails leaves the mode
-/// as it is and says so on the status line, with the control's label, as
-/// a press refused does. The note, and Repeat Fire's stop, wait until the
+/// as it is and says so on the status line, with the control's label and
+/// its transition by name ([`by_name`](crate::reader::by_name)), as a
+/// press refused does. The note, and Repeat Fire's stop, wait until the
 /// failure is drawn, once the tokens its firing took are in
 /// ([`HeldFailures`]); Activate stops at once.
 pub(crate) fn catch_up(
@@ -703,7 +704,7 @@ pub(crate) fn catch_up(
             held.note_press(
                 firing.id(),
                 firing.transition(),
-                format!("{label}: {failed}"),
+                format!("{label}: {}", crate::reader::by_name(&failed.to_string())),
             );
         }
         false

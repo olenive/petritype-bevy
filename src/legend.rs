@@ -2405,6 +2405,55 @@ mod tests {
         }
     }
 
+    /// A press whose firing fails names its transition on the status line
+    /// as a press refused does, by its name alone, never by its id: `Serve`
+    /// is the net's second transition, `TransitionId(1)`, and the note says
+    /// `transition "Serve" failed: ...` with the error whole.
+    #[test]
+    fn a_press_whose_firing_fails_names_its_transition_as_a_refusal_does() {
+        let mut b = NetBuilder::new();
+        let queue = b.place::<String>("Queue");
+        let served = b.place::<String>("Served");
+        b.seed(queue, ["Ada".to_string()]);
+        b.transition(
+            "Tidy",
+            (TakeArc::new(served).named("car"),),
+            (),
+            |_: Lent<String>| (),
+        );
+        let serve = b
+            .transition(
+                "Serve",
+                (TakeArc::new(queue).named("car"),),
+                (served.named("served"),),
+                |_: Lent<String>| {
+                    Err::<(String,), _>(std::io::Error::other("the till is shut; try later"))
+                },
+            )
+            .id();
+        assert_eq!(serve, TransitionId::new(1));
+        b.control(Control::fire("serve", "Serve now", serve));
+        let net = b.build().expect("the queue builds");
+        let mut app = legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        );
+
+        press(&mut app, LegendWidget::Press(0));
+        for _ in 0..10 {
+            if note(&app).is_some() {
+                break;
+            }
+            app.update();
+        }
+        let said = "Serve now: transition \"Serve\" failed: the till is shut; try later";
+        assert_eq!(note(&app).as_deref(), Some(said));
+        app.update();
+        assert!(status(&mut app).starts_with(said), "{}", status(&mut app));
+    }
+
     /// A launch control is drawn with the widget of its kind, lit while its
     /// transition has a firing reserved and dim otherwise. Pressed with
     /// nothing reserved, the net refuses it in the library's words, said
