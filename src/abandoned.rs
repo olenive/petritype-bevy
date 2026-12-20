@@ -443,7 +443,7 @@ impl LateError {
 /// ([`RemoteNet::late_errors`](crate::remote::RemoteNet::late_errors)).
 /// Each is logged as a warning, and the status line says the last for
 /// [`OUTER_NOTE_DURATION`]. A return that went well tells nothing here.
-/// After the mirror's last drain of the frame.
+/// After the mirror's last drain of each frame, the first's included.
 pub(crate) fn tell_late(inner: InnerNets, mut abandoned: ResMut<Abandoned>) {
     let Some(inner) = inner.get() else {
         return;

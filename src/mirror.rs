@@ -245,6 +245,9 @@ impl Plugin for MirrorPlugin {
                     run::give_spawner.run_if(resource_exists::<NetRes>),
                     remote::pump.run_if(resource_exists::<RemoteNet>),
                     build_view,
+                    // What the first frame's lines or the log handed over
+                    // told, which the next frame's would forget.
+                    crate::abandoned::tell_late,
                 )
                     .chain(),
             )

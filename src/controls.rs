@@ -4856,6 +4856,28 @@ mod tests {
         }
     }
 
+    /// A `function_returned` with an `error` among the lines the first
+    /// frame reads, as when a relay's stream is joined just as a function
+    /// returns, is told too: the first frame says it, before the next frame
+    /// forgets what the last one read.
+    #[test]
+    fn a_late_error_the_first_frame_reads_is_said() {
+        use crate::remote::testing::live_city;
+        use serde_json::json;
+        let (remote, handle) = live_city(1);
+        handle.push(
+            json!({"method": "function_returned", "params": {
+                "firing": 2, "transition": "Board Depot", "error": "panicked: the door jammed",
+                "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        let mut app = bar_app_on(remote, ViewMode::Interactive);
+        let said = "firing 2 of Board Depot: its abandoned function failed as it ended: \
+                    panicked: the door jammed";
+        assert_eq!(app.world().resource::<Abandoned>().late_note(), Some(said));
+        assert_eq!(first_said(&mut app), said);
+    }
+
     /// A firing that fails twice is told whole: `Charge`'s try is declined,
     /// and its wait between tries then answers no instant, so the firing
     /// fails with the wait's error and the try's after it, past a `;`. The
