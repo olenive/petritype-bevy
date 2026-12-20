@@ -4856,6 +4856,60 @@ mod tests {
         }
     }
 
+    /// A firing that fails twice is told whole: `Charge`'s try is declined,
+    /// and its wait between tries then answers no instant, so the firing
+    /// fails with the wait's error and the try's after it, past a `;`. The
+    /// log, where Repeat Fire says why it stopped, and the inspector's last
+    /// failure each carry both, in process, where the failure is the
+    /// library's `FiringFailed` with its `later`.
+    #[test]
+    fn a_firing_that_fails_twice_is_told_whole_in_the_log_and_the_inspector() {
+        use crate::selection::FiringStats;
+        use petritype::{Lent, NetBuilder, TakeArc, Timing};
+        use std::time::SystemTime;
+        let mut b = NetBuilder::new();
+        let cards = b.place::<u32>("Cards");
+        b.seed(cards, [1]);
+        let charge = b
+            .transition(
+                "Charge",
+                (TakeArc::new(cards).named("card"),),
+                (),
+                |_: Lent<u32>| Err::<(), _>(std::io::Error::other("declined")),
+            )
+            .tries(2)
+            .wait_between_tries(Timing::wait_function(
+                "never",
+                (),
+                |_: SystemTime, _: u32| None,
+            ))
+            .id();
+        let mut app = bar_app_on_net(b.build().expect("the net builds"), ViewMode::Interactive);
+        on_one_thread(&mut app);
+        let both = "the wait_between_tries of firing 1 of transition 'Charge' answered no \
+                    instant a clock keeps; its try had failed: declined";
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+        let mut log = String::new();
+        for _ in 0..10 {
+            log.push_str(&logged_frame(&mut app));
+            if *app.world().resource::<RunMode>() == RunMode::Idle {
+                break;
+            }
+        }
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert_eq!(
+            app.world().resource::<FiringStats>().last_failure(charge),
+            Some(both),
+            "the inspector's last failure"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("Repeat Fire stopped: ")
+                    && line.ends_with(&format!(" failed: {both}"))),
+            "{log}"
+        );
+    }
+
     /// While a function the engine abandoned runs, the status line says
     /// so first, by why as the net says it, with its time counted from its
     /// launch; Fire, Step, Repeat Fire and Activate are dim and say why;
