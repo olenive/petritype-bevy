@@ -679,11 +679,14 @@ running, 12 s` (`ran past its net-time deadline` for one that had not
 landed by its net-time deadline), the controls that would launch (the
 legend's fire rows among them) are dim, say why and send nothing, and
 the tooltip and the inspector say the same; when it returns, the status
-line says so for a moment. A launch for which no thread can be had is
-refused too, and so is one of an async function with no executor to run
-it, or a wait for one that only the thread the viewer draws on could
-run, as in a browser; a Step that waits (`Executor::Blocking`) is
-refused before it launches anything wherever such a function is firable.
+line says so for a moment, and one that went wrong as it ended is a
+fault, logged as a warning and said first: `firing 1 of Dry: its
+abandoned function failed as it ended: panicked: ...`. A launch for which
+no thread can be had is refused too, and so is one of an async function
+with no executor to run it, or a wait for one that only the thread the
+viewer draws on could run, as in a browser; a Step that waits
+(`Executor::Blocking`) is refused before it launches anything wherever
+such a function is firable.
 A transition can be enabled and unable to launch, every token it would
 take being read by a firing in flight or carrying a net with one in
 flight; with nothing of the net's own in flight, the status line says

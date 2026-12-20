@@ -2965,6 +2965,21 @@ kind is drawn alike, but a cancelled one is no failure of the net's own:
 it neither flashes nor stops Repeat Fire. The protocol's `duration_ms` is
 kept for the inspector only.
 
+**Failure kinds** (`mirror::failure_kind`). A wire kind reads as the
+core's `FailureKind` of the same word, `result` as `Unplaced` and
+`parameter_copy` (a Rust net's copy of a net parameter, failed as a later
+try launched) as `ParameterCopy`. The core has no kind for `token_copy`, a
+Python net's copy of a token: it reads, with any word the viewer does not
+know, as `TransitionFunction`, which a saved activity record then says
+(open: a core kind for it). A kind is said to a person only as why an
+abandoned function was let go (§5), which neither copy can be. A
+`failed` of `net_function` with `abandoned: true` (a try out of time whose
+wait between tries then failed) lists its function as timed out, as a
+state does. A failure's `error` is shown whole, two failures of one
+firing included (`<first>; then its transition function failed: ...`,
+`<wait's>; its try had failed: ...`); in process a `FiringFailed` by its
+`Display`, which joins its `later`.
+
 **The real-time limit** (stage 3, step 4). A topology's transition says
 how its function runs, `runs` (`thread`, `inline` or `async`; another word
 is read as not said, with a warning), and its `real_time_limit`, and a
@@ -2975,7 +2990,12 @@ the reader gives them, `None` where not said. A stopped async function's
 true` adds the entry at once, with the launch its `launched` or the state
 gave, and no state is read. `function_returned` is a state notification:
 it moves the version, and at a port the other net's (§3.12), and drops
-the firing from `abandoned`. A `fire`, a `step` or a press refused
+the firing from `abandoned`. One with an `error`, what the function went
+wrong with as it ended, is a fault, read as its line arrives (a `nested`
+one with its inner net's path), as `Event::FunctionReturned`'s `error` is
+in process: logged as a warning and said first on the status line for a
+moment, `firing 1 of Dry: its abandoned function failed as it ended:
+panicked: ...`. A `fire`, a `step` or a press refused
 `function_still_running`, `thread_unavailable`, `no_spawner` or
 `wait_would_block` (the last two from a Rust runtime whose host gave no
 executor, or one of the calling thread) is shown as any refused one; §5
