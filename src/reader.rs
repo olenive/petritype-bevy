@@ -3951,11 +3951,9 @@ mod tests {
             answer.status,
             PressStatus::Error("function_still_running".into())
         );
-        assert!(
-            answer
-                .reason
-                .is_some_and(|reason| reason.contains("still runs"))
-        );
+        assert!(answer.reason.is_some_and(|reason| reason.contains(
+            "\"Dry\" has not returned: it was abandoned when its firing ran out of time"
+        )));
 
         // Told just before it returns: the net notices the return at its
         // next call after it.
@@ -5056,6 +5054,7 @@ mod tests {
                 })),
                 NetError::FiringAbandoned {
                     firing: FiringId::new(1),
+                    kind: FailureKind::TimedOut,
                 },
                 NetError::LaunchValueNotFinite { value: f64::NAN },
                 NetError::ClockNotSimulated,

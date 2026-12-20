@@ -4206,8 +4206,9 @@ mod tests {
                 .launch_note()
                 .map(str::to_owned);
             assert!(
-                note.as_deref()
-                    .is_some_and(|note| note.contains("still runs")),
+                note.as_deref().is_some_and(|note| note.contains(
+                    "has not returned: it was abandoned when its firing ran out of time"
+                )),
                 "round {round}: the refusal is said: {note:?}"
             );
             assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
@@ -4287,7 +4288,7 @@ mod tests {
                 .map(str::to_owned);
             assert!(
                 note.as_deref()
-                    .is_some_and(|note| note.contains("still runs")),
+                    .is_some_and(|note| note.contains("has not returned")),
                 "round {round}: the refusal is said: {note:?}"
             );
 

@@ -254,7 +254,7 @@ impl OuterNotes {
 
     /// What the status line says of the last launch a net in process
     /// refused whatever it would launch, for [`OUTER_NOTE_DURATION`] after
-    /// it: the library's words (`... still runs ...`).
+    /// it: the library's words (`... has not returned ...`).
     pub(crate) fn launch_note(&self) -> Option<&str> {
         self.launch
             .as_ref()

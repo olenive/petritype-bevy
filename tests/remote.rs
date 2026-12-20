@@ -842,7 +842,8 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
         &handle,
         &id,
         "function_still_running",
-        "the net launches nothing while the function of firing 1 of transition \"Sort\" still runs",
+        "the net launches nothing while the function of firing 1 of transition \"Sort\" has not \
+         returned: it was abandoned when its firing ran out of time",
     );
     update(&mut app);
     assert_eq!(
