@@ -4908,7 +4908,7 @@ mod tests {
             .id();
         let mut app = bar_app_on_net(b.build().expect("the net builds"), ViewMode::Interactive);
         on_one_thread(&mut app);
-        let both = "the wait_between_tries of firing 1 of transition 'Charge' answered no \
+        let both = "the wait_between_tries of firing 1 of transition \"Charge\" answered no \
                     instant a clock keeps; its try had failed: declined";
         *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
         let mut log = String::new();

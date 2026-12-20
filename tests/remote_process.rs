@@ -9,9 +9,9 @@
 //! built; the Python runner only from `PETRITYPE_PYTHON_RUNNER`, a whole
 //! command line, for example
 //! `uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution`.
-//! One test runs only under the Python runner, on the `slow-body` net:
+//! One test runs only under the Python runner, on the `slow-function` net:
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module after
-//! `--module` swapped for `tests.protocol_nets.slow_body`. One runs only
+//! `--module` swapped for `tests.protocol_nets.slow_function`. One runs only
 //! under the Rust runner, on the conformance net `transit` its example
 //! binary carries: a bus's count, and descending into its cabin and back;
 //! four more there: a descent by double-click, the side panel showing the
@@ -137,8 +137,8 @@ const NAP: Duration = Duration::from_millis(5);
 const RUST_RUNNER: &str = "../petritype-rs/target/debug/examples/parcel_runner";
 /// The net both runners carry.
 const NET: &str = "parcel-distribution";
-/// The Python module carrying the `slow-body` net, and its body's sleep.
-const SLOW_MODULE: &str = "tests.protocol_nets.slow_body";
+/// The Python module carrying the `slow-function` net, and its body's sleep.
+const SLOW_MODULE: &str = "tests.protocol_nets.slow_function";
 const SLOW_DELAY: Duration = Duration::from_secs(1);
 /// The Python modules carrying the conformance nets `shop` and
 /// `traffic-light`, each alone.
@@ -843,14 +843,14 @@ fn python_polishes_a_bowl_on_its_second_try() {
     );
 }
 
-/// Python only: the Rust runner has no `slow-body` net, and its side of
+/// Python only: the Rust runner has no `slow-function` net, and its side of
 /// the comparison is in `tests/remote_drive.rs`.
 #[test]
-fn python_slow_body_is_in_flight_at_once() {
+fn python_slow_function_is_in_flight_at_once() {
     run(
         python_runner_for(SLOW_MODULE),
-        "slow_body_is_in_flight_at_once",
-        slow_body_is_in_flight_at_once,
+        "slow_function_is_in_flight_at_once",
+        slow_function_is_in_flight_at_once,
     );
 }
 
@@ -1092,7 +1092,7 @@ fn single_steps(runner: &Runner) {
     assert_eq!(mode(&app), RunMode::Idle);
 }
 
-/// One frame of [`slow_body_is_in_flight_at_once`].
+/// One frame of [`slow_function_is_in_flight_at_once`].
 #[derive(Debug)]
 struct Sample {
     at: Duration,
@@ -1102,7 +1102,7 @@ struct Sample {
     counts: (usize, usize),
 }
 
-/// Tokens in `In` and in `Out` of the `slow-body` net, found by name.
+/// Tokens in `In` and in `Out` of the `slow-function` net, found by name.
 fn in_and_out(app: &mut App) -> (usize, usize) {
     read(app, |view| {
         let places = view.places();
@@ -1123,10 +1123,10 @@ fn in_and_out(app: &mut App) -> (usize, usize) {
 /// the taken token gone from `In`, nothing yet in `Out`, and the stepper
 /// past `Requested`; `landed` comes when the body returns. The Rust
 /// side of the same shape is covered in process by `tests/remote_drive.rs`.
-fn slow_body_is_in_flight_at_once(runner: &Runner) {
+fn slow_function_is_in_flight_at_once(runner: &Runner) {
     let mut app = spawn_net(
         runner,
-        "slow-body",
+        "slow-function",
         json!({"delay_s": SLOW_DELAY.as_secs_f64()}),
     );
     wait_live(&mut app);
@@ -1165,7 +1165,7 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
             )
     });
     eprintln!(
-        "slow-body: {} samples, first in flight at {:?}, landed at {landed:?}",
+        "slow-function: {} samples, first in flight at {:?}, landed at {landed:?}",
         samples.len(),
         in_flight.map(|sample| sample.at),
     );

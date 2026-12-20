@@ -3166,7 +3166,7 @@ The heartbeat is shown in the inspector and does not drive the view, at
 thirty seconds it is too coarse; for a net with no net inside it, whose
 state is all the heartbeat counts, one that disagrees with the mirror at
 its version has the state read again.
-`python_slow_body_is_in_flight_at_once` in `tests/remote_process.rs` pins
+`python_slow_function_is_in_flight_at_once` in `tests/remote_process.rs` pins
 this against the real Python runner.
 
 **Activate.** Both runners fire one transition at a time under `start`, so
