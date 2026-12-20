@@ -5,12 +5,12 @@ nets: typed, executable, observable Petri nets.
 
 A `Net` goes in as a resource and comes out as entities: one per place,
 transition, arc and token, laid out in ranks the way Graphviz `dot` would.
-The app launches firings when you ask it to, runs their bodies off the main
-thread (an async function as a task of the net's executor, Bevy's task pool
-unless the program gave it one), mirrors the net's
-event log onto those entities, and animates tokens
-travelling along the drawn arcs from place to transition to place. A frame
-costs O(changes), never O(state).
+The app launches firings when you ask it to, runs their transition
+functions off the main thread (an async function as a task of the net's
+executor, Bevy's task pool unless the program gave it one), mirrors the
+net's event log onto those entities, and animates tokens along the arcs
+from place to transition to place. A frame costs O(changes), never
+O(state).
 
 ```rust
 use bevy::prelude::*;
@@ -188,20 +188,21 @@ a panel is dragged.
 | Hover | A token's full label (and, for one that holds nets, its badge on the canvas or in a pane, the count of the tokens inside, `3 tokens inside`, then `holds cabin (3 tokens)`, or what is inside once the inspector has peeked, `holds cabin: Door 3 \| Doors Open 1`; for one that holds several, `holds cabin, luggage` and a line each), a transition's name and state (for one that is waiting, why: `waits for the clock, due 06:30`, `outranked by Dismiss (priority 1)` or `waiting for a free token`; `its timing failed`), then a line for each row of its box under the name, `x3: auto-concurrency, up to 3 firings in flight at once`, `after 5min: timing: due then, counted from the instant it became enabled, and firable no sooner` and the like, as petritype-dot's tooltip has them, or a place's name and count (and, while a token filter is active, how many of its tokens are hidden); a subnet place's name and the count inside, `Level 1` and `2 tokens inside`; a port's name, count and subnet place, `port of Level 1`; a cell's name and the place that holds it, `Shots Out` and `in the nets Field's tokens hold`; over a closed group's box or an open group's title, the group's name, the count of the tokens in its places and how to open or close it, `Walk`, `3 tokens inside` and `group: O or a double-click opens or closes it`. While the drawing follows the history, over a disc that stands for a token, the label that token had at the moment shown (`token #17` when the history kept none), and for one that held nets how many tokens they held then, where the histories tell it, and, when its net is no longer held in the net shown, where it is: `its net is gone: it opens as it stood then`, `its net lives elsewhere now: it opens as it stood then`, remotely `its net is not in this net now: it opens as it stood then`, or `nothing of its net was kept, and it is not here to open`. Over a picture of the thumbnail row, at once: its net's name, and for a pane's picture which pane, `cabin` and `pane 1` under it, or `pane 1, side panel and window` for the picture the side panel and an inner window share. |
 
 The status line shows `fired`, the firings that landed, and beside it the
-note the last landing's body handed back, as text (`note: held for the
-parade`), the net's `state` counter, the mode, how many firings are
-`reserved` and `between tries` while any is and how many are `in flight`, the clock where there
-is something to say of it (`clock 06:10 stands still` or `clock 06:10 x60`
-for a simulated one, `x` standing for the `×` the bundled font lacks, and
-`next due 06:30` for any clock while something is due), what a stopped net
-waits for (`waiting: waits for the clock`), a refusal in the net's words,
-the token filter if one is active (`filter: class in {"Mammal"}`, and `, projected` while the net
-is projected through it), and that `F` fits the view. While an inner net is
-shown it starts with where it is, every level of it, `transit >
-Depot/#17/cabin`, names for a moment the outer firing that just touched it
-(`outer: Board Depot`), and counts `fired: 3 inner | 5 outer`: the inner
-net's own firings that landed, and the outer ones that touched it since it
-was opened.
+note the last landing's transition function handed back, as text
+(`note: held for the parade`), the net's `state` counter, the mode, how
+many firings are `reserved` and `between tries` while any is and how many
+are `in flight`, the clock where there is something to say of it
+(`clock 06:10 stands still` or `clock 06:10 x60` for a simulated one, `x`
+standing for the `×` the bundled font lacks, and `next due 06:30` for any
+clock while something is due), what a stopped net waits for
+(`waiting: waits for the clock`), a refusal in the net's words, the token
+filter if one is active (`filter: class in {"Mammal"}`, and `, projected`
+while the net is projected through it), and that `F` fits the view. While
+an inner net is shown it starts with where it is, every level
+of it, `transit > Depot/#17/cabin`, names for a moment the outer firing
+that just touched it (`outer: Board Depot`), and counts
+`fired: 3 inner | 5 outer`: the inner net's own firings that landed, and
+the outer ones that touched it since it was opened.
 
 ## Camera and inspector
 
@@ -225,9 +226,9 @@ The inspector is read-only. With nothing selected it shows the net: counts
 of places, transitions and arcs, whether the net is encapsulated or exposed
 ([below](#encapsulated-nets)), `fired`, the firings that landed, the run
 mode and, for a net in process, its tie-break, whether it is resettable,
-whether a frame waits for the bodies it launches (`executor`) and, once an
-observer has failed, how many times and why (`observers failed: 3 (what an
-observer draws may be wrong)`). For
+whether a frame waits for the transition functions it launches (`executor`)
+and, once an observer has failed, how many times and why
+(`observers failed: 3 (what an observer draws may be wrong)`). For
 a place: its name, its token type, its count, whether its net marks it a
 port (`port: yes, reached from outside this net`), for a place that holds nets its stepping
 rule in plain words, the tokens in it (oldest first, up to 50), and the
@@ -243,24 +244,24 @@ by 15s, lands by 06:35`, counted on the net's clock), a batch firing with
 its times (`firing 4, 3 times`), the box's rows for its batch, reading
 external state, its timing, its net-time deadline, its tries and its
 switch-off with what each means, its four counts, its last landing with
-the note its body handed back (`note: held for the parade`), its last
-failure, its inputs, outputs and parameters. For a token: its place, its
-keys, its full label, and, with this crate's `serde` feature, its JSON if
-the place is serializable; for a token that holds nets, its nets, each with Descend,
-Window and Panel buttons, and a peek inside the one the side panel shows
-(`Inside cabin`: each place with its count, the enabled transitions, then
-whether that net is encapsulated or exposed). For a subnet place: its
-template's name, its stepping rule, the count of tokens inside, each port
-with its count, and its subnet with Descend, Window and Panel buttons. For a
-port: its name, the subnet place it belongs to, and the rest as for any
-place, its tokens listed under the subnet's ids. For a group: its name, how
-many places and transitions it has, and the count of the tokens inside, a
-subnet place's being those its ports hold. The selected
-node gets a ring in the theme's selection colour; a selected group, its box
-or its frame, and a selected node hidden in a closed group, the box that
-stands for it. While a token filter is
-active, a place lists only its matching tokens and says how many are
-hidden, and a hidden token cannot be selected.
+the note its transition function handed back (`note: held for the parade`),
+its last failure, its inputs, outputs and parameters. For a token: its
+place, its keys, its full label, and, with this crate's `serde` feature,
+its JSON if the place is serializable; for a token that holds nets, its
+nets, each with Descend, Window and Panel buttons, and a peek inside the one
+the side panel shows (`Inside cabin`: each place with its count, the
+enabled transitions, then whether that net is encapsulated or exposed).
+For a subnet place: its template's name, its stepping rule, the count of
+tokens inside, each port with its count, and its subnet with Descend,
+Window and Panel buttons. For a port: its name, the subnet place it belongs
+to, and the rest as for any place, its tokens listed under the subnet's
+ids. For a group: its name, how many places and transitions it has, and the
+count of the tokens inside, a subnet place's being those its ports hold.
+The selected node gets a ring in the theme's selection colour; a selected
+group, its box or its frame, and a selected node hidden in a closed group,
+the box that stands for it. While a token filter is active, a place lists
+only its matching tokens and says how many are hidden, and a hidden token
+cannot be selected.
 
 `Selection`, `Inspector` and `FiringStats` are plain resources kept by
 `MirrorPlugin`, so they work, and are tested, without a window. A click
@@ -592,13 +593,13 @@ always did.
   ([below](#tokens-that-hold-nets)); the net's own turn is its choice among
   its firable transitions, those of the highest priority, by its selector
   if it was built with one, otherwise by its tie-break. The chosen
-  transition and its input places light up and its body starts, on a
-  thread of its own, inline within the launch, or, for an async function,
-  as a task of the executor the program gave the net (`Net::set_spawner`, a
-  Tokio runtime say), which the viewer keeps, or of Bevy's task pool, which
-  it gives a net that has none, while the consumed tokens travel into the
-  transition. The net lands the firing once the
-  body has returned; the output places light up and the produced tokens
+  transition and its input places light up and its transition function
+  starts, on a thread of its own, inline within the launch, or, for an
+  async function, as a task of the executor the program gave the net
+  (`Net::set_spawner`, a Tokio runtime say), which the viewer keeps, or of
+  Bevy's task pool, which it gives a net that has none, while the consumed
+  tokens travel into the transition. The net lands the firing once the
+  function has returned; the output places light up and the produced tokens
   travel out, a token passed on as itself, under its id, never before the
   consumed tokens could have arrived. A failed firing's tokens reach the
   transition, which then flashes red, and travel back to where they stood.
@@ -624,25 +625,26 @@ which sleeps until the next due instant, taking no frames meanwhile), when
 a firing fails (the net would choose it again; Repeat Fire
 once the failure is drawn), but not one whose failure switched its
 transition off, or, with a warning, when the net cannot choose (a priority
-that is not a finite number, or a selector that declines). Bodies running
-when you stop a mode still land: every frame the viewer lands what has
-returned and launches the tries that are due, in the net and every net
+that is not a finite number, or a selector that declines). Firings in
+flight when you stop a mode still land: every frame the viewer lands what
+has returned and launches the tries that are due, in the net and every net
 inside it (`Net::catch_up_deep`).
 
 A transition that could fire now is lit. One that is enabled and not
 launching, timed and not yet due, outranked by one of higher priority,
-waiting for a free token or waiting for a thread (its body does not fit the
-capacity in threads until a body returns), is *waiting*: filled as an idle
-one, outlined in the lit colour, with the reason on hover and in the
-inspector, which also shows the capacity in threads and what of it is in
-use. One that waits for the clock has `due 06:30` under its box, and is
-lit from that instant, with or without an event to say so; one whose
-timing failed is idle, as one whose priority function failed is. One with
-a firing reserved or between tries, and none in flight, is drawn
-*reserved*, in a fill of its own outlined in dashes; that firing's tokens
-stay in their places, ringed as every token a firing holds is (a read
-arc's while its firing runs), and the place's count says how many are
-held, `2 tokens (1 held)`. One switched off takes the switched-off colour.
+waiting for a free token or waiting for a thread (its transition function
+does not fit the capacity in threads until a function on a thread returns),
+is *waiting*: filled as an idle one, outlined in the lit colour, with the
+reason on hover and in the inspector, which also shows the capacity in
+threads and what of it is in use. One that waits for the clock has
+`due 06:30` under its box, and is lit from that instant, with or without an
+event to say so; one whose timing failed is idle, as one whose priority
+function failed is. One with a firing reserved or between tries, and none
+in flight, is drawn *reserved*, in a fill of its own outlined in dashes;
+that firing's tokens stay in their places, ringed as every token a firing
+holds is (a read arc's while its firing runs), and the place's count says
+how many are held, `2 tokens (1 held)`. One switched off takes the
+switched-off colour.
 
 Under its name a transition's box has a row for each thing it declares
 away from the default, as petritype-dot's drawing has: `x3`, its
@@ -667,20 +669,20 @@ last declared`, `ties: round robin`, or `selector: prefer_urgent` for a
 net with a selector.
 
 Every transition has a real-time limit, counted from its firing's launch
-until its body returns, so the animation does not use it. A firing past
-it fails as any failure does. A body on a thread still running then is
-abandoned (an async function is stopped), and until it returns the net
-launches nothing, even after a reset: a Fire or a Step is refused and a
-mode goes back to idle. For as long as it runs the viewer says so: the
-transition is outlined in the failure colour with `still running` under
-it, in a pane too, the status line starts `launches refused: Dry ran out
-of time (limit 0.05 s) or was cancelled, and its function is still
-running, 12 s` (`ran past its net-time deadline` for one that had not
-landed by its net-time deadline), the controls that would launch (the
-legend's fire rows among them) are dim, say why and send nothing, and
-the tooltip and the inspector say the same; when it returns, the status
-line says so for a moment, and one that went wrong as it ended is a
-fault, logged as a warning and said first: `firing 1 of Dry: its
+until its transition function returns, so the animation does not use it. A
+firing past it fails as any failure does. A function on a thread still
+running then is abandoned (an async function is stopped), and until it
+returns the net launches nothing, even after a reset: a Fire or a Step is
+refused and a mode goes back to idle. For as long as it runs the viewer
+says so: the transition is outlined in the failure colour with
+`still running` under it, in a pane too, the status line starts `launches
+refused: Dry ran out of time (limit 0.05 s) or was cancelled, and its
+function is still running, 12 s` (`ran past its net-time deadline` for
+one that had not landed by its net-time deadline), the controls that would
+launch (the legend's fire rows among them) are dim, say why and send
+nothing, and the tooltip and the inspector say the same; when it returns,
+the status line says so for a moment, and one that went wrong as it ended
+is a fault, logged as a warning and said first: `firing 1 of Dry: its
 abandoned function failed as it ended: panicked: ...`. A launch for which
 no thread can be had is refused too, and so is one of an async function
 with no executor to run it, or a wait for one that only the thread the
@@ -705,9 +707,9 @@ keeps that ratio); an app can set `Pace` itself, and the control shows it.
 ## Reset
 
 A `Net` cannot be cloned and a run consumes its seed tokens, so Reset builds
-the net again. Whether that really is a reset only the author knows (a body
-may write files, call a service or draw random numbers), so it takes two
-things:
+the net again. Whether that really is a reset only the author knows (a
+transition function may write files, call a service or draw random
+numbers), so it takes two things:
 
 - the net declares it, with `NetBuilder::resettable()` in its definition;
 - the app inserts a `NetFactory` beside the `NetRes`, usually the same
@@ -725,7 +727,7 @@ A build that fails keeps the current net, and the log says why.
 Reset drops the mode to idle, abandons any animation, replaces the net and
 rebuilds the whole view (an identical net lays out identically). The old
 net cancels its firings in flight (`Generation` counts them): an async
-function stops, and a body on a thread runs on, its result thrown away with
+function stops, and one on a thread runs on, its result thrown away with
 the old net. The new net's
 firing ids go on from the old one's, and a function the old net abandoned
 keeps the new one from launching until it returns, as at a runner's reset,
@@ -762,12 +764,12 @@ own events, drawn as a step's are.
   switch; a read-only view dims every row and sends nothing.
   Resting on a row rings the place or transition it acts on, and resting on
   a node lights its rows. A press that fires is answered at its launch,
-  its body running as a Fire's does, or refused with the reason it cannot
-  launch. When the net does nothing for a press, refuses it, or its firing
-  fails (once drawn), the status line says so for three seconds with the
-  control's label and the net's words, `Change: transition "Change" is
-  not enabled: no binding`. The legend stays while an inner net is
-  shown: the controls are the outer net's.
+  its transition function running as a Fire's does, or refused with the
+  reason it cannot launch. When the net does nothing for a press, refuses
+  it, or its firing fails (once drawn), the status line says so for three
+  seconds with the control's label and the net's words,
+  `Change: transition "Change" is not enabled: no binding`. The legend
+  stays while an inner net is shown: the controls are the outer net's.
 - **Token fills.** A token whose place declares a style is drawn in its
   fill, ringed in the theme's token colour, as a remote token with a
   `fill` is.
@@ -837,10 +839,11 @@ both views and neither of them reads its state again (protocol §12.7).
 
 Every net is encapsulated unless its definition declares it exposed
 (petritype's `NetBuilder::exposed`): from outside it (the program, a
-runner's requests, a body of a net around it) tokens land only at its ports,
-so a net that marks none takes nothing from outside. The inspector says
-which, in the overview right after the counts, for the canvas's net and the
-side panel's alike, and last in a peek into a token's net:
+runner's requests, a transition function of a net around it) tokens land
+only at its ports, so a net that marks none takes nothing from outside. The
+inspector says which, in the overview right after the counts, for the
+canvas's net and the side panel's alike, and last in a peek into a token's
+net:
 
 | row | the net |
 |---|---|
@@ -877,9 +880,9 @@ post refuses, and the firing fails.
 
 ## A net in another process
 
-A net whose bodies are Python, or a Rust net built into a runner binary, can
-be watched without being compiled into the app. Insert a `RemoteNet` instead
-of a `NetRes`:
+A net whose transition functions are Python, or a Rust net built into a
+runner binary, can be watched without being compiled into the app. Insert a
+`RemoteNet` instead of a `NetRes`:
 
 ```rust
 .insert_resource(RemoteNet::connect(transport, Some("parcel-distribution"), json!({})))
@@ -1362,11 +1365,12 @@ password, and `PETRITYPE_OUTSIDE_NET` a net loaded there and stopped (one
 with subnet places shows the most). Three more name nets for the tests that
 need them, which skip without: `PETRITYPE_OUTSIDE_SLOW_NET` a net whose step
 outlasts the server's bound of 15 seconds; `PETRITYPE_OUTSIDE_SILENT_NET` a
-Rust net whose body runs about 40 seconds, whose tests (`07-silent`) each
-wait one out, one viewer at a time; and `PETRITYPE_OUTSIDE_RICH_NET` a Rust net with keys, controls, a
-subnet place and a place holding more tokens than a state lists, laid out
-as the server's `controls-rust` is (`08-rich`). It refuses to run unless
-the first four are set and the server answers. Each
+Rust net whose transition function runs about 40 seconds, whose tests
+(`07-silent`) each wait one out, one viewer at a time; and
+`PETRITYPE_OUTSIDE_RICH_NET` a Rust net with keys, controls, a subnet place
+and a place holding more tokens than a state lists, laid out as the
+server's `controls-rust` is (`08-rich`). It refuses to run unless the first
+four are set and the server answers. Each
 engine signs in once on the server's page, the session held in memory only;
 the page is served alone on port 8770 (`PETRITYPE_OUTSIDE_PAGE_PORT` moves
 it), an origin the server must allow; and every request the page makes is
@@ -1428,7 +1432,7 @@ source):
 | | dashed, or a dash and a dot by turns where dotted | it has a filter |
 | | solid and grey | an arc this viewer does not know |
 | tail, at the place | nothing | one token, or an inhibitor arc's count of 1 |
-| | a number | a list of that many (`.list_of(n)`, the arc weight, a 1 included, since the body gets a list), or an inhibitor arc's count above 1 (`InhibitorArc::count`) |
+| | a number | a list of that many (`.list_of(n)`, the arc weight, a 1 included, since the transition function gets a list), or an inhibitor arc's count above 1 (`InhibitorArc::count`) |
 | | a small square, hollow | every token, none needed (`ResetArc`, `SurveyArc`) |
 | | a small square, filled | every token, at least one (`at_least(1)`) |
 | | a number in a filled box, in the page's colour | every token, at least that many |
@@ -1441,8 +1445,8 @@ that holds the nets, in the same parts (`ReachCellView`, `ReachArrow`):
 | Drawn | Says |
 |---|---|
 | a small circle by the place, as a port in a subnet place's box, its name beside it on a plate of the page's colour, which breaks an arc passing under it | a cell: a place of the nets its tokens carry that a reach of an arc at it names, in the order first named, on the side of the transitions that name it, or beside the circle where they are on both sides; a port that holds nets holds its cells in its box, unnamed there |
-| an arrow from the transition into a cell, as an output arc | the body may put tokens there |
-| an arrow out of a cell to the transition, as an arc that takes, its number at the cell | the body removes tokens there: nothing for exactly one, the number for exactly more, the square or the boxed number for a least |
+| an arrow from the transition into a cell, as an output arc | the transition function may put tokens there |
+| an arrow out of a cell to the transition, as an arc that takes, its number at the cell | the transition function removes tokens there: nothing for exactly one, the number for exactly more, the square or the boxed number for a least |
 
 An entry that does both has both arrows, bowed apart, and the inspector
 says each removal.
@@ -1793,12 +1797,13 @@ firings, and the zebra never leaves the grass.
   adds it; the desktop viewer and the games that embed it draw as before.
 
 Splitting them is what makes the mirror testable: `tests/mirror.rs` runs
-`MinimalPlugins` + `MirrorPlugin` with time stepped by hand, each frame waiting
-for the bodies it launches (`Executor::Blocking`), zero-length moves (`Pace`), and checks after every
-frame that the set of token entities *is* the net's marking.
-`tests/inspect.rs` does the same for the selection, the firing statistics and
-the camera (with a window and a camera spawned by hand), and
-`tests/remote.rs` and `tests/remote_drive.rs` for a remote net,
+`MinimalPlugins` + `MirrorPlugin` with time stepped by hand, each frame
+waiting for the transition functions it launches (`Executor::Blocking`),
+zero-length moves (`Pace`), and checks after every frame that the set of
+token entities *is* the net's marking. `tests/inspect.rs` does the same
+for the selection, the firing statistics and the camera (with a window and
+a camera spawned by hand), and `tests/remote.rs` and
+`tests/remote_drive.rs` for a remote net,
 `tests/nested.rs` for tokens that hold nets and the inner views (the side
 panel, the windows' registry, the peek, the outer firings seen from inside,
 two levels down, a token's other nets, and a net in process's views and its
@@ -1909,9 +1914,9 @@ else. It is the same file as in petritype-rs.
 - Marks petritype-dot draws, which this viewer reads and does not draw: a
   place's capacity and minimum (`capacity 5`, `keeps 2`); an output arc's
   number and the arc it passes on (`3`, `passes on parcels`); for a reach,
-  the number a body puts, what it passes on and a removal with a most,
-  drawn as one token; and an input arc's `cancels reserved`, which the
-  inspector says.
+  the number a transition function puts, what it passes on and a removal
+  with a most, drawn as one token; and an input arc's `cancels reserved`,
+  which the inspector says.
 - A mark on a transition's box for how its function runs, on a thread,
   inline or async: the inspector says it in words.
 - Why a place's limit holds a transition back, the room a firing reserved
