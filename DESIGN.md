@@ -2964,14 +2964,19 @@ came since; the unknown ones stand between and surface when a notification
 names one in a launch's `tokens`, `removed` or `mutated`. The mirror then asks
 `get_place_tokens` for the place and installs the page in place of its
 list, queueing `Removed`, `Added` and `Mutated` for the difference, so the
-view adjusts without a rebuild; the page's version covers every line read
-before it (§4.1). Until then notifications are applied to what is known,
-the count moving with each, and the count is then the page's. One page is
-asked per place at a time, and one that arrives while a `get_state` is
-outstanding is dropped. Open, for the protocol: the view draws a token that
-came since right after the oldest, though the unknown stand between; and a
-page does not say where a token a launch holds stood, so the mirror keeps
-its slot after the last token before it that the page lists.
+view adjusts without a rebuild. A page is installed at the mirror's
+version alone (2026-12-20): on a pipe it always is; over a relay one that
+overtook the stream waits for the mirror to reach its version, and one
+read before changes the stream has since brought, which it would undo, is
+asked again, as a count read is. Until then notifications are applied to
+what is known, the count moving with each, and the count is then the
+page's. One page is asked per place at a time, and one that arrives while
+a `get_state` is outstanding is dropped. Open, for the protocol: the view
+draws a token that came since right after the oldest, though the unknown
+stand between; and a page does not say where a token a launch holds stood,
+so the mirror keeps its slot after the last token before it that the page
+lists. Open: on a busy net over a relay, a page asked again can keep
+coming behind the stream.
 
 ### 4.4 A firing's two moments
 

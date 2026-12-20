@@ -605,6 +605,10 @@ pub(crate) struct Followed {
     /// A count read that came ahead of the mirror, as an answer over a
     /// relay can: taken when the mirror reaches its version.
     parked: Option<wire::State>,
+    /// Pages that came ahead of the mirror, as an answer over a relay can,
+    /// by place: each installed when the mirror reaches its version. Its
+    /// place stays in `paging` meanwhile.
+    pages_ahead: HashMap<PlaceId, wire::PlaceTokens>,
     /// The id of the latest `set_filter` that gave this net a filter, so
     /// that only its refusal ends the projection.
     filter_request: Option<String>,
@@ -631,6 +635,7 @@ impl Followed {
         self.recounting = None;
         self.recount_again = false;
         self.parked = None;
+        self.pages_ahead.clear();
     }
 
     /// A token's full value, once `get_token` has answered for it.
@@ -2736,7 +2741,12 @@ impl RemoteNet {
     }
 
     /// `get_place_tokens` answered: install the page, unless a whole state
-    /// is on its way, which will cover it.
+    /// is on its way, which will cover it. A page is installed at the
+    /// mirror's version alone (DESIGN §4.3): over a relay its answer can
+    /// overtake the stream, and waits for the mirror to reach its version
+    /// (`pages_ahead`), or come after changes the stream has brought since
+    /// it was read, which it would undo, and is asked again. On a pipe it
+    /// is always at the mirror's version.
     fn on_page(&mut self, scope: Scope, place: PlaceId, outcome: Result<Value, wire::ErrorBody>) {
         let Some(net) = self.followed_mut(scope) else {
             debug!("discarded a page of a net no longer followed");
@@ -2756,14 +2766,29 @@ impl RemoteNet {
         if net.is_syncing() {
             return;
         }
-        match wire::decode::<wire::PlaceTokens>("get_place_tokens", result) {
-            Ok(page) => {
+        let page = match wire::decode::<wire::PlaceTokens>("get_place_tokens", result) {
+            Ok(page) => page,
+            Err(error) => return warn!("{error}"),
+        };
+        let version = net.mirror.marking_version;
+        match page.marking_version.cmp(&version) {
+            std::cmp::Ordering::Equal => {
                 net.mirror.install_page(place, page);
                 // What the mirror knows of the place moved, which the
                 // version does not say.
                 self.revision += 1;
             }
-            Err(error) => warn!("{error}"),
+            std::cmp::Ordering::Greater => {
+                net.paging.insert(place);
+                net.pages_ahead.insert(place, page);
+            }
+            std::cmp::Ordering::Less => {
+                debug!(
+                    "a page read at version {} came after version {version}: asked again",
+                    page.marking_version
+                );
+                self.page(scope, place);
+            }
         }
     }
 
@@ -3119,14 +3144,44 @@ impl RemoteNet {
                 doubt = true;
             }
         }
+        // A page that came ahead of the stream is installed once the mirror
+        // is at its version, which covers what this line did to its place;
+        // one the mirror passed is asked again.
+        let version = net.mirror.marking_version;
+        let reached: Vec<PlaceId> = net
+            .pages_ahead
+            .iter()
+            .filter(|(_, page)| page.marking_version <= version)
+            .map(|(&place, _)| place)
+            .collect();
+        let mut installed = HashSet::new();
+        let mut passed = Vec::new();
+        for place in reached {
+            let Some(page) = net.pages_ahead.remove(&place) else {
+                continue;
+            };
+            net.paging.remove(&place);
+            if page.marking_version == version {
+                net.mirror.install_page(place, page);
+                installed.insert(place);
+                counted = true;
+            } else {
+                passed.push(place);
+            }
+        }
         if counted {
             self.revision += 1;
+        }
+        for place in passed {
+            self.page(scope, place);
         }
         match outcome {
             Ok(applied) => debug!("applied a notification, {} events", applied.queued),
             Err(mirror::Gap::UnknownTokens(tokens)) => {
                 for (place, _) in tokens {
-                    self.page(scope, place);
+                    if !installed.contains(&place) {
+                        self.page(scope, place);
+                    }
                 }
             }
             Err(gap) => {
@@ -3810,6 +3865,100 @@ mod tests {
     use super::{
         Address, Mirror, PROTOCOL_VERSION, PathStep, changes_net, testing, wire, wrong_version,
     };
+
+    /// Over a relay, a page of a place is installed at the mirror's version
+    /// alone: one read before changes of the place the stream has since
+    /// brought is asked again, and one that overtook the stream waits for
+    /// the mirror to reach its version. Five passengers on the platform, of
+    /// whom the state lists Dan alone.
+    #[test]
+    fn over_a_relay_a_page_is_installed_at_the_mirrors_version_alone() {
+        use petritype::{PlaceId, TokenId};
+        let platform = PlaceId::new(1);
+        let (transport, handle) = super::ScriptedTransport::new();
+        let mut remote = super::RemoteNet::connect(transport.out_of_order(), None, json!({}));
+        remote.pump();
+        testing::answer(&handle, testing::describe("transit"));
+        remote.pump();
+        testing::answer(
+            &handle,
+            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        );
+        remote.pump();
+        let mut state = testing::city(2);
+        state["marking"]["places"]["Platform@Depot"]["count"] = json!(5);
+        testing::answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_live());
+        handle.take_sent();
+        let notify = |method: &str, id: u64, version: u64| {
+            let mut params = json!({"place": "Platform@Depot", "id": id.to_string(),
+                                    "marking_version": version, "running": false});
+            if method == "added" {
+                params["label"] = json!(format!("\"P{id}\""));
+            }
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        let page_asked = || {
+            let sent = handle.sent_requests();
+            handle.take_sent();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].1, "get_place_tokens");
+            sent[0].0.clone()
+        };
+        let page = |id: &str, version: u64, tokens: &[u64]| {
+            let tokens: Vec<Value> = tokens
+                .iter()
+                .map(|t| json!({"id": t.to_string(), "label": format!("\"P{t}\"")}))
+                .collect();
+            let count = tokens.len();
+            handle.push(
+                json!({"id": id, "result": {"place": "Platform@Depot", "marking_version": version,
+                                            "count": count, "offset": 0, "limit": 200,
+                                            "tokens": tokens, "has_more": false}})
+                .to_string(),
+            );
+        };
+        let known = |remote: &super::RemoteNet| -> Vec<u64> {
+            let place = remote.outer.mirror.place(platform).expect("the platform");
+            place
+                .tokens
+                .iter()
+                .map(|token: &TokenId| token.get())
+                .collect()
+        };
+
+        // Passenger 30, unknown, leaves at 4: the platform's page is asked.
+        notify("removed", 30, 4);
+        remote.pump();
+        let first = page_asked();
+        // Passenger 31 arrives at 5, then the page read at 4 comes.
+        notify("added", 31, 5);
+        page(&first, 4, &[2, 3, 4, 5]);
+        remote.pump();
+        assert_eq!(known(&remote), [2, 31], "the page would undo the arrival");
+        let again = page_asked();
+
+        // The page asked again was read at 6, after passenger 3 left; it
+        // comes ahead of that line.
+        page(&again, 6, &[2, 4, 5, 31]);
+        remote.pump();
+        assert_eq!(known(&remote), [2, 31], "the stream is at 5");
+        assert!(handle.sent_requests().is_empty());
+        notify("removed", 3, 6);
+        remote.pump();
+        assert_eq!(known(&remote), [2, 4, 5, 31], "installed at 6");
+        assert_eq!(
+            remote
+                .outer
+                .mirror
+                .place(platform)
+                .expect("the platform")
+                .count,
+            4
+        );
+        assert!(handle.sent_requests().is_empty(), "nothing asked again");
+    }
 
     const MUTATING_METHODS: [&str; 13] = [
         "fire",
