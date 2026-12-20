@@ -112,7 +112,7 @@ async function startStandIn(options = {}) {
 
     /**
      * The stand-in's busy hook, `POST /busy`: the next `count` relayed
-     * routes answer as a net busy in a transition body, `answer` being
+     * routes answer as a net busy in a transition function, `answer` being
      * `net_busy` (503, not sent) or `timeout` (504, and the request goes
      * on). Resolves to `{ answer, left }`.
      */

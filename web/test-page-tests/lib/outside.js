@@ -34,8 +34,8 @@ const settings = {
   /** A net whose step outlasts the server's bound, or empty to skip that test. */
   slowNet: process.env.PETRITYPE_OUTSIDE_SLOW_NET ?? "",
   /**
-   * A Rust net that answers nothing while a body runs within a call
-   * (`07-silent`), or empty to skip those tests.
+   * A Rust net that answers nothing while a transition function runs
+   * within a call (`07-silent`), or empty to skip those tests.
    */
   silentNet: process.env.PETRITYPE_OUTSIDE_SILENT_NET ?? "",
   /**
@@ -413,8 +413,9 @@ async function post(context, rest, netId, body = undefined, timeout = 90000) {
 
 /**
  * Leaves the net as a test must, whatever it did: waits until a read is
- * answered, so that no body runs, stops it if it runs, waiting for the
- * landing that answers the stop, and resets it. What it found and did.
+ * answered, so that no transition function runs, stops it if it runs,
+ * waiting for the landing that answers the stop, and resets it. What it
+ * found and did.
  */
 async function leaveStopped(context, netId) {
   const done = [];
@@ -429,7 +430,7 @@ async function leaveStopped(context, netId) {
     done.push(`read ${answer.status}`);
     await wait(2000);
   }
-  // A net that runs, or one never answered, a run's bodies following each
+  // A net that runs, or one never answered, a run's firings following each
   // other: a stop, which takes at the next landing even when the server
   // stops waiting for it first.
   const stop = async () => {

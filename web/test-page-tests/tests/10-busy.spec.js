@@ -1,14 +1,15 @@
-// 10: a net busy in a transition body. The stand-in's hook, `POST /busy`,
-// makes the next relayed routes answer as the control plane answers while
-// the net runs a body that does not end: `503 net_busy`, the request not
-// sent, or `504 timeout`, the request taken and going on. Neither is a
-// failure: the viewer keeps what it has, says the net is busy, asks for an
-// owed state no sooner than five seconds after each refusal, or at once
-// when an event of the net ends the busy time (any but a `heartbeat`, which
-// the stand-in does not send), and sends no step again. A step pressed
-// while a step the hook answered `timeout` is still in progress is refused
-// `409` by the stand-in, as by the control plane, with no `reason`: no word
-// of the net, so the busy time and every read owed stay as they were.
+// 10: a net busy in a transition function. The stand-in's hook,
+// `POST /busy`, makes the next relayed routes answer as the control plane
+// answers while the net runs a transition function that does not end:
+// `503 net_busy`, the request not sent, or `504 timeout`, the request taken
+// and going on. Neither is a failure: the viewer keeps what it has, says
+// the net is busy, asks for an owed state no sooner than five seconds after
+// each refusal, or at once when an event of the net ends the busy time (any
+// but a `heartbeat`, which the stand-in does not send), and sends no step
+// again. A step pressed while a step the hook answered `timeout` is still
+// in progress is refused `409` by the stand-in, as by the control plane,
+// with no `reason`: no word of the net, so the busy time and every read
+// owed stay as they were.
 
 const { readDrawing } = require("../lib/drawing.js");
 const { colourStats } = require("../lib/png.js");

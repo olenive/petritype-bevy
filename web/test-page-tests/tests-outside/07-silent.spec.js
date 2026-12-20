@@ -1,22 +1,23 @@
-// A Rust net that answers nothing while a body runs within a call
-// (`PETRITYPE_OUTSIDE_SILENT_NET`, skipped without it): the server answers
-// a request that waits behind the body `504 timeout` after 15 seconds, and
-// one that would make the seventeenth waiting `503 net_busy` at once. What
-// the viewer's busy rules were built for, met on a real server:
+// A Rust net that answers nothing while a transition function runs within a
+// call (`PETRITYPE_OUTSIDE_SILENT_NET`, skipped without it): the server
+// answers a request that waits behind the transition function
+// `504 timeout` after 15 seconds, and one that would make the seventeenth
+// waiting `503 net_busy` at once. What the viewer's busy rules were built
+// for, met on a real server:
 //
 // 11. a step, its busy words until the landing, a token asked by a person
 //     meanwhile, and no read of the viewer's own;
-// 12. a page hidden and shown while the body runs;
-// 13. a viewer started while a body runs;
+// 12. a page hidden and shown while the transition function runs;
+// 13. a viewer started while a transition function runs;
 // 14. Start, answered only at the first landing, and Stop pressed early in
-//     the next body, answered as the server's bound of 15 s allows and taking
-//     at its landing, with what the button and `running` say;
+//     the next firing, answered as the server's bound of 15 s allows and
+//     taking at its landing, with what the button and `running` say;
 // 15. the cap of sixteen filled by reads of the test's own, a token clicked
 //     and a step pressed meanwhile, the step refused `409` by the control
 //     plane with no `reason`, which leaves the busy time as it was.
 //
-// Each test runs one body of about 40 seconds, one viewer at a time, and
-// leaves the net stopped and reset, waiting for any body to land first,
+// Each test runs one firing of about 40 seconds, one viewer at a time, and
+// leaves the net stopped and reset, waiting for any firing to land first,
 // whatever happened. The reset of 11 says whether a Rust net's marking
 // version starts over.
 
@@ -167,7 +168,7 @@ async function goLive(viewer, context, netId, ids) {
   return Math.round(firstNetMs);
 }
 
-test("11. silent net: a step waits out its body, a token a person clicks meanwhile is asked again no sooner than five seconds after each refusal, and the viewer begins no read of its own", async ({
+test("11. silent net: a step waits out its transition function, a token a person clicks meanwhile is asked again no sooner than five seconds after each refusal, and the viewer begins no read of its own", async ({
   page,
   context,
   viewer,
@@ -262,7 +263,7 @@ test("11. silent net: a step waits out its body, a token a person clicks meanwhi
   }
 });
 
-test("12. silent net: a page hidden and shown while the body runs closes and reopens its stream, reads the state once after the marker, and catches up after the landing", async ({
+test("12. silent net: a page hidden and shown while the transition function runs closes and reopens its stream, reads the state once after the marker, and catches up after the landing", async ({
   page,
   context,
   viewer,
@@ -343,7 +344,7 @@ test("12. silent net: a page hidden and shown while the body runs closes and reo
   }
 });
 
-test("13. silent net: a viewer started while a body runs says so while its first state read waits, and goes live after the landing without a reload", async ({
+test("13. silent net: a viewer started while a transition function runs says so while its first state read waits, and goes live after the landing without a reload", async ({
   page,
   context,
   viewer,
@@ -358,7 +359,8 @@ test("13. silent net: a viewer started while a body runs says so while its first
   try {
     const before = (await read(context, "/execution/state", netId)).body;
     await nameWorker(context, netId, ids);
-    // The body, begun by another hand: a step of the test's own, not waited for.
+    // The firing, begun by another hand: a step of the test's own, not waited
+    // for.
     const t0 = Date.now();
     const stepping = post(context, "/execution/step", netId);
     await wait(1500);
@@ -398,7 +400,7 @@ test("13. silent net: a viewer started while a body runs says so while its first
   }
 });
 
-test("14. silent net: Start is answered only at the first landing, Stop pressed early in the next body is answered as the server's bound allows and takes at its landing; what the Activate button and running say throughout", async ({
+test("14. silent net: Start is answered only at the first landing, Stop pressed early in the next firing is answered as the server's bound allows and takes at its landing; what the Activate button and running say throughout", async ({
   page,
   context,
   viewer,
@@ -420,7 +422,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     const t0 = Date.now();
     await canvas.click(activate.cx, activate.cy);
     // The button lit or not, and the facts, every two seconds or so, until
-    // the start is answered; then Stop pressed early in the next body,
+    // the start is answered; then Stop pressed early in the next firing,
     // until that is answered and the net shows stopped.
     const timeline = [];
     const look = async (what) => {
@@ -436,7 +438,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     }
     const answered = await look("start answered");
     await wait(3000);
-    await look("the next body runs");
+    await look("the next firing runs");
     const stopMark = network.length;
     const stopAt = Date.now();
     await canvas.click(activate.cx, activate.cy);
@@ -476,7 +478,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     expect(start?.status).toBe(200);
     expect(start.answeredAt - start.at, "start answered at the first landing").toBeGreaterThan(30000);
     expect(stops.length, "the stop sent once").toBe(1);
-    expect(landedAt, "the next body landed").not.toBeNull();
+    expect(landedAt, "the next firing landed").not.toBeNull();
     // The server waits 15 s for a stop as for a step: one sent further from
     // the landing is answered `timeout`, and takes at the landing anyway.
     const wait15 = landedAt - stops[0].at;
@@ -491,7 +493,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
   }
 });
 
-test("15. silent net: with sixteen reads of the test's own waiting behind the body, a token clicked is answered net_busy at once and a step pressed is refused 409 by the control plane, which leaves the busy time as it was: the step is not sent again, the read is asked again no sooner than five seconds after each refusal, and the viewer recovers after the landing", async ({
+test("15. silent net: with sixteen reads of the test's own waiting behind the transition function, a token clicked is answered net_busy at once and a step pressed is refused 409 by the control plane, which leaves the busy time as it was: the step is not sent again, the read is asked again no sooner than five seconds after each refusal, and the viewer recovers after the landing", async ({
   page,
   context,
   viewer,
@@ -509,11 +511,12 @@ test("15. silent net: with sixteen reads of the test's own waiting behind the bo
     const canvas = new Canvas(page);
     const holder = (await canvas.drawing()).places.find((place) => place.tokens.length > 0);
     expect(holder, "a place with a token drawn").toBeTruthy();
-    // The body, begun by a step of the test's own; its own wait ends at 15 s.
+    // The firing, begun by a step of the test's own; its own wait ends at
+    // 15 s.
     const t0 = Date.now();
     const step = await post(context, "/execution/step", netId);
     // Sixteen different reads of the test's own, from one client, waiting
-    // behind the body.
+    // behind the transition function.
     const filledAt = Date.now();
     const filling = Array.from({ length: 16 }, (_, n) =>
       read(context, `/execution/state?token_limit=${n}`, netId, 60000).then(

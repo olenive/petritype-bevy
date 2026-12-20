@@ -1,11 +1,11 @@
 // A net whose step outlasts the server's bound (`PETRITYPE_OUTSIDE_SLOW_NET`,
 // skipped without it): a Step answered `504 timeout`, the status words from
 // then until the firing lands, whatever heartbeats the worker sends while
-// the body runs, the step not sent again, and the firing landing later with
-// the words gone; then Start and Stop by the Activate button while its body
-// runs, the outside tests' one Stop of a running net (01-live's net runs dry
-// too fast to be stopped). Each ends with a Reset once the firing has
-// landed.
+// the transition function runs, the step not sent again, and the firing
+// landing later with the words gone; then Start and Stop by the Activate
+// button while its transition function runs, the outside tests' one Stop of
+// a running net (01-live's net runs dry too fast to be stopped). Each ends
+// with a Reset once the firing has landed.
 
 const { test, expect, read, keepFindings, shootCanvas, Canvas, asked, wait, until, settings } = require("../lib/outside.js");
 
@@ -103,7 +103,8 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
   await shootCanvas(page, `slow-landed-${browserName}`);
 
   // The busy words come with the 504 and stay until the firing lands: a
-  // heartbeat the worker sends while the body runs does not end them.
+  // heartbeat the worker sends while the transition function runs does not
+  // end them.
   const busyFrom = changes.findIndex((change) => change.status === BUSY);
   const busyTo = changes.findIndex((change, index) => busyFrom >= 0 && index > busyFrom && change.status !== BUSY);
   const landed = changes.find((change) => change.version > before.marking_version + 1);
@@ -144,7 +145,7 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
   expect(reset.followed).toBe(true);
 });
 
-test("8. Start and Stop by the Activate button while a body runs, then Reset once it has landed", async ({
+test("8. Start and Stop by the Activate button while a transition function runs, then Reset once it has landed", async ({
   page,
   context,
   viewer,

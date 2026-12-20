@@ -130,7 +130,8 @@ test("2. a Step by the viewer's key moves the marking on the server, and the vie
 
 // A net that runs dry within some tens of milliseconds: Stop pressed while
 // it runs could land after its end, when Activate starts it again. Stop
-// while a body runs is pressed in 04-slow, whose body lasts 40 seconds.
+// while a transition function runs is pressed in 04-slow, whose function
+// lasts 40 seconds.
 test("4. Start by the Activate button runs the net to its end, the viewer follows it and shows it stopped, the next press starts it again, and Reset by its key", async ({
   page,
   context,
