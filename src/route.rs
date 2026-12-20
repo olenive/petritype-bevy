@@ -715,7 +715,7 @@ mod tests {
     }
 
     /// The mirror on [`looped`], headless, with the default pace and `Hub`
-    /// ghosted, built, `Back`'s body waiting at `gate`.
+    /// ghosted, built, `Back`'s transition function waiting at `gate`.
     fn looped_app(gate: &crate::gate::Gate) -> App {
         use crate::mirror::{MirrorPlugin, NetRes};
         use crate::run::Executor;
@@ -1025,7 +1025,7 @@ mod tests {
         oxygen_gated(&crate::gate::Gate::opened())
     }
 
-    /// [`oxygen`], `Bond`'s body waiting at `gate`.
+    /// [`oxygen`], `Bond`'s transition function waiting at `gate`.
     fn oxygen_gated(gate: &crate::gate::Gate) -> petritype::Net {
         use petritype::{Lent, NetBuilder, TakeArc};
         let bonding = gate.clone();
@@ -1391,7 +1391,7 @@ mod tests {
     /// passing the dish on. `Taste` takes a check from `Checks` and two
     /// plates from `Pass`, by `first` and `second`, and passes both back
     /// along `second_back` and `first_back`, declared in that order. Both
-    /// bodies wait at `gate`.
+    /// transition functions wait at `gate`.
     fn pass_gated(gate: &crate::gate::Gate) -> petritype::Net {
         use petritype::{Lent, NetBuilder, PassOn, TakeArc};
         let (plating, tasting) = (gate.clone(), gate.clone());
@@ -1453,10 +1453,10 @@ mod tests {
         !run.is_empty() && points.windows(run.len()).any(|window| window == run)
     }
 
-    /// Fires `transition` of the net in `app`, its body waiting at `gate`,
-    /// and draws its launch: each token it took, with the points it
-    /// travels in by. Then lets it through and draws its landing: each
-    /// token there, with the points of the move it makes.
+    /// Fires `transition` of the net in `app`, its transition function
+    /// waiting at `gate`, and draws its launch: each token it took, with
+    /// the points it travels in by. Then lets it through and draws its
+    /// landing: each token there, with the points of the move it makes.
     fn fire_and_land(
         app: &mut App,
         gate: &crate::gate::Gate,
@@ -1605,8 +1605,8 @@ mod tests {
     /// A fridge, as the kitchen's: `Sort` has three arcs on `Fridge`,
     /// declared as a survey of what is left, at least one, a reset of the
     /// spoiled food, which its key `fresh` says, and a take of one item,
-    /// the snack; its body waits at `gate`. An old ham, milk and an old
-    /// fish to start with.
+    /// the snack; its transition function waits at `gate`. An old ham, milk
+    /// and an old fish to start with.
     fn fridge_gated(gate: &crate::gate::Gate) -> petritype::Net {
         use petritype::{Filter, Lent, NetBuilder, ResetArc, SurveyArc, TakeArc};
         let sorting = gate.clone();

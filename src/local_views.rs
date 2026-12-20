@@ -211,7 +211,7 @@ pub(crate) type Path = Vec<(PlaceId, Option<(TokenId, usize)>)>;
 /// The way down from `net` to the net `id` inside it, at any depth: each
 /// level's place and, for a token's net, the token and which of its nets,
 /// from 0; for a subnet, `None`. `None` when no net inside holds it now, a
-/// net whose token a body holds among them. A port is crossed through its
+/// net whose token a firing holds among them. A port is crossed through its
 /// subnet, as [`find`] crosses it.
 pub(crate) fn path_to(net: &Net, id: u64) -> Option<Path> {
     for (place, info) in net.places() {
@@ -408,7 +408,7 @@ impl LocalViews {
     }
 
     /// The net a view shows, found from `outer` level by level, where each
-    /// token is now; `None` while a body holds a token on the way.
+    /// token is now; `None` while a firing holds a token on the way.
     pub(crate) fn resolve<'n>(&self, outer: &'n Net, id: InnerViewId) -> Option<&'n Net> {
         let mut net = outer;
         for level in self.chain(id) {
@@ -1062,10 +1062,10 @@ impl LocalViews {
     /// remembered, and a `Nested` handed to the view of its net and walked
     /// in turn.
     ///
-    /// What a firing's body wrote into the nets of the tokens it put down
-    /// lands with it, lifted just before its `Landed`, as the wire tells
-    /// it: the firing is under way for those lines since its `Launched`,
-    /// and over at the `Landed` or `Failed` with its id.
+    /// What a firing's transition function wrote into the nets of the
+    /// tokens it put down lands with it, lifted just before its `Landed`,
+    /// as the wire tells it: the firing is under way for those lines since
+    /// its `Launched`, and over at the `Landed` or `Failed` with its id.
     fn walk(&mut self, outer: &Net, level: Option<InnerViewId>, event: &Event) {
         match event {
             Event::Launched {
@@ -1105,8 +1105,9 @@ impl LocalViews {
                     if let Some(open) = self.views.get_mut(&view) {
                         open.net.mirror.events.push((**event).clone());
                     }
-                    // A write a body made names its firing, of the net at
-                    // this level; one without was made from outside any.
+                    // A write a transition function made names its firing,
+                    // of the net at this level; one without was made from
+                    // outside any.
                     let touched = match &**event {
                         Event::Added { place, firing, .. }
                         | Event::Removed { place, firing, .. }
@@ -1180,8 +1181,8 @@ impl LocalViews {
             let Some((view, place)) = self.port_target(outer, level, window) else {
                 continue;
             };
-            // A change of a port the net around made, no body's write into
-            // the subnet.
+            // A change of a port the net around made, no transition
+            // function's write into the subnet.
             let firing = None;
             let told = match change {
                 Change::Added => Event::Added {
@@ -1498,12 +1499,12 @@ mod tests {
 
     /// A stop whose `Board` takes a rider and the bus, a net whose `Seats`
     /// (room for two) seats one, reserving a seat there for the rider, and
-    /// runs `body`, waiting for its launch when `waits`; the bus's own
+    /// runs `function`, waiting for its launch when `waits`; the bus's own
     /// `Squeeze` seats its spare rider. The stop, its `Stop`, `Board`, and
     /// the bus's `Seats` and `Squeeze`.
     fn bus_stop(
         waits: bool,
-        body: impl Fn(Lent<String>, Lent<Net>) -> Result<(PassOn<Net>,), NetError>
+        function: impl Fn(Lent<String>, Lent<Net>) -> Result<(PassOn<Net>,), NetError>
         + Send
         + Sync
         + 'static,
@@ -1540,7 +1541,7 @@ mod tests {
                     .named("bus"),
             ),
             (stop.named("bus").passing_on("bus"),),
-            body,
+            function,
         );
         if waits {
             board.waits_for_launch();
@@ -1550,7 +1551,7 @@ mod tests {
         (net, stop.id(), board, seats.id(), squeeze)
     }
 
-    /// `Board`'s body: the rider takes the seat reserved.
+    /// `Board`'s transition function: the rider takes the seat reserved.
     fn seat(rider: Lent<String>, bus: Lent<Net>) -> Result<(PassOn<Net>,), NetError> {
         let seats = bus.place_ref::<String>("Seats").expect("seats");
         bus.net().put_lent(seats, rider)?;
@@ -1698,8 +1699,8 @@ mod tests {
             Err("this token holds 1 net, not 2".to_string())
         );
 
-        // Launched: the token is in a body's hands, and the net is read
-        // where the net keeps the token, held by the firing.
+        // Launched: the token is in a transition function's hands, and the
+        // net is read where the net keeps the token, held by the firing.
         let ship = net.transitions().next().expect("Ship").0;
         let firing = net.fire(ship).expect("Ship launches").expect("named");
         views.follow(&net);
@@ -1965,17 +1966,17 @@ mod tests {
         assert_eq!(views.status(id), None, "only the canvas held it");
     }
 
-    /// What a body writes into the net of a token it took lands with its
-    /// firing, logged just before the firing's `Landed`, as the wire tells
-    /// it, under the place and the id that landing announces: a touch by
-    /// that firing, whether it is fired in one call or launched and landed
-    /// in two, and for a token carried on under a new id too. The firing is
-    /// over at the `Landed` with its id: a change made inside from outside
-    /// just after it is no firing's, and one made before its launch was
-    /// never its.
+    /// What a transition function writes into the net of a token it took
+    /// lands with its firing, logged just before the firing's `Landed`, as
+    /// the wire tells it, under the place and the id that landing
+    /// announces: a touch by that firing, whether it is fired in one call
+    /// or launched and landed in two, and for a token carried on under a
+    /// new id too. The firing is over at the `Landed` with its id: a change
+    /// made inside from outside just after it is no firing's, and one made
+    /// before its launch was never its.
     /// The firing under way is paired with its landing by its id: another
     /// firing's landing in between leaves it under way, so a write its
-    /// body makes is still its touch; and a change made inside from
+    /// function makes is still its touch; and a change made inside from
     /// outside before a launch stays no firing's.
     #[test]
     fn a_landing_ends_only_the_firing_under_way_with_its_id() {
@@ -2235,9 +2236,9 @@ mod tests {
         assert!(in_view(&views, &net).is_empty(), "landed: free");
     }
 
-    /// A write a body makes inside the net its token carries is put down
-    /// to the firing it names, though another firing of the net above
-    /// launched after it is under way when the write is told.
+    /// A write a transition function makes inside the net its token carries
+    /// is put down to the firing it names, though another firing of the net
+    /// above launched after it is under way when the write is told.
     #[test]
     fn a_write_is_put_down_to_the_firing_it_names_whichever_launched_last() {
         let noting = crate::gate::Gate::default();

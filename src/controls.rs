@@ -1783,9 +1783,9 @@ fn update_status(
 /// a launch a net in process refused whatever it would launch, and what
 /// such a net waits for (DESIGN §5). While the canvas
 /// shows an inner net its firings are counted inner and outer, `fired: 3
-/// inner | 5 outer`. Beside the count, the note the body of the last
-/// landing handed back, `landed`, as text: `fired: 3   note: held for the
-/// parade`.
+/// inner | 5 outer`. Beside the count, the note the transition function of
+/// the last landing handed back, `landed`, as text: `fired: 3   note: held
+/// for the parade`.
 fn status_line(
     net: &NetView,
     inner: Option<Inners>,
@@ -3245,7 +3245,7 @@ mod tests {
         let refuse = |handle: &ScriptedHandle, code: &str| {
             let (id, _, _) = handle.sent_requests().pop().expect("a request was sent");
             handle.take_sent();
-            let error = json!({"code": code, "message": "the net runs a transition body"});
+            let error = json!({"code": code, "message": "the net runs a transition function"});
             handle.push(json!({"id": id, "error": error}).to_string());
         };
         remote.request("step", json!({})).expect("sent");
@@ -3810,7 +3810,7 @@ mod tests {
         one_step_net_gated(&crate::gate::Gate::opened())
     }
 
-    /// [`one_step_net`], `Go`'s body waiting at `gate`.
+    /// [`one_step_net`], `Go`'s transition function waiting at `gate`.
     fn one_step_net_gated(gate: &crate::gate::Gate) -> petritype::Net {
         use petritype::{Lent, NetBuilder, TakeArc};
         let going = gate.clone();
@@ -3883,13 +3883,13 @@ mod tests {
 
     /// A yard whose one ship's net has a firing in flight that the program
     /// launched through a scope (petritype's own test of the rule), its
-    /// body held at a gate: `Unload`, which takes the ship, is enabled and
-    /// cannot launch. Activate goes idle, as the core's drivers stop short
-    /// of quiescence, and the status line says what the net waits for in
-    /// the library's words rather than reading as a net at rest; once the
-    /// body returns, the viewer's catch-up, which reaches the nets inside
-    /// as a runner's wake does, lands the inner firing, the words go, and
-    /// Activate unloads the ship.
+    /// transition function held at a gate: `Unload`, which takes the ship,
+    /// is enabled and cannot launch. Activate goes idle, as the core's
+    /// drivers stop short of quiescence, and the status line says what the
+    /// net waits for in the library's words rather than reading as a net at
+    /// rest; once the function returns, the viewer's catch-up, which
+    /// reaches the nets inside as a runner's wake does, lands the inner
+    /// firing, the words go, and Activate unloads the ship.
     #[test]
     fn a_run_that_stops_short_of_quiescence_says_what_the_net_waits_for() {
         use crate::mirror::NetRes;
@@ -3931,7 +3931,7 @@ mod tests {
             &mut app.world_mut().resource_mut::<NetRes>().into_inner().0
         }
         let carrier = net(&mut app).tokens(yard.id()).next().expect("the ship").0;
-        // In flight until its body returns: the yard is passive, so no
+        // In flight until its function returns: the yard is passive, so no
         // choice of the viewer's launches anything in the ship.
         net(&mut app)
             .nested_scope(yard.id(), carrier, |nets| nets[0].1.fire(inspect))
@@ -3974,8 +3974,8 @@ mod tests {
 
     /// A launch of the net's choice is one call of the net, which chooses
     /// only what can launch now and launches it whole: a launch refused
-    /// after the choice does not reach the viewer. While `Look`'s body runs
-    /// it is drawn in flight
+    /// after the choice does not reach the viewer. While `Look`'s
+    /// transition function runs it is drawn in flight
     /// and the light it reads stays in its place; Activate launches `Change`
     /// on the other light, and the status line says nothing of a launch.
     #[test]
@@ -4054,11 +4054,12 @@ mod tests {
     }
 
     /// A net of one transition, `Dry`, which takes the pot on `Rack` and
-    /// puts it on `Shelf`; its body sleeps `body` and counts its returns in
-    /// `returned`, and its real-time limit is `limit`. Resettable.
+    /// puts it on `Shelf`; its transition function sleeps for `runs_for`
+    /// and counts its returns in `returned`, and its real-time limit is
+    /// `limit`. Resettable.
     fn drying(
         limit: std::time::Duration,
-        body: std::time::Duration,
+        runs_for: std::time::Duration,
         returned: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> petritype::Net {
         use petritype::{Lent, NetBuilder, TakeArc};
@@ -4075,7 +4076,7 @@ mod tests {
             (TakeArc::new(rack).named("pot"),),
             (shelf.named("pot").passing_on("pot"),),
             move |pot: Lent<u32>| {
-                std::thread::sleep(body);
+                std::thread::sleep(runs_for);
                 returned.fetch_add(1, Ordering::SeqCst);
                 (pot.pass_on(),)
             },
@@ -4257,12 +4258,12 @@ mod tests {
         use std::time::Duration;
         for round in 0..2 {
             let returned = Arc::new(AtomicUsize::new(0));
-            let (limit, body) = (Duration::from_millis(20), Duration::from_millis(120));
-            let mut app = bar_app_on_net(drying(limit, body, &returned), ViewMode::Interactive);
+            let (limit, runs_for) = (Duration::from_millis(20), Duration::from_millis(120));
+            let mut app = bar_app_on_net(drying(limit, runs_for, &returned), ViewMode::Interactive);
             app.insert_resource(Executor::Threads);
             let builds = Arc::clone(&returned);
             app.insert_resource(NetFactory::new(move || {
-                Ok::<_, petritype::BuildError>(drying(limit, body, &builds))
+                Ok::<_, petritype::BuildError>(drying(limit, runs_for, &builds))
             }));
 
             app.world_mut().resource_mut::<Stepper>().request_fire();
@@ -4488,11 +4489,11 @@ mod tests {
         }
     }
 
-    /// [`drying`], its body running until `gate` opens rather than for a
-    /// set time, so that a test says when it returns, on a simulated clock
-    /// that stands still, so that the time it says since a launch is
-    /// always `0.0 s` however busy the machine. Its real-time limit is
-    /// counted in real time all the same.
+    /// [`drying`], its transition function running until `gate` opens
+    /// rather than for a set time, so that a test says when it returns, on
+    /// a simulated clock that stands still, so that the time it says since
+    /// a launch is always `0.0 s` however busy the machine. Its real-time
+    /// limit is counted in real time all the same.
     fn held_drying(
         limit: std::time::Duration,
         gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -5386,8 +5387,9 @@ mod tests {
         use crate::run::Executor;
         use crate::view::{Departing, Tween};
         // Go waits at the gate, so that its token is still on its way in
-        // while the pace changes: the net lands a body that has returned
-        // in the frame after, and a token passed on then goes on out.
+        // while the pace changes: the net lands a firing whose function has
+        // returned in the frame after, and a token passed on then goes on
+        // out.
         let gate = crate::gate::Gate::default();
         let mut app = bar_app_on_net(one_step_net_gated(&gate), ViewMode::Interactive);
         app.insert_resource(Executor::Threads)

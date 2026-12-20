@@ -3,8 +3,8 @@
 //! A [`Net`](petritype::Net) goes in as a resource and comes out as entities:
 //! one per place, transition, arc and token, laid out in ranks the way
 //! Graphviz `dot` would. Systems launch firings when a [`RunMode`] asks for
-//! them, their bodies running off the main thread (an async function as a
-//! task of Bevy's task pool), land what has returned,
+//! them, their transition functions running off the main thread (an async
+//! function as a task of Bevy's task pool), land what has returned,
 //! drain the event log and apply the changes to those entities, and animate tokens travelling along the
 //! drawn arcs from place to transition to place. The event log is what
 //! makes this cheap: a frame costs O(changes), never O(state).
@@ -156,15 +156,15 @@
 //!   view of that net, the loaded net, a token's net and a subnet alike, and
 //!   the other places of a net declared exposed are dashed, in process and over
 //!   a connection. An input arc on a place of nets may name the
-//!   places its body changes in its tokens' nets ([`ArcSummary::Input`]'s
-//!   `reaches`). The arc is drawn as any arc; the place that holds the nets
-//!   has a cell for each place so named, drawn as a port in a box is, its
-//!   name beside it ([`ReachCellView`], where [`Layout::reach_cell`] puts
-//!   it; a port's cells in its box have none), and each
-//!   entry an arrow from the transition into its cell for what the body
-//!   puts and one out of it for what the body removes ([`ReachArrow`]). The
-//!   inspector names the places, each with what the body removes there
-//!   where its entry states it.
+//!   places its transition function changes in its tokens' nets
+//!   ([`ArcSummary::Input`]'s `reaches`). The arc is drawn as any arc; the
+//!   place that holds the nets has a cell for each place so named, drawn as
+//!   a port in a box is, its name beside it ([`ReachCellView`], where
+//!   [`Layout::reach_cell`] puts it; a port's cells in its box have none),
+//!   and each entry an arrow from the transition into its cell for what the
+//!   function puts and one out of it for what the function removes
+//!   ([`ReachArrow`]). The inspector names the places, each with what the
+//!   function removes there where its entry states it.
 //! - A place's limits are read from either source, though not drawn: its
 //!   capacity, minimum and holding ([`PlaceSummary`]), an output arc's
 //!   number and the arc it passes on ([`ArcSummary::Output`]), whether an

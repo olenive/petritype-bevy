@@ -14,19 +14,21 @@
 //!   this version does not know.
 //! - **The tail**, at the place, says how many ([`Tail`]): nothing for one
 //!   token; a number for a list a take or read arc declares, a 1 included,
-//!   so that a number into a transition says its body gets a list, and for
-//!   an inhibitor arc's count above 1; for every token a small square, hollow when the place may be
-//!   empty and filled when one token is needed, and a least above 1 written
-//!   inside it in the page's colour, the square grown into a rounded box as
-//!   wide as the number. A bare number is exact and a number in a box a
-//!   least. A number, and a box that holds one, is in the full colour
-//!   ([`full_colour`]), also on a fainter line, so that it can be read.
+//!   so that a number into a transition says its transition function gets a
+//!   list, and for an inhibitor arc's count above 1; for every token a
+//!   small square, hollow when the place may be empty and filled when one
+//!   token is needed, and a least above 1 written inside it in the page's
+//!   colour, the square grown into a rounded box as wide as the number. A
+//!   bare number is exact and a number in a box a least. A number, and a
+//!   box that holds one, is in the full colour ([`full_colour`]), also on a
+//!   fainter line, so that it can be read.
 //!
 //! An arc that reaches into the nets its tokens carry is drawn as any arc.
 //! Each entry of its reach is drawn with the same parts, between its
 //! transition and a cell of the place that holds the nets
-//! ([`ReachArrow`](crate::ReachArrow), DESIGN §3.16): what the body puts as
-//! an output arc, what it removes as an arc that takes as many.
+//! ([`ReachArrow`](crate::ReachArrow), DESIGN §3.16): what the transition
+//! function puts as an output arc, what it removes as an arc that takes as
+//! many.
 //!
 //! The lines are gizmos, drawn every frame under the nodes ([`draw_arc`]),
 //! a fixed number of pixels wide. Every other mark is an entity, a child of
@@ -228,10 +230,10 @@ pub(crate) enum Tail {
 impl Tail {
     /// The tail an arc of `kind` is drawn with: for an arc that takes,
     /// reads or inhibits, by its count. A number on an arc that takes or
-    /// reads, a 1 included, says the body gets a list; an arc that declares
-    /// none has no tail, and an inhibitor arc's count is drawn above 1. An
-    /// arc this version does not know has none, since what its count means
-    /// is what it does.
+    /// reads, a 1 included, says the transition function gets a list; an
+    /// arc that declares none has no tail, and an inhibitor arc's count is
+    /// drawn above 1. An arc this version does not know has none, since
+    /// what its count means is what it does.
     pub(crate) fn of(kind: ArcViewKind) -> Option<Self> {
         let ArcViewKind::Input(input) = kind else {
             return None;

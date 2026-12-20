@@ -669,9 +669,9 @@ pub struct ReachCellView {
 
 /// The entity for one arrow of a reach entry (DESIGN §3.16), between a
 /// transition and a cell ([`ReachCellView`]): into the cell for what the
-/// body puts there, drawn as an output arc is, and out of it to the
-/// transition for what the body removes there, drawn as an arc that takes
-/// as many. An entry that does both has both, drawn apart.
+/// transition function puts there, drawn as an output arc is, and out of it
+/// to the transition for what the function removes there, drawn as an arc
+/// that takes as many. An entry that does both has both, drawn apart.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct ReachArrow {
     /// The place that holds the nets: the reaching arc's place.
@@ -786,12 +786,12 @@ pub enum InputDoes {
     /// Takes its tokens out of the place: a take arc, or a reset arc for
     /// every token.
     Take,
-    /// Lends the body its tokens where they lie, to look at: a read arc,
-    /// or a survey arc for every token.
+    /// Lends the transition function its tokens where they lie, to look at:
+    /// a read arc, or a survey arc for every token.
     Read,
-    /// Hands the body nothing, and enables its transition only while the
-    /// place holds fewer than its count of tokens its filter accepts: an
-    /// inhibitor arc.
+    /// Hands the transition function nothing, and enables its transition
+    /// only while the place holds fewer than its count of tokens its filter
+    /// accepts: an inhibitor arc.
     Inhibit,
     /// What this version does not know: drawn as unknown, never as an arc
     /// that takes, and no token travels it.

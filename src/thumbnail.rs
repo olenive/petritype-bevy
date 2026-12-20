@@ -2474,9 +2474,9 @@ mod tests {
     /// world's `Outside` is place 7.
     const LEVEL: PlaceId = PlaceId::new(1);
 
-    /// The mirror and the thumbnail's model on `net` in process, bodies
-    /// inline, moves instant, and a step of the history changing the discs
-    /// at once.
+    /// The mirror and the thumbnail's model on `net` in process, each frame
+    /// waiting for its transition functions, moves instant, and a step of
+    /// the history changing the discs at once.
     fn app_on(net: Net) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)

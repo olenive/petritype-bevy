@@ -2345,7 +2345,8 @@ mod tests {
             error_of("step", 504, &json!({"detail": waited, "reason": "timeout"})),
             json!({"code": "timeout", "message": waited})
         );
-        let queued = "Sixteen requests already wait behind the running body; ask again later.";
+        let queued = "Sixteen requests already wait behind the running transition function; ask \
+                      again later.";
         assert_eq!(
             error_of(
                 "get_state",

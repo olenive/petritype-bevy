@@ -202,29 +202,30 @@ impl HoldingSummary {
 
 /// One entry of an input arc's reach, as every source can describe it
 /// (protocol §5.1): a place of the nets the arc's tokens carry, by its name
-/// there, what the body puts and removes there for each net taken, and the
-/// input arc whose tokens it moves there. The core's [`Reach`], resolved,
-/// or a remote arc's entry.
+/// there, what the transition function puts and removes there for each net
+/// taken, and the input arc whose tokens it moves there. The core's
+/// [`Reach`], resolved, or a remote arc's entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ReachSummary {
     /// The place, by its name in the nets the arc's tokens carry.
     pub place: String,
-    /// How many tokens the body puts there, as the core's `Reach` resolves
-    /// it; `None` for an entry that declares no number, which puts any
-    /// number there where it states no removal and none where it states
-    /// one.
+    /// How many tokens the transition function puts there, as the core's
+    /// `Reach` resolves it; `None` for an entry that declares no number,
+    /// which puts any number there where it states no removal and none
+    /// where it states one.
     pub count: Option<OutputCount>,
-    /// The input arc whose tokens the body moves there, or `None`.
+    /// The input arc whose tokens the transition function moves there, or
+    /// `None`.
     pub passes_on: Option<String>,
-    /// How many tokens the body removes there; `None` for an entry that
-    /// states no removal, which removes none.
+    /// How many tokens the transition function removes there; `None` for an
+    /// entry that states no removal, which removes none.
     pub removes: Option<Removal>,
 }
 
 impl ReachSummary {
-    /// An entry for `place`, with what the body puts there, the arc whose
-    /// tokens it moves there and what it removes there.
+    /// An entry for `place`, with what the transition function puts there,
+    /// the arc whose tokens it moves there and what it removes there.
     pub fn new(
         place: impl Into<String>,
         count: Option<OutputCount>,
@@ -810,8 +811,8 @@ pub struct TransitionSummary {
     /// Its guard, as declared; `None` for a transition without one.
     pub guard: Option<GuardSummary>,
     /// The name of its placement function, which says along which output
-    /// arc each token its body returns goes, and in what order they land;
-    /// `None` for a transition without one.
+    /// arc each token its transition function returns goes, and in what
+    /// order they land; `None` for a transition without one.
     pub placement_function: Option<String>,
     /// How its function runs: on a thread of its own, inline on the thread
     /// of the call that launches it, or async, as a task of the program's
@@ -821,13 +822,13 @@ pub struct TransitionSummary {
     /// waits for its launch.
     pub waits_for_launch: bool,
     /// The real time one of its firings may take, from its launch until its
-    /// body returns; `None` when the source does not say, or says what no
-    /// duration is.
+    /// transition function returns; `None` when the source does not say, or
+    /// says what no duration is.
     pub real_time_limit: Option<Duration>,
     /// Its auto-concurrency, the most of its firings that may be in flight
     /// at once; `None` when the source says what is not at least 1.
     pub auto_concurrency: Option<u32>,
-    /// How many of its bodies share one of a run's threads; `None` when the
+    /// How many of its calls share one of a run's threads; `None` when the
     /// source says what is not at least 1.
     pub per_thread: Option<u32>,
     /// Its priority as declared, a number or a function; `None` when the
@@ -925,15 +926,16 @@ impl AbandonedFiring {
 }
 
 /// A net's capacity in threads (protocol §5, §6.3): how many threads the
-/// bodies of its firings may use at once, and what the bodies in flight on
-/// threads use now. A body uses `1 / per_thread` of a thread from its
-/// launch until it lands or fails; an inline or async body uses none.
+/// transition functions of its firings may use at once, and what the calls
+/// in flight on threads use now. A call uses `1 / per_thread` of a thread
+/// from its launch until it lands or fails; an inline or async function
+/// uses none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Capacity {
     /// The cap.
     pub threads: u64,
-    /// What is in use: how many bodies are in flight at each `per_thread`,
+    /// What is in use: how many calls are in flight at each `per_thread`,
     /// in ascending `per_thread`, none at 0.
     pub in_use: Vec<(u32, u64)>,
 }
@@ -944,11 +946,11 @@ impl Capacity {
         Self { threads, in_use }
     }
 
-    /// How many threads are in use: each body counts `1 / per_thread`.
+    /// How many threads are in use: each call counts `1 / per_thread`.
     pub fn threads_in_use(&self) -> f64 {
         self.in_use
             .iter()
-            .map(|&(per_thread, bodies)| bodies as f64 / f64::from(per_thread.max(1)))
+            .map(|&(per_thread, calls)| calls as f64 / f64::from(per_thread.max(1)))
             .fold(0.0, |used, share| used + share)
     }
 
@@ -960,7 +962,7 @@ impl Capacity {
             in_use: net
                 .threads_in_use()
                 .into_iter()
-                .map(|(per_thread, bodies)| (per_thread.get(), bodies))
+                .map(|(per_thread, calls)| (per_thread.get(), calls))
                 .collect(),
         }
     }
@@ -1217,9 +1219,9 @@ pub enum ArcSummary {
         count: Count,
         /// Its filter, as declared; `None` for an arc without one.
         filter: Option<FilterSummary>,
-        /// The places of its tokens' nets that its body changes, each with
-        /// what the body puts and removes there, in their declared order;
-        /// empty for an arc that names none.
+        /// The places of its tokens' nets that its transition function
+        /// changes, each with what the function puts and removes there, in
+        /// their declared order; empty for an arc that names none.
         reaches: Vec<ReachSummary>,
         /// Whether it cancels the firings reserved in the nets of the
         /// tokens it takes, which it takes then rather than waiting for
@@ -2531,8 +2533,8 @@ impl<'a> NetView<'a> {
     }
 
     /// Whether the transition waits for a thread: firable, its tokens
-    /// free, and its body does not fit the capacity in threads
-    /// ([`Net::is_waiting_for_thread`], or the remote net's
+    /// free, and its transition function does not fit the capacity in
+    /// threads ([`Net::is_waiting_for_thread`], or the remote net's
     /// `waiting_for_thread`).
     pub fn is_waiting_for_thread(&self, transition: TransitionId) -> bool {
         match self.source {
@@ -2696,12 +2698,12 @@ impl<'a> NetView<'a> {
 
     /// Whether the net is **encapsulated**, as every net is unless it declares
     /// itself exposed: from outside it (the program, a runner's requests, a
-    /// body of a net around it) tokens are put, taken, removed or replaced
-    /// only at its ports, and a net that marks none takes nothing from
-    /// outside (petritype DESIGN §6.9, protocol §5.1 and §12.7; DESIGN
-    /// §3.17 here). A net in process answers with [`Net::is_encapsulated`]; a
-    /// remote net, a token's net and a subnet as their own topology says,
-    /// encapsulated without `exposed`.
+    /// transition function of a net around it) tokens are put, taken,
+    /// removed or replaced only at its ports, and a net that marks none
+    /// takes nothing from outside (petritype DESIGN §6.9, protocol §5.1 and
+    /// §12.7; DESIGN §3.17 here). A net in process answers with
+    /// [`Net::is_encapsulated`]; a remote net, a token's net and a subnet
+    /// as their own topology says, encapsulated without `exposed`.
     pub fn is_encapsulated(&self) -> bool {
         match self.source {
             Source::Local(net) => net.is_encapsulated(),
@@ -3314,13 +3316,13 @@ impl NetEvents<'_> {
     /// For a net in process this is [`Net::press`], answered at once: the
     /// answer is `Some`, and the events are in the log for the next drain.
     /// A control that fires, or launches its transition's oldest
-    /// reservation, is answered at its launch, its body running as a
-    /// step's does (under [`Executor::Blocking`] the press waits for it and
-    /// lands it, and an answer `pressed` with a reason says why the net
-    /// refused that wait), and should the firing fail, the status line
-    /// says so with the control's label once the net has landed it. A fire
-    /// control whose firing was reserved waits for nothing: the firing
-    /// waits for its launch, and what launches it keeps it.
+    /// reservation, is answered at its launch, its transition function
+    /// running as a step's does (under [`Executor::Blocking`] the press
+    /// waits for it and lands it, and an answer `pressed` with a reason
+    /// says why the net refused that wait), and should the firing fail, the
+    /// status line says so with the control's label once the net has landed
+    /// it. A fire control whose firing was reserved waits for nothing: the
+    /// firing waits for its launch, and what launches it keeps it.
     /// For a remote net it sends `press {control, value?}` (no `value` for
     /// [`Value::None`], a button's) and returns `None`: the answer comes
     /// with a later pump, and [`press_answers`](NetEvents::press_answers)
@@ -4035,8 +4037,8 @@ mod tests {
             answer.reason
         );
 
-        // In flight until a call of the net lands it, its body returned or
-        // not.
+        // In flight until a call of the net lands it, its function returned
+        // or not.
         let firing = net.fire(sound).expect("Sound launches").expect("named");
         assert_eq!(
             NetView::of_local(&net).firable(),

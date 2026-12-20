@@ -2,15 +2,15 @@
 //! land what has returned.
 //!
 //! Both modes launch with the net's own calls, which return at launch
-//! ([`Net::fire`], [`Net::step`]): a firing's body starts then, on a thread
-//! of its own, inline within the launch, or, for an async function, as a
-//! task of the executor the program gave the net, or of Bevy's task pool
-//! where it gave none ([`give_spawner`]), and its result waits with the
-//! net, so a slow body never freezes the window. Every frame the net
-//! lands what has returned and fails what is out of time
+//! ([`Net::fire`], [`Net::step`]): a firing's transition function starts
+//! then, on a thread of its own, inline within the launch, or, for an async
+//! function, as a task of the executor the program gave the net, or of
+//! Bevy's task pool where it gave none ([`give_spawner`]), and its result
+//! waits with the net, so a slow function never freezes the window. Every
+//! frame the net lands what has returned and fails what is out of time
 //! ([`Net::catch_up`]), and the mirror draws the events, as it does for a
-//! net on a runner. [`Executor::Blocking`] waits for each body within the
-//! frame instead.
+//! net on a runner. [`Executor::Blocking`] waits for each function within
+//! the frame instead.
 //!
 //! - **Fire** ([`Stepper::request_fire`]) launches one firing, the net's
 //!   choice ([`Net::fire`] given no transition), which takes turns with the
@@ -22,8 +22,8 @@
 //!   The [`Stepper`] follows what either launched of the net's own: it
 //!   waits for the consumed tokens to reach their transitions, for every
 //!   firing to land or fail, and for the produced tokens to arrive. The
-//!   limit counts from the launch until the body returns, so the animation
-//!   does not use it.
+//!   limit counts from the launch until the transition function returns, so
+//!   the animation does not use it.
 //! - **Repeat Fire** ([`RunMode::RepeatFire`]) is for watching: Fire, again
 //!   and again, each once the last is drawn.
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
@@ -54,8 +54,9 @@ use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, TakenBy,
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RunMode {
     /// Nothing is launched. Firings already in flight are still landed
-    /// when their bodies finish, and a Fire or a Step can still be asked
-    /// for with [`Stepper::request_fire`] or [`Stepper::request_step`].
+    /// when their transition functions return, and a Fire or a Step can
+    /// still be asked for with [`Stepper::request_fire`] or
+    /// [`Stepper::request_step`].
     #[default]
     Idle,
     /// Fire, one firing at a time, each waiting for its animation. Goes
@@ -220,26 +221,26 @@ impl Pace {
     }
 }
 
-/// Whether the frame that launches a firing waits for its body. Where the
-/// body runs is the library's choice, not the viewer's: on a thread its
-/// launch starts, within the launch for a transition declared inline, or,
-/// for an async function, as a task of the net's executor
-/// ([`give_spawner`]).
+/// Whether the frame that launches a firing waits for its transition
+/// function. Where the function runs is the library's choice, not the
+/// viewer's: on a thread its launch starts, within the launch for a
+/// transition declared inline, or, for an async function, as a task of the
+/// net's executor ([`give_spawner`]).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Executor {
-    /// The launch returns at once and the frame goes on, so a slow body
-    /// never stalls a frame. The net keeps the body's result until a later
-    /// frame lands it ([`Net::catch_up`]).
+    /// The launch returns at once and the frame goes on, so a slow function
+    /// never stalls a frame. The net keeps the function's result until a
+    /// later frame lands it ([`Net::catch_up`]).
     #[default]
     Threads,
     /// The system that launches a firing, a press of a control that fires
-    /// among them, waits for its body and lands it within the frame
-    /// ([`Launch::WAIT`]), until it returns or its time is up, so the
-    /// frame-by-frame sequence is exactly reproducible, which is what a
-    /// test wants. Where the net's executor runs its tasks on the thread
-    /// that draws, as Bevy's task pool does in a browser, a wait for an
-    /// async function would never end: the net refuses it, a step before it
-    /// launches anything wherever such a function is firable, and the
+    /// among them, waits for its transition function and lands the firing
+    /// within the frame ([`Launch::WAIT`]), until it returns or its time is
+    /// up, so the frame-by-frame sequence is exactly reproducible, which is
+    /// what a test wants. Where the net's executor runs its tasks on the
+    /// thread that draws, as Bevy's task pool does in a browser, a wait for
+    /// an async function would never end: the net refuses it, a step before
+    /// it launches anything wherever such a function is firable, and the
     /// status line says so.
     Blocking,
 }
@@ -330,9 +331,10 @@ pub enum FiringPhase {
     /// A remote net only: `fire` or `step` has been asked of the net
     /// process, and the firings it launched have not yet all been read.
     Requested,
-    /// The firings were launched and their bodies started; their consumed
-    /// tokens are travelling to them. A firing may land or fail meanwhile,
-    /// and its tokens then wait to travel out until these have arrived.
+    /// The firings were launched and their transition functions started;
+    /// their consumed tokens are travelling to them. A firing may land or
+    /// fail meanwhile, and its tokens then wait to travel out until these
+    /// have arrived.
     Absorbing,
     /// The tokens have arrived; a firing has yet to land or fail.
     Running,
@@ -498,11 +500,11 @@ impl Stepper {
 /// How many resets there have been, and how many firings the nets they
 /// threw away still had in flight.
 ///
-/// A body running on a thread cannot be cancelled, so after a reset it
-/// still runs, and hands its result to the net it was launched on, which
-/// the reset threw away: nothing of it lands in the new net, which launches
-/// nothing until it returns. An async function the reset stops runs no
-/// more once the step it is in returns.
+/// A transition function running on a thread cannot be cancelled, so after
+/// a reset it still runs, and hands its result to the net it was launched
+/// on, which the reset threw away: nothing of it lands in the new net,
+/// which launches nothing until it returns. An async function the reset
+/// stops runs no more once the step it is in returns.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Generation {
     current: u64,
@@ -662,14 +664,14 @@ fn stopping(firing: &Firing) -> Option<FiringFailed> {
     failure(firing).filter(|failed| !failed.switched_off)
 }
 
-/// Lands every firing whose body has returned and fails every one out of
-/// its time, and launches every try that is due, in the net and in every
-/// net inside it ([`Net::catch_up_deep`]), whatever the mode: stopping a
-/// mode stops launches, never homecomings. A function the net abandoned
-/// that has returned is logged. A firing that fails stops the mode, as a
-/// failure stops the core's drivers: its tokens are back where they were,
-/// and the net would choose it again; but not one whose failure switched
-/// its transition off. A press's firing that fails leaves the mode
+/// Lands every firing whose transition function has returned and fails
+/// every one out of its time, and launches every try that is due, in the
+/// net and in every net inside it ([`Net::catch_up_deep`]), whatever the
+/// mode: stopping a mode stops launches, never homecomings. A function the
+/// net abandoned that has returned is logged. A firing that fails stops the
+/// mode, as a failure stops the core's drivers: its tokens are back where
+/// they were, and the net would choose it again; but not one whose failure
+/// switched its transition off. A press's firing that fails leaves the mode
 /// as it is and says so on the status line, with the control's label and
 /// its transition by name ([`by_name`](crate::reader::by_name)), as a
 /// press refused does. The note, and Repeat Fire's stop, wait until the
@@ -1067,7 +1069,8 @@ fn refused(mode: &mut RunMode, notes: &mut OuterNotes, error: &NetError, what: &
 /// Whether the net refuses every launch, whatever would be chosen: while a
 /// function the engine abandoned still runs, in the net or a net inside
 /// it, or a net it replaced at a reset (`NetError::FunctionStillRunning`),
-/// or when no thread can be had for a body (`NetError::ThreadUnavailable`).
+/// or when no thread can be had for a transition function
+/// (`NetError::ThreadUnavailable`).
 fn refuses_every_launch(error: &NetError) -> bool {
     matches!(
         error,

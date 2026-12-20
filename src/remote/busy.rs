@@ -375,7 +375,7 @@ mod tests {
         }
 
         fn refuse(&self, id: &str, code: &str) {
-            let error = json!({"code": code, "message": "the net runs a transition body"});
+            let error = json!({"code": code, "message": "the net runs a transition function"});
             self.handle
                 .push(json!({ "id": id, "error": error }).to_string());
         }
@@ -642,9 +642,9 @@ mod tests {
         rig.refuse(&asked[0].id, "net_busy");
         rig.frame(Duration::from_millis(16));
         assert_eq!(rig.remote.status(), "syncing, the net is busy");
-        // Heartbeats, naming no transition and then the one whose body
-        // runs: each is kept as the last heartbeat, the words stay, and
-        // nothing owed or waiting is let go.
+        // Heartbeats, naming no transition and then the one whose
+        // transition function runs: each is kept as the last heartbeat, the
+        // words stay, and nothing owed or waiting is let go.
         for transition in [None, Some("Leave")] {
             let went = frame_after(&mut rig, |rig| rig.push(heartbeat(transition)));
             assert!(went.is_empty(), "let go by a heartbeat: {went:?}");

@@ -12,12 +12,12 @@
 //! the arc declares ([`crate::arcs`]). A place that holds nets has a cell,
 //! drawn as a port in a box is and named beside it where the layout leaves
 //! room, for each place of its nets a reach names,
-//! and each reach entry an arrow into its cell for what the body puts and
-//! one out of it for what the body removes ([`ReachCellView`],
-//! [`ReachArrow`]). A place's outline is solid, dotted for a port of its
-//! own net, dashed for another place of a net declared exposed ([`PlaceLine`]);
-//! a group's frame is dotted. Every colour comes from the [`Theme`]'s
-//! palette.
+//! and each reach entry an arrow into its cell for what the transition
+//! function puts and one out of it for what the function removes
+//! ([`ReachCellView`], [`ReachArrow`]). A place's outline is solid, dotted
+//! for a port of its own net, dashed for another place of a net declared
+//! exposed ([`PlaceLine`]); a group's frame is dotted. Every colour comes
+//! from the [`Theme`]'s palette.
 //!
 //! Arcs are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the arcs are [`ArcGizmos`] on
@@ -1299,7 +1299,7 @@ pub(crate) struct BoxRow {
 /// petritype-dot have them: its name; its auto-concurrency above 1, `x3`,
 /// as 1 draws nothing; its batch firing as the library's [`Batch`]
 /// writes itself, `batch`, `batch 5..any`, `batch 1..10`, `batch 5..10`;
-/// how many of its bodies share a thread other than 1,
+/// how many of its calls share a thread other than 1,
 /// `10 per thread`; its priority, `priority 5` for a number other than
 /// 0, which draws nothing, or `priority urgency` for a function named
 /// `urgency`; its guard (`[parcel.zone = van.zone]`, [`guard_line`]);
@@ -1315,8 +1315,8 @@ pub(crate) struct BoxRow {
 /// designer's by its name; `switched off when failed` for one whose
 /// failure switches it off; and `waits for launch` for one whose firings
 /// wait for their launch. A length is written as the library writes one
-/// ([`petritype::Timing::length_words`]). The parameters a body reads,
-/// which those drawings add last, are no row here.
+/// ([`petritype::Timing::length_words`]). The parameters a transition
+/// function reads, which those drawings add last, are no row here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transition_rows(
     name: &str,
@@ -1362,10 +1362,10 @@ pub(crate) fn transition_rows(
             name: "transition batch",
         });
     }
-    if let Some(bodies) = per_thread.filter(|&bodies| bodies != 1) {
+    if let Some(calls) = per_thread.filter(|&calls| calls != 1) {
         rows.push(BoxRow {
-            text: format!("{bodies} per thread"),
-            what: format!("{bodies} of its calls share one of the run's threads"),
+            text: format!("{calls} per thread"),
+            what: format!("{calls} of its calls share one of the run's threads"),
             font: ROW_FONT,
             name: "transition per thread",
         });
@@ -3556,7 +3556,7 @@ mod tests {
                 .expect("a firing");
             assert!(
                 fired.outcome().is_some_and(petritype::Outcome::landed),
-                "no body fails"
+                "no transition function fails"
             );
         }
         let door = net.place_named("Door").expect("the door");
@@ -4200,9 +4200,9 @@ mod tests {
     }
 
     /// A take or read arc that declares a list of 1 has its number at its
-    /// tail, saying its body gets a list, and one that declares none has
-    /// none, as an inhibitor arc's count of 1 has none (DESIGN §3.10): the
-    /// same net in process and over a connection.
+    /// tail, saying its transition function gets a list, and one that
+    /// declares none has none, as an inhibitor arc's count of 1 has none
+    /// (DESIGN §3.10): the same net in process and over a connection.
     #[test]
     fn a_list_of_1_is_drawn_with_its_number_and_one_token_with_none() {
         use crate::arcs::ArcMark;
@@ -5633,7 +5633,7 @@ mod tests {
         assert!(texts(Tries::ONE, false).is_empty());
     }
 
-    /// How many of a transition's bodies share one of a run's threads,
+    /// How many of a transition's calls share one of a run's threads,
     /// other than 1, is a row of its box straight after the auto-concurrency
     /// and before the priority, `10 per thread`, which the box makes room
     /// for; at 1, or unsaid, there is no such row. The row says what it is,
@@ -5753,7 +5753,7 @@ mod tests {
     }
 
     /// A transition that fires in batches has a row of its box straight
-    /// after the auto-concurrency and before the bodies per thread, written
+    /// after the auto-concurrency and before the calls per thread, written
     /// as the library's batch writes itself, `batch`, `batch 5..any`,
     /// `batch 1..10`, `batch 5..10`, and saying what it is in
     /// petritype-dot's words; one that does not has no such row. The
@@ -6225,7 +6225,7 @@ mod tests {
         })
     }
 
-    /// How many of a transition's bodies share one of a run's threads,
+    /// How many of a transition's calls share one of a run's threads,
     /// other than 1, is drawn as a row straight after its auto-concurrency
     /// and before its priority, `10 per thread`, alike for a net in process
     /// and a net on a runner, whose topology carries it; 1 draws nothing.
@@ -6286,9 +6286,9 @@ mod tests {
         );
         assert_eq!(rows_drawn(&mut app), wanted, "in process");
 
-        let declared = |name: &str, firings: u32, bodies: u32, priority: f64| {
+        let declared = |name: &str, firings: u32, calls: u32, priority: f64| {
             json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
-                   "auto_concurrency": firings, "per_thread": bodies, "priority": priority})
+                   "auto_concurrency": firings, "per_thread": calls, "priority": priority})
         };
         let (remote, _handle) = live_on(whole_state(
             json!([
@@ -7150,11 +7150,11 @@ mod tests {
         use crate::thumbnail::{Activities, ThumbnailPlugin, cell_palette};
         use crate::view::ViewIndex;
 
-        // `Loop` would pass a token round `Ring` for ever; its body waits at
-        // the gate, so that it stays in flight and keeps Activate running.
-        // `Once` fires once; `Never` waits on an empty `Dry`. The bodies run
-        // on threads: a frame that waits for them lands them within it, and
-        // nothing is in flight when it ends.
+        // `Loop` would pass a token round `Ring` for ever; its transition
+        // function waits at the gate, so that it stays in flight and keeps
+        // Activate running. `Once` fires once; `Never` waits on an empty
+        // `Dry`. The functions run on threads: a frame that waits for them
+        // lands them within it, and nothing is in flight when it ends.
         let gate = crate::gate::Gate::default();
         let circling = gate.clone();
         let mut b = NetBuilder::new();
@@ -8249,8 +8249,8 @@ mod tests {
     }
 
     /// The desk: `Approve` waits for its launch, taking from `Inbox` and
-    /// reading `Rules`; `Check` and `Recheck` read the rule, their bodies
-    /// waiting at `gate`.
+    /// reading `Rules`; `Check` and `Recheck` read the rule, their
+    /// transition functions waiting at `gate`.
     fn desk(gate: &crate::gate::Gate) -> (petritype::Net, [petritype::TransitionId; 3]) {
         use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
 
@@ -8633,8 +8633,8 @@ mod tests {
     /// The cellar: its subnet `Cellar` keeps a bottle in its port `Rack`,
     /// which `Inspect`, inside, reads and waits for its launch; `Taste`,
     /// around it, reads the rack through the port and waits for its launch,
-    /// its body waiting at `gate`. With the subnet place, the window on
-    /// the rack, and the two transitions.
+    /// its transition function waiting at `gate`. With the subnet place,
+    /// the window on the rack, and the two transitions.
     fn cellar(
         gate: &crate::gate::Gate,
     ) -> (
@@ -8831,7 +8831,8 @@ mod tests {
             "the window's count in the subnet place's box"
         );
 
-        // Taste launched, its body held at the gate: one holder runs.
+        // Taste launched, its transition function held at the gate: one
+        // holder runs.
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
@@ -8976,15 +8977,15 @@ mod tests {
     /// Rust runner's state machine, draw their reaches alike (DESIGN §3.16):
     /// a cell for each place a reach of an arc at a place of nets names,
     /// where the layout puts it, and for each entry an arrow from the
-    /// transition into the cell for what the body puts and one out of it
-    /// to the transition for what it removes, ending on the cell's circle.
-    /// In `trays`, `Field`'s cells are `Orders In` and `Shots Out`, in the
-    /// order first named; `Hand Over` only puts, `Collect` only removes, at
-    /// least one, and `Change Order` does both, its two arrows bowed to
-    /// either side of the line between the two. In `transit`, `Arrive`
-    /// removes any number from `Doors Closed` and puts into `Doors Open`
-    /// and `Announcements`, each `Alight` removes one from `Door` and each
-    /// `Board` puts there.
+    /// transition into the cell for what the transition function puts and
+    /// one out of it to the transition for what it removes, ending on the
+    /// cell's circle. In `trays`, `Field`'s cells are `Orders In` and
+    /// `Shots Out`, in the order first named; `Hand Over` only puts,
+    /// `Collect` only removes, at least one, and `Change Order` does both,
+    /// its two arrows bowed to either side of the line between the two. In
+    /// `transit`, `Arrive` removes any number from `Doors Closed` and puts
+    /// into `Doors Open` and `Announcements`, each `Alight` removes one
+    /// from `Door` and each `Board` puts there.
     #[test]
     fn a_reach_is_drawn_at_its_cells_alike_in_process_and_over_the_wire() {
         use crate::mirror::NetRes;

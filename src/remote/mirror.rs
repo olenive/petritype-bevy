@@ -280,7 +280,7 @@ pub(crate) struct RemoteTransition {
     /// The most of its firings that may be in flight at once, or `None`
     /// when the topology says what is not at least 1.
     pub(crate) auto_concurrency: Option<u32>,
-    /// How many of its bodies share one of a run's threads, or `None` when
+    /// How many of its calls share one of a run's threads, or `None` when
     /// the topology says what is not at least 1.
     pub(crate) per_thread: Option<u32>,
     /// How many more of its firings could start now, as the state gave it,
@@ -293,9 +293,9 @@ pub(crate) struct RemoteTransition {
     /// higher priority. As the state gave it, set since by each `enabled`
     /// that names it.
     pub(crate) firable: bool,
-    /// Whether it is firable, its tokens free, and its body does not fit
-    /// the capacity in threads: as the state gave it, set since by each
-    /// `enabled` that names it.
+    /// Whether it is firable, its tokens free, and its transition function
+    /// does not fit the capacity in threads: as the state gave it, set
+    /// since by each `enabled` that names it.
     pub(crate) waiting_for_thread: bool,
     /// What holds it back by priority, as the library names it: as the
     /// state gave it, set since by each `enabled` that names it.
@@ -371,8 +371,8 @@ pub(crate) struct Flight {
     pub(crate) times: Option<u32>,
     /// What its launch took, as the mirror knew each token, so that its
     /// failure can put them back with their labels, and its landing that
-    /// passes one on can keep its nets; what its body wrote into those
-    /// nets is counted on them meanwhile.
+    /// passes one on can keep its nets; what its transition function wrote
+    /// into those nets is counted on them meanwhile.
     took: Vec<(TokenId, RemoteToken)>,
     /// The tokens of `took`, each by its place and the input arc that took
     /// it, as its state entry, its `reserved` or its `launched` told them:
@@ -423,8 +423,8 @@ impl Flight {
         }
     }
 
-    /// Whether it waits, its body not running: reserved, or between tries.
-    /// Its tokens taken are drawn where they stood, held.
+    /// Whether it waits, its transition function not running: reserved, or
+    /// between tries. Its tokens taken are drawn where they stood, held.
     pub(crate) fn waits(&self) -> bool {
         self.reserved || self.between_tries
     }
@@ -855,7 +855,7 @@ pub(crate) struct Mirror {
     pub(crate) touched: Vec<TokenId>,
     /// Tokens whose nets must be read: put into a nested place by a
     /// notification, which carries no `nets`, or put back by a failure
-    /// after a body held them; drained by `RemoteNet`, which asks
+    /// after a firing held them; drained by `RemoteNet`, which asks
     /// `get_token`.
     pub(crate) landed_nested: Vec<TokenId>,
     /// The nested ids of the nets held by tokens that left the mirror, with
@@ -1004,10 +1004,10 @@ fn reach_summary(entry: &wire::ReachEntry) -> ReachSummary {
     )
 }
 
-/// What a reach entry's body removes, as the core's (protocol §5.1):
-/// `removes`, or `removes_at_least` and `removes_at_most`, `"any"` for no
-/// most; `None` for an entry that states no removal. The topology refuses
-/// a removal in no form of its own before this reads it.
+/// What a reach entry says the transition function removes, as the core's
+/// (protocol §5.1): `removes`, or `removes_at_least` and `removes_at_most`,
+/// `"any"` for no most; `None` for an entry that states no removal. The
+/// topology refuses a removal in no form of its own before this reads it.
 fn removal(entry: &wire::ReachEntry) -> Option<Removal> {
     match (
         entry.removes,
@@ -1381,7 +1381,7 @@ impl Mirror {
 
     /// A mirror of a net in process, read whole: what an inner view of a
     /// net in process draws from, kept so that it can still be drawn while
-    /// a body holds the token whose net it is (DESIGN §3.5). Its tokens
+    /// a firing holds the token whose net it is (DESIGN §3.5). Its tokens
     /// carry the fills their places' styles give them, its version is
     /// the net's state counter and its counts the net's and each
     /// transition's; `name` is the net's name within its token.
@@ -3555,9 +3555,9 @@ impl Mirror {
     /// the newest. A token passed on under the id it had when the firing
     /// took it (`took`, what was known of each) is that very token, its
     /// nets with it, since the libraries refuse a pass-on whose nets
-    /// differ: it keeps them, with what the firing's body wrote into them
-    /// counted, and is not read again. Then what the firing took and did
-    /// not put back gives its slot up.
+    /// differ: it keeps them, with what the firing's transition function
+    /// wrote into them counted, and is not read again. Then what the firing
+    /// took and did not put back gives its slot up.
     fn put_all(
         &mut self,
         made: Vec<Arrival>,
@@ -3695,9 +3695,9 @@ impl Mirror {
             if self.holds(place, token) {
                 continue;
             }
-            // Nothing is read again: what a body writes into a token's
-            // nets lands with its firing, and a failure leaves them as
-            // they were.
+            // Nothing is read again: what a transition function writes into
+            // a token's nets lands with its firing, and a failure leaves
+            // them as they were.
             let back = match flying.iter().position(|(t, _)| *t == token) {
                 Some(at) => {
                     let (_, record) = flying.swap_remove(at);
@@ -4303,7 +4303,7 @@ fn capacity_of(told: &wire::Capacity) -> Capacity {
         told.threads,
         told.in_use
             .iter()
-            .map(|&(per_thread, bodies)| (u32::try_from(per_thread).unwrap_or(u32::MAX), bodies))
+            .map(|&(per_thread, calls)| (u32::try_from(per_thread).unwrap_or(u32::MAX), calls))
             .collect(),
     )
 }
@@ -5066,11 +5066,11 @@ mod tests {
         );
     }
 
-    /// The places an input arc says its body changes in its tokens' nets
-    /// (protocol §5.1, the conformance net `trays`) are carried on the arc
-    /// beside what it does and its filter, each with what the body puts
-    /// there, the arc it passes on and what it removes there, as the core
-    /// resolves them. An arc
+    /// The places an input arc says its transition function changes in its
+    /// tokens' nets (protocol §5.1, the conformance net `trays`) are
+    /// carried on the arc beside what it does and its filter, each with
+    /// what the function puts there, the arc it passes on and what it
+    /// removes there, as the core resolves them. An arc
     /// that names none carries none. `"mutate"` is a word this version does
     /// not know: the arc is kept as unknown, its entries with it, and its
     /// place gets no cells for them, which only an arc that takes gives.
@@ -6137,7 +6137,8 @@ mod tests {
         };
         assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
 
-        // Out of time, its body returned late: told, and nothing abandoned.
+        // Out of time, its function returned late: told, and nothing
+        // abandoned.
         mirror
             .apply(told("launched", 1, take(3, "1")))
             .expect("applies");

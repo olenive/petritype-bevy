@@ -189,7 +189,7 @@ pub enum MirrorSystems {
     /// then spawn the view entities and lay them out, if the net is not the
     /// one the view was built from.
     Build,
-    /// For a net in process, land finished bodies, then launch
+    /// For a net in process, land what has returned, then launch
     /// whatever the [`RunMode`] says; for a remote net, send `start`,
     /// `stop` or `step` as the mode says and follow the step's phases.
     Step,
@@ -951,10 +951,10 @@ pub(crate) fn spawn_view(
 }
 
 /// How the arrows of one reach entry are drawn (DESIGN §3.16), in order:
-/// for what the body puts there, an output arc's, into the cell; for what
-/// it removes there, an arc's that takes as many, out of it. An entry that
-/// states no removal removes nothing, and one that states a removal and no
-/// put puts nothing, so an entry has one arrow or both.
+/// for what the transition function puts there, an output arc's, into the
+/// cell; for what it removes there, an arc's that takes as many, out of it.
+/// An entry that states no removal removes nothing, and one that states a
+/// removal and no put puts nothing, so an entry has one arrow or both.
 pub(crate) fn reach_kinds(reach: &ReachSummary) -> Vec<ArcViewKind> {
     let puts = reach.count.is_some() || reach.removes.is_none();
     let removes = reach
@@ -1720,7 +1720,7 @@ impl Apply<'_, '_, '_> {
 /// is [`Requested`](FiringPhase::Requested) or
 /// [`Absorbing`](FiringPhase::Absorbing)), the tokens a firing sends out of
 /// its transition wait for the inputs' travel time before they move: a
-/// fast body can land in the same frame it launched, and the playback
+/// fast firing can land in the same frame it launched, and the playback
 /// still reads as in, then out (DESIGN §4.4).
 ///
 /// So do those of a remote firing nobody here asked for whose landing comes

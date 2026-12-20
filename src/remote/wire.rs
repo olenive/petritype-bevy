@@ -608,8 +608,9 @@ pub(crate) struct Transition {
     /// it does in the runners ([`placement_function`]).
     #[serde(default, deserialize_with = "placement_function")]
     pub(crate) placement_function: Option<String>,
-    /// How its body runs (§5.1): `"thread"`, `"inline"` or `"async"`; the
-    /// mirror reads any other word as not said, with a warning.
+    /// How its transition function runs (§5.1): `"thread"`, `"inline"` or
+    /// `"async"`; the mirror reads any other word as not said, with a
+    /// warning.
     pub(crate) runs: String,
     /// Whether a firing chosen for it is reserved and waits for a
     /// `launch` (§5.1, §6.3).
@@ -619,7 +620,7 @@ pub(crate) struct Transition {
     /// The most of its firings that may be in flight at once (§5.1); the
     /// mirror reads one that is not at least 1 as not said, with a warning.
     pub(crate) auto_concurrency: u64,
-    /// How many of its bodies share one of a run's threads (§5.1); the
+    /// How many of its calls share one of a run's threads (§5.1); the
     /// mirror reads one that is not at least 1 as not said, with a warning.
     pub(crate) per_thread: u64,
     /// Its priority as declared (§5.1): a number, or the name of its
@@ -981,10 +982,10 @@ pub(crate) struct TopologyArc {
     #[serde(default)]
     pub(crate) filter: Option<Filter>,
     /// The places of its tokens' nets an input arc on a place of nets says
-    /// its body changes, each with what the body puts and removes there, in
-    /// the declared order (§5.1); absent, and so empty, for an arc that names
-    /// none. An entry that is no object with a `place` refuses the arc
-    /// ([`reaches`]).
+    /// its transition function changes, each with what the function puts
+    /// and removes there, in the declared order (§5.1); absent, and so empty,
+    /// for an arc that names none. An entry that is no object with a
+    /// `place` refuses the arc ([`reaches`]).
     #[serde(default, deserialize_with = "reaches")]
     pub(crate) reaches: Vec<ReachEntry>,
     /// Whether an input arc that takes cancels the firings reserved in the
@@ -997,16 +998,17 @@ pub(crate) struct TopologyArc {
 
 /// An entry of an input arc's `reaches` (§5.1): the place, by its name in
 /// the nets the arc's tokens carry, and, where the entry declares them,
-/// what the body puts there for each net taken, in an output arc's forms,
-/// the input arc whose tokens it moves there, and what the body removes
-/// there, `removes` or `removes_at_least` and `removes_at_most`. A most of
-/// 0 for what is put is no longer sent, and refuses the topology: an entry
-/// whose body puts none there states a removal alone.
+/// what the transition function puts there for each net taken, in an output
+/// arc's forms, the input arc whose tokens it moves there, and what the
+/// function removes there, `removes` or `removes_at_least` and
+/// `removes_at_most`. A most of 0 for what is put is no longer sent, and
+/// refuses the topology: an entry that puts none there states a removal
+/// alone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ReachEntry {
     /// The place.
     pub(crate) place: String,
-    /// Exactly how many tokens the body puts there.
+    /// Exactly how many tokens the transition function puts there.
     #[serde(default)]
     pub(crate) count: Option<Count>,
     /// The least of its range, with `at_most`.
@@ -1015,10 +1017,11 @@ pub(crate) struct ReachEntry {
     /// The most of its range, with `at_least`.
     #[serde(default)]
     pub(crate) at_most: Option<AtMost>,
-    /// The input arc whose tokens the body moves there.
+    /// The input arc whose tokens the transition function moves there.
     #[serde(default)]
     pub(crate) passes_on: Option<String>,
-    /// Exactly how many tokens the body removes there, 1 or more.
+    /// Exactly how many tokens the transition function removes there, 1 or
+    /// more.
     #[serde(default)]
     pub(crate) removes: Option<u32>,
     /// The least of the range it removes, with `removes_at_most`.
@@ -1935,8 +1938,8 @@ pub(crate) struct TransitionState {
     /// Whether it is firable: enabled, and held back by no transition of
     /// higher priority that is firable or in flight.
     pub(crate) firable: bool,
-    /// Whether it is firable, its tokens free, and its body does not fit
-    /// the capacity in threads.
+    /// Whether it is firable, its tokens free, and its transition function
+    /// does not fit the capacity in threads.
     pub(crate) waiting_for_thread: bool,
     /// Its firings since load or reset.
     #[serde(deserialize_with = "counts")]
@@ -2198,8 +2201,8 @@ pub(crate) struct Enabling {
     pub(crate) waiting_for_free_token: bool,
     /// Whether it is firable.
     pub(crate) firable: bool,
-    /// Whether it is firable, its tokens free, and its body does not fit
-    /// the capacity in threads.
+    /// Whether it is firable, its tokens free, and its transition function
+    /// does not fit the capacity in threads.
     pub(crate) waiting_for_thread: bool,
     /// What holds it back by priority; absent when nothing does.
     #[serde(default)]
@@ -2223,14 +2226,14 @@ pub(crate) struct Enabling {
 }
 
 /// The loaded net's capacity in threads (protocol §5, §6.3): the cap, and
-/// what the bodies in flight on threads use, counted over the loaded net
+/// what the calls in flight on threads use, counted over the loaded net
 /// and every net inside it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Capacity {
-    /// The cap: how many threads the bodies may use at once.
+    /// The cap: how many threads the calls may use at once.
     pub(crate) threads: u64,
-    /// What is in use, as `[per_thread, bodies]` pairs in ascending
-    /// `per_thread`, each with `bodies` above 0; empty when no body is on a
+    /// What is in use, as `[per_thread, count]` pairs in ascending
+    /// `per_thread`, each with `count` above 0; empty when no call is on a
     /// thread.
     pub(crate) in_use: Vec<(u64, u64)>,
 }
@@ -2791,9 +2794,9 @@ pub(crate) struct Longest {
 #[allow(dead_code)]
 pub(crate) enum Notification {
     /// A firing reserved, for a transition that waits for its launch: the
-    /// tokens it takes are out of their places, held for it, and its body
-    /// waits for a `launch`. It is told `launched` at its launch, or
-    /// `failed` when a cancel ends it first.
+    /// tokens it takes are out of their places, held for it, and its
+    /// transition function waits for a `launch`. It is told `launched` at
+    /// its launch, or `failed` when a cancel ends it first.
     Reserved {
         /// The firing's id in its net, which the notifications that launch
         /// and end it carry too.
@@ -2833,9 +2836,9 @@ pub(crate) enum Notification {
         running: bool,
     },
     /// A firing launched: the tokens it takes are out of their places,
-    /// and its body may run. Every firing is told so, and then as
-    /// `landed` or `failed` with the same `firing`; a firing reserved
-    /// first was told `reserved` with its tokens.
+    /// and its transition function may run. Every firing is told so, and
+    /// then as `landed` or `failed` with the same `firing`; a firing
+    /// reserved first was told `reserved` with its tokens.
     Launched {
         /// The firing's id in its net, which the notification that ends
         /// it carries too: what pairs the two.
@@ -2888,7 +2891,8 @@ pub(crate) enum Notification {
         /// Whether the net process is running.
         running: bool,
     },
-    /// A firing landed: what its body produced is in its places.
+    /// A firing landed: what its transition function produced is in its
+    /// places.
     Landed {
         /// The firing's id, as its `launched` gave it.
         firing: u64,
@@ -2896,11 +2900,11 @@ pub(crate) enum Notification {
         transition: String,
         /// The tokens it made, with their arcs.
         produced: Vec<Produced>,
-        /// How long the body was in flight.
+        /// How long the firing was in flight.
         #[serde(deserialize_with = "present")]
         duration_ms: Option<f64>,
-        /// What the firing meant, as its body handed it back; absent when
-        /// the body set none.
+        /// What the firing meant, as its transition function handed it
+        /// back; absent when the function set none.
         #[serde(default)]
         note: Option<String>,
         /// The new version of each subnet whose port places it changed,
@@ -2935,8 +2939,8 @@ pub(crate) enum Notification {
         error: String,
         /// The tokens the firing took, each back where it stood.
         put_back: Vec<PutBack>,
-        /// Whether its function still runs, abandoned: it holds the tokens
-        /// its firing read and those put back until its
+        /// Whether its function, abandoned, has not returned: it holds the
+        /// tokens its firing read and those put back until its
         /// `function_returned`.
         #[serde(default)]
         abandoned: bool,
@@ -2971,8 +2975,8 @@ pub(crate) enum Notification {
         error: String,
         /// When the next try is due, on the net's clock.
         next_try_at: String,
-        /// Whether the try's function still runs, abandoned: the next try
-        /// waits for its return.
+        /// Whether the try's function, abandoned, has not returned: the
+        /// next try waits for its return.
         #[serde(default)]
         abandoned: bool,
         /// The version after it.
@@ -3050,8 +3054,9 @@ pub(crate) enum Notification {
         port: Option<String>,
         /// Its id.
         id: String,
-        /// For a write a body made into a net its firing's token
-        /// carries: that firing's id, in the net that holds the token.
+        /// For a write a transition function made into a net its firing's
+        /// token carries: that firing's id, in the net that holds the
+        /// token.
         #[serde(default)]
         firing: Option<u64>,
         /// Its label.
@@ -3084,8 +3089,9 @@ pub(crate) enum Notification {
         port: Option<String>,
         /// Its id.
         id: String,
-        /// For a write a body made into a net its firing's token
-        /// carries: that firing's id, in the net that holds the token.
+        /// For a write a transition function made into a net its firing's
+        /// token carries: that firing's id, in the net that holds the
+        /// token.
         #[serde(default)]
         firing: Option<u64>,
         /// The new version of each subnet whose port places it changed,
@@ -3110,8 +3116,9 @@ pub(crate) enum Notification {
         port: Option<String>,
         /// Its id.
         id: String,
-        /// For a write a body made into a net its firing's token
-        /// carries: that firing's id, in the net that holds the token.
+        /// For a write a transition function made into a net its firing's
+        /// token carries: that firing's id, in the net that holds the
+        /// token.
         #[serde(default)]
         firing: Option<u64>,
         /// Its new label.
@@ -4138,14 +4145,14 @@ mod tests {
         assert_eq!(read.transitions["T"].counts, counts(0, 0, 0));
     }
 
-    /// A transition says how its body runs and its real-time limit, a
-    /// net's state the firings whose functions were abandoned, each with
-    /// why and its launch, and a failure may be out of time and say its
-    /// function was abandoned; a state, a transition or an abandoned entry
-    /// that leaves them out is refused, naming the field, as each is
-    /// always sent.
+    /// A transition says how its transition function runs and its real-time
+    /// limit, a net's state the firings whose functions were abandoned,
+    /// each with why and its launch, and a failure may be out of time and
+    /// say its function was abandoned; a state, a transition or an
+    /// abandoned entry that leaves them out is refused, naming the field,
+    /// as each is always sent.
     #[test]
-    fn how_a_body_runs_its_limit_and_the_abandoned_functions_are_read() {
+    fn how_a_transition_function_runs_its_limit_and_the_abandoned_functions_are_read() {
         let transition = |name: &str, runs: &str, limit: f64| {
             json!({"name": name, "runs": runs, "waits_for_launch": false, "real_time_limit": limit, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
@@ -4240,15 +4247,15 @@ mod tests {
         ));
     }
 
-    /// A transition says its auto-concurrency and how many of its bodies
+    /// A transition says its auto-concurrency and how many of its calls
     /// share a thread, and its state its enabling degree and whether it
     /// waits for a free token; a transition or a state that leaves one out
     /// is refused, naming it, as each is always sent.
     #[test]
     fn the_auto_concurrency_the_enabling_degree_and_the_waiting_are_read() {
-        let transition = |name: &str, firings: u64, bodies: u64| {
+        let transition = |name: &str, firings: u64, calls: u64| {
             json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
-                   "auto_concurrency": firings, "per_thread": bodies, "priority": 0.0})
+                   "auto_concurrency": firings, "per_thread": calls, "priority": 0.0})
         };
         let mut state = full_state(json!([
             transition("Check the Front", 2, 10),
@@ -5760,14 +5767,14 @@ mod tests {
     }
 
     /// Protocol §5.1: an input arc on a place of nets may carry `reaches`,
-    /// the places of its tokens' nets its body changes, each an object with
-    /// its `place` and, where it declares them, `count` or `at_least` and
-    /// `at_most`, and `passes_on`, in the order written; a field this
-    /// version does not know is passed over. Absent, there are none. An
-    /// entry that is no object with a `place`, a list of names as an older
-    /// runner sent it among them, refuses the topology, and so does
-    /// `reaches` that is no list, and an entry whose number is in no form of
-    /// its own.
+    /// the places of its tokens' nets its transition function changes, each
+    /// an object with its `place` and, where it declares them, `count` or
+    /// `at_least` and `at_most`, and `passes_on`, in the order written; a
+    /// field this version does not know is passed over. Absent, there are
+    /// none. An entry that is no object with a `place`, a list of names as
+    /// an older runner sent it among them, refuses the topology, and so
+    /// does `reaches` that is no list, and an entry whose number is in no
+    /// form of its own.
     #[test]
     fn an_arc_reads_the_places_it_reaches_and_refuses_an_entry_that_is_no_object() {
         let topology = reaching_topology;
@@ -5829,16 +5836,16 @@ mod tests {
         }
     }
 
-    /// Protocol §5.1, §12.7: a reach entry carries what its body removes
-    /// there where it states it, `removes`, a number of 1 or more, or
-    /// `removes_at_least` and `removes_at_most`, a number of 1 or more or
-    /// `"any"`, beside what it puts, as the conformance nets `trays` and
-    /// `transit` send them. A removal in no form of its own refuses the
-    /// topology, as both runners refuse it, and so does a most of 0 for what
-    /// is put, which the protocol no longer sends: an entry whose body puts
-    /// none there states a removal alone.
+    /// Protocol §5.1, §12.7: a reach entry carries what the transition
+    /// function removes there where it states it, `removes`, a number of 1
+    /// or more, or `removes_at_least` and `removes_at_most`, a number of 1
+    /// or more or `"any"`, beside what it puts, as the conformance nets
+    /// `trays` and `transit` send them. A removal in no form of its own
+    /// refuses the topology, as both runners refuse it, and so does a most
+    /// of 0 for what is put, which the protocol no longer sends: an entry
+    /// that puts none there states a removal alone.
     #[test]
-    fn a_reach_entry_reads_what_its_body_removes_and_refuses_a_most_of_0_for_what_it_puts() {
+    fn a_reach_entry_reads_what_its_function_removes_and_refuses_a_most_of_0_for_what_it_puts() {
         let read = reaching_topology(Some(json!([
             {"place": "Shots Out", "removes_at_least": 1, "removes_at_most": "any"},
             {"place": "Orders In", "count": {"as_many_as": "change"}, "passes_on": "change",

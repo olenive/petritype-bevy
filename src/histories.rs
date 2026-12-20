@@ -22,7 +22,7 @@
 //! back through what it did before it could be read
 //! ([`Standing::worked_back`], [`Roster::worked_back`]): in process the net
 //! is read at the end of the frame its first event came in, or at the
-//! landing when a body holds its token; remotely the connection reads its
+//! landing when a firing holds its token; remotely the connection reads its
 //! state once, and the notifications that came while that read was in the
 //! air are the entries worked back through.
 //!
@@ -185,7 +185,7 @@ pub struct Histories {
     /// How many logs have been started, the last one's number.
     logs: u64,
     /// In process: what each inner net not yet read did, in order, while a
-    /// body held its token.
+    /// firing held its token.
     waiting: HashMap<u64, Vec<(u64, Entry)>>,
     /// Remotely: the positions of the arrivals that moved each inner net
     /// before its state came.
@@ -761,7 +761,7 @@ impl Histories {
     /// put down and changed and the nets of those put into a nested place,
     /// and its counts compared; an inner net seen for the first time begins
     /// its history on its state worked back through them, or waits while a
-    /// body holds its token.
+    /// firing holds its token.
     fn record_local(
         &mut self,
         outer: &Net,

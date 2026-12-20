@@ -1,13 +1,14 @@
 //! Reset: put the net back to its starting state by building it again.
 //!
-//! A [`Net`] cannot be cloned — its bodies are boxed closures — and the
-//! seed tokens a run consumed are gone, so the only honest way back to the
-//! start is to build a fresh net with the same code that built the first
-//! one. That code is a [`NetFactory`]. And because only the author knows
-//! whether building again really is a reset — a body may write files, call
-//! a service or draw random numbers — Reset also needs the net to have been
-//! declared resettable with `NetBuilder::resettable`. Without both, Reset
-//! does nothing and its button says why.
+//! A [`Net`] cannot be cloned — its transition functions are boxed closures
+//! — and the seed tokens a run consumed are gone, so the only honest way
+//! back to the start is to build a fresh net with the same code that built
+//! the first one. That code is a [`NetFactory`]. And because only the
+//! author knows whether building again really is a reset — a transition
+//! function may write files, call a service or draw random numbers — Reset
+//! also needs the net to have been declared resettable with
+//! `NetBuilder::resettable`. Without both, Reset does nothing and its
+//! button says why.
 //!
 //! A remote net needs neither: Reset sends the protocol's `reset`, and the
 //! net process rebuilds from its own factory with the same parameters
@@ -115,7 +116,7 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 /// stepper forgets the firings it followed, and the [`Generation`] moves
 /// on, counting the firings the old net had in flight. The old net cancels
 /// them, as a runner does at a reset ([`Net::cancel_in_flight`]): an async
-/// function is stopped, and a body on a thread runs on, its result going
+/// function is stopped, and one on a thread runs on, its result going
 /// nowhere. The new net keeps its record of events for the mirror
 /// ([`Net::record_events`]), and two things go on in it, as at a runner's
 /// reset: its firing ids follow the old net's
@@ -161,7 +162,7 @@ pub(crate) fn reset_net(
     };
     // A new net keeps no record until asked.
     fresh.record_events(true);
-    // What the old net has in flight goes with it, whether its body has
+    // What the old net has in flight goes with it, whether its function has
     // returned or not.
     generation.discard(net.0.firings_in_flight().len());
     // Its async functions stop; what the old net logs here goes with it.

@@ -1305,11 +1305,12 @@ fn token_number(token: TokenId) -> String {
 /// it declares: what it does and how many, `takes one`, `takes a list of
 /// 3`, `reads all` or `inhibits at 2`; its filter as a reader writes it
 /// ([`filter_label`]), `where priority in {"routine"}`; a least above 0,
-/// `at least 2`; the places of its tokens' nets that its body reaches,
-/// each with what the body removes there where its entry states it
-/// ([`reach_text`]), `reaches Orders In, Shots Out (removes 1 or more)`;
-/// and, for an arc that cancels what is reserved in
-/// those nets, the libraries' words for it, `cancels reserved`. An arc that
+/// `at least 2`; the places of its tokens' nets that its transition
+/// function reaches, each with what the function removes there where its
+/// entry states it ([`reach_text`]),
+/// `reaches Orders In, Shots Out (removes 1 or more)`; and, for an arc
+/// that cancels what is reserved in those nets, the libraries' words for
+/// it, `cancels reserved`. An arc that
 /// takes or reads one token without a list is `one`, one that declares a
 /// list of a number `a list of` it, a 1 included, and an inhibitor's count
 /// of 1 `one`.
@@ -1351,10 +1352,11 @@ fn input_arc_text(
 }
 
 /// One entry of an arc's reach as the panel says it: the place's name,
-/// then, where the entry states a removal, what the body removes there, in
-/// the rules' words: an exact number, `Door (removes 1)`; a least and a
-/// most, `Log (removes 0 to 2)`; a least alone, `Shots Out (removes 1 or
-/// more)`; or none needed, `Doors Closed (removes any number)`.
+/// then, where the entry states a removal, what the transition function
+/// removes there, in the rules' words: an exact number, `Door (removes 1)`;
+/// a least and a most, `Log (removes 0 to 2)`; a least alone,
+/// `Shots Out (removes 1 or more)`; or none needed,
+/// `Doors Closed (removes any number)`.
 fn reach_text(reach: &ReachSummary) -> String {
     let Some(removal) = reach.removes else {
         return reach.place.clone();
@@ -1391,7 +1393,7 @@ pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
         let shares: Vec<String> = capacity
             .in_use
             .iter()
-            .map(|(per_thread, bodies)| format!("{bodies} at {per_thread} per thread"))
+            .map(|(per_thread, calls)| format!("{calls} at {per_thread} per thread"))
             .collect();
         rows.push(format!("functions on threads: {}", shares.join(", ")));
     }
@@ -2268,10 +2270,10 @@ pub(crate) fn firing_times_text(times: crate::reader::FiringTimes, now: LaunchTi
     text
 }
 
-/// What the inspector says of a transition's last landing seen: `last
-/// landing: firing 7`, then the note its body handed back, as text, `note:
-/// held for the parade`, when it handed one; `last landing: none` before
-/// any.
+/// What the inspector says of a transition's last landing seen:
+/// `last landing: firing 7`, then the note its transition function handed
+/// back, as text, `note: held for the parade`, when it handed one;
+/// `last landing: none` before any.
 fn landing_rows(landing: Option<&crate::selection::Landing>) -> Vec<String> {
     let Some(landing) = landing else {
         return vec!["last landing: none".to_string()];
@@ -2504,9 +2506,9 @@ mod tests {
             .collect()
     }
 
-    /// A transition's last landing is said with the note its body handed
-    /// back, as text; a later landing whose body handed none says none.
-    /// Before any landing, none.
+    /// A transition's last landing is said with the note its transition
+    /// function handed back, as text; a later landing whose function handed
+    /// none says none. Before any landing, none.
     #[test]
     fn a_transitions_last_landing_is_said_with_its_note() {
         use std::time::Duration;
@@ -4620,16 +4622,17 @@ mod tests {
         }
     }
 
-    /// What a body removes in the nets its arc takes is said beside the
-    /// place in the arc's reach, in process and over the Rust runner alike,
-    /// on the conformance nets (protocol §5.1): in `trays`, `Collect`
-    /// removes at least one shot from a unit's `Shots Out`, and `Change
-    /// Order` exactly one order from its `Orders In` as it moves the change
-    /// in; in `transit`, `Alight` removes exactly one passenger at a
-    /// vehicle's `Door`, and `Arrive` any number from `Doors Closed`. An
-    /// entry that states no removal is its place alone, as `Hand Over`'s.
+    /// What a transition function removes in the nets its arc takes is said
+    /// beside the place in the arc's reach, in process and over the Rust
+    /// runner alike, on the conformance nets (protocol §5.1): in `trays`,
+    /// `Collect` removes at least one shot from a unit's `Shots Out`, and
+    /// `Change Order` exactly one order from its `Orders In` as it moves
+    /// the change in; in `transit`, `Alight` removes exactly one passenger
+    /// at a vehicle's `Door`, and `Arrive` any number from `Doors Closed`.
+    /// An entry that states no removal is its place alone, as
+    /// `Hand Over`'s.
     #[test]
-    fn a_reach_says_what_its_body_removes_in_process_and_over_the_wire() {
+    fn a_reach_says_what_its_transition_function_removes_in_process_and_over_the_wire() {
         use crate::remote::testing::conformance_net;
 
         let says = |name: &str, rows: &[(&str, &str)]| {
@@ -4971,7 +4974,7 @@ mod tests {
     /// how many times, and the library's words for the last failure. The
     /// net carries on, and nothing is said while none has failed. Its
     /// executor is named, `blocking` for one whose frames wait for their
-    /// bodies.
+    /// transition functions.
     #[test]
     fn the_overview_says_that_an_observer_of_the_net_in_process_failed() {
         use petritype::{Event, Launch, Lent, NetBuilder, TakeArc};
@@ -5730,7 +5733,8 @@ mod tests {
         use crate::controls::token_tip;
         use crate::remote::testing::{city, live_on};
 
-        // In process: Look reads the light, its body held at a gate.
+        // In process: Look reads the light, its transition function held at
+        // a gate.
         let gate = crate::gate::Gate::default();
         let looking = gate.clone();
         let mut b = NetBuilder::new();

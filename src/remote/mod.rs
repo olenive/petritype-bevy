@@ -107,12 +107,12 @@ const BUSY: &str = "the net is busy";
 /// (`busy`).
 const BUSY_RETRY: Duration = Duration::from_secs(5);
 /// The code of an answer the net did not give in time: a relay took the
-/// request, and the net, running a transition body, did not answer within
-/// the relay's bound. A step, press, start or stop goes on, and its effect
-/// arrives as notifications.
+/// request, and the net, running a transition function, did not answer
+/// within the relay's bound. A step, press, start or stop goes on, and its
+/// effect arrives as notifications.
 const TIMEOUT: &str = "timeout";
 /// The code of a request a relay did not send, since enough requests
-/// already wait behind the transition body the net runs.
+/// already wait behind the transition function the net runs.
 const NET_BUSY: &str = "net_busy";
 /// The reason of an `execution_stopped` whose run stopped with only
 /// firings reserved left, waiting for their launch (protocol §6.3).
@@ -3459,7 +3459,8 @@ pub(crate) mod testing {
 
     /// The Rust runner's state machine carrying `nets`: a transport whose
     /// requests are answered at once, with every notification they bring,
-    /// for nets whose bodies run within the call that launches them.
+    /// for nets whose transition functions run within the call that
+    /// launches them.
     pub(crate) struct RunnerTransport {
         owner: Owner,
         lines: VecDeque<String>,

@@ -26,10 +26,10 @@
 //! ([`InnerStatus::Gone`](InnerStatus::Gone)) until its holders let go.
 //!
 //! An inner `added`, `removed` or `mutated` that names the firing of the
-//! net above whose body made it (protocol §12.4) is that firing touching
-//! the inner net; one that names none, and a `param_changed`, a change from
-//! outside. Each view keeps the last touch ([`OuterTouch`]) and how many
-//! firings above touched it since it opened.
+//! net above whose transition function made it (protocol §12.4) is that
+//! firing touching the inner net; one that names none, and a
+//! `param_changed`, a change from outside. Each view keeps the last touch
+//! ([`OuterTouch`]) and how many firings above touched it since it opened.
 //!
 //! A peek ([`RemoteNet::peek`]) is lighter than a view: the counts of an
 //! inner net's places and its enabled transitions, read with one
@@ -1358,9 +1358,10 @@ impl RemoteNet {
     /// Notes a touch of an inner view's net from above: a change of it that
     /// is not one of its own firings. An `added`, `removed` or `mutated`
     /// names the place it touched, and the firing of the net above (the
-    /// loaded net, or the parent view's) whose body made it, or none for a
-    /// change made from outside any firing; a `param_changed`, which no
-    /// body makes, touches the net from outside, at no place.
+    /// loaded net, or the parent view's) whose transition function made it,
+    /// or none for a change made from outside any firing; a
+    /// `param_changed`, which no transition function makes, touches the net
+    /// from outside, at no place.
     fn note_outer_touch(&mut self, id: InnerViewId, event: &Notification) {
         let (place, firing) = match event {
             Notification::Added { place, firing, .. }
@@ -2696,9 +2697,9 @@ mod tests {
         assert_eq!(versions(&remote)[1], before[1], "the bag's own lines: none");
     }
 
-    /// A write a body made inside a net its token carries is put down to
-    /// the firing it names, whichever firing of the net above launched
-    /// last; one that names none was made from outside any firing.
+    /// A write a transition function made inside a net its token carries is
+    /// put down to the firing it names, whichever firing of the net above
+    /// launched last; one that names none was made from outside any firing.
     #[test]
     fn a_write_inside_is_put_down_to_the_firing_it_names() {
         let mut state = city(2);

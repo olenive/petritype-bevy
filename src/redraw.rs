@@ -398,9 +398,9 @@ impl Moving<'_, '_> {
             EveryFrame,
             "run",
         );
-        // A body running on a thread of the app's is polled for every
-        // frame; a remote one's landing comes as a line, which wakes the
-        // loop by itself.
+        // A transition function running on a thread of the app's is polled
+        // for every frame; a remote one's landing comes as a line, which
+        // wakes the loop by itself.
         note(
             self.net
                 .as_ref()

@@ -39,8 +39,9 @@ pub(crate) enum WaitReason {
     /// Firable, and every token it fits is in use: `waiting for a free
     /// token`.
     FreeToken,
-    /// Firable, its tokens free, and its body does not fit the capacity in
-    /// threads until a body on a thread returns: `waiting for a thread`.
+    /// Firable, its tokens free, and its transition function does not fit
+    /// the capacity in threads until a function on a thread returns:
+    /// `waiting for a thread`.
     Thread,
     /// Its priority function failed, which makes it not firable and holds
     /// nothing back: `its priority function failed`. No wait: it is not
@@ -104,7 +105,7 @@ pub(crate) struct Ready {
     /// one that is not firable is outranked, as the library says, unless
     /// its priority function failed; one that is firable waits for a free
     /// token while every token it fits is in use, or for a thread while its
-    /// body does not fit the capacity in threads.
+    /// transition function does not fit the capacity in threads.
     pub(crate) waiting: HashMap<TransitionId, WaitReason>,
     /// The enabled transitions whose priority function failed: not
     /// firable, and no wait.
@@ -192,14 +193,15 @@ mod tests {
             .collect()
     }
 
-    /// A firable transition whose body does not fit the capacity in
+    /// A firable transition whose function does not fit the capacity in
     /// threads, its tokens free, is drawn waiting, and waits for a thread,
     /// as the library says; the capacity, the cap and what is in use, is
-    /// read as the inspector shows it. Once the body on the thread has
+    /// read as the inspector shows it. Once the function on the thread has
     /// landed, it is lit again.
     #[test]
-    fn a_transition_whose_body_does_not_fit_the_capacity_waits_for_a_thread() {
-        // Hold's body waits at the gate, on the one thread of the capacity.
+    fn a_transition_whose_function_does_not_fit_the_capacity_waits_for_a_thread() {
+        // Hold's transition function waits at the gate, on the one thread
+        // of the capacity.
         let gate = crate::gate::Gate::default();
         let holding = gate.clone();
         let mut b = NetBuilder::new();
@@ -411,8 +413,8 @@ mod tests {
             )
             .id();
         let mut net = b.build().expect("the net builds");
-        // In flight until a call of the net lands it, its body returned or
-        // not.
+        // In flight until a call of the net lands it, its function returned
+        // or not.
         net.fire(look).expect("Look launches").expect("named");
         let view = NetView::of_local(&net);
         assert!(view.is_waiting_for_free_token(change));
@@ -627,7 +629,7 @@ mod tests {
             ]
         );
 
-        // A firable transition whose body does not fit the capacity in
+        // A firable transition whose function does not fit the capacity in
         // threads, as the wire tells it.
         let mut for_a_thread = told(true, false, true, None);
         for_a_thread["waiting_for_thread"] = json!(true);

@@ -2349,12 +2349,12 @@ mod tests {
         assert_eq!(labels(&mut app, PlaceId::new(1)), ["\"Ada\""], "served");
     }
 
-    /// A fire button whose transition's body fails: the press is answered
+    /// A fire button whose transition function fails: the press is answered
     /// at its launch, and once the net has landed the failure the status
     /// line says so with the button's label, as for a press refused, the
     /// token back in its place and the mode as it was. Under either
-    /// executor: one waits for the body within the press, the other lands
-    /// it on a later frame.
+    /// executor: one waits for the function within the press, the other
+    /// lands it on a later frame.
     #[test]
     fn a_press_whose_firing_fails_says_so_on_the_status_line() {
         use crate::run::RunMode;
@@ -2543,9 +2543,10 @@ mod tests {
         );
     }
 
-    /// The status line says the note the body of the last landing handed
-    /// back, as text, beside the count of landings: here a press of a
-    /// launch control lands it; a later landing with none says none.
+    /// The status line says the note the transition function of the last
+    /// landing handed back, as text, beside the count of landings: here a
+    /// press of a launch control lands it; a later landing with none says
+    /// none.
     #[test]
     fn the_status_line_says_the_note_of_the_last_landing() {
         use petritype::control::Control;
@@ -2612,8 +2613,9 @@ mod tests {
         use petritype::control::Control;
         let (started, held) = (Gate::default(), Gate::default());
         let (starting, holding) = (started.clone(), held.clone());
-        // A net inside whose Hold's body waits at a gate, abandoned when its
-        // firing is cancelled: the whole tree launches nothing meanwhile.
+        // A net inside whose Hold's transition function waits at a gate,
+        // abandoned when its firing is cancelled: the whole tree launches
+        // nothing meanwhile.
         let mut inner = NetBuilder::new();
         let holds = inner.place::<()>("Holds");
         inner.seed(holds, [()]);
@@ -3037,9 +3039,9 @@ mod tests {
         assert_eq!(rows(&mut app), [lit, lit], "reserved again");
     }
 
-    /// A fire button whose transition's body fails at once, while the token
-    /// it took is still on its way in: the status line says so once the
-    /// token is in at the transition, as it flashes, not before.
+    /// A fire button whose transition function fails at once, while the
+    /// token it took is still on its way in: the status line says so once
+    /// the token is in at the transition, as it flashes, not before.
     #[test]
     fn a_press_whose_firing_fails_at_once_says_so_once_its_token_is_in() {
         use crate::view::{Departing, TransitionState, TransitionView};

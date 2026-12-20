@@ -1476,7 +1476,7 @@ fn caption_text(history: &History, names: Option<&Activity>, edge: Option<&str>)
 /// from, not those only read, with their counts negative, in the entry's
 /// order), a batch firing's reservation or launch with how many times it
 /// does its transition, `launched Throw, 3 times: Clay -6`, `landed
-/// dispatch: queue +1`, with the note its body handed back
+/// dispatch: queue +1`, with the note its transition function handed back
 /// after it, `landed hold: holds +1, note: held for the parade`, `failed
 /// dispatch`, `added inbox +1`, `removed inbox -1`, `mutated inbox`,
 /// `count inbox = 3`, `in flight dispatch on` or `off`.
@@ -2415,7 +2415,7 @@ mod tests {
         depot_gated(&crate::gate::Gate::opened())
     }
 
-    /// [`depot`], every body waiting at `gate`.
+    /// [`depot`], every transition function waiting at `gate`.
     fn depot_gated(gate: &crate::gate::Gate) -> petritype::Net {
         let at = |gate: &crate::gate::Gate| {
             let gate = gate.clone();
@@ -3246,8 +3246,8 @@ mod tests {
         use crate::reader::NetReader;
         use bevy::ecs::system::RunSystemOnce;
 
-        // Each body waits at the gate, so that its firing stays in flight
-        // until the test lands it.
+        // Each transition function waits at the gate, so that its firing
+        // stays in flight until the test lands it.
         let gate = crate::gate::Gate::default();
         let mut app = depot_app_on(depot_gated(&gate));
         assert_eq!(

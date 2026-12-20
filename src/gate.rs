@@ -1,17 +1,17 @@
-//! A gate a test's body waits at, for the unit tests, and an executor the
-//! test runs by hand.
+//! A gate a test's transition function waits at, for the unit tests, and an
+//! executor the test runs by hand.
 //!
-//! A firing's body starts at its launch and the net lands its result at
-//! its next launching call or catch-up, the viewer's every frame: a body
-//! that waits here keeps its firing in flight until the test lets it
-//! through.
+//! A firing's transition function starts at its launch and the net lands
+//! its result at its next launching call or catch-up, the viewer's every
+//! frame: a function that waits here keeps its firing in flight until the
+//! test lets it through.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-/// Shut until the test lets bodies through, so many at a time or every
+/// Shut until the test lets calls through, so many at a time or every
 /// one; clones are the same gate.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Gate(Arc<(Mutex<u64>, Condvar)>);
@@ -24,7 +24,7 @@ impl Gate {
         gate
     }
 
-    /// Waits until the gate lets this body through.
+    /// Waits until the gate lets this call through.
     pub(crate) fn wait(&self) {
         let (passes, changed) = &*self.0;
         let mut passes = passes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -36,15 +36,15 @@ impl Gate {
         }
     }
 
-    /// Lets `bodies` more bodies through, those waiting first.
-    pub(crate) fn let_through(&self, bodies: u64) {
+    /// Lets `calls` more calls through, those waiting first.
+    pub(crate) fn let_through(&self, calls: u64) {
         let (passes, changed) = &*self.0;
         let mut passes = passes.lock().unwrap_or_else(PoisonError::into_inner);
-        *passes = passes.saturating_add(bodies);
+        *passes = passes.saturating_add(calls);
         changed.notify_all();
     }
 
-    /// Opens the gate, for every body waiting and every one to come.
+    /// Opens the gate, for every call waiting and every one to come.
     pub(crate) fn open(&self) {
         self.let_through(u64::MAX);
     }

@@ -1,8 +1,8 @@
 //! The functions the engine abandoned that still run, which the viewer
 //! says for as long as they run (DESIGN §5). A firing past its transition's
-//! real-time limit fails, and one cancelled, and a body still running then
-//! is abandoned: until it returns, the net and every net inside it launch
-//! nothing, and a reset does not lift that.
+//! real-time limit fails, and one cancelled, and a transition function
+//! still running then is abandoned: until it returns, the net and every net
+//! inside it launch nothing, and a reset does not lift that.
 //!
 //! [`Abandoned`] keeps them, read each frame from the outer net and the
 //! nets inside it ([`track`]), each with why its firing ended and when it
@@ -806,7 +806,7 @@ mod tests {
 
     /// C4: a firing that ran past its net-time deadline is told so, in
     /// the words a failure is told with, not as one out of its real-time
-    /// limit nor as a failing body.
+    /// limit nor as a failing transition function.
     #[test]
     fn a_firing_past_its_net_time_deadline_says_so() {
         assert_eq!(
@@ -1152,10 +1152,11 @@ mod tests {
         }
     }
 
-    /// `workshop`'s `Dry` under a runner, whose body runs far past its
-    /// limit: once it times out, the viewer says so, by why as the net
-    /// says it, counting from its launch, for as long as its function
-    /// runs, a reset carrying it on, and that it returned once it has.
+    /// `workshop`'s `Dry` under a runner, whose transition function runs
+    /// far past its limit: once it times out, the viewer says so, by why as
+    /// the net says it, counting from its launch, for as long as its
+    /// function runs, a reset carrying it on, and that it returned once it
+    /// has.
     fn says_dry_out_of_time(runtime: &str) {
         use crate::mirror::MirrorPlugin;
         use crate::remote::RemoteNet;

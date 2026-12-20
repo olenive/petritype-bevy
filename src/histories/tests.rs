@@ -78,7 +78,8 @@ const LEVEL: PlaceId = PlaceId::new(1);
 const LOBBY: PlaceId = PlaceId::new(0);
 
 /// The mirror and the thumbnail on `net` in process, each frame waiting
-/// for its bodies, moves instant, a step of the history changing the discs at once.
+/// for its transition functions, moves instant, a step of the history changing the
+/// discs at once.
 fn app_on(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -1876,9 +1877,9 @@ fn a_pane_on_a_net_shows_it_at_the_moment_with_its_labels_and_a_step_moves_it_wi
         app.update();
     }
     // At the newest, Bob boarding: Ann seated, with the label she had then,
-    // where live both are seated, and Bob at the door: the body's write into
-    // the cabin lands with the city's firing, logged just before the
-    // firing's entry, as the wire tells it.
+    // where live both are seated, and Bob at the door: the transition
+    // function's write into the cabin lands with the city's firing, logged
+    // just before the firing's entry, as the wire tells it.
     assert_eq!(
         pane_labels(&mut app, pane, SEATS),
         [Some("\"ann, seated\"".to_string())]
@@ -1899,8 +1900,9 @@ fn a_pane_on_a_net_shows_it_at_the_moment_with_its_labels_and_a_step_moves_it_wi
 
 /// Transit in process (protocol §11): at the city's entry of its first
 /// `Board`, the history shows the passenger at the `Door` of the cabin they
-/// boarded, since what the body wrote there is logged just before the
-/// firing's entry; at the firing's launch the door was as it had been.
+/// boarded, since what the transition function wrote there is logged just
+/// before the firing's entry; at the firing's launch the door was as it had
+/// been.
 #[cfg(feature = "serde")]
 #[test]
 fn at_the_entry_of_transits_board_the_cabin_shows_the_passenger() {
