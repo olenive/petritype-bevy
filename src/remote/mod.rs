@@ -3134,8 +3134,8 @@ impl RemoteNet {
     }
 
     /// A change of one of a net's tokens was heard: a `mutated`, a landing
-    /// that passes it on, an event in a net the token holds, or its landing
-    /// in a nested place. The full
+    /// that passes it on, an `added` that brings it back into view, an event
+    /// in a net the token holds, or its landing in a nested place. The full
     /// value held of it, and a failure to read it, are of the token before
     /// the change. Both are dropped, so that the inspector says the value
     /// is being fetched rather than show the old one, and the selection,
@@ -4565,6 +4565,89 @@ mod tests {
         assert_eq!(
             remote.token_value(bus),
             Some(&super::TokenValue::Json(bus_value(4)["value"].clone()))
+        );
+    }
+
+    /// Under a projection of the mammals, the fox is replaced in place by a
+    /// bird and leaves the view as a `removed`; replaced again while hidden,
+    /// which a `hidden` tells without naming it; and replaced by a mammal
+    /// once more, which brings it back as an `added` under its id (protocol
+    /// §13.4). Its value read before it left is not its value now: an
+    /// `added` of a token is a change of it.
+    #[test]
+    fn a_token_back_in_view_under_a_projection_is_read_again() {
+        use petritype::TokenId;
+        let (mut remote, handle) = testing::live_zoo();
+        handle.take_sent();
+        let fox = TokenId::new(1);
+        let mut mammals = crate::filter::TokenFilter::default();
+        mammals.toggle("class", "Mammal".into());
+        remote.project(Some(&mammals.effective()));
+        let mut state = testing::zoo();
+        state["marking_version"] = json!(4);
+        state["marking"]["places"]["Forest"] = json!({
+            "count": 2, "matching": 1,
+            "tokens": [{"id": "1", "label": "Fox", "keys": {"class": "Mammal", "species": "Fox"}}]
+        });
+        testing::answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_projected());
+        let fox_value = |id: &str, name: &str| {
+            json!({"id": id, "result": {"id": "1", "place": "Forest", "type_name": "Species",
+                                        "kind": "json",
+                                        "value": {"species": name, "class": "Mammal"}}})
+            .to_string()
+        };
+        let token_reads = |handle: &super::ScriptedHandle| -> Vec<String> {
+            let reads = handle
+                .sent_requests()
+                .into_iter()
+                .filter(|(_, method, params)| {
+                    method == "get_token" && params == &json!({"id": "1"})
+                })
+                .map(|(id, _, _)| id)
+                .collect();
+            handle.take_sent();
+            reads
+        };
+        remote.fetch_token(fox);
+        let read = token_reads(&handle);
+        assert_eq!(read.len(), 1);
+        handle.push(fox_value(&read[0], "Fox"));
+        remote.pump();
+        assert!(remote.token_value(fox).is_some());
+
+        let tell = |method: &str, params: Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        tell(
+            "removed",
+            json!({"place": "Forest", "id": "1", "marking_version": 5, "running": false}),
+        );
+        tell(
+            "hidden",
+            json!({"kind": "mutated", "place": "Forest", "marking_version": 6, "running": false}),
+        );
+        tell(
+            "added",
+            json!({"place": "Forest", "id": "1", "label": "Arctic Fox",
+                   "keys": {"class": "Mammal", "species": "Arctic Fox"},
+                   "marking_version": 7, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(remote.marking_version(), 7);
+        assert_eq!(remote.token_value(fox), None, "the fox from before it left");
+        handle.take_sent();
+        remote.fetch_token(fox);
+        let read = token_reads(&handle);
+        assert_eq!(read.len(), 1, "the fox is read again");
+        handle.push(fox_value(&read[0], "Arctic Fox"));
+        remote.pump();
+        assert_eq!(
+            remote.token_value(fox),
+            Some(&super::TokenValue::Json(
+                json!({"species": "Arctic Fox", "class": "Mammal"})
+            ))
         );
     }
 

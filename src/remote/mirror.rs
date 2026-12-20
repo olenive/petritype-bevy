@@ -688,18 +688,22 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
 }
 
 /// The tokens of a net's own that a state notification says changed, or
-/// came back into a place from a firing, each under the id it had: what
+/// came back into a place or into view, each under the id it had: what
 /// their full values, read with `get_token`, may no longer be. A `mutated`
 /// says a caller replaced one in place. A `landed` passes one on, the nets
 /// it holds perhaps written into by the firing's transition function while
 /// it was in flight (protocol §12.4), when no token the mirror lists holds
 /// them; the new tokens it puts are named too, no value being held of
-/// them. A token at a port of one of the net's subnet places is the
-/// subnet's and read through it (protocol §12.7), and is never named.
+/// them. An `added` under an id held before is a token back in view under
+/// a projection, changed while it was hidden, where a `hidden` names no
+/// token (§13.4). A token at a port of one of the net's subnet places is
+/// the subnet's and read through it (§12.7), and is never named.
 pub(crate) fn changed_tokens(notification: &Notification) -> Vec<TokenId> {
     let own = |port: Option<&str>, id: &str| port.is_none().then(|| token_id(id).ok()).flatten();
     match notification {
-        Notification::Mutated { port, id, .. } => own(port.as_deref(), id).into_iter().collect(),
+        Notification::Mutated { port, id, .. } | Notification::Added { port, id, .. } => {
+            own(port.as_deref(), id).into_iter().collect()
+        }
         Notification::Landed { produced, .. } => produced
             .iter()
             .filter_map(|entry| own(entry.place.port.as_deref(), &entry.id))
