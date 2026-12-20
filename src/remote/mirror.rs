@@ -694,9 +694,10 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
 /// it holds perhaps written into by the firing's transition function while
 /// it was in flight (protocol §12.4), when no token the mirror lists holds
 /// them; the new tokens it puts are named too, no value being held of
-/// them. A `failed` puts back the tokens its firing took: a read of one
-/// while it was in flight answered `unknown_token` (§6.5), a failure that
-/// is not one of the token's. An `added` under an id held before is a
+/// them. A `failed` puts back the tokens its firing took, under the ids
+/// they had: a read of one made while it was in flight was answered
+/// `unknown_token` (§6.5), which says nothing of it now it is back. An
+/// `added` under an id held before is a
 /// token back in view under a projection, changed while it was hidden,
 /// where a `hidden` names no token (§13.4). A token at a port of one of the
 /// net's subnet places is the subnet's and read through it (§12.7), and is

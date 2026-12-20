@@ -3210,8 +3210,9 @@ impl RemoteNet {
     /// notifications ([`Mirror::apply_told`]), queued for its view with
     /// `tell`. While a whole state of the net is on its way, they are kept,
     /// and applied once the state is in (`held`). A token of the net's own
-    /// they change or put has its full value forgotten as they are heard,
-    /// as [`apply_state`](RemoteNet::apply_state) does.
+    /// they change, put or put back has its full value forgotten as they
+    /// are heard ([`Mirror::told_changed`]), as
+    /// [`apply_state`](RemoteNet::apply_state) does.
     pub(crate) fn apply_told(
         &mut self,
         scope: Scope,
