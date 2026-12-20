@@ -4568,6 +4568,62 @@ mod tests {
         );
     }
 
+    /// A caller replaces the bus in place. The replacement brings nets of
+    /// its own, under new nested ids, and a `mutated` carries no `nets`
+    /// (protocol §12.2): the cabin the mirror knew is not the bus's now. Its
+    /// nets are not known until read, Descend says so meanwhile, and the bus
+    /// is read again though nothing shows it; the answer gives its new
+    /// cabin.
+    #[test]
+    fn a_token_replaced_in_a_nested_place_has_its_nets_read_again_though_not_shown() {
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let (depot, bus) = (PlaceId::new(0), TokenId::new(1));
+        assert_eq!(remote.outer.mirror.inner_count(depot, bus), Some(3));
+        handle.push(
+            json!({"method": "mutated", "params": {"place": "Depot", "id": "1",
+                                                   "label": "Vehicle { name: \"Bus 2\" }",
+                                                   "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(remote.marking_version(), 4);
+        assert_eq!(
+            remote.outer.mirror.inner_nets(depot, bus),
+            None,
+            "the cabin from before the replace"
+        );
+        assert_eq!(
+            remote.inner_blocker(depot, bus).as_deref(),
+            Some("this token's nets are not known yet")
+        );
+        let sent = handle.sent_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].1.as_str(), &sent[0].2),
+            ("get_token", &json!({"id": "1"}))
+        );
+        testing::answer(
+            &handle,
+            json!({"id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                   "text": "Vehicle { name: \"Bus 2\" }",
+                   "nets": [{"name": "cabin", "nested_id": "12", "path": testing::cabin_path(),
+                             "template": "Cabin", "count": 0}]}),
+        );
+        remote.pump();
+        let nets = remote
+            .outer
+            .mirror
+            .inner_nets(depot, bus)
+            .expect("the bus's nets");
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].nested_id, "12");
+        assert_eq!(remote.outer.mirror.inner_count(depot, bus), Some(0));
+        assert_eq!(remote.inner_blocker(depot, bus), None);
+        assert!(handle.sent_requests().is_empty());
+    }
+
     /// Under a projection of the mammals, the fox is replaced in place by a
     /// bird and leaves the view as a `removed`; replaced again while hidden,
     /// which a `hidden` tells without naming it; and replaced by a mammal

@@ -843,7 +843,11 @@ the cabin meant losing it.
   whole line, quietly). It is not a state notification of the outer net:
   it moves no outer version and is never a gap (protocol §7.2, §12.3). The
   `produced` entries of a firing, `added` and `mutated` carry no `nets`
-  (§12.2), so a token put into a nested place is read for them; one a
+  (§12.2), so a token put into a nested place is read for them, and so is
+  one a `mutated` replaced there, shown or not, its nets not known until
+  the answer, since the replacement brings nets of its own under new
+  nested ids (2026-12-20; the badge, the inner nets listed and Descend
+  kept the old ones until the token was read); one a
   firing passes on under the id it was taken with keeps the nets it had,
   the counts of its firing's writes inside them added (they arrive
   between `launched` and `landed`), and a

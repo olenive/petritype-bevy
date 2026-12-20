@@ -516,8 +516,8 @@ pub(crate) struct RemoteToken {
     /// The nets it holds, as its last full listing (a state, a page, a
     /// `get_token`) gave them, their counts kept since by the `nested`
     /// notifications. `None` for a token that holds none, and for one that
-    /// arrived by a notification, which carries no `nets` (protocol §12.2),
-    /// until a read brings them.
+    /// arrived by a notification or was replaced in place, which carry no
+    /// `nets` (protocol §12.2), until a read brings them.
     pub(crate) nets: Option<Vec<NetRef>>,
     /// Its keys, as the last entry that listed it gave them, or `None` when
     /// none did (its place declares none).
@@ -879,9 +879,9 @@ pub(crate) struct Mirror {
     /// view to read again; drained by the view.
     pub(crate) touched: Vec<TokenId>,
     /// Tokens whose nets must be read: put into a nested place by a
-    /// notification, which carries no `nets`, or put back by a failure
-    /// after a firing held them; drained by `RemoteNet`, which asks
-    /// `get_token`.
+    /// notification, which carries no `nets`, replaced there in place, or
+    /// put back by a failure after a firing held them; drained by
+    /// `RemoteNet`, which asks `get_token`.
     pub(crate) landed_nested: Vec<TokenId>,
     /// The nested ids of the nets held by tokens that left the mirror, with
     /// whether the token was removed from outside (and so took its nets
@@ -2867,6 +2867,7 @@ impl Mirror {
                             if keys.is_some() {
                                 known.keys = keys;
                             }
+                            self.note_replaced(place, token);
                         }
                         None => unknown.push((place, id)),
                     }
@@ -3344,6 +3345,7 @@ impl Mirror {
                     if keys.is_some() {
                         known.keys = keys;
                     }
+                    self.note_replaced(p, token);
                 }
                 self.events.push(Event::Mutated {
                     place: p,
@@ -3720,6 +3722,34 @@ impl Mirror {
             .record_of(place, token)
             .is_some_and(|t| t.nets.is_none());
         if nested && unknown && !self.landed_nested.contains(&token) {
+            self.landed_nested.push(token);
+        }
+    }
+
+    /// Notes a token a caller replaced in place in a nested place: the
+    /// replacement brings nets of its own, under nested ids of their own,
+    /// and a `mutated` carries no `nets` (protocol §12.2), so the nets known
+    /// of the token are not its nets now. They are forgotten, the token's
+    /// nets not known until it is read, as of one that arrived by a
+    /// notification, and it is read whether or not anything shows it. A
+    /// port's token is read through its subnet (§12.7), never asked of this
+    /// net.
+    fn note_replaced(&mut self, place: PlaceId, token: TokenId) {
+        let nested = self
+            .place(place)
+            .is_some_and(|record| record.nested && !matches!(record.kind, PlaceKind::Port(_)));
+        if !nested {
+            return;
+        }
+        let Some(mut known) = self.remove_known(place, token) else {
+            return;
+        };
+        self.unindex(&known);
+        known.nets = None;
+        self.insert_known(token, known);
+        // Its badge goes until the read says its count.
+        self.touched.push(token);
+        if !self.landed_nested.contains(&token) {
             self.landed_nested.push(token);
         }
     }
@@ -7289,6 +7319,48 @@ mod tests {
             Err(Gap::UnknownTokens(vec![(PlaceId::new(3), "4".into())]))
         );
         assert_eq!(mirror.marking_version, 7);
+    }
+
+    /// A subnet's own view of a port whose tokens hold nets: a caller's
+    /// replace of a bus there, told by the net around the subnet, leaves the
+    /// replacement's nets not known until the bus is read, as a `mutated`
+    /// of the subnet's own does (protocol §12.2, §12.7), and the cabin the
+    /// mirror knew is no longer found as the bus's.
+    #[test]
+    fn a_token_replaced_at_a_nested_port_told_from_the_other_side_is_read_for_its_nets() {
+        let mut mirror = mirror_of(
+            "garage",
+            4,
+            json!({
+                "places": [{"name": "Bays", "type_name": "Bus", "serializable": true,
+                            "nested": true, "stepping": "inner_first", "port": true}],
+                "tie_break": "first_declared", "transitions": [], "arcs": [],
+            }),
+            json!({"Bays": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1", "nets": [
+                {"name": "cabin", "nested_id": "7",
+                 "path": [{"place": "Garage"}, {"place": "Bays", "token": "1", "net": "cabin"}],
+                 "template": "Cabin", "count": 3}]}]}}),
+        );
+        let (bays, bus) = (PlaceId::new(0), TokenId::new(1));
+        assert_eq!(mirror.inner_count(bays, bus), Some(3));
+        assert_eq!(mirror.holder("7"), Some(bus));
+        let replaced = Told {
+            place: bays,
+            id: Some("1".into()),
+            change: Change::Changed {
+                label: Some("Bus 2".into()),
+                fill: None,
+                keys: None,
+            },
+        };
+        mirror
+            .apply_told(5, None, &[replaced], true)
+            .expect("applied");
+        assert_eq!(mirror.label(bays, bus).as_deref(), Some("Bus 2"));
+        assert_eq!(mirror.inner_nets(bays, bus), None, "the cabin from before");
+        assert_eq!(mirror.holder("7"), None);
+        assert_eq!(mirror.landed_nested, [bus], "read for its nets");
+        assert!(mirror.touched.contains(&bus), "its badge read again");
     }
 
     #[test]
