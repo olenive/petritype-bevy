@@ -2966,13 +2966,12 @@ it neither flashes nor stops Repeat Fire. The protocol's `duration_ms` is
 kept for the inspector only.
 
 **Failure kinds** (`mirror::failure_kind`). A wire kind reads as the
-core's `FailureKind` of the same word, `result` as `Unplaced` and
-`parameter_copy` (a Rust net's copy of a net parameter, failed as a later
-try launched) as `ParameterCopy`. The core has no kind for `token_copy`, a
-Python net's copy of a token: it reads, with any word the viewer does not
-know, as `TransitionFunction`, which a saved activity record then says
-(open: a core kind for it). A kind is said to a person only as why an
-abandoned function was let go (§5), which neither copy can be. A
+core's `FailureKind` of the same word, `result` as `Unplaced`, so a saved
+activity record keeps the wire's word, `token_copy` and `parameter_copy`
+(a copy of a Python net's token or a Rust net's parameter, failed as a
+later try launched) included; any other word reads as
+`TransitionFunction`. A kind is said to a person only as why an abandoned
+function was let go (§5), which neither copy can be. A
 `failed` of `net_function` with `abandoned: true` (a try out of time whose
 wait between tries then failed) lists its function as timed out, as a
 state does. A failure's `error` is shown whole, two failures of one

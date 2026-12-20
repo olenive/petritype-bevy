@@ -422,8 +422,7 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
     notify(&handle, "launched", sort_launched(7, 4, 4));
     notify(&handle, "failed", failed(8, 4, "net_function"));
     // A copy that failed as a later try launched: of a net parameter, a
-    // Rust net's, and of a token, a Python net's, for which the core has
-    // no kind.
+    // Rust net's, and of a token, a Python net's.
     notify(&handle, "launched", sort_launched(9, 5, 4));
     notify(&handle, "failed", failed(10, 5, "parameter_copy"));
     notify(&handle, "launched", sort_launched(11, 6, 4));
@@ -453,7 +452,7 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
             FailureKind::PlacementFunction,
             FailureKind::NetFunction,
             FailureKind::ParameterCopy,
-            FailureKind::TransitionFunction,
+            FailureKind::TokenCopy,
         ]
     );
 

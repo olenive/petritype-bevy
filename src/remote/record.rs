@@ -1144,6 +1144,60 @@ mod tests {
         ])
     }
 
+    /// The kind a `failed` or a `try_failed` tells, as the wire words it.
+    #[cfg(feature = "serde")]
+    fn told_kind(notification: &Notification) -> Option<&str> {
+        match notification {
+            Notification::Failed { kind, .. } | Notification::TryFailed { kind, .. } => {
+                Some(kind.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// The word a saved record keeps for a failure the wire told as `told`:
+    /// the wire's own for each word the protocol has, and the transition
+    /// function's failing for any other.
+    #[cfg(feature = "serde")]
+    fn saved_word(told: &str) -> String {
+        const PROTOCOL: [&str; 9] = [
+            "transition_function",
+            "placement_function",
+            "net_function",
+            "token_copy",
+            "parameter_copy",
+            "result",
+            "timed_out",
+            "deadline_passed",
+            "cancelled",
+        ];
+        let word = if PROTOCOL.contains(&told) {
+            told
+        } else {
+            "transition_function"
+        };
+        word.to_string()
+    }
+
+    /// The kinds of the failures among `events`, as the core writes them in
+    /// a saved record.
+    #[cfg(feature = "serde")]
+    fn saved_kinds(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Failed { kind, .. } | Event::TryFailed { kind, .. } => Some(
+                    serde_json::to_value(kind)
+                        .expect("a kind is written")
+                        .as_str()
+                        .expect("as a word")
+                        .to_string(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn short_text() -> impl Strategy<Value = String> {
         prop::sample::select(vec![
             String::new(),
@@ -1530,6 +1584,10 @@ mod tests {
                 "valid notification failed to apply: {outcome:?}"
             );
             let (events, looks) = translate(&base, &notification).expect("translates");
+            #[cfg(feature = "serde")]
+            if let Some(told) = told_kind(&notification) {
+                prop_assert_eq!(saved_kinds(&events), [saved_word(told)]);
+            }
             prop_assert_eq!(events, applied_mirror.events);
             prop_assert_eq!(looks, looks_of(&base, &notification));
         }
