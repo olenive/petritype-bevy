@@ -2886,7 +2886,9 @@ request's response (protocol §3), from one thread. Two rules follow:
   and the mirror stayed behind until the net next moved. A jump past the
   next version among them is a gap, read again. Told changes of a net's
   ports are kept the same way, by the version given for the net, and an
-  `enabled` is kept and applied only if its version is above the state's. A
+  `enabled` is kept and applied only if its version is at or above the
+  state's (it moves no version, so one at the state's may come after the
+  read, after an `advance` say; 2026-12-20, it was above only). A
   fresh read drops what was kept (it reflects all of it), so does a
   refusal, and past 10,000 kept for one net they are dropped and the state
   is read afresh, as after a gap. An inner view's read keeps what comes for

@@ -26,8 +26,12 @@
 //!   for this net: kept, and applied by that version.
 //! - **`enabled`**, which moves no version and is applied to the mirror as
 //!   it comes, each transition it names to what it says: kept, and applied
-//!   once the state is in only if its version is above the state's, which
-//!   reflects the degrees of its own version.
+//!   once the state is in only if its version is at or above the state's.
+//!   One at the state's version may come after the read: an `advance`, a
+//!   `set_clock_rate` and a reading of external state change what is
+//!   enabled and move no version. One written before the read is applied
+//!   again over a state that already shows it, or that a later one,
+//!   kept too, puts right, since every change of an entry is told.
 //! - **`reloaded`** is not kept: as before, it asks for a fresh state at
 //!   once, which supersedes the read on its way, so what was kept before it
 //!   is dropped (the fresh read reflects it), and what comes after it is
@@ -155,7 +159,7 @@ impl RemoteNet {
                     transitions,
                     capacity,
                 } => {
-                    if at > version
+                    if at >= version
                         && let Some(net) = self.followed_mut(scope)
                     {
                         net.mirror.apply_enabled(&transitions, capacity.as_ref());
@@ -351,6 +355,26 @@ mod tests {
         assert_eq!(arrivals(&remote), [1]);
         remote.pump();
         assert!(arrivals(&remote).is_empty(), "and only once");
+    }
+
+    #[test]
+    fn an_enabled_set_at_the_states_version_told_after_it_was_read_is_applied() {
+        // The worker reads the state at version 3, then an `advance` moves
+        // the clock, which moves no version, and tells what it changed: Board
+        // Depot no longer enabled. Over a relay that comes ahead of the
+        // read's answer.
+        let (mut remote, handle) = live_on(transit(1, 3, &[]));
+        assert!(!remote.outer.mirror.enabled().is_empty());
+        let id = gap(&mut remote, &handle);
+        handle.push(enabled_board(3, false));
+        respond(&handle, &id, transit(1, 3, &[]));
+        remote.pump();
+        assert_eq!(remote.phase(), &Phase::Live);
+        assert!(
+            remote.outer.mirror.enabled().is_empty(),
+            "what the advance said, not the state read before it"
+        );
+        assert!(handle.sent_requests().is_empty(), "nothing asked again");
     }
 
     #[test]
@@ -597,8 +621,10 @@ mod tests {
                             hit_gap = true;
                         }
                     }
+                    // An enabled set moves no version: one at the state's
+                    // may be newer than the state, an advance's say.
                     ResolvedStep::Enabled { version, firable } => {
-                        if version > state_version {
+                        if version >= state_version {
                             expected_enabled = firable;
                         }
                     }
