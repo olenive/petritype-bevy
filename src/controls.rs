@@ -4887,29 +4887,11 @@ mod tests {
     #[test]
     fn a_firing_that_fails_twice_is_told_whole_in_the_log_and_the_inspector() {
         use crate::selection::FiringStats;
-        use petritype::{Lent, NetBuilder, TakeArc, Timing};
-        use std::time::SystemTime;
-        let mut b = NetBuilder::new();
-        let cards = b.place::<u32>("Cards");
-        b.seed(cards, [1]);
-        let charge = b
-            .transition(
-                "Charge",
-                (TakeArc::new(cards).named("card"),),
-                (),
-                |_: Lent<u32>| Err::<(), _>(std::io::Error::other("declined")),
-            )
-            .tries(2)
-            .wait_between_tries(Timing::wait_function(
-                "never",
-                (),
-                |_: SystemTime, _: u32| None,
-            ))
-            .id();
-        let mut app = bar_app_on_net(b.build().expect("the net builds"), ViewMode::Interactive);
+        let net = charging(false);
+        let charge = net.transition_named("Charge").expect("Charge");
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
         on_one_thread(&mut app);
-        let both = "the wait_between_tries of firing 1 of transition \"Charge\" answered no \
-                    instant a clock keeps; its try had failed: declined";
+        let both = CHARGED_TWICE;
         *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
         let mut log = String::new();
         for _ in 0..10 {
@@ -4930,6 +4912,188 @@ mod tests {
                     && line.ends_with(&format!(" failed: {both}"))),
             "{log}"
         );
+    }
+
+    /// How `Charge`'s firing in [`charging`] fails: the wait's error, then
+    /// the try's.
+    const CHARGED_TWICE: &str = "the wait_between_tries of firing 1 of transition \"Charge\" \
+                                 answered no instant a clock keeps; its try had failed: declined";
+
+    /// A card on `Cards`, and `Charge`, which takes it and is declined, with
+    /// a try left and a wait between tries that answers no instant: its
+    /// firing fails with the wait's error and the try's after it. Its
+    /// function runs within the launch when `inline`, else on a thread.
+    fn charging(inline: bool) -> petritype::Net {
+        use petritype::{Lent, NetBuilder, TakeArc, Timing};
+        use std::time::SystemTime;
+        let mut b = NetBuilder::new();
+        let cards = b.place::<u32>("Cards");
+        b.seed(cards, [1]);
+        let mut charge = b.transition(
+            "Charge",
+            (TakeArc::new(cards).named("card"),),
+            (),
+            |_: Lent<u32>| Err::<(), _>(std::io::Error::other("declined")),
+        );
+        charge.tries(2).wait_between_tries(Timing::wait_function(
+            "never",
+            (),
+            |_: SystemTime, _: u32| None,
+        ));
+        if inline {
+            charge.inline();
+        }
+        b.build().expect("the net builds")
+    }
+
+    /// What the log says once Repeat Fire has stopped on `Charge`'s
+    /// failure, `log` the frames' up to then: the line names the transition
+    /// and carries its failure whole, the wait's and the try's.
+    #[track_caller]
+    fn assert_stop_logged(app: &App, log: &str, source: &str) {
+        assert_eq!(
+            *app.world().resource::<RunMode>(),
+            RunMode::Idle,
+            "{source}: stopped"
+        );
+        assert!(
+            log.lines().any(|line| {
+                line.contains("Repeat Fire stopped: transition \"Charge\" ")
+                    && line.ends_with(&format!(" failed: {CHARGED_TWICE}"))
+            }),
+            "{source}: {log}"
+        );
+    }
+
+    /// In process: Repeat Fire stops on `Charge`'s failure, whether its
+    /// function runs within the launch or on a thread, and the log says so
+    /// with the transition and the failure whole. The firing lands within
+    /// the frame that launches it (`Executor::Blocking`).
+    #[test]
+    fn in_process_a_firing_that_stops_repeat_fire_is_logged_with_its_failure_whole() {
+        for inline in [true, false] {
+            let source = if inline { "inline" } else { "on a thread" };
+            let mut app = bar_app_on_net(charging(inline), ViewMode::Interactive);
+            on_one_thread(&mut app);
+            *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+            let mut log = String::new();
+            for _ in 0..10 {
+                log.push_str(&logged_frame(&mut app));
+                if *app.world().resource::<RunMode>() == RunMode::Idle {
+                    break;
+                }
+            }
+            assert_stop_logged(&app, &log, source);
+        }
+    }
+
+    /// On the Rust runner's state machine: the same, the failure read from
+    /// the answer to `fire` for a function that runs within the launch, and
+    /// from its `failed` for one on a thread, whose return the runner's loop
+    /// is told once it is heard, never waited for by time.
+    #[test]
+    fn on_the_runner_a_firing_that_stops_repeat_fire_is_logged_with_its_failure_whole() {
+        use crate::remote::testing::SharedRunner;
+        use crate::run::FiringPhase;
+        use petritype_runner::{Input, NetEntry};
+        use serde_json::json;
+        for inline in [true, false] {
+            let source = if inline { "inline" } else { "on a thread" };
+            let entry = NetEntry::new("till", move |_: &petritype_runner::Params| {
+                Ok(charging(inline))
+            });
+            let (runner, heard) = SharedRunner::carrying(vec![entry]);
+            let remote = RemoteNet::connect(runner.clone(), Some("till"), json!({}));
+            let mut app = bar_app_on(remote, ViewMode::Interactive);
+            app.insert_resource(Pace {
+                step_tween: std::time::Duration::ZERO,
+                activate_tween: std::time::Duration::ZERO,
+            });
+            on_one_thread(&mut app);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(app.world().resource::<RemoteNet>().is_live(), "{source}");
+            *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+            let mut log = logged_frame(&mut app);
+            assert_eq!(
+                app.world().resource::<Stepper>().phase(),
+                FiringPhase::Requested,
+                "{source}: fire is sent"
+            );
+            if !inline {
+                heard.recv_timeout(PATIENCE).expect("its function returns");
+                runner.feed(Input::Returned);
+            }
+            for _ in 0..10 {
+                log.push_str(&logged_frame(&mut app));
+                if *app.world().resource::<RunMode>() == RunMode::Idle {
+                    break;
+                }
+            }
+            assert_stop_logged(&app, &log, source);
+        }
+    }
+
+    /// A remote firing in a net inside the loaded net that failed within
+    /// the `fire` that launched it stops Repeat Fire, and the log says
+    /// where it was as the breadcrumb writes it, by the answer's path, or by
+    /// its net's nested id where the answer gives no path, with its error
+    /// whole.
+    #[test]
+    fn a_remote_firing_inside_that_stops_repeat_fire_is_logged_where_it_was() {
+        use crate::remote::testing::live_city;
+        use serde_json::json;
+        let error = "panicked: the door jammed; then its placement function failed: \
+                     panicked: no seat";
+        for (whereabouts, within) in [
+            (
+                json!({"path": [{"place": "Depot", "token": "17", "net": "cabin"}],
+                       "nested_id": "7"}),
+                "Depot/#17/cabin",
+            ),
+            (json!({"nested_id": "7"}), "the net of nested id 7"),
+        ] {
+            let (remote, handle) = live_city(3);
+            let mut app = bar_app_on(remote, ViewMode::Interactive);
+            on_one_thread(&mut app);
+            handle.take_sent();
+            *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+            app.update();
+            let (id, method, _) = handle.sent_requests().pop().expect("a request was sent");
+            assert_eq!(method, "fire", "{within}");
+            handle.take_sent();
+            let mut firing = json!({"firing": 5, "transition": "Open", "status": "failed",
+                                    "kind": "transition_function", "error": error});
+            if let (Some(firing), Value::Object(whereabouts)) =
+                (firing.as_object_mut(), whereabouts)
+            {
+                firing.extend(whereabouts);
+            }
+            handle.push(
+                json!({"id": id, "result": {"firings": [firing],
+                                            "marking_version": 3, "running": false}})
+                .to_string(),
+            );
+            let mut log = String::new();
+            for _ in 0..5 {
+                log.push_str(&logged_frame(&mut app));
+                if *app.world().resource::<RunMode>() == RunMode::Idle {
+                    break;
+                }
+            }
+            assert_eq!(
+                *app.world().resource::<RunMode>(),
+                RunMode::Idle,
+                "{within}"
+            );
+            let said =
+                format!("Repeat Fire stopped: transition \"Open\" in {within} failed: {error}");
+            assert!(
+                log.lines().any(|line| line.ends_with(&said)),
+                "{within}: {log}"
+            );
+        }
     }
 
     /// While a function the engine abandoned runs, the status line says

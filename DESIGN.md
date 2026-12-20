@@ -3153,7 +3153,8 @@ the mirror does not have in flight then ends at once, so nothing wedges
 the controls. An answer naming no firing is quiescence: Repeat Fire goes idle. A
 refusal sends the mode idle; one that refuses every launch
 (`function_still_running`, `thread_unavailable`) is said on the status
-line, as in process. A failure of a firing followed stops Repeat Fire; a
+line, as in process. A failure of a firing followed stops Repeat Fire,
+logged with its transition and its `error` whole, as in process; a
 firing a `reset` or `load` cancelled (`failed`, kind `cancelled`) does not,
 and its tokens go back without a failure's flash. While the canvas shows
 an inner net nothing is followed. A request before the connection is live

@@ -162,15 +162,25 @@ pub(crate) fn step(
             firing,
             transition,
             kind,
+            error,
             ..
         } = event
             && *kind != FailureKind::Cancelled
             && stepper.follows(*firing)
-            && !NetView::of_outer(&remote)
-                .transition(*transition)
-                .is_some_and(|summary| summary.switched_off_when_failed)
         {
-            held.stop_repeat_fire(*firing, Some(*transition), "a firing failed".into());
+            let summary = NetView::of_outer(&remote).transition(*transition);
+            if summary
+                .as_ref()
+                .is_some_and(|summary| summary.switched_off_when_failed)
+            {
+                continue;
+            }
+            let name = summary.map(|summary| summary.name);
+            held.stop_repeat_fire(
+                *firing,
+                Some(*transition),
+                failed_words(name.as_deref(), None, Some(error)),
+            );
         }
     }
 
@@ -229,7 +239,21 @@ pub(crate) fn step(
                                 .then(|| remote.outer_transition(&answered.transition))
                                 .flatten();
                             if failed {
-                                held.stop_repeat_fire(firing, transition, "a firing failed".into());
+                                let within = match (&answered.path, &answered.nested_id) {
+                                    (Some(path), _) if !path.is_empty() => {
+                                        Some(super::path_text(path))
+                                    }
+                                    (_, Some(nested_id)) => {
+                                        Some(format!("the net of nested id {nested_id}"))
+                                    }
+                                    _ => None,
+                                };
+                                let why = failed_words(
+                                    Some(&answered.transition),
+                                    within.as_deref(),
+                                    answered.error.as_deref(),
+                                );
+                                held.stop_repeat_fire(firing, transition, why);
                             }
                             let Some(transition) = transition else {
                                 continue;
@@ -342,6 +366,26 @@ pub(crate) fn step(
             stepper.set_phase(FiringPhase::Ready);
         }
     }
+}
+
+/// What Repeat Fire's stop logs of a firing that failed, as a net in
+/// process logs its failure: its transition by `name`, the inner net it is
+/// in, `within`, where it is not the loaded net's, and the runner's `error`
+/// whole, two failures of one firing included: `transition "Charge"
+/// failed: <error>`.
+fn failed_words(name: Option<&str>, within: Option<&str>, error: Option<&str>) -> String {
+    let mut words = match name {
+        Some(name) => format!("transition {name:?}"),
+        None => "a transition".to_string(),
+    };
+    if let Some(within) = within {
+        words.push_str(&format!(" in {within}"));
+    }
+    words.push_str(" failed");
+    if let Some(error) = error {
+        words.push_str(&format!(": {error}"));
+    }
+    words
 }
 
 /// What one event read while the request is in the air says: a firing
