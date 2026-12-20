@@ -654,11 +654,47 @@ pub(crate) struct LaunchRefused {
     pub(crate) message: String,
 }
 
-/// The library's words with each place and transition named by its name
-/// alone, as a runner tells them on the wire: `transition "Serve"
-/// (TransitionId(1)) is not enabled` becomes `transition "Serve" is not
-/// enabled`.
+/// The library's words with no raw id in them: each place and transition
+/// named by its name alone, as a runner tells them on the wire, `transition
+/// "Serve" (TransitionId(1)) is not enabled` becoming `transition "Serve" is
+/// not enabled`; a token by its number, as the viewer writes one, `token
+/// TokenId(3)` becoming `token #3`; and a net no template built, which the
+/// library names by its id, as the viewer names a net it knows only by
+/// that, `net "NetId(2)"` and `the net NetId(2)` becoming `the net of
+/// nested id 2`.
 pub(crate) fn by_name(text: &str) -> String {
+    let named = without_ids(text);
+    let named = numbered(&named, "the net \"NetId(", ")\"", "the net of nested id ");
+    let named = numbered(&named, "the net NetId(", ")", "the net of nested id ");
+    let named = numbered(&named, "net \"NetId(", ")\"", "the net of nested id ");
+    let named = numbered(&named, "net NetId(", ")", "the net of nested id ");
+    numbered(&named, "token TokenId(", ")", "token #")
+}
+
+/// `text` with each `open`, digits and `close` written as `with` and the
+/// digits.
+fn numbered(text: &str, open: &str, close: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(open) {
+        let after = &rest[at + open.len()..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(close) {
+            out.push_str(&rest[..at]);
+            out.push_str(with);
+            out.push_str(&after[..digits]);
+            rest = &after[digits + close.len()..];
+        } else {
+            out.push_str(&rest[..at + open.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text` with each ` (TransitionId(1))` and ` (PlaceId(1))` left out.
+fn without_ids(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((at, kind)) = ["TransitionId(", "PlaceId("]
@@ -3522,6 +3558,48 @@ impl NetEvents<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The library's words lose every raw id: a place and a transition keep
+    /// their names, a token is said by its number and a net no template
+    /// built by its nested id, as the viewer says each elsewhere; a name
+    /// that merely looks like an id is left as it is.
+    #[test]
+    fn the_librarys_words_are_said_with_no_raw_id() {
+        let cases = [
+            (
+                "transition \"Serve\" (TransitionId(1)) is not enabled",
+                "transition \"Serve\" is not enabled",
+            ),
+            (
+                "cannot step the nets of a token of place \"Shelf\" (PlaceId(0)): token \
+                 TokenId(3) is being read by the firing of transition \"Inspect\"",
+                "cannot step the nets of a token of place \"Shelf\": token #3 is being read by \
+                 the firing of transition \"Inspect\"",
+            ),
+            (
+                "a firing of transition \"Inspect\" is in flight in net \"NetId(2)\", a net \
+                 inside net \"NetId(1)\", which a token it would take at place \"Yard\" carries",
+                "a firing of transition \"Inspect\" is in flight in the net of nested id 2, a \
+                 net inside the net of nested id 1, which a token it would take at place \
+                 \"Yard\" carries",
+            ),
+            (
+                "transition \"Hold\" of the net NetId(4) has no firing reserved",
+                "transition \"Hold\" of the net of nested id 4 has no firing reserved",
+            ),
+            (
+                "in flight in net \"Cabin\" (in the net of token TokenId(12) of place \"Tills\")",
+                "in flight in net \"Cabin\" (in the net of token #12 of place \"Tills\")",
+            ),
+            (
+                "place \"TokenId(3)\" (PlaceId(2)) of net \"NetId(x)\"",
+                "place \"TokenId(3)\" of net \"NetId(x)\"",
+            ),
+        ];
+        for (words, said) in cases {
+            assert_eq!(by_name(words), said);
+        }
+    }
 
     /// A transition of a net in process is read with its auto-concurrency,
     /// its enabling degree, which counts what launches would start up to

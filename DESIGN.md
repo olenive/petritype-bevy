@@ -2801,9 +2801,12 @@ is protocol §5, §6.3 and §7.
   that stands still it goes idle, the status line saying `next due` and
   `waiting: ` with the library's words, `waits for the clock: transition
   "Stir" is due to fire at 2026-12-12T06:10:00.000Z`, said where for a net
-  inside, cut where long but never before the instant, so that the outer
-  nets of where it is go first (`controls::waiting_cut`), and worked out
-  again once the clock passes that instant. A remote run that
+  inside. Every form of these words is named as a refusal is, with no raw
+  id (`token #3`, `the net of nested id 2`), and cut where long but never
+  before what the net waits for, the instant and the last transition named
+  before where it is, so that why and the outer nets go first
+  (`controls::waiting_said`); and worked out again once the clock passes
+  the instant. A remote run that
   stopped `waiting_for_clock` says `waiting: waits for the clock`.
 - **Open.** A running count, `in flight: firing 7, 3.2 s`, keeps the
   viewer's own words: the library's, `3200ms`, flickers as a count. A

@@ -195,9 +195,9 @@ are `in flight`, the clock where there is something to say of it
 (`clock 06:10 stands still` or `clock 06:10 x60` for a simulated one, `x`
 standing for the `×` the bundled font lacks, and `next due 06:30` for any
 clock while something is due), what a stopped net waits for
-(`waiting: waits for the clock`, and in process what is first due and
-when, in the library's words, a long sentence cut after its instant), a
-refusal in the net's words, the token filter if one is active (`filter:
+(`waiting: waits for the clock`, and in process the library's words, with
+no raw id, as a refusal's, and cut where long but never before what it
+waits for, the transition and the instant), a refusal in the net's words, the token filter if one is active (`filter:
 class in {"Mammal"}`, and `, projected` while the net is projected
 through it), and that `F` fits the view. While
 an inner net is shown it starts with where it is, every level

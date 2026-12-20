@@ -1702,8 +1702,8 @@ fn style_buttons(
 /// is named before those last hints: `filter: class in {"Bird", "Mammal"}`, and
 /// `, projected` while the connection projects the net through it. A net in
 /// process with nothing of its own in flight says what it waits for, if
-/// anything ([`WaitingWords`]): `waiting: ` and the library's words, those of
-/// the clock cut where long; a remote net says it waits for a launch or for the
+/// anything ([`WaitingWords`]): `waiting: ` and the library's words, with no
+/// raw id and cut where long; a remote net says it waits for a launch or for the
 /// clock once its run stopped for that. Until a function the engine abandoned
 /// returns, the line says so first, and for a moment when it does
 /// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment before
@@ -1886,22 +1886,69 @@ pub(crate) fn clock_words(clock: Option<NetClock>, now: std::time::SystemTime) -
     (!words.is_empty()).then(|| words.join("   "))
 }
 
-/// How much of what a net in process waits for on the clock the status
-/// line says: the library's words are cut as long texts are ([`truncate`])
-/// after this many characters, but never before the end of the instant they
-/// name, so that where it is, said last and innermost first, is what goes.
-/// Enough for the words of anything one net inside.
+/// How much of what a net in process waits for the status line says: the
+/// library's words are cut as long texts are ([`truncate`]) after this many
+/// characters, but never before the end of what the net waits for
+/// ([`waited_for_end`]), so that why and where it is, said last and
+/// innermost first, are what go. Enough for the clock's words of anything
+/// one net inside.
 const WAITING_CHARS: usize = 160;
 
-/// The words `why` as the status line says them: those of the clock
-/// ([`petritype::WAITS_FOR_CLOCK`]) cut where long ([`WAITING_CHARS`]),
-/// any other whole.
-fn waiting_cut(why: &str) -> String {
-    if !why.starts_with(petritype::WAITS_FOR_CLOCK) {
-        return why.to_string();
+/// Where a net's waiting words say what lies beyond the net, innermost
+/// first: ` (in the net of token #3 of place "Tills")`.
+const SAID_WHERE: &str = " (in the net of ";
+
+/// The words `why`, what a net in process waits for in the library's
+/// words ([`Net::waiting`](petritype::Net::waiting)), as the status line
+/// says them: named as the viewer's refusals are, with no raw id
+/// ([`by_name`](crate::reader::by_name)), and cut where long
+/// ([`WAITING_CHARS`]), never before the end of what the net waits for.
+fn waiting_said(why: &str) -> String {
+    let named = crate::reader::by_name(why);
+    truncate(&named, WAITING_CHARS.max(waited_for_end(&named)))
+}
+
+/// How many characters of `words`, what a net waits for, run to the end of
+/// what it waits for: the instant they name, if any, and the last
+/// transition they name before they say where the net is. Of a transition
+/// that waits for a firing in flight, that is the firing's transition, `a
+/// firing of transition "Inspect"`; of a firing between tries switched
+/// off, its own. A name is read to its closing quote, as the library
+/// writes it.
+fn waited_for_end(words: &str) -> usize {
+    const TRANSITION: &str = "transition \"";
+    let instant_end = first_instant(words).map_or(0, |(end, _)| end);
+    let chars: Vec<char> = words.chars().collect();
+    let starts = |at: usize, text: &str| {
+        text.chars()
+            .enumerate()
+            .all(|(i, c)| chars.get(at + i) == Some(&c))
+    };
+    // Past a quoted name, its escapes included.
+    let closing = |from: usize| {
+        let mut at = from;
+        while at < chars.len() {
+            match chars[at] {
+                '\\' => at += 2,
+                '"' => return at + 1,
+                _ => at += 1,
+            }
+        }
+        chars.len()
+    };
+    let mut transition_end = 0;
+    let mut at = 0;
+    while at < chars.len() && !starts(at, SAID_WHERE) {
+        if starts(at, TRANSITION) {
+            at = closing(at + TRANSITION.len());
+            transition_end = at;
+        } else if chars[at] == '"' {
+            at = closing(at + 1);
+        } else {
+            at += 1;
+        }
     }
-    let instant_end = first_instant(why).map_or(0, |(end, _)| end);
-    truncate(why, WAITING_CHARS.max(instant_end))
+    instant_end.max(transition_end)
 }
 
 /// The first instant in `words` as the library writes one,
@@ -1920,7 +1967,7 @@ fn first_instant(words: &str) -> Option<(usize, crate::clock::LaunchTime)> {
 
 /// What a net in process waits for ([`Net::waiting`](petritype::Net::waiting))
 /// while nothing of its own is in flight, as the status line says it:
-/// `waiting: ` and the library's words, cut where long ([`waiting_cut`]),
+/// `waiting: ` and the library's words, named and cut ([`waiting_said`]),
 /// worked out again only when what is enabled or due may have changed, or
 /// once the net's clock passes the instant the words name. A remote net's
 /// wire says it only when its run stops.
@@ -1962,7 +2009,7 @@ impl WaitingWords {
                 .as_deref()
                 .and_then(first_instant)
                 .map(|(_, named)| named);
-            self.words = why.map(|why| format!("waiting: {}", waiting_cut(&why)));
+            self.words = why.map(|why| format!("waiting: {}", waiting_said(&why)));
             self.key = Some(key);
         }
         self.words.as_deref()
@@ -3992,13 +4039,17 @@ mod tests {
         );
         assert_eq!(fired(&app), 0, "nothing launched");
         let line = text_of::<StatusText>(&mut app).expect("the status line");
+        let said = waiting_said(&why);
         assert!(
-            line.starts_with(&format!("waiting: {why}   fired: 0   ")),
+            line.starts_with(&format!("waiting: {said}   fired: 0   ")),
             "{line}"
         );
         assert!(
-            why.contains("\"Unload\"") && why.contains("\"Inspect\""),
-            "{why}"
+            said.starts_with(
+                "transition \"Unload\" cannot launch now: a firing of transition \"Inspect\" is \
+                 in flight in the net of nested id "
+            ) && !said.contains("Id("),
+            "{said}"
         );
 
         gate.let_through(1);
@@ -4085,8 +4136,8 @@ mod tests {
     /// first, is what goes: the longest words, of a switched-off firing
     /// between tries whose deadline is due, in a net two levels inside, keep
     /// their instant; a try two levels inside keeps its instant and the
-    /// innermost net; words of anything one net inside fit whole, and other
-    /// words are said whole.
+    /// innermost net; words of anything one net inside fit whole; and every
+    /// token is said by its number.
     #[test]
     fn the_status_line_cuts_what_a_net_waits_for_never_before_its_instant() {
         let head = "waits for the clock: firing 1 of transition \"Charge\" waits between tries for \
@@ -4109,22 +4160,24 @@ mod tests {
         );
 
         let one_inside = "waits for the clock: the next try of firing 1 of transition \"Charge\" is \
+                          due at 2027-01-15T08:00:01.000Z (in the net of token #1 of place \
+                          \"Tills\")";
+        let two_inside = "waits for the clock: the next try of firing 1 of transition \"Charge\" is \
                           due at 2027-01-15T08:00:01.000Z (in the net of token TokenId(1) of \
-                          place \"Tills\")";
-        let two_inside =
-            format!("{one_inside} (in the net of token TokenId(0) of place \"Shelf\")");
-        let cut = waiting_cut(&two_inside);
-        assert_eq!(cut, truncate(&two_inside, WAITING_CHARS));
+                          place \"Tills\") (in the net of token TokenId(0) of place \"Shelf\")";
+        let cut = waiting_said(two_inside);
+        assert_eq!(
+            cut,
+            truncate(&crate::reader::by_name(two_inside), WAITING_CHARS)
+        );
         assert!(
             cut.starts_with(&format!("{one_inside} (in")) && cut.ends_with("..."),
             "{cut}"
         );
-        assert_eq!(waiting_cut(one_inside), one_inside, "fits whole");
+        assert_eq!(waiting_said(one_inside), one_inside, "fits whole");
         let in_a_subnet = "waits for the clock: transition \"Ping\" is due to fire at \
                            2027-01-15T08:00:10.000Z (in the net of the subnet place \"Desk\")";
-        assert_eq!(waiting_cut(in_a_subnet), in_a_subnet, "fits whole");
-        let in_use = "x".repeat(2 * WAITING_CHARS);
-        assert_eq!(waiting_cut(&in_use), in_use, "not of the clock: whole");
+        assert_eq!(waiting_said(in_a_subnet), in_a_subnet, "fits whole");
     }
 
     /// What a net in process waits for is worked out again once its clock
@@ -4163,6 +4216,455 @@ mod tests {
         app.update();
         let line = text_of::<StatusText>(&mut app).expect("the status line");
         assert!(line.starts_with("fired: 0   "), "Ping can launch: {line}");
+    }
+
+    /// Words with no instant are cut never before the last transition they
+    /// name ahead of where the net is, read to its closing quote, an
+    /// escaped quote in its name included; a transition named only where
+    /// the net is does not hold the cut back.
+    #[test]
+    fn waiting_words_are_cut_never_before_the_transition_waited_for() {
+        let long = format!("In{}spect \\\"B\\\"", "s".repeat(150));
+        let head =
+            format!("transition \"Unload\" cannot launch now: a firing of transition \"{long}\"");
+        let words = format!("{head} is in flight in the net of nested id 2, which ...");
+        assert!(head.chars().count() > WAITING_CHARS);
+        assert_eq!(waiting_said(&words), format!("{head}..."));
+        let words = format!(
+            "{} (in the net of token TokenId(0) of place \"{}\") (in the net of transition \"X\")",
+            "y".repeat(150),
+            "z".repeat(40)
+        );
+        assert_eq!(
+            waiting_said(&words),
+            truncate(&crate::reader::by_name(&words), WAITING_CHARS)
+        );
+    }
+
+    /// Where a net [`placed`] inside holds what it declared, as the status
+    /// line says it: the token by its number.
+    const IN_TILLS: &str = " (in the net of token #0 of place \"Tills\")";
+
+    /// A net on a clock standing still at nine, `declare` declaring in it,
+    /// or, `inside`, in the net of its one token in `Tills`, a place a step
+    /// enters.
+    fn placed(inside: bool, declare: impl FnOnce(&mut petritype::NetBuilder)) -> petritype::Net {
+        use petritype::{Clock, Net, NetBuilder};
+        let mut b = NetBuilder::new();
+        b.clock(Clock::simulated(nine()));
+        if inside {
+            let mut held = NetBuilder::new();
+            declare(&mut held);
+            let tills = b.place_nested::<Net>("Tills");
+            b.seed(tills, [held.build().expect("the net inside")]);
+        } else {
+            declare(&mut b);
+        }
+        b.build().expect("a net")
+    }
+
+    /// `act` on what a net [`placed`] declared: the net, or the net inside.
+    fn in_placed<R>(
+        net: &mut petritype::Net,
+        inside: bool,
+        act: impl FnOnce(&mut petritype::Net) -> R,
+    ) -> R {
+        if !inside {
+            return act(net);
+        }
+        let tills = net.place_named("Tills").expect("Tills");
+        let token = net.tokens(tills).next().expect("its token").0;
+        net.nested_scope(tills, token, |nets| act(&mut *nets[0].1))
+            .expect("the net inside")
+    }
+
+    /// What `net` waits for, said as the status line says it: `said`,
+    /// with no raw id; and on the line, with the counts after it, where
+    /// nothing of the net's own is in flight, as the line says it only
+    /// then.
+    #[track_caller]
+    fn says_it_waits(net: petritype::Net, said: &str) {
+        let why = net.waiting().expect("the net waits");
+        assert_eq!(waiting_said(&why), said, "the library's words: {why}");
+        assert!(!said.contains("Id("), "no raw id: {said}");
+        let own_in_flight = !net.in_flight().is_empty();
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
+        let line = text_of::<StatusText>(&mut app).expect("the status line");
+        if own_in_flight {
+            assert!(!line.contains("waiting: "), "{line}");
+        } else {
+            assert!(
+                line.starts_with(&format!("waiting: {said}   fired: 0   ")),
+                "{line}"
+            );
+        }
+    }
+
+    /// The instant `seconds` after nine, as the library writes it.
+    fn nine_and(seconds: u64) -> String {
+        format!("2027-01-15T08:00:{seconds:02}.000Z")
+    }
+
+    /// `Charge`, inline, takes the order in `Orders`, two tries `wait`
+    /// seconds apart, its net-time deadline `deadline` seconds after its
+    /// launch where given, its first call declining.
+    fn till(b: &mut petritype::NetBuilder, wait: u64, deadline: Option<u64>) {
+        use petritype::{Lent, TakeArc, Timing};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let orders = b.place::<u32>("Orders");
+        let paid = b.place::<u32>("Paid");
+        b.seed(orders, [1]);
+        let declined = AtomicBool::new(false);
+        let mut charge = b.transition(
+            "Charge",
+            (TakeArc::new(orders).named("order"),),
+            (paid.named("paid"),),
+            move |order: Lent<u32>| -> Result<(u32,), std::io::Error> {
+                if declined.swap(true, Ordering::SeqCst) {
+                    Ok((*order,))
+                } else {
+                    Err(std::io::Error::other("declined"))
+                }
+            },
+        );
+        charge
+            .inline()
+            .tries(2)
+            .wait_between_tries(Timing::after(Duration::from_secs(wait)));
+        if let Some(deadline) = deadline {
+            charge.net_time_deadline(Timing::after(Duration::from_secs(deadline)));
+        }
+    }
+
+    /// `Charge` of a net [`placed`] fired once, its first try declined, and
+    /// switched off where `off`.
+    fn charge_once(net: &mut petritype::Net, inside: bool, off: bool) {
+        in_placed(net, inside, |till| {
+            let charge = till.transition_named("Charge").expect("Charge");
+            let firing = till.fire(charge).expect("Charge fires").expect("named");
+            assert!(firing.is_between_tries());
+            if off {
+                till.switch_off(charge).expect("switched off");
+            }
+        });
+    }
+
+    /// A firing reserved, in the net and in a net inside: the library's
+    /// words, which say no more.
+    #[test]
+    fn the_status_line_says_a_net_waits_for_a_launch() {
+        use petritype::{Lent, TakeArc};
+        for inside in [false, true] {
+            let mut net = placed(inside, |b| {
+                let desk = b.place::<u32>("Desk");
+                b.seed(desk, [1]);
+                b.transition(
+                    "Hold",
+                    (TakeArc::new(desk).named("desk"),),
+                    (),
+                    |_: Lent<u32>| {},
+                )
+                .waits_for_launch();
+            });
+            in_placed(&mut net, inside, |net| {
+                let hold = net.transition_named("Hold").expect("Hold");
+                net.fire(hold).expect("Hold fires").expect("reserved");
+            });
+            says_it_waits(net, petritype::WAITS_FOR_LAUNCH);
+        }
+    }
+
+    /// Each thing due on the clock, in the net and in a net inside: what is
+    /// due and when, said whole where it fits; the longest, a switched-off
+    /// firing's deadline, kept to its instant and cut there.
+    #[test]
+    fn the_status_line_says_what_a_net_waits_for_on_the_clock() {
+        use petritype::{ExternalState, Guard, Lent, NetBuilder, TakeArc, Timing};
+        use std::time::Duration;
+        fn ping(b: &mut NetBuilder) {
+            let bell = b.place::<u32>("Bell");
+            b.seed(bell, [1]);
+            b.transition(
+                "Ping",
+                (TakeArc::new(bell).named("bell"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .inline()
+            .timing(Timing::after(Duration::from_secs(10)));
+        }
+        // `Look` takes the sky once it is clear, which it never is, asked
+        // again every five seconds; `Slow`, due later, keeps the net
+        // waiting for the clock.
+        fn looking(b: &mut NetBuilder) {
+            let sky = b.place::<u32>("Sky");
+            b.seed(sky, [1]);
+            b.transition(
+                "Look",
+                (TakeArc::new(sky).named("sky"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .inline()
+            .guard(Guard::function("clear", ("sky",), |_: &u32| false))
+            .reads_external_state(ExternalState::new().recheck_every(Duration::from_secs(5)));
+            let q = b.place::<u32>("Q");
+            b.seed(q, [1]);
+            b.transition("Slow", (TakeArc::new(q).named("q"),), (), |_: Lent<u32>| {})
+                .inline()
+                .timing(Timing::after(Duration::from_secs(20)));
+        }
+        let charge = |inside: bool, deadline: Option<u64>, off: bool| {
+            let mut net = placed(inside, |b| till(b, 20, deadline));
+            charge_once(&mut net, inside, off);
+            net
+        };
+        let switched_off = format!(
+            "waits for the clock: firing 1 of transition \"Charge\" waits between tries for its \
+             transition to be switched on, and reaches its net_time_deadline at {}",
+            nine_and(10)
+        );
+        assert!(switched_off.chars().count() > WAITING_CHARS);
+        for inside in [false, true] {
+            let at = if inside { IN_TILLS } else { "" };
+            let cases = [
+                (
+                    placed(inside, ping),
+                    format!(
+                        "waits for the clock: transition \"Ping\" is due to fire at {}{at}",
+                        nine_and(10)
+                    ),
+                ),
+                (
+                    placed(inside, looking),
+                    format!(
+                        "waits for the clock: transition \"Look\" is due to be asked again at \
+                         {}{at}",
+                        nine_and(5)
+                    ),
+                ),
+                (
+                    charge(inside, None, false),
+                    format!(
+                        "waits for the clock: the next try of firing 1 of transition \"Charge\" \
+                         is due at {}{at}",
+                        nine_and(20)
+                    ),
+                ),
+                (
+                    charge(inside, Some(10), false),
+                    format!(
+                        "waits for the clock: firing 1 of transition \"Charge\" reaches its \
+                         net_time_deadline at {}{at}",
+                        nine_and(10)
+                    ),
+                ),
+                (
+                    charge(inside, Some(10), true),
+                    if inside {
+                        format!("{switched_off}...")
+                    } else {
+                        switched_off.clone()
+                    },
+                ),
+            ];
+            for (net, said) in cases {
+                says_it_waits(net, &said);
+            }
+        }
+    }
+
+    /// A firing between tries whose transition is switched off and which
+    /// has no deadline waits for the switch, which no clock brings, in the
+    /// net and in a net inside.
+    #[test]
+    fn the_status_line_says_a_net_waits_for_a_transition_to_be_switched_on() {
+        for inside in [false, true] {
+            let mut net = placed(inside, |b| till(b, 20, None));
+            charge_once(&mut net, inside, true);
+            let at = if inside { IN_TILLS } else { "" };
+            says_it_waits(
+                net,
+                &format!(
+                    "firing 1 of transition \"Charge\" waits between tries for its transition \
+                     to be switched on{at}"
+                ),
+            );
+        }
+    }
+
+    /// A transition whose every token is read by a firing in flight, in the
+    /// net and in a net inside: the words name both transitions, and are
+    /// cut, where long, after what the net waits for.
+    #[test]
+    fn the_status_line_says_a_net_waits_for_a_token_being_read() {
+        use petritype::{Lent, ReadArc, TakeArc};
+        let gate = crate::gate::Gate::default();
+        let head = "transition \"Change\" cannot launch now: a token it would take is being read \
+                    by the firing of transition \"Look\"";
+        let whole = format!("{head}, until its firing lands");
+        for inside in [false, true] {
+            let looking = gate.clone();
+            let mut net = placed(inside, move |b| {
+                let light = b.place::<u32>("Light");
+                let looks = b.place::<()>("Looks");
+                b.seed(light, [1]);
+                b.seed(looks, [()]);
+                b.transition(
+                    "Look",
+                    (
+                        TakeArc::new(looks).named("look"),
+                        ReadArc::new(light).named("light"),
+                    ),
+                    (),
+                    move |_: Lent<()>, _: &u32| looking.wait(),
+                );
+                b.transition(
+                    "Change",
+                    (TakeArc::new(light).named("light"),),
+                    (),
+                    |_: Lent<u32>| {},
+                );
+            });
+            in_placed(&mut net, inside, |net| {
+                let look = net.transition_named("Look").expect("Look");
+                net.fire(look).expect("Look launches").expect("named");
+            });
+            let said = if inside {
+                truncate(&format!("{whole}{IN_TILLS}"), WAITING_CHARS)
+            } else {
+                whole.clone()
+            };
+            assert!(said.starts_with(head), "{said}");
+            says_it_waits(net, &said);
+        }
+        gate.open();
+    }
+
+    /// A transition whose token carries a net with a firing in flight, in
+    /// the net and in a net inside: the net is said by its nested id, and
+    /// the words, two hundred characters and more, are cut after what the
+    /// net waits for and before why.
+    #[test]
+    fn the_status_line_says_a_net_waits_for_a_firing_in_a_tokens_net() {
+        use petritype::{Lent, Net, NetBuilder, ReadArc, Stepping, TakeArc};
+        let gate = crate::gate::Gate::default();
+        for inside in [false, true] {
+            let looking = gate.clone();
+            let mut net = placed(inside, move |b| {
+                let mut ship = NetBuilder::new();
+                let cargo = ship.place::<u32>("Cargo");
+                let checks = ship.place::<()>("Checks");
+                ship.port(cargo);
+                ship.seed(cargo, [7]);
+                ship.seed(checks, [()]);
+                ship.transition(
+                    "Inspect",
+                    (
+                        TakeArc::new(checks).named("check"),
+                        ReadArc::new(cargo).named("cargo"),
+                    ),
+                    (),
+                    move |_: Lent<()>, _: &u32| looking.wait(),
+                );
+                let yard = b.place_nested::<Net>("Yard");
+                let docked = b.place_nested::<Net>("Docked");
+                b.seed(yard, [ship.build().expect("a ship")]);
+                b.stepping(yard, Stepping::Passive);
+                b.stepping(docked, Stepping::Passive);
+                b.transition(
+                    "Unload",
+                    (TakeArc::new(yard).named("ship"),),
+                    (docked.named("docked").passing_on("ship"),),
+                    |ship: Lent<Net>| (ship.pass_on(),),
+                );
+            });
+            in_placed(&mut net, inside, |yard| {
+                let place = yard.place_named("Yard").expect("Yard");
+                let ship = yard.tokens(place).next().expect("the ship").0;
+                yard.nested_scope(place, ship, |nets| {
+                    let ship = &mut *nets[0].1;
+                    let inspect = ship.transition_named("Inspect").expect("Inspect");
+                    ship.fire(inspect)
+                })
+                .expect("the ship")
+                .expect("Inspect launches")
+                .expect("named");
+            });
+            let why = net.waiting().expect("Unload waits");
+            let nested_id = why
+                .split("NetId(")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next())
+                .expect("the ship's net by its id")
+                .to_string();
+            let head = format!(
+                "transition \"Unload\" cannot launch now: a firing of transition \"Inspect\" is \
+                 in flight in the net of nested id {nested_id}"
+            );
+            let at = if inside { IN_TILLS } else { "" };
+            let whole = format!(
+                "{head}, which a token it would take at place \"Yard\" carries, until it lands, \
+                 and every arc passes over a token whose net, at any depth, has a firing in \
+                 flight, so that the firing lands in a net no firing of the net around it has. \
+                 Fire it again once that firing has landed{at}"
+            );
+            let said = truncate(&whole, WAITING_CHARS);
+            assert!(said.starts_with(&head) && said.ends_with("..."), "{said}");
+            says_it_waits(net, &said);
+        }
+        gate.open();
+    }
+
+    /// A net in a token a firing reads, held still while it is read, with
+    /// something enabled, in the net and in a net inside: the token by its
+    /// number and the reader by its transition.
+    #[test]
+    fn the_status_line_says_a_net_waits_for_a_net_held_still_while_it_is_read() {
+        use petritype::{Lent, Net, NetBuilder, ReadArc, TakeArc};
+        let gate = crate::gate::Gate::default();
+        let whole = "cannot step the nets of a token of place \"Shelf\": token #0 is being read \
+                     by the firing of transition \"Inspect\", until its firing lands";
+        for inside in [false, true] {
+            let looking = gate.clone();
+            let mut net = placed(inside, move |b| {
+                let mut kept = NetBuilder::new();
+                let ticks = kept.place::<u32>("Ticks");
+                kept.seed(ticks, [1]);
+                kept.transition(
+                    "Tick",
+                    (TakeArc::new(ticks).named("tick"),),
+                    (),
+                    |_: Lent<u32>| {},
+                )
+                .inline();
+                let shelf = b.place_nested::<Net>("Shelf");
+                let looks = b.place::<()>("Looks");
+                b.seed(shelf, [kept.build().expect("a net on the shelf")]);
+                b.seed(looks, [()]);
+                b.transition(
+                    "Inspect",
+                    (
+                        TakeArc::new(looks).named("look"),
+                        ReadArc::new(shelf).named("shelf"),
+                    ),
+                    (),
+                    move |_: Lent<()>, _: &Net| looking.wait(),
+                );
+            });
+            in_placed(&mut net, inside, |net| {
+                let inspect = net.transition_named("Inspect").expect("Inspect");
+                net.fire(inspect).expect("Inspect launches").expect("named");
+            });
+            let said = if inside {
+                truncate(&format!("{whole}{IN_TILLS}"), WAITING_CHARS)
+            } else {
+                whole.to_string()
+            };
+            says_it_waits(net, &said);
+        }
+        gate.open();
     }
 
     /// A launch of the net's choice is one call of the net, which chooses
