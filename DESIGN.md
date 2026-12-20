@@ -330,7 +330,9 @@ What the net process last said, kept equal to it by applying notifications:
   being fetched and the selection reads it again: a `mutated` of a token
   of the net's own; a landing that passes it on, whose firing may have
   written into its nets while no token the mirror lists held them
-  (2026-12-20; the value from before the firing stayed); an `added` under
+  (2026-12-20; the value from before the firing stayed); a failure that
+  puts it back, a read made while it was in flight having failed
+  `unknown_token` (2026-12-20; that failure stood); an `added` under
   its id, a token back in view under a projection, changed while it was
   hidden, which a `hidden` does not name (2026-12-20; its old value
   showed); each as a port's change told by the net on its other side too;

@@ -3134,8 +3134,9 @@ impl RemoteNet {
     }
 
     /// A change of one of a net's tokens was heard: a `mutated`, a landing
-    /// that passes it on, an `added` that brings it back into view, an event
-    /// in a net the token holds, or its landing in a nested place. The full
+    /// that passes it on, a failure that puts it back, an `added` that
+    /// brings it back into view, an event in a net the token holds, or its
+    /// landing in a nested place. The full
     /// value held of it, and a failure to read it, are of the token before
     /// the change. Both are dropped, so that the inspector says the value
     /// is being fetched rather than show the old one, and the selection,
@@ -4565,6 +4566,187 @@ mod tests {
         assert_eq!(
             remote.token_value(bus),
             Some(&super::TokenValue::Json(bus_value(4)["value"].clone()))
+        );
+    }
+
+    /// Dan and the bus are read, and `Board Depot` takes them both before
+    /// the reads are answered: a token a firing took is in no place, and
+    /// each answer is `unknown_token` (protocol §6.5). The firing fails and
+    /// puts them back where they stood: a failure to read either, recorded
+    /// while it was in flight, does not stand once it is back, and each is
+    /// asked again.
+    #[test]
+    fn a_failure_to_read_a_token_in_flight_does_not_stand_once_it_is_put_back() {
+        use petritype::TokenId;
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let (bus, dan) = (TokenId::new(1), TokenId::new(2));
+        remote.fetch_token(dan);
+        remote.fetch_token(bus);
+        let reads: Vec<String> = handle
+            .sent_requests()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        handle.take_sent();
+        assert_eq!(reads.len(), 2);
+        let tell = |method: &str, params: Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        tell(
+            "launched",
+            json!({"firing": 1, "transition": "Board Depot",
+                   "launched_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
+                               "does": "take"},
+                              {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
+                   "marking_version": 4, "running": false}),
+        );
+        for id in &reads {
+            handle.push(
+                json!({"id": id, "error": {"code": "unknown_token",
+                                           "message": "no token with that id"}})
+                .to_string(),
+            );
+        }
+        remote.pump();
+        assert!(remote.outer.token_unfetchable(dan) && remote.outer.token_unfetchable(bus));
+
+        tell(
+            "failed",
+            json!({"firing": 1, "transition": "Board Depot", "kind": "transition_function",
+                   "error": "the doors stuck",
+                   "put_back": [{"arc": "passenger", "place": "Platform@Depot", "id": "2"},
+                                {"arc": "vehicle", "place": "Depot", "id": "1"}],
+                   "marking_version": 5, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(remote.marking_version(), 5);
+        assert!(
+            !remote.outer.token_unfetchable(dan),
+            "Dan's failure from his flight"
+        );
+        assert!(
+            !remote.outer.token_unfetchable(bus),
+            "the bus's failure from its flight"
+        );
+        remote.fetch_token(dan);
+        remote.fetch_token(bus);
+        let asked: Vec<(String, Value)> = handle
+            .sent_requests()
+            .into_iter()
+            .map(|(_, method, params)| (method, params))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("get_token".to_string(), json!({"id": "2"})),
+                ("get_token".to_string(), json!({"id": "1"}))
+            ]
+        );
+    }
+
+    /// The same for a token a landing passes on: the bus is read while
+    /// `Board Depot` holds it, and once the landing passes it on under its
+    /// id, that failure does not stand and the bus is asked again.
+    #[test]
+    fn a_failure_to_read_a_token_in_flight_does_not_stand_once_a_landing_passes_it_on() {
+        use petritype::TokenId;
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let bus = TokenId::new(1);
+        let tell = |method: &str, params: Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        tell(
+            "launched",
+            json!({"firing": 1, "transition": "Board Depot",
+                   "launched_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
+                               "does": "take"},
+                              {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
+                   "marking_version": 4, "running": false}),
+        );
+        remote.pump();
+        remote.fetch_token(bus);
+        let (id, _, _) = handle.sent_requests().pop().expect("the bus is read");
+        handle.take_sent();
+        handle.push(
+            json!({"id": id, "error": {"code": "unknown_token", "message": "no token 1"}})
+                .to_string(),
+        );
+        remote.pump();
+        assert!(remote.outer.token_unfetchable(bus));
+        tell(
+            "landed",
+            json!({"firing": 1, "transition": "Board Depot",
+                   "produced": [{"arc": "vehicle", "place": "Depot", "id": "1",
+                                 "label": "Vehicle { name: \"Bus 1\" }"}],
+                   "duration_ms": 0.1, "marking_version": 5, "running": false}),
+        );
+        remote.pump();
+        assert!(!remote.outer.token_unfetchable(bus));
+        remote.fetch_token(bus);
+        let sent = handle.sent_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].1.as_str(), &sent[0].2),
+            ("get_token", &json!({"id": "1"}))
+        );
+    }
+
+    /// Over a relay, the `unknown_token` of a read made while Dan was in
+    /// flight can come after the failure that put him back: the read was
+    /// marked as the failure was heard, so its answer is not kept, and Dan
+    /// is asked again at once.
+    #[test]
+    fn over_a_relay_a_failure_to_read_answered_after_the_token_is_put_back_is_not_kept() {
+        use petritype::TokenId;
+        let (mut remote, handle) = relay_on(testing::city(3));
+        let dan = TokenId::new(2);
+        remote.fetch_token(dan);
+        let first = token_read(&handle, "2");
+        let tell = |method: &str, params: Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        tell(
+            "launched",
+            json!({"firing": 1, "transition": "Board Depot",
+                   "launched_at": "2026-12-08T10:00:00.000Z",
+                   "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
+                               "does": "take"},
+                              {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
+                   "marking_version": 4, "running": false}),
+        );
+        tell(
+            "failed",
+            json!({"firing": 1, "transition": "Board Depot", "kind": "transition_function",
+                   "error": "the doors stuck",
+                   "put_back": [{"arc": "passenger", "place": "Platform@Depot", "id": "2"},
+                                {"arc": "vehicle", "place": "Depot", "id": "1"}],
+                   "marking_version": 5, "running": false}),
+        );
+        handle.push(
+            json!({"id": first, "error": {"code": "unknown_token",
+                                          "message": "no token with that id"}})
+            .to_string(),
+        );
+        remote.pump();
+        assert!(
+            !remote.outer.token_unfetchable(dan),
+            "the answer from his flight"
+        );
+        let again = token_read(&handle, "2");
+        handle.push(
+            json!({"id": again, "result": {"id": "2", "place": "Platform@Depot",
+                                           "type_name": "String", "kind": "json",
+                                           "value": "Dan"}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(
+            remote.token_value(dan),
+            Some(&super::TokenValue::Json(json!("Dan")))
         );
     }
 

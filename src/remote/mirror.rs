@@ -694,10 +694,13 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
 /// it holds perhaps written into by the firing's transition function while
 /// it was in flight (protocol §12.4), when no token the mirror lists holds
 /// them; the new tokens it puts are named too, no value being held of
-/// them. An `added` under an id held before is a token back in view under
-/// a projection, changed while it was hidden, where a `hidden` names no
-/// token (§13.4). A token at a port of one of the net's subnet places is
-/// the subnet's and read through it (§12.7), and is never named.
+/// them. A `failed` puts back the tokens its firing took: a read of one
+/// while it was in flight answered `unknown_token` (§6.5), a failure that
+/// is not one of the token's. An `added` under an id held before is a
+/// token back in view under a projection, changed while it was hidden,
+/// where a `hidden` names no token (§13.4). A token at a port of one of the
+/// net's subnet places is the subnet's and read through it (§12.7), and is
+/// never named.
 pub(crate) fn changed_tokens(notification: &Notification) -> Vec<TokenId> {
     let own = |port: Option<&str>, id: &str| port.is_none().then(|| token_id(id).ok()).flatten();
     match notification {
@@ -705,6 +708,10 @@ pub(crate) fn changed_tokens(notification: &Notification) -> Vec<TokenId> {
             own(port.as_deref(), id).into_iter().collect()
         }
         Notification::Landed { produced, .. } => produced
+            .iter()
+            .filter_map(|entry| own(entry.place.port.as_deref(), &entry.id))
+            .collect(),
+        Notification::Failed { put_back, .. } => put_back
             .iter()
             .filter_map(|entry| own(entry.place.port.as_deref(), &entry.id))
             .collect(),
@@ -2737,13 +2744,18 @@ impl Mirror {
     }
 
     /// The tokens of this net's own that told changes of its port places
-    /// name as changed, or put into a port by the net on the other side, as
-    /// [`changed_tokens`] reads a notification: a subnet's own, never those
-    /// of the ports of this net's subnet places.
+    /// name as changed, or put or put back into a port by the net on the
+    /// other side, as [`changed_tokens`] reads a notification: a subnet's
+    /// own, never those of the ports of this net's subnet places.
     pub(crate) fn told_changed(&self, changes: &[Told]) -> Vec<TokenId> {
         changes
             .iter()
-            .filter(|told| matches!(told.change, Change::Changed { .. } | Change::Put { .. }))
+            .filter(|told| {
+                matches!(
+                    told.change,
+                    Change::Changed { .. } | Change::Put { .. } | Change::PutBack { .. }
+                )
+            })
             .filter(|told| self.owner(told.place).is_none())
             .filter_map(|told| token_id(told.id.as_deref()?).ok())
             .collect()

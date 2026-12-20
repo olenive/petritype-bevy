@@ -1530,6 +1530,101 @@ fn a_ports_token_the_world_passes_back_is_read_again_in_the_levels_view() {
     assert_no_refetch(&handle);
 }
 
+/// A level's view reads Ada (4) while the world's `Climb` holds her, taken
+/// from level 1's exit hall: she is in no place, and the read is answered
+/// `unknown_token`, which the view keeps from asking again. The firing
+/// fails and puts her back: that failure to read her does not stand once
+/// she is back, and the view reads her again.
+#[test]
+fn a_ports_token_the_world_puts_back_is_read_again_after_a_read_in_its_flight_failed() {
+    let (mut app, handle) = live();
+    let exit = [hero(4, "Ada", true), hero(5, "Bram", true)];
+    let state = world(
+        4,
+        json!({
+            "Door": listed(&[]),
+            "Level 1": subnet_entry(ONE, "Level 1", 2, &[], &exit),
+            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Outside": listed(&[]),
+        }),
+    );
+    says(
+        &handle,
+        "reloaded",
+        json!({"generation": 1, "reason": "resync", "marking_version": 4, "running": false}),
+    );
+    tick(&mut app);
+    let (request, _) = one_request(&handle, "get_state");
+    respond(&handle, &request, state);
+    tick(&mut app);
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 7, [&[], &[], &exit]),
+    );
+    let ask = |app: &mut App| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .fetch_inner_token(view, token(4));
+    };
+    says(
+        &handle,
+        "launched",
+        json!({"firing": 1, "transition": "Climb",
+               "launched_at": "2026-12-08T10:00:00.000Z",
+               "tokens": [{"arc": "hero", "place": "Level 1", "port": "Exit Hall", "id": "4",
+                           "does": "take"}],
+               "subnet_marking_versions": {"Level 1": 8}, "marking_version": 5,
+               "running": false}),
+    );
+    tick(&mut app);
+    ask(&mut app);
+    let (id, params) = one_request(&handle, "get_token");
+    assert_eq!(params, json!({"id": "4", "nested_id": ONE}));
+    respond_error(&handle, &id, "unknown_token", "no token 4");
+    tick(&mut app);
+    ask(&mut app);
+    assert!(
+        take_requests(&handle).is_empty(),
+        "in flight she could not be read, and is not asked again"
+    );
+
+    says(
+        &handle,
+        "failed",
+        json!({"firing": 1, "transition": "Climb", "kind": "transition_function",
+               "error": "ValueError: no",
+               "put_back": [{"arc": "hero", "place": "Level 1", "port": "Exit Hall", "id": "4"}],
+               "subnet_marking_versions": {"Level 1": 9}, "marking_version": 6,
+               "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        in_view(&app, view, EXIT_HALL),
+        (vec![token(4), token(5)], 9)
+    );
+    ask(&mut app);
+    let (id, params) = one_request(&handle, "get_token");
+    assert_eq!(params, json!({"id": "4", "nested_id": ONE}), "asked again");
+    respond(
+        &handle,
+        &id,
+        json!({"id": "4", "place": "Exit Hall", "type_name": "Hero", "kind": "json",
+               "value": {"name": "Ada", "fought": true}, "nested_id": ONE}),
+    );
+    tick(&mut app);
+    assert_eq!(
+        remote(&app)
+            .inner_net_view(view)
+            .expect("live")
+            .token_value(token(4))
+            .cloned(),
+        Some(TokenValue::Json(json!({"name": "Ada", "fought": true})))
+    );
+    assert_no_refetch(&handle);
+}
+
 /// A port is named by its pair wherever the viewer asks about one: a page
 /// of a port that holds more tokens than the state listed, and a query's
 /// match in a port.
