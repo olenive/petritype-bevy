@@ -443,8 +443,8 @@ impl Moving<'_, '_> {
             EveryFrame,
             "note",
         );
-        // While a function the engine abandoned runs, the status line
-        // counts its time, and a net in process notices its return only at
+        // While a function the engine abandoned has not returned, the status
+        // line counts its time, and a net in process notices its return only at
         // a frame.
         note(
             self.abandoned
@@ -835,8 +835,8 @@ mod tests {
         assert_eq!(app.world().resource::<OuterNotes>().press_note(), None);
     }
 
-    /// While a function the engine abandoned runs, the status line counts
-    /// its time and the net must notice its return: slow frames, and
+    /// While a function the engine abandoned has not returned, the status line
+    /// counts its time and the net must notice its return: slow frames, and
     /// none once it has returned and the note of its return has gone.
     #[test]
     fn an_abandoned_function_asks_for_slow_frames_until_it_returns() {

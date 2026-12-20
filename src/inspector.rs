@@ -1402,9 +1402,9 @@ pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
 
 /// Everything the panel says, row by row: about the net `net` views, the
 /// canvas's or, with `inner`, the side panel's inner view's. A selected
-/// transition's state is said as `state_line`, and `still` under it
-/// while its abandoned function runs. `views` are the source's inner
-/// views, and `chosen` the net of a selected token the side panel shows.
+/// transition's state is said as `state_line`, and `still` under it while its
+/// abandoned function has not returned. `views` are the source's inner views,
+/// and `chosen` the net of a selected token the side panel shows.
 #[allow(clippy::too_many_arguments)]
 fn panel_rows(
     net: &NetView,

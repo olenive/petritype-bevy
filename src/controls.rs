@@ -1234,10 +1234,10 @@ impl BarActions<'_> {
         {
             return;
         }
-        // While a function the engine abandoned runs, the net launches
-        // nothing: Fire, Step, Repeat Fire and Activate are dim and start
-        // nothing a refusal would answer, though a mode on is still turned
-        // off.
+        // While a function the engine abandoned has not returned, the net
+        // launches nothing: Fire, Step, Repeat Fire and Activate are dim and
+        // start nothing a refusal would answer, though a mode on is still
+        // turned off.
         let refusing = self.abandoned.as_deref().is_some_and(Abandoned::refusing);
         match button {
             // Only while idle, and a press during a Fire or a Step is
@@ -1692,25 +1692,22 @@ fn style_buttons(
     }
 }
 
-/// `fired: N   state: M   mode: ...   in flight: k   F: fit`, with
-/// `reserved: r` before `in flight` while firings are reserved, and
-/// `between tries: b` while firings are between tries; or for a
-/// remote net that is not live, its connection's phase in place of the
-/// counts: `loading   mode: idle   F: fit`. While the canvas shows an inner
-/// net, the breadcrumb comes first and `Backspace: up` before `F: fit`
-/// (`transit > Depot/#17/cabin   fired: ...`); the canvas's notice, if any,
-/// comes next. While the token filter is active it is named before those
-/// last hints: `filter: class in {"Bird", "Mammal"}`, and `, projected` while
-/// the connection projects the net through it. A net in process with
-/// nothing of its own in flight, whose enabled transitions cannot launch,
-/// or whose only firings left are reserved, says what it waits for,
-/// `waiting: ` and the library's words; a remote net says it waits for a
-/// launch once its run stopped for that. While a
-/// function the engine abandoned runs, the line says so first, for as
-/// long as it runs, and for a moment when it returns
-/// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment
-/// before that, a fault, one that went wrong as it ended
-/// ([`Abandoned::late_note`]).
+/// `fired: N   state: M   mode: ...   in flight: k   F: fit`, with `reserved:
+/// r` before `in flight` while firings are reserved, and `between tries: b`
+/// while firings are between tries; or for a remote net that is not live, its
+/// connection's phase in place of the counts: `loading   mode: idle   F: fit`.
+/// While the canvas shows an inner net, the breadcrumb comes first and
+/// `Backspace: up` before `F: fit` (`transit > Depot/#17/cabin   fired: ...`);
+/// the canvas's notice, if any, comes next. While the token filter is active it
+/// is named before those last hints: `filter: class in {"Bird", "Mammal"}`, and
+/// `, projected` while the connection projects the net through it. A net in
+/// process with nothing of its own in flight, whose enabled transitions cannot
+/// launch, or whose only firings left are reserved, says what it waits for,
+/// `waiting: ` and the library's words; a remote net says it waits for a launch
+/// once its run stopped for that. Until a function the engine abandoned
+/// returns, the line says so first, and for a moment when it does
+/// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment before
+/// that, a fault, one that went wrong as it ended ([`Abandoned::late_note`]).
 #[allow(clippy::too_many_arguments)]
 fn update_status(
     net: NetReader,
@@ -2196,14 +2193,13 @@ fn project_tip(
 /// returned.
 pub(crate) const RESET_KEEPS_REFUSING: &str = "a reset does not lift this";
 
-/// Over a button of the bar that answers to a key, once the pointer has
-/// rested on it for [`KEY_TIP_DELAY`], the tooltip names the key, and for
-/// a dim Reset, or a dim button of the history player
-/// ([`history_blocker`]), says why it is dim on the next lines. While a
-/// function the engine abandoned runs, Fire, Step, Repeat Fire and Activate
-/// are dim and say so as the status line does, and Reset says it too, and
-/// that a reset does not lift it. Moving off
-/// the button hides it at once: [`hover`] hides what no system shows.
+/// Over a button of the bar that answers to a key, once the pointer has rested
+/// on it for [`KEY_TIP_DELAY`], the tooltip names the key, and for a dim Reset,
+/// or a dim button of the history player ([`history_blocker`]), says why it is
+/// dim on the next lines. Until a function the engine abandoned returns, Fire,
+/// Step, Repeat Fire and Activate are dim and say so as the status line does,
+/// and Reset says it too, and that a reset does not lift it. Moving off the
+/// button hides it at once: [`hover`] hides what no system shows.
 #[allow(clippy::too_many_arguments)]
 fn key_tip(
     time: Res<Time>,
@@ -3376,7 +3372,7 @@ mod tests {
              x3: auto-concurrency, up to 3 firings in flight at once\n\
              priority 5: holds back transitions of lower priority in this net\n\
              [hot]: guard, which must pass for the transition to be enabled",
-            "under its state while its abandoned function runs"
+            "under its state while its abandoned function has not returned"
         );
         let bare = transition_tip(None, Some("idle".to_string()), None);
         assert_eq!(bare, "\nidle", "a transition the net does not have");
@@ -4130,13 +4126,12 @@ mod tests {
         app.update();
     }
 
-    /// Steps a firing of `Dry` that runs out of time, on a thread, as a net
-    /// in process would: the net notices it at its next frame and fails it,
-    /// drawn as any failure is, its pot back on the rack. While its
-    /// abandoned function runs, a step is refused and said on the status
-    /// line, and nothing launches; once it returns, the net says so and a
-    /// step launches again. Run twice, so that a timing it depends on would
-    /// show.
+    /// Steps a firing of `Dry` that runs out of time, on a thread, as a net in
+    /// process would: the net notices it at its next frame and fails it, drawn
+    /// as any failure is, its pot back on the rack. Until its abandoned
+    /// function returns, a step is refused and said on the status line, and
+    /// nothing launches; once it returns, the net says so and a step launches
+    /// again. Run twice, so that a timing it depends on would show.
     #[test]
     fn a_firing_out_of_time_fails_and_no_step_launches_until_its_function_returns() {
         use crate::mirror::NetRes;
@@ -4545,8 +4540,8 @@ mod tests {
         line.split("   ").next().unwrap_or_default().to_string()
     }
 
-    /// While a function the engine abandoned runs, a press of the dim
-    /// Fire, Repeat Fire or Activate, or of Fire's key, starts nothing the
+    /// While a function the engine abandoned has not returned, a press of the
+    /// dim Fire, Repeat Fire or Activate, or of Fire's key, starts nothing the
     /// net would refuse: no launch is tried, so no refusal is noted, and no
     /// mode turns on; a mode already on still turns off.
     #[test]

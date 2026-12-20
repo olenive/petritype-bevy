@@ -774,7 +774,7 @@ fn python_flies_each_dancer_along_the_arrow_of_the_arc_that_took_them() {
 /// On `workshop`, whose `Dry` takes far longer than its real-time limit
 /// (protocol §6.3): its limit and how its function runs read off the
 /// topology, its firing failed out of time and its function abandoned, a
-/// step refused while the function runs, and its return.
+/// step refused until the function returns, and its return.
 #[test]
 fn rust_dries_a_pot_out_of_time() {
     run(

@@ -882,8 +882,9 @@ fn draw_panes(
                 );
             }
         }
-        // A transition whose abandoned function runs, outlined as on the
-        // canvas, round its closed group's box where it is hidden in one.
+        // A transition whose abandoned function has not returned, outlined as
+        // on the canvas, round its closed group's box where it is hidden in
+        // one.
         let running = match (
             pane.built()
                 .and_then(|view| crate::abandoned::Within::of(inner.get(), Some(view))),

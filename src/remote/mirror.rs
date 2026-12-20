@@ -3103,8 +3103,8 @@ impl Mirror {
                 let kind = failure_kind(&kind);
                 let holder = self.own_holder(firing, t);
                 if abandoned {
-                    // Its function runs on: it keeps what it read, and holds
-                    // what it put back, until its return is told.
+                    // Its function has not returned: it keeps what it read, and
+                    // holds what it put back, until its return is told.
                     for &(place, token) in &taken {
                         self.hold(place, token, holder.clone());
                     }
