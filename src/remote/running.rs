@@ -21,6 +21,10 @@
 //!   its request was sent is older; one heard on the stream since is not
 //!   older when it says stopped, so the answer counts only if it says
 //!   stopped too; and one from the answer to a request sent later is newer.
+//! - The word held only moves on: an answer that counts at the same version
+//!   only by agreeing with a word heard since its request was sent leaves
+//!   that word held. Taking the answer's place on the sequence instead
+//!   would make a start sent between the two look newer than the stop.
 //! - An answer to a request sent before a `reloaded` the stream has since
 //!   brought does not count: it is news of the generation before, or of
 //!   none the viewer can tell, since an answer names no generation. A
@@ -36,8 +40,11 @@
 //! once nothing more comes. A stop of a net that then starts at once,
 //! without a firing between, can so read as stopped until the run's next
 //! line. Notifications themselves are not weighed: one written before an
-//! answer but brought after it is believed, and the safe side holds there
-//! too, a stale "stopped" lasting until the next line.
+//! answer but brought after it is believed. A stale "stopped" lasts until
+//! the next line; a stale "running", a line that moves no version (an
+//! `enabled`, an `idle`, a heartbeat) written just before a `stop` was read
+//! and brought after its answer, lasts until the next heartbeat, since a
+//! `stop` writes no line of its own. That is open.
 //!
 //! Only the loaded net's `running` is shown, and only it is said by
 //! answers: `start`, `stop` and `step` act on the loaded net. An inner
@@ -97,9 +104,17 @@ impl RemoteNet {
     }
 
     /// An answer or a state at `version`, its request at `sent` on the
-    /// sequence, counted: it is the word held now.
+    /// sequence, counted: it is the word held now, unless the word held is
+    /// at the same version and later on the sequence, a word heard since
+    /// the request was sent, which the answer only agreed with.
     pub(crate) fn note_answered(&mut self, sent: Option<u64>, version: u64) {
-        if let Some(seq) = sent {
+        let Some(seq) = sent else {
+            return;
+        };
+        let later = self
+            .running_word
+            .is_some_and(|word| word.version == version && word.seq > seq);
+        if !later {
             self.running_word = Some(RunningWord {
                 seq,
                 version,
@@ -346,8 +361,10 @@ mod tests {
         remote.pump();
         assert!(remote.running(), "the run's next line corrects it");
 
-        // The stop's answer after its event, both before the start's answer:
-        // the later request's answer is the newer, and running at once.
+        // Both sent before the run's end is heard, then both answered. A
+        // `stop` writes no `execution_stopped`, so the end may be that of
+        // the run the start began: stopped stands, though the stop was
+        // sent first, until the run's next line.
         let (mut remote, handle) = live(transit(1, 3, true), false);
         let stop = ask(&mut remote, &handle, "stop");
         let start = ask(&mut remote, &handle, "start");
@@ -355,7 +372,57 @@ mod tests {
         respond(&handle, &stop, stopped(3));
         respond(&handle, &start, started(3));
         remote.pump();
-        assert!(remote.running());
+        assert!(
+            !remote.running(),
+            "the end was heard after the start was sent"
+        );
+        handle.push(arrives(9, 4));
+        remote.pump();
+        assert!(remote.running(), "the run's next line corrects it");
+    }
+
+    #[test]
+    fn a_stop_answer_agreeing_with_a_stop_heard_since_leaves_that_stop_the_latest_word() {
+        // The property test's sequence: three starts and a stop sent, the
+        // run's end heard, then the stop's answer, agreeing, then the answer
+        // to the start sent after the stop and before the end was heard. The
+        // start may have been read before the run ended: it does not count.
+        let (mut remote, handle) = live(transit(1, 3, false), false);
+        let first = ask(&mut remote, &handle, "start");
+        let stop = ask(&mut remote, &handle, "stop");
+        let second = ask(&mut remote, &handle, "start");
+        let _third = ask(&mut remote, &handle, "start");
+        respond(&handle, &first, started(1));
+        remote.pump();
+        handle.push(ran_dry(3));
+        remote.pump();
+        respond(&handle, &stop, stopped(3));
+        remote.pump();
+        assert!(!remote.running());
+        respond(&handle, &second, started(3));
+        remote.pump();
+        assert!(
+            !remote.running(),
+            "the start was sent before the end was heard"
+        );
+    }
+
+    #[test]
+    fn a_state_agreeing_with_a_stop_heard_since_leaves_that_stop_the_latest_word() {
+        // As both runners send it: a state read after a gap and a start
+        // sent before the run's end is heard; the worker reads the state,
+        // starts the net and finds nothing to fire. The state, agreeing,
+        // must not make the start look newer than the end.
+        let (mut remote, handle) = live(transit(1, 3, false), false);
+        let read = gap(&mut remote, &handle);
+        let start = ask(&mut remote, &handle, "start");
+        handle.push(ran_dry(3));
+        respond(&handle, &read, transit(1, 3, false));
+        remote.pump();
+        assert!(remote.is_live());
+        respond(&handle, &start, started(3));
+        remote.pump();
+        assert!(!remote.running(), "the run ended after the start");
     }
 
     #[test]

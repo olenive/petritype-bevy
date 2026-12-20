@@ -2909,7 +2909,10 @@ request's response (protocol §3), from one thread. Two rules follow:
   older; at the same version, a word held from before the request was sent
   is older, a word the stream said since is not older when it says
   stopped (so the answer counts only if it says stopped too), and the
-  answer to a request sent later is newer. An answer to a request sent
+  answer to a request sent later is newer. The word held only moves on: an
+  answer counting at a tie only by agreeing with a stop heard since leaves
+  that stop held (2026-12-20; taking the answer's place let a start sent
+  between the two read as newer than the stop). An answer to a request sent
   before a `reloaded` the stream has since brought does not count (an
   answer names no generation, and a Python net keeps its version across a
   reset), and a stream gap forgets the word held. A stop heard while a
@@ -2919,8 +2922,10 @@ request's response (protocol §3), from one thread. Two rules follow:
   every start, and a worker sends heartbeats), while a wrong "running"
   could stand for ever. Until then a `start` answered after its run had
   ended said running for as long as nothing more came (outside test 4).
-  Only the loaded net's `running` is shown and said by answers; an inner
-  net's comes with its versioned events and states alone.
+  Open: a line that moves no version and says running, written just before
+  a `stop` is read and brought after its answer, is believed until the next
+  heartbeat. Only the loaded net's `running` is shown and said by answers;
+  an inner net's comes with its versioned events and states alone.
   `src/remote/running.rs` has the rule and its tests.
 
 ### 4.2 Resync
