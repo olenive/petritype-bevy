@@ -687,6 +687,18 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
     }
 }
 
+/// The token of a net's own that a `mutated` says a caller replaced in
+/// place, keeping its id: what its full value, read with `get_token`, no
+/// longer is. `None` for any other notification, and for a token at a port
+/// of one of the net's subnet places, which is the subnet's and read
+/// through it (protocol §12.7).
+pub(crate) fn changed_in_place(notification: &Notification) -> Option<TokenId> {
+    match notification {
+        Notification::Mutated { port: None, id, .. } => token_id(id).ok(),
+        _ => None,
+    }
+}
+
 /// How many tokens an event of a net put into the net's own places, less
 /// those it took out (DESIGN §3.5): `added` one more, `removed` one fewer,
 /// `launched` those it took fewer (not those it read), `landed` its
@@ -2701,6 +2713,18 @@ impl Mirror {
                 _ => {}
             }
         }
+    }
+
+    /// The tokens of this net's own that told changes of its port places
+    /// replaced in place, as [`changed_in_place`] reads a `mutated`: a
+    /// subnet's own, never those of the ports of this net's subnet places.
+    pub(crate) fn told_changed_in_place(&self, changes: &[Told]) -> Vec<TokenId> {
+        changes
+            .iter()
+            .filter(|told| matches!(told.change, Change::Changed { .. }))
+            .filter(|told| self.owner(told.place).is_none())
+            .filter_map(|told| token_id(told.id.as_deref()?).ok())
+            .collect()
     }
 
     /// Applies changes of this net's port places that the net on the other

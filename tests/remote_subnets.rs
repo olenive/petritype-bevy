@@ -33,7 +33,7 @@ mod common;
 use common::*;
 use petritype_bevy::{
     Activities, InnerViewId, LayoutNode, PathStep, PlaceFlash, PlaceKind, PlaceLine, PlaceState,
-    PlaceView, QueryMatch, SubnetFlash, ThumbnailPlugin,
+    PlaceView, QueryMatch, SubnetFlash, ThumbnailPlugin, TokenValue,
 };
 
 // ----- the world, as the wire gives it -------------------------------------------
@@ -586,6 +586,68 @@ fn a_change_of_a_port_told_by_either_net_reaches_both_views_at_the_versions_give
     assert_eq!(in_view(&app, view, ARENA), (vec![token(2)], 3));
     assert_eq!(inside_count(&mut app, LEVEL_1), Some(1));
     assert_eq!(phase(&app), Phase::Live);
+    assert_no_refetch(&handle);
+}
+
+/// A caller's replace of a hero in a port, told by the world, changes the
+/// level's own token: the full value the level's view read of it is
+/// forgotten as the change is heard, and read again by its nested id.
+#[test]
+fn a_ports_token_replaced_from_the_world_is_read_again_in_the_levels_view() {
+    let (mut app, handle) = live();
+    enter(&handle, 1, 1, 1);
+    tick(&mut app);
+    let view = open(
+        &mut app,
+        &handle,
+        LEVEL_1,
+        level(ONE, "Level 1", 1, [&[hero(1, "Ada", false)], &[], &[]]),
+    );
+    let value = |app: &App| {
+        remote(app)
+            .inner_net_view(view)
+            .expect("live")
+            .token_value(token(1))
+            .cloned()
+    };
+    let ada = |fought: bool| {
+        json!({"id": "1", "place": "Lobby", "type_name": "Hero", "kind": "json",
+               "value": {"name": "Ada", "fought": fought}, "nested_id": ONE})
+    };
+    let read = |app: &mut App, handle: &ScriptedHandle| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .fetch_inner_token(view, token(1));
+        let (id, params) = one_request(handle, "get_token");
+        assert_eq!(params, json!({"id": "1", "nested_id": ONE}));
+        id
+    };
+    let id = read(&mut app, &handle);
+    respond(&handle, &id, ada(false));
+    tick(&mut app);
+    assert_eq!(
+        value(&app),
+        Some(TokenValue::Json(json!({"name": "Ada", "fought": false})))
+    );
+
+    // The world replaces Ada in level 1's lobby.
+    says(
+        &handle,
+        "mutated",
+        json!({"place": "Level 1", "port": "Lobby", "id": "1", "label": label("Ada", true),
+               "subnet_marking_versions": {"Level 1": 2},
+               "marking_version": 3, "running": false}),
+    );
+    tick(&mut app);
+    assert_eq!(in_view(&app, view, LOBBY), (vec![token(1)], 2));
+    assert_eq!(value(&app), None, "the value from before the change");
+    let id = read(&mut app, &handle);
+    respond(&handle, &id, ada(true));
+    tick(&mut app);
+    assert_eq!(
+        value(&app),
+        Some(TokenValue::Json(json!({"name": "Ada", "fought": true})))
+    );
     assert_no_refetch(&handle);
 }
 

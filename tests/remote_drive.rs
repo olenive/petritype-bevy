@@ -1731,6 +1731,53 @@ fn the_selected_token_is_fetched_once_per_generation() {
     );
 }
 
+/// A `mutated` of the selected token: the value read before it is
+/// forgotten in the frame it is heard, and the selection reads the token
+/// again, so the inspector never shows the old value as current.
+#[test]
+fn the_selected_tokens_value_is_read_again_after_it_is_changed_in_place() {
+    let (mut app, handle) = live_python();
+    *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+        place: RECEIVING,
+        token: token(1),
+    };
+    let parcel = |deferrals: u64| {
+        json!({"id": "1", "place": "Receiving", "type_name": "Parcel", "kind": "json",
+               "value": {"id": 1, "deferrals": deferrals}})
+    };
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_token");
+    respond(&handle, &id, parcel(0));
+    update(&mut app);
+    assert_eq!(
+        remote(&app).token_value(token(1)),
+        Some(&TokenValue::Json(json!({"id": 1, "deferrals": 0})))
+    );
+
+    // A caller defers parcel 1, replacing it in place.
+    notify(
+        &handle,
+        "mutated",
+        json!({"place": "Receiving", "id": "1", "label": "Parcel(id=1, deferrals=1)",
+               "marking_version": 1, "running": false}),
+    );
+    update(&mut app);
+    assert_eq!(
+        remote(&app).token_value(token(1)),
+        None,
+        "the value from before the change is not kept"
+    );
+    let (id, params) = one_request(&handle, "get_token");
+    assert_eq!(params, json!({"id": "1"}), "asked again");
+    respond(&handle, &id, parcel(1));
+    update(&mut app);
+    assert_eq!(
+        remote(&app).token_value(token(1)),
+        Some(&TokenValue::Json(json!({"id": 1, "deferrals": 1})))
+    );
+    assert!(take_requests(&handle).is_empty(), "asked once");
+}
+
 #[test]
 fn a_failed_get_token_is_not_asked_again_in_the_generation() {
     let (mut app, handle) = live_python();

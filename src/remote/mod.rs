@@ -573,12 +573,14 @@ pub(crate) struct Followed {
     owed: Option<Owed>,
     /// The places with a `get_place_tokens` in the air.
     paging: HashSet<PlaceId>,
-    /// The `get_token` answers of this generation.
+    /// The `get_token` answers of this generation, each until a change of
+    /// its token is heard.
     token_values: HashMap<TokenId, TokenValue>,
     /// The tokens with a `get_token` in the air.
     fetching: HashSet<TokenId>,
     /// The tokens whose `get_token` failed in this generation, which are
-    /// not asked again: the selection would otherwise ask every frame.
+    /// not asked again until a change of the token is heard: the selection
+    /// would otherwise ask every frame.
     unfetchable: HashSet<TokenId>,
     /// The tokens whose `get_token` a busy net refused, and when each may
     /// be asked again while it is still busy.
@@ -1383,7 +1385,7 @@ impl RemoteNet {
     }
 
     /// A token's full value, once `get_token` has answered for it in this
-    /// generation of the net shown.
+    /// generation of the net shown, until a change of the token is heard.
     pub fn token_value(&self, token: TokenId) -> Option<&TokenValue> {
         self.canvas().token_value(token)
     }
@@ -3064,17 +3066,39 @@ impl RemoteNet {
         }
     }
 
-    /// A state notification of one net: applied at the next version while
-    /// its state is in (DESIGN §4.1); unknown tokens page their places
-    /// (§4.3); any other gap fetches the whole state of that net (§4.2). A
-    /// token it put into a nested place is read with `get_token`, for its
-    /// nets. While a whole state of the net is on its way it is kept, and
-    /// applied once the state is in (`held`).
+    /// A state notification of one net, as it is heard: applied at the next
+    /// version while its state is in (DESIGN §4.1); unknown tokens page
+    /// their places (§4.3); any other gap fetches the whole state of that
+    /// net (§4.2). A token it put into a nested place is read with
+    /// `get_token`, for its nets. While a whole state of the net is on its
+    /// way it is kept, and applied once the state is in (`held`). A token
+    /// it replaced in place has its full value forgotten as it is heard,
+    /// whether or not the version rule applies it.
     fn apply_state(&mut self, scope: Scope, notification: Notification) {
+        if let Some(token) = mirror::changed_in_place(&notification) {
+            self.value_changed(scope, token);
+        }
         if self.awaits_state(scope) {
             return self.hold(scope, Held::Event(Box::new(notification)));
         }
         self.apply_with(scope, |mirror| mirror.apply(notification));
+    }
+
+    /// A change of one of a net's tokens was heard: the full value held of
+    /// it, and a failure to read it, are of the token before the change.
+    /// Both are dropped, so that the inspector says the value is being
+    /// fetched rather than show the old one, and the selection, which asks
+    /// every frame, reads it again, as a net in process is read afresh
+    /// whenever the inspector is drawn.
+    fn value_changed(&mut self, scope: Scope, token: TokenId) {
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
+        let held = net.token_values.remove(&token).is_some();
+        let failed = net.unfetchable.remove(&token);
+        if held || failed {
+            self.revision += 1;
+        }
     }
 
     /// Changes of one net's port places that the net on the other side of
@@ -3082,7 +3106,9 @@ impl RemoteNet {
     /// (protocol §12.7): applied under the same rules as its own
     /// notifications ([`Mirror::apply_told`]), queued for its view with
     /// `tell`. While a whole state of the net is on its way, they are kept,
-    /// and applied once the state is in (`held`).
+    /// and applied once the state is in (`held`). A token of the net's own
+    /// they replace in place has its full value forgotten as they are
+    /// heard, as [`apply_state`](RemoteNet::apply_state) does.
     pub(crate) fn apply_told(
         &mut self,
         scope: Scope,
@@ -3091,6 +3117,13 @@ impl RemoteNet {
         changes: &[mirror::Told],
         tell: bool,
     ) {
+        let changed = self
+            .followed(scope)
+            .map(|net| net.mirror.told_changed_in_place(changes))
+            .unwrap_or_default();
+        for token in changed {
+            self.value_changed(scope, token);
+        }
         if self.awaits_state(scope) {
             let changes = changes.to_vec();
             let held = Held::Told {
@@ -3958,6 +3991,46 @@ mod tests {
             4
         );
         assert!(handle.sent_requests().is_empty(), "nothing asked again");
+    }
+
+    /// A token's full value is forgotten when a change of it is heard, not
+    /// when the version rule applies the change: a `mutated` that comes
+    /// while a state is read, and which the state reflects, applies nothing
+    /// once the state is in, and Dan's value from before it still goes.
+    #[test]
+    fn a_change_heard_while_a_state_is_read_forgets_the_value_though_the_state_reflects_it() {
+        use petritype::TokenId;
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let dan = TokenId::new(2);
+        remote.fetch_token(dan);
+        testing::answer(
+            &handle,
+            json!({"id": "2", "place": "Platform@Depot", "type_name": "String",
+                   "kind": "json", "value": "Dan"}),
+        );
+        remote.pump();
+        assert!(remote.token_value(dan).is_some());
+
+        handle.push(json!({"method": "stream_gap", "params": {"reason": "overflow"}}).to_string());
+        remote.pump();
+        let sent = handle.sent_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1, "get_state");
+        handle.push(
+            json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
+                                                   "label": "\"Daniel\"",
+                                                   "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        let mut state = testing::city(3);
+        state["marking_version"] = json!(4);
+        state["marking"]["places"]["Platform@Depot"]["tokens"][0]["label"] = json!("\"Daniel\"");
+        testing::answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_live());
+        assert_eq!(remote.marking_version(), 4);
+        assert_eq!(remote.token_value(dan), None, "Dan's value from before");
     }
 
     const MUTATING_METHODS: [&str; 13] = [

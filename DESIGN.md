@@ -325,7 +325,12 @@ What the net process last said, kept equal to it by applying notifications:
 - the `get_token` cache by id, emptied by a state of a new generation,
   since an id is never reused within one (protocol §2, §4); an answer
   asked in an earlier generation is dropped, and an id whose `get_token`
-  failed is not asked again in it, or the selection would ask every frame;
+  failed is not asked again in it, or the selection would ask every frame.
+  A `mutated` of a token of the net's own, or that change of a port told by
+  the net on its other side, drops its entry and its failure as the line
+  is heard, whatever the version rule then does with the line, so the
+  inspector says the value is being fetched and the selection reads it
+  again (2026-12-20; the value read before the change stayed);
 - the `distinct` answers by key and the last `query` answer, of this
   generation and the net shown (§3.6).
 
@@ -3288,8 +3293,9 @@ not read, and the status line shows `mode: read-only`.
   the token filter hides is never shown: the selection refuses it, and the
   panel says `This token is hidden by the token filter.` in the frame
   before it does. Then: locally, the JSON through `local()` with the
-  crate's `serde` feature; remotely, `get_token`, requested when the
-  selection lands on a token not yet in the cache, `kind: "json"`
+  crate's `serde` feature, read afresh whenever the panel is drawn;
+  remotely, `get_token`, requested while the selection is on a token not
+  in the cache (§3.3 says when an entry goes), `kind: "json"`
   pretty-printed under `JSON` or `kind: "text"` as it is under `Value`;
   `fetching the full value...` until it comes.
 - **Status line.** `fired` (the firings landed) and the note of the last

@@ -2911,6 +2911,87 @@ mod tests {
         );
     }
 
+    /// A remote token's full value is shown as `get_token` read it until a
+    /// `mutated` names the token: from then the panel says it is being
+    /// fetched, never the value from before the change, and once asked
+    /// again it shows the new one, as a net in process is read afresh.
+    #[test]
+    fn a_remote_tokens_value_from_before_a_change_is_not_shown_as_current() {
+        use crate::remote::testing::{answer, live_city};
+        use serde_json::json;
+        let (mut remote, handle) = live_city(3);
+        handle.take_sent();
+        let dan = TokenId::new(2);
+        let value = |name: &str| {
+            json!({"id": "2", "place": "Platform@Depot", "type_name": "Passenger",
+                   "kind": "json", "value": {"name": name, "ticket": 7}})
+        };
+        let pretty = |name: &str| {
+            serde_json::to_string_pretty(&json!({"name": name, "ticket": 7})).expect("JSON")
+        };
+        let shown = |remote: &RemoteNet| -> Vec<String> {
+            let rows = panel_rows(
+                &NetView::of_remote(remote),
+                Selection::Token {
+                    place: PlaceId::new(1),
+                    token: dan,
+                },
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            texts(&rows).into_iter().map(str::to_string).collect()
+        };
+        let asked = |handle: &crate::remote::ScriptedHandle| {
+            let sent: Vec<(String, serde_json::Value)> = handle
+                .sent_requests()
+                .into_iter()
+                .map(|(_, method, params)| (method, params))
+                .collect();
+            sent
+        };
+
+        remote.fetch_token(dan);
+        assert_eq!(asked(&handle), [("get_token".into(), json!({"id": "2"}))]);
+        answer(&handle, value("Dan"));
+        remote.pump();
+        let before = shown(&remote);
+        let at = before.iter().position(|row| row == "JSON").expect("JSON");
+        assert_eq!(before[at + 1], pretty("Dan"));
+
+        // Dan's ticket is replaced in place, his name with it.
+        handle.push(
+            json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
+                                                   "label": "\"Daniel\"",
+                                                   "marking_version": 4, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        let meanwhile = shown(&remote);
+        assert!(
+            !meanwhile.contains(&"JSON".to_string()) && !meanwhile.contains(&pretty("Dan")),
+            "the value from before the change: {meanwhile:?}"
+        );
+        assert!(
+            meanwhile.contains(&"fetching the full value...".to_string()),
+            "{meanwhile:?}"
+        );
+
+        // The selection asks again, as it does every frame.
+        remote.fetch_token(dan);
+        assert_eq!(asked(&handle), [("get_token".into(), json!({"id": "2"}))]);
+        answer(&handle, value("Daniel"));
+        remote.pump();
+        let after = shown(&remote);
+        let at = after.iter().position(|row| row == "JSON").expect("JSON");
+        assert_eq!(after[at + 1], pretty("Daniel"));
+    }
+
     #[test]
     fn the_overview_of_an_inner_net_shows_where_it_is() {
         use crate::remote::testing::{answer, cabin, live_city};

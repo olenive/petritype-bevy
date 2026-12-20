@@ -136,7 +136,8 @@ impl RemoteNet {
     /// notifications and told changes by the version rule, an enabled set
     /// and the loaded net's clock only if at or above the state's version. A
     /// gap among them reads the state again and ends it; so does the net's
-    /// view closing.
+    /// view closing. What hearing a line did, a token's full value
+    /// forgotten among it, was done when it came, and is not done again.
     pub(crate) fn replay_held(&mut self, scope: Scope, held: Vec<Held>, version: u64) {
         if held.is_empty() {
             return;
@@ -155,7 +156,7 @@ impl RemoteNet {
                     self.replay_outer(*notification);
                 }
                 Held::Event(notification) => {
-                    self.apply_state(scope, *notification);
+                    self.apply_with(scope, |mirror| mirror.apply(*notification));
                     self.follow_released_holders(scope);
                 }
                 Held::Told {
@@ -164,7 +165,9 @@ impl RemoteNet {
                     changes,
                     tell,
                 } => {
-                    self.apply_told(scope, version, running, &changes, tell);
+                    self.apply_with(scope, |mirror| {
+                        mirror.apply_told(version, running, &changes, tell)
+                    });
                     self.follow_released_holders(scope);
                 }
                 Held::Enabled {
@@ -211,7 +214,7 @@ impl RemoteNet {
         if live && ahead && notification.subnet_versions().is_some() {
             self.record_outer_told(&notification);
         }
-        self.apply_state(Scope::Outer, notification);
+        self.apply_with(Scope::Outer, |mirror| mirror.apply(notification));
         self.follow_released_holders(Scope::Outer);
         if self.recording {
             let events = self
