@@ -251,7 +251,7 @@ mod tests {
             crate::inspector::capacity_rows(&capacity),
             [
                 "threads: 1 of 1 in use",
-                "bodies on threads: 1 at 1 per thread"
+                "functions on threads: 1 at 1 per thread"
             ]
         );
 

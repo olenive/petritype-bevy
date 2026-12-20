@@ -155,8 +155,8 @@ fn throw_draws_its_batch_in_process_and_over_the_wire_alike() {
                 ("x2".to_string(), "auto-concurrency, up to 2 firings in flight at once".to_string()),
                 (
                     "waits for launch".to_string(),
-                    "a firing chosen is reserved, its tokens taken, and its body runs once it is \
-                     launched"
+                    "a firing chosen is reserved, its tokens taken, and its transition function \
+                     runs once it is launched"
                         .to_string()
                 ),
             ]),

@@ -3351,7 +3351,7 @@ mod tests {
             tip(plate, Some(TransitionState::Running)),
             "Plate\nrunning\n\
              x2: auto-concurrency, up to 2 firings in flight at once\n\
-             10 per thread: 10 of its bodies share one of the run's threads"
+             10 per thread: 10 of its calls share one of the run's threads"
         );
         assert_eq!(
             tip(serve, None),

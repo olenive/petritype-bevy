@@ -1365,7 +1365,7 @@ pub(crate) fn transition_rows(
     if let Some(bodies) = per_thread.filter(|&bodies| bodies != 1) {
         rows.push(BoxRow {
             text: format!("{bodies} per thread"),
-            what: format!("{bodies} of its bodies share one of the run's threads"),
+            what: format!("{bodies} of its calls share one of the run's threads"),
             font: ROW_FONT,
             name: "transition per thread",
         });
@@ -1457,8 +1457,10 @@ pub(crate) fn transition_rows(
     if waits_for_launch {
         rows.push(BoxRow {
             text: "waits for launch".to_string(),
-            what: "a firing chosen is reserved, its tokens taken, and its body runs once it is launched"
-                .to_string(),
+            what:
+                "a firing chosen is reserved, its tokens taken, and its transition function runs \
+                   once it is launched"
+                    .to_string(),
             font: ROW_FONT,
             name: "transition waits for launch",
         });
@@ -5721,7 +5723,7 @@ mod tests {
             whats,
             [
                 "the transition's name",
-                "10 of its bodies share one of the run's threads",
+                "10 of its calls share one of the run's threads",
             ]
         );
 
@@ -8321,7 +8323,8 @@ mod tests {
         );
         assert_eq!(
             rows[2].what,
-            "a firing chosen is reserved, its tokens taken, and its body runs once it is launched"
+            "a firing chosen is reserved, its tokens taken, and its transition function runs once \
+             it is launched"
         );
         assert_eq!(
             texts(&transition_rows(

@@ -1380,9 +1380,9 @@ fn reach_text(reach: &ReachSummary) -> String {
 }
 
 /// What the panel says of a net's capacity in threads: the cap and how
-/// much of it is in use, `threads: 1.5 of 4 in use`, and, while a body is on
-/// a thread, how many at each share of a thread, `bodies on threads: 1 at 1
-/// per thread, 2 at 4 per thread`.
+/// much of it is in use, `threads: 1.5 of 4 in use`, and, while a function
+/// runs on a thread, how many at each share of a thread, `functions on
+/// threads: 1 at 1 per thread, 2 at 4 per thread`.
 pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
     let used = format!("{:.3}", capacity.threads_in_use());
     let used = used.trim_end_matches('0').trim_end_matches('.');
@@ -1393,7 +1393,7 @@ pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
             .iter()
             .map(|(per_thread, bodies)| format!("{bodies} at {per_thread} per thread"))
             .collect();
-        rows.push(format!("bodies on threads: {}", shares.join(", ")));
+        rows.push(format!("functions on threads: {}", shares.join(", ")));
     }
     rows
 }

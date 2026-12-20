@@ -193,8 +193,8 @@ fn reading_external_state_is_a_row_and_the_hover_tells_each_row_with_its_meaning
              no sooner",
             "lands by every 5min: net-time deadline: each firing must have landed by then, \
              counted from its launch, or it fails",
-            "waits for launch: a firing chosen is reserved, its tokens taken, and its body runs \
-             once it is launched",
+            "waits for launch: a firing chosen is reserved, its tokens taken, and its transition \
+             function runs once it is launched",
         ]
     );
     let net = bakery_net(0.0);
