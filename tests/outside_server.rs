@@ -16,7 +16,7 @@
 //! - `PETRITYPE_OUTSIDE_SLOW_NET`, optional, a net whose step outlasts the
 //!   server's bound of 15 seconds;
 //! - `PETRITYPE_OUTSIDE_SILENT_NET`, optional, a Rust net that answers
-//!   nothing while a body runs within a call;
+//!   nothing while a transition function runs within a call;
 //! - `PETRITYPE_OUTSIDE_RICH_NET`, optional, a Rust net with keys, controls,
 //!   a subnet place with ports and a place holding more tokens than a state
 //!   lists, laid out as `controls-rust` is: `Parcels`, `Sort`, `Sorted`,
@@ -830,10 +830,10 @@ fn the_controls_and_what_the_operate_scope_is_answered() {
 /// A net whose step outlasts the server's bound: the step is answered
 /// `timeout`, is not sent again, the status says the net is busy from then
 /// until the firing lands, whatever heartbeats the worker sends while the
-/// body runs, and the firing lands later. A read five seconds into the
-/// body, before the bound, is answered at once by a Python net. Every
-/// notification is said with its time, so that what ends the busy words
-/// is seen. Skips without `PETRITYPE_OUTSIDE_SLOW_NET`.
+/// transition function runs, and the firing lands later. A read five
+/// seconds into the firing, before the bound, is answered at once by a
+/// Python net. Every notification is said with its time, so that what ends
+/// the busy words is seen. Skips without `PETRITYPE_OUTSIDE_SLOW_NET`.
 #[test]
 fn a_step_that_outlasts_the_servers_bound() {
     let Some(outside) = outside("a_step_that_outlasts_the_servers_bound") else {
@@ -856,7 +856,7 @@ fn a_step_that_outlasts_the_servers_bound() {
     let mut came: Vec<String> = Vec::new();
     let mut last = String::new();
     let mut seen = from;
-    let mut read_in_the_body = None;
+    let mut read_in_the_firing = None;
     // When the busy words came and went, and when the firing landed, in
     // seconds since the step.
     let (mut busy_from, mut busy_to, mut landed) = (None, None, None);
@@ -895,11 +895,11 @@ fn a_step_that_outlasts_the_servers_bound() {
             }
             seen = received.len();
         }
-        // A read five seconds into the body.
-        if started.elapsed() > Duration::from_secs(5) && read_in_the_body.is_none() {
+        // A read five seconds into the firing.
+        if started.elapsed() > Duration::from_secs(5) && read_in_the_firing.is_none() {
             let asked_at = Instant::now();
             let answer = ask(&mut app, &lines, "get_state", json!({"token_limit": 0}));
-            read_in_the_body = Some(format!(
+            read_in_the_firing = Some(format!(
                 "{} after {} ms",
                 said(&answer),
                 asked_at.elapsed().as_millis()
@@ -925,7 +925,7 @@ fn a_step_that_outlasts_the_servers_bound() {
         said(&lines.answer(&step).expect("answered"))
     );
     eprintln!("steps sent: {steps}");
-    eprintln!("a read five seconds into the body: {read_in_the_body:?}");
+    eprintln!("a read five seconds into the firing: {read_in_the_firing:?}");
     eprintln!("the status, as it changed:\n  {}", changes.join("\n  "));
     eprintln!("what came, as it came:\n  {}", came.join("\n  "));
     eprintln!(
@@ -934,7 +934,7 @@ fn a_step_that_outlasts_the_servers_bound() {
     assert_eq!(steps, 1, "the step is sent once");
     assert_eq!(remote(&app).status(), "live");
     // The words came with the `timeout`, and went with the landing, not
-    // with a heartbeat in the body.
+    // with a heartbeat in the firing.
     let (Some(_), Some(to), Some(landed)) = (busy_from, busy_to, landed) else {
         panic!("the busy words or the landing were not seen: {changes:#?}");
     };
@@ -1054,18 +1054,18 @@ fn step_once(app: &mut App, lines: &Lines, outside: &Outside, net: &str) -> Stri
     said(&answer.expect("answered"))
 }
 
-/// A Rust net that answers nothing while a body runs within a call
-/// (`PETRITYPE_OUTSIDE_SILENT_NET`): the step is answered `timeout` at the
-/// server's bound of 15 s and never sent again; the busy words hold from
-/// then until the landing, whatever heartbeat comes in the body; a read
-/// asked by hand three seconds in goes at once and waits out the bound; and
-/// the viewer asks nothing of its own while busy but what it owes, each no
-/// sooner than five seconds after its refusal. Every line sent and heard
-/// is said with its time. Then a reset through the viewer: whether the
-/// marking version starts over, and that the viewer follows the new
-/// generation.
+/// A Rust net that answers nothing while a transition function runs within
+/// a call (`PETRITYPE_OUTSIDE_SILENT_NET`): the step is answered `timeout`
+/// at the server's bound of 15 s and never sent again; the busy words hold
+/// from then until the landing, whatever heartbeat comes in the firing; a
+/// read asked by hand three seconds in goes at once and waits out the
+/// bound; and the viewer asks nothing of its own while busy but what it
+/// owes, each no sooner than five seconds after its refusal. Every line
+/// sent and heard is said with its time. Then a reset through the viewer:
+/// whether the marking version starts over, and that the viewer follows the
+/// new generation.
 #[test]
-fn a_silent_net_while_its_body_runs() {
+fn a_silent_net_while_its_transition_function_runs() {
     let Some(outside) = outside("a_silent_net_while_its_body_runs") else {
         return;
     };
@@ -1170,7 +1170,7 @@ fn a_silent_net_while_its_body_runs() {
             }
             seen_received = received.len();
         }
-        // A read asked by hand three seconds into the body.
+        // A read asked by hand three seconds into the firing.
         if at > 3.0 && by_hand.is_none() {
             by_hand = Some(
                 app.world_mut()
@@ -1290,7 +1290,7 @@ fn a_silent_net_while_its_body_runs() {
 }
 
 /// The same silent net started by the run mode, as Activate does, and
-/// stopped early in its second body: the `start` is answered only at the
+/// stopped early in its second firing: the `start` is answered only at the
 /// first landing; the `stop`, sent further than the server's bound from the
 /// next landing, is answered `timeout` and takes at that landing. Every line
 /// heard, heartbeats among them, is said with its time, and when the viewer
@@ -1367,7 +1367,7 @@ fn a_silent_net_started_and_stopped() {
             start_answered = Some(at);
             version = Some(remote(&app).marking_version());
         }
-        // Stop, three seconds into the second body.
+        // Stop, three seconds into the second firing.
         if let Some(answered) = start_answered
             && stop_sent.is_none()
             && at > answered + 3.0
@@ -1416,7 +1416,7 @@ fn a_silent_net_started_and_stopped() {
         "stop sent at {stop_sent:?} s, answered at {stop_answered:?} s: {:?}",
         answer("stop")
     );
-    eprintln!("the next body landed at {landed:?} s; the viewer said stopped at {stopped:?} s");
+    eprintln!("the next firing landed at {landed:?} s; the viewer said stopped at {stopped:?} s");
     eprintln!("the status, as it changed:\n  {}", changes.join("\n  "));
     eprintln!("heard, as it came:\n  {}", heard.join("\n  "));
     let methods = lines.methods_sent();

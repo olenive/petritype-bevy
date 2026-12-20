@@ -18,8 +18,8 @@
 //!
 //! - **Repeat Fire** (or `Space`) fires one transition at a time and waits
 //!   for each to be animated: the parcels travel into the transition, its
-//!   body runs, and the results travel out. Click again to stop after the
-//!   current firing.
+//!   transition function runs, and the results travel out. Click again to
+//!   stop after the current firing.
 //! - **Step** (or `Right`) takes a single animated step while idle: one
 //!   transition fires, its parcels travel in and out, and it stops. A click
 //!   while that step is still animating is ignored.

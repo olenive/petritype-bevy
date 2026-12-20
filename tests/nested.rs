@@ -411,9 +411,10 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
 #[test]
 fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
     let (mut app, handle) = live_city(3, 0);
-    // `Depart Depot`: the bus taken, a notice its body wrote into the
-    // cabin told before the landing it lands with, and the bus put into
-    // `In Transit` under a new id. The `produced` entry carries no nets.
+    // `Depart Depot`: the bus taken, a notice its transition function wrote
+    // into the cabin told before the landing it lands with, and the bus put
+    // into `In Transit` under a new id. The `produced` entry carries no
+    // nets.
     notify(
         &handle,
         "launched",
@@ -484,8 +485,8 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
 }
 
 /// A token a failed firing puts back holds its nets as they were, since
-/// what a body writes into them lands with its firing: its count stands,
-/// and nothing is read.
+/// what a transition function writes into them lands with its firing: its
+/// count stands, and nothing is read.
 #[test]
 fn a_token_a_failed_firing_puts_back_is_not_read_again() {
     let (mut app, handle) = live_city(3, 0);
@@ -2109,10 +2110,10 @@ fn an_outer_firing_that_touches_an_inner_net_is_named_and_flashes_where_it_is_sh
 
 #[test]
 fn a_firing_told_at_once_claims_what_it_did_inside_and_an_inject_is_from_outside() {
-    // As the Rust runner's example binary writes a Fire whose body ends
-    // within the request, all in one frame: the launch, the cabin's
-    // `added`, the landing with the bus passed on back, and the answer,
-    // which names the firing landed.
+    // As the Rust runner's example binary writes a Fire whose transition
+    // function ends within the request, all in one frame: the launch, the
+    // cabin's `added`, the landing with the bus passed on back, and the
+    // answer, which names the firing landed.
     let (mut app, handle) = live_city(3, 2);
     let view = open_view(&mut app, &handle, DEPOT, BUS, cabin(2));
     board(&handle, 1, OUTER, INNER + 1, 2);
@@ -2477,8 +2478,8 @@ fn desks() -> Net {
     b.build().expect("the net builds")
 }
 
-/// An app on [`desks`] in process, each frame waiting for its bodies and
-/// moves instant.
+/// An app on [`desks`] in process, each frame waiting for its transition
+/// functions and moves instant.
 fn local_desks() -> (App, PlaceId, TokenId) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -3110,8 +3111,8 @@ fn office(rule: Option<Stepping>) -> (Net, PlaceId, PlaceId, PlaceId) {
     (net, inbox.id(), outbox.id(), desk.id())
 }
 
-/// An app on `net` in process, each frame waiting for its bodies and moves
-/// instant.
+/// An app on `net` in process, each frame waiting for its transition
+/// functions and moves instant.
 fn in_process(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -3319,10 +3320,11 @@ fn launch_bus(handle: &ScriptedHandle, depart: bool) {
     held(handle, "Depot", Some((1, transition)), INNER + 1);
 }
 
-/// The rest of [`launch_bus`]'s firing: the body's write inside, one at the
-/// cabin's `Door` for `Board Depot` or at its `Announcements` for `Depart
-/// Depot`, then the landing, the bus passed on under its id back to
-/// `Depot` or on to `In Transit`, and the cabin let go there.
+/// The rest of [`launch_bus`]'s firing: the transition function's write
+/// inside, one at the cabin's `Door` for `Board Depot` or at its
+/// `Announcements` for `Depart Depot`, then the landing, the bus passed on
+/// under its id back to `Depot` or on to `In Transit`, and the cabin let go
+/// there.
 fn land_bus(handle: &ScriptedHandle, depart: bool) {
     let (transition, arc, to, inside) = if depart {
         ("Depart Depot", "in_transit", "In Transit", "Announcements")

@@ -760,7 +760,7 @@ fn the_desktop_viewer_starts_and_stops_the_traffic_light() {
     });
     *app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
     wait_for(&mut app, "the light to stop", |app| !remote(app).running());
-    // One body may still be on its way home when `stop` is answered.
+    // One firing may still be on its way home when `stop` is answered.
     let mut last = read(&mut app, |view| view.counts().landed);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(150));

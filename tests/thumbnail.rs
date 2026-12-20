@@ -1,8 +1,9 @@
 //! The activity of the net shown, headless: [`ThumbnailPlugin`] beside the
 //! mirror under `MinimalPlugins`, read through [`Activities`].
 //!
-//! Time is driven by hand, a frame exactly [`FRAME`] long; bodies run
-//! inline, and token moves take no time unless a test sets a [`Pace`].
+//! Time is driven by hand, a frame exactly [`FRAME`] long; each frame waits
+//! for its transition functions, and token moves take no time unless a test
+//! sets a [`Pace`].
 
 mod common;
 
@@ -23,7 +24,7 @@ fn chain() -> Result<Net, BuildError> {
     chain_gated(&Gate::opened())
 }
 
-/// [`chain`], `Move`'s body waiting at `gate`.
+/// [`chain`], `Move`'s transition function waiting at `gate`.
 fn chain_gated(gate: &Gate) -> Result<Net, BuildError> {
     let moving = gate.clone();
     let mut b = NetBuilder::new();
@@ -296,8 +297,8 @@ fn a_step_lights_the_fired_transitions_cell_and_the_places_it_touched() {
 
 #[test]
 fn a_launch_holds_the_transition_until_it_lands() {
-    // Move's body waits at the gate, on a thread, so that it is in flight
-    // until the test lets it land.
+    // Move's transition function waits at the gate, on a thread, so that it
+    // is in flight until the test lets it land.
     let gate = Gate::default();
     let mut app = local(chain_gated(&gate).expect("the net builds"));
     // A second a move: the step waits for its token to reach Move.
@@ -340,8 +341,8 @@ fn a_launch_holds_the_transition_until_it_lands() {
     assert!(t.pulse < 0.6, "and decaying: {t:?}");
 }
 
-/// `A -> Approve -> B`, `Approve` waiting for its launch, its body waiting
-/// at `gate`.
+/// `A -> Approve -> B`, `Approve` waiting for its launch, its transition
+/// function waiting at `gate`.
 fn approval(gate: &Gate) -> Net {
     let approving = gate.clone();
     let mut b = NetBuilder::new();
@@ -517,8 +518,8 @@ fn same_picture(local: &App, remote: &App, when: &str) {
 
 /// The conformance net `parcel-distribution` (`common::parcel_distribution_net`)
 /// built again with the same places, transitions, arcs and seed, `Stage`'s
-/// body waiting at `gate`: its twin, which can hold a firing of `Stage` in
-/// flight for as long as a test needs.
+/// transition function waiting at `gate`: its twin, which can hold a firing
+/// of `Stage` in flight for as long as a test needs.
 fn parcel_distribution_gated(gate: &Gate) -> Net {
     use common::parcel_distribution_net::{Parcel, dispatch_truck};
     use petritype::{InhibitorArc, ResetArc};
@@ -614,9 +615,9 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     same_picture(&here, &there, "Sort fired");
     assert!(glow(&here, transition(SORT)) > 0.9);
 
-    // Stage launches without waiting: its body, held at the gate, is in
-    // flight on its thread while frames go by, as the remote net's is
-    // between its `launched` and its `landed`.
+    // Stage launches without waiting: its transition function, held at the
+    // gate, is in flight on its thread while frames go by, as the remote
+    // net's is between its `launched` and its `landed`.
     here.world_mut()
         .resource_mut::<NetRes>()
         .0
@@ -640,8 +641,8 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     there.update();
     same_picture(&here, &there, "Stage in flight");
 
-    // Its body returns, which frees its thread before the net lands it: the
-    // next frame lands it, as the remote net's next line does.
+    // Its function returns, which frees its thread before the net lands it:
+    // the next frame lands it, as the remote net's next line does.
     gate.open();
     let started = std::time::Instant::now();
     while !here
@@ -653,7 +654,7 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     {
         assert!(
             started.elapsed() < Duration::from_secs(10),
-            "Stage's body returns"
+            "Stage's transition function returns"
         );
         std::thread::sleep(Duration::from_millis(1));
     }

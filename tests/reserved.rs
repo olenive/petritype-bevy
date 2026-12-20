@@ -32,7 +32,7 @@ const RECHECK: TransitionId = TransitionId::new(2);
 
 /// The desk: `Approve` waits for its launch, two firings at most, taking
 /// an order from `Inbox` and reading the rule in `Rules`; `Check` and
-/// `Recheck` read the rule. Every body waits at `gate`.
+/// `Recheck` read the rule. Every transition function waits at `gate`.
 fn desk(gate: &Gate) -> Net {
     let mut b = NetBuilder::new();
     let inbox = b.place::<u32>("Inbox");
@@ -182,8 +182,8 @@ fn a_reserved_token_stays_in_its_place_ringed_and_goes_in_at_its_launch() {
         .launch(APPROVE, LaunchValue::None)
         .expect("Approve launches");
     app.update();
-    // Its body waits at the gate: the token is on its way in to Approve,
-    // not on to Done.
+    // Its transition function waits at the gate: the token is on its way in
+    // to Approve, not on to Done.
     assert!(departing(&mut app, first), "on its way in");
     assert_eq!(read(&mut app, |view| view.reserved_count()), 0);
     assert_eq!(read(&mut app, |view| view.drawn_tokens(INBOX)), [second]);
@@ -292,7 +292,7 @@ fn a_token_two_running_firings_read_is_ringed_as_running_and_counts_them() {
 
 // ----- on the Rust runner ----------------------------------------------------
 
-/// [`desk`] as the runner loads it, its readers' bodies free.
+/// [`desk`] as the runner loads it, its readers' transition functions free.
 fn desk_entry() -> NetEntry {
     NetEntry::new("desk", |_: &Params| Ok(desk(&Gate::opened())))
 }

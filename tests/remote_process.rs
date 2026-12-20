@@ -76,9 +76,9 @@
 //! squad.
 //! One more runs under both runners on the conformance net `trays`
 //! (protocol §11, §5.1): its three arcs that take the unit and name the
-//! port of its net each reaches, with what each body puts and removes there,
-//! read and drawn with them as the net in process has them; the unit's net,
-//! on the canvas and in the side panel,
+//! port of its net each reaches, with what each transition function puts and
+//! removes there, read and drawn with them as the net in process has them;
+//! the unit's net, on the canvas and in the side panel,
 //! with its two ports dotted; and an order handed over, shot inside the unit
 //! and collected over the pipe.
 //! One more runs under both runners on the conformance net `post-office`
@@ -137,7 +137,8 @@ const NAP: Duration = Duration::from_millis(5);
 const RUST_RUNNER: &str = "../petritype-rs/target/debug/examples/parcel_runner";
 /// The net both runners carry.
 const NET: &str = "parcel-distribution";
-/// The Python module carrying the `slow-function` net, and its body's sleep.
+/// The Python module carrying the `slow-function` net, and its transition
+/// function's sleep.
 const SLOW_MODULE: &str = "tests.protocol_nets.slow_function";
 const SLOW_DELAY: Duration = Duration::from_secs(1);
 /// The Python modules carrying the conformance nets `shop` and
@@ -702,8 +703,8 @@ fn python_reads_the_depots_filters_and_keys() {
 /// On `trays`, the conformance net of a token's net with ports and of an
 /// arc that names the ports it reaches (protocol §11, §5.1): its arcs read
 /// and drawn with their reaches as the net in process has them, what each
-/// body removes included, the unit's ports dotted, and an order handed
-/// over, shot and collected over the pipe.
+/// transition function removes included, the unit's ports dotted, and an
+/// order handed over, shot and collected over the pipe.
 #[test]
 fn rust_reads_the_trays_reaches_and_dots_the_units_ports() {
     run(
@@ -1119,10 +1120,11 @@ fn in_and_out(app: &mut App) -> (usize, usize) {
 
 /// The Python runner reports a firing in two pieces (since 2026-10-04):
 /// `launched` goes out as soon as the step is taken, so within a few frames,
-/// long before the body's second is up, the view shows `Work` in flight,
-/// the taken token gone from `In`, nothing yet in `Out`, and the stepper
-/// past `Requested`; `landed` comes when the body returns. The Rust
-/// side of the same shape is covered in process by `tests/remote_drive.rs`.
+/// long before the transition function's second is up, the view shows
+/// `Work` in flight, the taken token gone from `In`, nothing yet in `Out`,
+/// and the stepper past `Requested`; `landed` comes when the function
+/// returns. The Rust side of the same shape is covered in process by
+/// `tests/remote_drive.rs`.
 fn slow_function_is_in_flight_at_once(runner: &Runner) {
     let mut app = spawn_net(
         runner,
@@ -1179,7 +1181,8 @@ fn slow_function_is_in_flight_at_once(runner: &Runner) {
     );
     assert!(
         landed >= SLOW_DELAY.mul_f64(0.8),
-        "the firing landed after {landed:?}, before the body's {SLOW_DELAY:?} were up"
+        "the firing landed after {landed:?}, before the transition function's \
+         {SLOW_DELAY:?} were up"
     );
 
     wait_for(&mut app, "the stepper to be ready", |app| {
@@ -4201,9 +4204,9 @@ fn reaches_drawn(app: &mut App, place: PlaceId) -> (Vec<String>, Vec<ReachDrawn>
 /// moves a change in, each taking the unit from `Field` through an arc
 /// that names the port it reaches and passing it on back. Every arc reads
 /// as the Rust net in process has it, the three reaches among them with
-/// what each body puts and removes, and each is drawn at `Field`'s cells,
-/// an arrow into a cell for each put and one out of it for each removal,
-/// the taking arcs drawn as any take. `Orders`,
+/// what each transition function puts and removes, and each is drawn at
+/// `Field`'s cells, an arrow into a cell for each put and one out of it for
+/// each removal, the taking arcs drawn as any take. `Orders`,
 /// where the order is injected, and `Changes` are the trays' ports. The
 /// unit's net, read by its nested id
 /// on the canvas and in the side panel, has its two ports dotted. Then an

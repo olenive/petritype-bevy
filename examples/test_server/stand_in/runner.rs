@@ -2,15 +2,15 @@
 //! buffer the streams read.
 //!
 //! `petritype_runner::Owner` is the runner's state machine: it takes a
-//! request, word that a body returned, or a tick, and gives back lines; the
-//! net starts its own bodies. One thread drives it the way the runner's own
-//! binary does (`petritype_runner::main`): a body's return, told by
-//! `Owner::wake_on_return`, comes as an input, a net that ran a body
-//! inline is ticked again once nothing else waits, and the owner is ticked
-//! when the earliest real-time limit of a firing in flight is due. Every
-//! line it writes is either a response, which goes back to the route that
-//! asked, or a notification, which the buffer numbers and wraps in the
-//! worker's envelope for the streams.
+//! request, word that a transition function returned, or a tick, and gives
+//! back lines; the net calls its own functions. One thread drives it the
+//! way the runner's own binary does (`petritype_runner::main`): a
+//! function's return, told by `Owner::wake_on_return`, comes as an input, a
+//! net that ran a function inline is ticked again once nothing else waits,
+//! and the owner is ticked when the earliest real-time limit of a firing in
+//! flight is due. Every line it writes is either a response, which goes
+//! back to the route that asked, or a notification, which the buffer
+//! numbers and wraps in the worker's envelope for the streams.
 //!
 //! A `heartbeat` goes every [`HEARTBEAT`], as the runner's own loop sends
 //! it: the counts the owner keeps in its status cell, and the marking
@@ -44,7 +44,8 @@ const KEPT: usize = 10_000;
 enum Message {
     /// A request, and where its response goes.
     Request(Request, Sender<Value>),
-    /// A body of a firing the owner launched returned, `pace` ago.
+    /// The transition function of a firing the owner launched returned,
+    /// `pace` ago.
     Returned,
 }
 
@@ -70,14 +71,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Runner {
     /// The runner's state machine carrying `entries`, with `net` loaded, on
-    /// a thread of its own. The return of each body on a thread of its own
-    /// is told to the owner `pace` after it ends, and a net running bodies
-    /// inline fires again `pace` after each, so that a running net fires at
-    /// a pace a viewer can follow; zero is as fast as the bodies go. A
-    /// request that comes meanwhile lands what has returned at once, as the
-    /// runner lands it whatever input comes next. `clock` is the clock the
-    /// net is loaded on, the real one when `None` (protocol §6.2). `net_id`
-    /// is the net's id on the stand-in, which the envelope carries.
+    /// a thread of its own. The return of each transition function on a
+    /// thread of its own is told to the owner `pace` after it ends, and a
+    /// net running its functions inline fires again `pace` after each, so
+    /// that a running net fires at a pace a viewer can follow; zero is as
+    /// fast as the functions go. A request that comes meanwhile lands what
+    /// has returned at once, as the runner lands it whatever input comes
+    /// next. `clock` is the clock the net is loaded on, the real one when
+    /// `None` (protocol §6.2). `net_id` is the net's id on the stand-in,
+    /// which the envelope carries.
     pub fn start(
         entries: Vec<NetEntry>,
         net: &str,

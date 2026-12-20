@@ -146,8 +146,8 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
 
 // ----- notifications ---------------------------------------------------------------
 
-/// A firing whose launch and landing come in one frame, as a quick body's
-/// do, moves its token through its transition.
+/// A firing whose launch and landing come in one frame, as a quick
+/// transition function's do, moves its token through its transition.
 #[test]
 fn a_firing_launched_and_landed_in_one_frame_moves_a_token() {
     let (mut app, handle) = live_python();
@@ -1205,7 +1205,7 @@ fn the_rust_runner_in_process_steps_resets_and_takes_an_injection() {
     assert!(label.contains("id: 8"), "{label}");
 }
 
-/// The error of a body that always fails.
+/// The error of a transition function that always fails.
 #[derive(Debug)]
 struct Boom;
 

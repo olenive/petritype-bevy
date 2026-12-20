@@ -8,9 +8,10 @@
 //! the local machine's (`tests/mirror.rs`) wherever the protocol allows.
 //! A `fire` or `step` is answered at launch (protocol §6.3): the scripts
 //! write a request's `launched` before its answer, and a landing after it
-//! unless the body ended within the request. The last ones run the Rust
-//! runner's state machine in process to the end of the conformance net.
-//! After every update the token entities must be the mirror's tokens.
+//! unless the transition function ended within the request. The last ones
+//! run the Rust runner's state machine in process to the end of the
+//! conformance net. After every update the token entities must be the
+//! mirror's tokens.
 
 mod common;
 
@@ -124,8 +125,8 @@ fn launch_answer(firings: &[u64], version: u64) -> Value {
 }
 
 /// The answer to a `fire` whose firing of Sort, `firing`, ended within the
-/// request, as an inline body's does: landed, with what its `landed`
-/// produced, parcel `taken` passed on as `made`, at `version`.
+/// request, as an inline transition function's does: landed, with what its
+/// `landed` produced, parcel `taken` passed on as `made`, at `version`.
 fn landed_answer(firing: u64, made: u64, taken: u64, version: u64) -> Value {
     let produced = sort_landed(version, firing, made, taken)["produced"].clone();
     json!({"firings": [{"firing": firing, "transition": "Sort", "status": "landed",
@@ -284,9 +285,10 @@ fn a_landing_told_after_its_launch_sends_its_tokens_out_at_once() {
     );
 }
 
-/// A Python-shaped Fire whose body, on a thread, returns before the viewer
-/// reads a line: the launch, the answer written at it, and the landing come
-/// in one frame. The firing plays in, then out, and is never drawn running.
+/// A Python-shaped Fire whose transition function, on a thread, returns
+/// before the viewer reads a line: the launch, the answer written at it,
+/// and the landing come in one frame. The firing plays in, then out, and is
+/// never drawn running.
 #[test]
 fn a_python_fire_plays_in_then_out_and_never_runs() {
     let (mut app, handle) = live_python();
@@ -341,7 +343,7 @@ fn a_python_fire_plays_in_then_out_and_never_runs() {
             FirePhase::Settling(SORT),
             FirePhase::Ready,
         ],
-        "a firing landed in the frame of its launch never shows its body running"
+        "a firing landed in the frame of its launch never shows its transition function running"
     );
     assert!(held_while_absorbing >= 5, "the input took its time");
     assert!(moved_after, "then the output travelled");
@@ -355,10 +357,11 @@ fn a_python_fire_plays_in_then_out_and_never_runs() {
     assert!(take_requests(&handle).is_empty(), "no second fire");
 }
 
-/// An inline body holds the runner, which reads nothing until it lands
-/// (protocol §6.3): the net process says nothing for a while, then writes
-/// the launch, the landing and the answer, which carries the firing's end,
-/// in one go. The Fire is still followed, and never drawn running.
+/// An inline transition function holds the runner, which reads nothing
+/// until it lands (protocol §6.3): the net process says nothing for a
+/// while, then writes the launch, the landing and the answer, which carries
+/// the firing's end, in one go. The Fire is still followed, and never drawn
+/// running.
 #[test]
 fn a_fire_answered_frames_later_with_its_notifications_is_still_followed() {
     let (mut app, handle) = live_python();
@@ -370,7 +373,7 @@ fn a_fire_answered_frames_later_with_its_notifications_is_still_followed() {
         assert_eq!(
             fire_phase(&app),
             FirePhase::Requested,
-            "waiting on the body"
+            "waiting on the transition function"
         );
     }
 
@@ -463,8 +466,8 @@ fn a_fire_that_only_reserved_follows_nothing_and_repeat_fire_goes_on() {
 }
 
 /// A Rust-shaped Fire: the launch and the answer written at it, then the
-/// landing frames later, once the body returns. Absorbed, drawn running
-/// until the landing, then settled.
+/// landing frames later, once the transition function returns. Absorbed,
+/// drawn running until the landing, then settled.
 #[test]
 fn a_rust_shaped_fire_absorbs_runs_and_settles() {
     let (mut app, handle) = live_python();
@@ -494,7 +497,7 @@ fn a_rust_shaped_fire_absorbs_runs_and_settles() {
     assert_eq!(count_departing(&mut app), 0, "absorbed");
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Running);
 
-    // The body runs until the net process says it landed.
+    // The transition function runs until the net process says it landed.
     for _ in 0..5 {
         update(&mut app);
     }
@@ -557,14 +560,14 @@ fn a_fire_ends_only_with_the_landing_of_its_own_firing() {
         "the other landing did not end the Fire's firing"
     );
 
-    // And another while its body runs.
+    // And another while its transition function runs.
     sort_fires(&handle, 4, 3, 3, 10);
     for _ in 0..5 {
         update(&mut app);
         assert_eq!(
             fire_phase(&app),
             FirePhase::Running(SORT),
-            "the Fire's body still runs"
+            "the Fire's transition function still runs"
         );
     }
     assert!(read(&mut app, |view| view.is_in_flight(SORT)));
@@ -702,7 +705,8 @@ fn a_step_sends_step_and_follows_every_firing_it_launched_until_each_has_landed(
     );
     assert!(absorbing > 0);
 
-    // Stage's body returns first: Sort's still runs, and the Step goes on.
+    // Stage's transition function returns first: Sort's still runs, and the
+    // Step goes on.
     notify(
         &handle,
         "landed",
@@ -713,7 +717,11 @@ fn a_step_sends_step_and_follows_every_firing_it_launched_until_each_has_landed(
     );
     for _ in 0..5 {
         update(&mut app);
-        assert_eq!(phase(&app), FiringPhase::Running, "Sort's body still runs");
+        assert_eq!(
+            phase(&app),
+            FiringPhase::Running,
+            "Sort's transition function still runs"
+        );
         assert_eq!(followed(&app), [SORT, STAGE]);
     }
     assert_eq!(tokens_of(&mut app, STAGING), [token(9)]);
@@ -760,8 +768,9 @@ struct FailureSeen {
 }
 
 /// Repeat Fire's firing of Sort, taking parcel 3 from the middle of
-/// Receiving, its body on a thread, told `failed` of `kind` once it is
-/// drawn running; and what the canvas showed until the Fire was over.
+/// Receiving, its transition function on a thread, told `failed` of `kind`
+/// once it is drawn running; and what the canvas showed until the Fire was
+/// over.
 fn fail_the_firing_repeat_fire_follows(kind: &str, error: &str) -> FailureSeen {
     let (mut app, handle) = live_python();
     pace(
@@ -911,9 +920,10 @@ struct InThenBack {
 
 /// Repeat Fire's firing of Sort, taking parcel 3 from the middle of
 /// Receiving, told `failed` of `kind` with its launch, ended within the
-/// request as a body that fails at once does. While its disc is on its way
-/// in, the parcel waits unseen at Sort to come back, Sort is not drawn
-/// failed, the inspector keeps no failure and Repeat Fire is still on.
+/// request as a transition function that fails at once does. While its disc
+/// is on its way in, the parcel waits unseen at Sort to come back, Sort is
+/// not drawn failed, the inspector keeps no failure and Repeat Fire is
+/// still on.
 fn fail_at_launch_the_firing_repeat_fire_follows(kind: &str, error: &str) -> InThenBack {
     let (mut app, handle) = live_python();
     pace(
@@ -1017,10 +1027,10 @@ fn fail_at_launch_the_firing_repeat_fire_follows(kind: &str, error: &str) -> InT
     }
 }
 
-/// A Fire whose body fails at once, while its token is still on its way
-/// in, is drawn in, then back: the token goes on in to Sort, and only once
-/// it is in does Sort flash, the inspector keep the failure and Repeat Fire
-/// stop; then the token travels back to where it stood.
+/// A Fire whose transition function fails at once, while its token is still
+/// on its way in, is drawn in, then back: the token goes on in to Sort, and
+/// only once it is in does Sort flash, the inspector keep the failure and
+/// Repeat Fire stop; then the token travels back to where it stood.
 #[test]
 fn a_fire_failing_at_once_is_drawn_in_then_back_and_marked_once_its_token_is_in() {
     let InThenBack {
@@ -1066,9 +1076,9 @@ fn a_firing_cancelled_at_once_is_drawn_in_then_back_unflashed() {
     one_request(&seen.handle, "fire");
 }
 
-/// A move in of 300 ms and a body that fails 100 ms into it: the token
-/// keeps its own move and reaches Sort when that move ends, Sort flashes
-/// in that frame and not before, and the token then travels back.
+/// A move in of 300 ms and a transition function that fails 100 ms into it:
+/// the token keeps its own move and reaches Sort when that move ends, Sort
+/// flashes in that frame and not before, and the token then travels back.
 #[test]
 fn a_failure_told_part_way_through_the_move_in_shows_when_the_move_ends() {
     let (mut app, handle) = live_python();
@@ -1157,10 +1167,11 @@ fn a_step_before_the_connection_is_live_sends_nothing() {
 
 // ----- the capacity in threads ---------------------------------------------------------
 
-/// The conformance net on a capacity of one thread, Stage's body taking
-/// half of one (`per_thread` 2, auto-concurrency 2), read as Sort fired
-/// twice and Stage launched on both parcels (firings 3 and 4): Stage's two
-/// bodies fill the thread, and Sort, firable, waits for a thread.
+/// The conformance net on a capacity of one thread, Stage's transition
+/// function taking half of one (`per_thread` 2, auto-concurrency 2), read
+/// as Sort fired twice and Stage launched on both parcels (firings 3 and
+/// 4): Stage's two calls fill the thread, and Sort, firable, waits for a
+/// thread.
 fn sort_waiting_for_a_thread() -> Value {
     let counts = |launched: u64, landed: u64| json!({"reserved": launched, "launched": launched, "landed": landed, "failed": 0});
     let mut state = python_state_with(1, 6, 3..=7, 5);
@@ -1235,8 +1246,8 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
     assert_eq!(read(&mut app, |view| view.firable()), [SORT]);
     assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(2, 2)])));
 
-    // One of Stage's bodies returns: half the thread is free, which Sort's
-    // body does not fit. No entry changed, so `transitions` is empty.
+    // One of Stage's calls returns: half the thread is free, which Sort's
+    // function does not fit. No entry changed, so `transitions` is empty.
     notify(&handle, "landed", stage_landed(7, 3, 10, 1));
     notify(
         &handle,
@@ -1264,8 +1275,8 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Enabled);
     assert_eq!(waits(&mut app), (false, false));
 
-    // Another viewer launches Dispatch Truck, whose body takes the thread:
-    // an `enabled` entry says Sort waits again.
+    // Another viewer launches Dispatch Truck, whose transition function
+    // takes the thread: an `enabled` entry says Sort waits again.
     notify(
         &handle,
         "launched",

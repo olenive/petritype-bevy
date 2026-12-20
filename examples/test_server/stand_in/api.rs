@@ -27,7 +27,7 @@
 //! from the loopback address: the next `N` relayed routes, the ones under
 //! `/api/nets/{net}/` the server passes to the worker (every one but the
 //! filter route, which the server keeps itself), are answered as the
-//! control plane answers them while the net runs a transition body that
+//! control plane answers them while the net runs a transition function that
 //! does not end. `net_busy` is `503` and the request is not sent to the
 //! runner; `timeout` is `504` at once, and the request reaches the runner a
 //! second after, as one the worker took and goes on with, its answer
@@ -91,17 +91,17 @@ const ANSWER_PATIENCE: Duration = Duration::from_secs(15);
 const SLOW_ANSWER_PATIENCE: Duration = Duration::from_secs(60);
 /// How long after its `504 timeout` a busy route reaches the runner, so
 /// that the answer comes well before what the request does, as it does
-/// from a control plane that waited for a body that went on.
+/// from a control plane that waited for a transition function that went on.
 const BUSY_LAG: Duration = Duration::from_secs(1);
 /// How often a stream held by `/hold-streams` looks whether its socket has
 /// closed.
 const HELD_POLL: Duration = Duration::from_millis(50);
 /// The control plane's words for a request not sent to a busy net.
-const NET_BUSY_WORDS: &str = "Sixteen requests already wait behind the transition body the net \
+const NET_BUSY_WORDS: &str = "Sixteen requests already wait behind the transition function the net \
                               is running, so this one was not sent. Ask again later.";
 /// The control plane's words for a request a busy net did not answer.
 const TIMEOUT_WORDS: &str = "The net did not answer within 15 seconds: it is running a \
-                             transition body. The request goes on on the worker, and what it \
+                             transition function. The request goes on on the worker, and what it \
                              does arrives on the event stream.";
 /// The control plane's words for a step while a step of the net is still
 /// in progress, its whole body, with no `reason`.

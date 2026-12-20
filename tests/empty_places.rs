@@ -36,7 +36,8 @@ use nets::traffic_light_net::{self, Colour};
 
 /// The traffic light with `Go` guarded by `green` alone: what the other
 /// half of its guard, someone waiting, prevents. The rest is the library's
-/// light: its places in their order, its port, its seed and its bodies.
+/// light: its places in their order, its port, its seed and its transition
+/// functions.
 fn light_without_its_queue_guard_net() -> Net {
     let mut b = NetBuilder::new();
     let light = b.place::<Colour>("Light");
@@ -119,7 +120,8 @@ fn inject_over_the_wire(places: &'static [&'static str]) -> impl FnMut(&mut App,
     }
 }
 
-/// An app running `net` in process, each frame waiting for its bodies.
+/// An app running `net` in process, each frame waiting for its transition
+/// functions.
 fn in_process(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -220,7 +222,7 @@ fn the_drain_fires_on_an_empty_queue_without_the_guard(app: &mut App) {
     };
     let at_green = || [vec!["green".to_owned()], vec![], vec![]];
     // Each firing, launched: `Go`, which reads, too, in process and under
-    // either runner, since no body runs inside a launch.
+    // either runner, since no transition function runs inside a launch.
     let fired = |app: &App| {
         app.world()
             .resource::<Seen>()

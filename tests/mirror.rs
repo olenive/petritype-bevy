@@ -5,10 +5,10 @@
 //! exercised only by `examples/parcel.rs`.
 //!
 //! Time is driven by hand with `TimeUpdateStrategy::ManualDuration`, so a
-//! frame is exactly [`FRAME`] long whatever the machine is doing. Bodies run
-//! with [`Executor::Blocking`] unless a test says otherwise, and token moves
-//! take zero time unless a test sets a [`Pace`], so every run is the same
-//! sequence of frames.
+//! frame is exactly [`FRAME`] long whatever the machine is doing. Transition
+//! functions run with [`Executor::Blocking`] unless a test says otherwise,
+//! and token moves take zero time unless a test sets a [`Pace`], so every
+//! run is the same sequence of frames.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -60,7 +60,7 @@ fn chain_with(seed: impl IntoIterator<Item = u32>, resettable: bool, c_is_port: 
     chain_gated(seed, resettable, c_is_port, &common::Gate::opened())
 }
 
-/// [`chain_with`], every body waiting at `gate`.
+/// [`chain_with`], every transition function waiting at `gate`.
 fn chain_gated(
     seed: impl IntoIterator<Item = u32>,
     resettable: bool,
@@ -111,7 +111,7 @@ fn chain_gated(
     }
 }
 
-/// The error a failing body returns.
+/// The error a failing transition function returns.
 #[derive(Debug)]
 struct Boom;
 
@@ -132,7 +132,8 @@ fn failing() -> (Net, TransitionId, TransitionId, PlaceRef<u32>) {
     failing_gated(&common::Gate::opened())
 }
 
-/// [`failing`], `Boom`'s body waiting at `gate` before it fails.
+/// [`failing`], `Boom`'s transition function waiting at `gate` before it
+/// fails.
 fn failing_gated(gate: &common::Gate) -> (Net, TransitionId, TransitionId, PlaceRef<u32>) {
     let booming = gate.clone();
     let mut builder = NetBuilder::new();
@@ -193,7 +194,8 @@ fn parcel() -> (Net, Vec<LayoutNode>) {
 }
 
 /// An app with the mirror and nothing else: no window, no renderer. Each
-/// frame waits for the bodies it launches, and tokens move instantly.
+/// frame waits for the transition functions of the firings it launches, and
+/// tokens move instantly.
 fn headless(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -272,8 +274,8 @@ fn update(app: &mut App) {
 }
 
 /// Updates until `done` holds, at most `max` times, and says how many it
-/// took. With `pause`, sleeps that long between frames, for bodies on real
-/// threads.
+/// took. With `pause`, sleeps that long between frames, for transition
+/// functions on real threads.
 #[track_caller]
 fn run_until(
     app: &mut App,
@@ -744,15 +746,15 @@ fn a_step_that_lands_at_once_sends_its_output_out_once_its_input_is_in() {
     assert_eq!(token_position(&mut app, made), slot, "and lands");
 }
 
-/// A single step launches the net's choice, its body starting then, waits
-/// for the input to reach the transition and for the firing to land, and
-/// draws the output out. The firing lands when its body has returned,
-/// whatever the animation: here the body waits at a gate until the input
-/// has arrived.
+/// A single step launches the net's choice, its transition function
+/// starting then, waits for the input to reach the transition and for the
+/// firing to land, and draws the output out. The firing lands when its
+/// function has returned, whatever the animation: here the function waits
+/// at a gate until the input has arrived.
 #[test]
 fn a_single_step_launches_runs_waits_and_lands() {
-    // A body that counts its calls, so the test can see when it ran, and
-    // then waits at the gate.
+    // A transition function that counts its calls, so the test can see when
+    // it ran, and then waits at the gate.
     let calls = Arc::new(AtomicUsize::new(0));
     let gate = common::Gate::default();
     let mut b = NetBuilder::new();
@@ -773,8 +775,8 @@ fn a_single_step_launches_runs_waits_and_lands() {
         )
         .id();
     let mut app = headless(b.build().expect("the net builds"));
-    // Slow enough to watch: three frames per move. The body runs on a
-    // thread, as it does by default.
+    // Slow enough to watch: three frames per move. The transition function
+    // runs on a thread, as it does by default.
     app.insert_resource(Pace {
         step_tween: FRAME * 3,
         activate_tween: Duration::ZERO,
@@ -795,12 +797,16 @@ fn a_single_step_launches_runs_waits_and_lands() {
     while calls.load(Ordering::SeqCst) == 0 {
         assert!(
             started.elapsed() < Duration::from_secs(2),
-            "the body starts"
+            "the transition function starts"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(net(&app).in_flight(), [t], "the firing is launched");
-    assert_eq!(net(&app).counts().landed, 0, "its body has not returned");
+    assert_eq!(
+        net(&app).counts().landed,
+        0,
+        "its transition function has not returned"
+    );
     assert_eq!(
         count_of::<TokenView>(&mut app),
         0,
@@ -813,7 +819,11 @@ fn a_single_step_launches_runs_waits_and_lands() {
     assert!(frames >= 2, "the move took its time");
     assert_eq!(count_of::<Departing>(&mut app), 0, "absorbed");
     assert_eq!(net(&app).counts().landed, 0, "and the firing still runs");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "the body ran once");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the transition function ran once"
+    );
 
     gate.open();
 
@@ -855,11 +865,11 @@ fn a_single_step_launches_runs_waits_and_lands() {
     assert_eq!(net(&app).counts().landed, 1);
 }
 
-/// A firing's real-time limit counts from its launch until its body
-/// returns, and a result waiting to be landed is not late: a step's body
-/// starts at the launch, so a move to the transition slower than the limit
-/// does not fail it. Under either executor, and the move made slower than
-/// the limit in real time as well as in the app's.
+/// A firing's real-time limit counts from its launch until its transition
+/// function returns, and a result waiting to be landed is not late: a
+/// step's function starts at the launch, so a move to the transition slower
+/// than the limit does not fail it. Under either executor, and the move
+/// made slower than the limit in real time as well as in the app's.
 #[test]
 fn a_limit_shorter_than_the_move_does_not_fail_a_stepped_firing() {
     for executor in [Executor::Blocking, Executor::Threads] {
@@ -958,9 +968,9 @@ fn repeat_step_goes_through_every_phase_and_stops_at_quiescence() {
 
     assert_eq!(net(&app).counts().landed, 8, "four tokens, two hops each");
     assert_eq!(net(&app).count(chain.c.id()), 4);
-    // The frame that launches waits for the body and lands the firing
-    // (`Executor::Blocking`), so once the input has arrived the step goes
-    // straight on to settle: there is no `Running` to wait in.
+    // The frame that launches waits for the transition function and lands
+    // the firing (`Executor::Blocking`), so once the input has arrived the
+    // step goes straight on to settle: there is no `Running` to wait in.
     assert_eq!(
         &seen[..3],
         [
@@ -1050,11 +1060,11 @@ fn turning_repeat_step_off_finishes_the_current_firing() {
     assert!(net(&app).in_flight().is_empty(), "nothing stranded");
 }
 
-/// A failing body is drawn failed, its token stays, and the failure stops
-/// Repeat Step and Activate, as it stops the core's drivers: the net would
-/// choose `Boom` again, and fail again.
+/// A transition whose function fails is drawn failed, its token stays, and
+/// the failure stops Repeat Step and Activate, as it stops the core's
+/// drivers: the net would choose `Boom` again, and fail again.
 #[test]
-fn a_failing_body_shows_failed_keeps_its_token_and_stops_the_run() {
+fn a_failing_transition_function_shows_failed_keeps_its_token_and_stops_the_run() {
     let (net0, boom, fine, a) = failing();
     let mut app = headless(net0);
     update(&mut app);
@@ -1101,8 +1111,9 @@ fn a_failing_body_shows_failed_keeps_its_token_and_stops_the_run() {
 /// moving back up behind it.
 #[test]
 fn a_failure_puts_the_token_back_in_its_slot() {
-    // Boom fails once its input has reached it: its body waits at the gate,
-    // on a thread, until the step is running. One that fails sooner is
+    // Boom fails once its input has reached it: its transition function
+    // waits at the gate, on a thread, until the step is running. One that
+    // fails sooner is
     // `a_failure_while_its_token_is_on_its_way_in_is_drawn_in_then_back`.
     let gate = common::Gate::default();
     let (net0, boom, _fine, a) = failing_gated(&gate);
@@ -1601,9 +1612,9 @@ fn activate_launches_everything_that_does_not_compete_in_one_sweep() {
 /// the core's concurrent driver does.
 #[test]
 fn activate_launches_nothing_lower_beside_a_firing_of_higher_priority() {
-    // Take C's body waits at the gate, on a thread, so that it is in flight
-    // beside what Activate would launch: a frame that waited for it would
-    // land it before launching more.
+    // Take C's transition function waits at the gate, on a thread, so that
+    // it is in flight beside what Activate would launch: a frame that
+    // waited for it would land it before launching more.
     let gate = common::Gate::default();
     let taking = gate.clone();
     let mut b = NetBuilder::new();
@@ -1725,8 +1736,9 @@ fn an_outranked_transition_is_drawn_waiting() {
     assert_eq!(state_of(&mut app, work), TransitionState::Enabled);
 }
 
-/// `A -> Move -> B`, `Move` of an auto-concurrency of `firings`, its body
-/// holding each token whose number `holds` lists at the gate beside it.
+/// `A -> Move -> B`, `Move` of an auto-concurrency of `firings`, its
+/// transition function holding each token whose number `holds` lists at the
+/// gate beside it.
 fn moves(
     seed: impl IntoIterator<Item = u32>,
     firings: u32,
@@ -1756,9 +1768,10 @@ fn moves(
 /// Activate launches what the net chooses, which may be one transition
 /// again while it has fewer firings in flight than its auto-concurrency:
 /// three in the first sweep, from five tokens, the transition drawn
-/// running, and every token through once the run is over. The bodies wait
-/// at a gate, on threads, so that the three are in flight together: a
-/// frame that waited for them would land each before launching the next.
+/// running, and every token through once the run is over. The transition
+/// functions wait at a gate, on threads, so that the three are in flight
+/// together: a frame that waited for them would land each before launching
+/// the next.
 #[test]
 fn activate_launches_one_transition_again_while_it_has_room() {
     let gate = common::Gate::default();
@@ -1780,11 +1793,12 @@ fn activate_launches_one_transition_again_while_it_has_room() {
 }
 
 /// A step waits for its own firing alone: Activate, turned on during the
-/// step, launches a second firing of the step's transition, whose body is
-/// held, and the step still lands its own and is done while the other is
-/// in flight; the run goes idle once that one lands too. The step's own
-/// body is held too until both are in flight: the net lands a body that
-/// has returned at once, inputs travelling or not.
+/// step, launches a second firing of the step's transition, whose
+/// transition function is held, and the step still lands its own and is
+/// done while the other is in flight; the run goes idle once that one lands
+/// too. The step's own function is held too until both are in flight: the
+/// net lands a firing whose function has returned at once, inputs
+/// travelling or not.
 #[test]
 fn a_step_waits_for_its_own_firing_alone_beside_another_of_its_transition() {
     let (own_gate, other_gate) = (common::Gate::default(), common::Gate::default());
@@ -1824,10 +1838,10 @@ fn a_step_waits_for_its_own_firing_alone_beside_another_of_its_transition() {
 }
 
 /// A step absorbs its own firing's tokens alone: another firing of its
-/// transition, which Activate launched during the step and whose body is
-/// held, sends its token on a slower move, and the step's firing runs once
-/// its own token has arrived, that one still on its way. The step's own
-/// body is held too until both are in flight.
+/// transition, which Activate launched during the step and whose transition
+/// function is held, sends its token on a slower move, and the step's
+/// firing runs once its own token has arrived, that one still on its way.
+/// The step's own function is held too until both are in flight.
 #[test]
 fn a_step_absorbs_its_own_firings_tokens_alone() {
     let (own, other) = (common::Gate::default(), common::Gate::default());
@@ -1896,8 +1910,8 @@ fn a_choice_the_net_cannot_make_stops_the_run_modes_and_fires_nothing() {
 
 #[test]
 fn a_token_consumed_mid_move_turns_from_where_it_is() {
-    // Each body waits at the gate: Move is let through, and Pass stays in
-    // flight until the test lands it.
+    // Each transition function waits at the gate: Move is let through, and
+    // Pass stays in flight until the test lands it.
     let gate = common::Gate::default();
     let chain = chain_gated([1], false, false, &gate);
     let mut app = headless(chain.net);
@@ -2330,9 +2344,10 @@ fn a_net_swapped_in_after_startup_shows_its_firings() {
 
 #[test]
 fn reset_mid_animation_leaves_nothing_moving() {
-    // The first net's bodies wait at the gate, on threads, so that the
-    // step's firing is in flight and its input on its way when the reset
-    // comes: a firing that has landed sends a token passed on straight out.
+    // The first net's transition functions wait at the gate, on threads, so
+    // that the step's firing is in flight and its input on its way when the
+    // reset comes: a firing that has landed sends a token passed on
+    // straight out.
     let gate = common::Gate::default();
     let build = || Ok::<_, BuildError>(chain_with([1, 2, 3], true, false).net);
     let mut app = headless(chain_gated([1, 2, 3], true, false, &gate).net);
@@ -2377,14 +2392,14 @@ fn reset_mid_animation_leaves_nothing_moving() {
     gate.open();
 }
 
-/// A body still running at a reset hands its result to the net it was
-/// launched on, which the reset threw away: the new net never sees it. The
-/// firing is counted as discarded at the reset, and its function, still
-/// running, is an abandoned function of the new net, as at a runner's
-/// reset: the new net launches nothing until it returns, and logs its
-/// return, the one change it makes.
+/// A transition function still running at a reset hands its result to the
+/// net it was launched on, which the reset threw away: the new net never
+/// sees it. The firing is counted as discarded at the reset, and its
+/// function, still running, is an abandoned function of the new net, as at
+/// a runner's reset: the new net launches nothing until it returns, and
+/// logs its return, the one change it makes.
 #[test]
-fn a_body_finishing_after_a_reset_is_discarded() {
+fn a_transition_function_returning_after_a_reset_is_discarded() {
     // Move waits at the gate, so it is still running on its thread when
     // the reset comes, and says when it has returned.
     let gate = common::Gate::default();
@@ -2456,9 +2471,9 @@ fn a_body_finishing_after_a_reset_is_discarded() {
     assert_eq!(app.world().resource::<Generation>().discarded(), 1);
 }
 
-/// A step's body starts at its launch, and its firing is in flight while
-/// the inputs travel: a reset meanwhile throws it away with the net, and
-/// counts it, whether the body has returned or not.
+/// A step's transition function starts at its launch, and its firing is in
+/// flight while the inputs travel: a reset meanwhile throws it away with
+/// the net, and counts it, whether the function has returned or not.
 #[test]
 fn a_steps_result_held_at_a_reset_is_discarded() {
     for sleep in [Duration::ZERO, Duration::from_millis(50)] {
@@ -2747,7 +2762,7 @@ fn ghosting_app(tween: Duration) -> (App, PlaceRef<u32>, PlaceRef<u32>, Transiti
     ghosting_app_gated(tween, &common::Gate::opened())
 }
 
-/// [`ghosting_app`], `Use`'s body waiting at `gate`.
+/// [`ghosting_app`], `Use`'s transition function waiting at `gate`.
 fn ghosting_app_gated(
     tween: Duration,
     gate: &common::Gate,
@@ -3279,8 +3294,8 @@ fn a_filtered_view_has_no_home_node_for_a_foreign_hub_but_keeps_its_ghosts() {
     );
 }
 
-/// Two transitions, each with a token free, whose bodies wait at `gate`:
-/// `Left` takes from `A` into `B`, `Right` from `C` into `D`.
+/// Two transitions, each with a token free, whose transition functions wait
+/// at `gate`: `Left` takes from `A` into `B`, `Right` from `C` into `D`.
 fn two_free(gate: &common::Gate) -> (Net, TransitionId, TransitionId) {
     let mut b = NetBuilder::new();
     let a = b.place::<u32>("A");

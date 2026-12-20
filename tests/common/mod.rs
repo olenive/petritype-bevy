@@ -60,10 +60,11 @@ impl FirePhase {
     }
 }
 
-/// A gate a test's body waits at. A firing's body starts at its launch and
-/// the net lands its result at its next launching call or catch-up, the
-/// viewer's every frame: a body that waits here keeps its firing in flight
-/// until the test lets it through. Clones are the same gate.
+/// A gate a test's transition function waits at. A firing's function starts
+/// at its launch and the net lands its result at its next launching call or
+/// catch-up, the viewer's every frame: a function that waits here keeps its
+/// firing in flight until the test lets it through. Clones are the same
+/// gate.
 #[derive(Debug, Clone, Default)]
 pub struct Gate(Arc<(Mutex<u64>, std::sync::Condvar)>);
 
@@ -75,7 +76,7 @@ impl Gate {
         gate
     }
 
-    /// Waits until the gate lets this body through.
+    /// Waits until the gate lets this call through.
     pub fn wait(&self) {
         let (passes, changed) = &*self.0;
         let mut passes = passes
@@ -91,17 +92,17 @@ impl Gate {
         }
     }
 
-    /// Lets `bodies` more bodies through, those waiting first.
-    pub fn let_through(&self, bodies: u64) {
+    /// Lets `calls` more calls through, those waiting first.
+    pub fn let_through(&self, calls: u64) {
         let (passes, changed) = &*self.0;
         let mut passes = passes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *passes = passes.saturating_add(bodies);
+        *passes = passes.saturating_add(calls);
         changed.notify_all();
     }
 
-    /// Opens the gate, for every body waiting and every one to come.
+    /// Opens the gate, for every call waiting and every one to come.
     pub fn open(&self) {
         self.let_through(u64::MAX);
     }
@@ -837,11 +838,11 @@ pub fn parcel_distribution(_: &Params) -> Result<Net, LoadError> {
 
 /// The Rust runner's state machine behind the transport trait: each
 /// request line goes to [`Owner::handle`], and the transport waits, within
-/// the call, for every body the net launched meanwhile to return (told by
-/// [`Owner::wake_on_return`]) or run out of time, feeding the owner each
-/// return and every tick it asks for, so that a request's lines are all
-/// there by the next `receive`. That drains the returns told since, an
-/// abandoned function's among them, into the owner first.
+/// the call, for every transition function the net launched meanwhile to
+/// return (told by [`Owner::wake_on_return`]) or run out of time, feeding
+/// the owner each return and every tick it asks for, so that a request's
+/// lines are all there by the next `receive`. That drains the returns told
+/// since, an abandoned function's among them, into the owner first.
 pub struct OwnerTransport {
     owner: Mutex<Owner>,
     returns: Mutex<std::sync::mpsc::Receiver<()>>,
@@ -849,9 +850,9 @@ pub struct OwnerTransport {
 }
 
 /// How long past the earliest real-time limit the owner is ticked to fail
-/// a firing out of time, so that a body returning at the edge of its time
-/// comes home for the core to judge rather than racing the tick, as the
-/// runner's replay does.
+/// a firing out of time, so that a transition function returning at the
+/// edge of its time comes home for the core to judge rather than racing the
+/// tick, as the runner's replay does.
 const GRACE: Duration = Duration::from_millis(20);
 
 impl OwnerTransport {
@@ -880,9 +881,9 @@ impl OwnerTransport {
 
 impl OwnerTransport {
     /// Hands `input` to the owner, then a tick while it wants one, and
-    /// while a firing of the loaded net is in flight, its body's return as
-    /// it is told, or a tick once the earliest real-time limit has passed;
-    /// keeping the lines it writes.
+    /// while a firing of the loaded net is in flight, its function's return
+    /// as it is told, or a tick once the earliest real-time limit has
+    /// passed; keeping the lines it writes.
     fn feed(&mut self, input: Input) {
         let owner = self.owner.get_mut().expect("the owner is not poisoned");
         let returns = self.returns.get_mut().expect("the channel is not poisoned");

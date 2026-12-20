@@ -51,7 +51,8 @@ usage: cargo run --example test_server -- [OPTIONS]
   --token TOKEN         the bearer token for the desktop viewer (made up and printed if not given)
   --api-host HOST       localhost (the default) or 127.0.0.1: the API origin the page's policy names
   --cross-site-cookie   the session cookie is SameSite=None; Secure instead of SameSite=Lax
-  --pace-ms MS          the least time a body takes, so that a running net can be followed (200)
+  --pace-ms MS          the least time a transition function takes, so that a running net can be
+                        followed (200)
   --quiet               log the event streams only, not every request
   --outside-api ORIGIN  the API origin of a petritype-server outside the stand-in, for example
                         http://localhost:8000: the page alone is served, its policy naming ORIGIN,

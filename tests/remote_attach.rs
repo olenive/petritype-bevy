@@ -179,7 +179,7 @@ fn the_view_follows_what_the_program_fires() {
     let fired = server.change(|net| net.fire_with(None, Launch::WAIT));
     assert!(
         landed(fired.expect("it launches")),
-        "the body does not fail"
+        "the transition function does not fail"
     );
     wait_for(&mut app, &mut server, "the first tick", move |app| {
         count_in(app, done) == 1
@@ -197,7 +197,7 @@ fn a_view_attached_late_reads_the_state_as_it_is() {
         let fired = server.change(|net| net.fire_with(None, Launch::WAIT));
         assert!(
             landed(fired.expect("it launches")),
-            "the body does not fail"
+            "the transition function does not fail"
         );
     }
     let mut app = attached(&server);
@@ -233,7 +233,10 @@ fn the_view_descends_into_a_net_a_token_holds_and_follows_it() {
     // The world's own ticks first, then one firing inside the machine.
     for _ in 0..3 {
         let step = server.change(|net| net.fire_with(None, Launch::WAIT));
-        assert!(landed(step.expect("it launches")), "the body does not fail");
+        assert!(
+            landed(step.expect("it launches")),
+            "the transition function does not fail"
+        );
     }
     wait_for(&mut app, &mut server, "the first burn", move |app| {
         count_in(app, ash) == 1
@@ -322,7 +325,7 @@ fn the_view_follows_a_hosted_net_through_its_subnet_places() {
         let step = server.change(|net| net.fire_with(None, Launch::WAIT));
         assert!(
             landed(step.expect("it launches")),
-            "no body fails: {firing}, firing {fired}"
+            "no transition function fails: {firing}, firing {fired}"
         );
         wait_for(&mut app, &mut server, "the firing", move |app| {
             told(app, views) == fired

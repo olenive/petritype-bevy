@@ -661,8 +661,9 @@ fn the_hosts_own_events_and_other_nets_are_kept_apart() {
 /// connection and may overtake the stream: it is held until the stream has
 /// brought its launch, then handed over, and the landing that follows on
 /// the stream ends the Fire. The lines reach the viewer in the order a pipe
-/// gives them: the launch, the answer, then the landing of a body on a
-/// thread. A Fire names no transition, so its request has no body.
+/// gives them: the launch, the answer, then the landing of a firing whose
+/// transition function ran on a thread. A Fire names no transition, so its
+/// request has no body.
 #[test]
 fn a_fire_answer_that_overtakes_its_notifications_waits_for_them() {
     let mut rig = Rig::live(python_state(1));
@@ -1065,7 +1066,7 @@ fn a_write_an_encapsulated_net_refuses_with_409_is_that_requests_error_and_chang
 fn net_busy() -> Answer {
     Answer::status(
         503,
-        json!({"detail": "Sixteen requests already wait behind the transition body the net \
+        json!({"detail": "Sixteen requests already wait behind the transition function the net \
                           is running, so this one was not sent. Ask again later.",
                "reason": "net_busy"}),
     )
@@ -1076,7 +1077,7 @@ fn timed_out() -> Answer {
     Answer::status(
         504,
         json!({"detail": "The net did not answer within 15 seconds: it is running a \
-                          transition body.",
+                          transition function.",
                "reason": "timeout"}),
     )
 }
@@ -1218,10 +1219,11 @@ fn after_a_gap_a_busy_net_keeps_the_drawing_and_an_event_ends_the_words_and_the_
 }
 
 /// A `fire` the control plane did not get answered in time, the net busy
-/// with an inline body, is let go: not sent again, and Repeat Fire over.
-/// It goes on, and its launch and landing arrive on the stream as from
-/// outside. One the control plane did not send may be asked again, and
-/// goes: answered at its launch, its launch and landing then on the stream.
+/// with an inline transition function, is let go: not sent again, and
+/// Repeat Fire over. It goes on, and its launch and landing arrive on the
+/// stream as from outside. One the control plane did not send may be asked
+/// again, and goes: answered at its launch, its launch and landing then on
+/// the stream.
 #[test]
 fn a_fire_a_busy_net_did_not_answer_is_let_go_and_its_effect_arrives_on_the_stream() {
     let mut rig = Rig::live(python_state(1));
@@ -1550,8 +1552,8 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
 }
 
 /// Over a relay requests run side by side: a `fire` the net is slow to
-/// answer, busy with an inline body, does not hold up a token fetched after
-/// it.
+/// answer, busy with an inline transition function, does not hold up a
+/// token fetched after it.
 #[test]
 fn a_slow_fire_does_not_hold_up_a_token_fetched_after_it() {
     let mut rig = Rig::live(python_state(1));
