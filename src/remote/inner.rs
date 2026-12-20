@@ -867,7 +867,12 @@ impl RemoteNet {
         if mirror.generation != view.net.mirror.generation {
             view.net.forget_values();
             view.net.forget_answers();
+        } else {
+            self.values_unknown(super::Scope::Inner(id));
         }
+        let Some(view) = self.inner.get_mut(&id) else {
+            return;
+        };
         view.net.install(mirror);
         view.live = true;
         view.sync += 1;

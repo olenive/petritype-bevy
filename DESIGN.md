@@ -322,23 +322,23 @@ What the net process last said, kept equal to it by applying notifications:
   which is what `NetReader` hands `mirror_events` in place of
   `net.drain_events()`; and, for the frame, what the subnets of its subnet
   places did (`SubnetActivity`, §3.12);
-- the `get_token` cache by id, emptied by a state of a new generation,
-  since an id is never reused within one (protocol §2, §4); an answer
-  asked in an earlier generation is dropped, and an id whose `get_token`
-  failed is not asked again in it, or the selection would ask every frame.
-  A `mutated` of a token of the net's own, or that change of a port told by
-  the net on its other side, drops its entry and its failure as the line
-  is heard, whatever the version rule then does with the line, so the
-  inspector says the value is being fetched and the selection reads it
-  again (2026-12-20; the value read before the change stayed); so do an
-  event in a net the token holds and its landing in a nested place. A
-  `get_token` answer names no version, so one whose request was in the
-  air when such a change was heard is not kept, and the token is asked
-  again (2026-12-20; over a relay one read before the change stood as
-  current, the token not being asked while its read was in the air). On
-  a pipe that answer is already the new value, and costs one more read.
-  Open: while a token changes faster than a read of it comes back, its
-  value is never shown;
+- the `get_token` cache by id, and the ids whose `get_token` failed, which
+  are not asked again while that stands, or the selection would ask every
+  frame. An answer asked in an earlier generation is dropped. A change of a
+  token drops its entry and its failure as the line is heard, whatever the
+  version rule then does with the line, so the inspector says the value is
+  being fetched and the selection reads it again: a `mutated` of a token
+  of the net's own, or that change of a port told by the net on its other
+  side, an event in a net the token holds, and its landing in a nested
+  place. Every installed state empties both: in a new generation an id may
+  be another token's (protocol §2, §4), and a state of the same one, read
+  after a gap, says nothing of values while a change may have been among
+  the lines missed (2026-12-20; a value from before a gap stayed). A
+  `get_token` answer names no version, so one whose request was in the air
+  when such a change was heard, or such a state installed, is not kept, and
+  the token is asked again; on a pipe that answer is already the new value,
+  and costs one more read. Open: while a token changes faster than a read
+  of it comes back, its value is never shown;
 - the `distinct` answers by key and the last `query` answer, of this
   generation and the net shown (§3.6).
 

@@ -581,15 +581,15 @@ pub(crate) struct Followed {
     /// The places with a `get_place_tokens` in the air.
     paging: HashSet<PlaceId>,
     /// The `get_token` answers of this generation, each until a change of
-    /// its token is heard.
+    /// its token is heard or a state of the net is installed.
     token_values: HashMap<TokenId, TokenValue>,
     /// The tokens with a `get_token` in the air, each asked once at a time;
     /// a change of one heard meanwhile marks its read
     /// ([`Pending::GetToken`]).
     fetching: HashSet<TokenId>,
     /// The tokens whose `get_token` failed in this generation, which are
-    /// not asked again until a change of the token is heard: the selection
-    /// would otherwise ask every frame.
+    /// not asked again until a change of the token is heard or a state of
+    /// the net is installed: the selection would otherwise ask every frame.
     unfetchable: HashSet<TokenId>,
     /// The tokens whose `get_token` a busy net refused, and when each may
     /// be asked again while it is still busy.
@@ -1394,7 +1394,8 @@ impl RemoteNet {
     }
 
     /// A token's full value, once `get_token` has answered for it in this
-    /// generation of the net shown, until a change of the token is heard.
+    /// generation of the net shown, until a change of the token is heard or
+    /// a state of the net is installed.
     pub fn token_value(&self, token: TokenId) -> Option<&TokenValue> {
         self.canvas().token_value(token)
     }
@@ -2547,7 +2548,10 @@ impl RemoteNet {
     /// one, it replaces the outer mirror wholesale, and while the canvas
     /// reads the loaded net its epoch moves, which rebuilds the view; then
     /// what came for the net while it was read is applied (`held`). A
-    /// refusal drops that, the read asked again later reflecting it.
+    /// refusal drops that, the read asked again later reflecting it. Every
+    /// full value held goes: in a new generation its id may be another
+    /// token's, and a state of the same one says nothing of values
+    /// ([`values_unknown`](RemoteNet::values_unknown)).
     fn on_state(&mut self, id: &str, sent: Option<u64>, outcome: Result<Value, wire::ErrorBody>) {
         if self.outer.awaiting_state.as_deref() != Some(id) {
             debug!("discarded the answer to an earlier get_state");
@@ -2580,6 +2584,8 @@ impl RemoteNet {
             // the next one (protocol §2, §4).
             self.outer.forget_values();
             self.outer.forget_answers();
+        } else {
+            self.values_unknown(Scope::Outer);
         }
         // Whether the net runs: the state's word, if it is at least as new
         // as the one held; otherwise the one held, which a stop heard while
@@ -3137,18 +3143,7 @@ impl RemoteNet {
     /// it is marked, so that its answer is not kept and the token is asked
     /// again ([`on_token`](RemoteNet::on_token)).
     fn value_changed(&mut self, scope: Scope, token: TokenId) {
-        for pending in self.pending.values_mut() {
-            if let Pending::GetToken {
-                scope: asked,
-                token: read,
-                changed,
-                ..
-            } = pending
-                && (*asked, *read) == (scope, token)
-            {
-                *changed = true;
-            }
-        }
+        self.mark_reads(scope, Some(token));
         let Some(net) = self.followed_mut(scope) else {
             return;
         };
@@ -3156,6 +3151,47 @@ impl RemoteNet {
         let failed = net.unfetchable.remove(&token);
         if held || failed {
             self.revision += 1;
+        }
+    }
+
+    /// A whole state of one net was installed in the generation it had:
+    /// read again after a gap in what was heard (a stretch of the stream
+    /// lost, a version skipped, a heartbeat that disagreed), for a busy net
+    /// that refused it, or for a change of the projection. It lists every
+    /// token and says nothing of their full values, and a change of any of
+    /// them may be among the lines not heard. So every value held, and
+    /// every failure to read one, goes, and every read in the air is
+    /// marked, as [`value_changed`](RemoteNet::value_changed) does for one
+    /// token.
+    fn values_unknown(&mut self, scope: Scope) {
+        self.mark_reads(scope, None);
+        let Some(net) = self.followed_mut(scope) else {
+            return;
+        };
+        if !net.token_values.is_empty() || !net.unfetchable.is_empty() {
+            net.token_values.clear();
+            net.unfetchable.clear();
+            self.revision += 1;
+        }
+    }
+
+    /// Marks the `get_token` reads of one net in the air, of `token` or, for
+    /// `None`, of every token, as made before a change of their token: their
+    /// answers are not kept, and the tokens are asked again
+    /// ([`on_token`](RemoteNet::on_token)).
+    fn mark_reads(&mut self, scope: Scope, token: Option<TokenId>) {
+        for pending in self.pending.values_mut() {
+            if let Pending::GetToken {
+                scope: asked,
+                token: read,
+                changed,
+                ..
+            } = pending
+                && *asked == scope
+                && token.is_none_or(|token| token == *read)
+            {
+                *changed = true;
+            }
         }
     }
 
@@ -4051,8 +4087,9 @@ mod tests {
 
     /// A token's full value is forgotten when a change of it is heard, not
     /// when the version rule applies the change: a `mutated` that comes
-    /// while a state is read, and which the state reflects, applies nothing
-    /// once the state is in, and Dan's value from before it still goes.
+    /// while a state is read is kept until the state is in, where it applies
+    /// nothing, the state reflecting it, and Dan's value from before it goes
+    /// as the line is heard, before the state comes.
     #[test]
     fn a_change_heard_while_a_state_is_read_forgets_the_value_though_the_state_reflects_it() {
         use petritype::TokenId;
@@ -4079,6 +4116,9 @@ mod tests {
                                                    "marking_version": 4, "running": false}})
             .to_string(),
         );
+        remote.pump();
+        assert!(!remote.is_live(), "the state is still being read");
+        assert_eq!(remote.token_value(dan), None, "Dan's value from before");
         let mut state = testing::city(3);
         state["marking_version"] = json!(4);
         state["marking"]["places"]["Platform@Depot"]["tokens"][0]["label"] = json!("\"Daniel\"");
@@ -4087,6 +4127,139 @@ mod tests {
         assert!(remote.is_live());
         assert_eq!(remote.marking_version(), 4);
         assert_eq!(remote.token_value(dan), None, "Dan's value from before");
+    }
+
+    /// A state read again within a generation, after a gap in what was
+    /// heard, lists every token and says nothing of their full values, and
+    /// a change of any of them may have been among the lines missed: here
+    /// Dan was renamed at version 4, a line the gap took. Every value held,
+    /// and every failure to read one, goes when the state is in, and each
+    /// token is asked again.
+    #[test]
+    fn a_state_read_after_a_gap_forgets_every_value_and_failure_held() {
+        use petritype::TokenId;
+        let (mut remote, handle) = testing::live_city(3);
+        handle.take_sent();
+        let (bus, dan) = (TokenId::new(1), TokenId::new(2));
+        remote.fetch_token(dan);
+        testing::answer(
+            &handle,
+            json!({"id": "2", "place": "Platform@Depot", "type_name": "String",
+                   "kind": "json", "value": "Dan"}),
+        );
+        remote.pump();
+        remote.fetch_token(bus);
+        let (id, _, _) = handle.sent_requests().pop().expect("the bus is read");
+        handle.take_sent();
+        handle.push(
+            json!({"id": id, "error": {"code": "internal", "message": "not now"}}).to_string(),
+        );
+        remote.pump();
+        assert!(remote.token_value(dan).is_some());
+        assert!(remote.outer.token_unfetchable(bus));
+
+        // The line at 4 is lost: the one at 5 is a gap.
+        handle.push(
+            json!({"method": "added", "params": {"place": "Platform@Depot", "id": "3",
+                                                 "label": "\"Eve\"",
+                                                 "marking_version": 5, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        let sent = handle.sent_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1, "get_state");
+        let mut state = testing::city(3);
+        state["marking_version"] = json!(5);
+        state["marking"]["places"]["Platform@Depot"] = json!({"count": 2, "tokens": [
+            {"id": "2", "label": "\"Daniel\""}, {"id": "3", "label": "\"Eve\""}]});
+        testing::answer(&handle, state);
+        remote.pump();
+        assert!(remote.is_live());
+        assert_eq!(remote.marking_version(), 5);
+        assert_eq!(
+            remote.token_value(dan),
+            None,
+            "Dan's value from before the gap"
+        );
+        assert!(
+            !remote.outer.token_unfetchable(bus),
+            "the bus's failure from before the gap"
+        );
+        remote.fetch_token(dan);
+        remote.fetch_token(bus);
+        let asked: Vec<(String, Value)> = handle
+            .sent_requests()
+            .into_iter()
+            .map(|(_, method, params)| (method, params))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("get_token".to_string(), json!({"id": "2"})),
+                ("get_token".to_string(), json!({"id": "1"}))
+            ]
+        );
+    }
+
+    /// The same for an inner view's net: the canvas shows the bus's cabin,
+    /// whose passenger P1's value is held, and a gap in the cabin's
+    /// versions reads its state again, of the generation it had.
+    #[test]
+    fn an_inner_views_state_read_after_a_gap_forgets_every_value_held() {
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = testing::live_city(2);
+        handle.take_sent();
+        assert!(remote.descend(PlaceId::new(0), TokenId::new(1)));
+        testing::answer(&handle, testing::cabin(2));
+        remote.pump();
+        assert!(remote.canvas_net().is_some());
+        let p1 = TokenId::new(1);
+        remote.fetch_token(p1);
+        let sent = handle.sent_requests();
+        assert_eq!(
+            (sent[0].1.as_str(), &sent[0].2),
+            (
+                "get_token",
+                &json!({"id": "1", "nested_id": testing::CABIN})
+            )
+        );
+        testing::answer(
+            &handle,
+            json!({"id": "1", "place": "Door", "type_name": "String", "kind": "json",
+                   "value": "P1", "path": testing::cabin_path(), "nested_id": testing::CABIN}),
+        );
+        remote.pump();
+        assert!(remote.token_value(p1).is_some());
+
+        // The cabin's line at 6 is lost: the one at 7 is a gap.
+        handle.push(
+            json!({"method": "nested", "params": {
+                "path": testing::cabin_path(), "nested_id": testing::CABIN,
+                "event": {"method": "added", "params": {"place": "Door", "id": "3",
+                                                        "label": "\"P3\"",
+                                                        "marking_version": 7,
+                                                        "running": false}},
+                "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        let sent = handle.sent_requests();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].1.as_str(), &sent[0].2),
+            ("get_state", &json!({"nested_id": testing::CABIN}))
+        );
+        let mut state = testing::cabin(3);
+        state["marking_version"] = json!(7);
+        testing::answer(&handle, state);
+        remote.pump();
+        assert_eq!(remote.marking_version(), 7);
+        assert_eq!(
+            remote.token_value(p1),
+            None,
+            "P1's value from before the gap"
+        );
     }
 
     /// A connection live on `state`, through a scripted transport playing a
@@ -4213,6 +4386,49 @@ mod tests {
                 "Vehicle { name: \"Bus 1\", aboard: 4 }".into()
             ))
         );
+    }
+
+    /// The same for a state read again after a gap: Dan's read is in the
+    /// air when a stretch of the stream is lost, Dan is renamed in it, and
+    /// the state read after the gap comes before the answer read before
+    /// it. That answer is not kept, and Dan is asked again.
+    #[test]
+    fn over_a_relay_a_token_read_in_the_air_when_a_state_after_a_gap_is_in_is_asked_again() {
+        use petritype::TokenId;
+        let (mut remote, handle) = relay_on(testing::city(3));
+        let dan = TokenId::new(2);
+        let answer = |id: &str, name: &str| {
+            handle.push(
+                json!({"id": id, "result": {"id": "2", "place": "Platform@Depot",
+                                            "type_name": "String", "kind": "json",
+                                            "value": name}})
+                .to_string(),
+            );
+        };
+        remote.fetch_token(dan);
+        let first = token_read(&handle, "2");
+        handle.push(json!({"method": "stream_gap", "params": {"reason": "overflow"}}).to_string());
+        remote.pump();
+        let sent = handle.sent_requests();
+        handle.take_sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1, "get_state");
+        let mut state = testing::city(3);
+        state["marking_version"] = json!(4);
+        state["marking"]["places"]["Platform@Depot"]["tokens"][0]["label"] = json!("\"Daniel\"");
+        handle.push(json!({"id": sent[0].0, "result": state}).to_string());
+        answer(&first, "Dan");
+        remote.pump();
+        assert!(remote.is_live());
+        assert_eq!(remote.token_value(dan), None, "read before the gap");
+        let again = token_read(&handle, "2");
+        answer(&again, "Daniel");
+        remote.pump();
+        assert_eq!(
+            remote.token_value(dan),
+            Some(&super::TokenValue::Json(json!("Daniel")))
+        );
+        assert!(handle.sent_requests().is_empty());
     }
 
     /// The first line of code after the doc comment of this file in which a
