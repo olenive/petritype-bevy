@@ -38,6 +38,10 @@ use common::FirePhase;
 /// How much time one `app.update()` takes, as far as the app is concerned.
 const FRAME: Duration = Duration::from_millis(16);
 
+/// How long a test waits for a transition function's return it has let
+/// through before it fails: only a hang outlasts it.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 /// A three-place chain with the handles a test needs to poke it.
 struct Chain {
     net: Net,
@@ -2473,26 +2477,43 @@ fn a_transition_function_returning_after_a_reset_is_discarded() {
 
 /// A step's transition function starts at its launch, and its firing is in
 /// flight while the inputs travel: a reset meanwhile throws it away with
-/// the net, and counts it, whether the function has returned or not.
+/// the net, and counts it, whether the function has returned or not. The
+/// function waits at a gate: open from the start, it has returned before
+/// the reset, its return heard; shut, it returns after the reset, when the
+/// test lets it through, and what it gave lands nowhere.
 #[test]
 fn a_steps_result_held_at_a_reset_is_discarded() {
-    for sleep in [Duration::ZERO, Duration::from_millis(50)] {
-        let build = move || {
-            let mut b = NetBuilder::new();
-            b.resettable();
-            let a = b.place::<u32>("A");
-            let out = b.place::<u32>("B");
-            b.seed(a, [1]);
-            b.transition(
-                "Move",
-                (TakeArc::new(a).named("n"),),
-                (out.named("out").passing_on("n"),),
-                move |n: Lent<u32>| {
-                    std::thread::sleep(sleep);
-                    (n.pass_on(),)
-                },
-            );
-            b.build()
+    for returned_first in [true, false] {
+        let gate = if returned_first {
+            common::Gate::opened()
+        } else {
+            common::Gate::default()
+        };
+        let (tell, heard) = std::sync::mpsc::channel();
+        let build = {
+            let gate = gate.clone();
+            move || {
+                let (gate, tell) = (gate.clone(), tell.clone());
+                let mut b = NetBuilder::new();
+                b.resettable();
+                let a = b.place::<u32>("A");
+                let out = b.place::<u32>("B");
+                b.seed(a, [1]);
+                b.transition(
+                    "Move",
+                    (TakeArc::new(a).named("n"),),
+                    (out.named("out").passing_on("n"),),
+                    move |n: Lent<u32>| {
+                        gate.wait();
+                        (n.pass_on(),)
+                    },
+                );
+                let mut net = b.build()?;
+                net.wake_on_return(move || {
+                    let _ = tell.send(());
+                });
+                Ok::<_, petritype::BuildError>(net)
+            }
         };
         let mut app = headless(build().unwrap());
         app.insert_resource(NetFactory::new(build))
@@ -2504,13 +2525,24 @@ fn a_steps_result_held_at_a_reset_is_discarded() {
         update(&mut app);
         app.world_mut().resource_mut::<Stepper>().request_fire();
         update(&mut app);
-        assert!(matches!(phase(&app), FirePhase::Absorbing(_)), "{sleep:?}");
+        let case = if returned_first {
+            "returned before the reset"
+        } else {
+            "returned after it"
+        };
+        assert!(matches!(phase(&app), FirePhase::Absorbing(_)), "{case}");
+        if returned_first {
+            heard.recv_timeout(PATIENCE).expect("the function returns");
+        }
 
         reset(&mut app);
         update(&mut app);
-        assert_eq!(phase(&app), FirePhase::Ready, "{sleep:?}");
+        assert_eq!(phase(&app), FirePhase::Ready, "{case}");
         assert_eq!(app.world().resource::<Generation>().discarded(), 1);
-        std::thread::sleep(sleep * 2);
+        if !returned_first {
+            gate.open();
+            heard.recv_timeout(PATIENCE).expect("the function returns");
+        }
         for _ in 0..5 {
             update(&mut app);
         }
@@ -2518,7 +2550,7 @@ fn a_steps_result_held_at_a_reset_is_discarded() {
         assert_eq!(
             net.counts(),
             petritype::Counts::default(),
-            "{sleep:?}: nothing here"
+            "{case}: nothing here"
         );
         assert!(net.in_flight().is_empty());
         assert_eq!(app.world().resource::<Generation>().discarded(), 1, "once");

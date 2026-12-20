@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 
 use wire::read_request;
 pub use wire::{
-    Answer, Recorded, filter_route, gap_marker, nested_event, net_event, projection_event,
+    Answer, Hold, Recorded, filter_route, gap_marker, nested_event, net_event, projection_event,
     worker_event,
 };
 
@@ -425,6 +425,9 @@ fn serve(shared: &Shared, connection: TcpStream) {
     state.requests.push(request);
     shared.changed.notify_all();
     drop(state);
+    if let Some(hold) = &answer.hold {
+        hold.wait();
+    }
     thread::sleep(answer.delay);
     write_answer(&connection, &answer);
     let mut state = shared.lock();

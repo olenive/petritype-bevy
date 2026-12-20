@@ -4749,18 +4749,18 @@ mod tests {
     }
 
     /// A net of one transition, `Dry`, which takes the pot on `Rack` and
-    /// puts it on `Shelf`; its transition function sleeps for `runs_for`
-    /// and counts its returns in `returned`, and its real-time limit is
-    /// `limit`. Resettable.
+    /// puts it on `Shelf`; its transition function waits at `gate`, so that
+    /// the test says when it returns, and counts its returns in `returned`,
+    /// and its real-time limit is `limit`, counted in real time. Resettable.
     fn drying(
         limit: std::time::Duration,
-        runs_for: std::time::Duration,
+        gate: &crate::gate::Gate,
         returned: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> petritype::Net {
         use petritype::{Lent, NetBuilder, TakeArc};
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
-        let returned = Arc::clone(returned);
+        let (gate, returned) = (gate.clone(), Arc::clone(returned));
         let mut b = NetBuilder::new();
         b.resettable();
         let rack = b.place::<u32>("Rack");
@@ -4771,7 +4771,7 @@ mod tests {
             (TakeArc::new(rack).named("pot"),),
             (shelf.named("pot").passing_on("pot"),),
             move |pot: Lent<u32>| {
-                std::thread::sleep(runs_for);
+                gate.wait();
                 returned.fetch_add(1, Ordering::SeqCst);
                 (pot.pass_on(),)
             },
@@ -4781,14 +4781,11 @@ mod tests {
     }
 
     /// Updates `app`, napping a millisecond between frames, until `done`
-    /// holds; fails after two seconds.
+    /// holds; fails after [`PATIENCE`], which only a hang outlasts.
     fn update_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
         let started = std::time::Instant::now();
         while !done(app) {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "{what} did not come"
-            );
+            assert!(started.elapsed() < PATIENCE, "{what} did not come");
             app.update();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -4825,7 +4822,9 @@ mod tests {
     /// as any failure is, its pot back on the rack. Until its abandoned
     /// function returns, a step is refused and said on the status line, and
     /// nothing launches; once it returns, the net says so and a step launches
-    /// again. Run twice, so that a timing it depends on would show.
+    /// again. The limit passes by the clock; the function returns when the
+    /// test opens its gate, so nothing else depends on how long a frame
+    /// takes. Run twice.
     #[test]
     fn a_firing_out_of_time_fails_and_no_step_launches_until_its_function_returns() {
         use crate::mirror::NetRes;
@@ -4838,11 +4837,8 @@ mod tests {
         use std::time::Duration;
         for round in 0..2 {
             let returned = Arc::new(AtomicUsize::new(0));
-            let net = drying(
-                Duration::from_millis(20),
-                Duration::from_millis(120),
-                &returned,
-            );
+            let gate = crate::gate::Gate::default();
+            let net = drying(Duration::from_millis(20), &gate, &returned);
             let dry = net.transition_named("Dry").expect("Dry");
             let rack = net.place_named("Rack").expect("Rack");
             let mut app = bar_app_on_net(net, ViewMode::Interactive);
@@ -4912,8 +4908,9 @@ mod tests {
             );
             assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
 
-            // Counted just before it returns: the net notices the return
-            // at a frame after it.
+            // Let through, it returns, counted just before: the net notices
+            // the return at a frame after it.
+            gate.open();
             update_until(&mut app, "the function's return", |app| {
                 returned.load(Ordering::SeqCst) == 1 && abandoned_of(app).is_empty()
             });
@@ -4938,8 +4935,9 @@ mod tests {
     }
 
     /// A reset builds a new net, and a function the old one abandoned
-    /// still keeps it from launching until the function returns; the new
-    /// net's firing ids go on from the old one's.
+    /// still keeps it from launching until the function returns, when the
+    /// test opens the gate it waits at; the new net's firing ids go on from
+    /// the old one's.
     #[test]
     fn a_reset_keeps_the_refusal_while_an_abandoned_function_runs() {
         use crate::mirror::NetRes;
@@ -4952,12 +4950,13 @@ mod tests {
         use std::time::Duration;
         for round in 0..2 {
             let returned = Arc::new(AtomicUsize::new(0));
-            let (limit, runs_for) = (Duration::from_millis(20), Duration::from_millis(120));
-            let mut app = bar_app_on_net(drying(limit, runs_for, &returned), ViewMode::Interactive);
+            let gate = crate::gate::Gate::default();
+            let limit = Duration::from_millis(20);
+            let mut app = bar_app_on_net(drying(limit, &gate, &returned), ViewMode::Interactive);
             app.insert_resource(Executor::Threads);
-            let builds = Arc::clone(&returned);
+            let (builds, built) = (Arc::clone(&returned), gate.clone());
             app.insert_resource(NetFactory::new(move || {
-                Ok::<_, petritype::BuildError>(drying(limit, runs_for, &builds))
+                Ok::<_, petritype::BuildError>(drying(limit, &built, &builds))
             }));
 
             app.world_mut().resource_mut::<Stepper>().request_fire();
@@ -4991,6 +4990,7 @@ mod tests {
                 "round {round}: the refusal is said: {note:?}"
             );
 
+            gate.open();
             update_until(&mut app, "the function's return", |app| {
                 returned.load(Ordering::SeqCst) == 1 && abandoned_of(app).is_empty()
             });

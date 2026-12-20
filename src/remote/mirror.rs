@@ -6632,10 +6632,14 @@ mod tests {
     }
 
     /// A mirror of a net in process keeps how each transition's function
-    /// runs and its limit, and the functions the net abandoned.
+    /// runs and its limit, and the functions the net abandoned: `Dry`'s,
+    /// out of time by the clock, waits at a gate the test opens once it has
+    /// read the mirror.
     #[test]
     fn a_net_in_process_is_read_with_its_limits_and_abandoned_functions() {
         use petritype::{Lent, NetBuilder, TakeArc};
+        let gate = crate::gate::Gate::default();
+        let held = gate.clone();
         let mut b = NetBuilder::new();
         let rack = b.place::<u32>("Rack");
         let shelf = b.place::<u32>("Shelf");
@@ -6645,8 +6649,8 @@ mod tests {
                 "Dry",
                 (TakeArc::new(rack).named("pot"),),
                 (shelf.named("pot").passing_on("pot"),),
-                |pot: Lent<u32>| {
-                    std::thread::sleep(Duration::from_millis(60));
+                move |pot: Lent<u32>| {
+                    held.wait();
                     (pot.pass_on(),)
                 },
             )
@@ -6707,6 +6711,7 @@ mod tests {
             }],
             "why, and when its firing was launched"
         );
+        gate.open();
     }
 
     /// `T` taking from `A` and reading from `B` into `C`, and `U` taking

@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use common::*;
 use control_plane::{
-    Answer, ControlPlane, EventStream, Recorded, filter_route, gap_marker, nested_event, net_event,
-    projection_event, worker_event,
+    Answer, ControlPlane, EventStream, Hold, Recorded, filter_route, gap_marker, nested_event,
+    net_event, projection_event, worker_event,
 };
 use petritype::control::{Action, ControlKind, Value as ControlValue};
 use petritype::{Filter, Parameter, Query};
@@ -1306,20 +1306,21 @@ fn a_start_a_busy_net_did_not_answer_goes_on_and_one_not_sent_leaves_the_mode() 
 /// `start`, running at the version it started at. Older news may not say
 /// the net runs after the stream said it stopped: the viewer shows stopped,
 /// and the next press of Activate sends `start`. Until 2026-11-25 the answer
-/// said running, for as long as nothing more came.
+/// said running, for as long as nothing more came. The answer is held until
+/// the viewer has heard the run's end.
 #[test]
 fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_starts_again() {
     let mut rig = Rig::live(python_state(1));
     let start = net_path("/execution/start");
+    let hold = Hold::default();
     rig.cp.on(
         "POST",
         &start,
-        Answer::ok(json!({"status": "started", "marking_version": 0, "running": true}))
-            .after(Duration::from_millis(300)),
+        Answer::ok(json!({"status": "started", "marking_version": 0, "running": true})).held(&hold),
     );
     *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
     rig.wait_request("the start", |r| r.is("POST", &start));
-    // The run, and its end, while the answer is on its way.
+    // The run, and its end, while the answer is held.
     rig.event(
         "launched",
         json!({"firing": 1, "transition": "Sort",
@@ -1331,8 +1332,16 @@ fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_
         json!({"reason": "no_enabled_transitions", "marking_version": 1, "running": false}),
     );
     let lines = rig.lines.clone();
+    rig.wait("the run's end", |_| {
+        lines.notification_at("execution_stopped").is_some()
+    });
+    hold.open();
     let id = lines.id_of("start");
     rig.wait("the start's answer", |_| lines.answer_at(&id).is_some());
+    assert!(
+        lines.answer_at(&id) > lines.notification_at("execution_stopped"),
+        "the answer after the run's end"
+    );
     idle(&mut rig.app, 10);
     assert!(!remote(&rig.app).running(), "the run has ended");
     assert_eq!(mode(&rig.app), RunMode::Idle);
@@ -1436,16 +1445,18 @@ fn a_dropped_stream_reconnects_from_its_cursor_and_a_gap_refetches() {
 /// Over a relay the stream can bring an event the worker made after it read
 /// a state ahead of that read's answer. It is kept, and applied once the
 /// state is in; one the state reflects applies nothing. Until 2026-11-25 it
-/// was dropped, and the viewer stayed behind until the net next moved.
+/// was dropped, and the viewer stayed behind until the net next moved. The
+/// answer is held until the viewer has heard both events.
 #[test]
 fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_once_it_is_in() {
     let mut rig = Rig::live(python_state(1));
     let state = net_path("/execution/state");
-    // The read after the reconnect is answered at version 1, slowly.
+    // The read after the reconnect is answered at version 1, once let go.
+    let hold = Hold::default();
     rig.cp.on(
         "GET",
         &state,
-        Answer::ok(python_state_with(1, 1, 2..=7, 6)).after(Duration::from_millis(400)),
+        Answer::ok(python_state_with(1, 1, 2..=7, 6)).held(&hold),
     );
     rig.stream.close();
     rig.stream = rig.cp.wait_stream(1);
@@ -1457,6 +1468,17 @@ fn an_event_made_after_the_state_was_read_that_overtakes_its_answer_is_applied_o
     // the stream before the answer.
     rig.event("launched", launched(1, 1, 1));
     rig.event("launched", launched(2, 2, 2));
+    let lines = rig.lines.clone();
+    rig.wait("both launches", |_| {
+        lines
+            .methods_received()
+            .iter()
+            .filter(|method| *method == "launched")
+            .count()
+            == 2
+    });
+    assert_eq!(phase(&rig.app), Phase::Syncing, "the state is still read");
+    hold.open();
     rig.wait("the state and the newer launch", |app| {
         phase(app) == Phase::Live && sync(app) == 2 && version(app) == 2
     });
@@ -1553,14 +1575,16 @@ fn a_capped_place_pages_by_its_route_and_names_are_encoded_in_paths() {
 
 /// Over a relay requests run side by side: a `fire` the net is slow to
 /// answer, busy with an inline transition function, does not hold up a
-/// token fetched after it.
+/// token fetched after it. The fire's answer is held until the token's has
+/// come.
 #[test]
 fn a_slow_fire_does_not_hold_up_a_token_fetched_after_it() {
     let mut rig = Rig::live(python_state(1));
+    let hold = Hold::default();
     rig.cp.on(
         "POST",
         &net_path("/execution/fire"),
-        fire_answer(&[], 0).after(Duration::from_secs(1)),
+        fire_answer(&[], 0).held(&hold),
     );
     rig.cp.on(
         "GET",
@@ -1581,8 +1605,17 @@ fn a_slow_fire_does_not_hold_up_a_token_fetched_after_it() {
             token: token(1),
         },
     );
-    rig.wait("both answers", |app| {
-        remote(app).token_value(token(1)).is_some() && fire_phase(app) == FirePhase::Ready
+    rig.wait("the token's answer", |app| {
+        remote(app).token_value(token(1)).is_some()
+    });
+    assert_eq!(
+        rig.lines.answer_at(&rig.lines.id_of("fire")),
+        None,
+        "the Fire is held"
+    );
+    hold.open();
+    rig.wait("the Fire's answer", |app| {
+        fire_phase(app) == FirePhase::Ready
     });
     let fire = rig
         .lines

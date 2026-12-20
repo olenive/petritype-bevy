@@ -3975,13 +3975,16 @@ mod tests {
     /// A press refused while a function the engine abandoned has not
     /// returned is answered with the protocol's code, as a remote net answers it, and
     /// the reader lists the firing as abandoned until the function returns.
+    /// The limit passes by the clock; the function returns when the test
+    /// opens the gate it waits at.
     #[test]
     fn a_press_refused_while_a_function_runs_is_answered_with_the_protocols_code() {
         use petritype::control::Control;
         use petritype::{Lent, NetBuilder, TakeArc};
         use std::sync::mpsc;
 
-        let (returned, home) = mpsc::channel();
+        let gate = crate::gate::Gate::default();
+        let held = gate.clone();
         let mut b = NetBuilder::new();
         let rack = b.place::<u32>("Rack");
         let shelf = b.place::<u32>("Shelf");
@@ -3992,8 +3995,7 @@ mod tests {
                 (TakeArc::new(rack).named("pot"),),
                 (shelf.named("pot").passing_on("pot"),),
                 move |pot: Lent<u32>| {
-                    std::thread::sleep(Duration::from_millis(80));
-                    let _ = returned.send(());
+                    held.wait();
                     (pot.pass_on(),)
                 },
             )
@@ -4001,6 +4003,10 @@ mod tests {
             .id();
         b.control(Control::fire("dry", "Dry", dry));
         let mut net = b.build().expect("the net builds");
+        let (returned, home) = mpsc::channel();
+        net.wake_on_return(move || {
+            let _ = returned.send(());
+        });
         let fired = net
             .fire_with(dry, petritype::Launch::WAIT)
             .expect("Dry launches")
@@ -4035,16 +4041,16 @@ mod tests {
             "\"Dry\" has not returned: it was abandoned when its firing ran out of time"
         )));
 
-        // Told just before it returns: the net notices the return at its
-        // next call after it.
-        home.recv_timeout(Duration::from_secs(2))
+        // Let through, it returns, and its return wakes the test: the net
+        // notices it at its next call.
+        gate.open();
+        home.recv_timeout(Duration::from_secs(20))
             .expect("the function returns");
-        let started = std::time::Instant::now();
-        while !NetView::of_local(&net).abandoned().is_empty() {
-            assert!(started.elapsed() < Duration::from_secs(2), "it returned");
-            std::thread::sleep(Duration::from_millis(1));
-            net.catch_up();
-        }
+        net.catch_up();
+        assert!(
+            NetView::of_local(&net).abandoned().is_empty(),
+            "it returned"
+        );
     }
 
     /// A net in process tells its firable transitions as a reader does:
@@ -5198,7 +5204,9 @@ mod tests {
             met.push(NetError::from(net.priority_of(odd).expect_err("no number")));
 
             // Jam's function fails; Dawdle's outlives its time limit, and
-            // goes on running.
+            // goes on running until it is let through its gate.
+            let gate = crate::gate::Gate::default();
+            let held = gate.clone();
             let mut b = NetBuilder::new();
             let jams = b.place::<u32>("Jams");
             let pots = b.place::<u32>("Pots");
@@ -5217,7 +5225,7 @@ mod tests {
                     "Dawdle",
                     (TakeArc::new(pots).named("pot"),),
                     (),
-                    |_: Lent<u32>| std::thread::sleep(Duration::from_millis(300)),
+                    move |_: Lent<u32>| held.wait(),
                 )
                 .real_time_limit(Duration::from_millis(5))
                 .id();
@@ -5239,6 +5247,7 @@ mod tests {
                 net.fire(dawdle)
                     .expect_err("Dawdle's function has not returned"),
             );
+            gate.open();
 
             // Rise is due 300 seconds after it is enabled, on a clock that
             // stands still.

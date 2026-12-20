@@ -11,6 +11,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -119,13 +120,16 @@ pub fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// How a route is answered: a status and a JSON body, after a delay.
+/// How a route is answered: a status and a JSON body, once its hold is
+/// open, after a delay.
 #[derive(Debug, Clone)]
 pub struct Answer {
     /// The status code.
     pub status: u16,
     /// The JSON body.
     pub body: Value,
+    /// What the answer waits for before it is written, if anything.
+    pub hold: Option<Hold>,
     /// How long to wait before answering.
     pub delay: Duration,
 }
@@ -141,6 +145,7 @@ impl Answer {
         Self {
             status,
             body,
+            hold: None,
             delay: Duration::ZERO,
         }
     }
@@ -148,6 +153,37 @@ impl Answer {
     /// The same answer, `delay` later.
     pub fn after(self, delay: Duration) -> Self {
         Self { delay, ..self }
+    }
+
+    /// The same answer, written only once `hold` is open: the test says
+    /// when it comes, whatever else takes how long.
+    pub fn held(self, hold: &Hold) -> Self {
+        Self {
+            hold: Some(hold.clone()),
+            ..self
+        }
+    }
+}
+
+/// Shut until the test opens it; clones are the same hold.
+#[derive(Debug, Clone, Default)]
+pub struct Hold(Arc<(Mutex<bool>, Condvar)>);
+
+impl Hold {
+    /// Opens it, for every answer waiting at it and every one to come.
+    pub fn open(&self) {
+        let (open, changed) = &*self.0;
+        *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        changed.notify_all();
+    }
+
+    /// Waits until it is open.
+    pub fn wait(&self) {
+        let (open, changed) = &*self.0;
+        let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = changed.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
