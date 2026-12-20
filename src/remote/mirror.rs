@@ -2526,6 +2526,14 @@ impl Mirror {
         self.carriers.get(nested_id).map(|&(_, token)| token)
     }
 
+    /// The token of this net's own that the mirror knows to hold the inner
+    /// net `nested_id`: none for a token at a port of one of its subnet
+    /// places, whose id is its subnet's (protocol §12.7).
+    pub(crate) fn own_carrier(&self, nested_id: &str) -> Option<TokenId> {
+        let &(place, token) = self.carriers.get(nested_id)?;
+        self.owner(place).is_none().then_some(token)
+    }
+
     /// Keeps the count of the inner net `nested_id` from one of its events,
     /// if a token the mirror knows holds it (DESIGN §3.5), or if it is the
     /// subnet of one of this net's subnet places (§3.12), by the rule of

@@ -329,8 +329,10 @@ What the net process last said, kept equal to it by applying notifications:
   version rule then does with the line, so the inspector says the value is
   being fetched and the selection reads it again: a `mutated` of a token
   of the net's own, or that change of a port told by the net on its other
-  side, an event in a net the token holds, and its landing in a nested
-  place. Every installed state empties both: in a new generation an id may
+  side, an event in a net the token holds (while a state of the token's
+  net is read too, for the holder the mirror knew; 2026-12-20, it stayed
+  then), and its landing in a nested place. Every installed state empties
+  both: in a new generation an id may
   be another token's (protocol §2, §4), and a state of the same one, read
   after a gap, says nothing of values while a change may have been among
   the lines missed (2026-12-20; a value from before a gap stayed). A
