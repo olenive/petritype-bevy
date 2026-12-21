@@ -24,6 +24,8 @@ use petritype::{
     WaitingHolder,
 };
 
+use crate::reader::local_template;
+
 /// How text for people names a net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Named {
@@ -47,7 +49,7 @@ impl Named {
             return Named::InProcess;
         }
         Named::Inner {
-            template: net.template().map(str::to_owned),
+            template: local_template(net),
             nested_id: net.id(),
         }
     }
@@ -68,11 +70,7 @@ impl Named {
             Some(id) if id == outer.id() => Named::InProcess,
             Some(id) => match way_to(outer, id) {
                 Some(way) => Named::Inner {
-                    template: way
-                        .last()
-                        .and_then(|net| net.template())
-                        .map(str::to_owned)
-                        .or(template),
+                    template: way.last().and_then(|net| local_template(net)).or(template),
                     nested_id: id,
                 },
                 None => Named::NotLoaded { template },
@@ -254,9 +252,7 @@ fn renamed(words: &str, nets: &[(&str, &Net)], outer: NetId) -> String {
     let mut said = String::with_capacity(words.len());
     let mut rest = words;
     for (lead, net) in nets {
-        let core = net
-            .template()
-            .map_or_else(|| format!("{:?}", net.id()), str::to_owned);
+        let core = local_template(net).unwrap_or_else(|| format!("{:?}", net.id()));
         let written = format!("{lead}net {core:?}");
         let Some(at) = rest.find(&written) else {
             break;
@@ -436,7 +432,8 @@ fn filled(text: &str, names: &[String]) -> String {
     said
 }
 
-#[cfg(test)]
+// With `serde`, which the templates these tests build nets by need.
+#[cfg(all(test, feature = "serde"))]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Receiver;
