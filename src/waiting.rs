@@ -40,7 +40,7 @@ pub(crate) enum WaitReason {
     /// token`.
     FreeToken,
     /// Firable, its tokens free, and its transition function does not fit
-    /// the capacity in threads until a function on a thread returns:
+    /// the thread limit until a function on a thread returns:
     /// `waiting for a thread`.
     Thread,
     /// Its priority function failed, which makes it not firable and holds
@@ -131,7 +131,7 @@ pub(crate) struct Ready {
     /// one that is not firable is outranked, as the library says, unless
     /// its priority function failed; one that is firable waits for a free
     /// token while every token it fits is in use, or for a thread while its
-    /// transition function does not fit the capacity in threads.
+    /// transition function does not fit the thread limit.
     pub(crate) waiting: HashMap<TransitionId, WaitReason>,
     /// The enabled transitions whose priority function failed: not
     /// firable, and no wait.
@@ -219,15 +219,15 @@ mod tests {
             .collect()
     }
 
-    /// A firable transition whose function does not fit the capacity in
-    /// threads, its tokens free, is drawn waiting, and waits for a thread,
-    /// as the library says; the capacity, the cap and what is in use, is
-    /// read as the inspector shows it. Once the function on the thread has
+    /// A firable transition whose function does not fit the thread limit,
+    /// its tokens free, is drawn waiting, and waits for a thread, as the
+    /// library says; the thread limit and what of it is in use are read as
+    /// the inspector shows them. Once the function on the thread has
     /// landed, it is lit again.
     #[test]
-    fn a_transition_whose_function_does_not_fit_the_capacity_waits_for_a_thread() {
+    fn a_transition_whose_function_does_not_fit_the_thread_limit_waits_for_a_thread() {
         // Hold's transition function waits at the gate, on the one thread
-        // of the capacity.
+        // the thread limit allows.
         let gate = crate::gate::Gate::default();
         let holding = gate.clone();
         let mut b = NetBuilder::new();
@@ -273,10 +273,10 @@ mod tests {
             reason(&view, other).map(|why| why.to_string()).as_deref(),
             Some("waiting for a thread")
         );
-        let capacity = view.capacity().expect("a net in process says it");
-        assert_eq!(capacity, crate::reader::Capacity::new(1, vec![(1, 1)]));
+        let threads = view.thread_limit().expect("a net in process says it");
+        assert_eq!(threads, crate::reader::ThreadLimit::new(1, vec![(1, 1)]));
         assert_eq!(
-            crate::inspector::capacity_rows(&capacity),
+            crate::inspector::thread_limit_rows(&threads),
             [
                 "threads: 1 of 1 in use",
                 "functions on threads: 1 at 1 per thread"
@@ -291,7 +291,7 @@ mod tests {
         assert!(ready.waiting.is_empty(), "{:?}", ready.waiting);
         assert!(ready.firable.contains(&other));
         assert_eq!(
-            crate::inspector::capacity_rows(&view.capacity().expect("said")),
+            crate::inspector::thread_limit_rows(&view.thread_limit().expect("said")),
             ["threads: 0 of 1 in use"]
         );
     }
@@ -574,7 +574,7 @@ mod tests {
             "marking": {"places": marking},
             "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -655,8 +655,8 @@ mod tests {
             ]
         );
 
-        // A firable transition whose function does not fit the capacity in
-        // threads, as the wire tells it.
+        // A firable transition whose function does not fit the thread
+        // limit, as the wire tells it.
         let mut for_a_thread = told(true, false, true, None);
         for_a_thread["waiting_for_thread"] = json!(true);
         let (drawn, said) = reasons(state(

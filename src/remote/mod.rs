@@ -2919,7 +2919,7 @@ impl RemoteNet {
             }
             Notification::Enabled {
                 transitions,
-                capacity,
+                threads,
                 marking_version,
                 ..
             } => {
@@ -2927,13 +2927,13 @@ impl RemoteNet {
                     let held = Held::Enabled {
                         version: marking_version,
                         transitions,
-                        capacity,
+                        threads,
                     };
                     self.hold(Scope::Outer, held);
                 } else {
                     self.outer
                         .mirror
-                        .apply_enabled(&transitions, capacity.as_ref());
+                        .apply_enabled(&transitions, threads.as_ref());
                 }
             }
             Notification::Clock {
@@ -3913,7 +3913,7 @@ pub(crate) mod testing {
                 "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"Dan\""}]},
             }},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -3945,7 +3945,7 @@ pub(crate) mod testing {
             "transitions": {},
             "marking": {"places": {"Door": {"count": door, "tokens": tokens}}},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -3983,7 +3983,7 @@ pub(crate) mod testing {
                 "Sky": {"count": 0, "tokens": []},
             }},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 

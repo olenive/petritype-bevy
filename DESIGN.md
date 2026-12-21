@@ -2674,10 +2674,10 @@ either in a shape the runners refuse.
   what outranks it (§3.20); `outranked by Dismiss (priority 1)`, naming
   the transition the library names in its refusal,
   `waiting for a free token`, or `waiting for a thread` (firable, its
-  tokens free, its transition function not fitting the capacity in
-  threads: `Net::is_waiting_for_thread`, or the wire's
-  `waiting_for_thread`). The inspector's overview shows the capacity, the
-  cap and what is in use. Not taken: a look per reason, which would need a
+  tokens free, its transition function not fitting the thread limit:
+  `Net::is_waiting_for_thread`, or the wire's `waiting_for_thread`). The
+  inspector's overview shows the thread limit and what is in use, read
+  from a state's and an `enabled`'s `threads`. Not taken: a look per reason, which would need a
   legend.
 - **Who outranks** is the library's answer (`Net::outranked_by`, or the
   wire's `outranked_by`): the first firable transition at the highest
@@ -3121,7 +3121,7 @@ every frame as a Fire does, and after a firing of the net's own launches a
 maximal step of the net's own transitions, `Net::step`; a firing inside is
 that frame's, where the core's concurrent driver launches the inner nets'
 firings beside the net's own (still to decide). Both are held to the
-capacity in threads, 16 by default. It goes idle when nothing
+thread limit, 16 by default. It goes idle when nothing
 fires and nothing is in flight. Either mode goes idle on a failed firing,
 whichever call of the net ended it, which the net would choose again, and
 with a warning on a choice that cannot be made (a priority that is not a

@@ -18,8 +18,8 @@ mod common;
 use common::*;
 use petritype::control::{Action, Value as ControlValue};
 use petritype_bevy::{
-    Capacity, FiringStats, Layout, LayoutRes, NetEvents, PlaceState, PlaceView, PressAnswer,
-    PressStatus, ResetNet, RunMode, Stepper, ToBevy, TokenValue, Tween, ViewMode,
+    FiringStats, Layout, LayoutRes, NetEvents, PlaceState, PlaceView, PressAnswer, PressStatus,
+    ResetNet, RunMode, Stepper, ThreadLimit, ToBevy, TokenValue, Tween, ViewMode,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -1165,9 +1165,9 @@ fn a_step_before_the_connection_is_live_sends_nothing() {
     assert_eq!(fire_phase(&app), FirePhase::Ready);
 }
 
-// ----- the capacity in threads ---------------------------------------------------------
+// ----- the thread limit ----------------------------------------------------------------
 
-/// The conformance net on a capacity of one thread, Stage's transition
+/// The conformance net on a thread limit of one, Stage's transition
 /// function taking half of one (`per_thread` 2, auto-concurrency 2), read
 /// as Sort fired twice and Stage launched on both parcels (firings 3 and
 /// 4): Stage's two calls fill the thread, and Sort, firable, waits for a
@@ -1189,14 +1189,14 @@ fn sort_waiting_for_a_thread() -> Value {
         "counts": counts(2, 0)});
     state["progress"] = json!({"counts": counts(4, 2), "last_landed": "Sort",
                                "last_progress_at": "2026-12-08T10:00:00Z"});
-    state["capacity"] = json!({"threads": 1, "in_use": [[2, 2]]});
+    state["threads"] = json!({"limit": 1, "in_use": [[2, 2]]});
     state
 }
 
-/// An `enabled` at `version` with `transitions`' entries and the capacity
-/// of one thread with `in_use` in use.
+/// An `enabled` at `version` with `transitions`' entries and the thread
+/// limit of one with `in_use` in use.
 fn enabled_with(version: u64, transitions: Value, in_use: Value) -> Value {
-    json!({"transitions": transitions, "capacity": {"threads": 1, "in_use": in_use},
+    json!({"transitions": transitions, "threads": {"limit": 1, "in_use": in_use},
            "marking_version": version, "running": false})
 }
 
@@ -1217,11 +1217,11 @@ fn stage_landed(version: u64, firing: u64, made: u64, from: u64) -> Value {
 
 /// A transition the wire says waits for a thread, first in the state and
 /// then by an `enabled` entry, is drawn waiting, waiting for a thread and
-/// not for a token, while firable. The capacity is read from the state and
-/// from each `enabled` that carries it, one whose `transitions` is empty
-/// among them.
+/// not for a token, while firable. The thread limit and the threads in use
+/// are read from the state's `threads` and from each `enabled` that carries
+/// them, one whose `transitions` is empty among them.
 #[test]
-fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read() {
+fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_thread_limit_is_read() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
     connect(
         &mut app,
@@ -1230,7 +1230,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         python_load(1),
         sort_waiting_for_a_thread(),
     );
-    let capacity = |app: &mut App| read(app, |view| view.capacity());
+    let threads = |app: &mut App| read(app, |view| view.thread_limit());
     let waits = |app: &mut App| {
         read(app, |view| {
             (
@@ -1244,7 +1244,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Waiting);
     assert_eq!(waits(&mut app), (true, false), "for a thread, not a token");
     assert_eq!(read(&mut app, |view| view.firable()), [SORT]);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(2, 2)])));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, vec![(2, 2)])));
 
     // One of Stage's calls returns: half the thread is free, which Sort's
     // function does not fit. No entry changed, so `transitions` is empty.
@@ -1255,7 +1255,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         enabled_with(7, json!({}), json!([[2, 1]])),
     );
     update(&mut app);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(2, 1)])));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, vec![(2, 1)])));
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Waiting);
     assert_eq!(waits(&mut app), (true, false));
 
@@ -1271,7 +1271,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         ),
     );
     update(&mut app);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, Vec::new())));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, Vec::new())));
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Enabled);
     assert_eq!(waits(&mut app), (false, false));
 
@@ -1295,7 +1295,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         ),
     );
     update(&mut app);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(1, 1)])));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, vec![(1, 1)])));
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Waiting);
     assert_eq!(waits(&mut app), (true, false));
     assert_eq!(

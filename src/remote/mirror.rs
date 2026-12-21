@@ -44,10 +44,10 @@ use super::PathStep;
 use super::wire::{self, Enabling, NetRef, Notification, PlaceName, PlaceTokens, State};
 use crate::clock::{LaunchTime, NetClock};
 use crate::reader::{
-    AbandonedFiring, ArcSummary, BetweenTries, Capacity, ControlInfo, FilterSummary, FiringLimits,
+    AbandonedFiring, ArcSummary, BetweenTries, ControlInfo, FilterSummary, FiringLimits,
     GuardSummary, HeldBackSummary, HoldingSummary, KeySummary, LeftBehindSummary, LimitPlace,
     LimitSummary, PlaceSummary, PrioritySummary, ReachSummary, RoomReservedSummary, SubnetActivity,
-    TieBreakSummary, TransitionSummary,
+    ThreadLimit, TieBreakSummary, TransitionSummary,
 };
 use crate::view::InputDoes;
 use crate::waiting::Outranker;
@@ -294,7 +294,7 @@ pub(crate) struct RemoteTransition {
     /// that names it.
     pub(crate) firable: bool,
     /// Whether it is firable, its tokens free, and its transition function
-    /// does not fit the capacity in threads: as the state gave it, set
+    /// does not fit the thread limit: as the state gave it, set
     /// since by each `enabled` that names it.
     pub(crate) waiting_for_thread: bool,
     /// What holds it back by priority, as the library names it: as the
@@ -859,10 +859,10 @@ pub(crate) struct Mirror {
     /// have not returned: as the last state gave them, less those told returned
     /// since (protocol §5, §6.3).
     pub(crate) abandoned: Vec<AbandonedFiring>,
-    /// The capacity in threads and what of it is in use: as the last state
-    /// gave it, set since by each `enabled` that carries it; `None` before
-    /// a state.
-    pub(crate) capacity: Option<Capacity>,
+    /// The thread limit and the threads in use: as the last state gave
+    /// them, set since by each `enabled` that carries them; `None` before a
+    /// state.
+    pub(crate) threads: Option<ThreadLimit>,
     /// The clock the net goes by, its tree's: as the last state gave it,
     /// set since by each `clock` that names it, or read from a net in
     /// process; `None` before a state, or for one whose reading does not
@@ -1208,7 +1208,7 @@ impl Mirror {
             });
         }
         mirror.abandoned = mirror.abandoned_of(&state.abandoned);
-        mirror.capacity = Some(capacity_of(&state.capacity));
+        mirror.threads = Some(thread_limit_of(&state.threads));
         mirror.controls = state
             .topology
             .controls
@@ -1633,7 +1633,7 @@ impl Mirror {
             .iter()
             .map(AbandonedFiring::of_local)
             .collect();
-        mirror.capacity = Some(Capacity::of_net(net));
+        mirror.threads = Some(ThreadLimit::of_net(net));
         mirror.enabled = net.enabled().into_iter().collect();
         mirror.arcs = net.arcs().filter_map(ArcSummary::of).collect();
         mirror.controls = ControlInfo::of_net(net);
@@ -2632,15 +2632,16 @@ impl Mirror {
     /// names takes the degree, the waiting, the firable, what outranks it
     /// and whether its priority failed as it says, and is enabled while
     /// either of the first two is said; one it does not name keeps what it
-    /// had. A name the net does not have is passed over. The
-    /// capacity, when it came with them, replaces the one kept.
+    /// had. A name the net does not have is passed over. The thread
+    /// limit and the threads in use, when they came with them, replace
+    /// those kept.
     pub(crate) fn apply_enabled(
         &mut self,
         changes: &BTreeMap<String, Enabling>,
-        capacity: Option<&wire::Capacity>,
+        threads: Option<&wire::ThreadLimit>,
     ) {
-        if let Some(capacity) = capacity {
-            self.capacity = Some(capacity_of(capacity));
+        if let Some(threads) = threads {
+            self.threads = Some(thread_limit_of(threads));
         }
         for (name, told) in changes {
             let Some(&id) = self.transition_ids.get(name) else {
@@ -4131,9 +4132,9 @@ impl Mirror {
     /// moved.
     pub(crate) fn reconcile(&mut self, state: &State) -> bool {
         let abandoned = self.abandoned_of(&state.abandoned);
-        let capacity = Some(capacity_of(&state.capacity));
-        let mut moved = abandoned != self.abandoned || capacity != self.capacity;
-        self.capacity = capacity;
+        let threads = Some(thread_limit_of(&state.threads));
+        let mut moved = abandoned != self.abandoned || threads != self.threads;
+        self.threads = threads;
         self.abandoned = abandoned;
         let names: Vec<String> = self
             .places
@@ -4385,11 +4386,11 @@ pub(crate) fn net_clock(told: &wire::Clock, now: std::time::SystemTime) -> Optio
     })
 }
 
-/// The capacity a state or an `enabled` told, in the viewer's terms: a
+/// The thread limit a state or an `enabled` told, in the viewer's terms: a
 /// `per_thread` too large for the viewer is kept at the largest it holds.
-fn capacity_of(told: &wire::Capacity) -> Capacity {
-    Capacity::new(
-        told.threads,
+fn thread_limit_of(told: &wire::ThreadLimit) -> ThreadLimit {
+    ThreadLimit::new(
+        told.limit,
         told.in_use
             .iter()
             .map(|&(per_thread, calls)| (u32::try_from(per_thread).unwrap_or(u32::MAX), calls))
@@ -4643,7 +4644,7 @@ mod tests {
                 "transitions": {},
                 "marking": {"places": {"A": {"count": 2, "tokens": [
                     {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
-                "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
@@ -4656,7 +4657,7 @@ mod tests {
             "protocol_version": 4, "runtime": "rust", "net": net, "generation": 1,
             "marking_version": version, "running": false,
             "topology": topology, "transitions": {}, "marking": {"places": marking},
-            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -6092,7 +6093,7 @@ mod tests {
                     {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
                 "progress": {"counts": {"reserved": 5, "launched": 5, "landed": 4, "failed": 1},
                              "last_landed": "U", "last_progress_at": "2026-12-06T10:00:00Z"},
-                "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
@@ -6181,7 +6182,7 @@ mod tests {
                            "launched_at": "2026-12-08T10:00:00.000Z"},
                           {"firing": 9, "transition": "Gone", "kind": "timed_out",
                            "launched_at": "2026-12-08T10:00:00.000Z"}],
-            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let state: State = wire::decode("get_state", whole.clone()).expect("the state reads");
         let mut mirror = Mirror::from_state(state).expect("the mirror builds");
@@ -6298,7 +6299,7 @@ mod tests {
                                "launched_at": "2026-12-08T10:00:00.000Z"},
                               {"firing": 4, "transition": "T", "kind": "timed_out",
                                "launched_at": "2026-12-08T10:00:00.000Z"}],
-                "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
@@ -6374,7 +6375,7 @@ mod tests {
                         {"id": "1", "label": "one"}]}}},
                     "progress": no_progress(),
                     "abandoned": abandoned,
-                    "capacity": {"threads": 4, "in_use": []},
+                    "threads": {"limit": 4, "in_use": []},
                     "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
                 }),
             )
@@ -6449,7 +6450,7 @@ mod tests {
                                    "B": {"count": 1, "tokens": [{"id": "2", "label": "two"}]}}},
             "progress": no_progress(),
             "abandoned": [],
-            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let state: State = wire::decode("get_state", whole).expect("the state reads");
         let mut mirror = Mirror::from_state(state).expect("the mirror builds");
@@ -6601,7 +6602,7 @@ mod tests {
             "marking": {"places": {}},
             "progress": {"counts": {"reserved": 1, "launched": 1, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         for field in ["auto_concurrency", "priority"] {
             let mut bare = whole.clone();

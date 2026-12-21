@@ -757,7 +757,7 @@ pub fn python_state_with(
         }},
         "progress": {"counts": zero, "last_landed": null,
                      "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         "an_extra_field": {"ignored": true},
     })
 }

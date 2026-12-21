@@ -1493,7 +1493,7 @@ mod tests {
                 "Waiting": {"count": 0, "tokens": []},
                 "Passed": {"count": 0, "tokens": []},
             }},
-            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -2909,7 +2909,7 @@ mod tests {
                 "Greenware": {"count": 0, "tokens": []},
                 "Kiln": {"count": 0, "tokens": []},
             }},
-            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []},
             "clock": {"kind": "real", "now": "2026-12-08T10:00:02.000Z"},
         })
     }

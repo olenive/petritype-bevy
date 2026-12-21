@@ -284,7 +284,7 @@ mod tests {
                 "Gate": {"count": 1, "tokens": [{"id": "9", "label": "\"open\""}]},
             }},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -307,7 +307,7 @@ mod tests {
             "transitions": {"Sit": transition_state(1)},
             "marking": {"places": {"Door": {"count": 1, "tokens": [{"id": "1", "label": "\"P\""}]}}},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 

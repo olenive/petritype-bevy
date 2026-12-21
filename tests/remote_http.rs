@@ -1682,7 +1682,7 @@ fn city(aboard: usize) -> Value {
         }},
         "progress": {"counts": {"reserved": 3, "launched": 3, "landed": 3, "failed": 0}, "last_landed": "Board Depot",
                      "last_progress_at": "2026-12-07T10:00:00Z"},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -1720,7 +1720,7 @@ fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
         "marking": {"places": {"Door": listed(door), "Seats": listed(seats)}},
         "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0}, "last_landed": null,
                      "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -2031,7 +2031,7 @@ fn levels_world() -> Value {
         }},
         "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                      "last_landed": null, "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -2069,7 +2069,7 @@ fn levels_level() -> Value {
                                "Exit Hall": {"count": 0, "tokens": []}}},
         "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                      "last_landed": null, "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -2508,7 +2508,7 @@ fn zoo(version: u64, classes: Option<&[String]>) -> Value {
         "marking": {"places": marking},
         "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                      "last_landed": null, "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 

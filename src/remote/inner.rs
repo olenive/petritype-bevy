@@ -1296,7 +1296,7 @@ impl RemoteNet {
             // arrives, there is nothing to set.
             Notification::Enabled {
                 transitions,
-                capacity,
+                threads,
                 marking_version,
                 ..
             } => {
@@ -1304,7 +1304,7 @@ impl RemoteNet {
                     let held = super::Held::Enabled {
                         version: marking_version,
                         transitions,
-                        capacity,
+                        threads,
                     };
                     self.hold(scope, held);
                 } else if let Some(view) = self.inner.get_mut(&id)
@@ -1312,7 +1312,7 @@ impl RemoteNet {
                 {
                     view.net
                         .mirror
-                        .apply_enabled(&transitions, capacity.as_ref());
+                        .apply_enabled(&transitions, threads.as_ref());
                 }
             }
             // Replaced wholesale: its state is read again, and the nets its
@@ -2847,7 +2847,7 @@ mod tests {
                 "subnet": {"nested_id": "5", "path": [{"place": "Oven"}], "count": 2},
                 "ports": {"Tray": {"count": 1, "tokens": [{"id": "1", "label": "7"}]}}}}},
             "progress": crate::remote::testing::no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let mut port = tray.clone();
         port["port"] = json!(true);
@@ -2868,7 +2868,7 @@ mod tests {
             "marking": {"places": {"Tray": {"count": 1, "tokens": [{"id": "1", "label": "7"}]},
                                    "Heat": {"count": 1, "tokens": [{"id": "2", "label": "1"}]}}},
             "progress": crate::remote::testing::no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let (mut remote, handle) = live_on(kitchen);
         let window = remote
@@ -3079,7 +3079,7 @@ mod tests {
                          "ports": {}},
             }},
             "progress": crate::remote::testing::no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []},
             "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }

@@ -3987,7 +3987,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -4252,7 +4252,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let (take, read) = (InputDoes::Take, InputDoes::Read);
         let expected = [
@@ -6165,7 +6165,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -6222,7 +6222,7 @@ mod tests {
             "marking": {"places": {"Orders": {"count": 0, "tokens": []}}},
             "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -6643,7 +6643,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -7004,7 +7004,7 @@ mod tests {
                 "Light": {"count": 1, "tokens": [{"id": "1", "label": "\"red\"", "fill": "#ff6347"}]},
                 "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "\"Car 1\"", "fill": "#ff6347"}]},
             }},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let (remote, handle) = live_on(state);
         let mut app = App::new();
@@ -8568,7 +8568,7 @@ mod tests {
                 "Done": {"count": 0, "tokens": []},
             }},
             "transitions": {}, "progress": no_progress(), "abandoned": [],
-            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let (remote, handle) = live_on(state);
         let mut app = drawn_app_of(

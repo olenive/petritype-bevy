@@ -142,7 +142,7 @@ fn world(version: u64, marking: Value) -> Value {
         },
         "marking": {"places": marking},
         "progress": no_progress(),
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -196,7 +196,7 @@ fn level(nested_id: &str, name: &str, version: u64, places: [&[Value]; 3]) -> Va
             "Lobby": listed(places[0]), "Arena": listed(places[1]), "Exit Hall": listed(places[2]),
         }},
         "progress": no_progress(),
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -832,7 +832,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
                        "count": 1},
             "ports": {"Hall": listed(&[hero(1, "Ada", false)])}}}},
         "progress": no_progress(),
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     });
     connect(
         &mut app,
@@ -870,7 +870,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
                       "ports": {"Stairs": listed(&[hero(7, "Guide", false)])}},
         }},
         "progress": no_progress(),
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     });
     let level = open(&mut app, &handle, LEVEL_1_OF_TOWER, level_1);
     let floor = app
@@ -899,7 +899,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
             "transitions": {},
             "marking": {"places": {"Stairs": listed(&[hero(7, "Guide", false)])}},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }),
     );
     tick(&mut app);

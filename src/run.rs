@@ -29,7 +29,7 @@
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
 //!   fires the net's choice as a step does, and when that is a firing of
 //!   the net's own, launches a maximal step of the net's own transitions
-//!   beside it ([`Net::step`]), within the capacity in threads.
+//!   beside it ([`Net::step`]), within the thread limit.
 //!   Animation is cosmetic and nothing waits for it.
 //!
 //! The systems here drive a net in process. A remote net is driven by
@@ -754,8 +754,8 @@ pub(crate) struct ClockSleep(pub(crate) bool);
 /// Activate: every frame, the net's choice, which takes turns with the
 /// nets inside it as a step does; when that is a firing of the net's own,
 /// a maximal step of its own transitions beside it, as one step of the
-/// core's concurrent run launches. Both are held to the capacity in
-/// threads ([`Launch`]). It goes idle when nothing can launch and nothing
+/// core's concurrent run launches. Both are held to the thread limit
+/// ([`Launch`]). It goes idle when nothing can launch and nothing
 /// is in flight in the net or any net inside it, at quiescence or short of
 /// it, where the status line says what the net waits for; but where the
 /// library's run sleeps for a clock that moves, Activate sleeps until what

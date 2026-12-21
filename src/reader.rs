@@ -112,7 +112,7 @@ pub struct PlaceSummary {
     pub group: Option<String>,
     /// The most tokens it may hold, as the net's definition declares it,
     /// or `None` for a place with no limit; a port's own, seen from either
-    /// net. Not the net's capacity in threads ([`Capacity`]).
+    /// net.
     pub capacity: Option<u32>,
     /// The fewest tokens a token leaving it must leave behind, as the net's
     /// definition declares it: 0 unless declared.
@@ -961,25 +961,25 @@ impl AbandonedFiring {
     }
 }
 
-/// A net's capacity in threads (protocol §5, §6.3): how many threads the
+/// A net's thread limit (protocol §5, §6.3): how many threads the
 /// transition functions of its firings may use at once, and what the calls
 /// in flight on threads use now. A call uses `1 / per_thread` of a thread
 /// from its launch until it lands or fails; an inline or async function
 /// uses none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub struct Capacity {
-    /// The cap.
-    pub threads: u64,
+pub struct ThreadLimit {
+    /// The limit.
+    pub limit: u64,
     /// What is in use: how many calls are in flight at each `per_thread`,
     /// in ascending `per_thread`, none at 0.
     pub in_use: Vec<(u32, u64)>,
 }
 
-impl Capacity {
-    /// The capacity `threads`, with `in_use` in use.
-    pub fn new(threads: u64, in_use: Vec<(u32, u64)>) -> Self {
-        Self { threads, in_use }
+impl ThreadLimit {
+    /// The thread limit `limit`, with `in_use` in use.
+    pub fn new(limit: u64, in_use: Vec<(u32, u64)>) -> Self {
+        Self { limit, in_use }
     }
 
     /// How many threads are in use: each call counts `1 / per_thread`.
@@ -990,11 +990,11 @@ impl Capacity {
             .fold(0.0, |used, share| used + share)
     }
 
-    /// The capacity of a net in process: [`Net::threads`] and
+    /// The thread limit of a net in process: [`Net::threads`] and
     /// [`Net::threads_in_use`].
     pub(crate) fn of_net(net: &Net) -> Self {
         Self {
-            threads: u64::try_from(net.threads().get()).unwrap_or(u64::MAX),
+            limit: u64::try_from(net.threads().get()).unwrap_or(u64::MAX),
             in_use: net
                 .threads_in_use()
                 .into_iter()
@@ -2568,8 +2568,8 @@ impl<'a> NetView<'a> {
     }
 
     /// Whether the transition waits for a thread: firable, its tokens
-    /// free, and its transition function does not fit the capacity in
-    /// threads ([`Net::is_waiting_for_thread`], or the remote net's
+    /// free, and its transition function does not fit the thread limit
+    /// ([`Net::is_waiting_for_thread`], or the remote net's
     /// `waiting_for_thread`).
     pub fn is_waiting_for_thread(&self, transition: TransitionId) -> bool {
         match self.source {
@@ -2581,13 +2581,13 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// The capacity in threads and what of it is in use: a net in process's
-    /// own ([`Capacity::of_net`]), or as the remote net's last state and
+    /// The thread limit and the threads in use: a net in process's own
+    /// ([`ThreadLimit::of_net`]), or as the remote net's last state and
     /// `enabled` said, `None` before a state has said.
-    pub fn capacity(&self) -> Option<Capacity> {
+    pub fn thread_limit(&self) -> Option<ThreadLimit> {
         match self.source {
-            Source::Local(net) => Some(Capacity::of_net(net)),
-            Source::Mirror { net, .. } => net.mirror.capacity.clone(),
+            Source::Local(net) => Some(ThreadLimit::of_net(net)),
+            Source::Mirror { net, .. } => net.mirror.threads.clone(),
         }
     }
 

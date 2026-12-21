@@ -3158,7 +3158,7 @@ fn the_empty_name_is_a_group_like_any_other_and_never_the_nodes_in_none() {
         "marking": {"places": {}},
         "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                      "last_landed": null, "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     });
     common::connect(
         &mut app,

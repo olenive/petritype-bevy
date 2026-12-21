@@ -392,7 +392,7 @@ fn a_host_of_another_protocol_version_is_refused() {
                            "transitions": {}, "marking": {"places": {}},
                            "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                                         "last_landed": null, "last_progress_at": null},
-                           "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"}});
+                           "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"}});
         writeln!(stream, "{}", json!({"id": request["id"], "result": state}))
             .expect("the answer is written");
         // Held open until the view lets go.

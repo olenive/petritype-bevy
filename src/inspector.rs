@@ -51,8 +51,8 @@ use crate::inner_views::{InnerWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems, placed, taken};
 use crate::pane::{OuterNotes, Pane, fired_text};
 use crate::reader::{
-    ArcSummary, Capacity, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary,
-    ReachSummary,
+    ArcSummary, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary, ReachSummary,
+    ThreadLimit,
 };
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
 use crate::render::{group_outline, place_outline};
@@ -1283,7 +1283,7 @@ fn draw_selection(
 
 /// `yes` or `no`.
 /// How a transition's function runs, in plain words: what of the run's
-/// capacity in threads it uses, and where.
+/// thread limit it uses, and where.
 fn runs_text(runs: petritype::Runs) -> &'static str {
     match runs {
         petritype::Runs::Thread => "on a thread of its own",
@@ -1381,16 +1381,16 @@ fn reach_text(reach: &ReachSummary) -> String {
     format!("{} (removes {removes})", reach.place)
 }
 
-/// What the panel says of a net's capacity in threads: the cap and how
-/// much of it is in use, `threads: 1.5 of 4 in use`, and, while a function
-/// runs on a thread, how many at each share of a thread, `functions on
-/// threads: 1 at 1 per thread, 2 at 4 per thread`.
-pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
-    let used = format!("{:.3}", capacity.threads_in_use());
+/// What the panel says of a net's thread limit: how much of it is in use,
+/// `threads: 1.5 of 4 in use`, and, while a function runs on a thread, how
+/// many at each share of a thread, `functions on threads: 1 at 1 per
+/// thread, 2 at 4 per thread`.
+pub(crate) fn thread_limit_rows(threads: &ThreadLimit) -> Vec<String> {
+    let used = format!("{:.3}", threads.threads_in_use());
     let used = used.trim_end_matches('0').trim_end_matches('.');
-    let mut rows = vec![format!("threads: {used} of {} in use", capacity.threads)];
-    if !capacity.in_use.is_empty() {
-        let shares: Vec<String> = capacity
+    let mut rows = vec![format!("threads: {used} of {} in use", threads.limit)];
+    if !threads.in_use.is_empty() {
+        let shares: Vec<String> = threads
             .in_use
             .iter()
             .map(|(per_thread, calls)| format!("{calls} at {per_thread} per thread"))
@@ -1459,8 +1459,8 @@ fn panel_rows(
             rows.push(body(encapsulated_row(net).to_string()));
             rows.extend(shield_row(canvas_shield(views)).map(body));
             rows.push(body(format!("fired: {}", net.counts().landed)));
-            if let Some(capacity) = net.capacity() {
-                rows.extend(capacity_rows(&capacity).into_iter().map(body));
+            if let Some(threads) = net.thread_limit() {
+                rows.extend(thread_limit_rows(&threads).into_iter().map(body));
             }
             // What only a net in process can say.
             let local = net.local();
@@ -3508,7 +3508,7 @@ mod tests {
                 "arcs": [],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let said = |net: &NetView, transition: u32| -> Vec<String> {
             rows_of(net, Selection::Transition(TransitionId::new(transition)))
@@ -3577,7 +3577,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&ballroom), NetView::of_remote(&remote)] {
             assert_rows(
@@ -3651,7 +3651,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         // The rows under `heading`, up to the next heading or the end.
         let under = |rows: &[Row], heading: &str| -> Vec<String> {
@@ -3822,7 +3822,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let t = TransitionId::new;
         for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
@@ -4019,7 +4019,7 @@ mod tests {
             },
             "marking": {"places": {"Dock": {"count": 1, "tokens": [
                 {"id": "0", "label": "Parcel", "keys": {"weight": 12.5, "zone": 2}}]}}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let t = TransitionId::new;
         for net in [NetView::of_local(&depot), NetView::of_remote(&remote)] {
@@ -4116,7 +4116,7 @@ mod tests {
                      "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&shop.net), NetView::of_remote(&remote)] {
             assert_rows(
@@ -4161,7 +4161,7 @@ mod tests {
                     {"name": "light", "place": "Light", "transition": "Change", "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for (net, cars) in [
             (NetView::of_local(&light.net), "takes all"),
@@ -4283,7 +4283,7 @@ mod tests {
                     {"name": "entry", "place": "Roll", "transition": "Inspect", "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&roll_call), NetView::of_remote(&remote)] {
             assert_rows(
@@ -4413,7 +4413,7 @@ mod tests {
                      "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let guard_rows = |net: &NetView, transition: u32| -> Vec<String> {
             let rows = panel_rows(
@@ -4511,7 +4511,7 @@ mod tests {
                      "does": "take"},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let rows = |net: &NetView, transition: TransitionId| -> Vec<String> {
             let rows = panel_rows(
@@ -4663,7 +4663,7 @@ mod tests {
                      "does": "take", "cancels_reserved": true},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let collect = "takes one where busy = false, reaches Shots Out, Orders In";
         for net in [NetView::of_local(&trays), NetView::of_remote(&remote)] {
@@ -5612,7 +5612,7 @@ mod tests {
                           "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                                    {"place": "Racks", "token": "3", "net": "luggage"}],
                           "count": 0}]}]}}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         if exposed {
             cabin["topology"]["exposed"] = json!(true);
@@ -5635,7 +5635,7 @@ mod tests {
                                     place("Ledger")],
                          "transitions": [], "arcs": [], "tie_break": "first_declared"},
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         if kind == Kind::Exposed {
             luggage["topology"]["exposed"] = json!(true);

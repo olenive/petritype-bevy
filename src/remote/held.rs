@@ -93,7 +93,7 @@ pub(crate) enum Held {
     Enabled {
         version: u64,
         transitions: BTreeMap<String, Enabling>,
-        capacity: Option<super::wire::Capacity>,
+        threads: Option<super::wire::ThreadLimit>,
     },
     /// The loaded net's clock as a `clock` told it, read when it came, at
     /// the version it names.
@@ -173,12 +173,12 @@ impl RemoteNet {
                 Held::Enabled {
                     version: at,
                     transitions,
-                    capacity,
+                    threads,
                 } => {
                     if at >= version
                         && let Some(net) = self.followed_mut(scope)
                     {
-                        net.mirror.apply_enabled(&transitions, capacity.as_ref());
+                        net.mirror.apply_enabled(&transitions, threads.as_ref());
                     }
                 }
                 Held::Clock { version: at, clock } => {
@@ -735,7 +735,7 @@ mod tests {
                 .map(|_| Held::Enabled {
                     version: 3,
                     transitions: BTreeMap::new(),
-                    capacity: None,
+                    threads: None,
                 })
                 .collect();
 

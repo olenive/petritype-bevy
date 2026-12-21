@@ -617,8 +617,8 @@ always did.
 - **Activate** is for running. Every frame fires the net's choice as a
   step does: a firing in a net inside is that frame's, and with one of the
   net's own it launches a maximal step of the net's own transitions
-  (`Net::step`). Both are held to the capacity in threads, 16 by default,
-  which an async function does not use. Tokens travel faster, and nothing
+  (`Net::step`). Both are held to the thread limit, 16 by default, which
+  an async function does not use. Tokens travel faster, and nothing
   waits for them.
 
 Both go back to idle by themselves when nothing can launch and nothing is
@@ -636,10 +636,10 @@ inside it (`Net::catch_up_deep`).
 A transition that could fire now is lit. One that is enabled and not
 launching, timed and not yet due, outranked by one of higher priority,
 waiting for a free token or waiting for a thread (its transition function
-does not fit the capacity in threads until a function on a thread returns),
-is *waiting*: filled as an idle one, outlined in the lit colour, with the
-reason on hover and in the inspector, which also shows the capacity in
-threads and what of it is in use. One that waits for the clock has
+does not fit the thread limit until a function on a thread returns), is
+*waiting*: filled as an idle one, outlined in the lit colour, with the
+reason on hover and in the inspector, which also shows the thread limit
+and what of it is in use. One that waits for the clock has
 `due 06:30` under its box, and is lit from that instant, with or without an
 event to say so; one whose timing failed is idle, as one whose priority
 function failed is. One with a firing reserved or between tries, and none

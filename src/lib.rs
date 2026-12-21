@@ -520,10 +520,10 @@ pub use petritype_layout::{
     TOKEN_CAPACITY,
 };
 pub use reader::{
-    AbandonedFiring, ArcSummary, Capacity, ControlInfo, Epoch, FilterSummary, FiringLimits,
-    GuardSummary, HeldBackSummary, HoldingSummary, InnerNet, KeySummary, LeftBehindSummary,
-    LimitPlace, LimitSummary, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
-    PressStatus, PrioritySummary, ReachSummary, RoomReservedSummary, TieBreakSummary,
+    AbandonedFiring, ArcSummary, ControlInfo, Epoch, FilterSummary, FiringLimits, GuardSummary,
+    HeldBackSummary, HoldingSummary, InnerNet, KeySummary, LeftBehindSummary, LimitPlace,
+    LimitSummary, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer, PressStatus,
+    PrioritySummary, ReachSummary, RoomReservedSummary, ThreadLimit, TieBreakSummary,
     TransitionSummary,
 };
 pub use redraw::{DrawOnChange, DrawOnChangePlugin, EASED_FRAME, Redraw, SLOW_FRAME};

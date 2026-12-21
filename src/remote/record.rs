@@ -1110,7 +1110,7 @@ mod tests {
                 "Out": {"count": 1, "tokens": [{"id": "3", "label": "c"}]},
             }},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []},
             "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
         });
         let decoded: wire::State = wire::decode("get_state", state).expect("valid state");
@@ -1672,7 +1672,7 @@ mod tests {
                 "transitions": {},
                 "marking": {"places": {}},
                 "progress": no_progress(),
-                "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+                "abandoned": [], "threads": {"limit": 4, "in_use": []},
                 "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
             });
             let mut mirror = Mirror::from_state(wire::decode("get_state", state).expect("state"))
@@ -1787,7 +1787,7 @@ mod tests {
                 "transitions": {},
                 "marking": {"places": marking_places},
                 "progress": no_progress(),
-                "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+                "abandoned": [], "threads": {"limit": 4, "in_use": []},
                 "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
             });
             let mirror = Mirror::from_state(wire::decode("get_state", state).expect("state"))

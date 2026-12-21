@@ -1698,7 +1698,7 @@ mod tests {
                 "Radicals": {"count": 2, "tokens": [{"id": "1", "label": "'O1'"},
                                                     {"id": "2", "label": "'O2'"}]},
             }},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -1798,7 +1798,7 @@ mod tests {
                                                     {"id": "2", "label": "'O2'"},
                                                     {"id": "3", "label": "'O3'"}]},
             }},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)

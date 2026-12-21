@@ -321,9 +321,9 @@ pub(crate) struct State {
     /// have not been told returned (protocol §5, §6.3); empty when there
     /// are none.
     pub(crate) abandoned: Vec<AbandonedFiring>,
-    /// The loaded net's capacity in threads, and what of it is in use
-    /// (protocol §5, §6.3).
-    pub(crate) capacity: Capacity,
+    /// The loaded net's thread limit, and the threads in use (protocol
+    /// §5, §6.3).
+    pub(crate) threads: ThreadLimit,
     /// The path of the inner net this is the state of (protocol §12.3);
     /// absent for the outer net.
     #[serde(default, deserialize_with = "some_path")]
@@ -578,8 +578,7 @@ pub(crate) struct Place {
     #[serde(default)]
     pub(crate) group: Option<String>,
     /// The most tokens it may hold, 1 or more (§5.1), absent for a place
-    /// that declares none; a port in `ports` carries its own. Not the
-    /// state's `capacity`, which is in threads.
+    /// that declares none; a port in `ports` carries its own.
     #[serde(default)]
     pub(crate) capacity: Option<u32>,
     /// How many tokens a token leaving it must leave behind (§5.1), absent
@@ -1939,7 +1938,7 @@ pub(crate) struct TransitionState {
     /// higher priority that is firable or in flight.
     pub(crate) firable: bool,
     /// Whether it is firable, its tokens free, and its transition function
-    /// does not fit the capacity in threads.
+    /// does not fit the thread limit.
     pub(crate) waiting_for_thread: bool,
     /// Its firings since load or reset.
     #[serde(deserialize_with = "counts")]
@@ -2202,7 +2201,7 @@ pub(crate) struct Enabling {
     /// Whether it is firable.
     pub(crate) firable: bool,
     /// Whether it is firable, its tokens free, and its transition function
-    /// does not fit the capacity in threads.
+    /// does not fit the thread limit.
     pub(crate) waiting_for_thread: bool,
     /// What holds it back by priority; absent when nothing does.
     #[serde(default)]
@@ -2225,13 +2224,13 @@ pub(crate) struct Enabling {
     pub(crate) held_back: Option<HeldBack>,
 }
 
-/// The loaded net's capacity in threads (protocol §5, §6.3): the cap, and
-/// what the calls in flight on threads use, counted over the loaded net
-/// and every net inside it.
+/// The loaded net's thread limit (protocol §5, §6.3): how many threads the
+/// calls may use at once, and what the calls in flight on threads use,
+/// counted over the loaded net and every net inside it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Capacity {
-    /// The cap: how many threads the calls may use at once.
-    pub(crate) threads: u64,
+pub(crate) struct ThreadLimit {
+    /// The thread limit `load` set.
+    pub(crate) limit: u64,
     /// What is in use, as `[per_thread, count]` pairs in ascending
     /// `per_thread`, each with `count` above 0; empty when no call is on a
     /// thread.
@@ -3204,9 +3203,9 @@ pub(crate) enum Notification {
     Enabled {
         /// By name, only those whose entry changed; may be none.
         transitions: BTreeMap<String, Enabling>,
-        /// The loaded net's capacity, when what is in use changed.
+        /// The loaded net's thread limit, when the threads in use changed.
         #[serde(default)]
-        capacity: Option<Capacity>,
+        threads: Option<ThreadLimit>,
         /// The version now.
         marking_version: u64,
         /// Whether the net process is running.
@@ -3700,7 +3699,7 @@ mod tests {
             "marking": {"places": {}},
             "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -4040,7 +4039,7 @@ mod tests {
                 "marking":{"places":{"A":{"count":1,"tokens":[{"id":"1","label":"P","fill":"#00ff00"}]}}},
                 "progress":{"counts":{"reserved":0, "launched":0,"landed":0,"failed":0},"last_landed":null,
                             "last_progress_at":null},
-                "abandoned":[],"capacity":{"threads":4,"in_use":[]},
+                "abandoned":[],"threads":{"limit":4,"in_use":[]},
                 "clock":{"kind":"real","now":"2026-12-08T10:00:00.000Z"}}}"##,
         );
         let state: State = decode("get_state", value).expect("the state reads");
@@ -4402,33 +4401,39 @@ mod tests {
         }
     }
 
-    /// A state says the loaded net's capacity in threads, the cap and what
-    /// is in use by `per_thread`, and one without it is refused: the
-    /// protocol always sends it.
+    /// A state says the loaded net's thread limit and what is in use by
+    /// `per_thread`, as `threads`, and one without it is refused, the old
+    /// `capacity` in its place too: the protocol always sends it.
     #[test]
-    fn a_state_says_the_capacity_in_threads_and_one_without_it_is_refused() {
+    fn a_state_says_the_thread_limit_and_one_without_it_is_refused() {
         let mut state = crate::remote::testing::city(0);
-        state["capacity"] = json!({"threads": 4, "in_use": [[1, 2], [10, 3]]});
+        state["threads"] = json!({"limit": 4, "in_use": [[1, 2], [10, 3]]});
         let read: State = decode("get_state", state.clone()).expect("the state reads");
         assert_eq!(
-            read.capacity,
-            Capacity {
-                threads: 4,
+            read.threads,
+            ThreadLimit {
+                limit: 4,
                 in_use: vec![(1, 2), (10, 3)],
             }
         );
-        state.as_object_mut().unwrap().remove("capacity");
+        state.as_object_mut().unwrap().remove("threads");
+        let refused = decode::<State>("get_state", state.clone()).expect_err("refused");
+        assert!(refused.contains("`threads`"), "{refused}");
+        state["capacity"] = json!({"threads": 4, "in_use": [[1, 2], [10, 3]]});
+        let refused = decode::<State>("get_state", state.clone()).expect_err("refused");
+        assert!(refused.contains("`threads`"), "the old name: {refused}");
+        state["threads"] = json!({"threads": 4, "in_use": []});
         let refused = decode::<State>("get_state", state).expect_err("refused");
-        assert!(refused.contains("`capacity`"), "{refused}");
+        assert!(refused.contains("`limit`"), "the old inner name: {refused}");
     }
 
     /// `enabled` tells, by name, each transition whose enabling degree,
     /// waiting, firable or waiting for a thread changed, and is enabled
     /// while either of the first two is said, firable or not; an entry that
     /// leaves one of the four out does not read, nor does the enabled set as
-    /// a list, as it was before, and the line is skipped. The capacity
-    /// comes when what is in use changed, and then the transitions may be
-    /// none.
+    /// a list, as it was before, and the line is skipped. The thread limit
+    /// comes, as `threads`, when what is in use changed, and then the
+    /// transitions may be none.
     #[test]
     fn enabled_tells_each_transition_that_changed_by_name() {
         let n = notification(
@@ -4460,28 +4465,28 @@ mod tests {
                     ("Dismiss".to_string(), enabling(0, true, true, false)),
                     ("Inspect".to_string(), enabling(1, false, true, true)),
                 ]),
-                capacity: None,
+                threads: None,
                 marking_version: 7,
                 running: false,
             }
         );
-        let capacity = notification(
+        let threads = notification(
             r#"{"method":"enabled","params":{"transitions":{},
-                "capacity":{"threads":4,"in_use":[[1,2],[10,3]]},
+                "threads":{"limit":4,"in_use":[[1,2],[10,3]]},
                 "marking_version":8,"running":false}}"#,
         );
         assert_eq!(
-            capacity,
+            threads,
             Notification::Enabled {
                 transitions: BTreeMap::new(),
-                capacity: Some(Capacity {
-                    threads: 4,
+                threads: Some(ThreadLimit {
+                    limit: 4,
                     in_use: vec![(1, 2), (10, 3)],
                 }),
                 marking_version: 8,
                 running: false,
             },
-            "the capacity alone"
+            "the threads alone"
         );
         assert!(
             enabling(2, false, false, false).enabled(),
