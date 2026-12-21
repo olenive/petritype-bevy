@@ -197,7 +197,7 @@ fn late_error(notification: &Notification) -> Option<crate::abandoned::LateError
             ..
         } => {
             let within = if path.is_empty() {
-                format!("the net of nested id {nested_id}")
+                format!("the net with nested_id {nested_id}")
             } else {
                 path_text(path)
             };
@@ -5457,7 +5457,7 @@ mod tests {
                     "b".to_string()
                 ),
                 (
-                    Within::Inner("the net of nested id c7".to_string()),
+                    Within::Inner("the net with nested_id c7".to_string()),
                     6,
                     board,
                     "c".to_string()

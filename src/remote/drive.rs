@@ -244,7 +244,7 @@ pub(crate) fn step(
                                         Some(super::path_text(path))
                                     }
                                     (_, Some(nested_id)) => {
-                                        Some(format!("the net of nested id {nested_id}"))
+                                        Some(format!("the net with nested_id {nested_id}"))
                                     }
                                     _ => None,
                                 };

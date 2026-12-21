@@ -6051,7 +6051,7 @@ mod tests {
                        "nested_id": "7"}),
                 "Depot/#17/cabin",
             ),
-            (json!({"nested_id": "7"}), "the net of nested id 7"),
+            (json!({"nested_id": "7"}), "the net with nested_id 7"),
         ] {
             let (remote, handle) = live_city(3);
             let mut app = bar_app_on(remote, ViewMode::Interactive);
