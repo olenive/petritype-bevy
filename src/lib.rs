@@ -4,10 +4,11 @@
 //! one per place, transition, arc and token, laid out in ranks the way
 //! Graphviz `dot` would. Systems launch firings when a [`RunMode`] asks for
 //! them, their transition functions running off the main thread (an async
-//! function as a task of Bevy's task pool), land what has returned,
-//! drain the event log and apply the changes to those entities, and animate tokens travelling along the
-//! drawn arcs from place to transition to place. The event log is what
-//! makes this cheap: a frame costs O(changes), never O(state).
+//! function as a task of the executor the program gave its net, else of
+//! Bevy's task pool), land what has returned, drain the event log and
+//! apply the changes to those entities, and animate tokens travelling
+//! along the drawn arcs from place to transition to place. The event log
+//! is what makes this cheap: a frame costs O(changes), never O(state).
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -99,8 +100,9 @@
 //!   command line. [`RemoteNet::attach`] reaches a net inside a program
 //!   that is already running and hosts it with `petritype-runner`'s
 //!   `HostServer`, over a [`TcpTransport`]: there is no `describe` or
-//!   `load`, the program fires its own net and answers reads only, and the
-//!   view is made [`ViewMode::ReadOnly`]. [`ScriptedTransport`] plays the
+//!   `load`, the program fires its own net and answers reads only, so the
+//!   app makes the view [`ViewMode::ReadOnly`], as the `remote` example
+//!   does. [`ScriptedTransport`] plays the
 //!   process in a test. With
 //!   the `http` feature, `RemoteNet::connect_http` reaches a net already
 //!   loaded on a petritype-server worker over `HttpTransport`: requests
