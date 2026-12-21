@@ -308,10 +308,10 @@ fn activate_sleeps_for_a_firing_between_tries_and_carries_on_there_as_a_run_does
         let hand = ManualTime::new(nine());
         let moving = Clock::simulated(nine()).rate(1.0).source(hand.clone());
         let (net, firing) = left_till(within, moving, left);
-        let words = net.waiting_for_clock().unwrap_or_default();
+        let waiting = net.waiting();
         assert!(
-            words.starts_with(petritype::WAITS_FOR_CLOCK),
-            "{case}: {words}"
+            matches!(waiting, Some(petritype::Waiting::Clock(_))),
+            "{case}: {waiting:?}"
         );
         assert_eq!(net.next_due(), Some(nine() + secs(1)), "{case}: the wake");
         let mut driven = Driven::new(net, Executor::Blocking);
@@ -460,9 +460,17 @@ fn activate_sleeps_beside_a_reservation_for_a_timed_transition_as_a_run_does() {
     assert_eq!(driven.frame(), (RunMode::Activate, false), "Hold reserved");
     assert_eq!(driven.net().in_flight_summary().reserved, 1);
     assert_eq!(driven.frame(), (RunMode::Activate, true), "asleep");
+    let Some(petritype::Waiting::Launch(launch)) = driven.net().waiting() else {
+        panic!("Hold waits for its launch: {:?}", driven.net().waiting());
+    };
+    let clock = launch.clock.expect("Ring's clock beside the launch");
     assert_eq!(
-        driven.net().waiting_for_clock().as_deref(),
-        Some("waits for the clock: transition \"Ring\" is due to fire at 2027-01-15T08:00:10.000Z")
+        (clock.name.as_str(), clock.at, clock.words.as_str()),
+        (
+            "Ring",
+            nine() + secs(10),
+            "waits for the clock: transition \"Ring\" is due to fire at 2027-01-15T08:00:10.000Z"
+        )
     );
     assert_eq!(driven.net().next_due(), Some(nine() + secs(10)), "the wake");
     hand.move_on(secs(9));
@@ -471,10 +479,16 @@ fn activate_sleeps_beside_a_reservation_for_a_timed_transition_as_a_run_does() {
     hand.move_on(secs(1));
     assert_eq!(driven.settle(), (RunMode::Idle, false), "at rest");
     let net_now = driven.net();
+    let launch_of = |waiting: Option<&petritype::Waiting>| match waiting {
+        Some(petritype::Waiting::Launch(launch)) => {
+            Some((launch.name.clone(), launch.clock.clone()))
+        }
+        _ => None,
+    };
     assert_eq!(
-        net_now.waiting().as_deref(),
-        Some(petritype::WAITS_FOR_LAUNCH),
-        "the reservation waits on"
+        launch_of(net_now.waiting().as_ref()),
+        Some(("Hold".to_string(), None)),
+        "the reservation waits on, nothing more due"
     );
     assert_eq!(net_now.in_flight_summary().reserved, 1);
     let mut twin = net(Clock::simulated(nine()));
@@ -484,8 +498,8 @@ fn activate_sleeps_beside_a_reservation_for_a_timed_transition_as_a_run_does() {
     };
     let summary = drivers::run(&mut twin, Mode::Concurrent, limits).expect("the run ends");
     assert_eq!(
-        summary.waiting.as_deref(),
-        Some(petritype::WAITS_FOR_LAUNCH),
+        launch_of(summary.waiting.as_ref()),
+        launch_of(net_now.waiting().as_ref()),
         "{summary:?}"
     );
     assert_eq!(shown(net_now), shown(&twin), "Ring and Answer fired");

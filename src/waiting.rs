@@ -21,9 +21,9 @@ use crate::reader::NetView;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WaitReason {
     /// A timed transition, enabled and not yet due by the net's clock:
-    /// `waits for the clock, due 06:30`, the library's words
-    /// ([`petritype::WAITS_FOR_CLOCK`]) and the instant as the viewer
-    /// writes one against `reading`, the clock's reading. Told before
+    /// `waits for the clock, due 06:30`, as the libraries say what a net
+    /// waits for, and the instant as the viewer writes one against
+    /// `reading`, the clock's reading. Told before
     /// outranked: what priority holds back once it is due is told then.
     Clock {
         /// The instant it is due.
@@ -67,13 +67,39 @@ pub(crate) struct Outranker {
     pub(crate) firing: Option<FiringId>,
 }
 
+/// What a net as a whole waits for, as its source answers it: the answer's
+/// words, for people, shown as they come, and the instant it waits for on
+/// the clock, read from the answer's fields and never from the words.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NetWaits {
+    /// The words.
+    pub(crate) words: String,
+    /// The instant of a wait for the clock, or of the clock beside a
+    /// launch; `None` for any other.
+    pub(crate) at: Option<LaunchTime>,
+}
+
+impl NetWaits {
+    /// The library's answer ([`Net::waiting`](petritype::Net::waiting)).
+    pub(crate) fn of_local(waiting: &petritype::Waiting) -> Self {
+        let at = match waiting {
+            petritype::Waiting::Clock(clock) => Some(clock.at),
+            petritype::Waiting::Launch(launch) => launch.clock.as_ref().map(|clock| clock.at),
+            _ => None,
+        };
+        NetWaits {
+            words: waiting.words().to_string(),
+            at,
+        }
+    }
+}
+
 impl fmt::Display for WaitReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WaitReason::Clock { due, reading } => write!(
                 f,
-                "{}, {}",
-                petritype::WAITS_FOR_CLOCK,
+                "waits for the clock, {}",
                 crate::clock::due_words(*due, *reading)
             ),
             WaitReason::Outranked(Some(by)) => match by.firing {

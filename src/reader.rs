@@ -33,7 +33,7 @@ use crate::mirror::NetRes;
 use crate::remote::{Followed, InnerViewId, Outcome, PathStep, RemoteNet, TokenValue, WireHolder};
 use crate::run::{Executor, Launches};
 use crate::view::{InputArc, InputDoes};
-use crate::waiting::Outranker;
+use crate::waiting::{NetWaits, Outranker};
 
 /// What a system that needs the net but finds no source says.
 const NO_SOURCE: &str = "petritype-bevy has no net to show: insert a NetRes or a RemoteNet \
@@ -1880,14 +1880,13 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// Why nothing launches, for a net in process whose enabled
-    /// transitions, at any depth, fit only tokens in use: the library's
-    /// words ([`Net::waiting`]), which name the firing in flight that holds
-    /// them. `None` when something can launch or nothing is enabled, and for
-    /// a mirror, whose source does not say it.
-    pub(crate) fn waiting(&self) -> Option<String> {
+    /// What the net waits for, where nothing in it, or in a net its deep
+    /// step enters, can launch and it is not quiescent: for a net in
+    /// process the library's answer ([`Net::waiting`]); `None` for a
+    /// mirror, whose source does not say it.
+    pub(crate) fn waiting(&self) -> Option<NetWaits> {
         match self.source {
-            Source::Local(net) => net.waiting(),
+            Source::Local(net) => net.waiting().as_ref().map(NetWaits::of_local),
             Source::Mirror { .. } => None,
         }
     }
@@ -5140,7 +5139,14 @@ mod tests {
                 })),
                 NetError::FiringAbandoned {
                     firing: FiringId::new(1),
+                    transition,
+                    name: name().into(),
                     kind: FailureKind::TimedOut,
+                    act: "put a token into",
+                    place,
+                    place_name: name().into(),
+                    net,
+                    net_name: name().into(),
                 },
                 NetError::LaunchValueNotFinite { value: f64::NAN },
                 NetError::ClockNotSimulated,
