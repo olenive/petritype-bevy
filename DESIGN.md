@@ -3188,8 +3188,8 @@ standing first note on the status line naming the first and counting the
 rest, the controls that would launch dim, saying why and sending nothing
 (the legend's `fire` rows too), and the tooltip and the inspector saying
 so; a net drawn in a pane is marked as the canvas is. It says why, as the
-net does: `ran out of time (limit 0.05 s)`, `ran past its net-time
-deadline` or `was cancelled`, and its time so far, counted on the net's
+net does: `ran out of time (limit 0.05 s)`, `had not landed by its
+net-time deadline` or `was cancelled`, and its time so far, counted on the net's
 clock from its firing's launch (§3.20), also for one first learned of from
 a state. A reset carries it over. In process the net names the first
 (`Net::function_still_running`) and the viewer walks the nets inside for

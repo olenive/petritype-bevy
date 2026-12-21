@@ -4253,7 +4253,7 @@ mod tests {
 
         let failed = notification(
             r#"{"method":"failed","params":{"firing":3,"transition":"Dry","kind":"timed_out",
-                "error":"the firing ran past its real-time limit of 50ms",
+                "error":"firing 3 of transition 'Dry' ran out of its real_time_limit of 0.05 s: it ended late, and its result is refused",
                 "put_back":[{"arc":"pot","place":"Rack","id":"1"}],
                 "marking_version":5,"running":false}}"#,
         );
@@ -4263,7 +4263,7 @@ mod tests {
         ));
         let abandoned = notification(
             r#"{"method":"failed","params":{"firing":3,"transition":"Dry","kind":"timed_out",
-                "error":"firing 3 of transition 'Dry' ran past its real_time_limit of 0.05 s",
+                "error":"firing 3 of transition 'Dry' ran out of its real_time_limit of 0.05 s: its function, abandoned, has not returned, and no net launches beside it until it returns",
                 "put_back":[],"abandoned":true,"marking_version":5,"running":false}}"#,
         );
         assert!(matches!(

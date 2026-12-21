@@ -5749,7 +5749,7 @@ mod tests {
         );
     }
 
-    /// In process: `Dry`'s function runs past its real-time limit and is
+    /// In process: `Dry`'s function runs out of its real-time limit and is
     /// abandoned. A cracked pot's then panics as it ends, which the net
     /// tells with its return (`FunctionReturned`'s `error`): a fault,
     /// warned of in the log and said on the status line with its firing,

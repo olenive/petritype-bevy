@@ -363,8 +363,8 @@ fn returned_text(returned: &[Running], now: LaunchTime, free: bool) -> Option<St
 }
 
 /// How the firing of an abandoned function ended, as the net says, `ran
-/// out of time (limit 0.05 s)`, `ran past its net-time deadline` or `was
-/// cancelled`; where it does not say, in words true either way, `ran out of
+/// out of time (limit 0.05 s)`, `had not landed by its net-time deadline`
+/// or `was cancelled`; where it does not say, in words true either way, `ran out of
 /// time (limit 0.05 s) or was cancelled`. Without the limit where it is not
 /// known.
 fn ended_words(kind: Option<FailureKind>, limit: Option<Duration>) -> String {
@@ -382,7 +382,7 @@ fn ended_words(kind: Option<FailureKind>, limit: Option<Duration>) -> String {
 
 /// How a firing that had not landed when the net's clock read its
 /// net-time deadline ended, as the words of a failure say it.
-pub(crate) const DEADLINE_PASSED: &str = "ran past its net-time deadline";
+pub(crate) const DEADLINE_PASSED: &str = "had not landed by its net-time deadline";
 
 /// A time as the status line says it: tenths of a second below ten
 /// seconds, `0.6 s`, and whole seconds from there, `12 s`, each cut short
@@ -802,17 +802,29 @@ mod tests {
         }
     }
 
-    /// C4: a firing that ran past its net-time deadline is told so, in
-    /// the words a failure is told with, not as one out of its real-time
-    /// limit nor as a failing transition function.
+    /// C4: a firing that had not landed by its net-time deadline is told
+    /// so, in the words a failure is told with, not as one out of its
+    /// real-time limit nor as a failing transition function; the status
+    /// line says it so too.
     #[test]
     fn a_firing_past_its_net_time_deadline_says_so() {
+        let mut late = dry(Within::Outer, 1, 0);
+        late.kind = Some(FailureKind::DeadlinePassed);
+        let mut abandoned = Abandoned::default();
+        abandoned.update(at(0), local(vec![late]));
+        assert_eq!(
+            abandoned.standing(at(2_000)).as_deref(),
+            Some(
+                "launches refused: Dry had not landed by its net-time deadline, and its function \
+                 has not returned, 2.0 s"
+            )
+        );
         assert_eq!(
             ended_words(
                 Some(FailureKind::DeadlinePassed),
                 Some(Duration::from_secs(300))
             ),
-            "ran past its net-time deadline"
+            "had not landed by its net-time deadline"
         );
         assert_eq!(
             ended_words(Some(FailureKind::TimedOut), Some(Duration::from_secs(300))),

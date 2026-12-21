@@ -679,8 +679,8 @@ is refused and a mode goes back to idle. Until then the viewer says so:
 the transition is outlined in the failure colour with `not returned`
 under it, in a pane too, the status line starts `launches refused: Dry
 ran out of time (limit 0.05 s) or was cancelled, and its function has not
-returned, 12 s` (`ran past its net-time deadline` for one that had not
-landed by its net-time deadline), the controls that would launch (the
+returned, 12 s` (`had not landed by its net-time deadline` for one that
+had not), the controls that would launch (the
 legend's fire rows among them) are dim, say why and send nothing, and the
 tooltip and the inspector say the same; when it returns, the status line
 says so for a moment, and one that went wrong as it ended is a fault, logged

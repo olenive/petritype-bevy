@@ -821,7 +821,7 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
         &handle,
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": "timed_out",
-               "error": "firing 1 of transition 'Sort' ran past its real_time_limit of 300 s",
+               "error": "firing 1 of transition 'Sort' ran out of its real_time_limit of 300 s: its function, abandoned, has not returned, and no net launches beside it until it returns",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
                "abandoned": true, "marking_version": 2, "running": false}),
     );
