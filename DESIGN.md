@@ -2841,13 +2841,13 @@ is protocol §5, §6.3 and §7.
   (reason `waiting`) or an `idle`'s; until such a line comes (a change of
   any net, a reload, a gap, and an `enabled` or a `clock` for any wait but
   a launch), or a clock that moves reads its instant.
-- **Open.** The cut can now drop the instant or the transition the words
-  name, where the parsing that kept them did not; keeping them would need
-  the words without where they are, or their length, as a field.
-- **Open.** A running count, `in flight: firing 7, 3.2 s`, keeps the
-  viewer's own words: the library's, `3200ms`, flickers as a count. A
-  firing in process reserved and then launched tells no instant it was
-  chosen at, so it says no `late by`. The panes draw no `due` line.
+- **Open.** The cut can drop the instant or the transition the words
+  name; keeping them would need the words without where they are, or
+  their length, as a field. A running count, `in flight: firing 7, 3.2
+  s`, keeps the viewer's own words: the library's, `3200ms`, flickers as
+  a count. A firing in process reserved and then launched tells no
+  instant it was chosen at, so it says no `late by`. The panes draw no
+  `due` line.
 
 ### 3.21 Place limits
 
