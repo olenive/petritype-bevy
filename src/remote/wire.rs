@@ -324,6 +324,10 @@ pub(crate) struct State {
     /// The loaded net's thread limit, and the threads in use (protocol
     /// §5, §6.3).
     pub(crate) threads: ThreadLimit,
+    /// What the net waits for, worked out as the state was read (protocol
+    /// §5); absent where nothing waits.
+    #[serde(default)]
+    pub(crate) waiting: Option<Waiting>,
     /// The path of the inner net this is the state of (protocol §12.3);
     /// absent for the outer net.
     #[serde(default, deserialize_with = "some_path")]
@@ -2224,6 +2228,25 @@ pub(crate) struct Enabling {
     pub(crate) held_back: Option<HeldBack>,
 }
 
+/// What a net waits for (protocol §5 `waiting`), as a state, an `idle` or
+/// an `execution_stopped` tells it: the kind, the words for people, and the
+/// instant of a wait for the clock. The viewer reads nothing else, and
+/// nothing from the words.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct Waiting {
+    /// `"launch"`, `"clock"`, `"switch"`, `"free_token"`, `"no_binding"` or
+    /// `"held"`.
+    pub(crate) kind: String,
+    /// The runtime's own words, which end where it is.
+    pub(crate) words: String,
+    /// For the clock, the instant.
+    #[serde(default)]
+    pub(crate) at: Option<String>,
+    /// For a launch, what the net waits for on the clock beside it.
+    #[serde(default)]
+    pub(crate) clock: Option<Box<Waiting>>,
+}
+
 /// The loaded net's thread limit (protocol §5, §6.3): how many threads the
 /// calls may use at once, and what the calls in flight on threads use,
 /// counted over the loaded net and every net inside it.
@@ -3228,15 +3251,18 @@ pub(crate) enum Notification {
         /// Whether the net process is running.
         running: bool,
     },
-    /// A `"24/7"` net found nothing enabled.
+    /// A `"24/7"` net found nothing to fire.
     Idle {
         /// When the spell began.
         #[serde(deserialize_with = "present")]
         idle_since: Option<String>,
-        /// The earliest instant anything is due, while it waits for the
-        /// clock.
+        /// The earliest instant anything is due in the tree, while
+        /// anything is.
         #[serde(default)]
         next_due: Option<String>,
+        /// What it waits for, where it waits.
+        #[serde(default)]
+        waiting: Option<Waiting>,
         /// The version now.
         marking_version: u64,
         /// Whether the net process is running.
@@ -3253,10 +3279,13 @@ pub(crate) enum Notification {
         /// The failure's text.
         #[serde(default)]
         message: Option<String>,
-        /// For `"waiting_for_clock"`, the earliest instant anything is due
-        /// in the loaded net's tree.
+        /// For `"waiting"` on the clock, the earliest instant anything is
+        /// due in the loaded net's tree.
         #[serde(default)]
         next_due: Option<String>,
+        /// For `"waiting"`, what it waits for.
+        #[serde(default)]
+        waiting: Option<Waiting>,
         /// The version now.
         marking_version: u64,
         /// Whether the net process is running.
@@ -7133,7 +7162,9 @@ mod tests {
 
     /// A2. A transition's state, an `enabled`, `idle`, `execution_stopped`,
     /// `clock` and the kind of failure `deadline_passed` read as the wire
-    /// writes them, and a state without its clock is refused.
+    /// writes them, and a state without its clock is refused. What the net
+    /// waits for, `waiting`, is read from the Rust runner's state, from a
+    /// stop `waiting` and from an `idle`; a stop for nothing carries none.
     #[test]
     fn every_new_field_of_the_wire_is_read_and_a_state_without_its_clock_is_refused() {
         use crate::remote::testing::{BakeryTransport, SIX};
@@ -7160,6 +7191,18 @@ mod tests {
             read.transitions["Stir"].due.as_deref(),
             Some("2026-12-12T06:10:00.000Z")
         );
+        let waiting = read
+            .waiting
+            .as_ref()
+            .expect("the state says what the net waits for");
+        assert_eq!(
+            (waiting.kind.as_str(), waiting.at.as_deref()),
+            ("clock", Some("2026-12-12T06:10:00.000Z"))
+        );
+        assert_eq!(
+            waiting.words,
+            "waits for the clock: transition \"Stir\" is due to fire at 2026-12-12T06:10:00.000Z"
+        );
         let mut bare = state;
         bare.as_object_mut().expect("an object").remove("clock");
         let refused = wire::decode::<wire::State>("get_state", bare).expect_err("refused");
@@ -7175,21 +7218,49 @@ mod tests {
         assert_eq!(clock.said_version(), Some(4));
         assert_eq!(clock.running(), Some(false));
         assert!(matches!(&clock, Notification::Clock { rate, .. } if *rate == 60.0));
+        let rise = json!({"kind": "clock", "words": "waits for the clock: transition \"Rise\" is due to fire at 2026-12-12T07:00:00.000Z",
+                          "at": "2026-12-12T07:00:00.000Z", "due": "fire", "transition": "Rise", "switched_off": false});
         let stopped = notification(json!({"method": "execution_stopped", "params": {
-            "reason": "waiting_for_clock", "next_due": "2026-12-12T07:00:00.000Z",
+            "reason": "waiting", "next_due": "2026-12-12T07:00:00.000Z", "waiting": rise,
             "marking_version": 4, "running": false}}));
-        assert!(
-            matches!(&stopped, Notification::ExecutionStopped { next_due: Some(due), .. } if due == "2026-12-12T07:00:00.000Z")
+        let Notification::ExecutionStopped {
+            reason,
+            next_due,
+            waiting,
+            ..
+        } = &stopped
+        else {
+            panic!("a stop");
+        };
+        assert_eq!(
+            (reason.as_str(), next_due.as_deref()),
+            ("waiting", Some("2026-12-12T07:00:00.000Z"))
         );
+        let rise_read = Waiting {
+            kind: "clock".to_string(),
+            words: "waits for the clock: transition \"Rise\" is due to fire at \
+                    2026-12-12T07:00:00.000Z"
+                .to_string(),
+            at: Some("2026-12-12T07:00:00.000Z".to_string()),
+            clock: None,
+        };
+        assert_eq!(waiting.as_ref(), Some(&rise_read));
         let idle = notification(json!({"method": "idle", "params": {
             "idle_since": "2026-12-12T06:10:00.000Z", "next_due": "2026-12-12T07:00:00.000Z",
-            "marking_version": 4, "running": true}}));
+            "waiting": rise, "marking_version": 4, "running": true}}));
         assert!(matches!(
             &idle,
             Notification::Idle {
                 next_due: Some(_),
+                waiting: Some(waiting),
                 ..
-            }
+            } if *waiting == rise_read
+        ));
+        let quiet = notification(json!({"method": "execution_stopped", "params": {
+            "reason": "no_enabled_transitions", "marking_version": 4, "running": false}}));
+        assert!(matches!(
+            &quiet,
+            Notification::ExecutionStopped { waiting: None, .. }
         ));
         let enabled = notification(
             json!({"method": "enabled", "params": {"transitions": {"Rise": {

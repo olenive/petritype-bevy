@@ -1897,12 +1897,12 @@ fn waiting_said(words: &str) -> String {
     truncate(words, WAITING_CHARS)
 }
 
-/// What a net in process waits for ([`Net::waiting`](petritype::Net::waiting))
-/// while nothing of its own is in flight, as the status line says it:
-/// `waiting: ` and the library's words, cut where long ([`waiting_said`]),
-/// worked out again only when what is enabled or due may have changed, or
-/// once the net's clock passes the instant the answer names. A remote net's
-/// wire says it only when its run stops.
+/// What a net waits for while nothing of its own is in flight, as the
+/// status line says it: `waiting: ` and its source's words, cut where long
+/// ([`waiting_said`]). A net in process's ([`Net::waiting`](petritype::Net::waiting))
+/// is worked out again only when what is enabled or due may have changed,
+/// or once the net's clock passes the instant the answer names; a remote
+/// net's is what its wire last told ([`RemoteNet::waiting_at`]).
 #[derive(Default)]
 struct WaitingWords {
     key: Option<(Epoch, (u64, u64, usize))>,
@@ -1913,22 +1913,15 @@ struct WaitingWords {
 }
 
 impl WaitingWords {
-    /// The words for `outer`, the outer net. A remote net's are said only
-    /// when its run stopped to wait for a launch
-    /// ([`RemoteNet::waits_for_launch`]) or for the clock
-    /// ([`RemoteNet::waits_for_clock`]), in the library's words; the
-    /// instant next due is on the status line beside them.
+    /// The words for `outer`, the outer net.
     fn of(&mut self, outer: &NetView) -> Option<&str> {
         if let Some(remote) = outer.remote() {
             self.key = None;
             self.named = None;
-            self.words = if remote.waits_for_launch() {
-                Some("waiting: waits for a launch".to_string())
-            } else if remote.waits_for_clock() {
-                Some("waiting: waits for the clock".to_string())
-            } else {
-                None
-            };
+            self.words = (outer.in_flight_count() == 0)
+                .then(|| remote.waiting_at(crate::clock::now()))
+                .flatten()
+                .map(|waits| format!("waiting: {}", waiting_said(&waits.words)));
             return self.words.as_deref();
         }
         let key = (outer.epoch(), outer.enabled_key());
@@ -3092,9 +3085,10 @@ mod tests {
     /// The status line counts the firings reserved beside those in flight,
     /// while there are any, and says when what is left waits for a launch:
     /// for a net in process in the library's words once Activate stops
-    /// with only reservations left; for a remote net once its run stopped
-    /// for it (`execution_stopped`, reason `waiting_for_launch`), until a
-    /// launch.
+    /// with only reservations left; for a remote net in the wire's words
+    /// once its run stopped for it (`execution_stopped`, reason `waiting`,
+    /// its `waiting` a `launch`), whatever the clock does, until a launch;
+    /// a run stopped `no_enabled_transitions` waits for nothing.
     #[test]
     fn the_status_line_counts_the_reservations_and_says_a_run_waits_for_a_launch() {
         use crate::remote::testing::{city, live_on};
@@ -3154,7 +3148,7 @@ mod tests {
                 .of(&NetView::of_remote(remote))
                 .map(str::to_string)
         };
-        assert_eq!(waiting(&remote), None, "no run stopped");
+        assert_eq!(waiting(&remote), None, "nothing told");
         let tell = |method: &str, params: serde_json::Value| {
             handle.push(serde_json::json!({"method": method, "params": params}).to_string());
         };
@@ -3164,17 +3158,28 @@ mod tests {
                                "running": false}),
         );
         remote.pump();
-        assert_eq!(waiting(&remote), None, "stopped for another reason");
+        assert_eq!(waiting(&remote), None, "nothing waits");
+        let words = "firing 4 of transition \"Board Depot\" waits for a launch";
         tell(
             "execution_stopped",
-            serde_json::json!({"reason": "waiting_for_launch", "marking_version": 3,
-                               "running": false}),
+            serde_json::json!({"reason": "waiting", "marking_version": 3, "running": false,
+                               "waiting": {"kind": "launch", "words": words, "firing": 4,
+                                           "transition": "Board Depot"}}),
         );
         remote.pump();
-        assert_eq!(
-            waiting(&remote).as_deref(),
-            Some("waiting: waits for a launch")
+        let said = Some(format!("waiting: {words}"));
+        assert_eq!(waiting(&remote), said);
+        tell(
+            "clock",
+            serde_json::json!({"now": "2026-12-08T10:00:05.000Z", "rate": 0,
+                               "marking_version": 3, "running": false}),
         );
+        tell(
+            "enabled",
+            serde_json::json!({"transitions": {}, "marking_version": 3, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(waiting(&remote), said, "a launch, whatever the clock says");
         tell(
             "launched",
             serde_json::json!({"firing": 4, "transition": "Board Depot",
@@ -3183,6 +3188,288 @@ mod tests {
         );
         remote.pump();
         assert_eq!(waiting(&remote), None, "launched");
+    }
+
+    /// What a remote net waits for is what its wire last told, in the
+    /// wire's words, while nothing of the net's own is in flight, as for a
+    /// net in process: a state's `waiting` once live, an `idle`'s, a stop's.
+    /// A line that may change it ends it: an `enabled` or a `clock` for any
+    /// wait but a launch, and any change of a net; so does a clock that
+    /// moves once it reads a wait's instant. A heartbeat changes nothing. A
+    /// state asked for before such a line was heard says nothing.
+    #[test]
+    fn a_remote_net_says_what_its_wire_last_told_until_a_line_may_change_it() {
+        use crate::remote::testing::{answer, city, live_on};
+        use serde_json::json;
+        let at_eleven = "waits for the clock: transition \"Board Depot\" is due to fire at \
+                         2026-12-08T11:00:00.000Z";
+        let clock_wait = json!({"kind": "clock", "words": at_eleven,
+                                "at": "2026-12-08T11:00:00.000Z", "due": "fire",
+                                "transition": "Board Depot", "switched_off": false});
+        let mut state = city(2);
+        state["waiting"] = clock_wait.clone();
+        let (mut remote, handle) = live_on(state);
+        let said = |remote: &RemoteNet| {
+            WaitingWords::default()
+                .of(&NetView::of_remote(remote))
+                .map(str::to_string)
+        };
+        let tell = |method: &str, params: Value| {
+            handle.push(json!({"method": method, "params": params}).to_string());
+        };
+        assert_eq!(
+            said(&remote),
+            Some(format!("waiting: {at_eleven}")),
+            "the state's"
+        );
+        // The state's clock is the real one: a day on by the viewer's own
+        // time, its reading is past eleven.
+        let a_day_on = crate::clock::now() + Duration::from_secs(86_400);
+        assert!(remote.waiting_at(crate::clock::now()).is_some());
+        assert_eq!(remote.waiting_at(a_day_on), None, "its instant read");
+        tell(
+            "enabled",
+            json!({"transitions": {}, "marking_version": 3, "running": false}),
+        );
+        remote.pump();
+        assert_eq!(
+            said(&remote),
+            None,
+            "an `enabled` may move the clock's wait"
+        );
+
+        let free = "transition \"Board Depot\" waits for a free token: a firing of transition \
+                    \"Sit\" is in flight in net \"cabin\", which a token it would take at place \
+                    \"Depot\" carries, until it lands, and every arc passes over a token whose \
+                    net, at any depth, has a firing in flight";
+        tell(
+            "idle",
+            json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_version": 3,
+                   "running": true,
+                   "waiting": {"kind": "free_token", "words": free, "transition": "Board Depot",
+                               "token": {"place": "Depot", "id": "1"}, "use": "take",
+                               "holder": {"transition": "Sit", "path": cabin_steps(),
+                                          "nested_id": "7", "state": "in_flight"}}}),
+        );
+        tell(
+            "heartbeat",
+            json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0,
+                   "marking_version": 3, "running": true}),
+        );
+        remote.pump();
+        assert_eq!(
+            said(&remote),
+            Some(format!("waiting: {}", truncate(free, WAITING_CHARS))),
+            "the idle's, cut where long, through a heartbeat"
+        );
+        tell(
+            "idle",
+            json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_version": 3,
+                   "running": true}),
+        );
+        remote.pump();
+        assert_eq!(said(&remote), None, "idle with nothing to wait for");
+
+        let launch = "firing 4 of transition \"Board Depot\" waits for a launch";
+        tell(
+            "execution_stopped",
+            json!({"reason": "waiting", "marking_version": 3, "running": false,
+                   "waiting": {"kind": "launch", "words": launch, "firing": 4,
+                               "transition": "Board Depot", "clock": clock_wait}}),
+        );
+        remote.pump();
+        assert_eq!(said(&remote), Some(format!("waiting: {launch}")));
+        assert!(
+            remote.waiting_at(a_day_on).is_some(),
+            "a launch, its clock's instant read or not"
+        );
+        tell(
+            "removed",
+            json!({"place": "Platform@Depot", "id": "2", "marking_version": 4,
+                   "running": false}),
+        );
+        remote.pump();
+        assert_eq!(said(&remote), None, "a change of the net");
+
+        // A gap: the state is asked for again, and a `clock` is heard
+        // before its answer, which then says nothing.
+        let mut later = city(2);
+        later["marking_version"] = json!(9);
+        later["waiting"] = json!({"kind": "launch", "words": launch, "firing": 4,
+                                  "transition": "Board Depot"});
+        tell(
+            "removed",
+            json!({"place": "Platform@Depot", "id": "2", "marking_version": 8,
+                   "running": false}),
+        );
+        remote.pump();
+        assert!(!remote.is_live(), "reading the state again");
+        tell(
+            "clock",
+            json!({"now": "2026-12-08T10:00:05.000Z", "rate": 0, "marking_version": 4,
+                   "running": false}),
+        );
+        remote.pump();
+        answer(&handle, later.clone());
+        remote.pump();
+        assert!(remote.is_live());
+        assert_eq!(said(&remote), None, "a line heard since it was asked");
+
+        // Asked again with nothing heard since: its `waiting` stands, but
+        // not while a firing of the net's own is in flight.
+        later["marking_version"] = json!(12);
+        tell(
+            "removed",
+            json!({"place": "Platform@Depot", "id": "2", "marking_version": 11,
+                   "running": false}),
+        );
+        remote.pump();
+        answer(&handle, later.clone());
+        remote.pump();
+        assert_eq!(said(&remote), Some(format!("waiting: {launch}")));
+        later["marking_version"] = json!(15);
+        later["transitions"]["Board Depot"]["in_flight"] = json!([
+            {"firing": 5, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []}
+        ]);
+        tell(
+            "removed",
+            json!({"place": "Platform@Depot", "id": "2", "marking_version": 14,
+                   "running": false}),
+        );
+        remote.pump();
+        answer(&handle, later);
+        remote.pump();
+        assert!(remote.waiting_at(crate::clock::now()).is_some());
+        assert_eq!(said(&remote), None, "a firing of its own in flight");
+    }
+
+    /// What `bakery`, loaded at 06:00 on a clock standing still, waits for,
+    /// said on the status line in its runner's words, which are those of
+    /// the same net in process, with `quote` for the quote around a name,
+    /// each runtime quoting its own way: the clock, by the state; advanced
+    /// and run, the clock again, by the stop; advanced and run once more,
+    /// `Open`'s launch, which the next move of the clock leaves standing.
+    /// `settle` hands the runner's lines to `remote` until what it names
+    /// holds.
+    fn says_what_bakery_waits_for(mut remote: RemoteNet, quote: &str, settle: &mut Settle) {
+        use crate::remote::testing::{bakery_net, six};
+        use petritype::drivers::{Limits, Mode, run};
+        let said = |remote: &RemoteNet| {
+            WaitingWords::default()
+                .of(&NetView::of_remote(remote))
+                .map(str::to_string)
+        };
+        let as_said = |waiting: Option<petritype::Waiting>| {
+            let words = waiting.expect("the net waits").words().replace('"', quote);
+            Some(format!("waiting: {}", waiting_said(&words)))
+        };
+        let minutes = |minutes: u64| six() + Duration::from_secs(60 * minutes);
+        let reads = |minutes: petritype::SystemTime| {
+            move |remote: &RemoteNet| NetView::of_remote(remote).reading() == minutes
+        };
+        let stopped = |remote: &RemoteNet| {
+            !remote.running() && remote.waiting_at(crate::clock::now()).is_some()
+        };
+        let mut twin = bakery_net(0.0);
+
+        assert_eq!(said(&remote), as_said(twin.waiting()), "the state's");
+        assert!(said(&remote).is_some_and(|said| said.contains("Stir")));
+
+        remote
+            .request("advance", serde_json::json!({}))
+            .expect("sent");
+        settle(&mut remote, "06:10", &reads(minutes(10)));
+        assert_eq!(said(&remote), None, "the clock moved");
+        remote
+            .request("start", serde_json::json!({}))
+            .expect("sent");
+        settle(&mut remote, "the run's stop", &stopped);
+        twin.advance().expect("06:10");
+        let summary = run(&mut twin, Mode::Concurrent, Limits::default()).expect("the run");
+        assert_eq!(said(&remote), as_said(summary.waiting), "the stop's");
+        assert!(said(&remote).is_some_and(|said| said.contains("Open")));
+
+        remote
+            .request("advance", serde_json::json!({}))
+            .expect("sent");
+        settle(&mut remote, "06:30", &reads(minutes(30)));
+        remote
+            .request("start", serde_json::json!({}))
+            .expect("sent");
+        settle(&mut remote, "the run's stop", &stopped);
+        twin.advance().expect("06:30");
+        let summary = run(&mut twin, Mode::Concurrent, Limits::default()).expect("the run");
+        let launch = as_said(summary.waiting);
+        assert_eq!(said(&remote), launch, "the stop's");
+        assert!(said(&remote).is_some_and(|said| said.contains("waits for a launch")));
+
+        remote
+            .request("advance", serde_json::json!({}))
+            .expect("sent");
+        settle(&mut remote, "06:40", &reads(minutes(40)));
+        assert_eq!(said(&remote), launch, "a launch, whatever the clock says");
+    }
+
+    /// What hands a runner's lines to a remote net until what it names, the
+    /// second argument, holds.
+    type Settle<'a> = dyn FnMut(&mut RemoteNet, &str, &dyn Fn(&RemoteNet) -> bool) + 'a;
+
+    /// [`says_what_bakery_waits_for`] over the Rust runner's state machine
+    /// in process, whose every answer comes at once.
+    #[test]
+    fn a_remote_net_says_what_it_waits_for_as_the_net_in_process_does() {
+        let remote = crate::remote::testing::live_bakery();
+        says_what_bakery_waits_for(remote, "\"", &mut |remote, what, holds| {
+            remote.pump();
+            assert!(holds(remote), "{what}");
+        });
+    }
+
+    /// [`says_what_bakery_waits_for`] under each runner in a process of its
+    /// own, from the environment `just test` gives the suite; each line
+    /// they write wakes the test.
+    #[test]
+    fn under_each_runner_a_remote_net_says_what_it_waits_for_as_in_process() {
+        use crate::remote::testing::{SIX, StillAt, runner_command};
+        for (runtime, quote) in [("rust", "\""), ("python", "'")] {
+            let Some(command) = runner_command(runtime, "tests.protocol_nets.bakery") else {
+                eprintln!("skipping: no {runtime} runner in the environment");
+                continue;
+            };
+            let child = crate::remote::ChildTransport::spawn(command).expect("the runner starts");
+            let mut remote =
+                RemoteNet::connect(StillAt(child, SIX), Some("bakery"), serde_json::json!({}));
+            let (woken, heard) = std::sync::mpsc::channel();
+            remote.set_wake(crate::remote::Wake::new(move || {
+                let _ = woken.send(());
+            }));
+            let mut settle =
+                |remote: &mut RemoteNet, what: &str, holds: &dyn Fn(&RemoteNet) -> bool| {
+                    loop {
+                        remote.pump();
+                        if holds(remote) {
+                            return;
+                        }
+                        assert!(
+                            !matches!(remote.phase(), crate::remote::Phase::Closed(_)),
+                            "{runtime}: {what}: {}",
+                            remote.status()
+                        );
+                        heard
+                            .recv_timeout(Duration::from_secs(60))
+                            .unwrap_or_else(|_| panic!("{runtime}: {what} did not come"));
+                    }
+                };
+            settle(&mut remote, "the net", &|remote: &RemoteNet| {
+                remote.is_live()
+            });
+            says_what_bakery_waits_for(remote, quote, &mut settle);
+        }
+    }
+
+    /// The path to the cabin, a step down from the bus in `Depot`.
+    fn cabin_steps() -> Value {
+        serde_json::json!([{"place": "Depot", "token": "1", "net": "cabin"}])
     }
 
     #[test]

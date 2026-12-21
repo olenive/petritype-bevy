@@ -1115,25 +1115,9 @@ mod tests {
     }
 
     /// The command that runs `workshop` under `runtime`, from the
-    /// environment `just test` gives the suite: the Rust runner's binary,
-    /// or the Python runner's command line with its module replaced.
+    /// environment `just test` gives the suite.
     fn workshop_runner(runtime: &str) -> Option<std::process::Command> {
-        let argv: Vec<String> = match runtime {
-            "rust" => vec![std::env::var("PETRITYPE_RUNNER_BIN").ok()?],
-            _ => {
-                let line = std::env::var("PETRITYPE_PYTHON_RUNNER").ok()?;
-                let mut argv: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-                let at = argv.iter().position(|arg| arg == "--module")?;
-                *argv.get_mut(at + 1)? = "tests.protocol_nets.workshop".to_string();
-                argv
-            }
-        };
-        let (program, args) = argv
-            .split_first()
-            .filter(|(program, _)| !program.is_empty())?;
-        let mut command = std::process::Command::new(program);
-        command.args(args);
-        Some(command)
+        crate::remote::testing::runner_command(runtime, "tests.protocol_nets.workshop")
     }
 
     /// Updates `app`, napping between frames, until `done` holds; fails

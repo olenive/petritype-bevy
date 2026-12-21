@@ -2823,19 +2823,27 @@ is protocol §5, §6.3 and §7.
   view never sends `advance` or `set_clock_rate`. Every refusal of a
   launch or a move of the clock is a status-line note in the net's words.
 - **Activate** on a net in process sleeps where the library's run sleeps
-  on a clock that moves (`Net::waiting_for_clock`, `run::ClockSleep`), a
-  reservation beside it or not, and carries on there as the run does; it
-  goes idle only with nothing in flight in any net of the tree. On a clock
-  that stands still it goes idle, the status line saying `next due` and
-  `waiting: ` with the library's words, `waits for the clock: transition
-  "Stir" is due to fire at 2026-12-12T06:10:00.000Z`, said where for a net
-  inside. Every form of these words is named as a refusal is, with no raw
-  id (`token #3`, `the net of nested id 2`), and cut where long but never
-  before what the net waits for, the instant and the last transition named
-  before where it is, so that why and the outer nets go first
-  (`controls::waiting_said`); and worked out again once the clock passes
-  the instant. A remote run that
-  stopped `waiting_for_clock` says `waiting: waits for the clock`.
+  on a clock that moves (`Net::waiting` says the clock, or a launch with
+  the clock beside it; `run::ClockSleep`), and carries on there as the run
+  does; it goes idle only with nothing in flight in any net of the tree.
+  On a clock that stands still it goes idle, the status line saying `next
+  due` and `waiting: ` with the library's words, `waits for the clock:
+  transition "Stir" is due to fire at 2026-12-12T06:10:00.000Z`, said where
+  for a net inside.
+- **What a net waits for** (decided 2026-12-20: one typed answer, read
+  from its fields, never from its words). The status line shows the
+  answer's `words` as they come, cut after `controls::WAITING_CHARS`
+  characters, so that where it is, said last and innermost first, goes
+  first. The instant, which the words of a net in process are worked out
+  again at, is a field. A remote net shows what its wire last told
+  (`RemoteNet::waiting_at`): a state's `waiting`, unless a line that may
+  change it was heard since the state was asked, an `execution_stopped`'s
+  (reason `waiting`) or an `idle`'s; until such a line comes (a change of
+  any net, a reload, a gap, and an `enabled` or a `clock` for any wait but
+  a launch), or a clock that moves reads its instant.
+- **Open.** The cut can now drop the instant or the transition the words
+  name, where the parsing that kept them did not; keeping them would need
+  the words without where they are, or their length, as a field.
 - **Open.** A running count, `in flight: firing 7, 3.2 s`, keeps the
   viewer's own words: the library's, `3200ms`, flickers as a count. A
   firing in process reserved and then launched tells no instant it was
@@ -3324,8 +3332,8 @@ not read, and the status line shows `mode: read-only`.
 - **Status line.** `fired` (the firings landed) and the note of the last
   landing (§3.19), `state` (the version),
   the mode, `reserved` while a firing is, `in flight` (the firings, not the
-  transitions) for both, and `waiting: waits for a launch` once a run
-  stops with only reservations left; a
+  transitions) for both, and `waiting: ` with what the net waits for
+  (§3.20); a
   remote source that is not live shows its phase instead, then
   the mode (`loading   mode: idle   F: fit`, `closed: load failed: ...`).
   The phase is named without the net, which the overview shows. While an

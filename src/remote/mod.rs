@@ -68,6 +68,7 @@ use petritype::{FiringId, KeyValue, Keys, PlaceId, Query, TokenId, TransitionId}
 use serde_json::{Value, json};
 
 use crate::reader::PressStatus;
+use crate::waiting::NetWaits;
 use busy::Owed;
 use held::Held;
 use running::RunningWord;
@@ -114,12 +115,43 @@ const TIMEOUT: &str = "timeout";
 /// The code of a request a relay did not send, since enough requests
 /// already wait behind the transition function the net runs.
 const NET_BUSY: &str = "net_busy";
-/// The reason of an `execution_stopped` whose run stopped with only
-/// firings reserved left, waiting for their launch (protocol §6.3).
-const WAITING_FOR_LAUNCH: &str = "waiting_for_launch";
-/// The reason a run stops when a timed transition is enabled and not yet
-/// due on a clock that stands still (protocol §6.3).
-const WAITING_FOR_CLOCK: &str = "waiting_for_clock";
+/// The reason of an `execution_stopped` whose run stopped at rest with
+/// something to wait for, which its `waiting` says (protocol §6.3).
+const WAITING: &str = "waiting";
+
+/// Whether a line may change what the loaded net waits for, as the wire
+/// last told it (protocol §5 `waiting`): a change of any net of the tree, a
+/// reload, and a gap in the stream; and, for any wait but a `launch`
+/// (`launch` false), which only a change of what is reserved ends, an
+/// `enabled` and a `clock`. A heartbeat, a load's progress and a relay's
+/// projection change nothing of it, and an `idle` and an
+/// `execution_stopped` tell it afresh.
+fn may_change_waiting(notification: &Notification, launch: bool) -> bool {
+    match notification {
+        Notification::Heartbeat { .. }
+        | Notification::LoadProgress { .. }
+        | Notification::Projection { .. }
+        | Notification::Idle { .. }
+        | Notification::ExecutionStopped { .. } => false,
+        Notification::Enabled { .. } | Notification::Clock { .. } => !launch,
+        _ => true,
+    }
+}
+
+/// What the wire says a net waits for, as the viewer shows it: the words,
+/// and the instant of a wait for the clock, or of the clock beside a
+/// launch, read from the fields; an instant that does not read is none.
+fn net_waits(waiting: &wire::Waiting) -> NetWaits {
+    let at = match waiting.kind.as_str() {
+        "clock" => waiting.at.as_deref(),
+        "launch" => waiting.clock.as_ref().and_then(|clock| clock.at.as_deref()),
+        _ => None,
+    };
+    NetWaits {
+        words: waiting.words.clone(),
+        at: at.and_then(crate::clock::parse),
+    }
+}
 
 /// Whether an error says the net is busy, which is no
 /// failure of the net or of whatever carries the request: `timeout` or
@@ -807,13 +839,15 @@ pub struct RemoteNet {
     running_word: Option<RunningWord>,
     /// Where on the sequence the last `reloaded` was heard.
     reloaded_at: u64,
-    /// Whether the last `execution_stopped` said the run stopped because
-    /// what is left waits for a launch, until a launch or a reload.
-    stopped_for_launch: bool,
-    /// Whether the last `execution_stopped` said the run stopped because a
-    /// timed transition is enabled and not yet due, on a clock that stands
-    /// still, until a launch, a move of the clock or a reload.
-    stopped_for_clock: bool,
+    /// What the loaded net waits for, as the wire last told it: by a state
+    /// read with nothing heard since it was asked that may change it, by an
+    /// `execution_stopped` or by an `idle`; until a line that may change it
+    /// ([`may_change_waiting`]).
+    waiting: Option<wire::Waiting>,
+    /// Whether a line that may change what the loaded net waits for has
+    /// been heard since its state was last asked for, so that the state's
+    /// `waiting` may be older than the mirror.
+    waiting_moved: bool,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -890,8 +924,8 @@ impl RemoteNet {
             asked_at: HashMap::new(),
             running_word: None,
             reloaded_at: 0,
-            stopped_for_launch: false,
-            stopped_for_clock: false,
+            waiting: None,
+            waiting_moved: false,
         }
     }
 
@@ -1333,19 +1367,23 @@ impl RemoteNet {
         self.outer.mirror.running
     }
 
-    /// Whether the net process's run stopped because what is left waits
-    /// for a launch (`execution_stopped`, reason `waiting_for_launch`), and
-    /// nothing has run or launched since, nor has the net reloaded.
-    pub fn waits_for_launch(&self) -> bool {
-        self.stopped_for_launch && !self.outer.mirror.running
-    }
-
-    /// Whether the net process's run stopped because a timed transition is
-    /// enabled and not yet due (`execution_stopped`, reason
-    /// `waiting_for_clock`), and nothing has run, launched or moved the
-    /// clock since, nor has the net reloaded.
-    pub fn waits_for_clock(&self) -> bool {
-        self.stopped_for_clock && !self.outer.mirror.running
+    /// What the loaded net waits for, as the wire last told it (protocol
+    /// §5 `waiting`) and nothing heard since may have changed, at `now`,
+    /// the viewer's own time: told by a state, an `execution_stopped` or an
+    /// `idle`. A wait for the clock says no more once a clock that moves
+    /// reads its instant; one on a clock that stands still, which only a
+    /// `clock` moves, holds until then, its instant at or before the
+    /// reading too, as a run given `until` stops.
+    pub(crate) fn waiting_at(&self, now: std::time::SystemTime) -> Option<NetWaits> {
+        let waiting = self.waiting.as_ref()?;
+        let waits = net_waits(waiting);
+        let passed = |clock: crate::clock::NetClock| {
+            !clock.stands_still() && waits.at.is_some_and(|at| clock.reading(now) >= at)
+        };
+        if waiting.kind == "clock" && self.outer.mirror.clock.is_some_and(passed) {
+            return None;
+        }
+        Some(waits)
     }
 
     /// The clock the net goes by, its tree's: as the loaded net's last
@@ -2179,6 +2217,9 @@ impl RemoteNet {
             net.awaiting_state = Some(id);
             // What came before this read, it reflects.
             net.held.clear();
+            if scope == Scope::Outer {
+                self.waiting_moved = false;
+            }
         }
     }
 
@@ -2574,6 +2615,7 @@ impl RemoteNet {
         if let Some(reason) = wrong_version(state.protocol_version) {
             return self.close(reason);
         }
+        let waiting = state.waiting.clone();
         let mut mirror = match Mirror::from_state(state) {
             Ok(mirror) => mirror,
             Err(error) => return self.close(error),
@@ -2594,6 +2636,9 @@ impl RemoteNet {
         let (version, said) = (mirror.marking_version, mirror.running);
         let counts = self.running_counts(sent, version, said, true);
         self.outer.install(mirror);
+        // Right as the state was read, unless something heard since it was
+        // asked may have changed it.
+        self.waiting = waiting.filter(|_| !self.waiting_moved);
         self.set_phase(Phase::Live);
         if self.canvas_net().is_none() {
             self.bump_canvas();
@@ -2874,16 +2919,14 @@ impl RemoteNet {
         let said = notification.running().zip(notification.said_version());
         let reloaded = matches!(notification, Notification::Reloaded { .. });
         let was_running = self.outer.mirror.running;
-        // A launch anywhere in the tree, or a reload, ends what a run that
-        // stopped to wait for a launch waited for.
-        let launched =
-            |notification: &Notification| matches!(notification, Notification::Launched { .. });
-        if reloaded
-            || launched(&notification)
-            || matches!(&notification, Notification::Nested { event, .. } if launched(event))
-        {
-            self.stopped_for_launch = false;
-            self.stopped_for_clock = false;
+        self.waiting_moved |= may_change_waiting(&notification, false);
+        let launch = self
+            .waiting
+            .as_ref()
+            .is_some_and(|waiting| waiting.kind == "launch");
+        if self.waiting.is_some() && may_change_waiting(&notification, launch) {
+            self.waiting = None;
+            self.revision += 1;
         }
         // A fault, told once as it arrives, whatever becomes of the line by
         // the version rule.
@@ -2960,25 +3003,28 @@ impl RemoteNet {
                 } else {
                     self.outer.mirror.clock = clock;
                 }
-                self.stopped_for_clock = false;
                 self.revision += 1;
             }
             Notification::Idle {
                 idle_since,
                 next_due,
+                waiting,
                 ..
             } => {
                 debug!("the net process is idle since {idle_since:?}, next due {next_due:?}");
+                self.waiting = waiting;
+                self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
             }
             Notification::ExecutionStopped {
                 reason,
                 message,
                 next_due,
+                waiting,
                 ..
             } => {
-                self.stopped_for_launch = reason == WAITING_FOR_LAUNCH;
-                self.stopped_for_clock = reason == WAITING_FOR_CLOCK;
+                self.waiting = waiting.filter(|_| reason == WAITING);
+                self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
                 let reason = match message {
                     Some(message) => format!("{reason}: {message}"),
@@ -3796,6 +3842,57 @@ pub(crate) mod testing {
 
         fn receive(&mut self) -> Result<Vec<String>, TransportError> {
             self.0.lock().expect("not poisoned").receive()
+        }
+    }
+
+    /// The command that runs a runner from the environment `just test`
+    /// gives the suite, `runtime` `"rust"` or `"python"`: the Rust runner's
+    /// binary, which carries every conformance net, or the Python runner's
+    /// command line with its module made `module`. `None` where the
+    /// environment names none.
+    pub(crate) fn runner_command(runtime: &str, module: &str) -> Option<std::process::Command> {
+        let argv: Vec<String> = match runtime {
+            "rust" => vec![std::env::var("PETRITYPE_RUNNER_BIN").ok()?],
+            _ => {
+                let line = std::env::var("PETRITYPE_PYTHON_RUNNER").ok()?;
+                let mut argv: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+                let at = argv.iter().position(|arg| arg == "--module")?;
+                *argv.get_mut(at + 1)? = module.to_string();
+                argv
+            }
+        };
+        let (program, args) = argv
+            .split_first()
+            .filter(|(program, _)| !program.is_empty())?;
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        Some(command)
+    }
+
+    /// A runner in a process of its own whose `load` asks for a simulated
+    /// clock standing still at `.1`.
+    pub(crate) struct StillAt(pub(crate) super::ChildTransport, pub(crate) &'static str);
+
+    impl Transport for StillAt {
+        fn send(&mut self, line: &str) -> Result<(), TransportError> {
+            let mut value: Value =
+                serde_json::from_str(line).map_err(|error| TransportError(error.to_string()))?;
+            if value["method"] == "load" {
+                value["params"]["clock"] = json!({"kind": "simulated", "start": self.1});
+            }
+            self.0.send(&value.to_string())
+        }
+
+        fn receive(&mut self) -> Result<Vec<String>, TransportError> {
+            self.0.receive()
+        }
+
+        fn stderr(&mut self) -> Vec<String> {
+            self.0.stderr()
+        }
+
+        fn set_wake(&mut self, wake: super::Wake) {
+            self.0.set_wake(wake);
         }
     }
 

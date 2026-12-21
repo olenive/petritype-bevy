@@ -194,10 +194,9 @@ many firings are `reserved` and `between tries` while any is and how many
 are `in flight`, the clock where there is something to say of it
 (`clock 06:10 stands still` or `clock 06:10 x60` for a simulated one, `x`
 standing for the `×` the bundled font lacks, and `next due 06:30` for any
-clock while something is due), what a stopped net waits for
-(`waiting: waits for the clock`, and in process the library's words, with
-no raw id, as a refusal's, and cut where long but never before what it
-waits for, the transition and the instant), a refusal in the net's words, the token filter if one is active (`filter:
+clock while something is due), what the net waits for while nothing of
+its own is in flight (`waiting: ` and the words of its library or runner,
+cut where long), a refusal in the net's words, the token filter if one is active (`filter:
 class in {"Mammal"}`, and `, projected` while the net is projected
 through it), and that `F` fits the view. While
 an inner net is shown it starts with where it is, every level
@@ -694,7 +693,9 @@ launches anything wherever such a function is firable.
 A transition can be enabled and unable to launch, every token it would
 take being read by a firing in flight or carrying a net with one in
 flight; with nothing of the net's own in flight, the status line says
-what it waits for (`waiting: ` and the library's words).
+what it waits for (`waiting: ` and the library's words). A remote net
+says what its runner last told, in a state, a stop or an `idle`, until
+something it hears may change it.
 
 A token travels along the arrow drawn for its arc, around the curve of a
 back-arc too: from its slot to where the arrow leaves its place, along the
