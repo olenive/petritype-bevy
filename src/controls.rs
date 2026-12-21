@@ -2784,7 +2784,8 @@ pub(crate) fn holds_counts(name: &str, peek: &Peek) -> String {
 /// 0.05 s) or was cancelled; its function has not returned`); then a line
 /// for each row its box has under the name, in the box's order, starting
 /// with what the row shows and saying what it is (`x3: auto-concurrency,
-/// up to 3 firings in flight at once`), as petritype-dot's tooltip does.
+/// up to 3 firings reserved, in flight or between tries at once`), as
+/// petritype-dot's tooltip does.
 pub(crate) fn transition_tip(
     summary: Option<&TransitionSummary>,
     state: Option<String>,
@@ -3647,14 +3648,14 @@ mod tests {
         assert_eq!(
             tip(cook, Some(TransitionState::Idle)),
             "Cook\nidle\n\
-             x3: auto-concurrency, up to 3 firings in flight at once\n\
+             x3: auto-concurrency, up to 3 firings reserved, in flight or between tries at once\n\
              priority 5: holds back transitions of lower priority in this net\n\
              [hot]: guard, which must pass for the transition to be enabled"
         );
         assert_eq!(
             tip(plate, Some(TransitionState::Running)),
             "Plate\nrunning\n\
-             x2: auto-concurrency, up to 2 firings in flight at once\n\
+             x2: auto-concurrency, up to 2 firings reserved, in flight or between tries at once\n\
              10 per thread: 10 of its calls share one of the run's threads"
         );
         assert_eq!(
@@ -3674,7 +3675,7 @@ mod tests {
             ),
             "Cook\nfailed\n\
              ran out of time (limit 0.05 s) or was cancelled; its function has not returned\n\
-             x3: auto-concurrency, up to 3 firings in flight at once\n\
+             x3: auto-concurrency, up to 3 firings reserved, in flight or between tries at once\n\
              priority 5: holds back transitions of lower priority in this net\n\
              [hot]: guard, which must pass for the transition to be enabled",
             "under its state while its abandoned function has not returned"

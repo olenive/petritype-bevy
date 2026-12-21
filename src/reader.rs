@@ -798,8 +798,9 @@ pub struct TransitionSummary {
     /// transition function returns; `None` when the source does not say, or
     /// says what no duration is.
     pub real_time_limit: Option<Duration>,
-    /// Its auto-concurrency, the most of its firings that may be in flight
-    /// at once; `None` when the source says what is not at least 1.
+    /// Its auto-concurrency, the most of its firings that may be reserved,
+    /// in flight or between tries at once; `None` when the source says what
+    /// is not at least 1.
     pub auto_concurrency: Option<u32>,
     /// How many of its calls share one of a run's threads; `None` when the
     /// source says what is not at least 1.

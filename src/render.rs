@@ -1340,7 +1340,9 @@ pub(crate) fn transition_rows(
     if let Some(firings) = auto_concurrency.filter(|&firings| firings > 1) {
         rows.push(BoxRow {
             text: format!("{TIMES}{firings}"),
-            what: format!("auto-concurrency, up to {firings} firings in flight at once"),
+            what: format!(
+                "auto-concurrency, up to {firings} firings reserved, in flight or between tries at once"
+            ),
             font: ROW_FONT,
             name: "transition auto-concurrency",
         });
@@ -5320,7 +5322,7 @@ mod tests {
             whats,
             [
                 "the transition's name",
-                "auto-concurrency, up to 3 firings in flight at once",
+                "auto-concurrency, up to 3 firings reserved, in flight or between tries at once",
                 "guard, which must pass for the transition to be enabled",
             ]
         );
@@ -5505,7 +5507,7 @@ mod tests {
             whats,
             [
                 "the transition's name",
-                "auto-concurrency, up to 2 firings in flight at once",
+                "auto-concurrency, up to 2 firings reserved, in flight or between tries at once",
                 "holds back transitions of lower priority in this net",
                 "guard, which must pass for the transition to be enabled",
             ]

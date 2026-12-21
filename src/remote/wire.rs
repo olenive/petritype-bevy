@@ -620,8 +620,9 @@ pub(crate) struct Transition {
     pub(crate) waits_for_launch: bool,
     /// The seconds of real time one of its firings may take (§5.1, §6.3).
     pub(crate) real_time_limit: f64,
-    /// The most of its firings that may be in flight at once (§5.1); the
-    /// mirror reads one that is not at least 1 as not said, with a warning.
+    /// The most of its firings that may be reserved, in flight or between
+    /// tries at once (§5.1); the mirror reads one that is not at least 1 as
+    /// not said, with a warning.
     pub(crate) auto_concurrency: u64,
     /// How many of its calls share one of a run's threads (§5.1); the
     /// mirror reads one that is not at least 1 as not said, with a warning.

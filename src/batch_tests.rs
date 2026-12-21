@@ -152,7 +152,7 @@ fn throw_draws_its_batch_in_process_and_over_the_wire_alike() {
         local,
         [
             ("Load".to_string(), vec![
-                ("x2".to_string(), "auto-concurrency, up to 2 firings in flight at once".to_string()),
+                ("x2".to_string(), "auto-concurrency, up to 2 firings reserved, in flight or between tries at once".to_string()),
                 (
                     "waits for launch".to_string(),
                     "a firing chosen is reserved, its tokens taken, and its transition function \

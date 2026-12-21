@@ -277,8 +277,9 @@ pub(crate) struct RemoteTransition {
     /// Its real-time limit, or `None` when the topology does not say, or
     /// says what no limit is.
     pub(crate) real_time_limit: Option<Duration>,
-    /// The most of its firings that may be in flight at once, or `None`
-    /// when the topology says what is not at least 1.
+    /// The most of its firings that may be reserved, in flight or between
+    /// tries at once, or `None` when the topology says what is not at least
+    /// 1.
     pub(crate) auto_concurrency: Option<u32>,
     /// How many of its calls share one of a run's threads, or `None` when
     /// the topology says what is not at least 1.

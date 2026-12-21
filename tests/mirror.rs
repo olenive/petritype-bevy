@@ -1770,7 +1770,8 @@ fn moves(
 }
 
 /// Activate launches what the net chooses, which may be one transition
-/// again while it has fewer firings in flight than its auto-concurrency:
+/// again while it has fewer firings reserved, in flight or between tries
+/// than its auto-concurrency:
 /// three in the first sweep, from five tokens, the transition drawn
 /// running, and every token through once the run is over. The transition
 /// functions wait at a gate, on threads, so that the three are in flight
